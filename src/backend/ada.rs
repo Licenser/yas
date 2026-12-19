@@ -2,7 +2,7 @@
 
 use super::{
     Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide, Product,
-    Qwen4, Reads, Rows,
+    Qwen4, ReadShape, Reads, Rows,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -58,7 +58,7 @@ impl Backend for Ada {
         Ampere.attend_eight()
     }
 
-    fn reads(&self) -> &'static [(WeightType, Reads)] {
+    fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         Ampere.reads()
     }
 }

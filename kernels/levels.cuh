@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <type_traits>
 
+// A bfloat16 is the top half of an f32.
+__device__ __forceinline__ float from_bf16(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
 // 32 values: a scale, then each value's level.
 struct BlockQ8_0 {
     __half d;

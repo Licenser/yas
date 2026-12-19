@@ -1,9 +1,9 @@
+#[cfg(feature = "arc")]
+use super::NORM_WARPS;
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
-    READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape, persistent_blocks,
+    Projections, ROUTE_SHAPE, ReadShape, Route, RouteShape,
 };
-#[cfg(feature = "arc")]
-use super::{NORM_WARPS, PERSIST_THREADS};
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
 #[cfg(feature = "arc")]
@@ -315,8 +315,25 @@ proptest! {
 /// A GPU matrix of `rows` rows of `cols` values of `kind`, random blocks whose scales lie within ±1.
 fn drawn(gpu: &'static Gpu, kind: GgmlType, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
     let bytes = quant::fixture::drawn(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
-    let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
-    gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+    matrix_of(gpu, kind, [rows, cols], &bytes)
+}
+
+/// [`drawn`] of a size that gives products with values near 1 values near 1.
+fn drawn_to_size(
+    gpu: &'static Gpu,
+    kind: GgmlType,
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) -> GpuMatrix {
+    let bytes = quant::fixture::drawn_to_size(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
+    matrix_of(gpu, kind, [rows, cols], &bytes)
+}
+
+/// The GPU matrix of the `bytes` of rows and columns `shape`.
+fn matrix_of(gpu: &'static Gpu, kind: GgmlType, shape: [usize; 2], bytes: &[u8]) -> GpuMatrix {
+    let dims = [shape[1], shape[0]].map(|n| u64::try_from(n).unwrap());
+    gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap())
         .unwrap()
 }
 
@@ -415,27 +432,80 @@ fn a_read_through_up_in_one_launch_takes_what_a_block_holds() {
 /// The types of up projections that a launch reads a few tokens through on every architecture.
 const UPS: [GgmlType; 3] = [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q8_0];
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(8))]
+/// Qwen3.8-Flash-Next's streams, their injections among the rows of the down projection.
+const FLASH_NEXT: ReadShape = ReadShape {
+    copies: 4,
+    dim: 2560,
+    rank: 320,
+    apart: false,
+};
 
-    /// A few tokens' hyper reads in one persistent launch give each token the bits of the norm,
-    /// the down projection's product and the read through up one after another, at each shape and
-    /// type of up it has a kernel for: the projection with its injections where it has them, the
-    /// mix and its int8 row.
+/// [`FLASH_NEXT`] with the injections by a matrix of their own.
+const FLASH_NEXT_APART: ReadShape = ReadShape {
+    apart: true,
+    ..FLASH_NEXT
+};
+
+/// The shapes of streams that a launch reads a few tokens of on every architecture.
+const SHAPES: [ReadShape; 3] = [ROUTE_SHAPE.read, FLASH_NEXT, FLASH_NEXT_APART];
+
+/// Whether a row of `cols` values of `kind`, one of [`UPS`], is whole blocks.
+fn whole_blocks(kind: GgmlType, cols: usize) -> bool {
+    kind == GgmlType::Q8_0 || cols.is_multiple_of(256)
+}
+
+/// The mix of a token's `normed` streams through `up` after the bottleneck of `projected`, whose
+/// int8 row `up` multiplies, and the mix's int8 row.
+fn mixed_through(
+    kernels: &Kernels<'static>,
+    (projected, stride): (&Slice<f32>, usize),
+    up: &GpuMatrix,
+    normed: &Slice<f32>,
+    ReadShape {
+        copies, dim, rank, ..
+    }: ReadShape,
+) -> (Vec<f32>, Vec<u8>) {
+    let gpu = kernels.gpu;
+    let mut row = int8_rows(gpu, rank, rank);
+    (kernels.hyper_low(projected, stride, rank, copies, Some(&mut *row))).unwrap();
+    let row = gpu.download(&row).unwrap();
+    let (levels, scales) = row.split_at(rank);
+    let scale = |col: usize| f32::from_le_bytes(*scales[col / 32 * 4..].first_chunk().unwrap());
+    let low: Vec<f32> = (levels.iter().enumerate())
+        .map(|(col, &level)| f32::from(level.cast_signed()) * scale(col))
+        .collect();
+    let mut gates = gpu.zeros(copies * dim).unwrap();
+    up.apply(gpu, Tokens::Floats(&gpu.upload(&low).unwrap()), &mut gates)
+        .unwrap();
+    let mut rows = int8_rows(gpu, dim, dim);
+    let mixed = (kernels.hyper_mix(normed, &gates, dim, copies, Some(&mut *rows))).unwrap();
+    (floats(gpu, &mixed), gpu.download(&rows).unwrap())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// A few tokens' hyper reads in one persistent launch give each token the bits of the norm and
+    /// the down projection's product, its injections and its mix through the bottleneck's int8 row,
+    /// for each shape and type of up it has a kernel for; where a launch reads through up alone, the
+    /// bits and int8 row of that.
     #[test]
     fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
         architecture in architecture(),
         tokens in 1..=PERSIST_TOKENS,
+        shape in prop::sample::select(SHAPES.as_slice()),
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let ReadShape { copies, dim, rank } = READ_SHAPE;
+        let ReadShape { copies, dim, rank, apart } = shape;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
-        let down = drawn(gpu, GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
-        if !runs_at_once(kernels, down.rows()) {
+        let rows = if injects && !apart { rank + copies } else { rank };
+        let down = drawn_to_size(gpu, GgmlType::Q8_0, rows, width, seed);
+        let apart = apart.then(|| drawn_to_size(gpu, GgmlType::BF16, copies, width, seed ^ 4));
+        if !runs_at_once(kernels, shape, down.rows()) {
             return Ok(());
         }
         let all = values(seed ^ 2, tokens * width, 3.0);
@@ -451,30 +521,56 @@ proptest! {
             .collect::<Vec<_>>();
         let streams = gpu.upload(&all).unwrap();
 
-        for kind in UPS {
-            let up = drawn(gpu, kind, width, rank, seed ^ 1);
-            if kernels.persistent_read(up.kind(), READ_SHAPE, tokens).is_none() {
+        for kind in UPS.into_iter().filter(|&kind| whole_blocks(kind, rank)) {
+            let up = drawn_to_size(gpu, kind, width, rank, seed ^ 1);
+            if kernels.persistent_read(up.kind(), shape, tokens).is_none() {
                 continue;
             }
-            prop_assert!(kernels.reads_persistent(&down, &up, dim, copies, tokens));
-            let (mut projected, mut want, mut want_rows) = (Vec::new(), Vec::new(), Vec::new());
-            for (normed, its) in &parts {
-                let mut rows = int8_rows(gpu, dim, dim);
-                let mixed = kernels
-                    .hyper_read_up(its, &up, normed.floats(), dim, copies, Some(&mut *rows))
-                    .unwrap();
-                projected.extend(bits(its));
-                want.extend(bits(&mixed));
-                want_rows.extend(gpu.download(&rows).unwrap());
-            }
+            let by = Projections { down: &down, up: &up, inject: apart.as_ref() };
+            prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
             let mut got_rows = int8_rows(gpu, tokens * dim, dim);
             let got = kernels
-                .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *got_rows))
+                .hyper_read_persistent(&streams, &weight, by, dim, copies, 1e-6, Some(&mut *got_rows))
                 .unwrap();
-            prop_assert_eq!(bits(&got.projected), projected, "projected before {:?}", kind);
-            prop_assert_eq!(bits(&got.mixed), want, "mixed through {:?}", kind);
-            prop_assert_eq!(gpu.download(&got_rows).unwrap(), want_rows, "int8 row of {:?}", kind);
+            let got_rows = gpu.download(&got_rows).unwrap();
+            let (projected, mixed) = (bits(&got.projected), floats(gpu, &got.mixed));
+            for (t, (normed, its)) in parts.iter().enumerate() {
+                let (from, row) = (t * rows, t * int8_row_bytes(dim));
+                prop_assert_eq!(&projected[from..from + rows], bits(its), "projected before {:?}", kind);
+                let (got_mix, got_row) = (&mixed[t * dim..][..dim], &got_rows[row..][..int8_row_bytes(dim)]);
+                let (want, want_row) =
+                    mixed_through(kernels, (its, rows), &up, normed.floats(), shape);
+                assert_close(got_mix, &want, 1e-5, "mixed through the bottleneck's int8 row");
+                if kernels.reads_up(&up, dim, copies) {
+                    let mut want_row = int8_rows(gpu, dim, dim);
+                    let want = kernels
+                        .hyper_read_up(its, &up, normed.floats(), dim, copies, Some(&mut *want_row))
+                        .unwrap();
+                    let got_bits: Vec<u32> = got_mix.iter().map(|v| v.to_bits()).collect();
+                    prop_assert_eq!(got_bits, bits(&want), "mixed through {:?}", kind);
+                    prop_assert_eq!(got_row, gpu.download(&want_row).unwrap(), "int8 row of {:?}", kind);
+                } else {
+                    let off = got_row[..dim].iter().zip(&want_row[..dim])
+                        .map(|(a, b)| a.cast_signed().abs_diff(b.cast_signed()));
+                    prop_assert!(off.max().unwrap() <= 1, "int8 row of {:?}", kind);
+                }
+                if let Some(inject) = &apart {
+                    let mut want = gpu.zeros(copies).unwrap();
+                    inject.apply(gpu, normed.tokens(), &mut want).unwrap();
+                    let got = floats(gpu, got.injected.as_ref().unwrap());
+                    assert_close(&got[t * copies..][..copies], &floats(gpu, &want), 1e-4, "injections");
+                }
+            }
         }
+    }
+}
+
+/// A read through `down`, which holds the injections too, and `up`.
+fn through<'m>(down: &'m GpuMatrix, up: &'m GpuMatrix) -> Projections<'m> {
+    Projections {
+        down,
+        up,
+        inject: None,
     }
 }
 
@@ -487,16 +583,17 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         let gpu = kernels.gpu;
         let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
         let down = q8(260, 8192, 1);
-        let fits = runs_at_once(kernels, down.rows());
+        let fits = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows());
         let reads = |down: &GpuMatrix, up: &GpuMatrix, dim, copies| {
-            kernels.reads_persistent(down, up, dim, copies, PERSIST_TOKENS)
+            kernels.reads_persistent(through(down, up), dim, copies, PERSIST_TOKENS)
         };
-        let named = |down: &GpuMatrix, up: &GpuMatrix| kernels.general_read([down, up], 2048, 4);
+        let named =
+            |down: &GpuMatrix, up: &GpuMatrix| kernels.general_read(through(down, up), 2048, 4);
         for kind in UPS {
             let up = drawn(gpu, kind, 8192, 256, 2);
             assert_eq!(reads(&down, &up, 2048, 4), fits, "{kind:?}");
             assert_eq!(named(&down, &up).is_none(), fits, "{kind:?}");
-            assert!(!kernels.reads_persistent(&down, &up, 2048, 4, PERSIST_TOKENS + 1));
+            assert!(!kernels.reads_persistent(through(&down, &up), 2048, 4, PERSIST_TOKENS + 1));
         }
         let q5 = |rows, cols| drawn(gpu, GgmlType::Q5_K, rows, cols, 3);
         assert!(!reads(&down, &q5(8192, 256), 2048, 4));
@@ -508,6 +605,21 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         assert!(!reads(&q5(260, 8192), &q8(8192, 256, 2), 2048, 4));
         assert!(!reads(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
         assert!(!reads(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
+        let (down, up) = (q8(320, 10_240, 8), q8(10_240, 320, 9));
+        let fits = runs_at_once(kernels, FLASH_NEXT_APART, down.rows());
+        assert_eq!(reads(&down, &up, 2560, 4), fits);
+        for (kind, rows, takes) in [
+            (GgmlType::BF16, 4, fits),
+            (GgmlType::F16, 4, false),
+            (GgmlType::BF16, 2, false),
+        ] {
+            let by = Projections {
+                inject: Some(&drawn(gpu, kind, rows, 10_240, 10)),
+                ..through(&down, &up)
+            };
+            let read = kernels.reads_persistent(by, 2560, 4, PERSIST_TOKENS);
+            assert_eq!(read, takes, "{rows} injections of {kind:?}");
+        }
     }
 }
 
@@ -522,18 +634,21 @@ fn a_read_short_of_a_block_gives_up_waiting() {
             continue;
         }
         let kernels = Kernels::new(gpu).unwrap();
-        let ReadShape { copies, dim, rank } = READ_SHAPE;
+        let shape = ROUTE_SHAPE.read;
+        let ReadShape {
+            copies, dim, rank, ..
+        } = shape;
         let (width, rows) = (copies * dim, rank + copies);
         let matrices = [(rows, width), (width, rank)]
             .map(|(rows, cols)| drawn(gpu, GgmlType::Q8_0, rows, cols, 1));
         let weights = matrices.each_ref().map(GpuMatrix::bytes);
         let [streams, norm] = [2, 3].map(|seed| gpu.upload(&values(seed, width, 1.5)).unwrap());
         let [down, up] = &matrices;
-        let persistent = || kernels.reads_persistent(down, up, dim, copies, 1);
-        let fits = runs_at_once(&kernels, rows);
+        let persistent = || kernels.reads_persistent(through(down, up), dim, copies, 1);
+        let fits = runs_at_once(&kernels, shape, rows);
         if fits {
             kernels
-                .hyper_read_persistent(&streams, &norm, [down, up], dim, copies, 1e-6, None)
+                .hyper_read_persistent(&streams, &norm, through(down, up), dim, copies, 1e-6, None)
                 .unwrap();
         }
         kernels.check_reads().unwrap();
@@ -541,11 +656,11 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         let [mut projected, mut mixed, mut sums] =
             [rows, dim, copies * NORM_WARPS].map(|len| gpu.zeros(len).unwrap());
         let mut x_row = int8_rows(gpu, width, width);
-        let blocks = persistent_blocks(rows, dim, copies);
+        let blocks = shape.blocks(rows);
         let (sizes, eps, count, null) = ([rows, blocks].map(int), 1e-6_f32, int(1), 0_u64);
         let mut launch = gpu.launcher(
             kernels
-                .persistent_read(matrices[1].kind(), READ_SHAPE, 1)
+                .persistent_read(matrices[1].kind(), shape, 1)
                 .unwrap(),
         );
         launch
@@ -553,7 +668,9 @@ fn a_read_short_of_a_block_gives_up_waiting() {
             .arg(&*norm)
             .arg(&weights[0])
             .arg(&weights[1]);
-        launch.arg(&mut *projected).arg(&mut *mixed).arg(&null);
+        launch.arg(&null);
+        launch.arg(&mut *projected).arg(&mut *mixed);
+        launch.arg(&null).arg(&null);
         launch
             .arg(&mut *x_row)
             .arg(&mut *sums)
@@ -561,7 +678,7 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         launch.arg(&sizes[0]).arg(&sizes[1]).arg(&eps).arg(&count);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(blocks - 1).unwrap(), 1, 1),
-            block_dim: (u32::try_from(PERSIST_THREADS).unwrap(), 1, 1),
+            block_dim: (shape.threads(), 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: the arguments are those of the read for a token, its outputs the test's own.
@@ -573,16 +690,14 @@ fn a_read_short_of_a_block_gives_up_waiting() {
     }
 }
 
-/// Whether `kernels`' GPU runs at once every block that the persistent and routed reads through
-/// `down_rows` rows wait for at their barriers.
-fn runs_at_once(kernels: &Kernels, down_rows: usize) -> bool {
-    let ReadShape { copies, dim, .. } = READ_SHAPE;
-    let blocks = persistent_blocks(down_rows, dim, copies);
-    let reads = kernels.reads.iter().map(|(_, reads)| reads);
+/// Whether `kernels`' GPU runs at once every block that the persistent and routed reads of `shape`
+/// through `down_rows` rows wait for at their barriers.
+fn runs_at_once(kernels: &Kernels, shape: ReadShape, down_rows: usize) -> bool {
+    let reads = kernels.reads.iter().filter(|(read, ..)| *read == shape);
     reads
-        .flat_map(|reads| [reads.one.as_ref(), Some(&reads.few), reads.routed.as_ref()])
+        .flat_map(|(.., reads)| [reads.one.as_ref(), Some(&reads.few), reads.routed.as_ref()])
         .flatten()
-        .all(|function| blocks <= kernels.resident(function) as usize)
+        .all(|function| shape.blocks(down_rows) <= kernels.resident(function, shape))
 }
 
 /// An f32 GPU matrix of `rows` rows of `values`, as a router loads.
@@ -607,7 +722,7 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let RouteShape { read: ReadShape { copies, dim, rank }, experts, used } = ROUTE_SHAPE;
+        let RouteShape { read: ReadShape { copies, dim, rank, .. }, experts, used } = ROUTE_SHAPE;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(gpu, GgmlType::Q8_0, rank + copies, width, seed);
@@ -622,7 +737,7 @@ proptest! {
         }
         let router = f32_matrix(gpu, &router, experts);
         let bias = gpu.upload(&bias).unwrap();
-        if !runs_at_once(kernels, down.rows()) {
+        if !runs_at_once(kernels, ROUTE_SHAPE.read, down.rows()) {
             return Ok(());
         }
         for kind in UPS {
@@ -630,10 +745,10 @@ proptest! {
             if kernels.routed_read(up.kind(), ROUTE_SHAPE).is_none() {
                 continue;
             }
-            prop_assert!(kernels.routes_in_read(&down, &up, &router, dim, copies, used));
+            prop_assert!(kernels.routes_in_read(through(&down, &up), &router, dim, copies, used));
             let mut want_rows = int8_rows(gpu, dim, dim);
             let want = kernels
-                .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *want_rows))
+                .hyper_read_persistent(&streams, &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows))
                 .unwrap();
             let mut logits = gpu.zeros(experts).unwrap();
             router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();
@@ -641,7 +756,7 @@ proptest! {
 
             let mut got_rows = int8_rows(gpu, dim, dim);
             let got = kernels
-                .hyper_read_routed(&streams, &weight, [&down, &up], &router, &bias, used, 1e-6, Some(&mut *got_rows))
+                .hyper_read_routed(&streams, &weight, through(&down, &up), &router, &bias, used, 1e-6, Some(&mut *got_rows))
                 .unwrap();
             let Route { ids: got_ids, weights: got_weights } = &got.route;
             prop_assert_eq!(bits(&got.read.projected), bits(&want.projected), "projected before {:?}", kind);
@@ -663,20 +778,27 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
         let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
         let router = f32_matrix(gpu, &values(3, 256 * 2048, 0.05), 256);
-        let fits = runs_at_once(kernels, down.rows())
+        let fits = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows())
             && kernels.routed_read(up.kind(), ROUTE_SHAPE).is_some();
         assert_eq!(
-            kernels.routes_in_read(&down, &up, &router, 2048, 4, 8),
+            kernels.routes_in_read(through(&down, &up), &router, 2048, 4, 8),
             fits
         );
-        assert_eq!(kernels.reads_persistent(&down, &up, 2048, 4, 1), fits);
-        assert!(kernels.general_route([&down, &up], &router, 4, 8).is_none());
-        assert!(!kernels.routes_in_read(&down, &up, &router, 2048, 4, 6));
+        assert_eq!(
+            kernels.reads_persistent(through(&down, &up), 2048, 4, 1),
+            fits
+        );
+        assert!(
+            kernels
+                .general_route(through(&down, &up), &router, 4, 8)
+                .is_none()
+        );
+        assert!(!kernels.routes_in_read(through(&down, &up), &router, 2048, 4, 6));
         let fewer = f32_matrix(gpu, &values(4, 128 * 2048, 0.05), 128);
-        assert!(!kernels.routes_in_read(&down, &up, &fewer, 2048, 4, 8));
-        assert!(!kernels.routes_in_read(&down, &up, &q8(256, 2048, 5), 2048, 4, 8));
+        assert!(!kernels.routes_in_read(through(&down, &up), &fewer, 2048, 4, 8));
+        assert!(!kernels.routes_in_read(through(&down, &up), &q8(256, 2048, 5), 2048, 4, 8));
         let q5_up = drawn(gpu, GgmlType::Q5_K, 8192, 256, 6);
-        assert!(!kernels.routes_in_read(&down, &q5_up, &router, 2048, 4, 8));
+        assert!(!kernels.routes_in_read(through(&down, &q5_up), &router, 2048, 4, 8));
     }
 }
 

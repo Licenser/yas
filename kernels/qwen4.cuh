@@ -135,10 +135,12 @@ HYPER_READ_UP(q5_k, Q5KLevels)
 HYPER_READ_UP(q6_k, Q6KLevels)
 HYPER_READ_UP(q8_0, Q8_0Levels)
 
-// Warps of a block of `hyper_read_persistent` that work, its threads with the warp that waits at the grid's barriers,
-// and the widest streams and bottleneck it takes.
-constexpr int PERSIST_WARPS = 16, PERSIST_THREADS = 32 * PERSIST_WARPS + 32, PERSIST_WAITER = 32 * PERSIST_WARPS;
-constexpr int PERSIST_WIDTH = 8192, PERSIST_RANK = 32 * PERSIST_WARPS;
+// Warps of a block of `hyper_read_persistent` that work, each copy's rows of 32 columns at 64 columns of the bottleneck
+// a lane, and its threads with the warp that waits at the grid's barriers.
+__host__ __device__ constexpr int persist_warps(int copies, int rank) { return copies * (rank / 64); }
+__host__ __device__ constexpr int persist_threads(int copies, int rank) {
+    return 32 * persist_warps(copies, rank) + 32;
+}
 // Columns of the streams a warp's step of the down projection takes, 64 a lane, as `single_product` steps.
 constexpr int DOWN_STEP = 2048;
 // Most tokens a launch of the persistent read's few-token kernels takes.
@@ -146,23 +148,25 @@ constexpr int PERSIST_TOKENS = 8;
 
 // Warp t of block 8c + w, for each stream c of each token t: the sum of squares warp w of `norm_rows` adds, into
 // `sums[8 (copies t + c) + w]`.
-__device__ __forceinline__ void persist_norm_sums(const float* __restrict__ streams, float* sums, int dim, int copies,
+template <int DIM>
+__device__ __forceinline__ void persist_norm_sums(const float* __restrict__ streams, float* sums, int copies,
                                                   int tokens) {
+    constexpr int LOADS = (DIM + 32 * NORM_WARPS - 1) / (32 * NORM_WARPS);
     const int b = blockIdx.x, t = threadIdx.x / 32, lane = threadIdx.x % 32, at = 32 * (b % NORM_WARPS) + lane;
     if (t >= tokens || b >= NORM_WARPS * copies) {
         return;
     }
-    const float* from = streams + static_cast<size_t>(t * copies + b / NORM_WARPS) * dim;
-    float values[NORM_LOADS];
+    const float* from = streams + static_cast<size_t>(t * copies + b / NORM_WARPS) * DIM;
+    float values[LOADS];
 #pragma unroll
-    for (int k = 0; k < NORM_LOADS; ++k) {
+    for (int k = 0; k < LOADS; ++k) {
         const int j = at + k * 32 * NORM_WARPS;
-        values[k] = j < dim ? from[j] : 0.0f;
+        values[k] = j < DIM ? from[j] : 0.0f;
     }
     float squares = 0.0f;
 #pragma unroll
-    for (int k = 0; k < NORM_LOADS; ++k) {
-        if (at + k * 32 * NORM_WARPS < dim) {
+    for (int k = 0; k < LOADS; ++k) {
+        if (at + k * 32 * NORM_WARPS < DIM) {
             squares += values[k] * values[k];
         }
     }
@@ -174,21 +178,23 @@ __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ stre
 
 // The block's rows of the down projection, a warp's step of DOWN_STEP columns each, as `single_product` sums them: the
 // int8 row `x_row` staged in shared memory, the rows' weights loading behind it, and each row's steps summed in order.
+template <int WARPS, int WIDTH>
 __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down, const uint8_t* x_row, float* projected,
-                                             int width, int down_rows) {
-    __shared__ int4 staged[PERSIST_WIDTH / 16];
-    __shared__ __align__(16) float x_scales[PERSIST_WIDTH / 32];
-    __shared__ float4 steps_of[PERSIST_WARPS][32];
-    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, steps = width / DOWN_STEP;
-    const int row = PERSIST_WARPS / steps * b + warp / steps, step = warp % steps;
-    const int col = 64 * lane + DOWN_STEP * step, chunks = width / 16 + width / 128;
-    const bool works = warp < PERSIST_WARPS && row < down_rows;
+                                             int down_rows) {
+    __shared__ int4 staged[WIDTH / 16];
+    __shared__ __align__(16) float x_scales[WIDTH / 32];
+    __shared__ float4 steps_of[WARPS][32];
+    constexpr int steps = WIDTH / DOWN_STEP, chunks = WIDTH / 16 + WIDTH / 128;
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = WARPS / steps * b + warp / steps, step = warp % steps;
+    const int col = 64 * lane + DOWN_STEP * step;
+    const bool works = warp < WARPS && row < down_rows;
     // Each block starts at its own chunk of the row, spreading the blocks' first reads over the L2.
     int4 got[2];
     int at[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int slot = threadIdx.x + i * 32 * PERSIST_WARPS;
+        const int slot = threadIdx.x + i * 32 * WARPS;
         at[i] = slot < chunks ? (slot + 37 * b) % chunks : -1;
         if (at[i] >= 0) {
             got[i] = __ldcg(reinterpret_cast<const int4*>(x_row) + at[i]);
@@ -196,12 +202,12 @@ __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down,
     }
     Q8_0Levels::Words w;
     if (works) {
-        Q8_0Levels::load(down + static_cast<size_t>(row) * (width / 32), col, w);
+        Q8_0Levels::load(down + static_cast<size_t>(row) * (WIDTH / 32), col, w);
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        if (at[i] >= width / 16) {
-            reinterpret_cast<int4*>(x_scales)[at[i] - width / 16] = got[i];
+        if (at[i] >= WIDTH / 16) {
+            reinterpret_cast<int4*>(x_scales)[at[i] - WIDTH / 16] = got[i];
         } else if (at[i] >= 0) {
             staged[at[i] ^ ((at[i] >> 3) & 3)] = got[i];
         }
@@ -238,23 +244,67 @@ __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down,
     }
 }
 
+// How a block's warps share the rows of `up` for 32 columns of each of `COPIES` copies, 64 columns of `RANK` a lane: a
+// row's steps in neighbouring lanes where a warp holds whole rows, else a step a warp with a row a lane.
+template <int COPIES, int RANK>
+struct UpRows {
+    static constexpr int STEPS = RANK / 64, WARPS = persist_warps(COPIES, RANK);
+    static constexpr bool WHOLE = (STEPS & (STEPS - 1)) == 0;
+    // Sums a block keeps for its gates, 32 of each: a gate's whole, or each of its steps.
+    static constexpr int SUMS = WHOLE ? COPIES : WARPS;
+
+    // The row of its copies' columns, 32 a copy, that the thread works on, and its first column.
+    __device__ static int row(int warp, int lane) {
+        return WHOLE ? warp * (32 / STEPS) + lane / STEPS : warp / STEPS * 32 + lane;
+    }
+    __device__ static int col(int warp, int lane) { return 64 * (WHOLE ? lane % STEPS : warp % STEPS); }
+
+    // Keeps `sum`, the thread's step of its row, for `gate`.
+    __device__ static void keep(float (&sums)[SUMS][32], int warp, int lane, float sum) {
+        if constexpr (WHOLE) {
+            sum = row_sum(sum, STEPS);
+            if (lane % STEPS == 0) {
+                const int at = row(warp, lane);
+                sums[at / 32][at % 32] = sum;
+            }
+        } else {
+            sums[warp][lane] = sum;
+        }
+    }
+
+    // The gate of column `lane` of `copy`, before its sigmoid.
+    __device__ static float gate(const float (&sums)[SUMS][32], int copy, int lane) {
+        if constexpr (WHOLE) {
+            return sums[copy][lane];
+        } else {
+            float sum = 0.0f;
+#pragma unroll
+            for (int step = 0; step < STEPS; ++step) {
+                sum += sums[copy * STEPS + step][lane];
+            }
+            return sum;
+        }
+    }
+};
+
 // The mix of columns 32 * blockIdx.x on, as `hyper_read_up` gives it: hyper_low's int8 row of `projected`, each copy's
-// gates of the columns through `up`, rank / 64 lanes a row, and the mean of the gated `normed` streams.
-template <typename Up>
+// gates of the columns through `up`, and the mean of the gated `normed` streams.
+template <typename Up, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void persist_mix(const float* projected, const typename Up::Block* __restrict__ up,
-                                            const float (&normed)[MOST_COPIES][32], float* __restrict__ mixed,
-                                            uint8_t* __restrict__ rows, int dim, int copies, int rank) {
-    __shared__ __align__(16) uint8_t low[int8_row_bytes(PERSIST_RANK)];
-    __shared__ float gates[MOST_COPIES * 32];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, lanes = rank / 64, first = 32 * blockIdx.x;
-    const int at = warp * (32 / lanes) + lane / lanes, copy = at / 32, col = 64 * (lane % lanes);
-    const bool works = warp < PERSIST_WARPS && copy < copies;
+                                            const float (&normed)[COPIES][32], float* __restrict__ mixed,
+                                            uint8_t* __restrict__ rows) {
+    using Rows = UpRows<COPIES, RANK>;
+    __shared__ __align__(16) uint8_t low[int8_row_bytes(RANK)];
+    __shared__ float sums[Rows::SUMS][32];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first = 32 * blockIdx.x;
+    const int at = Rows::row(warp, lane), copy = at / 32, col = Rows::col(warp, lane);
+    const bool works = warp < Rows::WARPS;
     typename Up::Words w;
     if (works) {
-        Up::load(up + static_cast<size_t>(copy * dim + first + at % 32) * (rank / Up::VALUES), col, w);
+        Up::load(up + static_cast<size_t>(copy * DIM + first + at % 32) * (RANK / Up::VALUES), col, w);
     }
-    if (warp < rank / 32) {
-        round_group(silu(__ldcg(projected + 32 * warp + lane) / copies), low, rank, warp, lane);
+    if (warp < RANK / 32) {
+        round_group(silu(__ldcg(projected + 32 * warp + lane) / COPIES), low, RANK, warp, lane);
     }
     __syncthreads();
     if (works) {
@@ -262,27 +312,22 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
         float d[64 / Up::SCALE], m[64 / Up::SCALE];
         token_levels(low, nullptr, false, col, levels);
         Up::unpack(w, col, q, d, m);
-        const float* scales = reinterpret_cast<const float*>(low + rank);
+        const float* scales = reinterpret_cast<const float*>(low + RANK);
         float sum = 0.0f;
-        add_decoded<Up>(q, d, m, levels, col, scales, scales + rank / 32, sum);
-        sum = row_sum(sum, lanes);
-        if (lane % lanes == 0) {
-            gates[at] = sum;
-        }
+        add_decoded<Up>(q, d, m, levels, col, scales, scales + RANK / 32, sum);
+        Rows::keep(sums, warp, lane, sum);
     }
     __syncthreads();
     if (warp == 0) {
         float total = 0.0f;
 #pragma unroll
-        for (int c = 0; c < MOST_COPIES; ++c) {
-            if (c < copies) {
-                total += normed[c][lane] * sigmoid(gates[32 * c + lane]);
-            }
+        for (int c = 0; c < COPIES; ++c) {
+            total += normed[c][lane] * sigmoid(Rows::gate(sums, c, lane));
         }
-        const float value = total / copies;
+        const float value = total / COPIES;
         mixed[first + lane] = value;
         if (rows != nullptr) {
-            round_group(value, rows, dim, blockIdx.x, lane);
+            round_group(value, rows, DIM, blockIdx.x, lane);
         }
     }
 }
@@ -292,16 +337,18 @@ constexpr int PERSIST_PAIR = 2;
 
 // The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of `x_row`,
 // PERSIST_PAIR at a time, into its row of `projected`: the rows' weights load once and stay in registers.
+template <int WARPS, int WIDTH>
 __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ down, const uint8_t* x_row,
-                                                 float* projected, int width, int down_rows, int tokens) {
-    __shared__ int4 staged[PERSIST_PAIR][PERSIST_WIDTH / 16];
-    __shared__ __align__(16) float x_scales[PERSIST_PAIR][PERSIST_WIDTH / 32];
-    __shared__ float2 scaled_of[PERSIST_PAIR][PERSIST_WARPS][32];
-    __shared__ float2 d_of[PERSIST_WARPS][32];
-    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, steps = width / DOWN_STEP;
-    const int row = PERSIST_WARPS / steps * b + warp / steps, step = warp % steps;
-    const int col = 64 * lane + DOWN_STEP * step, chunks = width / 16 + width / 128;
-    const bool works = warp < PERSIST_WARPS && row < down_rows;
+                                                 float* projected, int down_rows, int tokens) {
+    __shared__ int4 staged[PERSIST_PAIR][WIDTH / 16];
+    __shared__ __align__(16) float x_scales[PERSIST_PAIR][WIDTH / 32];
+    __shared__ float2 scaled_of[PERSIST_PAIR][WARPS][32];
+    __shared__ float2 d_of[WARPS][32];
+    constexpr int steps = WIDTH / DOWN_STEP, chunks = WIDTH / 16 + WIDTH / 128;
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = WARPS / steps * b + warp / steps, step = warp % steps;
+    const int col = 64 * lane + DOWN_STEP * step;
+    const bool works = warp < WARPS && row < down_rows;
     Q8_0Levels::Words w;
     for (int first = 0; first < tokens; first += PERSIST_PAIR) {
         const int count = min(PERSIST_PAIR, tokens - first);
@@ -310,12 +357,12 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
         int at[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int slot = threadIdx.x + i * 32 * PERSIST_WARPS;
+            const int slot = threadIdx.x + i * 32 * WARPS;
             at[i] = slot < chunks ? (slot + 37 * b) % chunks : -1;
         }
 #pragma unroll
         for (int p = 0; p < PERSIST_PAIR; ++p) {
-            const uint8_t* token_row = x_row + (first + p) * int8_row_bytes(width);
+            const uint8_t* token_row = x_row + (first + p) * int8_row_bytes(WIDTH);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 if (p < count && at[i] >= 0) {
@@ -324,7 +371,7 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
             }
         }
         if (works && first == 0) {
-            Q8_0Levels::load(down + static_cast<size_t>(row) * (width / 32), col, w);
+            Q8_0Levels::load(down + static_cast<size_t>(row) * (WIDTH / 32), col, w);
         }
         // The tokens before's steps are summed before these tokens' staging overwrites their inputs.
         if (first > 0) {
@@ -334,8 +381,8 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
         for (int p = 0; p < PERSIST_PAIR; ++p) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                if (p < count && at[i] >= width / 16) {
-                    reinterpret_cast<int4*>(x_scales[p])[at[i] - width / 16] = got[p][i];
+                if (p < count && at[i] >= WIDTH / 16) {
+                    reinterpret_cast<int4*>(x_scales[p])[at[i] - WIDTH / 16] = got[p][i];
                 } else if (p < count && at[i] >= 0) {
                     staged[p][at[i] ^ ((at[i] >> 3) & 3)] = got[p][i];
                 }
@@ -385,27 +432,29 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
 
 // The mix of columns 32 * blockIdx.x on, as `persist_mix` gives it, for each of `tokens` tokens, PERSIST_PAIR at a
 // time: its row of `projected`, `stride` floats a token, and its `normed` streams; the rows of `up` load once.
-template <typename Up, int MOST>
+template <typename Up, int COPIES, int DIM, int RANK, int MOST>
 __device__ __forceinline__ void persist_mix_few(const float* projected, const typename Up::Block* __restrict__ up,
-                                                const float (&normed)[MOST][MOST_COPIES][32],
-                                                float* __restrict__ mixed, uint8_t* __restrict__ rows, int dim,
-                                                int copies, int rank, int stride, int tokens) {
-    __shared__ __align__(16) uint8_t low[PERSIST_PAIR][int8_row_bytes(PERSIST_RANK)];
-    __shared__ float gates[PERSIST_PAIR][MOST_COPIES * 32];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, lanes = rank / 64, first_col = 32 * blockIdx.x;
-    const int at = warp * (32 / lanes) + lane / lanes, copy = at / 32, col = 64 * (lane % lanes);
-    const bool works = warp < PERSIST_WARPS && copy < copies;
+                                                const float (&normed)[MOST][COPIES][32],
+                                                float* __restrict__ mixed, uint8_t* __restrict__ rows, int stride,
+                                                int tokens) {
+    using Rows = UpRows<COPIES, RANK>;
+    constexpr int GROUPS = RANK / 32;
+    __shared__ __align__(16) uint8_t low[PERSIST_PAIR][int8_row_bytes(RANK)];
+    __shared__ float sums[PERSIST_PAIR][Rows::SUMS][32];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first_col = 32 * blockIdx.x;
+    const int at = Rows::row(warp, lane), copy = at / 32, col = Rows::col(warp, lane);
+    const bool works = warp < Rows::WARPS;
     typename Up::Words w;
     if (works) {
-        Up::load(up + static_cast<size_t>(copy * dim + first_col + at % 32) * (rank / Up::VALUES), col, w);
+        Up::load(up + static_cast<size_t>(copy * DIM + first_col + at % 32) * (RANK / Up::VALUES), col, w);
     }
     for (int first = 0; first < tokens; first += PERSIST_PAIR) {
         const int count = min(PERSIST_PAIR, tokens - first);
-        // Warp g rounds group g % (rank / 32) of token g / (rank / 32).
-        for (int g = warp; warp < PERSIST_WARPS && g < count * (rank / 32); g += PERSIST_WARPS) {
-            const int p = g / (rank / 32), group = g % (rank / 32);
+        // Warp g rounds group g % GROUPS of token g / GROUPS.
+        for (int g = warp; works && g < count * GROUPS; g += Rows::WARPS) {
+            const int p = g / GROUPS, group = g % GROUPS;
             const float* row = projected + static_cast<size_t>(first + p) * stride;
-            round_group(silu(__ldcg(row + 32 * group + lane) / copies), low[p], rank, group, lane);
+            round_group(silu(__ldcg(row + 32 * group + lane) / COPIES), low[p], RANK, group, lane);
         }
         __syncthreads();
         if (works) {
@@ -417,13 +466,10 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
                 if (p < count) {
                     int levels[16];
                     token_levels(low[p], nullptr, false, col, levels);
-                    const float* scales = reinterpret_cast<const float*>(low[p] + rank);
+                    const float* scales = reinterpret_cast<const float*>(low[p] + RANK);
                     float sum = 0.0f;
-                    add_decoded<Up>(q, d, m, levels, col, scales, scales + rank / 32, sum);
-                    sum = row_sum(sum, lanes);
-                    if (lane % lanes == 0) {
-                        gates[p][at] = sum;
-                    }
+                    add_decoded<Up>(q, d, m, levels, col, scales, scales + RANK / 32, sum);
+                    Rows::keep(sums[p], warp, lane, sum);
                 }
             }
         }
@@ -432,15 +478,13 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
             const int t = first + warp;
             float total = 0.0f;
 #pragma unroll
-            for (int c = 0; c < MOST_COPIES; ++c) {
-                if (c < copies) {
-                    total += normed[t][c][lane] * sigmoid(gates[warp][32 * c + lane]);
-                }
+            for (int c = 0; c < COPIES; ++c) {
+                total += normed[t][c][lane] * sigmoid(Rows::gate(sums[warp], c, lane));
             }
-            const float value = total / copies;
-            mixed[static_cast<size_t>(t) * dim + first_col + lane] = value;
+            const float value = total / COPIES;
+            mixed[static_cast<size_t>(t) * DIM + first_col + lane] = value;
             if (rows != nullptr) {
-                round_group(value, rows + t * int8_row_bytes(dim), dim, blockIdx.x, lane);
+                round_group(value, rows + t * int8_row_bytes(DIM), DIM, blockIdx.x, lane);
             }
         }
     }
@@ -453,23 +497,25 @@ __device__ __forceinline__ constexpr size_t quads_of(int rows) {
 }
 
 // Each of `tokens` tokens' hyper read through a q8_0 `down` and `up` in one launch, the bits of norm_rows, the
-// single-token product and hyper_read_up; spare blocks warm the L2. Returns the sense of its grid barriers.
-template <typename Up, int COPIES, int DIM, int RANK, int MOST>
+// single-token product and hyper_read_up; spare blocks warm the L2. With APART each token's injections, its products
+// with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then also holds DIM / 32 floats an injection
+// behind the norms' sums. Returns the sense of its grid barriers.
+template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restrict__ streams,
                                                           const float* __restrict__ weight,
                                                           const BlockQ8_0* __restrict__ down,
-                                                          const typename Up::Block* __restrict__ up, float* projected,
+                                                          const typename Up::Block* __restrict__ up,
+                                                          const uint16_t* __restrict__ inject, float* projected,
                                                           float* __restrict__ mixed, uint8_t* __restrict__ rows,
-                                                          uint8_t* x_row, float* sums, unsigned* arrived,
-                                                          int down_rows, int blocks, float eps, int tokens) {
-    constexpr int WIDTH = COPIES * DIM;
-    static_assert(WIDTH % DOWN_STEP == 0 && WIDTH <= PERSIST_WIDTH && PERSIST_WARPS % (WIDTH / DOWN_STEP) == 0,
+                                                          float* __restrict__ injected, uint8_t* x_row, float* sums,
+                                                          unsigned* arrived, int down_rows, int blocks, float eps,
+                                                          int tokens) {
+    constexpr int WIDTH = COPIES * DIM, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS, PARTS = DIM / 32;
+    static_assert(WIDTH % DOWN_STEP == 0 && WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
-    static_assert(DIM % 32 == 0 && DIM <= NORM_LOADS * 32 * NORM_WARPS, "streams norm_rows's blocks sum");
-    static_assert(COPIES <= MOST_COPIES, "copies a block's mix holds");
-    static_assert(RANK % 128 == 0 && ((RANK / 64) & (RANK / 64 - 1)) == 0 && RANK <= PERSIST_RANK &&
-                      COPIES * (RANK / 64) <= PERSIST_WARPS,
-                  "a bottleneck whose rows of up a block's warps hold");
+    static_assert(WIDTH / 16 + WIDTH / 128 <= 2 * WAITER, "a token's int8 row staged in two loads a thread");
+    static_assert(DIM % 32 == 0 && COPIES <= MOST_COPIES && COPIES <= WARPS, "a warp a copy's 32 columns");
+    static_assert(RANK % 64 == 0 && RANK / 32 <= WARPS, "a warp a group of the bottleneck, 64 of it a lane");
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
@@ -477,12 +523,14 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
         warm_l2(weights, quads, blocks, arrived + 1);
         return 0;
     }
-    static_assert(MOST <= PERSIST_TOKENS && MOST <= PERSIST_WARPS, "tokens whose sums a block's warps add");
-    __shared__ float normed[MOST][MOST_COPIES][32];
-    unsigned sense = threadIdx.x == PERSIST_WAITER ? barrier_sense(arrived) : 0u;
-    const bool own = warp < COPIES && b < DIM / 32;
+    static_assert(MOST <= PERSIST_TOKENS && MOST <= WARPS, "tokens whose sums a block's warps add");
+    __shared__ float normed[MOST][COPIES][32];
+    unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
+    const bool own = warp < COPIES && b < PARTS;
     tokens = MOST == 1 ? 1 : tokens;
     float values[MOST] = {}, scale = 0.0f;
+    // Warp r's injection weights of the block's columns of each copy.
+    float into[COPIES] = {};
     if (own) {
         scale = weight[warp * DIM + 32 * b + lane];
 #pragma unroll
@@ -491,9 +539,16 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
                 values[t] = streams[t * WIDTH + warp * DIM + 32 * b + lane];
             }
         }
+        if constexpr (APART) {
+#pragma unroll
+            for (int c = 0; c < COPIES; ++c) {
+                into[c] = from_bf16(inject[warp * WIDTH + c * DIM + 32 * b + lane]);
+            }
+        }
     }
-    persist_norm_sums(streams, sums, DIM, COPIES, tokens);
-    grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
+    persist_norm_sums<DIM>(streams, sums, COPIES, tokens);
+    float* parts = sums + NORM_WARPS * COPIES * tokens;
+    grid_barrier(arrived, sense, blocks, WAITER);
     if (own) {
 #pragma unroll
         for (int t = 0; t < MOST; ++t) {
@@ -503,41 +558,78 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
                 const float factor = rsqrtf(warp_sum(part) / DIM + eps);
                 const float normed_value = values[t] * factor * scale;
                 normed[t][warp][lane] = normed_value;
-                round_group(normed_value, x_row + t * int8_row_bytes(WIDTH), WIDTH, warp * (DIM / 32) + b, lane);
+                round_group(normed_value, x_row + t * int8_row_bytes(WIDTH), WIDTH, warp * PARTS + b, lane);
             }
         }
     }
-    grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
-    if constexpr (MOST == 1) {
-        persist_down(down, x_row, projected, WIDTH, down_rows);
-    } else {
-        persist_down_few(down, x_row, projected, WIDTH, down_rows, tokens);
+    if constexpr (APART) {
+        __syncthreads();
+        if (own) {
+#pragma unroll
+            for (int t = 0; t < MOST; ++t) {
+                if (t < tokens) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < COPIES; ++c) {
+                        sum = fmaf(into[c], normed[t][c][lane], sum);
+                    }
+                    sum = warp_sum(sum);
+                    if (lane == 0) {
+                        parts[(t * COPIES + warp) * PARTS + b] = sum;
+                    }
+                }
+            }
+        }
     }
-    grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
-    if (b < DIM / 32) {
+    grid_barrier(arrived, sense, blocks, WAITER);
+    if constexpr (MOST == 1) {
+        persist_down<WARPS, WIDTH>(down, x_row, projected, down_rows);
+    } else {
+        persist_down_few<WARPS, WIDTH>(down, x_row, projected, down_rows, tokens);
+    }
+    // The waiting warp of a block an injection joins its parts.
+    if (APART && warp == WARPS && b < tokens * COPIES) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int part = lane; part < PARTS; part += 32) {
+            sum += __ldcg(parts + b * PARTS + part);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            injected[b] = sum;
+        }
+    }
+    grid_barrier(arrived, sense, blocks, WAITER);
+    if (b < PARTS) {
         if constexpr (MOST == 1) {
-            persist_mix<Up>(projected, up, normed[0], mixed, rows, DIM, COPIES, RANK);
+            persist_mix<Up, COPIES, DIM, RANK>(projected, up, normed[0], mixed, rows);
         } else {
-            persist_mix_few<Up, MOST>(projected, up, normed, mixed, rows, DIM, COPIES, RANK, down_rows, tokens);
+            persist_mix_few<Up, COPIES, DIM, RANK, MOST>(projected, up, normed, mixed, rows, down_rows, tokens);
         }
     }
     return sense;
 }
 
-#define HYPER_READ_PERSISTENT(name, Up, copies, dim, rank, most, suffix)                                               \
-    extern "C" __global__ void __launch_bounds__(PERSIST_THREADS, 1)                                                   \
+#define HYPER_READ_PERSISTENT(name, Up, copies, dim, rank, apart, most, suffix)                                        \
+    extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
         hyper_read_persistent_##name##_##copies##_##dim##_##rank##suffix(                                              \
             const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
-            const Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows, \
-            uint8_t* x_row, float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens) {        \
-        hyper_read_persistent<Up, copies, dim, rank, most>(streams, weight, down, up, projected, mixed, rows, x_row,   \
-                                                           sums, arrived, down_rows, blocks, eps, tokens);             \
+            const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
+            float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
+            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens) {                        \
+        hyper_read_persistent<Up, copies, dim, rank, apart, most>(streams, weight, down, up, inject, projected, mixed, \
+                                                                  rows, injected, x_row, sums, arrived, down_rows,     \
+                                                                  blocks, eps, tokens);                                \
     }
 
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
-HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+
+// Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.
 constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;
@@ -555,9 +647,9 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
                                                   const float* __restrict__ router,
                                                   const float* __restrict__ bias, float* logits, unsigned* ids,
                                                   float* weights, int down_rows, int blocks, float eps) {
-    constexpr int ROUTERS = EXPERTS / ROUTE_ROWS;
+    constexpr int ROUTERS = EXPERTS / ROUTE_ROWS, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS;
     static_assert(EXPERTS % ROUTE_ROWS == 0 && ROUTERS <= DIM / 32, "the router's rows in the mixing blocks");
-    static_assert(EXPERTS <= ROUTE_THREADS && ROUTE_THREADS <= 32 * PERSIST_WARPS && USED <= 32,
+    static_assert(EXPERTS <= ROUTE_THREADS && ROUTE_THREADS <= WAITER && USED <= 32,
                   "a thread an expert, a lane a pick");
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     // The spare blocks warm the router after the read's weights; the read then finds no spare block.
@@ -569,8 +661,9 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
         warm_l2(regions, quads, blocks, arrived + 1);
         return;
     }
-    unsigned sense = hyper_read_persistent<Up, COPIES, DIM, RANK, 1>(
-        streams, weight, down, up, projected, mixed, rows, x_row, sums, arrived, down_rows, blocks, eps, 1);
+    unsigned sense = hyper_read_persistent<Up, COPIES, DIM, RANK, false, 1>(
+        streams, weight, down, up, nullptr, projected, mixed, rows, nullptr, x_row, sums, arrived, down_rows, blocks,
+        eps, 1);
     if (b >= ROUTERS) {
         return;
     }
@@ -584,10 +677,10 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
             w[k] = row[lane + 32 * k];
         }
     }
-    grid_barrier(arrived, sense, ROUTERS, PERSIST_WAITER);
+    grid_barrier(arrived, sense, ROUTERS, WAITER);
     // The mix, staged once a block, each block starting at its own place to spread the loads over the L2.
     __shared__ __align__(16) float x[DIM];
-    for (int i = threadIdx.x; i < DIM / 4; i += PERSIST_THREADS) {
+    for (int i = threadIdx.x; i < DIM / 4; i += WAITER + 32) {
         const int at = (i + 37 * b) % (DIM / 4);
         reinterpret_cast<float4*>(x)[at] = __ldcg(reinterpret_cast<const float4*>(mixed) + at);
     }
@@ -607,7 +700,7 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     // The block's logits, then its ticket: the last block sees every block's logits and resets the count.
     __shared__ bool last;
     __syncthreads();
-    if (threadIdx.x == PERSIST_WAITER) {
+    if (threadIdx.x == WAITER) {
         unsigned before;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(before) : "l"(arrived + 2) : "memory");
         last = before == ROUTERS - 1;
@@ -623,7 +716,7 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
 }
 
 #define HYPER_READ_ROUTED(name, Up, copies, dim, rank, experts, used)                                                  \
-    extern "C" __global__ void __launch_bounds__(PERSIST_THREADS, 1)                                                   \
+    extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
         hyper_read_routed_##name##_##copies##_##dim##_##rank##_##experts##_##used(                                     \
             const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
             const Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows, \

@@ -66,8 +66,9 @@ pub(crate) trait Backend: Sync {
     /// outruns it.
     fn attend_eight(&self) -> Option<Entry>;
 
-    /// How `Qwen4` reads hyper-connections in one launch, by the type of their up projection.
-    fn reads(&self) -> &'static [(WeightType, Reads)];
+    /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
+    /// projection.
+    fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
 }
 
 /// Declares a group of kernels named as in their source, [`Entry`]s or loaded onto a GPU, and the
@@ -231,30 +232,61 @@ impl Reads {
     }
 }
 
-/// The [`Reads`] through an up projection of `$up` in the module `$qwen4`, with the forms named.
+/// A shape of streams that `Qwen4`'s reads in one launch have kernels for: `copies` streams of `dim`
+/// values, projected through a bottleneck of `rank`, the injections by a matrix of their own where
+/// `apart`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadShape {
+    pub(crate) copies: usize,
+    pub(crate) dim: usize,
+    pub(crate) rank: usize,
+    pub(crate) apart: bool,
+}
+
+/// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
+/// and an up projection of `$up` in the module `$qwen4`, with the forms named, beside that shape
+/// and type.
 macro_rules! reads {
-    ($qwen4:ident, $up:ident, few) => {
+    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+) => {
+        (
+            crate::backend::ReadShape {
+                copies: $copies,
+                dim: $dim,
+                rank: $rank,
+                apart: crate::backend::reads!(@ $($apart)?),
+            },
+            crate::quant::WeightType::$up,
+            crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank $($apart)?, $($form)+),
+        )
+    };
+    (@) => {
+        false
+    };
+    (@ apart) => {
+        true
+    };
+    (@ $qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, few) => {
         pastey::paste! {
             crate::backend::Reads {
                 one: None,
-                few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256_FEW>],
+                few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
                 routed: None,
             }
         }
     };
-    ($qwen4:ident, $up:ident, one few) => {
+    (@ $qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, one few) => {
         pastey::paste! {
             crate::backend::Reads {
-                one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256>]),
-                ..crate::backend::reads!($qwen4, $up, few)
+                one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>]),
+                ..crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank $($apart)?, few)
             }
         }
     };
-    ($qwen4:ident, $up:ident, one few routed) => {
+    (@ $qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal, one few routed) => {
         pastey::paste! {
             crate::backend::Reads {
-                routed: Some($qwen4::[<HYPER_READ_ROUTED_ $up _4_2048_256_256_8>]),
-                ..crate::backend::reads!($qwen4, $up, one few)
+                routed: Some($qwen4::[<HYPER_READ_ROUTED_ $up _ $copies _ $dim _ $rank _256_8>]),
+                ..crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank, one few)
             }
         }
     };

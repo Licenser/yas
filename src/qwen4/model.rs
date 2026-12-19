@@ -26,7 +26,9 @@ use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Route, RoutedRead};
+use crate::qwen4::kernels::{
+    HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Projections, Route, RoutedRead,
+};
 use crate::qwen4::memory::{self, KEPT, PASS};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
@@ -67,9 +69,16 @@ struct Hyper<'a> {
 }
 
 impl Hyper<'_> {
-    /// The down and up projections in `gpu`'s memory, if they lie there.
-    fn matrices_on(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 2]> {
-        Some([self.down.matrix_on(gpu)?, self.up.matrix_on(gpu)?])
+    /// The projections in `gpu`'s memory, if they lie there.
+    fn matrices_on(&self, gpu: &Gpu) -> Option<Projections<'_>> {
+        Some(Projections {
+            down: self.down.matrix_on(gpu)?,
+            up: self.up.matrix_on(gpu)?,
+            inject: match &self.inject {
+                Some(inject) => Some(inject.matrix_on(gpu)?),
+                None => None,
+            },
+        })
     }
 }
 
@@ -696,11 +705,7 @@ impl<'a> Model<'a> {
     fn general(&self) -> Vec<String> {
         let (gpu, k, config) = (self.gpu, &self.kernels, &self.config);
         let (dim, copies) = (config.dim, config.hyper.copies);
-        let read = |hyper: &Hyper| {
-            let apart = || "reads of injections in matrices of their own".to_owned();
-            let general = k.general_read(hyper.matrices_on(gpu)?, dim, copies);
-            general.or_else(|| hyper.inject.as_ref().map(|_| apart()))
-        };
+        let read = |hyper: &Hyper| k.general_read(hyper.matrices_on(gpu)?, dim, copies);
         let mut parts = vec![read(&self.head)];
         parts.extend(self.next.iter().map(|next| read(&next.head)));
         let next = self.next.iter().map(|next| &next.layer);
@@ -1470,20 +1475,19 @@ impl<'a> Model<'a> {
         // SAFETY: the kernel given them writes every group of every row.
         let rows_of = |wanted, cols| unsafe { products::int8_room(gpu, tokens, cols, wanted) };
         let k = &self.kernels;
-        let matrices = hyper.matrices_on(gpu).filter(|_| hyper.inject.is_none());
-        if let Some([down, up]) = matrices
-            && k.reads_persistent(down, up, dim, copies, tokens)
+        if let Some(by) = hyper.matrices_on(gpu)
+            && k.reads_persistent(by, dim, copies, tokens)
         {
             let mut rounded = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);
             let at_once = (router.filter(|_| tokens == 1))
                 .and_then(|router| Some((router, router.matrix_on(gpu)?)))
-                .filter(|(r, matrix)| k.routes_in_read(down, up, matrix, dim, copies, r.used()));
+                .filter(|(r, matrix)| k.routes_in_read(by, matrix, dim, copies, r.used()));
             if let Some((router, matrix)) = at_once {
                 let RoutedRead { read, route } = k.hyper_read_routed(
                     streams,
                     norm,
-                    [down, up],
+                    by,
                     matrix,
                     router.bias_on(gpu)?,
                     router.used(),
@@ -1500,7 +1504,7 @@ impl<'a> Model<'a> {
             let read = k.hyper_read_persistent(
                 streams,
                 norm,
-                [down, up],
+                by,
                 dim,
                 copies,
                 eps,
@@ -1509,7 +1513,10 @@ impl<'a> Model<'a> {
             let floats = read.mixed;
             return Ok(Read {
                 x: TokenFloats { floats, rounded },
-                injections: Injections::after(rank, read.projected),
+                injections: match read.injected {
+                    Some(rows) => Injections::after(0, rows),
+                    None => Injections::after(rank, read.projected),
+                },
                 route: None,
             });
         }

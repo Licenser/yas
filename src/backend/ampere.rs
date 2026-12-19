@@ -2,7 +2,7 @@
 
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    Product, Qwen4, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
+    Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
 };
 use crate::kernels::Entry;
 use crate::kernels::ampere::{deepseek, delta, index, matrix, qwen4};
@@ -185,12 +185,14 @@ impl Backend for Ampere {
         Some(qwen4::ATTEND_GROUPS_8)
     }
 
-    fn reads(&self) -> &'static [(WeightType, Reads)] {
+    fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         const {
             &[
-                (WeightType::Q4_K, reads!(qwen4, Q4_K, one few routed)),
-                (WeightType::Q6_K, reads!(qwen4, Q6_K, one few routed)),
-                (WeightType::Q8_0, reads!(qwen4, Q8_0, one few routed)),
+                reads!(qwen4, Q4_K, 4 2048 256, one few routed),
+                reads!(qwen4, Q6_K, 4 2048 256, one few routed),
+                reads!(qwen4, Q8_0, 4 2048 256, one few routed),
+                reads!(qwen4, Q8_0, 4 2560 320, one few),
+                reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
             ]
         }
     }

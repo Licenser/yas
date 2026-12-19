@@ -13,11 +13,6 @@
 #include "int8.cuh"
 #include "levels.cuh"
 
-// A bfloat16 is the top half of an f32.
-__device__ __forceinline__ float from_bf16(uint16_t bits) {
-    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-}
-
 // The f32 of an IEEE half given as its bits.
 __device__ __forceinline__ float from_f16(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
