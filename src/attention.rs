@@ -166,7 +166,7 @@ fn or_null<'a>(launch: &mut Launch<'a>, arg: Option<impl Arg<'a>>) {
 
 /// The heads of an attention, `dim` wide: `queries` a token, of which as many share each of its
 /// `keys` key heads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heads {
     pub queries: usize,
     pub keys: usize,

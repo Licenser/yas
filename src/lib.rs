@@ -29,6 +29,7 @@ pub mod lora;
 pub mod markdown;
 pub mod matrix;
 pub mod model;
+pub mod nemochonk;
 pub mod ngram;
 pub mod openai;
 pub mod ops;
