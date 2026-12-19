@@ -278,6 +278,7 @@ impl Lora {
     ) -> Result<Vec<Change>, LoraError> {
         let [down, up] = self.halves(name).expect("a change of this LoRA");
         let shape = |tensor: &TensorRef| match *tensor.shape.dims() {
+            [cols] => Some([cols, 1, 1].map(length)),
             [cols, rows] => Some([cols, rows, 1].map(length)),
             [cols, rows, count] => Some([cols, rows, count].map(length)),
             _ => None,

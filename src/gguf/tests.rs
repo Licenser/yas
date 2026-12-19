@@ -180,7 +180,9 @@ proptest! {
         for spec in &tensors {
             let tensor = model.tensor(&spec.name).unwrap();
             prop_assert_eq!(tensor.kind, spec.kind);
-            prop_assert_eq!(tensor.shape.dims(), &spec.dims[..]);
+            let dims = tensor.shape.dims();
+            prop_assert_eq!(dims, &spec.dims[..dims.len()]);
+            prop_assert!(spec.dims[dims.len()..].iter().all(|left_out| *left_out == 1));
             prop_assert_eq!(tensor.bytes, &spec.data[..]);
         }
     }

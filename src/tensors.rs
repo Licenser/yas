@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::{GgmlType, Gguf, TensorRef};
+use crate::gguf::{GgmlType, Gguf, Shape, TensorRef};
 use crate::gpu::Bytes;
 use crate::lora::{Change, LoraError, Loras};
 use crate::matrix::{Matrix, MatrixError, Table};
@@ -128,12 +128,12 @@ impl<'a> Tensors<'a> {
     /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
     fn shaped(&self, name: &str, expected: &[usize]) -> Result<TensorRef<'a>, TensorError> {
         let tensor = self.get(name)?;
-        let expected: Vec<u64> = expected.iter().copied().map(width).collect();
-        if tensor.shape.dims() != expected {
+        let expected = Shape::from(expected.iter().copied().map(width).collect::<Vec<_>>());
+        if *tensor.shape != expected {
             return Err(TensorError::Shape {
                 name: name.to_owned(),
                 found: tensor.shape.dims().to_vec(),
-                expected,
+                expected: expected.dims().to_vec(),
             });
         }
         Ok(tensor)
@@ -176,9 +176,10 @@ impl<'a> Tensors<'a> {
         self.matrix(name, cols, self.rows(name)?.unwrap_or(1))
     }
 
-    /// The rows of tensor `name`, where it has two dimensions.
+    /// The rows of tensor `name`, where it has at most two dimensions.
     fn rows(&self, name: &str) -> Result<Option<usize>, TensorError> {
         Ok(match *self.get(name)?.shape.dims() {
+            [_] => Some(1),
             [_, rows] => Some(count(rows)),
             _ => None,
         })

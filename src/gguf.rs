@@ -583,7 +583,8 @@ impl fmt::Display for GgmlType {
     }
 }
 
-/// A tensor's dimensions, innermost first as ggml orders them.
+/// A tensor's dimensions, innermost first as ggml orders them, up to the last that is not one: to ggml
+/// every tensor has four, those a file leaves out being one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape(Vec<u64>);
 
@@ -601,10 +602,10 @@ impl Shape {
     }
 }
 
-/// Shapes of tensors a test makes up.
-#[cfg(test)]
 impl From<Vec<u64>> for Shape {
-    fn from(dims: Vec<u64>) -> Self {
+    fn from(mut dims: Vec<u64>) -> Self {
+        let last = dims.iter().rposition(|dim| *dim != 1).unwrap_or(0);
+        dims.truncate(last + 1);
         Self(dims)
     }
 }
@@ -888,7 +889,7 @@ fn parse(file: &[u8]) -> Result<Header, Problem> {
             .collect::<Result<Vec<_>, _>>()?;
         let kind = GgmlType(at.u32()?);
         let offset = at.u64()?;
-        infos.push((name, Shape(dims), kind, offset));
+        infos.push((name, Shape::from(dims), kind, offset));
     }
 
     let data = at.at.next_multiple_of(alignment);

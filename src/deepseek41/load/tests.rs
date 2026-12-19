@@ -397,7 +397,7 @@ fn a_misshapen_tensor_is_named() {
             "blk.0.attn_q_a.weight",
             |l, _| l.attention(0).map(drop),
         ),
-        ("token_embd.weight", "output_norm.weight", |l, _| {
+        ("token_embd.weight", "blk.0.attn_q_b.weight", |l, _| {
             l.embedding().map(drop)
         }),
         (

@@ -292,7 +292,7 @@ fn shapes_must_fit_the_bytes() {
         Err(MatrixError::Blocks { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[64], &bytes),
+        Matrix::new(GgmlType::Q8_0, &[32, 2, 2], &bytes),
         Err(MatrixError::Dimensions { .. })
     ));
     assert!(matches!(

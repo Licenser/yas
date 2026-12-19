@@ -165,9 +165,8 @@ fn a_change_of_another_shape_is_refused_with_both_shapes() {
     let loras = Loras::open(&[source], "tiny").unwrap();
     for matrix in [[3, 3, 1], [2, 2, 1], [3, 2, 2]] {
         let error = loras.changes("m.weight", matrix).unwrap_err().to_string();
-        let fault = format!(
-            "changes m.weight by [3, 1] and [1, 2], which do not fit the model's {matrix:?}"
-        );
+        let fault =
+            format!("changes m.weight by [3] and [1, 2], which do not fit the model's {matrix:?}");
         assert!(error.contains(&fault), "{error}, not {fault}");
     }
 }

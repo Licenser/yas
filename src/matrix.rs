@@ -137,17 +137,22 @@ pub enum MatrixError {
 }
 
 impl<'a> Table<'a> {
-    /// The table in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension.
+    /// The table in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension, or a
+    /// single row.
     ///
     /// # Errors
     ///
     /// [`MatrixError`] when `kind` has no decoder or `dims` do not describe `bytes`.
     pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
-        let &[cols, rows] = dims else {
-            return Err(MatrixError::Dimensions {
-                expected: 2,
-                found: dims.to_vec(),
-            });
+        let (cols, rows) = match *dims {
+            [cols] => (cols, 1),
+            [cols, rows] => (cols, rows),
+            _ => {
+                return Err(MatrixError::Dimensions {
+                    expected: 2,
+                    found: dims.to_vec(),
+                });
+            }
         };
         Self::tall(kind, dims, cols, rows, 1, bytes).map(|(table, _)| table)
     }
