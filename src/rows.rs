@@ -372,6 +372,58 @@ impl<'g> RowKernels<'g> {
         Ok(TokenFloats::new(floats, rounded))
     }
 
+    /// A next-token layer's input rows: each token's row of `embedded` normed by `norms[0]` beside each
+    /// of its `streams` normed by its part of `norms[1]`, where `rounded` with an int8 row for each.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the streams are not whole tokens of whole streams of the norms' widths, or the width is
+    /// not whole int8 groups.
+    pub fn next_rows(
+        &self,
+        embedded: &Slice<f32>,
+        streams: &View<f32>,
+        [enorm, hnorm]: [&Slice<f32>; 2],
+        eps: f32,
+        rounded: bool,
+    ) -> Result<TokenFloats, GpuError> {
+        let (gpu, dim) = (self.gpu, enorm.len());
+        let (tokens, count) = (embedded.len() / dim, hnorm.len() / dim);
+        assert!(dim.is_multiple_of(INT8_GROUP), "whole groups");
+        assert!(
+            embedded.len() == tokens * dim
+                && hnorm.len() == count * dim
+                && streams.len() == tokens * count * dim,
+            "whole tokens of whole streams"
+        );
+        // SAFETY: next_rows writes every value of the rows and every byte of the int8 rows.
+        let (mut floats, mut rounded) = unsafe {
+            let bytes = tokens * count * int8_row_bytes(2 * dim);
+            let bytes = rounded.then(|| gpu.unwritten::<u8>(bytes));
+            (gpu.unwritten::<f32>(2 * streams.len())?, bytes.transpose()?)
+        };
+        let config = blocks((count, tokens));
+        let (dim, null) = (int(dim), 0_u64);
+        let mut launch = gpu.launcher(&self.functions.next_rows);
+        launch.arg(embedded).arg(streams).arg(enorm).arg(hnorm);
+        launch.arg(&mut floats).arg(&dim).arg(&eps);
+        match rounded.as_mut() {
+            Some(rounded) => launch.arg(rounded),
+            None => launch.arg(&null),
+        };
+        gpu.timed(c"next_rows", 0, || {
+            // SAFETY: a block reads its token's embedding, its stream and the norms, and writes its
+            // own row and int8 row.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(TokenFloats::new(floats, rounded))
+    }
+
     /// Replaces each of a token's `streams`, which lie one after another, by the sum of them all and
     /// of the token's row of `update`, a stream's row of `weights` holding the weight of each stream
     /// and then that of the update.

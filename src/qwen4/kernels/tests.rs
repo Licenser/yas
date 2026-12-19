@@ -1008,39 +1008,3 @@ fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
         assert_close(&floats(gpu, &history_on), &want_history, 2e-5, "history");
     }
 }
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(8))]
-
-    /// A stream's input row pairs the normed embedding with the stream normed by its own part.
-    #[test]
-    fn next_rows_pair_the_normed_embedding_with_each_normed_stream(
-        architecture in architecture(),
-        tokens in 1_usize..4,
-        copies in 1_usize..5,
-        groups in 1_usize..70,
-        seed in any::<u64>(),
-    ) {
-        let kernels = KERNELS.of(architecture);
-        let gpu = kernels.gpu;
-        let dim = 32 * groups;
-        let embedded = values(seed, tokens * dim, 2.0);
-        let streams = values(seed ^ 1, tokens * copies * dim, 3.0);
-        let (enorm, hnorm) = (values(seed ^ 2, dim, 1.5), values(seed ^ 3, copies * dim, 1.5));
-        let mut want = Vec::new();
-        for (t, token) in streams.chunks_exact(copies * dim).enumerate() {
-            for (c, stream) in token.chunks_exact(dim).enumerate() {
-                want.extend(norm(&embedded[t * dim..][..dim], &enorm, 1e-6));
-                want.extend(norm(stream, &hnorm[c * dim..][..dim], 1e-6));
-            }
-        }
-        let up = |v: &[f32]| gpu.upload(v).unwrap();
-        let mut rows = int8_rows(gpu, tokens * copies * 2 * dim, 2 * dim);
-        let got = kernels
-            .next_rows(&up(&embedded), &up(&streams).slice(..), [&up(&enorm), &up(&hnorm)], 1e-6, Some(&mut *rows))
-            .unwrap();
-        assert_close(&floats(gpu, &got), &want, 1e-5, "next rows");
-        let (got_rows, want_rows) = rows_and_rounded(gpu, &got, &rows, 2 * dim);
-        prop_assert_eq!(got_rows, want_rows);
-    }
-}

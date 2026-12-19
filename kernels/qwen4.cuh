@@ -1034,30 +1034,3 @@ extern "C" __global__ void ple_history(float* __restrict__ history, const float*
         }
     }
 }
-
-// Block (copy, token): the next-token layer's input, the token's embedding normed by `enorm` beside stream `copy`
-// normed by its part of `hnorm`; its int8 row goes to `rows` unless null.
-extern "C" __global__ void next_rows(const float* __restrict__ embedded, const float* __restrict__ streams,
-                                     const float* __restrict__ enorm, const float* __restrict__ hnorm,
-                                     float* __restrict__ out, int dim, float eps, uint8_t* rows) {
-    const size_t copy = blockIdx.x, token = blockIdx.y, row = token * gridDim.x + copy;
-    const float* e = embedded + token * dim;
-    const float* h = streams + row * dim;
-    float e_squares = 0.0f, h_squares = 0.0f;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        e_squares += e[j] * e[j];
-        h_squares += h[j] * h[j];
-    }
-    const float e_factor = rsqrtf(block_sum(e_squares) / dim + eps);
-    const float h_factor = rsqrtf(block_sum(h_squares) / dim + eps);
-    const int cols = 2 * dim;
-    float* to = out + row * cols;
-    uint8_t* int8_row = rows == nullptr ? nullptr : rows + row * int8_row_bytes(cols);
-    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
-        const float value = j < dim ? e[j] * e_factor * enorm[j] : h[j - dim] * h_factor * hnorm[copy * dim + j - dim];
-        to[j] = value;
-        if (int8_row != nullptr) {
-            round_group(value, int8_row, cols, j / 32, threadIdx.x % 32);
-        }
-    }
-}

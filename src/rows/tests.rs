@@ -194,6 +194,34 @@ proptest! {
         assert_close(&gpu.download(&on_gpu).unwrap(), &written, 1e-5, "written");
     }
 
+    /// A stream's input row pairs the normed embedding with the stream normed by its own part, and the
+    /// int8 rows are those of its floats.
+    #[test]
+    fn next_rows_pair_the_normed_embedding_with_each_normed_stream(
+        architecture in architecture(),
+        (tokens, count, groups) in (1_usize..4, 1_usize..5, 1_usize..70),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let (gpu, dim) = (kernels.gpu, 32 * groups);
+        let embedded = values(seed, tokens * dim, 2.0);
+        let streams = values(seed ^ 1, tokens * count * dim, 3.0);
+        let (enorm, hnorm) = (values(seed ^ 2, dim, 1.5), values(seed ^ 3, count * dim, 1.5));
+        let mut want = Vec::new();
+        for (token, embedded) in streams.chunks_exact(count * dim).zip(embedded.chunks_exact(dim)) {
+            for (stream, hnorm) in token.chunks_exact(dim).zip(hnorm.chunks_exact(dim)) {
+                want.extend(norm(embedded, &enorm, 1e-6));
+                want.extend(norm(stream, hnorm, 1e-6));
+            }
+        }
+        let up = |v: &[f32]| gpu.upload(v).unwrap();
+        let (embedded, streams, enorm, hnorm) = (up(&embedded), up(&streams), up(&enorm), up(&hnorm));
+        let got = kernels.next_rows(&embedded, &streams.slice(..), [&enorm, &hnorm], 1e-6, true).unwrap();
+        assert_close(&gpu.download(got.floats()).unwrap(), &want, 1e-5, "next rows");
+        let after = gpu.rounded_to_int8(got.floats(), 2 * dim).unwrap();
+        prop_assert_eq!(gpu.download(got.rounded.as_ref().unwrap()).unwrap(), gpu.download(&after).unwrap());
+    }
+
     /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the
     /// list may be part of a longer one.
     #[test]

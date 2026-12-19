@@ -1141,61 +1141,6 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// The next-token layer's input rows: each token's embedding normed by `norms[0]` beside each
-    /// of its streams normed by its part of `norms[1]`; their int8 rows go to `rows` where given.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When the streams are not whole tokens of whole copies of the norms' widths, the width is
-    /// not whole groups of 32, or `rows` is not the rows' int8 rows.
-    pub fn next_rows(
-        &self,
-        embedded: &Slice<f32>,
-        streams: &View<f32>,
-        [enorm, hnorm]: [&Slice<f32>; 2],
-        eps: f32,
-        rows: Option<&mut Slice<u8>>,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let dim = enorm.len();
-        let tokens = embedded.len() / dim;
-        let copies = hnorm.len() / dim;
-        assert!(
-            dim.is_multiple_of(32)
-                && embedded.len() == tokens * dim
-                && hnorm.len() == copies * dim
-                && streams.len() == tokens * copies * dim,
-            "whole tokens of whole streams"
-        );
-        // SAFETY: the kernel writes every row.
-        let mut out = unsafe { self.gpu.unwritten::<f32>(2 * streams.len()) }?;
-        let mut launch = self.gpu.launcher(&self.functions.next_rows);
-        launch.arg(embedded).arg(streams).arg(enorm).arg(hnorm);
-        launch.arg(&mut out);
-        let dim_arg = int(dim);
-        launch.arg(&dim_arg).arg(&eps);
-        let null: u64 = 0;
-        match rows {
-            Some(rows) => launch.arg(int8_rows(rows, 2 * streams.len(), 2 * dim)),
-            None => launch.arg(&null),
-        };
-        let count = |n: usize| u32::try_from(n).expect("blocks fit in u32");
-        let config = LaunchConfig {
-            grid_dim: (count(copies), count(tokens), 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        self.gpu.timed(c"next_rows", 0, || {
-            // SAFETY: a block reads its token's embedding and stream and writes its own row.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
-        Ok(out)
-    }
-
     /// Adds to `out` the shared expert's output `shared`, each token's row times the sigmoid of
     /// the token's row of `x` dotted with `weight`.
     ///

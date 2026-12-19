@@ -1234,16 +1234,12 @@ impl<'a> Model<'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
-        let (dim, copies) = (config.dim, config.hyper.copies);
         let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, &read.tokens)?;
-        let pairs = read.tokens.len() * copies;
+        let pairs = read.tokens.len() * config.hyper.copies;
         let int8 = next.pair.takes_int8(gpu, pairs);
-        // SAFETY: the pairs' kernel writes every int8 row.
-        let mut rounded = unsafe { products::int8_room(gpu, pairs, 2 * dim, int8) }?;
         let norms = [&*next.enorm, &*next.hnorm];
-        let (k, eps) = (&self.kernels, config.norm_eps);
-        let floats = k.next_rows(&embedded, kept, norms, eps, rounded.as_deref_mut())?;
-        let paired = TokenFloats::new(floats, rounded);
+        let rows = &self.kernels.rows;
+        let paired = rows.next_rows(&embedded, kept, norms, config.norm_eps, int8)?;
         let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?.into();
         // The widest rows of a pass, let go before the layer takes its own.
         drop(paired);

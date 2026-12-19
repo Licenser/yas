@@ -160,6 +160,7 @@ group! {
         likeliest,
         likeliest_shares,
         ngram_gate,
+        next_rows,
     }
 }
 
@@ -244,7 +245,6 @@ group! {
         add_gated,
         ple_conv,
         ple_history,
-        next_rows,
     }
 }
 
