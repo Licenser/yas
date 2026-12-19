@@ -211,6 +211,22 @@ fn projections_stored_apart_give_the_logits_of_those_stored_together() {
     }
 }
 
+/// A read's down projection multiplies in int8 as stored beside an injection of another type.
+#[test]
+fn a_down_projection_keeps_its_type_beside_another_injection() {
+    let decoded = apart(&tiny(LEVELS, VOCAB), true);
+    for gpu in own_of_each_architecture() {
+        let model = among(&decoded, slice::from_ref(&gpu), true, EVERY + EXPERTS, 0);
+        let next = model.next.iter().map(|next| &next.layer);
+        for layer in model.layers.iter().chain(next) {
+            for read in [&layer.before_mix, &layer.before_moe] {
+                assert!(read.down.takes_int8(&gpu, 1));
+                assert_eq!(read.down.rows(), model.config.hyper.rank);
+            }
+        }
+    }
+}
+
 /// With matrices that the GPU multiplies in int8 and picks among by itself, a prompt's first token
 /// gets the logits it gets with every expert on the GPU, within the order of the sums, and where the
 /// host runs some within its own rounding to int8; the tokens after it grow these apart.

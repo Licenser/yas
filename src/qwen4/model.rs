@@ -61,6 +61,8 @@ pub enum LoadError {
 struct Hyper<'a> {
     norm: Buffer<f32>,
     down: Weights<'a>,
+    /// The projection to the injections, where its type is not that of `down`.
+    inject: Option<Weights<'a>>,
     up: Weights<'a>,
 }
 
@@ -478,18 +480,23 @@ impl<'a> Model<'a> {
         gpu: &'a Gpu,
     ) -> Result<Hyper<'a>, LoadError> {
         let (rank, width) = (config.hyper.rank, config.hyper.copies * config.dim);
-        let down = format!("{part}_down.weight");
-        let down = if inject {
-            let whole = format!("{part}_down_inject.weight");
-            let inject = format!("{part}_inject.weight");
-            let parts = [(down, rank), (inject, config.hyper.copies)];
-            Self::joined(tensors, whole, &parts, width, gpu)?
+        let [whole, down, own] =
+            ["down_inject", "down", "inject"].map(|name| format!("{part}_{name}.weight"));
+        let (down, inject) = if !inject {
+            (tensors.weights(&down, width, rank)?, None)
+        } else if tensors.first(&[whole.clone(), down.clone()])? == whole
+            || tensors.alike([&down, &own])
+        {
+            let parts = [(down, rank), (own, config.hyper.copies)];
+            (Self::joined(tensors, whole, &parts, width, gpu)?, None)
         } else {
-            tensors.weights(&down, width, rank)?
+            let own = tensors.weights(&own, width, config.hyper.copies)?;
+            (tensors.weights(&down, width, rank)?, Some(own))
         };
         Ok(Hyper {
             norm: gpu.upload(&tensors.floats(&format!("{part}_norm.weight"), &[width])?)?,
             down,
+            inject,
             up: tensors.weights(&format!("{part}_up.weight"), rank, width)?,
         })
     }
@@ -689,7 +696,11 @@ impl<'a> Model<'a> {
     fn general(&self) -> Vec<String> {
         let (gpu, k, config) = (self.gpu, &self.kernels, &self.config);
         let (dim, copies) = (config.dim, config.hyper.copies);
-        let read = |hyper: &Hyper| k.general_read(hyper.matrices_on(gpu)?, dim, copies);
+        let read = |hyper: &Hyper| {
+            let apart = || "reads of injections in matrices of their own".to_owned();
+            let general = k.general_read(hyper.matrices_on(gpu)?, dim, copies);
+            general.or_else(|| hyper.inject.as_ref().map(|_| apart()))
+        };
         let mut parts = vec![read(&self.head)];
         parts.extend(self.next.iter().map(|next| read(&next.head)));
         let next = self.next.iter().map(|next| &next.layer);
@@ -746,8 +757,8 @@ impl<'a> Model<'a> {
 
     /// Every matrix but the experts'.
     fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
-        fn hyper<'h, 'a>(h: &'h mut Hyper<'a>) -> [&'h mut Weights<'a>; 2] {
-            [&mut h.down, &mut h.up]
+        fn hyper<'h, 'a>(h: &'h mut Hyper<'a>) -> impl Iterator<Item = &'h mut Weights<'a>> {
+            [&mut h.down, &mut h.up].into_iter().chain(&mut h.inject)
         }
         let mut all: Vec<&mut Weights<'a>> = Vec::new();
         let mut layers: Vec<&mut Layer<'a>> = self.layers.iter_mut().collect();
@@ -1373,13 +1384,13 @@ impl<'a> Model<'a> {
             .then(|| layer.moe.routed.router());
         let Read {
             x,
-            projected,
+            injections,
             route,
         } = self.read(streams, &layer.before_moe, int8, routes)?;
         let experts = layer.moe.start(&self.kernels, held, &x, route)?;
         let started = Started {
             x,
-            projected,
+            injections,
             experts,
         };
         if started.experts.waits() {
@@ -1405,9 +1416,9 @@ impl<'a> Model<'a> {
         };
         probes::mixer_start(mixer, layer.number, count);
         let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
-        let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
+        let Read { x, injections, .. } = self.read(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
-        self.write_out(streams, out, y.tokens(), &projected)?;
+        self.write_out(streams, out, y.tokens(), &injections)?;
         probes::mixer_done(layer.number);
         Ok(())
     }
@@ -1420,15 +1431,15 @@ impl<'a> Model<'a> {
         started: Started<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
-        let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
+        let copies = self.config.hyper.copies;
         let Started {
             x,
-            projected,
+            injections: Injections { rows, from },
             experts,
         } = started;
         match layer.moe.finish(held, &x, experts)? {
             Output::Summed(out) => {
-                (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
+                (self.kernels).hyper_write(streams, &out, &rows, from, copies)?;
             }
             Output::Parts { shared, picked } => {
                 let parts = MoeParts {
@@ -1437,7 +1448,7 @@ impl<'a> Model<'a> {
                     gate: &layer.moe.shared_gate,
                     picked: &picked,
                 };
-                (self.kernels).hyper_write_parts(streams, &parts, &projected, rank, copies)?;
+                (self.kernels).hyper_write_parts(streams, &parts, &rows, from, copies)?;
             }
         }
         probes::moe_done(layer.number);
@@ -1459,8 +1470,8 @@ impl<'a> Model<'a> {
         // SAFETY: the kernel given them writes every group of every row.
         let rows_of = |wanted, cols| unsafe { products::int8_room(gpu, tokens, cols, wanted) };
         let k = &self.kernels;
-        let matrices = [&hyper.down, &hyper.up].map(|w| w.matrix_on(gpu));
-        if let [Some(down), Some(up)] = matrices
+        let matrices = hyper.matrices_on(gpu).filter(|_| hyper.inject.is_none());
+        if let Some([down, up]) = matrices
             && k.reads_persistent(down, up, dim, copies, tokens)
         {
             let mut rounded = rows_of(int8, dim)?;
@@ -1482,7 +1493,7 @@ impl<'a> Model<'a> {
                 let floats = read.mixed;
                 return Ok(Read {
                     x: TokenFloats { floats, rounded },
-                    projected: read.projected,
+                    injections: Injections::after(rank, read.projected),
                     route: Some(route),
                 });
             }
@@ -1498,7 +1509,7 @@ impl<'a> Model<'a> {
             let floats = read.mixed;
             return Ok(Read {
                 x: TokenFloats { floats, rounded },
-                projected: read.projected,
+                injections: Injections::after(rank, read.projected),
                 route: None,
             });
         }
@@ -1512,6 +1523,9 @@ impl<'a> Model<'a> {
             .rows
             .normed_rows(streams, &norm, hyper.down.takes_int8(gpu, tokens))?;
         let projected = (hyper.down).apply_on_gpu(gpu, normed.tokens())?;
+        let own = hyper.inject.as_ref();
+        let own = own.map(|inject| inject.apply_on_gpu(gpu, normed.tokens()));
+        let own = own.transpose()?.map(|rows| Injections::after(0, rows));
         let normed = normed.into_floats();
         let up_int8 = hyper.up.takes_int8(gpu, tokens);
         let single = tokens == 1 && up_int8;
@@ -1523,7 +1537,7 @@ impl<'a> Model<'a> {
             let floats = k.hyper_read_up(&projected, up, &normed, dim, copies, rows)?;
             return Ok(Read {
                 x: TokenFloats { floats, rounded },
-                projected,
+                injections: own.unwrap_or_else(|| Injections::after(rank, projected)),
                 route: None,
             });
         }
@@ -1537,7 +1551,7 @@ impl<'a> Model<'a> {
         let floats = k.hyper_mix(&normed, &gates, dim, copies, rounded.as_deref_mut())?;
         Ok(Read {
             x: TokenFloats { floats, rounded },
-            projected,
+            injections: own.unwrap_or_else(|| Injections::after(rank, projected)),
             route: None,
         })
     }
@@ -1746,23 +1760,22 @@ impl<'a> Model<'a> {
     }
 
     /// Adds the products of `out` with the tokens of `y` to the streams, weighted by the write's
-    /// injections in `projected`: one launch for a single token that `out` multiplies in int8.
+    /// `injections`: one launch for a single token that `out` multiplies in int8.
     fn write_out(
         &self,
         streams: &mut Slice<f32>,
         out: &Weights,
         y: Tokens,
-        projected: &Slice<f32>,
+        Injections { rows, from }: &Injections,
     ) -> Result<(), GpuError> {
-        let (gpu, k) = (self.gpu, &self.kernels);
-        let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
+        let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
         let single = y.len() == out.cols();
         if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
-            let rows = y.int8_rows(gpu, out.cols())?;
-            return k.hyper_write_out(streams, matrix, &rows, projected, rank, copies);
+            let y = y.int8_rows(gpu, out.cols())?;
+            return k.hyper_write_out(streams, matrix, &y, rows, *from, copies);
         }
         let products = out.apply_on_gpu(gpu, y)?;
-        k.hyper_write(streams, &products, projected, rank, copies)
+        k.hyper_write(streams, &products, rows, *from, copies)
     }
 
     /// Adds the index keys of the tokens of `x`, from position `start` on, to the unfinished
@@ -1919,9 +1932,9 @@ impl Index {
 
 /// A layer queued up to its routes.
 struct Started<'g> {
-    /// The experts' input, and the projections that weigh their write.
+    /// The experts' input, and what weighs their write.
     x: TokenFloats,
-    projected: Buffer<f32>,
+    injections: Injections,
     experts: moe::Started<'g>,
 }
 
@@ -1998,11 +2011,23 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
     }
 }
 
+/// What weighs the write of a block into each stream: a token's values of `rows` from `from` on.
+struct Injections {
+    rows: Buffer<f32>,
+    from: usize,
+}
+
+impl Injections {
+    fn after(from: usize, rows: Buffer<f32>) -> Self {
+        Self { rows, from }
+    }
+}
+
 /// A read of the hyper streams: the tokens' input to a block, with its int8 rows where asked, and
-/// the projections that weigh the write after the block.
+/// what weighs the write after the block.
 struct Read {
     x: TokenFloats,
-    projected: Buffer<f32>,
+    injections: Injections,
     /// The token's picks, where its read routed it.
     route: Option<Route>,
 }
