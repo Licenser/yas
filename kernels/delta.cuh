@@ -41,8 +41,8 @@ __device__ __forceinline__ float sum_of(const float* at) {
 
 __device__ __forceinline__ float sigmoid_of(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 
-// Where a token's output is gated: by a sigmoid once it is normed, or by a SiLU before; a net that gates first leaves
-// its queries at unit length and norms each head by weights of its own.
+// Where a token's output is gated: by a sigmoid once it is normed, or by a SiLU before; a net that gates first norms
+// each head by weights of its own.
 enum class Gate { LAST, FIRST };
 
 // The channels a head convolves for a token, a query D wide and U keys and values, D and V wide. Floats of what the
@@ -214,8 +214,7 @@ __device__ __forceinline__ void delta_scan(
         if (writes && t > 0) {
             write_before(t);
         }
-        const float to_unit = rsqrtf(sum_of<PARTS>(squares[p][0]) + key_eps);
-        const float by_q = GATE == Gate::LAST ? query_scale * to_unit : to_unit;
+        const float by_q = query_scale * rsqrtf(sum_of<PARTS>(squares[p][0]) + key_eps);
         const float4* const q = reinterpret_cast<const float4*>(&keys[p][0][group * STRIDE]);
         const float decay = gated[p][U];
         float os[4] = {};

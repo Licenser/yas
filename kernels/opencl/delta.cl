@@ -47,10 +47,9 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
 // One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. An output is gated by a sigmoid once
-// it is normed or, with GATES_FIRST, by a SiLU before; a net that gates first leaves its queries at unit length and
-// norms each head by weights of its own. Outputs normalize behind the next token's barrier. With `changes`, what each
-// token but the last changes goes there and the state after them to `next_history` and `next_state`, else over the one
-// before.
+// it is normed or, with GATES_FIRST, by a SiLU before; a net that gates first norms each head by weights of its own.
+// Outputs normalize behind the next token's barrier. With `changes`, what each token but the last changes goes there
+// and the state after them to `next_history` and `next_state`, else over the one before.
 #define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATES_FIRST)                                                          \
     KERNEL_OF(GROUPS * V)                                                                                          \
     void delta_scan_##NAME(__global const float* restrict queries, __global const float* restrict keys_in,         \
@@ -184,8 +183,7 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
                 delta_write(out, t, value_heads, V, outputs[(t - 1) & 1], WARPS, eps, o_before, scale,             \
                             GATES_FIRST ? 1.0f : sigmoid_of(z_before));                                            \
             }                                                                                                      \
-            const float to_unit = rsqrt(sum_of(squares[p][0], PARTS) + key_eps);                                   \
-            const float by_q = GATES_FIRST ? to_unit : query_scale * to_unit;                                      \
+            const float by_q = query_scale * rsqrt(sum_of(squares[p][0], PARTS) + key_eps);                        \
             __local const float* const q = &keys[p][0][group * STRIDE];                                            \
             const float decay = gated[p][U];                                                                       \
             float os[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                \

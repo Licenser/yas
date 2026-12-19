@@ -198,10 +198,7 @@ impl Reference {
             history.rotate_left(1);
             history[held - 1] = x;
         }
-        let scale = match self.rules.gate {
-            OutputGate::Last => 1.0 / f64::from(u32::try_from(key_dim).unwrap()).sqrt(),
-            OutputGate::First => 1.0,
-        };
+        let scale = 1.0 / f64::from(u32::try_from(key_dim).unwrap()).sqrt();
         for (n, head) in h[..(1 + updates) * key_heads * key_dim]
             .chunks_mut(key_dim)
             .enumerate()
