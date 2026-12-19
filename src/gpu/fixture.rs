@@ -144,6 +144,8 @@ impl Drop for Own {
         if let Some(gpu) = &idle {
             gpu.set_captures(true);
             gpu.free_spare();
+            let mut landings = gpu.landings.lock().unwrap_or_else(PoisonError::into_inner);
+            landings.clear();
         }
         let mut rack = RACK.lock().unwrap_or_else(PoisonError::into_inner);
         let at = rack.used.iter().position(|used| *used == self.ordinal);
