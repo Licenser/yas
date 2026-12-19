@@ -76,14 +76,13 @@ extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* r
 }
 
 // Block (token), a thread an expert, `experts` at most blockDim.x: writes the token's `used` experts of the highest
-// score + bias, the lower index first on ties, highest first, each weighed by its score, normalized to sum to one when
-// `normalize` and more than one is used, times `scale`. A score is the expert's share of the softmax of the logits
-// when `softmax`, else sqrt(softplus(logit)). An expert's place is the count of experts that beat it.
+// biased score, the lower index first on ties, highest first, each weighed by its score, normalized to sum to one when
+// `normalize` and more than one is used, times `scale`. `score_by` is a Score. An expert's place is the count of experts that beat it.
 extern "C" __global__ void route(const float* logits, const float* bias, unsigned* ids, float* weights, int experts,
-                                 int used, int normalize, float scale, int softmax) {
+                                 int used, int normalize, float scale, int score_by) {
     const size_t token = blockIdx.x;
     route_token([=](int e) { return logits[token * experts + e]; }, bias, ids + token * used, weights + token * used,
-                experts, used, normalize, scale, softmax, blockDim.x, [] { __syncthreads(); });
+                experts, used, normalize, scale, score_by, blockDim.x, [] { __syncthreads(); });
 }
 
 // Picks a thread of `add_picks` loads at once.

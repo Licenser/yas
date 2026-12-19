@@ -32,11 +32,12 @@ use crate::gpu::{
     TokenFloats, TokenRows, Tokens as GpuTokens, View, ViewMut, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
+use crate::ops::sigmoid;
 use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
 #[cfg(feature = "glados-program")]
 use crate::program;
-use crate::rows::{RowKernels, Score};
+use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
 pub use costs::Lanes;
@@ -48,7 +49,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{mem, ptr, thread};
+use std::{cmp, mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -365,14 +366,26 @@ impl<'a> Router<'a> {
     fn routes(&self, logits: &[f32]) -> Vec<Vec<Choice>> {
         logits
             .chunks_exact(self.bias.len())
-            .map(|logits| self.choose(&scores(self.picking.score, logits)))
+            .map(|logits| {
+                let scores = scores(self.picking.score, logits);
+                self.choose(&scores, &self.biased(logits, &scores))
+            })
             .collect()
     }
 
-    /// Picks the `used` experts with the highest biased `scores`, weighed by their unbiased ones.
-    fn choose(&self, scores: &[f32]) -> Vec<Choice> {
-        let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
-        let higher = |a: &ExpertId, b: &ExpertId| biased[b.0].total_cmp(&biased[a.0]);
+    /// What ranks a token's experts: their `logits` or `scores`, whichever the bias is added to, with
+    /// it added.
+    fn biased(&self, logits: &[f32], scores: &[f32]) -> Vec<f32> {
+        let by = match self.picking.score {
+            Score::Sigmoid(Biased::Logit) => logits,
+            Score::SqrtSoftplus | Score::Softmax | Score::Sigmoid(Biased::Score) => scores,
+        };
+        by.iter().zip(&self.bias).map(|(r, b)| r + b).collect()
+    }
+
+    /// Picks the `used` experts highest in `biased`, weighed by their `scores`.
+    fn choose(&self, scores: &[f32], biased: &[f32]) -> Vec<Choice> {
+        let higher = |a: &ExpertId, b: &ExpertId| ranked(biased, *a, *b);
         let mut order: Vec<ExpertId> = (0..scores.len()).map(ExpertId).collect();
         order.select_nth_unstable_by(self.picking.used - 1, higher);
         order.truncate(self.picking.used);
@@ -381,7 +394,7 @@ impl<'a> Router<'a> {
     }
 
     /// A token's choices under `bonus`: its [`KEPT_PICKS`] highest picks as routed, then the
-    /// experts highest once the bonus's share of the scores' range lifts those `on` the GPU.
+    /// experts highest once the bonus's share of the biased range lifts those `on` the GPU.
     fn steered(
         &self,
         logits: &[f32],
@@ -389,15 +402,13 @@ impl<'a> Router<'a> {
         on: impl Fn(ExpertId) -> bool,
     ) -> Vec<Choice> {
         let scores = scores(self.picking.score, logits);
-        let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
+        let biased = self.biased(logits, &scores);
         let ends = |(low, high): (f32, f32), b: &f32| (low.min(*b), high.max(*b));
         let (low, high) = (biased.iter()).fold((f32::INFINITY, f32::NEG_INFINITY), ends);
         let lift = bonus.0 * (high - low);
         let lifted = |(e, b): (usize, &f32)| if on(ExpertId(e)) { b + lift } else { *b };
         let lifted: Vec<f32> = biased.iter().enumerate().map(lifted).collect();
-        // Equal scores pick the lower expert first, as the GPU's kernel does.
-        let higher =
-            |a: &ExpertId, b: &ExpertId| biased[b.0].total_cmp(&biased[a.0]).then(a.cmp(b));
+        let higher = |a: &ExpertId, b: &ExpertId| ranked(&biased, *a, *b);
         // Lifted scores that round to one float keep the order of their biased scores.
         let lifted_higher = |a: &ExpertId, b: &ExpertId| {
             (lifted[b.0].total_cmp(&lifted[a.0])).then_with(|| higher(a, b))
@@ -434,6 +445,12 @@ impl<'a> Router<'a> {
     }
 }
 
+/// The order of `a` and `b` by their values in `by`: the higher first, and of equal ones the lower
+/// expert, as the GPU's kernel picks them.
+fn ranked(by: &[f32], a: ExpertId, b: ExpertId) -> cmp::Ordering {
+    by[b.0].total_cmp(&by[a.0]).then(a.cmp(&b))
+}
+
 /// The experts' scores by a token's `logits`.
 fn scores(score: Score, logits: &[f32]) -> Vec<f32> {
     match score {
@@ -444,6 +461,7 @@ fn scores(score: Score, logits: &[f32]) -> Vec<f32> {
             let total: f32 = powers.iter().sum();
             powers.iter().map(|power| power / total).collect()
         }
+        Score::Sigmoid(_) => logits.iter().copied().map(sigmoid).collect(),
     }
 }
 

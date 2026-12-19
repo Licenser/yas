@@ -203,6 +203,7 @@ impl<'a> Settings<'a> {
     pub(crate) fn scored_by(&self, score: Score) -> Result<bool, ConfigError> {
         let (id, name): (u64, &str) = match score {
             Score::Softmax => (1, "softmax"),
+            Score::Sigmoid(_) => (2, "sigmoid"),
             Score::SqrtSoftplus => (4, "sqrtsoftplus"),
         };
         self.honoured(SCORE_ID, Self::integer::<u64>, |stated| stated == id)?;

@@ -1,4 +1,4 @@
-use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
+use super::{Biased, Match, Ngrams, Norm, RowKernels, Score, Squares};
 use crate::experts::activation::Activation;
 use crate::fixture::assert_close;
 use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
@@ -342,12 +342,16 @@ proptest! {
         experts in select(vec![64_usize, 96, 256, 384]),
         (tokens, levels) in (1_usize..6).prop_flat_map(|tokens| (Just(tokens), vec(-3_i8..3, tokens * 384))),
         used in 1_usize..9,
-        softmax in any::<bool>(),
+        score in select(vec![
+            Score::SqrtSoftplus,
+            Score::Softmax,
+            Score::Sigmoid(Biased::Score),
+            Score::Sigmoid(Biased::Logit),
+        ]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let logits: Vec<f32> = levels[..tokens * experts].iter().map(|&l| f32::from(l)).collect();
-        let score = if softmax { Score::Softmax } else { Score::SqrtSoftplus };
         let (on_gpu, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&vec![0.0; experts]).unwrap());
         let (ids, _) = kernels.route(&on_gpu, &bias, used, true, 1.0, score).unwrap();
         let mut want = Vec::new();

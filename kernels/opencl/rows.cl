@@ -95,15 +95,15 @@ KERNEL void scatter_add_rows(__global const float* from, __global const uint* ro
 }
 
 // Block (token), a thread an expert, `experts` at most blockDim.x: writes the token's `used` experts
-// of the highest score + bias, the lower index first on ties, highest first, each weighed by its
-// score, normalized to sum to one when `normalize` and more than one is used, times `scale`. A score
-// is the expert's share of the softmax of the logits when `softmax`, else sqrt(softplus(logit)).
+// of the highest biased score, the lower index first on ties, highest first, each weighed by its
+// score, normalized to sum to one when `normalize` and more than one is used, times `scale`.
+// `score_by` is a Score.
 KERNEL void route(__global const float* logits, __global const float* bias, __global uint* ids,
-                  __global float* weights, int experts, int used, int normalize, float scale, int softmax) {
+                  __global float* weights, int experts, int used, int normalize, float scale, int score_by) {
     __local struct RouteShared shared;
     const size_t token = blockIdx_x;
     route_token(logits + token * experts, bias, ids + token * used, weights + token * used, experts, used,
-                normalize, scale, softmax, blockDim_x, &shared);
+                normalize, scale, score_by, blockDim_x, &shared);
 }
 
 // Picks a thread of `add_picks` loads at once.

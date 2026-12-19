@@ -837,8 +837,8 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     }
     __syncthreads();
     if (last && threadIdx.x < ROUTE_THREADS) {
-        route_token([=](int e) { return __ldcg(logits + e); }, bias, ids, weights, EXPERTS, USED, 1, 1.0f, 1,
-                    ROUTE_THREADS, route_sync);
+        route_token([=](int e) { return __ldcg(logits + e); }, bias, ids, weights, EXPERTS, USED, 1, 1.0f,
+                    SCORE_SOFTMAX,                    ROUTE_THREADS, route_sync);
     }
 }
 

@@ -4,10 +4,14 @@
 
 #include "reduce.cuh"
 
+// What a router scores an expert by: sqrt(softplus(logit)), its share of the softmax of the logits, or the sigmoid of
+// its logit, the bias added to the sigmoid or to the logit.
+enum Score { SCORE_SQRT_SOFTPLUS, SCORE_SOFTMAX, SCORE_SIGMOID, SCORE_SIGMOID_LOGIT };
+
 // The route kernel's pick for one token, on threads 0 to `threads - 1`, an expert each, `sync()` their barrier.
 template <typename Logit, typename Sync>
 __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsigned* ids, float* weights,
-                                            int experts, int used, int normalize, float scale, int softmax,
+                                            int experts, int used, int normalize, float scale, int score_by,
                                             unsigned threads, Sync sync) {
     __shared__ __align__(16) float shared[1024];
     __shared__ float most_of[32];
@@ -21,7 +25,7 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         picked_id[e] = 0x7fffffffu;
     }
     float score = 0.0f;
-    if (softmax) {
+    if (score_by == SCORE_SOFTMAX) {
         const float warp_most = warp_max(own_logit);
         if (lane == 0) {
             most_of[e / 32] = warp_most;
@@ -46,10 +50,13 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         }
         sync();
         score = share / most_of[0];
+    } else if (score_by == SCORE_SIGMOID || score_by == SCORE_SIGMOID_LOGIT) {
+        score = sigmoid(own_logit);
     } else {
         score = sqrtf(own_logit > 20.0f ? own_logit : log1pf(expf(own_logit)));
     }
-    const float mine = e < experts ? score + own_bias : -INFINITY;
+    const float ranked = score_by == SCORE_SIGMOID_LOGIT ? own_logit : score;
+    const float mine = e < experts ? ranked + own_bias : -INFINITY;
     // An expert's place among its warp's: the lanes that beat it, a tie to the lower lane.
     int own = 0;
 #pragma unroll

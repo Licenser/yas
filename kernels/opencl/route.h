@@ -5,6 +5,10 @@
 
 #include "common.h"
 
+// What a router scores an expert by: sqrt(softplus(logit)), its share of the softmax of the logits,
+// or the sigmoid of its logit, the bias added to the sigmoid or to the logit.
+enum Score { SCORE_SQRT_SOFTPLUS, SCORE_SOFTMAX, SCORE_SIGMOID, SCORE_SIGMOID_LOGIT };
+
 // The local memory of a pick, which the kernel that picks declares.
 struct RouteShared {
     float shared[1024];
@@ -18,7 +22,7 @@ struct RouteShared {
 // each; every thread of the block takes part, for the barriers.
 inline void route_token(__global const float* logits, __global const float* bias, __global uint* ids,
                         __global float* weights, int experts, int used, int normalize, float scale,
-                        int softmax, int threads, __local struct RouteShared* s) {
+                        int score_by, int threads, __local struct RouteShared* s) {
     const int e = threadIdx_x, lane = e % 32, warps = threads / 32;
     const float own_logit = e < experts ? ldcg_f(logits + e) : -INFINITY;
     const float own_bias = e < experts ? bias[e] : 0.0f;
@@ -27,7 +31,7 @@ inline void route_token(__global const float* logits, __global const float* bias
         s->picked_id[e] = 0x7fffffffu;
     }
     float score = 0.0f;
-    if (softmax) {
+    if (score_by == SCORE_SOFTMAX) {
         const float warp_most = warp_max(own_logit);
         if (lane == 0) {
             s->most_of[e / 32] = warp_most;
@@ -52,10 +56,13 @@ inline void route_token(__global const float* logits, __global const float* bias
         }
         syncthreads();
         score = share / s->most_of[0];
+    } else if (score_by == SCORE_SIGMOID || score_by == SCORE_SIGMOID_LOGIT) {
+        score = sigmoid(own_logit);
     } else {
         score = sqrt(own_logit > 20.0f ? own_logit : log1p(exp(own_logit)));
     }
-    const float mine = e < experts ? score + own_bias : -INFINITY;
+    const float ranked = score_by == SCORE_SIGMOID_LOGIT ? own_logit : score;
+    const float mine = e < experts ? ranked + own_bias : -INFINITY;
     // An expert's place among its warp's: the lanes that beat it, a tie to the lower lane.
     int own = 0;
     for (int i = 0; i < 32; ++i) {

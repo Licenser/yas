@@ -15,8 +15,9 @@ use crate::experts::placement::Seat;
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Each, Gpu, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident};
+use crate::ops::sigmoid;
 use crate::quant::WeightType;
-use crate::rows::{RowKernels, Score};
+use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
 use proptest::collection::{btree_set, vec};
@@ -593,28 +594,54 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
 #[test]
 fn routes_on_the_gpu_are_the_hosts() {
     let mut rng = StdRng::seed_from_u64(18);
-    for (experts, used, normalize) in [(6, 3, true), (8, 2, false), (128, 8, true), (384, 6, true)]
-    {
+    let (on_score, on_logit) = (Score::Sigmoid(Biased::Score), Score::Sigmoid(Biased::Logit));
+    for (experts, used, normalize, score) in [
+        (6, 3, true, Score::SqrtSoftplus),
+        (8, 2, false, Score::SqrtSoftplus),
+        (128, 8, true, Score::SqrtSoftplus),
+        (384, 6, true, Score::SqrtSoftplus),
+        (512, 10, true, on_score),
+        (512, 10, true, on_logit),
+    ] {
         let bias = evenly(experts, &mut rng);
         let logits: Vec<f32> = (0..37 * experts)
             .map(|_| rng.random_range(-10.0..10.0))
             .collect();
         for kernels in KERNELS.each() {
             // A router keeps its bias on the GPU it routes on.
-            let router = router(bias.clone(), used, normalize);
+            let router = scoring(score, bias.clone(), used, normalize);
             let want = router.routes(&logits);
             let logits = kernels.gpu.upload(&logits).unwrap();
             let got = (router.routes_on_gpu(kernels, &logits))
                 .and_then(Routes::choices)
                 .unwrap();
             for (token, (got, want)) in got.iter().zip(&want).enumerate() {
-                let what = format!("{used} of {experts}, token {token}");
+                let what = format!("{used} of {experts} by {score:?}, token {token}");
                 assert_eq!(ids(got), ids(want), "{what}");
                 let weights =
                     |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
                 assert_close(&weights(got), &weights(want), 1e-6, &what);
             }
         }
+    }
+}
+
+/// A bias added to the logits ranks the experts by them, one added to the scores by those; either
+/// way the weights are the sigmoids without it.
+#[test]
+fn a_bias_steers_what_it_is_added_to() {
+    let (logits, bias) = ([3.0, 1.0, -4.0], vec![0.0, 0.0, 6.0]);
+    for (biased, want) in [(Biased::Logit, [0, 2]), (Biased::Score, [2, 0])] {
+        let router = scoring(Score::Sigmoid(biased), bias.clone(), 2, false);
+        let choices = router.routes(&logits).remove(0);
+        assert_eq!(ids(&choices), want, "{biased:?}");
+        let weights: Vec<f32> = choices.iter().map(|c| c.weight).collect();
+        assert_close(
+            &weights,
+            &want.map(|e| 1.5 * sigmoid(logits[e])),
+            1e-6,
+            "weights",
+        );
     }
 }
 
@@ -730,7 +757,7 @@ proptest! {
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
         let router = Router::new(Weights::Host(Resident::copy(project)), bias, picking);
-        let choices = router.choose(&scores);
+        let choices = router.choose(&scores, &router.biased(&[], &scores));
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);
         let total: f32 = choices.iter().map(|c| scores[c.expert.0]).sum();
@@ -744,9 +771,14 @@ proptest! {
 /// A router that scores an expert for each of `bias`, of which a token uses `used`, weighed to
 /// sum to 1.5 when `normalize`.
 fn router(bias: Vec<f32>, used: usize, normalize: bool) -> Router<'static> {
+    scoring(Score::SqrtSoftplus, bias, used, normalize)
+}
+
+/// As [`router`], scoring by `score`.
+fn scoring(score: Score, bias: Vec<f32>, used: usize, normalize: bool) -> Router<'static> {
     let experts = bias.len();
     let picking = Picking {
-        score: Score::SqrtSoftplus,
+        score,
         used,
         scale: 1.5,
         normalize,

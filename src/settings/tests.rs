@@ -1,6 +1,6 @@
 use super::{ConfigError, Settings};
 use crate::gguf::{Metadata, Value};
-use crate::rows::Score;
+use crate::rows::{Biased, Score};
 
 /// The metadata of a model whose architecture is `kind`, with `settings`.
 fn metadata(settings: &[(&str, Value)]) -> Metadata {
@@ -40,6 +40,11 @@ fn another_score_than_the_models_is_refused() {
     for (score, own, other) in [
         (Score::Softmax, (1, "softmax"), (4, "sqrtsoftplus")),
         (Score::SqrtSoftplus, (4, "sqrtsoftplus"), (2, "sigmoid")),
+        (
+            Score::Sigmoid(Biased::Score),
+            (2, "sigmoid"),
+            (1, "softmax"),
+        ),
     ] {
         let scored = |settings: &[(&str, Value)]| {
             Settings::new(&metadata(settings), "kind", &[]).scored_by(score)

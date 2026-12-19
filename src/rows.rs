@@ -51,6 +51,15 @@ pub enum Score {
     SqrtSoftplus,
     /// Its share of the softmax over the logits.
     Softmax,
+    /// The sigmoid of its logit.
+    Sigmoid(Biased),
+}
+
+/// What the bias that steers the picks of a router is added to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Biased {
+    Score,
+    Logit,
 }
 
 /// The most experts `route` scores a token for, a thread each, and the most it picks, a lane each.
@@ -460,9 +469,15 @@ impl<'g> RowKernels<'g> {
             block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),
             shared_mem_bytes: 0,
         };
-        let softmax = usize::from(score == Score::Softmax);
-        let [experts, used, normalize, softmax] =
-            [experts, used, usize::from(normalize), softmax].map(int);
+        // As `route.cuh` numbers them.
+        let score = match score {
+            Score::SqrtSoftplus => 0,
+            Score::Softmax => 1,
+            Score::Sigmoid(Biased::Score) => 2,
+            Score::Sigmoid(Biased::Logit) => 3,
+        };
+        let [experts, used, normalize, score] =
+            [experts, used, usize::from(normalize), score].map(int);
         let mut launch = self.gpu.launcher(&self.functions.route);
         launch
             .arg(logits)
@@ -473,7 +488,7 @@ impl<'g> RowKernels<'g> {
             .arg(&used)
             .arg(&normalize)
             .arg(&scale)
-            .arg(&softmax);
+            .arg(&score);
         self.gpu.timed(c"route", 0, || {
             // SAFETY: a block reads its token's logits and writes its token's ids and weights, for
             // which the callers hold room at `to`.

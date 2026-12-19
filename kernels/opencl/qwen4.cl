@@ -746,7 +746,7 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         if (last) {                                                                                                \
-            route_token(logits, bias, ids, weights, EXPERTS, USED, 1, 1.0f, 1, ROUTE_THREADS, &route);             \
+            route_token(logits, bias, ids, weights, EXPERTS, USED, 1, 1.0f, SCORE_SOFTMAX, ROUTE_THREADS, &route); \
         }                                                                                                          \
     }
 
