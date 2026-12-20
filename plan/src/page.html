@@ -901,22 +901,34 @@ function fmtSizes(bytes) {
   return least === most ? fmtB(least) : `${fmtB(least)} to ${fmtB(most)}`;
 }
 
+// The times of layers, as one where they are alike.
+function fmtSpan(times) {
+  const [least, most] = [Math.min(...times), Math.max(...times)];
+  return least === most ? fmtT(least) : `${fmtT(least)} to ${fmtT(most)}`;
+}
+
+// Rates by how much goes at once, as `named` writes an amount.
+function fmtRates(rates, named) {
+  const one = (r) => `${(r.rate / 1e9).toFixed(2)} GB/s`;
+  return rates.length === 1 ? one(rates[0]) : rates.map((r) => `${one(r)} from ${named(r.from)}`).join(", ");
+}
+
 function machineTables() {
   const m = T.machine, md = T.model;
   const w = T.workload;
   $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtSizes(md.expert_bytes)}, ${md.picks} picks a token. ` +
-    `${m.name}: ${fmtT(m.layer_fixed)} fixed part a layer.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
+    `${m.name}: ${fmtSpan(m.layer_fixed)} fixed part a layer.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
   let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th></tr></thead><tbody>';
   m.pools.forEach((p, i) => {
     s += `<tr><td><span class="chip"><i class="bg${D.slot[i]}"></i>${esc(p.name)}</span></td><td class="num">${D.isDisk(i) ? "every expert" : esc(fmtB(p.capacity.bytes))}</td></tr>`;
   });
   s += '</tbody></table><br><table><thead><tr><th>Lane</th><th>From → to</th><th class="num">Rate</th><th class="num">Slots</th><th class="num">Copied</th></tr></thead><tbody>';
   m.lanes.forEach((l, i) => {
-    s += `<tr><td>${esc(l.name)}</td><td>${esc(m.pools[l.from].name)} → ${esc(m.pools[l.to].name)}</td><td class="num">${(l.rate / 1e9).toFixed(2)} GB/s</td><td class="num">${l.slots}</td><td class="num">${esc(fmtB((T.summary.copied || [])[i] || 0))}</td></tr>`;
+    s += `<tr><td>${esc(l.name)}</td><td>${esc(m.pools[l.from].name)} → ${esc(m.pools[l.to].name)}</td><td class="num">${esc(fmtRates(l.rates, (n) => `${n} at once`))}</td><td class="num">${l.over == null ? l.slots : esc(`of ${m.lanes[l.over].name}`)}</td><td class="num">${esc(fmtB((T.summary.copied || [])[i] || 0))}</td></tr>`;
   });
-  s += '</tbody></table><br><table><thead><tr><th>Device</th><th>Runs from</th><th class="num">One expert</th></tr></thead><tbody>';
+  s += '</tbody></table><br><table><thead><tr><th>Device</th><th>Runs from</th><th class="num">Experts of a layer</th></tr></thead><tbody>';
   m.devices.forEach((d) => {
-    s += `<tr><td>${esc(d.name)}</td><td>${esc(m.pools[d.pool].name)}</td><td class="num">${esc(fmtT(d.expert))}</td></tr>`;
+    s += `<tr><td>${esc(d.name)}</td><td>${esc(m.pools[d.pool].name)}</td><td class="num">${esc(fmtRates(d.rates, fmtB))}${d.times > 1 ? `, over each ${d.times} times` : ""}</td></tr>`;
   });
   s += "</tbody></table>";
   $("machine").innerHTML = s;

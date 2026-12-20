@@ -209,7 +209,7 @@ struct State {
     used: Vec<Bytes>,
     /// What each pool holds at most; `None` for the disks.
     capacity: Vec<Option<Bytes>>,
-    /// Each lane's slots, and whether each runs a copy.
+    /// Each lane's slots, and whether each runs a copy, of the lane or of one over its queue.
     busy: Vec<Vec<bool>>,
     /// The space the walk so far set aside in each pool for copies that wait only for a lane.
     claimed: Vec<Bytes>,
@@ -230,7 +230,7 @@ impl State {
         self.used[at] + self.claimed[at] + bytes <= capacity
     }
 
-    /// A slot of `lane` that runs no copy.
+    /// A slot of `lane`, one with a queue of its own, that runs no copy.
     fn free_slot(&self, lane: LaneId) -> Option<Slot> {
         let busy = &self.busy[usize::from(lane.0)];
         let free = busy.iter().position(|busy| !busy)?;
@@ -393,9 +393,10 @@ impl Executor {
         self.state.used[usize::from(pool.0)]
     }
 
-    /// How many copies `lane` runs.
+    /// How many copies `lane` and those over the same queue run.
     pub fn running(&self, lane: LaneId) -> u32 {
-        let busy = self.state.busy[usize::from(lane.0)].iter();
+        let queue = self.machine.queue(lane);
+        let busy = self.state.busy[usize::from(queue.0)].iter();
         busy.filter(|busy| **busy).count() as u32
     }
 
@@ -421,7 +422,8 @@ impl Executor {
         let entry = self.plan.entry(instance.rank);
         let pool = self.machine.lane(lane).to;
         self.state.held.set(pool, entry.expert, true);
-        self.state.busy[usize::from(lane.0)][slot.0 as usize] = false;
+        let queue = self.machine.queue(lane);
+        self.state.busy[usize::from(queue.0)][slot.0 as usize] = false;
         next(instance, entry, cursor, out);
         Ok(())
     }
@@ -509,14 +511,15 @@ impl Walk<'_> {
                         wait(instance, expert, cursor, space, self.out);
                         return again;
                     }
-                    let Some(slot) = self.state.free_slot(lane) else {
+                    let queue = self.machine.queue(lane);
+                    let Some(slot) = self.state.free_slot(queue) else {
                         self.state.claimed[at] += bytes;
                         let busy = Some(Wait::Lane { lane });
                         wait(instance, expert, cursor, busy, self.out);
                         return again;
                     };
                     self.state.used[at] += bytes;
-                    self.state.busy[usize::from(lane.0)][slot.0 as usize] = true;
+                    self.state.busy[usize::from(queue.0)][slot.0 as usize] = true;
                     cursor.copying = Some((lane, slot));
                     wait(instance, expert, cursor, None, self.out);
                     self.counts.copies += 1;

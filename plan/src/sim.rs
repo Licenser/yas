@@ -11,12 +11,13 @@
 //! What it leaves out, or makes simpler:
 //!
 //! - Only decoding: one token a cycle. No prefill, no drafting, no conversation caches.
-//! - The copies a lane runs at once share its rate evenly; one copy alone gets all of it. Lanes do
-//!   not slow one another, though some share host memory or a bus in a real machine.
+//! - The copies a lane runs at once share evenly the rate measured for so many of them. Lanes do not
+//!   slow one another, though some share host memory or a bus in a real machine.
 //! - Reading a picked expert from the disk shares the lane's rate like a copy, but starts at once,
 //!   beside the copies in the lane's slots.
-//! - Each layer's fixed part takes the same time, and the devices do not slow one another.
-//! - An expert's cost is the same each time on a device, whatever the other picks.
+//! - The experts a device has at hand as a layer is routed run as one piece of work; one read from the
+//!   disk for the layer runs apart.
+//! - A layer's fixed part takes the same time for each token, and the devices do not slow one another.
 //! - Copies and drops take effect at once at their end; drops take no time.
 //! - Jitter, where asked for, adds a random delay of up to its length to each copy after its bytes
 //!   are moved, which holds the lane's slot but not its rate. It is off by default.
@@ -35,7 +36,9 @@ use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, LayerSpan, RunMark, Sample, Summary, Tally, TokenSpan,
     Trace, WaitSpan, Waits,
 };
-use crate::units::{Bytes, Cycle, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Time, Tokens};
+use crate::units::{
+    Bytes, Cycle, ExpertId, LaneId, Layer, Places, PoolId, Rates, Seconds, Time, Tokens,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -63,6 +66,8 @@ pub enum SimError {
     Stuck(Expired),
     #[error("{} tokens were recorded, fewer than the {} to play", .got.0, .want.0)]
     Recorded { got: Tokens, want: Tokens },
+    #[error("fixed times for {got} layers of a model of {want}")]
+    Layers { got: usize, want: usize },
 }
 
 /// The bytes left below which a copy counts as moved, against rounding.
@@ -100,6 +105,10 @@ fn run(
     workload: &Workload,
     recording: Option<&Recording>,
 ) -> Result<Trace, SimError> {
+    let (got, want) = (machine.layer_fixed.len(), model.layers.0 as usize);
+    if got != want {
+        return Err(SimError::Layers { got, want });
+    }
     let held = Holdings::cold(machine, model);
     let executor = Executor::new(machine.clone(), model, plan.clone(), held)?;
     let mut sim = Sim::new(machine, model, plan, workload, executor);
@@ -163,10 +172,10 @@ impl Happening {
     }
 }
 
-/// The copies and reads a lane moves bytes for, sharing its rate.
+/// The copies and reads a lane moves bytes for, sharing its rate for so many.
 #[derive(Clone, Debug)]
 struct Flows {
-    rate: f64,
+    rates: Rates,
     /// When `active` was last brought up to date.
     since: Time,
     /// Raised on each change, so that ticks planned before it are ignored.
@@ -204,7 +213,7 @@ impl Flows {
     /// Moves the bytes of each on to `now`.
     fn progress(&mut self, now: Time) {
         if !self.active.is_empty() {
-            let each = self.rate / self.active.len() as f64 * (now - self.since).0;
+            let each = self.share() * (now - self.since).0;
             self.active.iter_mut().for_each(|flow| flow.left -= each);
         }
         self.since = now;
@@ -214,8 +223,13 @@ impl Flows {
     fn soonest(&self) -> Option<Time> {
         let left = self.active.iter().map(|flow| flow.left);
         let least = left.min_by(f64::total_cmp)?;
-        let share = self.rate / self.active.len() as f64;
-        Some(self.since + Seconds(least.max(0.0) / share))
+        Some(self.since + Seconds(least.max(0.0) / self.share()))
+    }
+
+    /// The bytes that each of those running moves a second.
+    fn share(&self) -> f64 {
+        let count = self.active.len();
+        self.rates.at(count as u64).0 / count as f64
     }
 }
 
@@ -271,7 +285,7 @@ impl<'a> Sim<'a> {
         executor: Executor,
     ) -> Self {
         let flows = |lane: &crate::machine::Lane| Flows {
-            rate: lane.rate.0,
+            rates: lane.rates.clone(),
             since: Time(0.0),
             version: 0,
             active: Vec::new(),
@@ -385,7 +399,7 @@ impl<'a> Sim<'a> {
                     routed: self.now,
                     end: self.now,
                 });
-                let routed = self.now + self.machine.layer_fixed;
+                let routed = self.now + self.machine.layer_fixed[moment.layer.0 as usize];
                 self.push(routed, Happening::Route(cycle, moment.layer));
             }
             Edge::End if next.0 < self.model.layers.0 => {
@@ -412,6 +426,7 @@ impl<'a> Sim<'a> {
             span.routed = self.now;
         }
         let picks = mem::take(&mut self.keys);
+        let (mut ready, mut together) = (Vec::new(), vec![Bytes(0); self.free.len()]);
         for &(_, index) in &picks {
             let expert = ExpertId {
                 layer,
@@ -431,25 +446,40 @@ impl<'a> Sim<'a> {
                     let bytes = self.model.bytes(expert);
                     self.flow(lane, Moving::Pick(pick), bytes, Seconds(0.0));
                 }
-                None => self.start(pick),
+                None => {
+                    together[usize::from(run.device.0)] += self.model.bytes(expert);
+                    ready.push(pick);
+                }
             }
+        }
+        for pick in ready {
+            let bytes = together[usize::from(pick.run.device.0)];
+            self.start(pick, Some(bytes));
         }
         self.keys = picks;
         self.end_once_read(cycle, layer);
         Ok(())
     }
 
-    /// Has the device of `pick` run it, after what it has to run so far.
-    fn start(&mut self, pick: Pick) {
+    /// Has the device of `pick` run it, after what it has to run so far: alone, or for its share of
+    /// what experts of `together` bytes in all take.
+    fn start(&mut self, pick: Pick, together: Option<Bytes>) {
         let Pick {
             cycle,
             expert,
             run,
             places,
         } = pick;
+        let (own, all) = (self.model.bytes(expert), together.unwrap_or(Bytes(0)));
+        let cost = if all > own {
+            let share = own.0 as f64 / all.0 as f64;
+            Seconds(self.machine.device(run.device).takes(all).0 * share)
+        } else {
+            run.cost
+        };
         let free = &mut self.free[usize::from(run.device.0)];
         let start = if self.now > *free { self.now } else { *free };
-        *free = start + run.cost;
+        *free = start + cost;
         self.runs.push(RunMark {
             cycle,
             layer: expert.layer,
@@ -457,7 +487,7 @@ impl<'a> Sim<'a> {
             device: run.device,
             from: run.from,
             start,
-            cost: run.cost,
+            cost,
             places,
         });
     }
@@ -538,7 +568,7 @@ impl<'a> Sim<'a> {
                     self.picks_read.count += 1;
                     let routed = self.layers.last().map_or(now, |span| span.routed);
                     self.picks_read.seconds += now - routed;
-                    self.start(pick);
+                    self.start(pick, None);
                     self.end_once_read(pick.cycle, pick.expert.layer);
                 }
             }

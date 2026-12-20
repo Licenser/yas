@@ -1,5 +1,8 @@
 //! The values plans, the executor and the simulator deal in, each its own type.
 
+#[cfg(test)]
+mod tests;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
@@ -67,6 +70,46 @@ impl Rate {
     /// So many gigabytes (10⁹ bytes) each second.
     pub const fn gb(gb: f64) -> Self {
         Self(gb * 1e9)
+    }
+}
+
+/// How fast work goes that there is `from` up to twice as much of.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Measured {
+    pub from: u64,
+    pub rate: Rate,
+}
+
+/// How fast work goes by how much of it there is at once, as measured for some doublings of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Rates(pub Vec<Measured>);
+
+impl Rates {
+    /// The same rate for any amount.
+    pub fn flat(rate: Rate) -> Self {
+        Self(vec![Measured { from: 1, rate }])
+    }
+
+    /// The rate of `amount` of work, by the nearest doubling measured, the lower of two as near.
+    ///
+    /// # Panics
+    ///
+    /// When none was measured.
+    pub fn at(&self, amount: u64) -> Rate {
+        let doublings = |amount: u64| amount.max(1).ilog2();
+        let far = |measured: &&Measured| {
+            let from = doublings(measured.from);
+            (from.abs_diff(doublings(amount)), from)
+        };
+        let nearest = self.0.iter().min_by_key(far);
+        nearest.expect("a rate that was measured").rate
+    }
+
+    /// Whether some rate was measured and each is one that work gets done at.
+    pub fn work(&self) -> bool {
+        let quick = |measured: &Measured| measured.rate.0.is_finite() && measured.rate.0 > 0.0;
+        !self.0.is_empty() && self.0.iter().all(quick)
     }
 }
 

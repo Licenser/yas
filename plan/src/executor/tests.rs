@@ -4,7 +4,7 @@ use crate::model::Model;
 use crate::plan::{Action, Edge, Entry, Event, Expiry, Moment, Plan, Target};
 use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rank,
-    Rate, Seconds, Slot, Slots, Step,
+    Rate, Rates, Seconds, Slot, Slots, Step,
 };
 
 const DISK: PoolId = PoolId(0);
@@ -31,13 +31,15 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
         name: name.to_owned(),
         from,
         to,
-        rate: Rate::gb(1.0),
+        rates: Rates::flat(Rate::gb(1.0)),
         slots: Slots(slots),
+        over: None,
     };
     let device = |name: &str, pool, ms| Device {
         name: name.to_owned(),
         pool,
-        expert: Seconds::ms(ms),
+        rates: Rates::flat(Rate(Bytes::mib(1).0 as f64 / Seconds::ms(ms).0)),
+        times: 1,
     };
     Machine {
         name: "test".to_owned(),
@@ -58,7 +60,7 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
             device("card0", CARD, 0.1),
             device("card1", CARD1, 0.2),
         ],
-        layer_fixed: Seconds::ms(0.1),
+        layer_fixed: vec![Seconds::ms(0.1); 4],
     }
 }
 

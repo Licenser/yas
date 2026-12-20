@@ -10,12 +10,17 @@ use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Seconds, Slots,
+    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Rates, Seconds,
+    Slots,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// The layers of the example model, and the bytes of each of its experts.
+const LAYERS: usize = 24;
+const EXPERT: Bytes = Bytes::mib(8);
 
 /// How the made-up pick chances lean.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,7 +36,7 @@ pub enum Skew {
 /// A model of 24 layers of 64 experts of 8 MiB, of which each token picks 6, with chances that
 /// lean as `skew` says, shuffled by `seed`.
 pub fn model(skew: Skew, seed: u64) -> Model {
-    let layers = Layers(24);
+    let layers = Layers(LAYERS as u32);
     let experts = Experts(64);
     let mut rng = StdRng::seed_from_u64(seed);
     let mut chances = Vec::with_capacity(layers.0 as usize * experts.0 as usize);
@@ -47,7 +52,7 @@ pub fn model(skew: Skew, seed: u64) -> Model {
         name: "example-moe".to_owned(),
         layers,
         experts,
-        expert_bytes: vec![Bytes::mib(8); layers.0 as usize],
+        expert_bytes: vec![EXPERT; LAYERS],
         picks: Picks(6),
         chances,
     }
@@ -87,7 +92,7 @@ pub fn one_card() -> Machine {
         pools,
         lanes,
         devices,
-        layer_fixed: Seconds::ms(0.25),
+        layer_fixed: vec![Seconds::ms(0.25); LAYERS],
     }
 }
 
@@ -116,7 +121,7 @@ pub fn two_cards() -> Machine {
         pools,
         lanes,
         devices,
-        layer_fixed: Seconds::ms(0.3),
+        layer_fixed: vec![Seconds::ms(0.3); LAYERS],
     }
 }
 
@@ -141,7 +146,7 @@ pub fn slow_disk() -> Machine {
         pools,
         lanes,
         devices,
-        layer_fixed: Seconds::ms(0.3),
+        layer_fixed: vec![Seconds::ms(0.3); LAYERS],
     }
 }
 
@@ -164,16 +169,19 @@ fn lane(name: &str, from: u16, to: u16, rate: Rate, slots: u32) -> Lane {
         name: name.to_owned(),
         from: PoolId(from),
         to: PoolId(to),
-        rate,
+        rates: Rates::flat(rate),
         slots: Slots(slots),
+        over: None,
     }
 }
 
+/// A device that runs an expert of the example model in `expert`.
 fn device(name: &str, pool: u16, expert: Seconds) -> Device {
     Device {
         name: name.to_owned(),
         pool: PoolId(pool),
-        expert,
+        rates: Rates::flat(Rate(EXPERT.0 as f64 / expert.0)),
+        times: 1,
     }
 }
 

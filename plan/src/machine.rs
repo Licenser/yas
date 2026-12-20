@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Seconds, Slots};
+use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rates, Seconds, Slots};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -18,8 +18,8 @@ pub struct Machine {
     pub lanes: Vec<Lane>,
     /// The cards and the CPU, by `DeviceId`.
     pub devices: Vec<Device>,
-    /// What each layer takes besides its routed experts: attention, norms, the router.
-    pub layer_fixed: Seconds,
+    /// What each layer takes besides its routed experts, by `Layer`: attention, norms, the router.
+    pub layer_fixed: Vec<Seconds>,
 }
 
 /// A memory that holds experts.
@@ -45,10 +45,12 @@ pub struct Lane {
     pub name: String,
     pub from: PoolId,
     pub to: PoolId,
-    /// How fast it copies, shared by the copies it runs at once.
-    pub rate: Rate,
+    /// How fast the copies it runs at once go together, by how many they are; each gets as much.
+    pub rates: Rates,
     /// How many copies it may run at once, as so many disk readers.
     pub slots: Slots,
+    /// The lane whose slots its copies take, where both go over one queue.
+    pub over: Option<LaneId>,
 }
 
 /// What runs experts: a card or the CPU.
@@ -57,8 +59,18 @@ pub struct Device {
     pub name: String,
     /// The pool it runs experts from.
     pub pool: PoolId,
-    /// What running one expert for one token takes.
-    pub expert: Seconds,
+    /// How fast it runs the experts of a layer, by the bytes it goes over for them all.
+    pub rates: Rates,
+    /// How many times it goes over an expert's bytes to run it for one token.
+    pub times: u32,
+}
+
+impl Device {
+    /// How long running experts of `bytes` in all takes for one token of a layer.
+    pub fn takes(&self, bytes: Bytes) -> Seconds {
+        let over = Bytes(bytes.0 * u64::from(self.times));
+        over.at(self.rates.at(over.0))
+    }
 }
 
 /// Where a picked expert runs, and what that takes.
@@ -69,7 +81,7 @@ pub struct Run {
     pub from: PoolId,
     /// The lane that reads it first, where only the disk holds it.
     pub read: Option<LaneId>,
-    /// What running it takes, once it is read.
+    /// What running it alone takes, once it is read.
     pub cost: Seconds,
 }
 
@@ -86,8 +98,12 @@ pub enum MachineError {
     LaneIntoDisk(LaneId),
     #[error("lane {0:?} has no slots or no rate")]
     LaneIdle(LaneId),
+    #[error("lane {0:?} goes over the queue of a lane that does not exist or has none of its own")]
+    LaneQueue(LaneId),
     #[error("device {0:?} names a pool that does not exist or is the disk")]
     DevicePool(DeviceId),
+    #[error("device {0:?} has no rate")]
+    DeviceIdle(DeviceId),
     #[error("no lane copies from the disk into a pool a device runs from")]
     NoRead,
 }
@@ -103,6 +119,11 @@ impl Machine {
 
     pub fn device(&self, device: DeviceId) -> &Device {
         &self.devices[usize::from(device.0)]
+    }
+
+    /// The lane whose slots the copies of `lane` take: its own, unless it goes over another's queue.
+    pub fn queue(&self, lane: LaneId) -> LaneId {
+        self.lane(lane).over.unwrap_or(lane)
     }
 
     /// The pools with their ids.
@@ -142,14 +163,21 @@ impl Machine {
             if self.is_disk(lane.to) {
                 return Err(MachineError::LaneIntoDisk(id));
             }
-            let quick = lane.rate.0.is_finite() && lane.rate.0 > 0.0;
-            if lane.slots.0 == 0 || !quick {
+            if lane.slots.0 == 0 || !lane.rates.work() {
                 return Err(MachineError::LaneIdle(id));
+            }
+            let queue = |over: LaneId| self.lanes.get(usize::from(over.0));
+            let own = |over| queue(over).is_some_and(|lane| lane.over.is_none());
+            if lane.over.is_some_and(|over| !own(over)) {
+                return Err(MachineError::LaneQueue(id));
             }
         }
         for (id, device) in self.device_ids() {
             if usize::from(device.pool.0) >= pools || self.is_disk(device.pool) {
                 return Err(MachineError::DevicePool(id));
+            }
+            if device.times == 0 || !device.rates.work() {
+                return Err(MachineError::DeviceIdle(id));
             }
         }
         let read = |lane: &Lane| {
@@ -173,7 +201,7 @@ impl Machine {
             device: id,
             from: device.pool,
             read: None,
-            cost: device.expert,
+            cost: device.takes(bytes),
         });
         // Only what lies nowhere else is read from the disk.
         held.min_by(soonest).or_else(|| {
@@ -187,9 +215,9 @@ impl Machine {
                         device: id,
                         from: lane.from,
                         read: Some(read),
-                        cost: device.expert,
+                        cost: device.takes(bytes),
                     };
-                    (bytes.at(lane.rate) + device.expert, run)
+                    (bytes.at(lane.rates.at(1)) + run.cost, run)
                 })
             });
             let first = runs.min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0));

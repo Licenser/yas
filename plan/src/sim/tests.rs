@@ -6,8 +6,8 @@ use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
 use crate::recording::Recording;
 use crate::trace::{Broken, Trace};
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Seconds, Slots,
-    Tokens,
+    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate, Rates,
+    Seconds, Slots, Tokens,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +20,11 @@ const UP: LaneId = LaneId(1);
 /// A megabyte, which the read lane moves in a millisecond.
 const MB: Bytes = Bytes(1_000_000);
 
+/// The rates of a device that runs each expert of a megabyte in `took`.
+fn each_in(took: Seconds) -> Rates {
+    Rates::flat(Rate(MB.0 as f64 / took.0))
+}
+
 /// A machine whose host holds four experts and whose card two; the disk is read at a gigabyte a
 /// second by `reads` readers, and the card is fed at ten.
 fn machine(reads: u32) -> Machine {
@@ -31,13 +36,15 @@ fn machine(reads: u32) -> Machine {
         name: name.to_owned(),
         from,
         to,
-        rate,
+        rates: Rates::flat(rate),
         slots: Slots(slots),
+        over: None,
     };
     let device = |name: &str, pool, ms| Device {
         name: name.to_owned(),
         pool,
-        expert: Seconds::ms(ms),
+        rates: each_in(Seconds::ms(ms)),
+        times: 1,
     };
     Machine {
         name: "test".to_owned(),
@@ -54,7 +61,7 @@ fn machine(reads: u32) -> Machine {
             lane("up", HOST, CARD, Rate::gb(10.0), 1),
         ],
         devices: vec![device("cpu", HOST, 1.0), device("card", CARD, 0.1)],
-        layer_fixed: Seconds::ms(0.2),
+        layer_fixed: vec![Seconds::ms(0.2); 2],
     }
 }
 
@@ -114,6 +121,101 @@ fn a_copy_takes_its_bytes_over_the_rate() {
         panic!("one copy");
     };
     assert!(close(start, 0.0) && close(end, 1e-3));
+}
+
+/// The copies of a lane go together at the rate measured for as many of them, each with its share,
+/// and faster or slower once one is done.
+#[test]
+fn copies_go_at_the_rate_measured_for_as_many() {
+    let mut machine = machine(3);
+    let rate = |(from, gb)| Measured {
+        from,
+        rate: Rate::gb(gb),
+    };
+    machine.lanes[READ.0 as usize].rates = Rates([(1, 1.0), (2, 4.0)].map(rate).to_vec());
+    let model = Model {
+        expert_bytes: vec![MB, Bytes(3 * MB.0)],
+        ..model(4, 0)
+    };
+    let read = |expert| Entry {
+        expert,
+        steps: vec![held(HOST, READ)],
+    };
+    let entries = [ExpertId::new(0, 0), ExpertId::new(1, 0)]
+        .map(read)
+        .to_vec();
+    let trace = simulate(&machine, &model, &Plan { entries }, &workload(1, 1)).unwrap();
+    // Both move a megabyte in half a millisecond, then the larger its other two alone.
+    let [(_, first), (_, second)] = spans(&trace)[..] else {
+        panic!("two copies");
+    };
+    assert!(
+        close(first, 0.5e-3) && close(second, 2.5e-3),
+        "{first} {second}"
+    );
+}
+
+/// Copies of two lanes over one queue of a slot go one after another.
+#[test]
+fn lanes_over_one_queue_take_turns() {
+    let mut machine = machine(1);
+    let again = Lane {
+        over: Some(READ),
+        ..machine.lanes[READ.0 as usize].clone()
+    };
+    machine.lanes.push(again);
+    let read = |(index, lane)| Entry {
+        expert: ExpertId::new(0, index),
+        steps: vec![held(HOST, lane)],
+    };
+    let entries = [(0, READ), (1, LaneId(2))].map(read).to_vec();
+    let trace = simulate(&machine, &model(4, 0), &Plan { entries }, &workload(1, 1)).unwrap();
+    let [first, second] = spans(&trace)[..] else {
+        panic!("two copies");
+    };
+    assert!(close(first.1, 1e-3) && close(second.0, 1e-3) && close(second.1, 2e-3));
+}
+
+/// What a layer's experts take on a device is what the device takes for all their bytes together, each
+/// gone over as often as it says.
+#[test]
+fn a_devices_experts_go_at_the_rate_of_their_bytes_together() {
+    let mut machine = machine(4);
+    let rate = |(from, gb)| Measured {
+        from,
+        rate: Rate::gb(gb),
+    };
+    machine.devices[0].times = 2;
+    machine.devices[0].rates = Rates([(1 << 20, 1.0), (4 << 20, 4.0)].map(rate).to_vec());
+    let takes = |experts: u64| machine.devices[0].takes(Bytes(MB.0 * experts)).0;
+    assert!(close(takes(1), 2e-3) && close(takes(3), 1.5e-3));
+    let model = model(3, 3);
+    let recording = "answer 1\npass 1 1\n0 0 1\n0 1 1\n0 2 1\n1 0 1\n1 1 1\n1 2 1\n";
+    let recording = Recording::parse(recording, &model).unwrap();
+    let wait = Expiry::within(Moment::start(Layer(1)));
+    let read = |index| Entry {
+        expert: ExpertId::new(1, index),
+        steps: vec![Action {
+            expiry: wait,
+            ..held(HOST, READ)
+        }],
+    };
+    let plan = Plan {
+        entries: (0..3).map(read).collect(),
+    };
+    let trace = play(&machine, &model, &plan, &workload(1, 1), &recording).unwrap();
+    let runs = trace.runs.iter().filter(|run| run.layer == Layer(1));
+    let took: f64 = runs.map(|run| run.cost.0).sum();
+    assert!(close(took, 1.5e-3), "{took}");
+}
+
+/// A machine that tells the fixed times of fewer layers than the model has runs nothing.
+#[test]
+fn a_machine_must_tell_each_layers_time() {
+    let mut machine = machine(1);
+    machine.layer_fixed.pop();
+    let ran = simulate(&machine, &model(4, 0), &reads(1), &workload(1, 1));
+    assert_eq!(ran.unwrap_err(), SimError::Layers { got: 1, want: 2 });
 }
 
 #[test]
@@ -184,7 +286,10 @@ fn a_layer_takes_its_fixed_part_and_then_its_slowest_device() {
     let mut previous = 0.0;
     for span in &trace.layers {
         assert!(close(span.start.0, previous));
-        assert!(close((span.routed - span.start).0, machine.layer_fixed.0));
+        assert!(close(
+            (span.routed - span.start).0,
+            machine.layer_fixed[0].0
+        ));
         let devices = 0..machine.devices.len() as u16;
         let end = |device| ends.get(&(span.cycle.0, span.layer.0, device)).copied();
         assert!(close(
@@ -308,9 +413,9 @@ fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
     // The expert reaches the host quickly and runs there for long; meanwhile its slow copy to the
     // card finishes, and the next step drops it from the host while it runs.
     let mut machine = machine(1);
-    machine.lanes[READ.0 as usize].rate = Rate::gb(10.0);
-    machine.lanes[UP.0 as usize].rate = Rate::gb(0.1);
-    machine.devices[0].expert = Seconds::ms(20.0);
+    machine.lanes[READ.0 as usize].rates = Rates::flat(Rate::gb(10.0));
+    machine.lanes[UP.0 as usize].rates = Rates::flat(Rate::gb(0.1));
+    machine.devices[0].rates = each_in(Seconds::ms(20.0));
     let model = Model {
         experts: Experts(1),
         picks: Picks(1),
@@ -369,11 +474,11 @@ fn board(due: &[u32]) -> Trace {
     machine.lanes = vec![Lane {
         from: DISK,
         to: PoolId(1),
-        rate: Rate::gb(20.0),
+        rates: Rates::flat(Rate::gb(20.0)),
         ..machine.lanes[0].clone()
     }];
     machine.devices.truncate(1);
-    machine.layer_fixed = ms;
+    machine.layer_fixed = vec![ms; 4];
     let model = Model {
         layers: Layers(4),
         expert_bytes: vec![expert_bytes; 4],

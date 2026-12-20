@@ -1,6 +1,6 @@
 use super::{Capacity, Device, Lane, MachineError};
 use crate::example::one_card;
-use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Seconds, Slots};
+use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Rates, Slots};
 
 const DISK: PoolId = PoolId(0);
 const HOST: PoolId = PoolId(1);
@@ -40,6 +40,17 @@ fn lanes_and_devices_must_name_fitting_pools() {
     machine.lanes[0].slots = Slots(0);
     assert_eq!(machine.check(), Err(MachineError::LaneIdle(LaneId(0))));
 
+    // A lane goes over the queue of one that exists and has its own.
+    for over in [LaneId(1), LaneId(9)] {
+        let mut machine = one_card();
+        machine.lanes[1].over = Some(over);
+        assert_eq!(machine.check(), Err(MachineError::LaneQueue(LaneId(1))));
+    }
+
+    let mut machine = one_card();
+    machine.devices[0].rates = Rates(Vec::new());
+    assert_eq!(machine.check(), Err(MachineError::DeviceIdle(DeviceId(0))));
+
     let mut machine = one_card();
     machine.devices[1].pool = DISK;
     assert_eq!(machine.check(), Err(MachineError::DevicePool(DeviceId(1))));
@@ -49,13 +60,14 @@ fn lanes_and_devices_must_name_fitting_pools() {
 fn an_expert_runs_where_it_lies_even_where_a_read_would_be_quicker() {
     // A very quick lane from the disk to the card, and a very slow CPU.
     let mut machine = one_card();
-    machine.devices[0].expert = Seconds(1.0);
+    machine.devices[0].rates = Rates::flat(Rate(1.0));
     machine.lanes.push(Lane {
         name: "direct".to_owned(),
         from: DISK,
         to: CARD,
-        rate: Rate::gb(1e6),
+        rates: Rates::flat(Rate::gb(1e6)),
         slots: Slots(1),
+        over: None,
     });
     let bytes = Bytes::mib(8);
     let run = machine.fastest(bytes, |pool| pool == HOST || pool == DISK);
@@ -68,19 +80,20 @@ fn an_expert_runs_where_it_lies_even_where_a_read_would_be_quicker() {
     assert_eq!((run.device, run.from), (DeviceId(1), DISK));
     assert_eq!(
         (run.read, run.cost),
-        (Some(LaneId(3)), machine.devices[1].expert)
+        (Some(LaneId(3)), machine.devices[1].takes(bytes))
     );
 }
 
 #[test]
 fn of_devices_as_quick_the_first_runs_it() {
     let mut machine = one_card();
-    let quick = machine.devices[1].expert;
-    machine.devices[0].expert = quick;
+    let quick = machine.devices[1].rates.clone();
+    machine.devices[0].rates = quick.clone();
     machine.devices.push(Device {
         name: "again".to_owned(),
         pool: CARD,
-        expert: quick,
+        rates: quick,
+        times: 1,
     });
     let run = machine.fastest(Bytes::mib(8), |pool| pool != DISK);
     assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
