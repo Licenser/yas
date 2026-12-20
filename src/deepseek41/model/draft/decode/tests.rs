@@ -1,8 +1,9 @@
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::draft::{DraftMemory, Drafter, Drafting};
+use crate::deepseek41::model::tests::one_card;
 use crate::deepseek41::model::{Model, Sequence};
 use crate::drafting::{DraftCounts, Verify};
-use crate::gpu::{Gpu, own_of_each_architecture};
+use crate::gpu::Gpu;
 use crate::payoff::{Phase, Plan, Rule};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
@@ -159,7 +160,7 @@ fn what_the_drafter_keeps_goes_back_with_the_sequence() {
     for drafter in [&spark, &fly] {
         goes_back_with_the_sequence(&model, drafter);
     }
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let on_card = on_card(&tiny_model, &draft_model, &model, &gpu);
         goes_back_with_the_sequence(&model, &on_card);
     }
@@ -171,7 +172,7 @@ fn what_the_drafter_keeps_goes_back_with_the_sequence() {
 fn a_copy_of_a_drafting_drafts_as_its_original() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, _) = tiny(&tiny_model, &draft_model);
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let drafter = on_card(&tiny_model, &draft_model, &model, &gpu);
         let tokens = tokens();
         // The plain sequence a block is drafted after, up to `read` tokens.

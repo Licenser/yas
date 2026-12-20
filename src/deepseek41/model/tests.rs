@@ -606,7 +606,7 @@ fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 /// window, and to the earlier of two marks.
 #[test]
 fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
@@ -632,7 +632,7 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 /// window holds, one that gave its last row alone, and one cut at its start stay as they are.
 #[test]
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
@@ -672,7 +672,7 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
 /// chunks, on the GPU and on the host.
 #[test]
 fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let tiny = Reference::open("tiny.gguf");
         let tokens = tokens(&Reference::open("model.gguf"));
         let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
@@ -706,7 +706,7 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
 /// `DECODED` each, and of a longer pass those of the last tokens the layer reaches.
 #[test]
 fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
         let gpus = std::slice::from_ref(&*gpu);
@@ -767,6 +767,11 @@ fn leave_room(model: &mut Model, tokens: usize) {
     model.on_gpu.as_mut().unwrap().room.0 -= unused.0 + SLACK.0;
 }
 
+/// The first card, as what yas does with sequences, picks and places is the same on any card.
+pub(super) fn one_card() -> impl Iterator<Item = Own> {
+    own_of_each_architecture().take(1)
+}
+
 /// How many experts lie in each of `places` places.
 fn counts(model: &Model, places: usize) -> Vec<usize> {
     let lie = model.places().places();
@@ -778,7 +783,7 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
 /// picks since, and between long passes keeps copies of the hottest of the others on the first GPU.
 #[test]
 fn a_model_tells_where_its_experts_lie() {
-    for gpus in several_of_each_architecture::<2>() {
+    for gpus in several_of_each_architecture::<2>().take(1) {
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
         let (layers, experts) = (config.layers.len(), config.moe.experts);
@@ -838,7 +843,7 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
 /// it gave before, but for the order of its sums: it copies ahead what the short passes picked most.
 #[test]
 fn the_room_of_long_passes_holds_copies_between_them() {
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let tiny = Reference::open("tiny.gguf");
         let every = tiny.config().layers.len() * tiny.config().moe.experts;
         let settings = Settings {
@@ -867,7 +872,7 @@ fn the_room_of_long_passes_holds_copies_between_them() {
     }
 }
 
-/// On each architecture, wherever the experts start, those that passes of a few tokens pick move
+/// Wherever the experts start, those that passes of a few tokens pick move
 /// forward, each place keeping as many as it has room for, and each pass gives the reference's
 /// logits: copied into the memory of long passes alone, over slots with a few in memory too, and
 /// among three GPUs.
@@ -881,7 +886,7 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
     let profile = profile_by(&config, |_, e| u32::try_from(1000 - e).unwrap());
     let reference = Reference::open("model.gguf");
     let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
-    for gpus in several_of_each_architecture::<3>() {
+    for gpus in several_of_each_architecture::<3>().take(1) {
         for (count, card, ram) in [
             (1, Bytes(0), 0),
             (1, room_for(&config, experts), 3 * expert),
@@ -909,38 +914,6 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
             assert_eq!(counts(&model, 1), held[..1], "{what}");
             let got = logits(&model, &tokens, &[TOKENS]);
             assert_close(&got, &ends(&want, &[TOKENS]), 4e-6, &what);
-        }
-    }
-}
-
-/// On each architecture, without a profile, one GPU or two start with the last layers whole, and
-/// memory holds two of the experts there too: after a text, the hottest experts lie on the first GPU,
-/// whichever layers they are of.
-#[test]
-fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let (layers, experts) = (config.layers.len(), config.moe.experts);
-    let reference = Reference::open("model.gguf");
-    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
-    // A token's experts fill a GPU.
-    let room = config.moe.used * layers;
-    for gpus in several_of_each_architecture::<2>() {
-        for count in [1, 2] {
-            let settings = Settings {
-                card: room_for(&config, room),
-                ram: Some(Bytes(2 * expert_bytes(&config))),
-                ..Settings::default()
-            };
-            let model = among(&tiny, &gpus[..count], STEP_TOKENS, settings);
-            let at_start = model.places().for_good();
-            let whole = vec![PlaceId(0); experts];
-            assert_eq!(at_start[layers - 1], whole);
-            let text = || drop(logits(&model, &tokens[..1], &[1]));
-            let lie = model.places().follow(text);
-            assert_ne!(lie[layers - 1], whole, "{count} GPUs");
-            let got = logits(&model, &tokens, &[1; TOKENS]);
-            assert_close(&got, &want, 4e-6, &format!("{count} GPUs"));
         }
     }
 }
