@@ -26,8 +26,6 @@ pub enum ModelError {
     Chances { got: usize, want: usize },
     #[error("layer {0:?} has a chance that is negative or not a number")]
     Chance(Layer),
-    #[error("layer {0:?} has fewer experts with a chance than a token picks")]
-    TooFew(Layer),
     #[error("{got} sizes of experts for {want} layers")]
     Sizes { got: usize, want: usize },
     #[error("an expert has no bytes")]
@@ -96,10 +94,13 @@ impl Model {
         let chances = self.chances(expert.layer);
         let total: f64 = chances.iter().map(|chance| chance.0).sum();
         let own = chances[expert.index.0 as usize].0;
+        if total == 0.0 {
+            return 0.0;
+        }
         f64::from(self.picks.0) * own / total
     }
 
-    /// Fails unless every layer has a chance for each expert and enough experts to pick.
+    /// Fails unless every layer has a chance for each expert, of 0 at least.
     pub fn check(&self) -> Result<(), ModelError> {
         if self.chances.len() != self.count() {
             let (got, want) = (self.chances.len(), self.count());
@@ -117,10 +118,6 @@ impl Model {
             let fair = |chance: &Chance| chance.0.is_finite() && chance.0 >= 0.0;
             if !chances.iter().all(fair) {
                 return Err(ModelError::Chance(layer));
-            }
-            let some = chances.iter().filter(|chance| chance.0 > 0.0).count();
-            if some < self.picks.0 as usize {
-                return Err(ModelError::TooFew(layer));
             }
         }
         Ok(())

@@ -1,7 +1,10 @@
 use super::{LiveError, setup};
 use crate::example::{Settings, example_plan};
+use crate::executor::{Executor, Holdings};
+use crate::heat::Heats;
+use crate::planner::Hottest;
 use crate::sim::{Workload, simulate};
-use crate::units::{Bytes, LaneId, Seconds, Slots, Tokens};
+use crate::units::{Bytes, ExpertId, LaneId, Layer, Seconds, Slots, Tokens};
 use serde_json::{Value, json};
 
 /// What a yas with a card tells of a model of two layers of four experts, of which a token picks two.
@@ -121,6 +124,25 @@ fn a_setup_is_what_yas_told() {
     };
     let trace = simulate(machine, model, &transition, &plan, &workload).unwrap();
     assert_eq!((trace.tokens.len(), trace.summary.broken), (3, 0));
+}
+
+/// The experts of a layer that no answer picked from yet are cold, and the planner plans with them.
+#[test]
+fn a_layer_that_no_answer_picked_from_is_cold() {
+    let mut unpicked = experts();
+    let row = |experts: &[u32]| json!({"experts": experts, "shares_ppm": vec![0; experts.len()], "steps": [], "share_ppm": 0});
+    unpicked["layers"][1] = json!([row(&[1]), row(&[0, 2, 3])]);
+    let live = made(&stats(), &unpicked).unwrap();
+    let (machine, model) = (&live.setup.machine, &live.setup.model);
+    let heats = Heats::steady(model);
+    let cold: Vec<ExpertId> = model.experts_of(Layer(1)).collect();
+    let rates: Vec<(f64, f64)> = (cold.iter())
+        .map(|&expert| (model.heat(expert), heats.rate(expert)))
+        .collect();
+    assert_eq!(rates, [(0.0, 0.0); 4]);
+    let (transition, plan) = Hottest::new(machine, model).unwrap().first(&heats);
+    let held = Holdings::cold(machine, model);
+    Executor::new(machine.clone(), model, transition, plan, held).unwrap();
 }
 
 /// A value that yas has yet to measure is named.

@@ -400,14 +400,6 @@ fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveErr
             });
         }
     }
-    let each = chances.chunks(first.experts as usize);
-    for (layer, chances) in layers.iter().zip(each) {
-        let picked = chances.iter().filter(|chance| chance.0 > 0.0).count();
-        if picked < first.picks as usize {
-            let name = format!("which experts of layer {} answers pick", layer.row);
-            return Err(LiveError::Unmeasured(name));
-        }
-    }
     Ok(Model {
         name: "yas".to_owned(),
         layers: Layers(layers.len() as u32),

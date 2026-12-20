@@ -72,7 +72,11 @@ impl Heats {
         let heats = model.layers.each().flat_map(|layer| {
             let chances = model.chances(layer);
             let all: f64 = chances.iter().map(|chance| chance.0).sum();
-            let each = f64::from(model.picks.0) / all;
+            let each = if all > 0.0 {
+                f64::from(model.picks.0) / all
+            } else {
+                0.0
+            };
             chances.iter().map(move |own| Heat::steady(own.0 * each))
         });
         Self {
