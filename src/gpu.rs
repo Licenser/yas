@@ -154,15 +154,29 @@ fn single_blocks(kernel: &Kernel, rows: usize, cols: usize) -> u32 {
 }
 
 /// Rows of `cols` columns that a block of `kernel`, a single-token int8 kernel, takes: each of its
-/// warps `32 / single_lanes`, as `single_lanes` in `kernels/levels.cuh` gives them.
+/// warps `32 / single_lanes`.
 fn single_block_rows(kernel: &Kernel, cols: usize) -> u32 {
+    kernel.threads / 32 * u32::try_from(32 / single_lanes(cols)).expect("at most 32 rows")
+}
+
+/// Lanes a row of `cols` columns takes in the single-token int8 kernels, as `single_lanes` in
+/// `kernels/levels.cuh` gives them.
+fn single_lanes(cols: usize) -> usize {
     let steps = cols / 64;
-    let lanes = if steps < 32 && steps.is_power_of_two() {
+    if steps < 32 && steps.is_power_of_two() {
         steps
     } else {
         32
-    };
-    kernel.threads / 32 * u32::try_from(32 / lanes).expect("at most 32 rows")
+    }
+}
+
+/// Threads a row of `cols` columns takes where a kernel packs rows: as many steps of 64 columns to
+/// each, at least four where the row has them.
+fn packed_lanes(cols: usize) -> usize {
+    let steps = cols / 64;
+    let alike = 1 << steps.trailing_zeros();
+    let most = (steps / 4).clamp(2, 32);
+    alike.min(1 << most.ilog2())
 }
 
 /// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
@@ -1002,6 +1016,16 @@ impl Locked {
     pub fn pins(&self) -> bool {
         self.registered.is_some()
     }
+}
+
+/// The matrices of a [`MatrixTable`] that tokens pick, as many each, none of them twice for a token.
+#[derive(Clone, Copy)]
+pub(crate) struct TokenPicks<'a> {
+    /// A token's picks after another's.
+    pub(crate) ids: &'a Slice<u32>,
+    pub(crate) tokens: usize,
+    /// How many picks in turn read the same int8 row.
+    pub(crate) per_row: usize,
 }
 
 /// Matrices of one type and shape that the GPU multiplies a single token with in int8, by their
@@ -1959,10 +1983,10 @@ impl Gpu {
         })
     }
 
-    /// Multiplies the matrix of `table` that each of `picks` names with an int8 row of `rounded`,
-    /// each `per_row` picks in turn reading the row `stride` bytes after the row before, into its
-    /// rows of `out`, a pick's after another's: one launch. The picks name matrices in each of
-    /// `runs` equal runs of `table` in turn, a run's products after the run's before.
+    /// Multiplies the matrix of `table` that each of `picks` names with the pick's int8 row of
+    /// `rounded`, `stride` bytes after the row before, into its rows of `out`, a pick's after
+    /// another's: one launch. The picks name matrices in each of `runs` equal runs of `table` in
+    /// turn, a run's products after the run's before.
     ///
     /// # Errors
     ///
@@ -1970,18 +1994,27 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When `picks` is empty, `table` is not `runs` equal runs, `rounded` does not hold the picks'
-    /// rows, or `out` does not hold their products.
+    /// When `picks` is empty or not as many for each of at most [`FEW_TOKENS`] tokens, `table` is not
+    /// `runs` equal runs, `rounded` does not hold the picks' rows, or `out` does not hold their
+    /// products.
     pub(crate) fn picked_int8_products(
         &self,
         table: &MatrixTable,
-        picks: &Slice<u32>,
-        rounded: &Slice<u8>,
-        (stride, per_row): (usize, usize),
+        picks: TokenPicks,
+        (rounded, stride): (&Slice<u8>, usize),
         runs: usize,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let count = picks.len();
+        let TokenPicks {
+            ids,
+            tokens,
+            per_row,
+        } = picks;
+        let count = ids.len();
+        assert!(
+            (1..=FEW_TOKENS).contains(&tokens) && count.is_multiple_of(tokens),
+            "as many picks for each of a few tokens"
+        );
         let matrices = table.addresses.len();
         assert!(
             runs > 0 && matrices.is_multiple_of(runs),
@@ -1999,10 +2032,19 @@ impl Gpu {
         );
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
         let kernels = (self.int8_for(table.kind, cols)).expect("checked by the table");
-        let kernel = &kernels.picked;
+        // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
+        let packed = !(cols / 64).is_multiple_of(single_lanes(cols));
+        let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
+        let (kernel, blocks) = if packed {
+            let kernel = &kernels.picked_packed;
+            (kernel, rows.div_ceil(kernel.threads / lanes))
+        } else {
+            let kernel = &kernels.picked;
+            (kernel, single_blocks(kernel, rows as usize, cols))
+        };
         let config = LaunchConfig {
             grid_dim: (
-                single_blocks(kernel, rows as usize, cols),
+                blocks,
                 u32::try_from(runs * count).expect("picks fit in u32"),
                 1,
             ),
@@ -2015,7 +2057,7 @@ impl Gpu {
         let mut launch = self.launcher(&kernel.function);
         launch
             .arg(&*table.addresses)
-            .arg(picks)
+            .arg(ids)
             .arg(rounded)
             .arg(out)
             .arg(&table.rows)
@@ -2024,10 +2066,14 @@ impl Gpu {
             .arg(&per_row)
             .arg(&count_arg)
             .arg(&span);
+        let lanes = lanes.cast_signed();
+        if packed {
+            launch.arg(&lanes);
+        }
         self.timed(kernel.name, runs * count * table.bytes, || {
             // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
-            // rows of `cols` values of their type, and its int8 row of `rounded`, and writes its
-            // pick's `rows` floats of `out`.
+            // rows of `cols` values of their type, and the int8 rows of `rounded` of the picks it
+            // takes, and writes the `rows` floats of `out` of each of them, which no other takes.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

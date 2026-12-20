@@ -1,8 +1,8 @@
 use super::{
     Buffer, Bytes, CopyMemory, Download, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
     INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
-    Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn, int8_row_bytes,
-    monotonic_ns, own_with_stand_ins,
+    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins,
 };
 use crate::backend::{Grouped, Many};
 use crate::deepseek41::fixture::Reference;
@@ -14,6 +14,7 @@ use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
+use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
@@ -602,20 +603,25 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Matrices picked on the GPU from a table give the floats the same matrices give when picked
-    /// on the host, bit for bit, picks repeated and out of order, in each run of the table the
-    /// picks go over: a block runs the single-token kernel on the matrix its pick names.
+    /// Matrices that tokens pick on the GPU from a table give the floats the same matrices give when
+    /// picked on the host, bit for bit, whichever tokens pick the same one, and whether a token's
+    /// picks read one row or a row each, in each run of the table the picks go over.
     #[test]
     fn matrices_picked_from_a_table_give_what_those_matrices_give(
         architecture in architecture(),
         kind in int8_kind(),
         count in 1..=MOST_MATRICES,
-        runs in 1..=3_usize,
+        used in 1..=MOST_MATRICES,
+        tokens in 1..=FEW_TOKENS,
+        one_row: bool,
+        runs in 1..=2_usize,
         rows in 1..40_usize,
-        cols in (1..10_usize).prop_map(|steps| steps * 256),
-        picks in proptest::collection::vec(0..MOST_MATRICES, 1..=MOST_MATRICES),
+        steps in 1..=10_usize,
         seed in any::<u64>(),
     ) {
+        let used = used.min(count);
+        // The int8 kernels take 128 columns a step, and a row holds whole blocks.
+        let cols = steps * kind.layout().unwrap().block.max(128);
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
@@ -625,22 +631,29 @@ proptest! {
             .map(|bytes| gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap()).unwrap())
             .collect();
         let on: Vec<&GpuMatrix> = on.iter().collect();
-        let picks: Vec<usize> = picks.iter().map(|&p| p % count).collect();
+        // A token picks no matrix twice.
+        let picks: Vec<usize> =
+            (0..tokens).flat_map(|_| sample(&mut rng, count, used).into_vec()).collect();
         let n = picks.len();
-        let tokens: Vec<f32> = (0..n * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let rounded = gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols).unwrap();
+        let per_row = if one_row { used } else { 1 };
+        let x: Vec<f32> = (0..n / per_row * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let each: Vec<f32> =
+            (0..n).flat_map(|pick| &x[pick / per_row * cols..][..cols]).copied().collect();
+        let [rounded, each] =
+            [x, each].map(|x| gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap());
         let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>(), None).unwrap();
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);
         let ids = gpu.upload(&ids).unwrap();
-        gpu.picked_int8_products(&table, &ids, &rounded, (stride, 1), runs, &mut got).unwrap();
+        let picked = TokenPicks { ids: &ids, tokens, per_row };
+        gpu.picked_int8_products(&table, picked, (&rounded, stride), runs, &mut got).unwrap();
         let bits = |b: &Slice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = bits(&got);
         for run in 0..runs {
             let picked: Vec<&GpuMatrix> = picks.iter().map(|&p| on[run * count + p]).collect();
             let mut want = gpu.zeros(n * rows).unwrap();
-            gpu.single_int8_products(&picked, &rounded, stride, &mut want.slice_mut(..)).unwrap();
+            gpu.single_int8_products(&picked, &each, stride, &mut want.slice_mut(..)).unwrap();
             prop_assert_eq!(&got[run * n * rows..][..n * rows], &bits(&want)[..], "run {}", run);
         }
     }

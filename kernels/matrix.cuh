@@ -2157,9 +2157,98 @@ struct OneRow {
         }                                                                                                        \
     }
 
+// Which of the `count` picks name the matrix that pick `pick` does, in order, into `same`, and how many do, at most
+// `FEW_TOKENS`; none where one before `pick` does.
+__device__ __forceinline__ int same_picks(const unsigned* picks, int count, int pick, int (&same)[FEW_TOKENS]) {
+    const unsigned named = picks[pick];
+    int found = 0;
+#pragma unroll
+    for (int t = 0; t < FEW_TOKENS; ++t) {
+        same[t] = pick;
+    }
+#pragma unroll 1
+    for (int first = 0; first < count; first += 32) {
+        const int i = first + threadIdx.x % 32;
+        unsigned naming = __ballot_sync(0xffffffffu, i < count && picks[i] == named);
+        for (; naming != 0 && found < FEW_TOKENS; naming &= naming - 1) {
+            const int at = first + __ffs(naming) - 1;
+            if (at < pick) {
+                return 0;
+            }
+#pragma unroll
+            for (int t = 0; t < FEW_TOKENS; ++t) {
+                same[t] = t == found ? at : same[t];
+            }
+            ++found;
+        }
+    }
+    return found;
+}
+
+// Tokens whose products a packed block adds up at once.
+constexpr int PACKED_TOKENS = 4;
+
+// The products of the block's rows of `w` with the int8 rows of the first `count` of `picks`, each into its pick's
+// `rows` floats of `out`.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void packed_products(const typename Levels::Block* w, const int (&picks)[PACKED_TOKENS],
+                                                int count, const uint8_t* x, float* out, int rows, int cols,
+                                                int x_stride, int per_row, int lanes) {
+    const uint8_t* tokens[TOKENS];
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        tokens[t] = x + static_cast<size_t>(picks[t] / per_row) * x_stride;
+    }
+    int row;
+    float sums[TOKENS];
+    packed_product<Levels>(w, tokens, rows, cols, blockIdx.x, count, lanes, row, sums);
+    if (threadIdx.x % lanes == 0 && row < rows) {
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            if (t < count) {
+                out[static_cast<size_t>(picks[t]) * rows + row] = sums[t];
+            }
+        }
+    }
+}
+
+// Threads of a block of the packed picked kernel.
+constexpr int PACKED_THREADS = 256;
+
+// As the single-token picked kernel, for picks of which at most `FEW_TOKENS` name a matrix, with `lanes` threads to a
+// row: the first of the picks that name a matrix takes them all, so that its rows are decoded once for each four.
+template <typename Levels>
+__device__ __forceinline__ void picked_products(const typename Levels::Block* const* table, const unsigned* picks,
+                                                const uint8_t* x, float* out, int rows, int cols, int x_stride,
+                                                int per_row, int count, int span, int lanes) {
+    const int m = blockIdx.y, pick = m % count;
+    int same[FEW_TOKENS];
+    const int naming = same_picks(picks, count, pick, same);
+    const typename Levels::Block* w = table[m / count * span + picks[pick]];
+    float* to = out + static_cast<size_t>(m - pick) * rows;
+#pragma unroll 1
+    for (int first = 0; first < naming; first += PACKED_TOKENS) {
+        int four[PACKED_TOKENS];
+#pragma unroll
+        for (int t = 0; t < PACKED_TOKENS; ++t) {
+            four[t] = first == 0 ? same[t] : same[PACKED_TOKENS + t];
+        }
+        const int left = naming - first;
+        if (left == 1) {
+            packed_products<Levels, 1>(w, four, 1, x, to, rows, cols, x_stride, per_row, lanes);
+        } else if (left == 2) {
+            packed_products<Levels, 2>(w, four, 2, x, to, rows, cols, x_stride, per_row, lanes);
+        } else {
+            packed_products<Levels, PACKED_TOKENS>(w, four, min(left, PACKED_TOKENS), x, to, rows, cols, x_stride,
+                                                   per_row, lanes);
+        }
+    }
+}
+
 // The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
 // with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
-// The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens.
+// The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens. The picked one is
+// `picked_products`.
 #define FEW_PRODUCTS(name, Levels)                                                                               \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
@@ -2210,6 +2299,12 @@ struct OneRow {
                 }                                                                                                \
             }                                                                                                    \
         }                                                                                                        \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                 \
+        int8_picked_##name##_8(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
+                               float* out, int rows, int cols, int x_stride, int per_row, int count, int span,   \
+                               int lanes) {                                                                      \
+        picked_products<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);        \
     }
 
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)

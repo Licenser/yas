@@ -565,6 +565,81 @@ __device__ __forceinline__ void few_product(const typename Levels::Block* w, con
     }
 }
 
+// As `few_product` for the first `count` of `tokens`, with `lanes` threads to a row, at least 2: each takes the steps
+// of 32 / lanes of a warp's lanes in turn and adds their sums in the order of the warp's shuffles, to the same bits.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void packed_product(const typename Levels::Block* w, const uint8_t* const (&tokens)[TOKENS],
+                                               int rows, int cols, int block, int count, int lanes, int& row,
+                                               float (&sums)[TOKENS]) {
+    constexpr int SCALES = 64 / Levels::SCALE, HALVINGS = 4;
+    const int lane = threadIdx.x % lanes, each = 32 / lanes, halvings = __ffs(each) - 1;
+    row = block * (blockDim.x / lanes) + threadIdx.x / lanes;
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+    // `kept[k]` waits for the sum of 2^k further lanes.
+    float kept[HALVINGS][TOKENS];
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+#pragma unroll
+        for (int k = 0; k < HALVINGS; ++k) {
+            kept[k][t] = 0.0f;
+        }
+    }
+#pragma unroll 1
+    for (int n = 0; n < each; ++n) {
+        // The lanes that the shuffles add first come one after the other: their numbers' bits are reversed.
+        const int first = lane + (halvings == 0 ? 0 : static_cast<int>(__brev(n) >> (32 - halvings))) * lanes;
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            sums[t] = 0.0f;
+        }
+#pragma unroll 1
+        for (int col = 64 * first; row < rows && col < cols; col += 64 * 32) {
+            if constexpr (TOKENS == 1) {
+                const float* x_scales = reinterpret_cast<const float*>(tokens[0] + cols);
+                int levels[16];
+                token_levels(tokens[0], nullptr, false, col, levels);
+                add_step<Levels>(blocks, col, levels, x_scales, x_scales + cols / 32, sums[0]);
+            } else {
+                int q[16];
+                float d[SCALES], m[SCALES];
+                Levels::decode(blocks, col, q, d, m);
+#pragma unroll
+                for (int t = 0; t < TOKENS; ++t) {
+                    if (t >= count) {
+                        break;
+                    }
+                    const float* x_scales = reinterpret_cast<const float*>(tokens[t] + cols);
+                    int levels[16];
+                    token_levels(tokens[t], nullptr, false, col, levels);
+                    add_decoded<Levels>(q, d, m, levels, col, x_scales, x_scales + cols / 32, sums[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < HALVINGS; ++k) {
+            const bool waits = (n >> k & 1) == 0;
+#pragma unroll
+            for (int t = 0; t < TOKENS; ++t) {
+                if (waits) {
+                    kept[k][t] = sums[t];
+                } else {
+                    sums[t] += kept[k][t];
+                }
+            }
+            if (waits) {
+                break;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        if (t >= count) {
+            break;
+        }
+        sums[t] = row_sum(sums[t], lanes);
+    }
+}
+
 // The products of block `block`'s rows with one token's int8 row `x`, as `single_product` gives them, into `out`.
 template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,

@@ -404,8 +404,10 @@ pub(crate) struct Int8<K = Entry> {
     pub(crate) grouped_few: K,
     /// Several matrices that read a span of up to 8 tokens each.
     pub(crate) spans_few: K,
-    /// Matrices picked from a table on the GPU, a token each.
+    /// Matrices picked from a table on the GPU, a token each, or with rows packed to leave no lanes
+    /// idle, for all of up to 8 tokens that pick one.
     pub(crate) picked: K,
+    pub(crate) picked_packed: K,
     /// Matrices of any rows that read one token, or up to 8.
     pub(crate) one_row: K,
     pub(crate) one_row_few: K,
@@ -426,6 +428,7 @@ impl Int8 {
             grouped_few: load(self.grouped_few)?,
             spans_few: load(self.spans_few)?,
             picked: load(self.picked)?,
+            picked_packed: load(self.picked_packed)?,
             one_row: load(self.one_row)?,
             one_row_few: load(self.one_row_few)?,
         })
@@ -589,6 +592,7 @@ macro_rules! levels {
                     grouped_few: $matrix::[<INT8_GROUPED_ $kind _8>],
                     spans_few: $matrix::[<INT8_SPANS_ $kind _8>],
                     picked: $matrix::[<INT8_PICKED_ $kind _1>],
+                    picked_packed: $matrix::[<INT8_PICKED_ $kind _8>],
                     one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
                     one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
                 },

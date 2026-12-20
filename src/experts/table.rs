@@ -4,7 +4,8 @@
 use crate::experts::card::Card;
 use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
 use crate::gpu::{
-    Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, Tokens, int8_row_bytes,
+    Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, TokenPicks, Tokens,
+    int8_row_bytes,
 };
 use crate::rows::RowKernels;
 use std::array;
@@ -70,21 +71,20 @@ impl Table {
         }))
     }
 
-    /// The outputs of the experts `ids` names, each times its one of `weights`: each `per_row` picks
-    /// in turn read a row of `rounded`, `stride` bytes after the row before.
+    /// The outputs of the experts that `picks` name, each times its one of `weights`: the picks read
+    /// the rows of `rounded`, `stride` bytes apart.
     fn products(
         &self,
         kernels: &RowKernels,
-        (rounded, stride, per_row): (&Slice<u8>, usize, usize),
-        ids: &Slice<u32>,
+        (rounded, stride): (&Slice<u8>, usize),
+        picks: TokenPicks,
         weights: &Slice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
-        let (count, hidden) = (ids.len(), self.gates_ups.rows());
+        let (count, hidden) = (picks.ids.len(), self.gates_ups.rows());
         // SAFETY: the products write every float before the activation reads it.
         let mut both = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
-        let x = (stride, per_row);
-        gpu.picked_int8_products(&self.gates_ups, ids, rounded, x, 2, &mut both)?;
+        gpu.picked_int8_products(&self.gates_ups, picks, (rounded, stride), 2, &mut both)?;
         let (mut gate, up) = both.split_at_mut(count * hidden);
         let stride = int8_row_bytes(hidden);
         // SAFETY: the activation writes every group of every row.
@@ -93,8 +93,11 @@ impl Table {
         kernels.activate(&mut gate, &up.as_view(), &weights, self.limit, Some(rows))?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
-        let downs = &self.downs;
-        gpu.picked_int8_products(downs, ids, &activated, (stride, 1), 1, &mut products)?;
+        let picks = TokenPicks {
+            per_row: 1,
+            ..picks
+        };
+        gpu.picked_int8_products(&self.downs, picks, (&activated, stride), 1, &mut products)?;
         Ok(products)
     }
 }
@@ -160,14 +163,15 @@ impl<'a> Moe<'a> {
         };
         let back = learns.then(back).transpose()?;
         let rounded = x.int8_rows(gpu, dim)?;
-        // A single token's picks all read its row; a few tokens' picks read their token's.
-        let each = match tokens {
-            1 => (&*rounded, 0, 1),
-            _ => (&*rounded, int8_row_bytes(dim), used),
+        let picks = TokenPicks {
+            ids,
+            tokens,
+            per_row: used,
         };
+        let rows = (&*rounded, int8_row_bytes(dim));
         let table = card.table(self.row).expect("a layer with a table");
         Ok(Picking {
-            products: table.products(&card.kernels, each, ids, weights)?,
+            products: table.products(&card.kernels, rows, picks, weights)?,
             used,
             back,
         })

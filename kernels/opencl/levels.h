@@ -656,6 +656,87 @@ inline float row_sum(float sum, int lanes) {
         }                                                                                                          \
     }
 
+// Most times the lanes of a warp that a thread of `packed_product` takes halve to one.
+#define HALVINGS 4
+
+// The bits of `n`, less than `count`, a power of two, reversed: the lanes that a warp's shuffles add first come one
+// after the other.
+inline int reversed(int n, int count) {
+    int to = 0;
+    for (int bit = 1; bit < count; bit *= 2) {
+        to = 2 * to + (n & 1);
+        n >>= 1;
+    }
+    return to;
+}
+
+// Defines `packed_product_name_TOKENS`, as `few_product_name` for the first `count` of `tokens`, with `lanes` threads
+// to a row, at least 2: each takes the steps of 32 / lanes of a warp's lanes in turn and adds these lanes' sums in the
+// order of the warp's shuffles, to the same bits.
+#define PACKED_PRODUCT(name, NAME, TOKENS)                                                                         \
+    inline void packed_product_##name##_##TOKENS(__global const Block_##name* w, __global const uchar* const* tokens,\
+                                                 int rows, int cols, int block, int count, int lanes, int* row_of, \
+                                                 float* sums) {                                                    \
+        const int lane = threadIdx_x % lanes, each = 32 / lanes;                                                   \
+        const int row = block * (blockDim_x / lanes) + threadIdx_x / lanes;                                        \
+        *row_of = row;                                                                                             \
+        __global const Block_##name* blocks = w + (size_t)row * (cols / NAME##_VALUES);                            \
+        /* `kept[k]` waits for the sum of 2^k further lanes. */                                                    \
+        float kept[HALVINGS][TOKENS];                                                                              \
+        for (int k = 0; k < HALVINGS; ++k) {                                                                       \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                kept[k][t] = 0.0f;                                                                                 \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int n = 0; n < each; ++n) {                                                                           \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                sums[t] = 0.0f;                                                                                    \
+            }                                                                                                      \
+            for (int col = 64 * (lane + reversed(n, each) * lanes); row < rows && col < cols; col += 64 * 32) {    \
+                int q[16], dots[64 / NAME##_SCALE];                                                                \
+                float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                  \
+                if (TOKENS > 1) {                                                                                  \
+                    decode_##name(blocks, col, q, d, m);                                                           \
+                }                                                                                                  \
+                for (int t = 0; t < TOKENS; ++t) {                                                                 \
+                    if (t < count) {                                                                               \
+                        __global const float* x_scales = (__global const float*)(tokens[t] + cols);                \
+                        int levels[16];                                                                            \
+                        token_levels(tokens[t], 0, false, col, levels);                                            \
+                        if (TOKENS > 1) {                                                                          \
+                            decoded_dots(q, levels, NAME##_SCALE, dots);                                           \
+                        } else {                                                                                   \
+                            DOTS_##NAME(blocks, col, levels, dots, d, m);                                          \
+                        }                                                                                          \
+                        sums[t] = add_dots(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales,                  \
+                                           x_scales + cols / 32, sums[t]);                                         \
+                        if (ADDED(NAME)) {                                                                         \
+                            sums[t] = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sums[t]);\
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int k = 0; k < HALVINGS; ++k) {                                                                   \
+                const bool waits = (n >> k & 1) == 0;                                                              \
+                for (int t = 0; t < TOKENS; ++t) {                                                                 \
+                    if (waits) {                                                                                   \
+                        kept[k][t] = sums[t];                                                                      \
+                    } else {                                                                                       \
+                        sums[t] += kept[k][t];                                                                     \
+                    }                                                                                              \
+                }                                                                                                  \
+                if (waits) {                                                                                       \
+                    break;                                                                                         \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int t = 0; t < TOKENS; ++t) {                                                                         \
+            if (t < count) {                                                                                       \
+                sums[t] = row_sum(sums[t], lanes);                                                                 \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
 // These types take their dots from their decoded levels.
 #define DOTS_Q2_K dots_by_decode_q2_k
 #define DOTS_Q3_K dots_by_decode_q3_k
