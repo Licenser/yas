@@ -231,6 +231,8 @@ pub enum PlanError {
     GateBack(Rank, Step),
     #[error("step {1:?} of entry {0:?} expires no later than its gate")]
     ExpiresFirst(Rank, Step),
+    #[error("step {1:?} of entry {0:?} may drop its expert while its layer runs")]
+    DropsWhileRunning(Rank, Step),
 }
 
 impl Plan {
@@ -254,8 +256,8 @@ impl Plan {
 
     /// Fails unless each item reads what the one before it gives, the first what the last one gives,
     /// and none is there twice; and unless every entry names an expert of `model` once, its steps name
-    /// pools and lanes of `machine` that fit, their gates do not go back within a cycle, and each
-    /// expires after its gate.
+    /// pools and lanes of `machine` that fit, their gates do not go back within a cycle, each expires
+    /// after its gate, and no expert may be dropped while its layer runs.
     ///
     /// This does not check that space is freed before it is wanted; see the crate's notes on why.
     pub fn check(&self, machine: &Machine, model: &Model) -> Result<(), PlanError> {
@@ -283,7 +285,8 @@ impl Plan {
             }
             let mut gate = Moment::FIRST;
             for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
-                check_action(machine, &items, action).map_err(|error| error(rank, step))?;
+                check_action(machine, &items, entry.expert, action)
+                    .map_err(|error| error(rank, step))?;
                 if action.gate < gate {
                     return Err(PlanError::GateBack(rank, step));
                 }
@@ -294,10 +297,12 @@ impl Plan {
     }
 }
 
-/// Fails unless `action` fits `machine` and names only `items`; the error wants the rank and step.
+/// Fails unless `action` of `expert` fits `machine` and names only `items`; the error wants the rank and
+/// step.
 fn check_action(
     machine: &Machine,
     items: &HashSet<Item>,
+    expert: ExpertId,
     action: &Action,
 ) -> Result<(), fn(Rank, Step) -> PlanError> {
     let pools = machine.pools.len();
@@ -336,6 +341,14 @@ fn check_action(
     let gate = Expiry::within(action.gate);
     if action.expiry <= gate {
         return Err(PlanError::ExpiresFirst);
+    }
+    if matches!(action.target, Target::Dropped { .. }) {
+        let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
+        let before = action.gate < starts && action.expiry <= Expiry::within(starts);
+        let after = action.gate >= ends && action.expiry <= Expiry::next(starts);
+        if !(before || after) {
+            return Err(PlanError::DropsWhileRunning);
+        }
     }
     Ok(())
 }

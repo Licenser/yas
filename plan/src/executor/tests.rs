@@ -640,12 +640,11 @@ fn a_row_is_brought_up_to_date_once_a_cycle_at_most() {
     }
 }
 
-/// A row that still names an expert that left is brought up to date before its layer runs, though no
-/// move is due by then.
+/// A row that names an expert that left is brought up to date before its layer runs.
 #[test]
 fn no_layer_runs_on_a_row_that_names_an_expert_that_left() {
     let drop = Action {
-        expiry: Expiry::next(end(2)),
+        expiry: Expiry::within(start(2)),
         ..dropped(CARD, end(0))
     };
     let mut executor = hosted(vec![of(2, 0, vec![raised(2, start(0)), drop])], 8);

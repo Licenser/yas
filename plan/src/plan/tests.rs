@@ -162,3 +162,39 @@ fn moments_are_in_the_order_of_the_items() {
     assert!(moments.is_sorted_by(|a, b| a < b));
     assert_eq!(moments[0], Moment::FIRST);
 }
+
+/// An expert leaves before its layer starts or after it ends, and is gone by the layer's next start.
+#[test]
+fn an_expert_does_not_leave_while_its_layer_may_run() {
+    let drop = |gate, expiry| {
+        let target = Target::Dropped { pool: HOST };
+        let action = Action {
+            target,
+            gate,
+            expiry,
+        };
+        let expert = ExpertId::new(2, 0);
+        let steps = vec![action];
+        check(vec![Entry { expert, steps }])
+    };
+    let [starts, ends] = [Moment::start(Layer(2)), Moment::end(Layer(2))];
+    let (within, next) = (Expiry::within, Expiry::next);
+    let early = Moment::start(Layer(1));
+    for (gate, expiry) in [
+        (early, within(starts)),
+        (ends, next(early)),
+        (ends, next(starts)),
+    ] {
+        assert_eq!(drop(gate, expiry), Ok(()), "{gate:?} {expiry:?}");
+    }
+    let refused = Err(PlanError::DropsWhileRunning(Rank(0), Step(0)));
+    for (gate, expiry) in [
+        (early, within(ends)),
+        (early, next(early)),
+        (starts, within(ends)),
+        (starts, next(starts)),
+        (ends, next(ends)),
+    ] {
+        assert_eq!(drop(gate, expiry), refused, "{gate:?} {expiry:?}");
+    }
+}

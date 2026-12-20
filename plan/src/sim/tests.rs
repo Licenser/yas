@@ -3,9 +3,9 @@ use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
-use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target};
+use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target};
 use crate::recording::Recording;
-use crate::trace::{Broken, ItemSpan, Parts, Trace};
+use crate::trace::{ItemSpan, Parts, Trace};
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate, Rates,
     Seconds, Slots, Tokens,
@@ -415,10 +415,10 @@ fn jitter_only_delays_copies_and_by_no_more_than_its_length() {
     assert!(took.iter().any(|took| *took > 4e-3 + 1e-9));
 }
 
+/// Whenever a plan has an expert leave the host, which runs it for long while its copy to the card is
+/// slow, the plan is refused or the expert stays until its layer ends.
 #[test]
-fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
-    // The expert reaches the host quickly and runs there for long; meanwhile its slow copy to the
-    // card finishes, and the next step drops it from the host while it runs.
+fn no_expert_leaves_where_it_runs() {
     let mut machine = machine(1);
     machine.lanes[READ.0 as usize].rates = Rates::flat(Rate::gb(10.0));
     machine.lanes[UP.0 as usize].rates = Rates::flat(Rate::gb(0.1));
@@ -429,28 +429,35 @@ fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
         chances: vec![Chance(1.0); 2],
         ..model(1, 1)
     };
-    let drop = Action {
-        target: Target::Dropped { pool: HOST },
-        gate: Moment::FIRST,
-        expiry: Expiry::next(Moment::FIRST),
-    };
-    let plan = plan(vec![Entry {
-        expert: ExpertId::new(0, 0),
-        steps: vec![held(HOST, READ), held(CARD, UP), drop],
-    }]);
-    let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
-    let expert = ExpertId::new(0, 0);
-    let broken = [Broken::DroppedWhileRunning {
-        expert,
-        pool: HOST,
-        at: trace.drops[0].at,
-    }];
-    assert_eq!(trace.broken, broken);
-    assert_eq!(trace.summary.broken, 1);
+    let edges = |item| [Edge::Start, Edge::End].map(|edge| Moment { item, edge });
+    let items = || Item::cycle(model.layers).into_iter();
+    let due = |moment| [Expiry::within(moment), Expiry::next(moment)];
+    let (mut refused, mut ran) = (0, 0);
+    for (layer, gate) in (0..2).flat_map(|layer| items().flat_map(edges).map(move |g| (layer, g))) {
+        for expiry in items().flat_map(edges).flat_map(due) {
+            let target = Target::Dropped { pool: HOST };
+            let drop = Action {
+                target,
+                gate,
+                expiry,
+            };
+            let steps = vec![held(HOST, READ), held(CARD, UP), drop];
+            let expert = ExpertId::new(layer, 0);
+            let plan = plan(vec![Entry { expert, steps }]);
+            match simulate(&machine, &model, &plan, &workload(3, 1)) {
+                Ok(trace) => {
+                    assert_eq!(trace.broken, [], "{layer} {gate:?} {expiry:?}");
+                    ran += usize::from(!trace.drops.is_empty());
+                }
+                Err(SimError::Executor(ExecutorError::Plan(_))) => refused += 1,
+                Err(error) => panic!("{layer} {gate:?} {expiry:?}: {error}"),
+            }
+        }
+    }
+    assert!(refused > 0 && ran > 0, "{refused} {ran}");
 }
 
-/// As [`a_drop_from_where_an_expert_runs_breaks_a_limit`], but the host's copy was only on the way, so it
-/// leaves when the layer that runs it ends.
+/// A copy of an expert that was only on the way leaves once the layer that runs it from there ends.
 #[test]
 fn a_copy_on_the_way_stays_while_its_expert_runs_there() {
     let mut machine = machine(1);
