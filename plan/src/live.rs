@@ -97,6 +97,9 @@ struct Card {
     from_host: Vec<Sized>,
     to_host: Vec<Sized>,
     steps: Vec<Sized>,
+    /// The layers whose experts it picks by a table, and what bringing one up to date takes.
+    tables: u32,
+    table_update: Option<Took>,
 }
 
 #[derive(Deserialize)]
@@ -193,11 +196,9 @@ fn sized(speeds: &[Sized]) -> impl Iterator<Item = (u64, Speed)> {
 /// The setup of what yas told: `stats` as `/api/stats` gives it and `experts` as
 /// `/api/experts?heat=steps` does.
 ///
-/// Bringing a card's row up to date takes `row`, which yas does not tell.
-///
 /// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
 /// to or from a card goes at the speed of copies of the model's mean expert.
-pub fn setup(stats: &str, experts: &str, row: Seconds) -> Result<Live, LiveError> {
+pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     let Stats { lanes, sampling } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
     let picked: Picked = serde_json::from_str(experts)?;
@@ -255,6 +256,11 @@ pub fn setup(stats: &str, experts: &str, row: Seconds) -> Result<Live, LiveError
                 over,
             });
         }
+        let update = || {
+            let name = format!("updates of a layer's table on GPU {n}");
+            ages.time(&name, card.table_update)
+        };
+        let row = (card.tables > 0).then(update).transpose()?;
         devices.push(Device {
             name: format!("card{n}"),
             pool: its,
@@ -263,7 +269,7 @@ pub fn setup(stats: &str, experts: &str, row: Seconds) -> Result<Live, LiveError
                 sized(&card.steps),
             )?,
             times: card.times_over,
-            row: Some(row),
+            row,
         });
     }
     let layer_fixed = told.experts.iter().map(|layer| {

@@ -50,11 +50,8 @@ struct Simulate {
     #[arg(long)]
     setup: Option<PathBuf>,
     /// The URL of a running yas, to run the machine and the model as it tells of them now.
-    #[arg(long, conflicts_with = "setup", requires = "row_us")]
+    #[arg(long, conflicts_with = "setup")]
     yas: Option<String>,
-    /// What bringing a layer's row of a card up to date takes on the machine of `--yas`, in microseconds.
-    #[arg(long)]
-    row_us: Option<f64>,
     /// A file of picks that `tools/trace/picks.bt` recorded from the model of `--setup` or `--yas`, to
     /// play back instead of drawing them.
     #[arg(long)]
@@ -147,7 +144,7 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     };
     let setups = match (&args.setup, &args.yas) {
         (Some(path), _) => vec![serde_json::from_str(&read(path)?)?],
-        (None, Some(url)) => vec![told(url, Seconds(args.row_us.unwrap_or_default() * 1e-6))?],
+        (None, Some(url)) => vec![told(url)?],
         (None, None) => {
             let model = example::model(skew, args.seed);
             let machine = |example: &Example| match example {
@@ -200,8 +197,8 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     Ok(())
 }
 
-/// The setup that the yas at `url` tells of now, whose cards' rows take `row` to bring up to date.
-fn told(url: &str, row: Seconds) -> Result<Setup, ViewError> {
+/// The setup that the yas at `url` tells of now.
+fn told(url: &str) -> Result<Setup, ViewError> {
     let get = |path: &str| {
         let url = format!("{}{path}", url.trim_end_matches('/'));
         let body = ureq::get(&url).call();
@@ -219,7 +216,7 @@ fn told(url: &str, row: Seconds) -> Result<Setup, ViewError> {
     let Live {
         setup,
         oldest: (name, age),
-    } = live::setup(&stats, &experts, row)?;
+    } = live::setup(&stats, &experts)?;
     println!("the oldest value is of {name}, timed {:.0} s ago", age.0);
     Ok(setup)
 }

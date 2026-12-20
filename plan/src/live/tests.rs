@@ -4,8 +4,6 @@ use crate::sim::{Workload, simulate};
 use crate::units::{Bytes, LaneId, Seconds, Slots, Tokens};
 use serde_json::{Value, json};
 
-const ROW: Seconds = Seconds(5e-5);
-
 /// What a yas with a card tells of a model of two layers of four experts, of which a token picks two.
 fn stats() -> Value {
     let speed = |by: &str, from: u64, gb: f64, age: f64| json!({by: from, "bytes_per_second": gb * 1e9, "age_seconds": age});
@@ -29,6 +27,8 @@ fn stats() -> Value {
                 "to_host": [speed("bytes", 1 << 20, 18.0, 5.0)],
                 "passes": [],
                 "steps": [speed("bytes", 1 << 21, 300.0, 1.0)],
+                "tables": 2,
+                "table_update": {"milliseconds": 0.015, "age_seconds": 6.0},
             }],
             "host": {
                 "room_bytes": 16_000_000,
@@ -57,7 +57,7 @@ fn experts() -> Value {
 }
 
 fn made(stats: &Value, experts: &Value) -> Result<super::Live, LiveError> {
-    setup(&stats.to_string(), &experts.to_string(), ROW)
+    setup(&stats.to_string(), &experts.to_string())
 }
 
 /// The machine has the rooms, speeds and times told, and the model the sizes and picks, so that it runs.
@@ -75,7 +75,7 @@ fn a_setup_is_what_yas_told() {
     assert_eq!(around, [0.5, 1.0, 0.05].map(Seconds::ms));
     assert_eq!(
         [0, 1].map(|device: usize| machine.devices[device].row),
-        [None, Some(ROW)]
+        [None, Some(Seconds::ms(0.015))]
     );
     let rate = |lane: usize, copies| machine.lanes[lane].rates.at(copies).0 / 1e9;
     let rates = [rate(0, 1), rate(0, 2), rate(0, 8), rate(1, 1), rate(2, 1)];
@@ -146,12 +146,29 @@ fn what_is_not_measured_is_named() {
         matches!(&made_of, Err(LiveError::Unmeasured(name)) if name == "what sampling a token takes"),
         "{made_of:?}"
     );
+    let mut unchanged = stats();
+    unchanged["lanes"]["cards"][0]["table_update"] = Value::Null;
+    let made_of = made(&unchanged, &experts());
+    assert!(
+        matches!(&made_of, Err(LiveError::Unmeasured(name)) if name == "updates of a layer's table on GPU 0"),
+        "{made_of:?}"
+    );
     let mut stats = stats();
     stats["lanes"] = Value::Null;
     assert!(matches!(
         made(&stats, &experts()),
         Err(LiveError::Unmeasured(_))
     ));
+}
+
+/// On a card that picks by no tables a layer has no row to wait for.
+#[test]
+fn a_card_without_tables_has_no_rows() {
+    let mut stats = stats();
+    stats["lanes"]["cards"][0]["tables"] = json!(0);
+    stats["lanes"]["cards"][0]["table_update"] = Value::Null;
+    let live = made(&stats, &experts()).unwrap();
+    assert_eq!(live.setup.machine.devices[1].row, None);
 }
 
 /// Picks told of other experts than the layers hold make no setup.
