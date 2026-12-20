@@ -1,5 +1,6 @@
 use super::{Pace, Took, typical};
 use crate::gguf::Location;
+use crate::progress::ReadSpeed;
 use crate::timings::count;
 use crate::weights::plan::cursor::{Chunk, Cursor, Piece, Sizes};
 use proptest::collection::vec;
@@ -273,6 +274,37 @@ fn a_load_follows_a_disk_that_changes() {
     let ratios = beside_the_best(&loads);
     assert!(ratios[6] < 1.1, "{ratios:?}");
     assert!(ratios[11] < 1.5, "{ratios:?}");
+}
+
+/// Each number of readers a load tried tells how fast it read: the bytes a second of the reads
+/// that ended while that many read side by side.
+#[test]
+fn each_number_of_readers_tried_tells_how_fast_it_read() {
+    let mut pace = Pace::new(Sizes::FIRST, 1, 1 << 30, ALIGN);
+    assert_eq!(pace.speeds(), []);
+    // A disk that reads a byte in a nanosecond, each reader beside the others.
+    let mut now = 0.0;
+    for _ in 0..400 {
+        let len = pace.next().chunk;
+        now += 1e-9 * count(len) / count(pace.readers());
+        pace.learn(
+            Took {
+                len,
+                brought: len,
+                read: 1e-9 * count(len),
+            },
+            now,
+        );
+    }
+    let speeds = pace.speeds();
+    assert!(speeds.len() > 1, "{speeds:?}");
+    for ReadSpeed { readers, speed } in speeds {
+        let wanted = count(readers) * 1e9;
+        assert!(
+            (speed.0 / wanted - 1.0).abs() < 1e-6,
+            "{readers}: {speed:?}"
+        );
+    }
 }
 
 proptest! {

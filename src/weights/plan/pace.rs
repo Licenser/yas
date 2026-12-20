@@ -4,6 +4,8 @@
 mod tests;
 
 use super::cursor::Sizes;
+use crate::progress::ReadSpeed;
+use crate::stats::BytesPerSecond;
 use crate::timings::{Line, SPENT, Timings, count};
 use std::collections::BTreeMap;
 
@@ -92,6 +94,16 @@ impl Pace {
     #[must_use]
     pub fn most(&self) -> usize {
         self.most
+    }
+
+    /// How fast each number of readers tried at the reads' latest length read, the fewest first.
+    #[must_use]
+    pub fn speeds(&self) -> Vec<ReadSpeed> {
+        let speed = |(&readers, times): (&usize, &Timings<1, 5>)| {
+            let speed = BytesPerSecond::of(times.typical()?)?;
+            Some(ReadSpeed { readers, speed })
+        };
+        self.speeds.iter().filter_map(speed).collect()
     }
 
     /// The longest of the reads to come, as far as known.

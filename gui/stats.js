@@ -11,6 +11,7 @@ const view = document.getElementById("stats");
 const notice = document.getElementById("stats-notice");
 const tiles = document.getElementById("tiles");
 const memory = document.getElementById("memory");
+const lanes = document.getElementById("lanes");
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
 
@@ -20,6 +21,7 @@ const whole = (value) => Math.round(value).toLocaleString("en");
 const fixed = (value, digits = 1) =>
   value.toLocaleString("en", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const gib = (bytes) => fixed(bytes / 2 ** 30);
+const speed = (bytes) => `${fixed(bytes / 1e9, 2)} GB/s`;
 // The parts of a note that there are, joined.
 const notes = (...parts) => parts.filter(Boolean).join(" · ");
 
@@ -73,6 +75,7 @@ function row(name, part, all, figure) {
 
 const memoryTitle = element("h2", "card__title", "Memory");
 memory.append(memoryTitle);
+const lanesTitle = element("h2", "card__title", "Lanes");
 const answersTile = tile("Answers");
 const tokensTile = tile("Answer tokens");
 const keptTile = tile("Prompt tokens kept");
@@ -149,7 +152,41 @@ function draw(stats) {
     const { resident_bytes: resident, total_bytes: all } = stats.host;
     rows.push(row("Host · this process", resident, all, sizes(resident, all)));
   }
+  // The conversations kept between answers: on the GPUs of all their memory, and in host memory of
+  // the room they have there.
+  const kept = stats.conversations;
+  if (kept.on_gpu || kept.saved) {
+    const cards = stats.gpus.reduce((sum, gpu) => sum + gpu.total_bytes, 0);
+    const { gpu_bytes: held, host_bytes: saved, host_room_bytes: room } = kept;
+    const [onGpu, shelved] = [kept.on_gpu, kept.saved].map(whole);
+    rows.push(row(`Conversations · ${onGpu} on the GPU`, held, cards, `${gib(held)} GiB`));
+    rows.push(row(`Conversations · ${shelved} saved`, saved, room, sizes(saved, room)));
+  }
   memory.replaceChildren(memoryTitle, ...rows);
+  measured(stats);
+}
+
+// Draws how fast yas has measured the ways experts go and the places that run them, each against
+// the fastest; runs at the largest size of work timed. Hidden while nothing is measured.
+function measured(stats) {
+  const told = [];
+  for (const read of stats.disk_reads) {
+    told.push([`Disk · ${whole(read.readers)} at once, at the load`, read.bytes_per_second]);
+  }
+  const { cards = [], host = {} } = stats.lanes ?? {};
+  const largest = (runs) => runs?.at(-1)?.bytes_per_second;
+  told.push(["Host · reads an expert from disk", host.from_disk_bytes_per_second]);
+  for (const card of cards) {
+    told.push([`GPU ${card.ordinal} · copies from host`, card.from_host_bytes_per_second]);
+    told.push([`GPU ${card.ordinal} · runs experts`, largest(card.runs)]);
+  }
+  told.push(["Host · runs experts in passes", largest(host.passes)]);
+  told.push(["Host · runs experts in steps", largest(host.steps)]);
+  const known = told.filter(([, bytes]) => bytes);
+  const fastest = Math.max(0, ...known.map(([, bytes]) => bytes));
+  const rows = known.map(([name, bytes]) => row(name, bytes, fastest, speed(bytes)));
+  lanes.hidden = !rows.length;
+  lanes.replaceChildren(lanesTitle, ...rows);
 }
 
 // Draws the experts when they or the view's width are new.

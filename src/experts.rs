@@ -26,11 +26,12 @@ use crate::gpu::{
     TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
-use crate::probes;
+use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
+pub use costs::Lanes;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -56,6 +57,26 @@ pub struct PlaceId(pub usize);
 /// How often an expert was picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picks(pub u32);
+
+/// The passes whose picks are counted apart: steps of a token and its drafts, as decoding takes,
+/// and longer ones, as reading prompts takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickedIn {
+    Steps = 0,
+    Passes = 1,
+}
+
+impl PickedIn {
+    /// Those of a pass of `tokens` tokens.
+    #[must_use]
+    pub(crate) fn of(tokens: usize) -> Self {
+        if tokens <= STEP_TOKENS {
+            Self::Steps
+        } else {
+            Self::Passes
+        }
+    }
+}
 
 /// An expert a pass picked, and how many of the pass's tokens did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -892,18 +913,14 @@ impl<'a> Moe<'a> {
         self.router.project.cols()
     }
 
-    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a step's as
-    /// [`DECODED`] picks each.
+    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted with those of
+    /// its kind of pass.
     fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
         let picks = picks(routes, self.routed.count());
-        let each = if routes.len() <= STEP_TOKENS {
-            DECODED.0
-        } else {
-            1
-        };
+        let pass = PickedIn::of(routes.len());
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
-            self.routed.count_picks(group[0].0, Picks(each * picked));
+            self.routed.count_picks(group[0].0, Picks(picked), pass);
         }
         picks
     }
@@ -1072,6 +1089,7 @@ impl<'a> Moe<'a> {
         // The experts that are copied over for this layer alone.
         let room = memory.as_ref().map(|memory| memory.size());
         let Sharing { over, told } = self.sharing(&groups, tokens, &spread, room);
+        self.tell_placed(&groups, tokens, &spread, &over);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = (groups.iter()).partition(|group| {
             let id = group[0].0;
             spread.here(id).is_some() || over.binary_search(&id).is_ok()
@@ -1216,6 +1234,32 @@ impl<'a> Moe<'a> {
             row: self.row,
             routed: Arc::clone(&self.routed),
         }
+    }
+
+    /// Tells a tracer where the picked experts of `groups`, of `tokens` tokens, lay as the layer ran
+    /// them, and which place ran each: the pass's card those it holds and those copied `over`, else
+    /// the first other card of `spread` that holds one, else the host.
+    fn tell_placed(&self, groups: &[&[Pick]], tokens: usize, spread: &Spread, over: &[ExpertId]) {
+        probes::experts_placed(tokens, || {
+            Placed::of(groups.iter().map(|group| {
+                let id = group[0].0;
+                let here = spread.here(id).is_some();
+                let holds = |card: &&Card| card.copies(spread.row).get(id).is_some();
+                let others = spread.others().filter(holds).count();
+                let ran = match (here || over.binary_search(&id).is_ok(), others) {
+                    (true, _) => Ran::Here,
+                    (false, 0) => Ran::Host,
+                    (false, _) => Ran::Other,
+                };
+                let memory = self.routed.space(id).is_some();
+                Lay {
+                    here,
+                    others,
+                    memory,
+                    ran,
+                }
+            }))
+        });
     }
 
     /// The experts of `groups` that no card of `spread` holds.

@@ -10,7 +10,7 @@ mod tests;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{Costs, PerToken, Prices, Told, Worth};
+use crate::experts::costs::{CardLanes, Costs, HostLanes, Lanes, PerToken, Prices, Told, Worth};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -24,7 +24,7 @@ use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
-    Copies, DECODED, Early, Expert, ExpertBonus, ExpertId, Finished, Moe, Owner, Picked, Picks,
+    Copies, Early, Expert, ExpertBonus, ExpertId, Finished, Moe, Owner, Picked, PickedIn, Picks,
     PlaceId, Spread,
 };
 use crate::gguf::Gguf;
@@ -34,6 +34,7 @@ use crate::gpu::{
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
+use crate::stats::BytesPerSecond;
 use crate::threads::{Awake, crew};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
@@ -644,10 +645,33 @@ impl<'a> Places<'a> {
         self.state().by_row(|_, layer| layer.routed.picked())
     }
 
+    /// Each expert's share of its layer's picks in `pass` since the load, by rows.
+    #[must_use]
+    pub(crate) fn picked_in(&self, pass: PickedIn) -> Vec<Vec<f64>> {
+        self.state().by_row(|_, layer| layer.routed.picked_in(pass))
+    }
+
     /// How often each expert was picked since the last call, by rows.
     #[must_use]
     pub fn take_picks(&self) -> Vec<Vec<Picks>> {
         self.state().by_row(|_, layer| layer.routed.take_picks())
+    }
+
+    /// How fast the copies to each card, the reads from disk and each place's runs of experts went
+    /// of late.
+    #[must_use]
+    pub fn lanes(&self) -> Lanes {
+        let state = self.state();
+        let card = |card: &Card| CardLanes::of(card.gpu.ordinal(), &card.link, &card.runs.prices);
+        let read = state.disk.as_ref().and_then(|disk| disk.one.typical());
+        Lanes {
+            cards: state.cards.iter().map(card).collect(),
+            host: HostLanes {
+                from_disk: read.and_then(BytesPerSecond::of),
+                passes: state.host.speeds(),
+                steps: state.steps.speeds(),
+            },
+        }
     }
 }
 
@@ -1927,8 +1951,8 @@ impl<'a> Held<'_, 'a> {
                 })
                 .collect();
             for Picked { expert, tokens } in &picked {
-                let picks = Picks(DECODED.0 * tokens.0);
-                self.state.layer(row).routed.count_picks(*expert, picks);
+                let routed = &self.state.layer(row).routed;
+                routed.count_picks(*expert, *tokens, PickedIn::Steps);
             }
             self.state.learn(row, tokens, picked);
         }

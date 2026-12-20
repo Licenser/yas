@@ -1,0 +1,45 @@
+#!/usr/bin/env bpftrace
+// Where the experts each layer picked lay as it ran them, and which place ran them, for each answer:
+// the layers of steps of a few tokens apart from those of longer passes. It needs a yas built with
+// `--features probes`:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/places.bt
+
+usdt:*:yas:answer_start {
+    @prompt = arg0;
+}
+
+// By kind of pass, 0 for steps of up to 8 tokens and 1 for longer ones: the layers, the experts
+// they picked, those the pass's card ran and those another card ran, the host the rest; those that
+// lay in more than one place, on more than one card, and on a card and in memory too; and of those
+// in more than one place the ones the pass's card ran.
+usdt:*:yas:experts_placed {
+    $kind = arg0 > 8 ? 1 : 0;
+    @layers[$kind] += 1;
+    @picked[$kind] += arg1;
+    @here[$kind] += arg2;
+    @other[$kind] += arg3;
+    @doubled[$kind] += arg4;
+    @cards[$kind] += arg5;
+    @backed[$kind] += arg6;
+    @doubled_here[$kind] += arg7;
+}
+
+usdt:*:yas:answer_done {
+    printf("answer to %d tokens\n", @prompt);
+    printf("%-7s %7s %7s %7s %7s %7s", "", "layers", "picked", "here", "other", "host");
+    printf(" %7s %7s %7s %9s\n", "doubled", "cards", "backed", "dbl here");
+    printf("%-7s %7d %7d %7d %7d %7d", "steps", @layers[0], @picked[0], @here[0], @other[0],
+        @picked[0] - @here[0] - @other[0]);
+    printf(" %7d %7d %7d %9d\n", @doubled[0], @cards[0], @backed[0], @doubled_here[0]);
+    printf("%-7s %7d %7d %7d %7d %7d", "passes", @layers[1], @picked[1], @here[1], @other[1],
+        @picked[1] - @here[1] - @other[1]);
+    printf(" %7d %7d %7d %9d\n", @doubled[1], @cards[1], @backed[1], @doubled_here[1]);
+    clear(@layers);
+    clear(@picked);
+    clear(@here);
+    clear(@other);
+    clear(@doubled);
+    clear(@cards);
+    clear(@backed);
+    clear(@doubled_here);
+}

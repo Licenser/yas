@@ -1,6 +1,6 @@
 //! A layer's routed experts in memory, the last of the places they lie in.
 
-use crate::experts::{Copies, Expert, ExpertId, Picks};
+use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
 use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
 use crate::weights::Weights;
@@ -28,10 +28,10 @@ pub struct Routed<'a> {
     spaces: OnceLock<Arc<[Space]>>,
     /// Which of `spaces` holds each expert, or [`NOWHERE`].
     homes: Vec<AtomicUsize>,
-    /// Each expert's picks since they were last taken.
-    picked: Vec<AtomicU32>,
-    /// Each expert's picks taken so far.
-    taken: Vec<AtomicU64>,
+    /// Each expert's picks since they were last taken, in steps and in longer passes.
+    picked: [Vec<AtomicU32>; 2],
+    /// Each expert's picks taken so far, in steps and in longer passes.
+    taken: [Vec<AtomicU64>; 2],
 }
 
 impl<'a> Routed<'a> {
@@ -50,8 +50,8 @@ impl<'a> Routed<'a> {
             limits: experts.iter().map(|expert| expert.limit).collect(),
             spaces: OnceLock::new(),
             homes: experts.iter().map(|_| AtomicUsize::new(NOWHERE)).collect(),
-            picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
-            taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
+            picked: [(); 2].map(|()| experts.iter().map(|_| AtomicU32::new(0)).collect()),
+            taken: [(); 2].map(|()| experts.iter().map(|_| AtomicU64::new(0)).collect()),
         }
     }
 
@@ -195,39 +195,65 @@ impl<'a> Routed<'a> {
         self.homes[id.0].store(home, Ordering::Release);
     }
 
-    /// Counts `picks` more picks of expert `id`.
-    pub(super) fn count_picks(&self, id: ExpertId, picks: Picks) {
-        self.picked[id.0].fetch_add(picks.0, Ordering::Relaxed);
+    /// Counts `picks` more picks of expert `id` in `pass`.
+    pub(super) fn count_picks(&self, id: ExpertId, picks: Picks, pass: PickedIn) {
+        self.picked[pass as usize][id.0].fetch_add(picks.0, Ordering::Relaxed);
     }
 
-    /// How often each expert was picked since the last call.
+    /// How often each expert was picked since the last call, a pick in a step as [`DECODED`].
     pub(super) fn take_picks(&self) -> Vec<Picks> {
-        let taken = |(picked, taken): (&AtomicU32, &AtomicU64)| {
+        let take = |(picked, taken): (&AtomicU32, &AtomicU64)| {
             let picks = picked.swap(0, Ordering::Relaxed);
             taken.fetch_add(u64::from(picks), Ordering::Relaxed);
-            Picks(picks)
+            picks
         };
-        self.picked.iter().zip(&self.taken).map(taken).collect()
+        let [steps, passes] = [PickedIn::Steps, PickedIn::Passes].map(|pass| {
+            let (picked, taken) = (&self.picked[pass as usize], &self.taken[pass as usize]);
+            picked.iter().zip(taken).map(take).collect::<Vec<u32>>()
+        });
+        let weighed = |(steps, passes): (u32, u32)| {
+            Picks(steps.saturating_mul(DECODED.0).saturating_add(passes))
+        };
+        steps.into_iter().zip(passes).map(weighed).collect()
     }
 
-    /// Each expert's share of the layer's picks since the layer was loaded, none in a layer
-    /// without picks.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a layer's picks stay far below 2^53"
-    )]
-    pub(super) fn picked(&self) -> Vec<f64> {
+    /// Each expert's picks in `pass` since the layer was loaded.
+    fn picks_in(&self, pass: PickedIn) -> impl Iterator<Item = u64> {
+        let (picked, taken) = (&self.picked[pass as usize], &self.taken[pass as usize]);
         let picks = |(picked, taken): (&AtomicU32, &AtomicU64)| {
             taken.load(Ordering::Relaxed) + u64::from(picked.load(Ordering::Relaxed))
         };
-        let picks: Vec<u64> = self.picked.iter().zip(&self.taken).map(picks).collect();
-        let total: u64 = picks.iter().sum();
-        let share = |picks: &u64| match total {
-            0 => 0.0,
-            total => *picks as f64 / total as f64,
-        };
-        picks.iter().map(share).collect()
+        picked.iter().zip(taken).map(picks)
     }
+
+    /// Each expert's share of the layer's picks since the layer was loaded, a pick in a step as
+    /// [`DECODED`]; none in a layer without picks.
+    pub(super) fn picked(&self) -> Vec<f64> {
+        let steps = self.picks_in(PickedIn::Steps);
+        let weighed = steps.zip(self.picks_in(PickedIn::Passes));
+        shares(weighed.map(|(steps, passes)| steps * u64::from(DECODED.0) + passes))
+    }
+
+    /// Each expert's share of the layer's picks in `pass` since the layer was loaded; none in a
+    /// layer without such picks.
+    pub(super) fn picked_in(&self, pass: PickedIn) -> Vec<f64> {
+        shares(self.picks_in(pass))
+    }
+}
+
+/// The share of all of `picks` that each takes; none where there are none.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a layer's picks stay far below 2^53"
+)]
+pub(super) fn shares(picks: impl Iterator<Item = u64>) -> Vec<f64> {
+    let picks: Vec<u64> = picks.collect();
+    let total: u64 = picks.iter().sum();
+    let share = |picks: &u64| match total {
+        0 => 0.0,
+        total => *picks as f64 / total as f64,
+    };
+    picks.iter().map(share).collect()
 }
 
 /// Copies on `gpu` of each of `layers`' experts named beside it, those that memory holds, queued on

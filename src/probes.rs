@@ -15,6 +15,7 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::tokens::{Position, TokenCount, TokenId};
 #[cfg(feature = "probes")]
 use probe::{probe, probe_lazy};
+use std::cell::OnceCell;
 use std::ffi::CStr;
 use std::time::Duration;
 
@@ -320,6 +321,96 @@ pub fn experts_split(
         held().0,
         usize::from(timed()),
         host().0
+    );
+}
+
+/// The place that ran a picked expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    /// The pass's card, which held it or had it copied over for the layer.
+    Here,
+    /// Another card.
+    Other,
+    /// The host.
+    Host,
+}
+
+/// Where a picked expert lay as its layer ran it, and the place that ran it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lay {
+    /// Whether the pass's card held it, its copies ahead of the layer included.
+    pub here: bool,
+    /// How many other cards held it.
+    pub others: usize,
+    /// Whether memory held it.
+    pub memory: bool,
+    pub ran: Ran,
+}
+
+impl Lay {
+    /// How many cards held it.
+    fn cards(self) -> usize {
+        usize::from(self.here) + self.others
+    }
+
+    /// How many places held it.
+    fn places(self) -> usize {
+        self.cards() + usize::from(self.memory)
+    }
+}
+
+/// A layer's picked experts, counted by where they lay and the place that ran them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    pub picked: usize,
+    /// Those that the pass's card ran, and another card; the host ran the rest.
+    pub here: usize,
+    pub other: usize,
+    /// Those that lay in more than one place, those on more than one card, and those on a card and
+    /// in memory too.
+    pub doubled: usize,
+    pub cards: usize,
+    pub backed: usize,
+    /// Those of the doubled that the pass's card ran; another card ran the rest.
+    pub doubled_here: usize,
+}
+
+impl Placed {
+    /// The count of `lays`.
+    #[must_use]
+    pub fn of(lays: impl IntoIterator<Item = Lay>) -> Self {
+        let mut placed = Self::default();
+        for lay in lays {
+            let doubled = lay.places() > 1;
+            placed.picked += 1;
+            placed.here += usize::from(lay.ran == Ran::Here);
+            placed.other += usize::from(lay.ran == Ran::Other);
+            placed.doubled += usize::from(doubled);
+            placed.cards += usize::from(lay.cards() > 1);
+            placed.backed += usize::from(lay.cards() > 0 && lay.memory);
+            placed.doubled_here += usize::from(doubled && lay.ran == Ran::Here);
+        }
+        placed
+    }
+}
+
+/// A layer ran the experts that `tokens` tokens picked, which `placed` counts by where they lay and
+/// the place that ran them; asked once, while a tracer is attached.
+#[inline(always)]
+pub fn experts_placed(tokens: usize, placed: impl Fn() -> Placed) {
+    let once = OnceCell::new();
+    let counted = || *once.get_or_init(&placed);
+    probe_lazy!(
+        yas,
+        experts_placed,
+        tokens,
+        counted().picked,
+        counted().here,
+        counted().other,
+        counted().doubled,
+        counted().cards,
+        counted().backed,
+        counted().doubled_here
     );
 }
 

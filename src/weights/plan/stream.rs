@@ -127,16 +127,18 @@ impl<'s> Stream<'s> {
         }
     }
 
-    /// Reads every piece to its place.
+    /// Reads every piece to its place, and tells the progress how fast each number of readers read.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when a file cannot be read or a GPU cannot take its bytes.
     pub fn run(self) -> Result<(), ReadError> {
         thread::scope(|scope| self.read(scope));
+        let progress = self.progress;
         let state = self.state.into_inner();
-        let failed = state.unwrap_or_else(PoisonError::into_inner).failed;
-        failed.map_or(Ok(()), Err)
+        let state = state.unwrap_or_else(PoisonError::into_inner);
+        progress.read_at(state.pace.speeds());
+        state.failed.map_or(Ok(()), Err)
     }
 
     /// A thread's part: one read after another to its places, until none is left or one fails.

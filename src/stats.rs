@@ -8,10 +8,11 @@ pub(crate) mod scale;
 mod tests;
 
 use crate::experts::places::Places;
-use crate::experts::{ExpertId, PlaceId};
+use crate::experts::{ExpertId, Lanes, PickedIn, PlaceId};
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::openai::FinishReason;
+use crate::progress::ReadSpeed;
 use crate::tokens::TokenCount;
 use scale::Step;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,19 @@ pub struct TokenTotal(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct TokensPerSecond(pub f64);
+
+/// A speed in bytes a second.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BytesPerSecond(pub f64);
+
+impl BytesPerSecond {
+    /// The speed of work that takes `seconds` a byte, where it takes any time.
+    #[must_use]
+    pub fn of(seconds: f64) -> Option<Self> {
+        (seconds > 0.0).then(|| Self(seconds.recip()))
+    }
+}
 
 /// The time a token takes, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -219,6 +233,27 @@ impl GpuMemory {
     }
 }
 
+/// A number of conversations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ConversationCount(pub usize);
+
+/// What the conversations kept between answers hold of memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Conversations {
+    /// Those that rest on the GPU, and the GPU memory they hold.
+    pub on_gpu: ConversationCount,
+    #[serde(rename = "gpu_bytes")]
+    pub gpu: Bytes,
+    /// Those saved to host memory, and the host memory they and the copies of those on the GPU take.
+    pub saved: ConversationCount,
+    #[serde(rename = "host_bytes")]
+    pub host: Bytes,
+    /// The most host memory they may take as things stand.
+    #[serde(rename = "host_room_bytes")]
+    pub room: Bytes,
+}
+
 /// The host's memory: what the process holds of all there is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HostMemory {
@@ -278,6 +313,10 @@ pub enum Heat {
     Profile,
     /// The picks since the model was loaded.
     Session,
+    /// The picks of steps since then, a token and its drafts at a time, as decoding takes.
+    Steps,
+    /// The picks of longer passes since then, as reading prompts takes.
+    Passes,
 }
 
 /// Where the model's experts are and how hot each is, as the engine tells it.
@@ -291,6 +330,9 @@ pub struct Placement {
     profile: Option<Vec<Vec<f64>>>,
     /// Each layer's experts' shares of its picks since the model was loaded.
     session: Vec<Vec<f64>>,
+    /// The same of its picks in steps alone, and in longer passes alone.
+    steps: Vec<Vec<f64>>,
+    passes: Vec<Vec<f64>>,
 }
 
 /// What a place experts lie in is.
@@ -355,15 +397,19 @@ impl Placement {
             places,
             profile: all.shares(),
             session: all.picked(),
+            steps: all.picked_in(PickedIn::Steps),
+            passes: all.picked_in(PickedIn::Passes),
         }
     }
 
     /// Its experts as told at `version`, each layer's in each place hottest first by `heat`: by the
-    /// profile unless the session is asked for or no profile places them.
+    /// profile unless the session, its steps or its passes are asked for or no profile places them.
     fn experts(&self, version: Telling, heat: Option<Heat>) -> Experts {
-        let (heat, shares) = match &self.profile {
-            Some(profile) if heat != Some(Heat::Session) => (Heat::Profile, profile),
-            _ => (Heat::Session, &self.session),
+        let (heat, shares) = match (heat, &self.profile) {
+            (Some(Heat::Steps), _) => (Heat::Steps, &self.steps),
+            (Some(Heat::Passes), _) => (Heat::Passes, &self.passes),
+            (Some(Heat::Session), _) | (_, None) => (Heat::Session, &self.session),
+            (_, Some(profile)) => (Heat::Profile, profile),
         };
         let places = self.cards.len() + 1;
         let mut counts = vec![0; places];
@@ -409,7 +455,7 @@ impl Placement {
             version,
             heat,
             heats: (self.profile.iter().map(|_| Heat::Profile))
-                .chain([Heat::Session])
+                .chain([Heat::Session, Heat::Steps, Heat::Passes])
                 .collect(),
             scale: scale::NAMES,
             places: named.zip(counts).zip(sums).map(told).collect(),
@@ -433,6 +479,12 @@ pub struct Stats {
     recent: Vec<Sample>,
     gpus: Vec<GpuMemory>,
     host: Option<HostMemory>,
+    /// The memory the kept conversations held when the GPUs' was told.
+    conversations: Conversations,
+    /// How fast the load read the model's files with each number of reads at once it tried.
+    disk_reads: Vec<ReadSpeed>,
+    /// How fast experts went between places and ran in each, as of the last telling.
+    lanes: Option<Lanes>,
     /// The telling of the experts the board holds, which the page asks for when it is a new one.
     #[serde(rename = "experts_version")]
     told: Telling,
@@ -488,6 +540,8 @@ pub(crate) enum Wanted {
     Memory,
     /// Where the experts are.
     Experts,
+    /// How fast experts go between places and run in each.
+    Lanes,
 }
 
 /// What a board counts.
@@ -502,9 +556,12 @@ struct State {
     /// The latest answers, oldest first.
     recent: VecDeque<Sample>,
     gpus: Told<Vec<GpuMemory>>,
+    conversations: Conversations,
+    disk_reads: Vec<ReadSpeed>,
     /// The experts, and how often the engine has told of them.
     placement: Told<Option<Arc<Placement>>>,
     told: Telling,
+    lanes: Told<Option<Lanes>>,
 }
 
 /// What the engine has counted and measured since it started, shared with the API.
@@ -583,18 +640,36 @@ impl Board {
         state.recent.push_back(sample);
         state.gpus.changed = true;
         state.placement.changed = true;
+        state.lanes.changed = true;
     }
 
     /// What somebody looks at that an answer has changed since the board was told of it.
     pub(crate) fn wanted(&self) -> Option<Wanted> {
         let state = self.state();
         let memory = state.gpus.wanted().then_some(Wanted::Memory);
-        memory.or(state.placement.wanted().then_some(Wanted::Experts))
+        let experts = || state.placement.wanted().then_some(Wanted::Experts);
+        let lanes = || state.lanes.wanted().then_some(Wanted::Lanes);
+        memory.or_else(experts).or_else(lanes)
     }
 
     /// Tells the board the GPUs' memory as it stands.
     pub fn gpus(&self, memory: Vec<GpuMemory>) {
         self.state().gpus.tell(memory);
+    }
+
+    /// Tells the board how fast the load read the model's files with each number of reads at once.
+    pub fn disk_reads(&self, reads: Vec<ReadSpeed>) {
+        self.state().disk_reads = reads;
+    }
+
+    /// Tells the board the memory the kept conversations hold, beside that of the GPUs.
+    pub fn conversations(&self, held: Conversations) {
+        self.state().conversations = held;
+    }
+
+    /// Tells the board how fast experts went between places and ran in each, as it stands.
+    pub fn lanes(&self, lanes: Lanes) {
+        self.state().lanes.tell(Some(lanes));
     }
 
     /// Tells the board where the experts are and how hot, as it stands.
@@ -626,13 +701,14 @@ impl Board {
         }
     }
 
-    /// What the board holds now; somebody looks at the GPUs' memory from now on.
+    /// What the board holds now; somebody looks at the GPUs' memory and the lanes from now on.
     #[must_use]
     pub fn stats(&self) -> Stats {
         // Read before the state is held, which the engine waits for at an answer's end.
         let host = host();
         let mut state = self.state();
         let gpus = state.gpus.look().clone();
+        let lanes = state.lanes.look().clone();
         let (answers, tokens) = (state.answers, state.tokens);
         let ended = answers.finished.0 + answers.cut.0;
         Stats {
@@ -651,6 +727,9 @@ impl Board {
             recent: state.recent.iter().cloned().collect(),
             gpus,
             host,
+            conversations: state.conversations,
+            disk_reads: state.disk_reads.clone(),
+            lanes,
             told: state.told,
         }
     }

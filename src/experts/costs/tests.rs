@@ -1,9 +1,11 @@
-use super::{Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth};
+use super::{CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth};
 use crate::experts::ExpertId;
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
+use crate::stats::BytesPerSecond;
 use crate::timings::count;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// The latest times of work that takes `seconds` a byte.
@@ -223,4 +225,47 @@ fn copies_are_worth_what_swaps_save() {
     let pick = prices(1e-9).pick(Bytes(1 << 20)).unwrap();
     assert!((pick - 2e-9 * count(1 << 20)).abs() < 1e-9, "{pick}");
     assert_eq!(Prices::default().pick(Bytes(1)), None);
+}
+
+/// A size's speed is the bytes a second of its price, from the least bytes of the size on; sizes
+/// without a price yet have none.
+#[test]
+fn each_priced_size_goes_at_the_bytes_a_second_of_its_price() {
+    let mut prices = Prices::default();
+    for _ in 0..3 {
+        prices.push(Bytes(3 << 20), Duration::from_millis(3));
+        prices.push(Bytes(1 << 10), Duration::from_micros(2));
+    }
+    prices.push(Bytes(1 << 30), Duration::from_secs(1));
+    let speeds = serde_json::to_value(prices.speeds()).unwrap();
+    let speed = |at: usize| speeds[at]["bytes_per_second"].as_f64().unwrap();
+    let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
+    assert_eq!(speeds.as_array().unwrap().len(), 2, "{speeds}");
+    assert_eq!(speeds[0]["bytes"], 1 << 10);
+    assert!(near(speed(0), 512e6), "{speeds}");
+    assert_eq!(speeds[1]["bytes"], 2 << 20);
+    assert!(near(speed(1), count(1 << 20) * 1e3), "{speeds}");
+}
+
+/// Work that took no time has no speed, so that none is infinite.
+#[test]
+fn work_without_time_has_no_speed() {
+    assert_eq!(BytesPerSecond::of(0.0), None);
+    assert_eq!(BytesPerSecond::of(0.5), Some(BytesPerSecond(2.0)));
+}
+
+/// A card tells how fast its link copied experts over and how fast it ran them, under the names the
+/// page reads; a link not timed yet tells nothing.
+#[test]
+fn a_card_tells_its_link_and_its_runs() {
+    let card = CardLanes::of(Ordinal(2), &link(1e-9), &prices(1e-10));
+    let told = serde_json::to_value(&card).unwrap();
+    let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
+    assert_eq!(told["ordinal"], 2);
+    assert!(near(&told["from_host_bytes_per_second"], 1e9), "{told}");
+    assert_eq!(told["runs"][0]["bytes"], json!(1_u64 << 40));
+    assert!(near(&told["runs"][0]["bytes_per_second"], 1e10), "{told}");
+    let untimed = CardLanes::of(Ordinal(0), &Link::default(), &Prices::default());
+    let expected = json!({"ordinal": 0, "from_host_bytes_per_second": null, "runs": []});
+    assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
 }

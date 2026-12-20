@@ -4,8 +4,8 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picking, Picks, Router,
-    Routes, Spread, Steps, picks, sqrt_softplus, together_on,
+    Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, PickedIn, Picking, Picks,
+    Router, Routes, Spread, Steps, picks, sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -968,7 +968,8 @@ proptest! {
 
     /// A layer counts how often its router picks each expert, over all its passes, until the
     /// counts are taken, a pick in a pass of a few tokens as `DECODED` picks; its shares of its picks
-    /// since the load are those of all of them.
+    /// since the load are those of all of them, and those of its steps' picks and of its longer
+    /// passes' picks are those of each alone.
     #[test]
     fn picks_are_counted_until_taken(
         passes in vec(vec(-3.0_f32..3.0, 64..=12 * 64), 1..4),
@@ -978,12 +979,15 @@ proptest! {
         let experts = layer.moe.routed.count();
         prop_assert_eq!(layer.places.picked(), [vec![0.0; experts]]);
         let mut all = vec![0_u32; experts];
+        let mut apart = [vec![0_u32; experts], vec![0_u32; experts]];
         for x in &passes {
             let x = &x[..x.len() / 64 * 64];
-            let each = if x.len() <= STEP_TOKENS * 64 { DECODED.0 } else { 1 };
+            let pass = PickedIn::of(x.len() / 64);
+            let each = if pass == PickedIn::Steps { DECODED.0 } else { 1 };
             let mut twice = vec![Picks(0); experts];
             for choice in layer.moe.router.route(x).iter().flatten() {
                 twice[choice.expert.0].0 += 2 * each;
+                apart[pass as usize][choice.expert.0] += 2;
             }
             layer.run(x);
             layer.run(x);
@@ -991,10 +995,14 @@ proptest! {
             prop_assert_eq!(layer.places.take_picks(), [vec![Picks(0); experts]]);
             all.iter_mut().zip(twice).for_each(|(all, picks)| *all += picks.0);
         }
-        let total: u32 = all.iter().sum();
-        let shares: Vec<f64> = (all.iter())
-            .map(|count| f64::from(*count) / f64::from(total))
-            .collect();
-        prop_assert_eq!(layer.places.picked(), [shares]);
+        let shares = |counts: &[u32]| -> Vec<f64> {
+            let total: u32 = counts.iter().sum();
+            let share = |count: &u32| if total == 0 { 0.0 } else { f64::from(*count) / f64::from(total) };
+            counts.iter().map(share).collect()
+        };
+        prop_assert_eq!(layer.places.picked(), [shares(&all)]);
+        for pass in [PickedIn::Steps, PickedIn::Passes] {
+            prop_assert_eq!(layer.places.picked_in(pass), [shares(&apart[pass as usize])]);
+        }
     }
 }

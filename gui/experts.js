@@ -15,8 +15,13 @@ const LEAST = 132;
 const THINNEST = 1;
 const WIDEST = 12;
 // What each heat is taken from, and the name of its button.
-const HEATS = { profile: "the placing profile", session: "this session's picks" };
-const BUTTONS = { profile: "Profile", session: "Session" };
+const HEATS = {
+  profile: "the placing profile",
+  session: "this session's picks",
+  steps: "this session's picks in steps, as decoding takes",
+  passes: "this session's picks in longer passes, as prompts take",
+};
+const BUTTONS = { profile: "Profile", session: "Session", steps: "Steps", passes: "Passes" };
 
 const hundredth = (length) => Math.round(length * 100) / 100;
 const whole = (value) => value.toLocaleString("en");

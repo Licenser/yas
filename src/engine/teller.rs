@@ -7,7 +7,8 @@ use crate::gpu::Gpu;
 use crate::stats::{Board, GpuMemory, Placement, Wanted};
 use std::sync::Arc;
 
-/// What tells the board of the GPUs' memory and of where the experts are, while somebody looks.
+/// What tells the board of the GPUs' memory and the conversations', of where the experts are and
+/// of how fast they go between places, while somebody looks.
 pub struct Teller<'g> {
     pub(super) board: Arc<Board>,
     gpus: &'g [Gpu],
@@ -32,9 +33,11 @@ impl Work<Desk<'_, '_, '_, '_>> for Teller<'_> {
         match self.board.wanted() {
             None => return false,
             Some(Wanted::Memory) => {
+                self.board.conversations(desk.idle.held());
                 let told = self.gpus.iter().map(GpuMemory::of);
                 self.board.gpus(told.filter_map(Result::ok).collect());
             }
+            Some(Wanted::Lanes) => self.board.lanes(desk.model.places().lanes()),
             Some(Wanted::Experts) => match self.places.take() {
                 None => self.places = Some(desk.model.places().places()),
                 Some(places) => {

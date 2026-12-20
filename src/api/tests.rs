@@ -1,6 +1,7 @@
 use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Warned, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
+use crate::experts::Lanes;
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{
@@ -635,6 +636,8 @@ async fn experts_are_given_by_the_heat_asked_for() {
         ("", "profile"),
         ("?heat=profile", "profile"),
         ("?heat=session", "session"),
+        ("?heat=steps", "steps"),
+        ("?heat=passes", "passes"),
     ];
     for (query, heat) in asked {
         let (status, body) = call(app.clone(), experts(query)).await;
@@ -653,6 +656,7 @@ async fn a_look_wakes_an_engine_only_for_what_it_has_not_told() {
             if told {
                 engine.board().gpus(Vec::new());
                 engine.board().placement(placement());
+                engine.board().lanes(Lanes::default());
             }
             assert!(jobs.waiting().unwrap().is_none());
             let (status, _) = call(router(Some(loaded(engine)), None), look).await;

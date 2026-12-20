@@ -26,7 +26,7 @@ use crate::payoff::Phase;
 use crate::prompt::form::{Answer, Form};
 use crate::prompt::{PromptError, Prompter};
 use crate::sequence::MARKS;
-use crate::stats::{Board, Experts, Heat, Stats};
+use crate::stats::{Board, ConversationCount, Conversations, Experts, Heat, Stats};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use ahead::{Copying, Resting};
@@ -957,6 +957,18 @@ impl<'d, 'a> Idle<'d, 'a> {
     /// The host memory that the saved ones and all copies may take as things stand.
     fn room(&self) -> Bytes {
         saved_room(self.taken(), host::available(), self.most, self.files)
+    }
+
+    /// The memory the conversations hold: those on the GPU there, the saved ones and the copies in
+    /// host memory.
+    fn held(&self) -> Conversations {
+        Conversations {
+            on_gpu: ConversationCount(self.gpu.len()),
+            gpu: Bytes(self.gpu.iter().map(|resting| resting.held.0).sum()),
+            saved: ConversationCount(self.host.len()),
+            host: self.taken(),
+            room: self.room(),
+        }
     }
 
     /// Drops copies until the others fit the room: those of conversations still on the GPU, then

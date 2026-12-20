@@ -1,12 +1,13 @@
 use super::fixture::placement;
 use super::scale::NAMES;
 use super::{
-    Board, GpuMemory, Heat, Measured, PartsPerMillion, Placement, RECENT, Stretch, Telling,
-    UnixMillis, Wanted, field,
+    Board, BytesPerSecond, ConversationCount, Conversations, GpuMemory, Heat, Measured,
+    PartsPerMillion, Placement, RECENT, Stretch, Telling, UnixMillis, Wanted, field,
 };
-use crate::experts::{ExpertId, PlaceId};
+use crate::experts::{ExpertId, Lanes, PlaceId};
 use crate::gpu::{Bytes, Ordinal};
 use crate::openai::FinishReason;
+use crate::progress::ReadSpeed;
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -84,6 +85,15 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
             "finish": "stop",
         }],
         "gpus": [],
+        "conversations": {
+            "on_gpu": 0,
+            "gpu_bytes": 0,
+            "saved": 0,
+            "host_bytes": 0,
+            "host_room_bytes": 0,
+        },
+        "disk_reads": [],
+        "lanes": null,
         "experts_version": 0,
     });
     assert_eq!(said(&board), expected);
@@ -191,6 +201,8 @@ fn the_board_wants_what_is_looked_at_and_has_changed() {
     board.gpus(Vec::new());
     assert_eq!(board.wanted(), Some(Wanted::Experts));
     board.placement(placement());
+    assert_eq!(board.wanted(), Some(Wanted::Lanes));
+    board.lanes(Lanes::default());
     assert_eq!(board.wanted(), None);
 
     board.record(answer());
@@ -201,11 +213,65 @@ fn the_board_wants_what_is_looked_at_and_has_changed() {
     let _ = board.stats();
     assert_eq!(board.wanted(), Some(Wanted::Memory));
     board.gpus(Vec::new());
+    assert_eq!(board.wanted(), Some(Wanted::Lanes));
+    board.lanes(Lanes::default());
 
     let (_, _) = (board.stats(), board.experts(None));
     assert_eq!(board.wanted(), None, "nothing has changed");
     board.record(answer());
     assert_eq!(board.wanted(), Some(Wanted::Memory));
+}
+
+/// The conversations' memory is what the board was told last, under the names the page reads.
+#[test]
+fn the_conversations_memory_is_what_was_told_last() {
+    let board = Board::new();
+    let held = |gpu| Conversations {
+        on_gpu: ConversationCount(2),
+        gpu: Bytes(gpu),
+        saved: ConversationCount(1),
+        host: Bytes(5),
+        room: Bytes(9),
+    };
+    board.conversations(held(3));
+    board.conversations(held(4));
+    let expected = json!({
+        "on_gpu": 2,
+        "gpu_bytes": 4,
+        "saved": 1,
+        "host_bytes": 5,
+        "host_room_bytes": 9,
+    });
+    assert_eq!(said(&board)["conversations"], expected);
+}
+
+/// The speeds of the load's reads are what the board was told, by the number of readers.
+#[test]
+fn the_loads_reads_are_what_was_told() {
+    let board = Board::new();
+    let read = |readers, bytes| ReadSpeed {
+        readers,
+        speed: BytesPerSecond(bytes),
+    };
+    board.disk_reads(vec![read(1, 2e9), read(8, 6e9)]);
+    let expected = json!([
+        {"readers": 1, "bytes_per_second": 2e9},
+        {"readers": 8, "bytes_per_second": 6e9},
+    ]);
+    assert_eq!(said(&board)["disk_reads"], expected);
+}
+
+/// The lanes are what the board was told last, none before it was told.
+#[test]
+fn the_lanes_are_what_was_told_last() {
+    let board = Board::new();
+    assert_eq!(said(&board)["lanes"], Value::Null);
+    board.lanes(Lanes::default());
+    let expected = json!({
+        "cards": [],
+        "host": {"from_disk_bytes_per_second": null, "passes": [], "steps": []},
+    });
+    assert_eq!(said(&board)["lanes"], expected);
 }
 
 /// A memory figure is read from its line of a `/proc` file, in bytes; a file without the line,
@@ -242,7 +308,7 @@ fn experts_lie_in_their_places_sections_hottest_first() {
     let expected = json!({
         "version": 7,
         "heat": "profile",
-        "heats": ["profile", "session"],
+        "heats": ["profile", "session", "steps", "passes"],
         "scale": NAMES,
         "places": [
             {"kind": "card", "name": "GPU 3", "experts": 4, "share_ppm": 325_000},
@@ -280,6 +346,27 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
     assert_eq!(told["layers"][1][2]["experts"], json!([1, 2]));
 }
 
+/// By the heat of steps or of longer passes the experts are ordered by their picks in those alone,
+/// with or without a profile.
+#[test]
+fn the_heats_of_steps_and_passes_order_experts_by_their_own_picks() {
+    let mut placement = placement();
+    placement.passes = vec![vec![0.0, 0.0, 0.0, 0.0], vec![0.0, 0.0, 0.25, 0.75]];
+    for profile in [true, false] {
+        if !profile {
+            placement.profile = None;
+        }
+        let told = |heat| serde_json::to_value(placement.experts(Telling(1), Some(heat))).unwrap();
+        let steps = told(Heat::Steps);
+        assert_eq!(steps["heat"], "steps");
+        assert_eq!(steps["layers"][0][0]["experts"], json!([2, 0]));
+        let passes = told(Heat::Passes);
+        assert_eq!(passes["heat"], "passes");
+        assert_eq!(passes["layers"][1][0]["experts"], json!([3, 0]));
+        assert_eq!(passes["layers"][1][0]["shares_ppm"], json!([750_000, 0]));
+    }
+}
+
 /// A model that no profile places tells the session's heat alone, whichever is asked for, and
 /// one on the host has the host's section alone.
 #[test]
@@ -289,11 +376,17 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
         places: vec![vec![PlaceId(0); 3]],
         profile: None,
         session: vec![vec![0.5, 0.0, 0.5]],
+        steps: vec![vec![0.0; 3]],
+        passes: vec![vec![0.0; 3]],
     };
     for asked in [None, Some(Heat::Profile), Some(Heat::Session)] {
         let told = serde_json::to_value(bare.experts(Telling(1), asked)).unwrap();
         assert_eq!(told["heat"], "session", "{asked:?}");
-        assert_eq!(told["heats"], json!(["session"]), "{asked:?}");
+        assert_eq!(
+            told["heats"],
+            json!(["session", "steps", "passes"]),
+            "{asked:?}"
+        );
         let host =
             json!([{"kind": "memory", "name": "Host", "experts": 3, "share_ppm": 1_000_000}]);
         assert_eq!(told["places"], host, "{asked:?}");
@@ -324,9 +417,10 @@ fn the_board_gives_the_experts_it_was_told_last() {
 }
 
 /// Layers of as many experts on up to four cards and the host, each expert with a place and its
-/// picks by a profile and in the session, a layer's picks given as its experts' shares of them.
+/// picks by a profile, in the session, in its steps and in its longer passes, a layer's picks given
+/// as its experts' shares of them.
 fn placements() -> impl Strategy<Value = Placement> {
-    type Lying = (PlaceId, u32, u32);
+    type Lying = (PlaceId, u32, u32, u32, u32);
     let shares = |picks: &Vec<Lying>, of: fn(&Lying) -> u32| {
         let total: f64 = picks.iter().map(|expert| f64::from(of(expert))).sum();
         let share = |expert| {
@@ -339,7 +433,17 @@ fn placements() -> impl Strategy<Value = Placement> {
         picks.iter().map(share).collect::<Vec<f64>>()
     };
     // Few values of picks, so experts are often as hot as others, and layers without picks.
-    let layer = |cards, experts| vec(((0..=cards).prop_map(PlaceId), 0..4u32, 0..4u32), experts);
+    let picks = || 0..4u32;
+    let lying = move |cards| {
+        (
+            (0..=cards).prop_map(PlaceId),
+            picks(),
+            picks(),
+            picks(),
+            picks(),
+        )
+    };
+    let layer = move |cards, experts| vec(lying(cards), experts);
     (0..5usize, 1..12usize)
         .prop_flat_map(move |(cards, experts)| (Just(cards), vec(layer(cards, experts), 1..5)))
         .prop_map(move |(cards, layers)| Placement {
@@ -349,6 +453,8 @@ fn placements() -> impl Strategy<Value = Placement> {
                 .collect(),
             profile: Some(layers.iter().map(|layer| shares(layer, |e| e.1)).collect()),
             session: layers.iter().map(|layer| shares(layer, |e| e.2)).collect(),
+            steps: layers.iter().map(|layer| shares(layer, |e| e.3)).collect(),
+            passes: layers.iter().map(|layer| shares(layer, |e| e.4)).collect(),
         })
 }
 
@@ -359,13 +465,22 @@ proptest! {
     #[test]
     fn every_expert_lies_once_in_its_places_section(
         placement in placements(),
-        session in any::<bool>(),
+        heat in prop_oneof![
+            Just(Heat::Profile),
+            Just(Heat::Session),
+            Just(Heat::Steps),
+            Just(Heat::Passes),
+        ],
     ) {
-        let heat = if session { Heat::Session } else { Heat::Profile };
         let told = placement.experts(Telling(1), Some(heat));
         prop_assert_eq!(told.heat, heat);
         let sections = placement.cards.len() + 1;
-        let shares = if session { &placement.session } else { placement.profile.as_ref().unwrap() };
+        let shares = match heat {
+            Heat::Profile => placement.profile.as_ref().unwrap(),
+            Heat::Session => &placement.session,
+            Heat::Steps => &placement.steps,
+            Heat::Passes => &placement.passes,
+        };
         let mut counts = vec![0; sections];
         let mut picked = 0;
         for ((rows, places), shares) in told.layers.iter().zip(&placement.places).zip(shares) {

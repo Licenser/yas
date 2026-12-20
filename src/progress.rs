@@ -1,8 +1,13 @@
 //! How far a model's load has come, told by the thread that loads it to any thread that watches.
 
+#[cfg(test)]
+mod tests;
+
 use crate::gpu::Bytes;
+use crate::stats::BytesPerSecond;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// The steps of a model's load, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -58,12 +63,22 @@ pub struct Snapshot {
     pub gpus: Tally,
 }
 
+/// How fast a load read the model's files with so many reads at once.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ReadSpeed {
+    pub readers: usize,
+    #[serde(rename = "bytes_per_second")]
+    pub speed: BytesPerSecond,
+}
+
 /// A load's progress, which the loading thread updates as it goes.
 #[derive(Debug, Default)]
 pub struct LoadProgress {
     phase: AtomicU8,
     memory: Counter,
     gpus: Counter,
+    /// How fast the reads went with each number of readers tried, the fewest first.
+    reads: Mutex<Vec<ReadSpeed>>,
 }
 
 /// Bytes done of a total, updated apart.
@@ -93,6 +108,26 @@ impl LoadProgress {
     /// Counts `bytes` more copied onto the GPUs.
     pub fn on_gpus(&self, bytes: Bytes) {
         self.gpus.done.fetch_add(bytes.0, Ordering::Release);
+    }
+
+    /// Notes how fast the files were read with each number of readers of `speeds`, over what an
+    /// earlier read of the load found of it.
+    pub fn read_at(&self, speeds: impl IntoIterator<Item = ReadSpeed>) {
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        for speed in speeds {
+            reads.retain(|read| read.readers != speed.readers);
+            reads.push(speed);
+        }
+        reads.sort_by_key(|read| read.readers);
+    }
+
+    /// How fast the files were read with each number of readers the load tried, the fewest first.
+    #[must_use]
+    pub fn reads(&self) -> Vec<ReadSpeed> {
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The progress as it stands.

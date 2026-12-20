@@ -172,6 +172,7 @@ fn start(
         .map_err(StartError::Spawn)?;
     let context = wait(&outcome, load.progress(), console)?;
     engine.limit(context);
+    engine.board().disk_reads(load.progress().reads());
     let seconds = started.elapsed().as_secs_f64();
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");

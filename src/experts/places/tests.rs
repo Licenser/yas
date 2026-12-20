@@ -19,6 +19,7 @@ use crate::tokens::Position;
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1092,6 +1093,41 @@ fn reads_of_one_expert_are_timed() {
     }
     assert!(alone > 0);
     assert_eq!(places.state().disk.as_ref().unwrap().one.held(), alone);
+}
+
+/// The host tells how fast it read experts from disk and ran them once it timed both, and a host
+/// without cards tells of none.
+#[test]
+fn the_host_tells_how_fast_it_read_and_ran_experts() {
+    let files: Vec<&Gguf> = (0..2).map(|seed| layer(990 + seed)).collect();
+    let (places, _) = laid_by(&files, None, half_on_disk);
+    let lanes = |places: &Places| serde_json::to_value(places.lanes()).unwrap();
+    let untimed = json!({
+        "cards": [],
+        "host": {"from_disk_bytes_per_second": null, "passes": [], "steps": []},
+    });
+    assert_eq!(lanes(&places), untimed);
+    {
+        let mut state = places.state();
+        host_takes(&mut state.host, 1e-12);
+        let disk = state.disk.as_mut().unwrap();
+        (0..3).for_each(|_| disk.one.push(1e-9));
+    }
+    let told = lanes(&places);
+    let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
+    assert!(
+        near(&told["host"]["from_disk_bytes_per_second"], 1e9),
+        "{told}"
+    );
+    assert_eq!(
+        told["host"]["passes"][0]["bytes"],
+        json!(Bytes::gib(1 << 10).0)
+    );
+    assert!(
+        near(&told["host"]["passes"][0]["bytes_per_second"], 1e12),
+        "{told}"
+    );
+    assert_eq!(told["host"]["steps"], json!([]));
 }
 
 /// The outputs of `layers` for one pass of the tokens of `x` through each of them, after which the

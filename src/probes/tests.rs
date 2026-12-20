@@ -1,16 +1,18 @@
+use super::{Lay, Placed, Ran};
 use std::collections::BTreeMap;
 #[cfg(feature = "probes")]
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs;
 
-/// The scripts that read the probes: the lanes of work, the experts that change places, and how
-/// the experts on no card are split.
+/// The scripts that read the probes: the lanes of work, the experts that change places, how the
+/// experts on no card are split, and where the picked experts lay and ran.
 #[cfg(feature = "probes")]
-const SCRIPTS: [&str; 3] = [
+const SCRIPTS: [&str; 4] = [
     include_str!("../../tools/trace/lanes.bt"),
     include_str!("../../tools/trace/experts.bt"),
     include_str!("../../tools/trace/split.bt"),
+    include_str!("../../tools/trace/places.bt"),
 ];
 
 /// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.
@@ -154,4 +156,36 @@ fn the_scripts_read_every_probe_by_its_arguments() {
 #[test]
 fn a_build_without_the_feature_carries_no_probes() {
     assert_eq!(probes(), BTreeMap::new());
+}
+
+/// Picked experts count by the place that ran them, the host those no card ran, and those that lay
+/// in more than one place apart: on several cards, on a card and in memory too, and those of them
+/// the pass's card ran. One copied over from memory lay in one place.
+#[test]
+fn picked_experts_count_by_where_they_lay_and_ran() {
+    let lay = |here, others, memory, ran| Lay {
+        here,
+        others,
+        memory,
+        ran,
+    };
+    let placed = Placed::of([
+        lay(true, 0, false, Ran::Here),
+        lay(true, 1, true, Ran::Here),
+        lay(false, 2, false, Ran::Other),
+        lay(false, 1, true, Ran::Other),
+        lay(false, 0, true, Ran::Host),
+        lay(false, 0, true, Ran::Here),
+    ]);
+    let expected = Placed {
+        picked: 6,
+        here: 3,
+        other: 2,
+        doubled: 3,
+        cards: 2,
+        backed: 2,
+        doubled_here: 1,
+    };
+    assert_eq!(placed, expected);
+    assert_eq!(Placed::of([]), Placed::default());
 }

@@ -23,7 +23,7 @@ use crate::openai::Timings;
 use crate::payoff::{Phase, Rule};
 use crate::prompt::form::Form;
 use crate::replay::greedy;
-use crate::stats::{Board, Heat};
+use crate::stats::{Board, ConversationCount, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
@@ -635,6 +635,38 @@ fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'st
         .feed(&ids(tokens), Phase::Answer, model, &marks)
         .unwrap();
     conversation
+}
+
+/// The kept conversations tell the memory they hold: one on the GPU the bytes it holds there, and
+/// once it has left them, the bytes it takes in host memory as one saved.
+#[test]
+fn kept_conversations_tell_the_memory_they_hold() {
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+        let none = idle.held();
+        assert_eq!(
+            (none.on_gpu, none.saved),
+            (ConversationCount(0), ConversationCount(0))
+        );
+        assert_eq!((none.gpu, none.host), (Bytes(0), Bytes(0)));
+        let conversation = having_read(model, &[0, 5, 6, 7, 8, 9, 2, 10], &[6]);
+        let on_gpu = model.holds(&conversation.sequence);
+        idle.put(conversation, model);
+        let held = idle.held();
+        assert_eq!((held.on_gpu, held.gpu), (ConversationCount(1), on_gpu));
+        assert_eq!((held.saved, held.host), (ConversationCount(0), Bytes(0)));
+        idle.leave(model, 1);
+        let saved = idle.host[0].1;
+        let held = idle.held();
+        assert_eq!((held.on_gpu, held.gpu), (ConversationCount(0), Bytes(0)));
+        assert_eq!((held.saved, held.host), (ConversationCount(1), saved));
+        assert!(
+            saved.0 > 0 && saved <= held.room,
+            "{saved:?} in {:?}",
+            held.room
+        );
+    });
 }
 
 /// Whatever part of a conversation was copied between answers when a prompt has it leave, it leaves

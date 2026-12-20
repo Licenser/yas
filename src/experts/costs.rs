@@ -8,7 +8,9 @@ use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, GpuError, Ordinal, TimedWork};
 use crate::probes;
+use crate::stats::BytesPerSecond;
 use crate::timings::{Timings, count};
+use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -74,6 +76,17 @@ impl Prices {
     /// Whether any size has a price.
     fn any(&self) -> bool {
         self.sizes.values().any(|price| price.typical.is_some())
+    }
+
+    /// How fast work of each size that has a price goes, the smallest first.
+    pub(super) fn speeds(&self) -> Vec<Sized> {
+        let sized = |(&size, price): (&u32, &Price)| {
+            Some(Sized {
+                bytes: Bytes(1 << size),
+                speed: BytesPerSecond::of(price.typical?)?,
+            })
+        };
+        self.sizes.iter().filter_map(sized).collect()
     }
 
     /// How many sizes were timed.
@@ -409,4 +422,55 @@ impl Split {
         let rows = count(tokens) * count(rows.row.0);
         self.copies.max(rows + self.host) + rows
     }
+}
+
+/// How fast work of about one size went of late: work of `bytes` up to twice as many.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Sized {
+    bytes: Bytes,
+    #[serde(rename = "bytes_per_second")]
+    speed: BytesPerSecond,
+}
+
+/// What a card was timed at of late.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CardLanes {
+    /// The number CUDA gives the card.
+    ordinal: Ordinal,
+    /// Copies of experts from host memory to the card, once timed.
+    #[serde(rename = "from_host_bytes_per_second")]
+    from_host: Option<BytesPerSecond>,
+    /// Its runs of the experts it holds in passes of many tokens, by the bytes they went over.
+    runs: Vec<Sized>,
+}
+
+impl CardLanes {
+    /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `runs` priced.
+    pub(super) fn of(ordinal: Ordinal, link: &Link, runs: &Prices) -> Self {
+        Self {
+            ordinal,
+            from_host: link.rate.typical().and_then(BytesPerSecond::of),
+            runs: runs.speeds(),
+        }
+    }
+}
+
+/// What the host was timed at of late.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct HostLanes {
+    /// Reads of an expert from disk into memory that a layer waited for alone, once timed.
+    #[serde(rename = "from_disk_bytes_per_second")]
+    pub(super) from_disk: Option<BytesPerSecond>,
+    /// Its runs of experts in passes of many tokens, and in steps, by the bytes they went over.
+    pub(super) passes: Vec<Sized>,
+    pub(super) steps: Vec<Sized>,
+}
+
+/// How fast the ways experts go between places and the places' runs of them went of late, as yas
+/// timed them while it ran: what a plan of where experts lie and run starts from.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Lanes {
+    /// The cards, in their order as places.
+    pub(super) cards: Vec<CardLanes>,
+    pub(super) host: HostLanes,
 }
