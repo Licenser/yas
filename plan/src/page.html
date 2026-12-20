@@ -100,7 +100,7 @@ svg .axis { stroke: var(--axis); }
 .bg0 { background: var(--neutral-3); }
 .fixed { fill: var(--neutral-1); } .experts { fill: var(--neutral-2); }
 .band { fill: var(--wash); }
-.layerwait { fill: var(--critical); opacity: 0.35; }
+.itemwait { fill: var(--critical); opacity: 0.35; }
 .waitfill { fill: var(--neutral-2); opacity: 0.8; }
 .crit { fill: var(--critical); } .critline { stroke: var(--critical); }
 .late { stroke: var(--critical); stroke-width: 1.5; }
@@ -186,8 +186,8 @@ td.num, th.num { text-align: right; }
 
   <section class="two">
     <section class="card">
-      <h2>Steps per layer</h2>
-      <p class="sub">For each layer, the actions whose gate its start or its end opens. Click a chip to list those entries.</p>
+      <h2>Steps per item</h2>
+      <p class="sub">For each item of the plan, the actions whose gate its start or its end opens. Click a chip to list those entries.</p>
       <div class="scroll" id="perlayer"></div>
     </section>
     <section class="card">
@@ -214,7 +214,7 @@ td.num, th.num { text-align: right; }
   <section class="two">
     <section class="card">
       <h2>Would expire</h2>
-      <p class="sub">Steps that were not done when the layer they are due by could have started. The layer waited for them.</p>
+      <p class="sub">Steps that were not done when the item they are due by could have started. The item waited for them.</p>
       <div class="scroll" id="expiries"></div>
     </section>
     <section class="card">
@@ -257,9 +257,12 @@ const fmtN = (n) => Number(n).toLocaleString("en-US");
 const maxOf = (arr, f, init) => arr.reduce((m, x) => Math.max(m, f(x)), init);
 const pct = (a, b) => (b > 0 ? ((100 * a) / b).toFixed(1) + "%" : "–");
 const expertName = (e) => `L${e.layer}E${e.index}`;
-const momentName = (m) => `${m.edge} L${m.layer}`;
-const momentKey = (m) => `${m.edge}-L${m.layer}`;
-const momentIndex = (m) => 2 * m.layer + (m.edge === "end" ? 1 : 0);
+const isLayer = (item) => typeof item === "object";
+const itemName = (item) => (isLayer(item) ? `L${item.layer}` : item);
+const itemTitle = (item) => (isLayer(item) ? `layer ${item.layer}` : item);
+const momentName = (m) => `${m.edge} ${itemName(m.item)}`;
+const momentKey = (m) => `${m.edge}-${itemName(m.item)}`;
+const momentIndex = (m) => 2 * D.itemAt.get(itemName(m.item)) + (m.edge === "end" ? 1 : 0);
 const expiryName = (x) => (x.cycles > 0 ? `${momentName(x.moment)} +${x.cycles} cycle${x.cycles > 1 ? "s" : ""}` : momentName(x.moment));
 function lastAtOrBefore(arr, t, key) {
   let lo = 0, hi = arr.length - 1, found = -1;
@@ -294,11 +297,11 @@ function derive(trace) {
   const end = Math.max(
     maxOf(trace.tokens, (t) => t.end, 0),
     maxOf(trace.copies, (c) => c.end, 0),
-    maxOf(trace.layers, (l) => l.end, 0),
+    maxOf(trace.items, (l) => l.end, 0),
   );
   // Each layer's share of each device, from the runs, with those read from the disk first apart.
   const spanOf = new Map();
-  trace.layers.forEach((l, i) => spanOf.set(`${l.cycle}:${l.layer}`, i));
+  trace.items.forEach((l, i) => spanOf.set(`${l.cycle}:${l.item.layer}`, i));
   const shares = [];
   for (const r of trace.runs) {
     const i = spanOf.get(`${r.cycle}:${r.layer}`);
@@ -336,7 +339,8 @@ function derive(trace) {
   const copies = trace.copies.slice().sort((a, b) => a.start - b.start);
   const drops = trace.drops.slice().sort((a, b) => a.at - b.at);
   const maxCopy = copies.reduce((a, c) => Math.max(a, c.end - c.start), 0);
-  return { isDisk, slot, memory, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy };
+  const itemAt = new Map(trace.plan.items.map((item, i) => [itemName(item), i]));
+  return { isDisk, slot, memory, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy, itemAt };
 }
 
 // ---- tooltip ---------------------------------------------------------------------------------
@@ -371,9 +375,14 @@ function tiles() {
   const copied = s.copied.reduce((a, b) => a + b, 0);
   const items = [
     ["Time per token", fmtT(s.per_token), `mean of ${fmtN(s.tokens)} tokens`],
-    ["Steady time per token", fmtT(s.steady_per_token), "mean of the second half"],
-    ["Layers waited", fmtT(s.layers_waited.seconds), `${fmtN(s.layers_waited.count)} layers waited for copies`, s.layers_waited.count > 0],
-    ["Would expire", fmtN(c.would_expire), "late steps a layer waited for", c.would_expire > 0],
+    ["Steady time per token", fmtT(s.steady_per_token), "mean of the second half, of it:"],
+    ["Begin", fmtT(s.parts.begin), "before the first layer"],
+    ["Layers", fmtT(s.parts.layers), "with their experts"],
+    ["Head", fmtT(s.parts.head), "the scores"],
+    ["Sampling", fmtT(s.parts.sampling), "the next token"],
+    ["Waits", fmtT(s.parts.waited), "of items for steps", s.parts.waited > 0],
+    ["Items waited", fmtT(s.waited.seconds), `${fmtN(s.waited.count)} in the whole run`, s.waited.count > 0],
+    ["Would expire", fmtN(c.would_expire), "late steps an item waited for", c.would_expire > 0],
     ["Lay in two places", fmtN(c.two_places), `${pct(c.two_places, c.runs)} of ${fmtN(c.runs)} picks`],
     ["Copies", fmtN(c.copies), `${fmtB(copied)} moved; ${fmtN(c.drops)} drops`],
     ["Done at once", fmtN(c.done_at_once), "steps whose target held"],
@@ -428,7 +437,7 @@ function layoutRows() {
   const add = (r) => rows.push(r);
   add({ kind: "axis", h: 20, label: "" });
   add({ kind: "tokens", h: 16, label: "tokens" });
-  add({ kind: "layers", h: 18, label: "layers (wait | fixed | experts)" });
+  add({ kind: "items", h: 18, label: "items (wait | fixed | experts)" });
   m.devices.forEach((d, i) => add({ kind: "device", device: i, h: 14, label: `${d.name} runs` }));
   add({ kind: "gap", h: 8, label: "" });
   m.lanes.forEach((l, i) => {
@@ -453,10 +462,10 @@ function layoutRows() {
 function legend() {
   const m = T.machine;
   let s = D.memory.map((p) => `<span><i class="bg${D.slot[p]}"></i>copy into ${esc(m.pools[p].name)}</span>`).join("");
-  s += `<span><i style="background: var(--neutral-1)"></i>layer's fixed part</span>`;
+  s += `<span><i style="background: var(--neutral-1)"></i>item, of a layer its fixed part</span>`;
   s += `<span><i style="background: var(--neutral-2)"></i>experts / waiting steps</span>`;
-  s += `<span><i style="background: var(--critical); opacity: 0.35"></i>layer waits for its copies</span>`;
-  s += `<span><i style="border: 2px solid var(--critical); height: 10px"></i>copy a layer waited for</span>`;
+  s += `<span><i style="background: var(--critical); opacity: 0.35"></i>item waits for its steps</span>`;
+  s += `<span><i style="border: 2px solid var(--critical); height: 10px"></i>copy an item waited for</span>`;
   s += `<span><i class="tri"></i>would expire</span>`;
   $("legend").innerHTML = s;
 }
@@ -505,15 +514,15 @@ function timeline() {
         body += `<rect data-k="token" data-i="${i}" class="${i % 2 ? "experts" : "fixed"}" x="${a}" y="${y}" width="${Math.max(1, b - a)}" height="${h}" rx="2"/>`;
         if (b - a > 28) body += `<text class="ink" x="${(a + b) / 2}" y="${y + h - 4}" text-anchor="middle">t${tk.cycle}</text>`;
       });
-    } else if (r.kind === "layers") {
-      T.layers.forEach((l, i) => {
-        const due = i ? T.layers[i - 1].end : 0;
+    } else if (r.kind === "items") {
+      T.items.forEach((l, i) => {
+        const due = i ? T.items[i - 1].end : 0;
         if (!vis(due, l.end)) return;
-        if (l.start > due) body += `<rect data-k="layerwait" data-i="${i}" class="layerwait" x="${cx(due)}" y="${y}" width="${Math.max(0.5, cx(l.start) - cx(due))}" height="${h}"/>`;
+        if (l.start > due) body += `<rect data-k="itemwait" data-i="${i}" class="itemwait" x="${cx(due)}" y="${y}" width="${Math.max(0.5, cx(l.start) - cx(due))}" height="${h}"/>`;
         const a = cx(l.start), b = cx(l.routed), c = cx(l.end);
-        body += `<rect data-k="layer" data-i="${i}" class="fixed" x="${a}" y="${y}" width="${Math.max(0.5, b - a)}" height="${h}"/>`;
-        body += `<rect data-k="layer" data-i="${i}" class="experts" x="${b}" y="${y}" width="${Math.max(0.5, c - b)}" height="${h}"/>`;
-        if (c - a > 18) body += `<text class="ink" x="${(a + c) / 2}" y="${y + h - 5}" text-anchor="middle">${l.layer}</text>`;
+        body += `<rect data-k="item" data-i="${i}" class="fixed" x="${a}" y="${y}" width="${Math.max(0.5, b - a)}" height="${h}"/>`;
+        if (isLayer(l.item)) body += `<rect data-k="item" data-i="${i}" class="experts" x="${b}" y="${y}" width="${Math.max(0.5, c - b)}" height="${h}"/>`;
+        if (c - a > 18) body += `<text class="ink" x="${(a + c) / 2}" y="${y + h - 5}" text-anchor="middle">${isLayer(l.item) ? l.item.layer : l.item[0]}</text>`;
       });
     } else if (r.kind === "device") {
       const cls = `pc${D.slot[m.devices[r.device].pool]}`;
@@ -642,17 +651,17 @@ function timelineHover(ev, svg, W, PW) {
         `expiry ${momentName(xp.expiry.moment)} of cycle ${xp.expiry.cycle}, seen at ${fmtAt(xp.at)}`,
         `rank ${xp.instance.rank}, step ${xp.instance.step}, cycle ${xp.instance.cycle}`]);
     }
-    if (k === "layerwait") {
-      const l = T.layers[i];
-      const due = i ? T.layers[i - 1].end : 0;
-      return showTip(ev, `layer ${l.layer} of token ${l.cycle} waits ${fmtT(l.start - due)} for its copies`, [
+    if (k === "itemwait") {
+      const l = T.items[i];
+      const due = i ? T.items[i - 1].end : 0;
+      return showTip(ev, `${itemTitle(l.item)} of token ${l.cycle} waits ${fmtT(l.start - due)} for its steps`, [
         `${fmtAt(due)} to ${fmtAt(l.start)}`]);
     }
-    if (k === "layer") {
-      const l = T.layers[i];
-      return showTip(ev, `layer ${l.layer} of token ${l.cycle}: ${fmtT(l.end - l.start)}`, [
-        `fixed part ${fmtT(l.routed - l.start)}, experts ${fmtT(l.end - l.routed)}`,
-        `${fmtAt(l.start)} to ${fmtAt(l.end)}`]);
+    if (k === "item") {
+      const l = T.items[i];
+      const parts = isLayer(l.item) ? [`fixed part ${fmtT(l.routed - l.start)}, experts ${fmtT(l.end - l.routed)}`] : [];
+      return showTip(ev, `${itemTitle(l.item)} of token ${l.cycle}: ${fmtT(l.end - l.start)}`, [
+        ...parts, `${fmtAt(l.start)} to ${fmtAt(l.end)}`]);
     }
     if (k === "token") {
       const tk = T.tokens[i];
@@ -660,8 +669,8 @@ function timelineHover(ev, svg, W, PW) {
     }
     if (k === "share") {
       const sh = D.shareList[i];
-      const l = T.layers[sh.span];
-      const rows2 = [`${sh.n} expert${sh.n === 1 ? "" : "s"} in layer ${l.layer} of token ${l.cycle}`];
+      const l = T.items[sh.span];
+      const rows2 = [`${sh.n} expert${sh.n === 1 ? "" : "s"} in ${itemTitle(l.item)} of token ${l.cycle}`];
       if (sh.two) rows2.push(`${sh.two} lay in two places`);
       if (sh.disk) rows2.push(`${sh.disk} read from the disk first`);
       return showTip(ev, `${m.devices[sh.device].name}: ${fmtT(sh.cost)}`, rows2);
@@ -757,20 +766,20 @@ function wireTimeline() {
 function glance() {
   const host = $("glance");
   const entries = T.plan.entries;
-  const layers = T.model.layers;
+  const items = T.plan.items;
   const W = Math.max(500, host.clientWidth || 900);
   const rowH = Math.max(1, Math.min(6, 640 / Math.max(1, entries.length)));
   const top = 22, L = 70;
   const H = top + entries.length * rowH + 4;
   const PW = W - L - 12;
-  const moments = 2 * layers;
+  const moments = 2 * items.length;
   const x = (i) => L + (i / moments) * PW;
   const m = T.machine;
   let s = `<svg id="gl" width="${W}" height="${H}" role="img" aria-label="The plan at a glance">`;
-  for (let l = 0; l <= layers; l++) {
-    const every = Math.max(1, Math.ceil(layers / (PW / 40)));
+  const every = Math.max(1, Math.ceil(items.length / (PW / 40)));
+  for (let l = 0; l <= items.length; l++) {
     s += `<line class="grid" x1="${x(2 * l)}" x2="${x(2 * l)}" y1="${top - 4}" y2="${H}"/>`;
-    if (l < layers && l % every === 0) s += `<text x="${x(2 * l + 1)}" y="14" text-anchor="middle">L${l}</text>`;
+    if (l < items.length && l % every === 0) s += `<text x="${x(2 * l + 1)}" y="14" text-anchor="middle">${itemName(items[l])}</text>`;
   }
   const label = (r) => `<text x="${L - 6}" y="${top + r * rowH + 4}" text-anchor="end">${r}</text>`;
   s += label(0);
@@ -810,7 +819,7 @@ function glance() {
   svg.addEventListener("pointerleave", hideTip);
 }
 
-// ---- steps per layer and entries -----------------------------------------------------------
+// ---- steps per item and entries ------------------------------------------------------------
 
 function actionChip(a, click) {
   const cls = a.target.kind === "dropped" ? 0 : D.slot[a.target.pool];
@@ -836,9 +845,9 @@ function perLayer() {
     return [...g.entries()].map(([what, { n, cls }]) =>
       `<span class="chip click" data-f="gate:${esc(momentKey(m2))}"><i class="bg${cls}"></i>${n} × ${esc(what)}</span>`).join("");
   };
-  let s = "<table><thead><tr><th>Layer</th><th>When it starts</th><th>When it ends</th></tr></thead><tbody>";
-  for (let l = 0; l < T.model.layers; l++) {
-    s += `<tr><td class="num">${l}</td><td>${cell({ layer: l, edge: "start" })}</td><td>${cell({ layer: l, edge: "end" })}</td></tr>`;
+  let s = "<table><thead><tr><th>Item</th><th>When it starts</th><th>When it ends</th></tr></thead><tbody>";
+  for (const item of T.plan.items) {
+    s += `<tr><td>${esc(itemTitle(item))}</td><td>${cell({ item, edge: "start" })}</td><td>${cell({ item, edge: "end" })}</td></tr>`;
   }
   s += "</tbody></table>";
   $("perlayer").innerHTML = s;
@@ -921,7 +930,7 @@ function machineTables() {
   const m = T.machine, md = T.model;
   const w = T.workload;
   $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtSizes(md.expert_bytes)}, ${md.picks} picks a token. ` +
-    `${m.name}: ${fmtSpan(m.layer_fixed)} fixed part a layer.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
+    `${m.name}: begin ${fmtT(m.begin)}, ${fmtSpan(m.layer_fixed)} fixed part a layer, head ${fmtT(m.head)}, sampling ${fmtT(m.sampling)}.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
   let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th></tr></thead><tbody>';
   m.pools.forEach((p, i) => {
     s += `<tr><td><span class="chip"><i class="bg${D.slot[i]}"></i>${esc(p.name)}</span></td><td class="num">${D.isDisk(i) ? "every expert" : esc(fmtB(p.capacity.bytes))}</td></tr>`;
@@ -973,7 +982,7 @@ function brokenTable() {
 // ---- loading -------------------------------------------------------------------------------
 
 function show(trace) {
-  for (const key of ["machine", "model", "plan", "tokens", "layers", "copies", "drops", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
+  for (const key of ["machine", "model", "plan", "tokens", "items", "copies", "drops", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
     if (!(key in trace)) throw new Error(`the trace has no "${key}"`);
   }
   T = trace;

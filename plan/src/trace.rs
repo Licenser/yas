@@ -4,7 +4,7 @@
 use crate::executor::{Counts, Instance, Wait};
 use crate::machine::Machine;
 use crate::model::Model;
-use crate::plan::{Event, Plan};
+use crate::plan::{Event, Item, Plan};
 use crate::sim::Workload;
 use crate::units::{
     Bytes, Cycle, DeviceId, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Slot, Slots, Time,
@@ -13,7 +13,7 @@ use crate::units::{
 use serde::{Deserialize, Serialize};
 
 /// The version of the format, raised when a change would confuse an older page.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// Everything one run did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,7 +27,8 @@ pub struct Trace {
     /// What the simulator was asked to run; none where the engine recorded it.
     pub workload: Option<Workload>,
     pub tokens: Vec<TokenSpan>,
-    pub layers: Vec<LayerSpan>,
+    /// What was computed, in order.
+    pub items: Vec<ItemSpan>,
     pub copies: Vec<CopySpan>,
     pub drops: Vec<DropMark>,
     /// Waits for a source, space or a lane. Waits for gates are only tallied in the summary, as
@@ -49,14 +50,14 @@ pub struct TokenSpan {
     pub end: Time,
 }
 
-/// When a layer of a token ran.
+/// When an item of a token was computed.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LayerSpan {
+pub struct ItemSpan {
     pub cycle: Cycle,
-    pub layer: Layer,
-    /// When every step due by its start was done and the layer before it had ended.
+    pub item: Item,
+    /// When every step due by its start was done and the item before it had ended.
     pub start: Time,
-    /// When its fixed part was done and its experts were picked.
+    /// When a layer's fixed part was done and its experts were picked; the end of any other item.
     pub routed: Time,
     pub end: Time,
 }
@@ -162,8 +163,10 @@ pub struct Summary {
     /// The mean time of a token in the run's second half, once the first cycles moved the stable
     /// experts into place.
     pub steady_per_token: Seconds,
-    /// How many layers waited for steps due by their start, and how long.
-    pub layers_waited: Tally,
+    /// What a token of that half spent its time on.
+    pub parts: Parts,
+    /// How many items waited for steps due by their start, and how long.
+    pub waited: Tally,
     /// What the executor counted; `two_places` is the open measurement of how often a picked
     /// expert lay in two places.
     pub counts: Counts,
@@ -173,6 +176,18 @@ pub struct Summary {
     /// The bytes each lane copied.
     pub copied: Vec<Bytes>,
     pub broken: u64,
+}
+
+/// The mean time of a token, by what it went to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Parts {
+    pub begin: Seconds,
+    /// The layers together, their experts among them.
+    pub layers: Seconds,
+    pub head: Seconds,
+    pub sampling: Seconds,
+    /// The items' waits for steps due by their start.
+    pub waited: Seconds,
 }
 
 /// How often and how long steps waited, by what for.

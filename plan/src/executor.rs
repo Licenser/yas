@@ -1,5 +1,9 @@
-//! The executor: events go in, actions to start come out. It is pure: it neither waits nor copies,
-//! and there is only one, whether the simulator or the engine feeds it.
+//! The executor: events go in, actions to start come out. It is pure: it neither waits, copies nor
+//! computes, and there is only one, whether the simulator or the engine feeds it.
+//!
+//! It goes round the plan's items: each starts once the one before it is done and every step due by its
+//! start is, the first of a cycle once the token is there that it reads. While none is there, the moves
+//! go on.
 //!
 //! Each entry of the plan has a cursor: a cycle and a step. A step's gate is that event of the
 //! cursor's cycle. Once an entry's last step of cycle `c` is done, its cursor moves to step 0 of
@@ -22,16 +26,18 @@
 //! at once. A walk that drops from a pool an earlier copy waits for is walked again, so that space
 //! freed later in plan order is handed out at once rather than at the next event.
 //!
-//! Every copy started runs to its end, and an event happens once every step due by it is done: a
-//! layer waits for its copies. The steps an event had to wait for are counted.
+//! Every copy started runs to its end, and an event, an item's start or end, happens once every step due
+//! by it is done: a layer waits for its copies. The steps an event had to wait for are counted.
 
 #[cfg(test)]
 mod tests;
 
 use crate::machine::{Capacity, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
-use crate::plan::{Entry, Event, Moment, Plan, PlanError, Target};
-use crate::units::{Bytes, Cycle, ExpertId, Experts, LaneId, Places, PoolId, Rank, Slot, Step};
+use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target};
+use crate::units::{
+    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Places, PoolId, Rank, Slot, Step,
+};
 use serde::{Deserialize, Serialize};
 use std::mem;
 use thiserror::Error;
@@ -45,6 +51,7 @@ pub struct Executor {
     bytes: Vec<Bytes>,
     state: State,
     cursors: Vec<Cursor>,
+    place: Place,
     /// The latest event that happened, if any.
     seen: Option<Event>,
     /// The event that waits for the steps due by it, if any.
@@ -52,12 +59,31 @@ pub struct Executor {
     counts: Counts,
 }
 
+/// Where the round of the items is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Place {
+    cycle: Cycle,
+    /// The item that is next, or that is computed.
+    at: usize,
+    /// Whether the cycle's token is there.
+    token: bool,
+    computing: bool,
+}
+
+/// An item of one cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Computing {
+    pub cycle: Cycle,
+    pub item: Item,
+}
+
 /// What the executor is told.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input {
-    /// An event is due, as a layer's start is once the layer before it has ended. Events come in
-    /// order, each after the one before happened.
-    Event(Event),
+    /// The token that the cycle reads is there: a prompt's last at first, then the one sampled.
+    Token(Cycle),
+    /// The item the executor started is done, so what it gives is there.
+    Computed(Computing),
     /// A copy the executor started is done.
     Copied(Instance),
 }
@@ -73,8 +99,8 @@ pub struct Instance {
 /// What the executor asks for, and notes on what it does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Output {
-    /// The event happens now, as every step due by it is done.
-    Happens(Event),
+    /// Compute this item, and tell the executor once it is done.
+    Compute(Computing),
     /// Start this copy, and tell the executor once it is done.
     Copy(Copying),
     /// The expert is dropped from the pool: free its space now.
@@ -164,10 +190,10 @@ pub enum ExecutorError {
     Overfull(PoolId),
     #[error("the holdings are not of this machine and model")]
     Holdings,
-    #[error("event {got:?} does not come after {after:?}")]
-    EventBack { got: Event, after: Event },
-    #[error("event {got:?} comes while {due:?} still waits for its steps")]
-    StillDue { got: Event, due: Event },
+    #[error("the token of {0:?} is there already or comes before its turn")]
+    TokenOutOfTurn(Cycle),
+    #[error("{0:?} is not being computed")]
+    NotComputing(Computing),
     #[error("no copy of {0:?} is running")]
     UnknownCopy(Instance),
     #[error("{0} lies nowhere a device can run it from")]
@@ -318,6 +344,7 @@ impl Executor {
             bytes: model.expert_bytes.clone(),
             state,
             cursors,
+            place: Place::default(),
             seen: None,
             due: None,
             counts: Counts::default(),
@@ -327,19 +354,19 @@ impl Executor {
     /// Takes in `input` and pushes what to start, and notes on what happened, to `out`.
     pub fn handle(&mut self, input: Input, out: &mut Vec<Output>) -> Result<(), ExecutorError> {
         match input {
-            Input::Event(event) => {
-                if let Some(due) = self.due {
-                    return Err(ExecutorError::StillDue { got: event, due });
+            Input::Token(cycle) => {
+                if self.place.token || cycle != self.place.cycle {
+                    return Err(ExecutorError::TokenOutOfTurn(cycle));
                 }
-                if let Some(after) = self.seen
-                    && event <= after
-                {
-                    return Err(ExecutorError::EventBack { got: event, after });
+                self.place.token = true;
+                self.fall_due(Edge::Start, out);
+            }
+            Input::Computed(computed) => {
+                if self.computing() != Some(computed) {
+                    return Err(ExecutorError::NotComputing(computed));
                 }
-                self.due = Some(event);
-                let before = out.len();
-                out.extend(self.undone(event).map(Output::WouldExpire));
-                self.counts.would_expire += (out.len() - before) as u64;
+                self.place.computing = false;
+                self.fall_due(Edge::End, out);
             }
             Input::Copied(instance) => {
                 self.copied(instance, out)?;
@@ -347,16 +374,57 @@ impl Executor {
                 self.walk(out);
             }
         }
-        if let Some(event) = self.due
+        while let Some(event) = self.due
             && self.missing().is_none()
         {
             self.due = None;
-            self.seen = Some(event);
-            out.push(Output::Happens(event));
-            self.leave(out);
-            self.walk(out);
+            self.happen(event, out);
         }
         Ok(())
+    }
+
+    /// The item being computed, if any.
+    pub fn computing(&self) -> Option<Computing> {
+        let Place { cycle, at, .. } = self.place;
+        let item = self.plan.items[at];
+        self.place.computing.then_some(Computing { cycle, item })
+    }
+
+    /// Makes the `edge` of the item the round is at due, and counts the steps it has to wait for.
+    fn fall_due(&mut self, edge: Edge, out: &mut Vec<Output>) {
+        let item = self.plan.items[self.place.at];
+        let event = Event {
+            cycle: self.place.cycle,
+            moment: Moment { item, edge },
+        };
+        self.due = Some(event);
+        let before = out.len();
+        out.extend(self.undone(event).map(Output::WouldExpire));
+        self.counts.would_expire += (out.len() - before) as u64;
+    }
+
+    /// Takes in that `event` happens: an item that starts is computed, and one that ends makes way for
+    /// the next of its cycle.
+    fn happen(&mut self, event: Event, out: &mut Vec<Output>) {
+        self.seen = Some(event);
+        if event.moment.edge == Edge::Start {
+            self.place.computing = true;
+            out.extend(self.computing().map(Output::Compute));
+        }
+        self.leave(out);
+        self.walk(out);
+        if event.moment.edge == Edge::End {
+            self.place.at += 1;
+            if self.place.at < self.plan.items.len() {
+                self.fall_due(Edge::Start, out);
+            } else {
+                let cycle = self.place.cycle + Cycles(1);
+                self.place = Place {
+                    cycle,
+                    ..Place::default()
+                };
+            }
+        }
     }
 
     /// The first step in plan order that the event now due still waits for.

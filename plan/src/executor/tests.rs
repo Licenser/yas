@@ -1,7 +1,7 @@
-use super::{Copying, Executor, ExecutorError, Holdings, Input, Instance, Output, Wait};
+use super::{Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, Output, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
-use crate::plan::{Action, Edge, Entry, Event, Expiry, Moment, Plan, Target};
+use crate::plan::{Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, Target};
 use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rank,
     Rate, Rates, Seconds, Slot, Slots, Step,
@@ -60,7 +60,10 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
             device("card0", CARD, 0.1),
             device("card1", CARD1, 0.2),
         ],
+        begin: Seconds(0.0),
         layer_fixed: vec![Seconds::ms(0.1); 4],
+        head: Seconds(0.0),
+        sampling: Seconds(0.0),
     }
 }
 
@@ -120,14 +123,8 @@ fn executor(machine: Machine, entries: Vec<Entry>, warm: &[(PoolId, u32)]) -> Ex
     for &(pool, index) in warm {
         held.set(pool, expert(index), true);
     }
-    Executor::new(machine, &model, Plan { entries }, held).unwrap()
-}
-
-fn event(cycle: u32, moment: Moment) -> Input {
-    Input::Event(Event {
-        cycle: Cycle(cycle),
-        moment,
-    })
+    let plan = Plan::new(model.layers, entries);
+    Executor::new(machine, &model, plan, held).unwrap()
 }
 
 fn feed(executor: &mut Executor, input: Input) -> Vec<Output> {
@@ -159,6 +156,13 @@ fn drops(out: &[Output]) -> Vec<(u32, PoolId)> {
     out.iter().filter_map(drop).collect()
 }
 
+/// What each expert that waits, waits for now.
+fn waiting(executor: &Executor) -> Vec<(u32, Option<Wait>)> {
+    let entries = executor.plan.entries.iter().zip(&executor.cursors);
+    let waits = entries.map(|(entry, cursor)| (entry.expert.index.0, cursor.wait));
+    waits.filter(|(_, wait)| wait.is_some()).collect()
+}
+
 /// What each expert in `out` waits for last.
 fn waits(out: &[Output]) -> Vec<(u32, Option<Wait>)> {
     let mut last: Vec<(u32, Option<Wait>)> = Vec::new();
@@ -180,12 +184,33 @@ fn expired(out: &[Output]) -> usize {
     expired.count()
 }
 
-/// The event that happened in `out`, if any.
-fn happened(out: &[Output]) -> Option<Event> {
+/// The item started in `out`, if any.
+fn started(out: &[Output]) -> Option<Item> {
     out.iter().find_map(|output| match output {
-        Output::Happens(event) => Some(*event),
+        Output::Compute(computing) => Some(computing.item),
         _ => None,
     })
+}
+
+/// Goes on by an item: tells `executor` that the one computed is done, or that the next cycle's token is
+/// there; gives what that brought.
+fn go_on(executor: &mut Executor) -> Vec<Output> {
+    let done = executor.computing().map(Input::Computed);
+    let token = Input::Token(executor.place.cycle);
+    feed(executor, done.unwrap_or(token))
+}
+
+/// Goes on until `moment` of `cycle` happens or is due; gives what that brought at last, the start of the
+/// next item with the end of one.
+fn reach(executor: &mut Executor, cycle: u32, moment: Moment) -> Vec<Output> {
+    let cycle = Cycle(cycle);
+    let want = Event { cycle, moment };
+    loop {
+        let out = go_on(executor);
+        if executor.seen.max(executor.due) >= Some(want) {
+            return out;
+        }
+    }
 }
 
 /// Tells `executor` that every copy in `out` is done, and returns what that brought.
@@ -201,7 +226,7 @@ fn finish(executor: &mut Executor, out: &[Output]) -> Vec<Output> {
 fn a_target_that_holds_is_done_at_once() {
     let plan = vec![entry(0, vec![held(HOST, READ, start(0))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[(HOST, 0)]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert!(copies(&out).is_empty());
     assert_eq!(executor.counts().done_at_once, 1);
 }
@@ -210,10 +235,10 @@ fn a_target_that_holds_is_done_at_once() {
 fn a_copy_waits_for_its_gate() {
     let plan = vec![entry(0, vec![held(HOST, READ, end(1))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[]);
-    let out = feed(&mut executor, event(0, start(1)));
+    let out = reach(&mut executor, 0, start(1));
     assert!(copies(&out).is_empty());
-    assert_eq!(waits(&out), vec![(0, Some(Wait::Gate))]);
-    let out = feed(&mut executor, event(0, end(1)));
+    assert_eq!(waiting(&executor), vec![(0, Some(Wait::Gate))]);
+    let out = reach(&mut executor, 0, end(1));
     assert_eq!(copied(&out), vec![(0, HOST)]);
 }
 
@@ -221,16 +246,19 @@ fn a_copy_waits_for_its_gate() {
 fn a_copy_waits_for_its_source() {
     let plan = vec![entry(0, vec![held(CARD, UP, start(0))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert!(copies(&out).is_empty());
-    assert_eq!(waits(&out), vec![(0, Some(Wait::Source { pool: HOST }))]);
+    assert_eq!(
+        waiting(&executor),
+        vec![(0, Some(Wait::Source { pool: HOST }))]
+    );
 }
 
 #[test]
 fn an_entry_moves_on_once_its_copy_is_done() {
     let steps = vec![held(HOST, READ, start(0)), held(CARD, UP, start(0))];
     let mut executor = executor(machine(4, 4, 1), vec![entry(0, steps)], &[]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(0, HOST)]);
     let out = finish(&mut executor, &out);
     assert_eq!(copied(&out), vec![(0, CARD)]);
@@ -248,13 +276,12 @@ fn each_expert_takes_the_space_of_its_layers_experts() {
         expert: ExpertId::new(layer, index),
         steps: vec![held(HOST, READ, start(0))],
     };
-    let plan = Plan {
-        entries: vec![read(1, 0), read(0, 0), read(0, 1)],
-    };
+    let entries = vec![read(1, 0), read(0, 0), read(0, 1)];
+    let plan = Plan::new(model.layers, entries);
     let machine = machine(4, 2, 3);
     let cold = Holdings::cold(&machine, &model);
     let mut executor = Executor::new(machine, &model, plan, cold).unwrap();
-    feed(&mut executor, event(0, start(0)));
+    reach(&mut executor, 0, start(0));
     assert_eq!(executor.used(HOST), Bytes::mib(4));
     assert_eq!(executor.running(READ), 2);
 }
@@ -268,15 +295,15 @@ fn freed_space_goes_to_the_earliest_waiting_copy() {
         entry(7, vec![dropped(HOST, end(0))]),
     ];
     let mut executor = executor(machine(1, 4, 4), plan, &[(HOST, 7)]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert!(copies(&out).is_empty());
     let space = Some(Wait::Space { pool: HOST });
     assert_eq!(
-        waits(&out),
+        waiting(&executor),
         vec![(0, space), (1, space), (7, Some(Wait::Gate))]
     );
     // The drop is later in plan order, yet its space goes to the first entry in the same event.
-    let out = feed(&mut executor, event(0, end(0)));
+    let out = reach(&mut executor, 0, end(0));
     assert_eq!(drops(&out), vec![(7, HOST)]);
     assert_eq!(copied(&out), vec![(0, HOST)]);
     // Entry 7 moves on to the next cycle, where it waits for its gate again.
@@ -294,14 +321,15 @@ fn no_later_copy_takes_space_ahead_of_an_earlier_one() {
         entry(2, vec![held(HOST, DOWN, start(0))]),
     ];
     let mut executor = executor(machine(2, 4, 1), plan, &[(CARD, 2)]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(0, HOST)]);
     let lane = Some(Wait::Lane { lane: READ });
     let space = Some(Wait::Space { pool: HOST });
-    assert_eq!(waits(&out), vec![(1, lane), (2, space)]);
+    assert_eq!(waiting(&executor), vec![(1, lane), (2, space)]);
     let out = finish(&mut executor, &out);
     assert_eq!(copied(&out), vec![(1, HOST)]);
-    assert!(!waits(&out).iter().any(|(index, _)| *index == 2));
+    // Entry 0 is done, and waits for the next cycle.
+    assert_eq!(waiting(&executor), vec![(0, Some(Wait::Gate)), (2, space)]);
     assert_eq!(executor.used(HOST), Bytes::mib(2));
 }
 
@@ -313,9 +341,12 @@ fn a_wait_in_one_pool_holds_up_no_other() {
     ];
     let warm = [(HOST, 0), (HOST, 1), (CARD, 5)];
     let mut executor = executor(machine(4, 1, 1), plan, &warm);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(1, CARD1)]);
-    assert_eq!(waits(&out), vec![(0, Some(Wait::Space { pool: CARD }))]);
+    assert_eq!(
+        waiting(&executor),
+        vec![(0, Some(Wait::Space { pool: CARD }))]
+    );
 }
 
 #[test]
@@ -325,7 +356,7 @@ fn a_read_and_a_copy_from_a_card_start_together_where_the_host_has_room() {
         entry(1, vec![held(HOST, READ, start(0))]),
     ];
     let mut executor = executor(machine(2, 4, 1), plan, &[(CARD, 0)]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(0, HOST), (1, HOST)]);
 }
 
@@ -333,33 +364,35 @@ fn a_read_and_a_copy_from_a_card_start_together_where_the_host_has_room() {
 fn a_lane_runs_no_more_copies_than_its_slots() {
     let plan = (0..3).map(|index| entry(index, vec![held(HOST, READ, start(0))]));
     let mut executor = executor(machine(8, 4, 2), plan.collect(), &[]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     let slots: Vec<Slot> = copies(&out).iter().map(|copy| copy.slot).collect();
     assert_eq!(slots, vec![Slot(0), Slot(1)]);
     assert_eq!(executor.running(READ), 2);
-    assert_eq!(waits(&out), vec![(2, Some(Wait::Lane { lane: READ }))]);
+    assert_eq!(
+        waiting(&executor),
+        vec![(2, Some(Wait::Lane { lane: READ }))]
+    );
     let first = copies(&out)[0].instance;
     let out = feed(&mut executor, Input::Copied(first));
     let copy = copies(&out);
     assert_eq!((copy[0].expert, copy[0].slot), (expert(2), Slot(0)));
 }
 
-/// Runs cycle `cycle` of a four-layer plan, finishing every copy at once, and returns everything
-/// that came out.
-fn cycle(executor: &mut Executor, cycle: u32) -> Vec<Output> {
+/// Runs a cycle, finishing every copy at once, and returns everything that came out.
+fn cycle(executor: &mut Executor) -> Vec<Output> {
     let mut all = Vec::new();
-    for layer in 0..4 {
-        for moment in [start(layer), end(layer)] {
-            let mut out = feed(executor, event(cycle, moment));
-            while !copies(&out).is_empty() {
-                let brought = finish(executor, &out);
-                all.append(&mut out);
-                out = brought;
-            }
+    loop {
+        let mut out = go_on(executor);
+        while !copies(&out).is_empty() {
+            let brought = finish(executor, &out);
             all.append(&mut out);
+            out = brought;
+        }
+        all.append(&mut out);
+        if executor.computing().is_none() {
+            return all;
         }
     }
-    all
 }
 
 #[test]
@@ -378,7 +411,7 @@ fn the_first_cycle_makes_every_move_and_later_ones_only_rotate() {
         entry(2, rotating),
     ];
     let mut executor = executor(machine(4, 4, 2), plan, &[]);
-    let first = cycle(&mut executor, 0);
+    let first = cycle(&mut executor);
     let moves = [(0, HOST), (1, HOST), (2, HOST), (0, CARD), (2, CARD)];
     let mut made = copied(&first);
     made.sort();
@@ -387,7 +420,7 @@ fn the_first_cycle_makes_every_move_and_later_ones_only_rotate() {
     assert_eq!(made, want);
     assert_eq!(drops(&first), vec![(2, CARD)]);
     for later in 1..4 {
-        let out = cycle(&mut executor, later);
+        let out = cycle(&mut executor);
         assert_eq!(copied(&out), vec![(2, CARD)]);
         assert_eq!(drops(&out), vec![(2, CARD)]);
         let instances = copies(&out)
@@ -408,9 +441,9 @@ fn a_cycle_with_nothing_to_rotate_does_nothing() {
         entry(1, vec![held(HOST, READ, end(1))]),
     ];
     let mut executor = executor(machine(4, 4, 2), plan, &[]);
-    cycle(&mut executor, 0);
+    cycle(&mut executor);
     let before = executor.counts();
-    let out = cycle(&mut executor, 1);
+    let out = cycle(&mut executor);
     assert!(copied(&out).is_empty() && drops(&out).is_empty());
     let after = executor.counts();
     assert_eq!((after.copies, after.drops), (before.copies, before.drops));
@@ -418,7 +451,7 @@ fn a_cycle_with_nothing_to_rotate_does_nothing() {
 }
 
 #[test]
-fn an_event_waits_for_the_steps_due_by_it() {
+fn an_item_waits_for_the_steps_due_by_its_start() {
     // The copy is due by the start of layer 2, and the drop by the end of the cycle.
     let copy = Action {
         expiry: Expiry::within(start(2)),
@@ -426,72 +459,91 @@ fn an_event_waits_for_the_steps_due_by_it() {
     };
     let steps = vec![copy, dropped(CARD, end(2))];
     let mut executor = executor(machine(4, 4, 1), vec![entry(0, steps)], &[(HOST, 0)]);
-    let out = feed(&mut executor, event(0, start(1)));
+    let out = reach(&mut executor, 0, start(1));
     let running = copies(&out)[0].instance;
-    assert!(happened(&feed(&mut executor, event(0, end(1)))).is_some());
-    // The start of layer 2 is due while the copy runs, so it waits, and that is counted.
-    let out = feed(&mut executor, event(0, start(2)));
-    assert_eq!((happened(&out), expired(&out)), (None, 1));
+    // Layer 2 is next while the copy runs, so it waits, and that is counted.
+    let out = reach(&mut executor, 0, start(2));
+    assert_eq!((started(&out), expired(&out)), (None, 1));
     assert_eq!(executor.missing().unwrap().instance, running);
-    // No later event can come before it.
-    let early = executor.handle(event(0, end(2)), &mut Vec::new());
-    assert!(matches!(early, Err(ExecutorError::StillDue { .. })));
-    // It happens once the copy is done, and the copy isn't counted again.
+    // It starts once the copy is done, and the copy isn't counted again.
     let out = feed(&mut executor, Input::Copied(running));
-    let due = Event {
-        cycle: Cycle(0),
-        moment: start(2),
-    };
-    assert_eq!((happened(&out), expired(&out)), (Some(due), 0));
+    let layer = Item::Layer(Layer(2));
+    assert_eq!((started(&out), expired(&out)), (Some(layer), 0));
     assert!(executor.holds(CARD, expert(0)) && executor.missing().is_none());
     assert_eq!(executor.counts().would_expire, 1);
-    assert_eq!(
-        drops(&feed(&mut executor, event(0, end(2)))),
-        vec![(0, CARD)]
-    );
+    assert_eq!(drops(&reach(&mut executor, 0, end(2))), vec![(0, CARD)]);
 }
 
 #[test]
-fn an_event_does_not_wait_for_steps_due_later() {
+fn an_item_does_not_wait_for_steps_due_later() {
     let copy = Action {
         expiry: Expiry::next(start(1)),
         ..held(HOST, READ, start(0))
     };
     let mut executor = executor(machine(4, 4, 1), vec![entry(0, vec![copy])], &[]);
-    let running = copies(&feed(&mut executor, event(0, start(0))))[0].instance;
-    for layer in 0..4 {
-        for moment in [start(layer), end(layer)]
-            .into_iter()
-            .skip(usize::from(layer == 0))
-        {
-            let out = feed(&mut executor, event(0, moment));
-            assert_eq!((happened(&out).is_some(), expired(&out)), (true, 0));
-        }
+    let running = copies(&reach(&mut executor, 0, start(0)))[0].instance;
+    // The rest of the cycle, and the next one's begin and layer 0.
+    let mut items = Vec::new();
+    while items.last() != Some(&(1, Item::Layer(Layer(0)))) {
+        assert_eq!(expired(&go_on(&mut executor)), 0);
+        items.extend(executor.computing().map(|now| (now.cycle.0, now.item)));
     }
-    feed(&mut executor, event(1, start(0)));
-    feed(&mut executor, event(1, end(0)));
-    let out = feed(&mut executor, event(1, start(1)));
-    assert_eq!((happened(&out), expired(&out)), (None, 1));
+    assert_eq!(items.len(), 3 + 2 + 2);
+    let out = reach(&mut executor, 1, start(1));
+    assert_eq!((started(&out), expired(&out)), (None, 1));
     let out = feed(&mut executor, Input::Copied(running));
-    assert!(happened(&out).is_some());
+    assert_eq!(started(&out), Some(Item::Layer(Layer(1))));
 }
 
 #[test]
-fn an_event_waits_for_a_due_step_behind_one_that_is_not_due() {
+fn an_item_waits_for_a_due_step_behind_one_that_is_not_due() {
     let due = Action {
         expiry: Expiry::within(start(1)),
         ..held(CARD, UP, start(0))
     };
     let plan = vec![entry(0, vec![held(HOST, READ, start(0)), due])];
     let mut executor = executor(machine(4, 4, 1), plan, &[]);
-    let read = feed(&mut executor, event(0, start(0)));
-    feed(&mut executor, event(0, end(0)));
-    let out = feed(&mut executor, event(0, start(1)));
-    assert_eq!((happened(&out), expired(&out)), (None, 1));
+    let read = reach(&mut executor, 0, start(0));
+    let out = reach(&mut executor, 0, start(1));
+    assert_eq!((started(&out), expired(&out)), (None, 1));
     // The read alone isn't enough: the copy to the card that follows it is the step that is due.
     let copy = finish(&mut executor, &read);
-    assert_eq!((happened(&copy), copied(&copy)), (None, vec![(0, CARD)]));
-    assert!(happened(&finish(&mut executor, &copy)).is_some());
+    assert_eq!((started(&copy), copied(&copy)), (None, vec![(0, CARD)]));
+    assert!(started(&finish(&mut executor, &copy)).is_some());
+}
+
+/// Each item starts once the one before is done, and the first of a cycle once its token is there.
+#[test]
+fn the_items_go_round_with_the_tokens() {
+    let mut executor = executor(machine(4, 4, 1), Vec::new(), &[]);
+    for cycle in (0..3).map(Cycle) {
+        assert_eq!(executor.computing(), None);
+        let mut out = feed(&mut executor, Input::Token(cycle));
+        for item in Item::cycle(Layers(4)) {
+            let computing = Computing { cycle, item };
+            assert_eq!(out, [Output::Compute(computing)]);
+            assert_eq!(executor.computing(), Some(computing));
+            out = feed(&mut executor, Input::Computed(computing));
+        }
+        assert_eq!(out, []);
+    }
+}
+
+/// What the end of the last item lets go ahead does not wait for the next token.
+#[test]
+fn moves_go_on_while_no_token_is_there() {
+    let copy = Action {
+        gate: Moment {
+            item: Item::Sampling,
+            edge: Edge::End,
+        },
+        expiry: Expiry::next(start(0)),
+        ..held(HOST, READ, start(0))
+    };
+    let mut executor = executor(machine(4, 4, 1), vec![entry(0, vec![copy])], &[]);
+    let out = cycle(&mut executor);
+    assert_eq!(copied(&out), [(0, HOST)]);
+    assert!(executor.holds(HOST, expert(0)) && executor.computing().is_none());
 }
 
 #[test]
@@ -521,22 +573,32 @@ fn a_picked_expert_runs_where_it_lies() {
 fn a_picked_expert_is_not_copied_to_run() {
     let plan = vec![entry(0, vec![held(CARD, UP, start(1))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[(HOST, 0)]);
-    feed(&mut executor, event(0, start(0)));
+    reach(&mut executor, 0, start(0));
     let (run, _) = executor.run(expert(0)).unwrap();
     assert_eq!(run.from, HOST);
     assert_eq!(executor.running(UP), 0);
 }
 
 #[test]
-fn events_go_forward() {
-    let plan = Vec::new();
-    let mut executor = executor(machine(4, 4, 1), plan, &[]);
-    feed(&mut executor, event(1, start(0)));
-    let mut out = Vec::new();
-    let back = executor.handle(event(0, end(3)), &mut out);
-    assert!(matches!(back, Err(ExecutorError::EventBack { .. })));
-    let again = executor.handle(event(1, start(0)), &mut out);
-    assert!(matches!(again, Err(ExecutorError::EventBack { .. })));
+fn a_token_and_an_item_come_only_in_their_turn() {
+    let mut executor = executor(machine(4, 4, 1), Vec::new(), &[]);
+    let mut refused = |input| executor.handle(input, &mut Vec::new());
+    let begin = |cycle| Computing {
+        cycle: Cycle(cycle),
+        item: Item::Begin,
+    };
+    let early = Err(ExecutorError::NotComputing(begin(0)));
+    assert_eq!(refused(Input::Computed(begin(0))), early);
+    let ahead = Err(ExecutorError::TokenOutOfTurn(Cycle(1)));
+    assert_eq!(refused(Input::Token(Cycle(1))), ahead);
+    assert_eq!(refused(Input::Token(Cycle(0))), Ok(()));
+    let again = Err(ExecutorError::TokenOutOfTurn(Cycle(0)));
+    assert_eq!(refused(Input::Token(Cycle(0))), again);
+    let other = Err(ExecutorError::NotComputing(begin(1)));
+    assert_eq!(refused(Input::Computed(begin(1))), other);
+    assert_eq!(refused(Input::Computed(begin(0))), Ok(()));
+    let done = Err(ExecutorError::NotComputing(begin(0)));
+    assert_eq!(refused(Input::Computed(begin(0))), done);
 }
 
 #[test]
@@ -566,7 +628,7 @@ fn the_first_holdings_must_fit() {
     let mut held = Holdings::cold(&machine, &model);
     held.set(HOST, expert(0), true);
     held.set(HOST, expert(1), true);
-    let plan = Plan::default();
+    let plan = Plan::new(model.layers, Vec::new());
     let made = Executor::new(machine, &model, plan, held);
     assert_eq!(made.err(), Some(ExecutorError::Overfull(HOST)));
 }
@@ -575,18 +637,9 @@ fn the_first_holdings_must_fit() {
 fn a_gate_opens_at_its_own_event() {
     let plan = vec![entry(0, vec![held(HOST, READ, end(2))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[]);
-    let out = feed(
-        &mut executor,
-        event(
-            0,
-            Moment {
-                layer: Layer(2),
-                edge: Edge::Start,
-            },
-        ),
-    );
+    let out = reach(&mut executor, 0, start(2));
     assert!(copies(&out).is_empty());
-    let out = feed(&mut executor, event(0, end(2)));
+    let out = reach(&mut executor, 0, end(2));
     assert_eq!(copies(&out)[0].instance.cycle, Cycle(0));
 }
 
@@ -612,16 +665,16 @@ fn bringing(count: u32) -> Vec<Entry> {
 #[test]
 fn an_expert_brought_by_way_of_the_host_leaves_it_again() {
     let mut executor = executor(machine(1, 2, 2), bringing(2), &[]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), [(0, HOST)]);
     let space = Some(Wait::Space { pool: HOST });
-    assert_eq!(waits(&out), [(1, space)]);
+    assert_eq!(waiting(&executor), [(1, space)]);
     let out = finish(&mut executor, &out);
     assert_eq!(copied(&out), [(0, CARD)]);
     // Layer 0 runs, which may run the expert from the host until it ends.
     let out = finish(&mut executor, &out);
     assert!(drops(&out).is_empty() && copied(&out).is_empty());
-    let out = feed(&mut executor, event(0, end(0)));
+    let out = reach(&mut executor, 0, end(0));
     assert_eq!(
         (drops(&out), copied(&out)),
         (vec![(0, HOST)], vec![(1, HOST)])
@@ -638,19 +691,19 @@ fn an_expert_brought_by_way_of_the_host_leaves_it_again() {
 #[test]
 fn an_expert_sets_out_only_once_it_has_room_where_it_goes() {
     let mut executor = executor(machine(4, 1, 2), bringing(2), &[]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), [(0, HOST)]);
-    assert_eq!(waits(&out), [(1, Some(Wait::Space { pool: CARD }))]);
+    assert_eq!(waiting(&executor), [(1, Some(Wait::Space { pool: CARD }))]);
     assert_eq!(executor.used(HOST), Bytes::mib(1));
 }
 
 #[test]
 fn an_expert_the_host_held_before_goes_straight_to_the_card_and_stays_there() {
     let mut executor = executor(machine(4, 1, 2), bringing(1), &[(HOST, 0)]);
-    let out = feed(&mut executor, event(0, start(0)));
+    let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), [(0, CARD)]);
     finish(&mut executor, &out);
-    let out = feed(&mut executor, event(0, end(0)));
+    let out = reach(&mut executor, 0, end(0));
     assert!(drops(&out).is_empty() && executor.holds(HOST, expert(0)));
 }
 
@@ -661,8 +714,8 @@ fn every_expert_brought_arrives_in_any_room() {
     for (host, card, reads) in (1..4).flat_map(|h| (1..5).map(move |c| (h, c, 1 + c as u32 % 3))) {
         let count = card as u32;
         let mut executor = executor(machine(host, card, reads), bringing(count), &[]);
-        let mut running = feed(&mut executor, event(0, start(0)));
-        running.extend(feed(&mut executor, event(0, end(0))));
+        let mut running = reach(&mut executor, 0, start(0));
+        running.extend(reach(&mut executor, 0, end(0)));
         while !copies(&running).is_empty() {
             running = finish(&mut executor, &running);
             assert!(executor.used(HOST) <= Bytes::mib(host));
@@ -676,10 +729,7 @@ fn every_expert_brought_arrives_in_any_room() {
         assert_eq!(executor.used(HOST), Bytes(0), "{what}");
         let copied = u64::from(2 * count);
         assert_eq!(executor.counts().copies, copied, "{what}");
-        for moment in (1..4).flat_map(|layer| [start(layer), end(layer)]) {
-            feed(&mut executor, event(0, moment));
-        }
-        feed(&mut executor, event(1, start(0)));
+        reach(&mut executor, 1, start(0));
         assert_eq!(executor.counts().copies, copied, "{what}");
     }
 }

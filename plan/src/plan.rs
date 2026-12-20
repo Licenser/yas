@@ -1,6 +1,8 @@
-//! Plans: what each expert that moves should do, step by step, in each cycle of the plan.
+//! Plans: what each cycle computes, and what each expert that moves should do in it, step by step.
 //!
-//! A plan runs once for each token. Its entries are in the planner's order, which decides between
+//! A plan runs once for each token. Its items are what the cycle computes, in order: each reads what
+//! the one before it gives, and the first reads the token that the last one gave, so the plan goes round
+//! by itself. Its entries are in the planner's order, which decides between
 //! ready actions that want the same space or lane; each entry is one expert's actions in the order
 //! they run, so an expert's next step is simply its next action. An action is a target, so it is
 //! done at once where its target already holds: the first cycle makes every move, and later cycles
@@ -11,16 +13,71 @@ mod tests;
 
 use crate::machine::Machine;
 use crate::model::Model;
-use crate::units::{Cycle, Cycles, ExpertId, LaneId, Layer, PoolId, Rank, Step};
+use crate::units::{Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
 
-/// The experts that move, in the planner's order: the outer index is an expert's `Rank`, not its
-/// id, so the plan holds only the experts that move.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What a cycle computes, and the moves around it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
+    /// What is computed, in order.
+    pub items: Vec<Item>,
+    /// The experts that move, in the planner's order: the index is an expert's `Rank`, not its id, so
+    /// the plan holds only the experts that move.
     pub entries: Vec<Entry>,
+}
+
+/// Something a cycle computes, done once what it gives is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Item {
+    /// Makes the first layer's input of the token.
+    Begin,
+    /// Runs a layer, whose experts are picked as it runs.
+    Layer(Layer),
+    /// Makes the scores of the last layer's output.
+    Head,
+    /// Samples the next token by the scores.
+    Sampling,
+}
+
+/// What an item reads and what it gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    Token,
+    /// What a layer reads: the output of so many layers.
+    Through(Layers),
+    Scores,
+}
+
+impl Item {
+    /// What computes a token on a model of `layers` layers.
+    pub fn cycle(layers: Layers) -> Vec<Self> {
+        let all = (0..layers.0).map(|layer| Self::Layer(Layer(layer)));
+        let items = [Self::Begin].into_iter().chain(all);
+        items.chain([Self::Head, Self::Sampling]).collect()
+    }
+
+    /// What it reads, of a model of `layers` layers.
+    pub fn reads(self, layers: Layers) -> Value {
+        match self {
+            Self::Begin => Value::Token,
+            Self::Layer(layer) => Value::Through(Layers(layer.0)),
+            Self::Head => Value::Through(layers),
+            Self::Sampling => Value::Scores,
+        }
+    }
+
+    /// What it gives.
+    pub fn gives(self) -> Value {
+        match self {
+            Self::Begin => Value::Through(Layers(0)),
+            Self::Layer(layer) => Value::Through(Layers(layer.0 + 1)),
+            Self::Head => Value::Scores,
+            Self::Sampling => Value::Token,
+        }
+    }
 }
 
 /// One expert's actions, in the order they run within each cycle.
@@ -66,14 +123,14 @@ impl Target {
     }
 }
 
-/// An event within a cycle: a layer starts or ends.
+/// An event within a cycle: an item starts or ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Moment {
-    pub layer: Layer,
+    pub item: Item,
     pub edge: Edge,
 }
 
-/// Which end of a layer.
+/// Which end of an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
@@ -83,12 +140,15 @@ pub enum Edge {
 
 impl Moment {
     /// The first of each cycle.
-    pub const FIRST: Self = Self::start(Layer(0));
+    pub const FIRST: Self = Self {
+        item: Item::Begin,
+        edge: Edge::Start,
+    };
 
     /// Where `layer` starts.
     pub const fn start(layer: Layer) -> Self {
         Self {
-            layer,
+            item: Item::Layer(layer),
             edge: Edge::Start,
         }
     }
@@ -96,7 +156,7 @@ impl Moment {
     /// Where `layer` ends.
     pub const fn end(layer: Layer) -> Self {
         Self {
-            layer,
+            item: Item::Layer(layer),
             edge: Edge::End,
         }
     }
@@ -147,6 +207,12 @@ impl Event {
 /// Where a plan does not hang together.
 #[derive(Debug, Error, PartialEq)]
 pub enum PlanError {
+    #[error("the plan computes nothing")]
+    NoItems,
+    #[error("item {0} reads what the one before it does not give")]
+    Unread(usize),
+    #[error("item {0} is there before")]
+    Twice(usize),
     #[error("entry {0:?} has no steps")]
     NoSteps(Rank),
     #[error("entry {0:?} names an expert the model does not have")]
@@ -159,8 +225,8 @@ pub enum PlanError {
     LaneElsewhere(Rank, Step),
     #[error("step {1:?} of entry {0:?} drops from the disk")]
     DropsDisk(Rank, Step),
-    #[error("step {1:?} of entry {0:?} names a layer the model does not have")]
-    Layer(Rank, Step),
+    #[error("step {1:?} of entry {0:?} names an item the plan does not have")]
+    Item(Rank, Step),
     #[error("step {1:?} of entry {0:?} has a gate before the one of the step before")]
     GateBack(Rank, Step),
     #[error("step {1:?} of entry {0:?} expires no later than its gate")]
@@ -168,6 +234,14 @@ pub enum PlanError {
 }
 
 impl Plan {
+    /// The plan that computes a token on a model of `layers` layers while `entries` move.
+    pub fn new(layers: Layers, entries: Vec<Entry>) -> Self {
+        Self {
+            items: Item::cycle(layers),
+            entries,
+        }
+    }
+
     /// The entries with their ranks.
     pub fn ranked(&self) -> impl Iterator<Item = (Rank, &Entry)> {
         (0u32..).map(Rank).zip(&self.entries)
@@ -178,12 +252,24 @@ impl Plan {
         &self.entries[rank.0 as usize]
     }
 
-    /// Fails unless every entry names an expert of `model` once, its steps name pools and lanes of
-    /// `machine` that fit, their gates do not go back within a cycle, and each expires after its
-    /// gate.
+    /// Fails unless each item reads what the one before it gives, the first what the last one gives,
+    /// and none is there twice; and unless every entry names an expert of `model` once, its steps name
+    /// pools and lanes of `machine` that fit, their gates do not go back within a cycle, and each
+    /// expires after its gate.
     ///
     /// This does not check that space is freed before it is wanted; see the crate's notes on why.
     pub fn check(&self, machine: &Machine, model: &Model) -> Result<(), PlanError> {
+        let mut before = *self.items.last().ok_or(PlanError::NoItems)?;
+        let mut items = HashSet::with_capacity(self.items.len());
+        for (nth, &item) in self.items.iter().enumerate() {
+            if item.reads(model.layers) != before.gives() {
+                return Err(PlanError::Unread(nth));
+            }
+            if !items.insert(item) {
+                return Err(PlanError::Twice(nth));
+            }
+            before = item;
+        }
         let mut seen = HashSet::with_capacity(self.entries.len());
         for (rank, entry) in self.ranked() {
             if entry.steps.is_empty() {
@@ -197,7 +283,7 @@ impl Plan {
             }
             let mut gate = Moment::FIRST;
             for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
-                check_action(machine, model, action).map_err(|error| error(rank, step))?;
+                check_action(machine, &items, action).map_err(|error| error(rank, step))?;
                 if action.gate < gate {
                     return Err(PlanError::GateBack(rank, step));
                 }
@@ -208,10 +294,10 @@ impl Plan {
     }
 }
 
-/// Fails unless `action` fits `machine` and `model`; the error wants the rank and step.
+/// Fails unless `action` fits `machine` and names only `items`; the error wants the rank and step.
 fn check_action(
     machine: &Machine,
-    model: &Model,
+    items: &HashSet<Item>,
     action: &Action,
 ) -> Result<(), fn(Rank, Step) -> PlanError> {
     let pools = machine.pools.len();
@@ -243,9 +329,9 @@ fn check_action(
             }
         }
     }
-    let layers = model.layers.0;
-    if action.gate.layer.0 >= layers || action.expiry.moment.layer.0 >= layers {
-        return Err(PlanError::Layer);
+    let named = [action.gate, action.expiry.moment];
+    if !named.iter().all(|moment| items.contains(&moment.item)) {
+        return Err(PlanError::Item);
     }
     let gate = Expiry::within(action.gate);
     if action.expiry <= gate {

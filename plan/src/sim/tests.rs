@@ -1,10 +1,11 @@
 use super::{SimError, Workload, play, simulate};
+use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
-use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
+use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target};
 use crate::recording::Recording;
-use crate::trace::{Broken, Trace};
+use crate::trace::{Broken, ItemSpan, Parts, Trace};
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate, Rates,
     Seconds, Slots, Tokens,
@@ -61,7 +62,10 @@ fn machine(reads: u32) -> Machine {
             lane("up", HOST, CARD, Rate::gb(10.0), 1),
         ],
         devices: vec![device("cpu", HOST, 1.0), device("card", CARD, 0.1)],
+        begin: Seconds(0.0),
         layer_fixed: vec![Seconds::ms(0.2); 2],
+        head: Seconds(0.0),
+        sampling: Seconds(0.0),
     }
 }
 
@@ -86,15 +90,18 @@ fn held(pool: PoolId, lane: LaneId) -> Action {
     }
 }
 
+/// A plan for [`model`] in which `entries` move.
+fn plan(entries: Vec<Entry>) -> Plan {
+    Plan::new(Layers(2), entries)
+}
+
 /// A plan that reads each of `experts` of layer 0 into the host.
 fn reads(experts: u32) -> Plan {
     let entry = |index| Entry {
         expert: ExpertId::new(0, index),
         steps: vec![held(HOST, READ)],
     };
-    Plan {
-        entries: (0..experts).map(entry).collect(),
-    }
+    plan((0..experts).map(entry).collect())
 }
 
 fn workload(tokens: u32, seed: u64) -> Workload {
@@ -107,6 +114,13 @@ fn workload(tokens: u32, seed: u64) -> Workload {
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
+}
+
+/// When each layer ran.
+fn layers(trace: &Trace) -> Vec<ItemSpan> {
+    let layers = trace.items.iter();
+    let layers = layers.filter(|span| matches!(span.item, Item::Layer(_)));
+    layers.copied().collect()
 }
 
 fn spans(trace: &Trace) -> Vec<(f64, f64)> {
@@ -144,7 +158,7 @@ fn copies_go_at_the_rate_measured_for_as_many() {
     let entries = [ExpertId::new(0, 0), ExpertId::new(1, 0)]
         .map(read)
         .to_vec();
-    let trace = simulate(&machine, &model, &Plan { entries }, &workload(1, 1)).unwrap();
+    let trace = simulate(&machine, &model, &plan(entries), &workload(1, 1)).unwrap();
     // Both move a megabyte in half a millisecond, then the larger its other two alone.
     let [(_, first), (_, second)] = spans(&trace)[..] else {
         panic!("two copies");
@@ -169,7 +183,7 @@ fn lanes_over_one_queue_take_turns() {
         steps: vec![held(HOST, lane)],
     };
     let entries = [(0, READ), (1, LaneId(2))].map(read).to_vec();
-    let trace = simulate(&machine, &model(4, 0), &Plan { entries }, &workload(1, 1)).unwrap();
+    let trace = simulate(&machine, &model(4, 0), &plan(entries), &workload(1, 1)).unwrap();
     let [first, second] = spans(&trace)[..] else {
         panic!("two copies");
     };
@@ -200,9 +214,7 @@ fn a_devices_experts_go_at_the_rate_of_their_bytes_together() {
             ..held(HOST, READ)
         }],
     };
-    let plan = Plan {
-        entries: (0..3).map(read).collect(),
-    };
+    let plan = plan((0..3).map(read).collect());
     let trace = play(&machine, &model, &plan, &workload(1, 1), &recording).unwrap();
     let runs = trace.runs.iter().filter(|run| run.layer == Layer(1));
     let took: f64 = runs.map(|run| run.cost.0).sum();
@@ -226,9 +238,7 @@ fn a_copy_takes_the_bytes_of_its_layers_experts() {
         expert: ExpertId::new(layer, 0),
         steps: vec![held(HOST, READ)],
     };
-    let plan = Plan {
-        entries: vec![read(0), read(1)],
-    };
+    let plan = plan(vec![read(0), read(1)]);
     let trace = simulate(&machine(1), &model, &plan, &workload(1, 1)).unwrap();
     let spans = spans(&trace);
     assert!(close(spans[0].1 - spans[0].0, 1e-3) && close(spans[1].1 - spans[1].0, 2e-3));
@@ -269,29 +279,27 @@ fn a_layer_takes_its_fixed_part_and_then_its_slowest_device() {
         expert: ExpertId::new(0, index),
         steps: vec![held(HOST, READ), held(CARD, UP)],
     };
-    let plan = Plan {
-        entries: vec![card(0), card(1)],
-    };
+    let plan = plan(vec![card(0), card(1)]);
     let machine = machine(2);
     let trace = simulate(&machine, &model(4, 2), &plan, &workload(6, 2)).unwrap();
-    assert_eq!(trace.layers.len(), 12);
+    assert_eq!(layers(&trace).len(), 12);
     // A device runs one expert after another.
-    let mut ends: HashMap<(u32, u32, u16), f64> = HashMap::new();
+    let mut ends: HashMap<(u32, Item, u16), f64> = HashMap::new();
     for run in &trace.runs {
-        let key = (run.cycle.0, run.layer.0, run.device.0);
+        let key = (run.cycle.0, Item::Layer(run.layer), run.device.0);
         let end = ends.entry(key).or_default();
         assert!(run.start.0 >= *end);
         *end = (run.start + run.cost).0;
     }
     let mut previous = 0.0;
-    for span in &trace.layers {
+    for span in layers(&trace) {
         assert!(close(span.start.0, previous));
         assert!(close(
             (span.routed - span.start).0,
             machine.layer_fixed[0].0
         ));
         let devices = 0..machine.devices.len() as u16;
-        let end = |device| ends.get(&(span.cycle.0, span.layer.0, device)).copied();
+        let end = |device| ends.get(&(span.cycle.0, span.item, device)).copied();
         assert!(close(
             span.end.0,
             devices.filter_map(end).fold(0.0, f64::max)
@@ -370,20 +378,18 @@ fn recorded_picks_are_played_back() {
 fn a_pick_read_from_the_disk_shares_the_lane_with_the_copies() {
     let model = model(3, 1);
     let recording = Recording::parse("answer 1\npass 1 1\n0 1 1\n1 2 1\n", &model).unwrap();
-    let plan = Plan {
-        entries: vec![Entry {
-            expert: ExpertId::new(1, 0),
-            steps: vec![held(HOST, READ)],
-        }],
-    };
+    let plan = plan(vec![Entry {
+        expert: ExpertId::new(1, 0),
+        steps: vec![held(HOST, READ)],
+    }]);
     let trace = play(&machine(1), &model, &plan, &workload(1, 1), &recording).unwrap();
     // The copy has 0.8 MB left as layer 0 picks an expert on the disk; both then get half the rate
     // until the copy is done, and the read moves its last 0.2 MB alone.
     let copy = trace.copies[0];
     assert!(close(copy.start.0, 0.0) && close(copy.end.0, 1.8e-3));
-    assert!(close(trace.runs[0].start.0, 2.0e-3) && close(trace.layers[0].end.0, 3.0e-3));
+    assert!(close(trace.runs[0].start.0, 2.0e-3) && close(layers(&trace)[0].end.0, 3.0e-3));
     // Layer 1 has the lane to itself.
-    assert!(close(trace.runs[1].start.0, 4.2e-3) && close(trace.layers[1].end.0, 5.2e-3));
+    assert!(close(trace.runs[1].start.0, 4.2e-3) && close(layers(&trace)[1].end.0, 5.2e-3));
     assert_eq!(trace.summary.picks_read.count, 2);
     assert!(close(trace.summary.picks_read.seconds.0, 1.8e-3 + 1.0e-3));
 }
@@ -427,12 +433,10 @@ fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
         gate: Moment::FIRST,
         expiry: Expiry::next(Moment::FIRST),
     };
-    let plan = Plan {
-        entries: vec![Entry {
-            expert: ExpertId::new(0, 0),
-            steps: vec![held(HOST, READ), held(CARD, UP), drop],
-        }],
-    };
+    let plan = plan(vec![Entry {
+        expert: ExpertId::new(0, 0),
+        steps: vec![held(HOST, READ), held(CARD, UP), drop],
+    }]);
     let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
     let expert = ExpertId::new(0, 0);
     let broken = [Broken::DroppedWhileRunning {
@@ -466,9 +470,7 @@ fn a_copy_on_the_way_stays_while_its_expert_runs_there() {
     };
     let expert = ExpertId::new(0, 0);
     let steps = vec![action];
-    let plan = Plan {
-        entries: vec![Entry { expert, steps }],
-    };
+    let plan = plan(vec![Entry { expert, steps }]);
     let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
     assert!(trace.broken.is_empty());
     let drops: Vec<_> = trace
@@ -476,7 +478,7 @@ fn a_copy_on_the_way_stays_while_its_expert_runs_there() {
         .iter()
         .map(|drop| (drop.pool, drop.at))
         .collect();
-    assert_eq!(drops, [(HOST, trace.layers[0].end)]);
+    assert_eq!(drops, [(HOST, layers(&trace)[0].end)]);
 }
 
 #[test]
@@ -527,15 +529,14 @@ fn board(due: &[u32]) -> Trace {
             ..held(PoolId(1), READ)
         }],
     };
-    let plan = Plan {
-        entries: due.iter().enumerate().map(copy).collect(),
-    };
+    let entries = due.iter().enumerate().map(copy).collect();
+    let plan = Plan::new(model.layers, entries);
     simulate(&machine, &model, &plan, &workload(1, 1)).unwrap()
 }
 
 /// When each layer starts, in whole milliseconds.
 fn starts(trace: &Trace) -> Vec<u32> {
-    let starts = trace.layers.iter().map(|layer| layer.start.0 * 1e3);
+    let starts = layers(trace).into_iter().map(|layer| layer.start.0 * 1e3);
     starts.map(|ms| ms.round() as u32).collect()
 }
 
@@ -558,7 +559,7 @@ fn layers_wait_for_their_copies_as_in_the_boards_test_case() {
 fn a_layer_that_waits_shows_in_the_trace_and_the_summary() {
     // Layer 4 waits for C from 4 ms to 6 ms.
     let trace = board(&[L3, L4, L4]);
-    let waited = trace.summary.layers_waited;
+    let waited = trace.summary.waited;
     assert!(waited.count == 1 && close(waited.seconds.0, 2e-3));
     assert_eq!(trace.summary.counts.would_expire, 1);
     let late = trace.expiries[0];
@@ -575,7 +576,7 @@ fn a_token_takes_its_first_layers_wait_in() {
         assert!(close(token.start.0, previous));
         previous = token.end.0;
     }
-    let first = trace.layers.iter().find(|span| span.cycle.0 == 1).unwrap();
+    let first = trace.items.iter().find(|span| span.cycle.0 == 1).unwrap();
     let read = trace
         .copies
         .iter()
@@ -584,8 +585,42 @@ fn a_token_takes_its_first_layers_wait_in() {
     assert!(close(first.start.0, read) && first.start > trace.tokens[1].start);
 }
 
+/// A token's time is all told: what each item takes and what items waited add up to it, whatever waits.
 #[test]
-fn a_plan_that_leaves_a_layer_waiting_for_ever_fails() {
+fn a_tokens_parts_add_up_to_its_time() {
+    let model = example::model(Skew::Zipf { exponent: 1.0 }, 3);
+    let mut waits = Vec::new();
+    for (machine, jitter) in example::machines().into_iter().zip([0.0, 1.0, 40.0]) {
+        let plan = example_plan(&machine, &model, Settings::default()).unwrap();
+        let workload = Workload {
+            jitter: Seconds::ms(jitter),
+            ..workload(9, 7)
+        };
+        let summary = simulate(&machine, &model, &plan, &workload)
+            .unwrap()
+            .summary;
+        let Parts {
+            begin,
+            layers,
+            head,
+            sampling,
+            waited,
+        } = summary.parts;
+        let sum = begin.0 + layers.0 + head.0 + sampling.0 + waited.0;
+        assert!(close(sum, summary.steady_per_token.0), "{summary:?}");
+        let told = [machine.begin, machine.head, machine.sampling];
+        let took = [begin, head, sampling];
+        assert!(
+            took.iter().zip(told).all(|(a, b)| close(a.0, b.0)),
+            "{summary:?}"
+        );
+        waits.push(waited.0 > 0.0);
+    }
+    assert!(waits.contains(&true), "{waits:?}");
+}
+
+#[test]
+fn a_plan_that_leaves_an_item_waiting_for_ever_fails() {
     // The host holds four; the fifth read is due by the next token, and nothing makes room.
     let stuck = simulate(&machine(1), &model(5, 1), &reads(5), &workload(2, 1));
     let Err(SimError::Stuck(step)) = stuck else {

@@ -53,6 +53,20 @@ pub struct Live {
 #[derive(Deserialize)]
 struct Stats {
     lanes: Option<Told>,
+    sampling: Option<Took>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct Took {
+    milliseconds: f64,
+    age_seconds: f64,
+}
+
+#[derive(Deserialize)]
+struct PassTime {
+    tokens: u32,
+    #[serde(flatten)]
+    took: Took,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -65,7 +79,11 @@ struct Speed {
 struct Told {
     cards: Vec<Card>,
     host: Host,
+    #[serde(default)]
+    begins: Vec<PassTime>,
     layers: Vec<LayerTime>,
+    #[serde(default)]
+    heads: Vec<PassTime>,
     experts: Vec<LayerExperts>,
 }
 
@@ -108,8 +126,8 @@ struct AtOnce {
 struct LayerTime {
     row: usize,
     tokens: u32,
-    milliseconds: f64,
-    age_seconds: f64,
+    #[serde(flatten)]
+    took: Took,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +160,13 @@ impl Ages {
         }
     }
 
+    /// The time `took`, which is of `name`.
+    fn time(&mut self, name: &str, took: Option<Took>) -> Result<Seconds, LiveError> {
+        let took = took.ok_or_else(|| LiveError::Unmeasured(name.to_owned()))?;
+        self.note(name, took.age_seconds);
+        Ok(Seconds::ms(took.milliseconds))
+    }
+
     /// The rates of `speeds`, each from so much on, which are of `name`.
     fn rates(
         &mut self,
@@ -171,7 +196,7 @@ fn sized(speeds: &[Sized]) -> impl Iterator<Item = (u64, Speed)> {
 /// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
 /// to or from a card goes at the speed of copies of the model's mean expert.
 pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
-    let Stats { lanes } = serde_json::from_str(stats)?;
+    let Stats { lanes, sampling } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
     let picked: Picked = serde_json::from_str(experts)?;
     let mut ages = Ages(None);
@@ -240,17 +265,33 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     let layer_fixed = told.experts.iter().map(|layer| {
         let name = format!("what layer {} takes besides its experts", layer.row);
         let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, 1));
-        let time = time.ok_or_else(|| LiveError::Unmeasured(name.clone()))?;
-        ages.note(&name, time.age_seconds);
-        Ok(Seconds::ms(time.milliseconds))
+        ages.time(&name, time.map(|time| time.took))
     });
     let layer_fixed = layer_fixed.collect::<Result<_, LiveError>>()?;
+    let alone = |times: &[PassTime]| {
+        times
+            .iter()
+            .find(|time| time.tokens == 1)
+            .map(|time| time.took)
+    };
+    let begin = ages.time(
+        "what a token takes before its first layer",
+        alone(&told.begins),
+    )?;
+    let head = ages.time(
+        "what a token takes after its last layer",
+        alone(&told.heads),
+    )?;
+    let sampling = ages.time("what sampling a token takes", sampling)?;
     let machine = Machine {
         name: "yas".to_owned(),
         pools,
         lanes,
         devices,
+        begin,
         layer_fixed,
+        head,
+        sampling,
     };
     let (name, age) = ages.0.expect("a speed at least");
     Ok(Live {

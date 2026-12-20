@@ -10,7 +10,10 @@ fn stats() -> Value {
     let time = |row: u32, tokens: u32, ms: f64| json!({"row": row, "tokens": tokens, "milliseconds": ms, "age_seconds": 2.0});
     let layer =
         |row: u32, bytes: u64| json!({"row": row, "experts": 4, "bytes": bytes, "picks": 2});
+    let part =
+        |tokens: u32, ms: f64| json!({"tokens": tokens, "milliseconds": ms, "age_seconds": 3.0});
     json!({
+        "sampling": {"milliseconds": 0.05, "age_seconds": 4.0},
         "disk_reads": [speed("readers", 8, 3.0, 600.0)],
         "lanes": {
             "cards": [{
@@ -34,6 +37,8 @@ fn stats() -> Value {
                 "passes": [],
                 "steps": [speed("bytes", 1 << 21, 40.0, 1.0)],
             },
+            "begins": [part(1, 0.5), part(2, 0.625)],
+            "heads": [part(2, 1.5), part(1, 1.0)],
             "layers": [time(0, 1, 0.25), time(0, 2, 0.5), time(1, 1, 0.35)],
             "experts": [layer(0, 1_000_000), layer(1, 2_000_000)],
         },
@@ -64,6 +69,8 @@ fn a_setup_is_what_yas_told() {
     assert_eq!(chances, [3.0, 0.0, 5.0, 2.0, 2.0, 4.0, 2.0, 2.0]);
     assert_eq!(model.expert_bytes, [Bytes(1_000_000), Bytes(2_000_000)]);
     assert_eq!(machine.layer_fixed, [Seconds::ms(0.25), Seconds::ms(0.35)]);
+    let around = [machine.begin, machine.head, machine.sampling];
+    assert_eq!(around, [0.5, 1.0, 0.05].map(Seconds::ms));
     let rate = |lane: usize, copies| machine.lanes[lane].rates.at(copies).0 / 1e9;
     let rates = [rate(0, 1), rate(0, 2), rate(0, 8), rate(1, 1), rate(2, 1)];
     assert_eq!(rates, [1.5, 1.5, 3.0, 20.0, 18.0]);
@@ -114,6 +121,8 @@ fn what_is_not_measured_is_named() {
         ),
         ("/lanes/host/steps", "experts run by the host in steps"),
         ("/lanes/layers", "what layer 0 takes besides its experts"),
+        ("/lanes/begins", "what a token takes before its first layer"),
+        ("/lanes/heads", "what a token takes after its last layer"),
         ("/lanes/experts", "any layer's experts"),
     ];
     for (at, name) in cases {
@@ -124,6 +133,13 @@ fn what_is_not_measured_is_named() {
             other => panic!("{at}: {other:?}"),
         }
     }
+    let mut unsampled = stats();
+    unsampled["sampling"] = Value::Null;
+    let made_of = made(&unsampled, &experts());
+    assert!(
+        matches!(&made_of, Err(LiveError::Unmeasured(name)) if name == "what sampling a token takes"),
+        "{made_of:?}"
+    );
     let mut stats = stats();
     stats["lanes"] = Value::Null;
     assert!(matches!(

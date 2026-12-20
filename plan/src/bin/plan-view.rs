@@ -224,17 +224,22 @@ fn told(url: &str) -> Result<Setup, ViewError> {
 /// Prints the numbers at a glance.
 fn report(name: &str, trace: &Trace) {
     let summary = &trace.summary;
-    let counts = summary.counts;
+    let (counts, parts) = (summary.counts, summary.parts);
     println!(
-        "{name}: {} entries; {:.2} ms a token ({:.2} ms steady); {} copies; layers waited {} times, \
-         {:.2} ms in all, for {} late steps; {} of {} picks lay in two places, {} were read from the \
-         disk; {} broken limits",
+        "{name}: {} entries; {:.2} ms a token ({:.2} ms steady: begin {:.2}, layers {:.2}, head {:.2}, \
+         sampling {:.2}, waits {:.2}); {} copies; items waited {} times, {:.2} ms in all, for {} late \
+         steps; {} of {} picks lay in two places, {} were read from the disk; {} broken limits",
         trace.plan.entries.len(),
         summary.per_token.0 * 1e3,
         summary.steady_per_token.0 * 1e3,
+        parts.begin.0 * 1e3,
+        parts.layers.0 * 1e3,
+        parts.head.0 * 1e3,
+        parts.sampling.0 * 1e3,
+        parts.waited.0 * 1e3,
         counts.copies,
-        summary.layers_waited.count,
-        summary.layers_waited.seconds.0 * 1e3,
+        summary.waited.count,
+        summary.waited.seconds.0 * 1e3,
         counts.would_expire,
         counts.two_places,
         counts.runs,

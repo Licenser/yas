@@ -92,7 +92,10 @@ pub fn one_card() -> Machine {
         pools,
         lanes,
         devices,
+        begin: Seconds::ms(0.4),
         layer_fixed: vec![Seconds::ms(0.25); LAYERS],
+        head: Seconds::ms(0.9),
+        sampling: Seconds::ms(0.05),
     }
 }
 
@@ -121,7 +124,10 @@ pub fn two_cards() -> Machine {
         pools,
         lanes,
         devices,
+        begin: Seconds::ms(0.4),
         layer_fixed: vec![Seconds::ms(0.3); LAYERS],
+        head: Seconds::ms(0.9),
+        sampling: Seconds::ms(0.05),
     }
 }
 
@@ -146,7 +152,10 @@ pub fn slow_disk() -> Machine {
         pools,
         lanes,
         devices,
+        begin: Seconds::ms(0.4),
         layer_fixed: vec![Seconds::ms(0.3); LAYERS],
+        head: Seconds::ms(0.9),
+        sampling: Seconds::ms(0.05),
     }
 }
 
@@ -354,7 +363,7 @@ pub fn example_plan(
             expiry: if own + 1 < layers {
                 Expiry::within(Moment::start(Layer(own + 1)))
             } else {
-                Expiry::next(Moment::FIRST)
+                Expiry::next(Moment::start(Layer(0)))
             },
         };
         let mut steps = vec![stable(read, expert)];
@@ -382,5 +391,5 @@ pub fn example_plan(
             steps: vec![stable(read, expert)],
         });
     }
-    Ok(Plan { entries })
+    Ok(Plan::new(model.layers, entries))
 }

@@ -1,8 +1,11 @@
 //! A discrete-event simulator that feeds the executor events from a modelled machine, and records
 //! what happened as a trace. It never decides what to copy: the one executor does.
 //!
-//! Each token runs the layers in order. A layer starts once the one before it has ended and every
-//! step due by its start is done, so it waits for its copies. It runs its fixed part, then its picks
+//! The executor goes round the plan's items, and each takes the time the machine tells. The token an
+//! item reads is there once the one before sampled it, until as many are sampled as the run wants.
+//!
+//! A layer starts once the one before it has ended and every step due by its start is done, so it waits
+//! for its copies. It runs its fixed part, then its picks
 //! are drawn from the pick chances with a seeded random generator, or taken from a recording, and
 //! each picked expert runs where it lies at that moment. The devices run their experts at once, each its share one after another,
 //! and the layer ends when the slowest is done. An expert that lies only on the disk is read first,
@@ -27,17 +30,19 @@
 #[cfg(test)]
 mod tests;
 
-use crate::executor::{Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Wait};
+use crate::executor::{
+    Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Wait,
+};
 use crate::machine::{Capacity, Machine, Run};
 use crate::model::Model;
-use crate::plan::{Edge, Event, Moment, Plan};
+use crate::plan::{Item, Plan};
 use crate::recording::Recording;
 use crate::trace::{
-    Broken, CopySpan, DropMark, ExpiryMark, LayerSpan, RunMark, Sample, Summary, Tally, TokenSpan,
-    Trace, WaitSpan, Waits,
+    Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, RunMark, Sample, Summary, Tally,
+    TokenSpan, Trace, WaitSpan, Waits,
 };
 use crate::units::{
-    Bytes, Cycle, ExpertId, LaneId, Layer, Places, PoolId, Rates, Seconds, Time, Tokens,
+    Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rates, Seconds, Time, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -121,7 +126,7 @@ fn run(
 #[derive(Clone, Copy, Debug)]
 struct Due {
     at: Time,
-    /// What goes first among things due at once: copies, then the layers' events.
+    /// What goes first among things due at once: copies, then the items.
     class: u8,
     seq: u64,
     what: Happening,
@@ -151,12 +156,10 @@ impl Ord for Due {
 
 #[derive(Clone, Copy, Debug)]
 enum Happening {
-    /// A layer is due, as the one before it has ended.
-    Due(Cycle, Layer),
     /// A layer's fixed part is done and its experts are picked.
     Route(Cycle, Layer),
-    /// A layer ends.
-    End(Cycle, Layer),
+    /// An item is done.
+    End(Computing),
     /// The lane's soonest copy or read may have moved its bytes, unless the lane changed since.
     Tick(LaneId, u64),
     /// A copy is done.
@@ -167,7 +170,7 @@ impl Happening {
     fn class(self) -> u8 {
         match self {
             Self::Tick(..) | Self::Done(_) => 0,
-            Self::Due(..) | Self::Route(..) | Self::End(..) => 1,
+            Self::Route(..) | Self::End(_) => 1,
         }
     }
 }
@@ -262,11 +265,11 @@ struct Sim<'a> {
     /// Scratch for the layer's picks and what they drew.
     keys: Vec<(f64, u32)>,
     token_start: Time,
-    /// When the latest layer ended.
+    /// When the latest item ended.
     last_end: Time,
-    layers_waited: Tally,
+    waited: Tally,
     tokens: Vec<TokenSpan>,
-    layers: Vec<LayerSpan>,
+    items: Vec<ItemSpan>,
     copies: Vec<CopySpan>,
     drops: Vec<DropMark>,
     spans: Vec<WaitSpan>,
@@ -319,9 +322,9 @@ impl<'a> Sim<'a> {
             keys: Vec::with_capacity(model.experts.0 as usize),
             token_start: Time(0.0),
             last_end: Time(0.0),
-            layers_waited: Tally::default(),
+            waited: Tally::default(),
             tokens: Vec::new(),
-            layers: Vec::new(),
+            items: Vec::new(),
             copies: Vec::new(),
             drops: Vec::new(),
             spans: Vec::new(),
@@ -347,17 +350,13 @@ impl<'a> Sim<'a> {
 
     fn run(&mut self) -> Result<(), SimError> {
         if self.workload.tokens.0 > 0 {
-            self.push(Time(0.0), Happening::Due(Cycle(0), Layer(0)));
+            self.feed(Input::Token(Cycle(0)))?;
         }
         while let Some(Reverse(due)) = self.queue.pop() {
             self.now = due.at;
             match due.what {
-                Happening::Due(cycle, layer) => {
-                    let moment = Moment::start(layer);
-                    self.feed(Input::Event(Event { cycle, moment }))?;
-                }
                 Happening::Route(cycle, layer) => self.route(cycle, layer)?,
-                Happening::End(cycle, layer) => self.end(cycle, layer)?,
+                Happening::End(computed) => self.end(computed)?,
                 Happening::Tick(lane, version) => self.tick(lane, version),
                 Happening::Done(instance) => self.done(instance)?,
             }
@@ -381,35 +380,25 @@ impl<'a> Sim<'a> {
         Ok(())
     }
 
-    /// Goes on from `event`: a layer that starts runs its fixed part, and one that ends makes the
-    /// next one due.
-    fn happens(&mut self, event: Event) {
-        let Event { cycle, moment } = event;
-        let next = Layer(moment.layer.0 + 1);
-        match moment.edge {
-            Edge::Start => {
-                if self.now > self.last_end {
-                    self.layers_waited.count += 1;
-                    self.layers_waited.seconds += self.now - self.last_end;
-                }
-                self.layers.push(LayerSpan {
-                    cycle,
-                    layer: moment.layer,
-                    start: self.now,
-                    routed: self.now,
-                    end: self.now,
-                });
-                let routed = self.now + self.machine.layer_fixed[moment.layer.0 as usize];
-                self.push(routed, Happening::Route(cycle, moment.layer));
-            }
-            Edge::End if next.0 < self.model.layers.0 => {
-                self.push(self.now, Happening::Due(cycle, next));
-            }
-            Edge::End if cycle.0 + 1 < self.workload.tokens.0 => {
-                self.push(self.now, Happening::Due(Cycle(cycle.0 + 1), Layer(0)));
-            }
-            Edge::End => {}
+    /// Computes an item: a layer its fixed part first, and then the experts it picks.
+    fn compute(&mut self, computing: Computing) {
+        let Computing { cycle, item } = computing;
+        if self.now > self.last_end {
+            self.waited.count += 1;
+            self.waited.seconds += self.now - self.last_end;
         }
+        self.items.push(ItemSpan {
+            cycle,
+            item,
+            start: self.now,
+            routed: self.now,
+            end: self.now,
+        });
+        let next = match item {
+            Item::Layer(layer) => Happening::Route(cycle, layer),
+            Item::Begin | Item::Head | Item::Sampling => Happening::End(computing),
+        };
+        self.push(self.now + self.machine.fixed(item), next);
     }
 
     fn route(&mut self, cycle: Cycle, layer: Layer) -> Result<(), SimError> {
@@ -422,7 +411,7 @@ impl<'a> Sim<'a> {
             None => self.draw(layer),
         }
         self.free.fill(self.now);
-        if let Some(span) = self.layers.last_mut() {
+        if let Some(span) = self.items.last_mut() {
             span.routed = self.now;
         }
         let picks = mem::take(&mut self.keys);
@@ -497,7 +486,8 @@ impl<'a> Sim<'a> {
         if self.reading == 0 {
             let ends = self.free.iter().map(|free| free.0);
             let end = Time(ends.fold(self.now.0, f64::max));
-            self.push(end, Happening::End(cycle, layer));
+            let item = Item::Layer(layer);
+            self.push(end, Happening::End(Computing { cycle, item }));
         }
     }
 
@@ -531,22 +521,33 @@ impl<'a> Sim<'a> {
         self.keys.truncate(picks);
     }
 
-    fn end(&mut self, cycle: Cycle, layer: Layer) -> Result<(), SimError> {
+    /// Takes in that the item being computed is done; the next token is there with the one that samples
+    /// it, while the run wants more.
+    fn end(&mut self, computed: Computing) -> Result<(), SimError> {
+        let Computing { cycle, item } = computed;
         self.running.clear();
-        if let Some(span) = self.layers.last_mut() {
+        if let Some(span) = self.items.last_mut() {
             span.end = self.now;
+            if !matches!(item, Item::Layer(_)) {
+                span.routed = self.now;
+            }
         }
         self.last_end = self.now;
-        if layer.0 + 1 == self.model.layers.0 {
-            self.tokens.push(TokenSpan {
-                cycle,
-                start: self.token_start,
-                end: self.now,
-            });
-            self.token_start = self.now;
+        if item != Item::Sampling {
+            return self.feed(Input::Computed(computed));
         }
-        let moment = Moment::end(layer);
-        self.feed(Input::Event(Event { cycle, moment }))
+        self.tokens.push(TokenSpan {
+            cycle,
+            start: self.token_start,
+            end: self.now,
+        });
+        self.token_start = self.now;
+        self.feed(Input::Computed(computed))?;
+        let next = cycle + Cycles(1);
+        if next.0 < self.workload.tokens.0 {
+            self.feed(Input::Token(next))?;
+        }
+        Ok(())
     }
 
     fn tick(&mut self, lane: LaneId, version: u64) {
@@ -566,7 +567,7 @@ impl<'a> Sim<'a> {
                 Moving::Pick(pick) => {
                     self.reading -= 1;
                     self.picks_read.count += 1;
-                    let routed = self.layers.last().map_or(now, |span| span.routed);
+                    let routed = self.items.last().map_or(now, |span| span.routed);
                     self.picks_read.seconds += now - routed;
                     self.start(pick, None);
                     self.end_once_read(pick.cycle, pick.expert.layer);
@@ -596,7 +597,7 @@ impl<'a> Sim<'a> {
     fn carry(&mut self, output: Output) {
         let now = self.now;
         match output {
-            Output::Happens(event) => self.happens(event),
+            Output::Compute(computing) => self.compute(computing),
             Output::Copy(copy) => {
                 let delay = if self.workload.jitter.0 > 0.0 {
                     Seconds(self.rng.random::<f64>() * self.workload.jitter.0)
@@ -693,6 +694,28 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// What the tokens of the run's second half spent their time on, in the mean.
+    fn parts(&self) -> Parts {
+        let half = &self.tokens[self.tokens.len() / 2..];
+        let Some(first) = half.first() else {
+            return Parts::default();
+        };
+        let each = |took: Seconds| Seconds(took.0 / half.len() as f64);
+        let (mut parts, mut before) = (Parts::default(), first.start);
+        for span in self.items.iter().filter(|span| span.cycle >= first.cycle) {
+            let part = match span.item {
+                Item::Begin => &mut parts.begin,
+                Item::Layer(_) => &mut parts.layers,
+                Item::Head => &mut parts.head,
+                Item::Sampling => &mut parts.sampling,
+            };
+            *part += each(span.end - span.start);
+            parts.waited += each(span.start - before);
+            before = span.end;
+        }
+        parts
+    }
+
     fn finish(mut self) -> Trace {
         let now = self.now;
         for (rank, open) in self.waiting.iter_mut().enumerate() {
@@ -720,7 +743,8 @@ impl<'a> Sim<'a> {
             seconds: self.last_end - Time(0.0),
             per_token: mean(&self.tokens),
             steady_per_token: mean(&self.tokens[self.tokens.len() / 2..]),
-            layers_waited: self.layers_waited,
+            parts: self.parts(),
+            waited: self.waited,
             counts: self.executor.counts(),
             picks_read: self.picks_read,
             waits: self.waits,
@@ -735,7 +759,7 @@ impl<'a> Sim<'a> {
             plan: self.plan.clone(),
             workload: Some(*self.workload),
             tokens: self.tokens,
-            layers: self.layers,
+            items: self.items,
             copies: self.copies,
             drops: self.drops,
             waits: self.spans,

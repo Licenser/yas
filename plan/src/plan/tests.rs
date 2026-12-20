@@ -1,6 +1,6 @@
-use super::{Action, Entry, Expiry, Moment, Plan, PlanError, Target};
+use super::{Action, Edge, Entry, Expiry, Item, Moment, Plan, PlanError, Target};
 use crate::example::{Settings, Skew, example_plan, model, one_card};
-use crate::units::{ExpertId, LaneId, Layer, PoolId, Rank, Step};
+use crate::units::{ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 
 const DISK: PoolId = PoolId(0);
 const HOST: PoolId = PoolId(1);
@@ -21,7 +21,7 @@ fn read(gate: Moment, expiry: Expiry) -> Action {
 
 fn check(entries: Vec<Entry>) -> Result<(), PlanError> {
     let model = model(Skew::Even, 1);
-    Plan { entries }.check(&one_card(), &model)
+    Plan::new(model.layers, entries).check(&one_card(), &model)
 }
 
 fn first(steps: Vec<Action>) -> Vec<Entry> {
@@ -124,6 +124,41 @@ fn an_action_expires_after_its_gate() {
     let beyond = Expiry::within(Moment::start(Layer(99)));
     assert_eq!(
         check(first(vec![read(gate, beyond)])),
-        Err(PlanError::Layer(Rank(0), Step(0)))
+        Err(PlanError::Item(Rank(0), Step(0)))
     );
+}
+
+/// The items of a cycle each read what the one before gives, and the first what the last one gives.
+#[test]
+fn the_items_go_round() {
+    let model = model(Skew::Even, 1);
+    let check = |items: Vec<Item>| {
+        let entries = Vec::new();
+        Plan { items, entries }.check(&one_card(), &model)
+    };
+    let items = Item::cycle(model.layers);
+    assert_eq!(items.len() as u32, model.layers.0 + 3);
+    assert_eq!(check(items.clone()), Ok(()));
+    assert_eq!(check(Vec::new()), Err(PlanError::NoItems));
+    // Wherever an item lacks, the one after it has nothing to read.
+    for lacking in 0..items.len() {
+        let mut fewer = items.clone();
+        fewer.remove(lacking);
+        let after = lacking % fewer.len();
+        assert_eq!(check(fewer), Err(PlanError::Unread(after)));
+    }
+    let twice = [items.clone(), items.clone()].concat();
+    assert_eq!(check(twice), Err(PlanError::Twice(items.len())));
+    let beyond = Item::cycle(Layers(model.layers.0 + 1));
+    let head = beyond.len() - 2;
+    assert_eq!(check(beyond), Err(PlanError::Unread(head)));
+}
+
+/// The moments of a cycle come in the order of its items.
+#[test]
+fn moments_are_in_the_order_of_the_items() {
+    let ends = |item| [Edge::Start, Edge::End].map(|edge| Moment { item, edge });
+    let moments: Vec<Moment> = Item::cycle(Layers(3)).into_iter().flat_map(ends).collect();
+    assert!(moments.is_sorted_by(|a, b| a < b));
+    assert_eq!(moments[0], Moment::FIRST);
 }

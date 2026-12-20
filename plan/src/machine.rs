@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::plan::Item;
 use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rates, Seconds, Slots};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,8 +19,14 @@ pub struct Machine {
     pub lanes: Vec<Lane>,
     /// The cards and the CPU, by `DeviceId`.
     pub devices: Vec<Device>,
+    /// What a token takes before its first layer.
+    pub begin: Seconds,
     /// What each layer takes besides its routed experts, by `Layer`: attention, norms, the router.
     pub layer_fixed: Vec<Seconds>,
+    /// What the scores take after the last layer.
+    pub head: Seconds,
+    /// What sampling the next token takes.
+    pub sampling: Seconds,
 }
 
 /// A memory that holds experts.
@@ -109,6 +116,16 @@ pub enum MachineError {
 }
 
 impl Machine {
+    /// What `item` takes, a layer besides its experts.
+    pub fn fixed(&self, item: Item) -> Seconds {
+        match item {
+            Item::Begin => self.begin,
+            Item::Layer(layer) => self.layer_fixed[layer.0 as usize],
+            Item::Head => self.head,
+            Item::Sampling => self.sampling,
+        }
+    }
+
     pub fn pool(&self, pool: PoolId) -> &Pool {
         &self.pools[usize::from(pool.0)]
     }
