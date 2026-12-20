@@ -1,0 +1,53 @@
+use super::Heats;
+use crate::example::{Skew, model};
+use crate::units::{Chance, ExpertId};
+
+const ONE: ExpertId = ExpertId::new(3, 5);
+const OTHER: ExpertId = ExpertId::new(4, 5);
+
+/// An expert is told to get as many of each token's picks as its chance says, and one of no chance
+/// none, so that a planner may go by the rates before the first token.
+#[test]
+fn rates_start_as_the_chances_say() {
+    let mut model = model(Skew::Zipf { exponent: 1.0 }, 3);
+    model.chances[OTHER.flat(model.experts)] = Chance(0.0);
+    let heats = Heats::steady(&model);
+    for expert in model.every() {
+        assert!((heats.rate(expert) - model.heat(expert)).abs() < 1e-9);
+    }
+    let coldest = model.every().min_by_key(|expert| heats.of(*expert));
+    assert_eq!((coldest, heats.rate(OTHER)), (Some(OTHER), 0.0));
+}
+
+/// Whatever the chances said, the rate of an expert goes over to the picks it gets: one of each token,
+/// and half as many 32 tokens after the last.
+#[test]
+fn rates_follow_the_picks() {
+    for exponent in [0.0, 0.5, 2.0] {
+        let mut heats = Heats::steady(&model(Skew::Zipf { exponent }, 3));
+        for _ in 0..600 {
+            heats.token();
+            heats.picked(ONE);
+        }
+        assert!((heats.rate(ONE) - 1.0).abs() < 1e-3);
+        for halvings in 1..5 {
+            (0..32).for_each(|_| heats.token());
+            assert!((heats.rate(ONE) - 0.5_f64.powi(halvings)).abs() < 1e-3);
+        }
+    }
+}
+
+/// Of two experts picked equally often, the one picked later is hotter, and stays so without further
+/// picks of either.
+#[test]
+fn a_later_pick_weighs_more() {
+    let mut heats = Heats::steady(&model(Skew::Even, 3));
+    heats.token();
+    heats.picked(ONE);
+    heats.token();
+    heats.picked(OTHER);
+    for _ in 0..100 {
+        assert!(heats.of(OTHER) > heats.of(ONE));
+        heats.token();
+    }
+}

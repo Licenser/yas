@@ -35,6 +35,7 @@ use crate::executor::{
     Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, List, Output, Updating,
     Wait, Waiting,
 };
+use crate::heat::Heats;
 use crate::machine::{Machine, Run};
 use crate::model::Model;
 use crate::plan::{Item, Plan, Transition};
@@ -79,8 +80,8 @@ pub enum SimError {
 }
 
 /// Makes the next plan before a cycle, with its transition, from where the experts lie before every cycle
-/// of the plan so far; none where that goes on.
-pub type Planner<'p> = dyn FnMut(Cycle, &Holdings) -> Option<(Transition, Plan)> + 'p;
+/// of the plan so far and how hot the picks made them; none where that plan goes on.
+pub type Planner<'p> = dyn FnMut(Cycle, &Holdings, &Heats) -> Option<(Transition, Plan)> + 'p;
 
 /// The bytes left below which a copy counts as moved, against rounding.
 const MOVED: f64 = 1.0;
@@ -95,7 +96,7 @@ pub fn simulate(
     workload: &Workload,
 ) -> Result<Trace, SimError> {
     let first = (transition.clone(), plan.clone());
-    let mut goes_on = |_, _: &Holdings| None;
+    let mut goes_on = |_, _: &Holdings, _: &Heats| None;
     simulate_by(machine, model, first, &mut goes_on, workload, None)
 }
 
@@ -109,7 +110,7 @@ pub fn play(
     recording: &Recording,
 ) -> Result<Trace, SimError> {
     let first = (transition.clone(), plan.clone());
-    let mut goes_on = |_, _: &Holdings| None;
+    let mut goes_on = |_, _: &Holdings, _: &Heats| None;
     simulate_by(
         machine,
         model,
@@ -121,7 +122,8 @@ pub fn play(
 }
 
 /// As [`play`] with a recording and as [`simulate`] without, but `planner` may change the plan before
-/// every cycle after the `first`, as long as the change before is done. Planning takes no time here.
+/// every cycle after the `first`, as long as the change before is done. Planning takes no time here. The
+/// experts are as hot at first as the chances of `model` say.
 pub fn simulate_by(
     machine: &Machine,
     model: &Model,
@@ -272,6 +274,7 @@ struct Sim<'a, 'p> {
     workload: &'a Workload,
     /// The picks to play back; drawn where none.
     recording: Option<&'a Recording>,
+    heats: Heats,
     executor: Executor,
     rng: StdRng,
     queue: BinaryHeap<Reverse<Due>>,
@@ -343,6 +346,7 @@ impl<'a, 'p> Sim<'a, 'p> {
             plans: vec![first],
             workload,
             recording: None,
+            heats: Heats::steady(model),
             rng: StdRng::seed_from_u64(workload.seed),
             queue: BinaryHeap::new(),
             seq: 0,
@@ -388,7 +392,7 @@ impl<'a, 'p> Sim<'a, 'p> {
 
     fn run(&mut self) -> Result<(), SimError> {
         if self.workload.tokens.0 > 0 {
-            self.feed(Input::Token(Cycle(0)))?;
+            self.token(Cycle(0))?;
         }
         while let Some(Reverse(due)) = self.queue.pop() {
             self.now = due.at;
@@ -407,6 +411,12 @@ impl<'a, 'p> Sim<'a, 'p> {
         }
     }
 
+    /// Has the token of `cycle` there to compute.
+    fn token(&mut self, cycle: Cycle) -> Result<(), SimError> {
+        self.heats.token();
+        self.feed(Input::Token(cycle))
+    }
+
     /// Tells the executor of `input` and carries out what it asks for.
     fn feed(&mut self, input: Input) -> Result<(), SimError> {
         self.ask(|executor, out| executor.handle(input, out))
@@ -417,7 +427,8 @@ impl<'a, 'p> Sim<'a, 'p> {
         if !self.executor.settled() {
             return Ok(());
         }
-        let Some((transition, plan)) = (self.planner)(cycle, self.executor.base()) else {
+        let made = (self.planner)(cycle, self.executor.base(), &self.heats);
+        let Some((transition, plan)) = made else {
             return Ok(());
         };
         self.plans.push(Planned {
@@ -476,6 +487,9 @@ impl<'a, 'p> Sim<'a, 'p> {
         self.free.fill(self.now);
         if let Some(span) = self.items.last_mut() {
             span.routed = self.now;
+        }
+        for &(_, index) in &self.keys {
+            self.heats.picked(ExpertId::new(layer.0, index));
         }
         let picks = mem::take(&mut self.keys);
         let (mut ready, mut together) = (Vec::new(), vec![Bytes(0); self.free.len()]);
@@ -609,7 +623,7 @@ impl<'a, 'p> Sim<'a, 'p> {
         let next = cycle + Cycles(1);
         if next.0 < self.workload.tokens.0 {
             self.change_plan(next)?;
-            self.feed(Input::Token(next))?;
+            self.token(next)?;
         }
         Ok(())
     }

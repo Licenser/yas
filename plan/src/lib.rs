@@ -5,6 +5,7 @@
 //!   description, as a pure function; it is not designed yet, and [`example`] only builds examples.
 //! - [`executor`]: the one executor. Events go in, actions to start come out; it does no I/O.
 //! - [`sim`]: feeds the executor events from a modelled machine and records a [`trace`].
+//! - [`heat`]: the picks each expert got of late, for a planner to go by.
 //! - [`recording`]: picks recorded from a model that ran, to play back in the simulator.
 //! - [`page`]: the HTML page that shows a trace.
 //!
@@ -18,6 +19,7 @@
 
 pub mod example;
 pub mod executor;
+pub mod heat;
 pub mod live;
 pub mod machine;
 pub mod model;

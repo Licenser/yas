@@ -1,6 +1,7 @@
 use super::{SimError, Workload, simulate_by};
 use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Holdings, Wait};
+use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
@@ -747,7 +748,7 @@ fn the_planner_changes_the_plan_between_tokens() {
         steps: vec![gone],
     };
     let mut asked = Vec::new();
-    let mut planner = |cycle: Cycle, base: &Holdings| {
+    let mut planner = |cycle: Cycle, base: &Holdings, _: &Heats| {
         let held: Vec<_> = (model.experts_of(Layer(0)))
             .filter(|expert| base.holds(HOST, *expert))
             .map(|expert| expert.index.0)
@@ -775,4 +776,37 @@ fn the_planner_changes_the_plan_between_tokens() {
     assert!(asked[1..].iter().all(|(_, held)| held == &[1, 2, 3, 4]));
     let last = trace.copies.last().unwrap();
     assert_eq!((last.expert.index.0, last.instance.cycle.0), (4, froms[1]));
+}
+
+/// Before each cycle the planner is told of the picks of all cycles before it, so that the rate of an
+/// expert that every token picks rises from what its chance said to one.
+#[test]
+fn the_planner_is_told_how_hot_the_picks_made_the_experts() {
+    let (machine, model) = (machine(1), model(4, 1));
+    let picks = (0..50).map(|token| format!("pass 1 {token}\n0 2 1\n1 {} 1\n", token % 2));
+    let recording = Recording::parse(&format!("answer 1\n{}", picks.collect::<String>()), &model);
+    let recording = recording.unwrap();
+    let (always, never) = (ExpertId::new(0, 2), ExpertId::new(0, 3));
+    let mut told = Vec::new();
+    let mut planner = |cycle: Cycle, _: &Holdings, heats: &Heats| {
+        told.push((cycle, heats.rate(always), heats.rate(never)));
+        None
+    };
+    let first = (Transition::default(), plan(Vec::new()));
+    let played = Some(&recording);
+    simulate_by(
+        &machine,
+        &model,
+        first,
+        &mut planner,
+        &workload(50, 1),
+        played,
+    )
+    .unwrap();
+    assert_eq!(told.len(), 49);
+    for (cycle, always, never) in told {
+        let left = 0.5_f64.powf(f64::from(cycle.0) / 32.0);
+        assert!((always - (1.0 - 0.75 * left)).abs() < 1e-9, "{cycle:?}");
+        assert!((never - 0.25 * left).abs() < 1e-9, "{cycle:?}");
+    }
 }

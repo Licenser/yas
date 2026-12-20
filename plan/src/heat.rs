@@ -1,0 +1,105 @@
+//! How hot each expert is: the picks it got of late, for a planner to go by.
+
+#[cfg(test)]
+mod tests;
+
+use crate::model::Model;
+use crate::units::{ExpertId, Experts};
+use std::cmp::Ordering;
+
+/// Tokens over which the weight of a pick halves.
+const HALVED_OVER: f64 = 32.0;
+
+/// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
+/// weighed before the first token, so heats noted at different times compare.
+#[derive(Clone, Copy, Debug)]
+pub struct Heat(f64);
+
+impl Ord for Heat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Heat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Heat {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Heat {}
+
+impl Heat {
+    /// That of an expert never picked, colder than any other.
+    const NONE: Self = Self(f64::MIN);
+
+    /// That of an expert that got `picks` of every token before the first.
+    fn steady(picks: f64) -> Self {
+        Self((picks * steady()).log2()).max(Self::NONE)
+    }
+}
+
+/// The weight of a pick of each token so far, after many, the last of them weighing one.
+fn steady() -> f64 {
+    1.0 / (1.0 - (-1.0 / HALVED_OVER).exp2())
+}
+
+/// The heat of every expert. A heat only grows: the later picks weigh more.
+#[derive(Clone, Debug)]
+pub struct Heats {
+    tokens: u32,
+    /// The experts of each layer.
+    experts: Experts,
+    /// The heat of each expert, by `ExpertId::flat`.
+    heats: Vec<Heat>,
+}
+
+impl Heats {
+    /// Those of `model` after many tokens that picked as its chances say.
+    pub fn steady(model: &Model) -> Self {
+        let heats = model.layers.each().flat_map(|layer| {
+            let chances = model.chances(layer);
+            let all: f64 = chances.iter().map(|chance| chance.0).sum();
+            let each = f64::from(model.picks.0) / all;
+            chances.iter().map(move |own| Heat::steady(own.0 * each))
+        });
+        Self {
+            tokens: 0,
+            experts: model.experts,
+            heats: heats.collect(),
+        }
+    }
+
+    /// How hot `expert` is.
+    pub fn of(&self, expert: ExpertId) -> Heat {
+        self.heats[expert.flat(self.experts)]
+    }
+
+    /// The picks that `expert` got of each token of late.
+    pub fn rate(&self, expert: ExpertId) -> f64 {
+        (self.of(expert).0 - self.halvings()).exp2() / steady()
+    }
+
+    /// Notes that another token runs through the layers.
+    pub fn token(&mut self) {
+        self.tokens += 1;
+    }
+
+    /// Notes that the running token picked `expert`.
+    pub fn picked(&mut self, expert: ExpertId) {
+        let halvings = self.halvings();
+        let Heat(heat) = &mut self.heats[expert.flat(self.experts)];
+        *heat = ((*heat - halvings).exp2() + 1.0).log2() + halvings;
+    }
+
+    /// How often the weight of a pick before the first token has halved.
+    fn halvings(&self) -> f64 {
+        f64::from(self.tokens) / HALVED_OVER
+    }
+}
