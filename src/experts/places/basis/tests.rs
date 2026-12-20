@@ -13,8 +13,9 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::sync::Arc;
 use std::time::Duration;
+use yas_plan::executor::Holdings;
 use yas_plan::live::{HOST, LiveError, pool_of};
-use yas_plan::plan::Action;
+use yas_plan::plan::{Action, Entry, Target};
 use yas_plan::planner::Hottest;
 use yas_plan::units;
 
@@ -96,14 +97,35 @@ fn a_planner_gets_the_places_and_the_heats_as_they_are() {
             assert_eq!(counts, [each * LAYERS / 2; 2], "{pool:?}");
         }
 
-        let (moves, _) = (Hottest::new(machine, model).unwrap().next(&held, &heats)).unwrap();
-        let its = moves
-            .moves
-            .iter()
-            .find(|entry| entry.expert == planned(hot));
-        let mut its = its.expect("moves of the hottest expert").steps.iter();
-        let comes = |step: &Action| step.target.place_in(pool_of(0)).is_some();
-        assert!(its.any(comes), "{its:?}");
+        let hottest = Hottest::new(machine, model).unwrap();
+        let (mut held, mut comes) = (held, false);
+        // It waits a transition where memory first takes back the card's expert that it replaces.
+        for _ in 0..3 {
+            let Some((transition, _)) = hottest.next(&held, &heats) else {
+                break;
+            };
+            for Entry { expert, steps } in &transition.moves {
+                for Action { target, .. } in steps {
+                    let to_card = target.place_in(pool_of(0)).is_some();
+                    comes |= *expert == planned(hot) && to_card;
+                    lay(&mut held, *expert, *target);
+                }
+            }
+            if comes {
+                break;
+            }
+        }
+        assert!(comes, "the hottest expert stays off the card");
+    }
+}
+
+/// Has `held` hold `expert` as `target` says.
+fn lay(held: &mut Holdings, expert: units::ExpertId, target: Target) {
+    match target {
+        Target::Held { pool, place, .. } | Target::Brought { pool, place, .. } => {
+            held.put(pool, expert, place);
+        }
+        Target::Dropped { pool } => held.clear(pool, expert),
     }
 }
 
