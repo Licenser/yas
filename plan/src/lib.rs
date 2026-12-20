@@ -18,6 +18,7 @@
 
 pub mod example;
 pub mod executor;
+pub mod live;
 pub mod machine;
 pub mod model;
 pub mod page;

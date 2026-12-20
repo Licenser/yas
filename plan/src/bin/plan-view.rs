@@ -2,14 +2,15 @@
 //! it; or writes the page for a trace recorded elsewhere.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 use thiserror::Error;
 use yas_plan::example::{self, ExampleError, Settings, Skew};
-use yas_plan::machine::Machine;
-use yas_plan::model::Model;
+use yas_plan::live::{self, Live, LiveError, Setup};
 use yas_plan::page::page;
 use yas_plan::recording::{Recording, RecordingError};
 use yas_plan::sim::{SimError, Workload, play, simulate};
@@ -48,9 +49,12 @@ struct Simulate {
     /// A JSON file with a machine and a model to run instead, as the `.setup.json` files written.
     #[arg(long)]
     setup: Option<PathBuf>,
-    /// A file of picks that `tools/trace/picks.bt` recorded from the model of `--setup`, to play back
-    /// instead of drawing them.
-    #[arg(long, requires = "setup")]
+    /// The URL of a running yas, to run the machine and the model as it tells of them now.
+    #[arg(long, conflicts_with = "setup")]
+    yas: Option<String>,
+    /// A file of picks that `tools/trace/picks.bt` recorded from the model of `--setup` or `--yas`, to
+    /// play back instead of drawing them.
+    #[arg(long)]
     picks: Option<PathBuf>,
     /// The tokens to decode; unless given, all that were recorded, or 32.
     #[arg(long)]
@@ -78,6 +82,9 @@ struct Simulate {
     out: PathBuf,
 }
 
+/// How long yas is given to tell its latest values once looked at.
+const TOLD: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Example {
     OneCard,
@@ -89,13 +96,6 @@ enum Example {
 enum Lean {
     Even,
     Zipf,
-}
-
-/// A machine and a model to run.
-#[derive(Serialize, Deserialize)]
-struct Setup {
-    machine: Machine,
-    model: Model,
 }
 
 #[derive(Debug, Error)]
@@ -110,14 +110,28 @@ enum ViewError {
     Recording(#[from] RecordingError),
     #[error(transparent)]
     Sim(#[from] SimError),
+    #[error(transparent)]
+    Live(#[from] LiveError),
+    #[error("{url}: {error}")]
+    Http {
+        url: String,
+        error: Box<ureq::Error>,
+    },
 }
 
-fn main() -> Result<(), ViewError> {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    let done = match cli.command {
         Some(Command::Page { trace, out }) => write_page(trace.as_deref(), &out),
         Some(Command::Simulate(simulate)) => run(&simulate),
         None => run(&cli.simulate),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("plan-view: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -128,9 +142,10 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
             exponent: args.exponent,
         },
     };
-    let setups = match &args.setup {
-        Some(path) => vec![serde_json::from_str(&read(path)?)?],
-        None => {
+    let setups = match (&args.setup, &args.yas) {
+        (Some(path), _) => vec![serde_json::from_str(&read(path)?)?],
+        (None, Some(url)) => vec![told(url)?],
+        (None, None) => {
             let model = example::model(skew, args.seed);
             let machine = |example: &Example| match example {
                 Example::OneCard => example::one_card(),
@@ -180,6 +195,30 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     write(&args.out.join("viewer.html"), &page(None)?)?;
     println!("wrote to {}", args.out.display());
     Ok(())
+}
+
+/// The setup that the yas at `url` tells of now.
+fn told(url: &str) -> Result<Setup, ViewError> {
+    let get = |path: &str| {
+        let url = format!("{}{path}", url.trim_end_matches('/'));
+        let body = ureq::get(&url).call();
+        let body = body.and_then(|mut said| said.body_mut().read_to_string());
+        body.map_err(|error| ViewError::Http {
+            url,
+            error: Box::new(error),
+        })
+    };
+    let both = || Ok::<_, ViewError>((get("/api/stats")?, get("/api/experts?heat=steps")?));
+    // A look has yas tell its latest values between answers, for the next one to see.
+    both()?;
+    thread::sleep(TOLD);
+    let (stats, experts) = both()?;
+    let Live {
+        setup,
+        oldest: (name, age),
+    } = live::setup(&stats, &experts)?;
+    println!("the oldest value is of {name}, timed {:.0} s ago", age.0);
+    Ok(setup)
 }
 
 /// Prints the numbers at a glance.

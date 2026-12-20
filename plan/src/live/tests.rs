@@ -1,0 +1,152 @@
+use super::{LiveError, setup};
+use crate::example::{Settings, example_plan};
+use crate::sim::{Workload, simulate};
+use crate::units::{Bytes, LaneId, Seconds, Slots, Tokens};
+use serde_json::{Value, json};
+
+/// What a yas with a card tells of a model of two layers of four experts, of which a token picks two.
+fn stats() -> Value {
+    let speed = |by: &str, from: u64, gb: f64, age: f64| json!({by: from, "bytes_per_second": gb * 1e9, "age_seconds": age});
+    let time = |row: u32, tokens: u32, ms: f64| json!({"row": row, "tokens": tokens, "milliseconds": ms, "age_seconds": 2.0});
+    let layer =
+        |row: u32, bytes: u64| json!({"row": row, "experts": 4, "bytes": bytes, "picks": 2});
+    json!({
+        "disk_reads": [speed("readers", 8, 3.0, 600.0)],
+        "lanes": {
+            "cards": [{
+                "ordinal": 0,
+                "room_bytes": 3_000_000,
+                "lent_bytes": 1_000_000,
+                "copies_at_once": 1,
+                "times_over": 1,
+                "link": null,
+                "from_host": [speed("bytes", 1 << 20, 20.0, 5.0), speed("bytes", 1 << 25, 10.0, 90.0)],
+                "to_host": [speed("bytes", 1 << 20, 18.0, 5.0)],
+                "passes": [],
+                "steps": [speed("bytes", 1 << 21, 300.0, 1.0)],
+            }],
+            "host": {
+                "room_bytes": 16_000_000,
+                "reads_at_once": 8,
+                "times_over": 2,
+                "one_from_disk": null,
+                "from_disk": [speed("experts", 1, 1.5, 7.0), speed("experts", 4, 3.0, 7.0)],
+                "passes": [],
+                "steps": [speed("bytes", 1 << 21, 40.0, 1.0)],
+            },
+            "layers": [time(0, 1, 0.25), time(0, 2, 0.5), time(1, 1, 0.35)],
+            "experts": [layer(0, 1_000_000), layer(1, 2_000_000)],
+        },
+    })
+}
+
+/// Each layer's experts in the card and in memory, hottest first, and their shares of the picks.
+fn experts() -> Value {
+    let row = |experts: &[u32], shares: &[u32]| json!({"experts": experts, "shares_ppm": shares, "steps": [], "share_ppm": 0});
+    json!({"layers": [
+        [row(&[2, 0], &[500_000, 300_000]), row(&[3, 1], &[200_000, 0])],
+        [row(&[1], &[400_000]), row(&[0, 2, 3], &[200_000, 200_000, 200_000])],
+    ]})
+}
+
+fn made(stats: &Value, experts: &Value) -> Result<super::Live, LiveError> {
+    setup(&stats.to_string(), &experts.to_string())
+}
+
+/// The machine has the rooms, speeds and times told, and the model the sizes and picks, so that it runs.
+#[test]
+fn a_setup_is_what_yas_told() {
+    let live = made(&stats(), &experts()).unwrap();
+    let (machine, model) = (&live.setup.machine, &live.setup.model);
+    assert_eq!(machine.check(), Ok(()));
+    assert_eq!(model.check(), Ok(()));
+    let chances: Vec<f64> = model.chances.iter().map(|chance| chance.0 / 1e5).collect();
+    assert_eq!(chances, [3.0, 0.0, 5.0, 2.0, 2.0, 4.0, 2.0, 2.0]);
+    assert_eq!(model.expert_bytes, [Bytes(1_000_000), Bytes(2_000_000)]);
+    assert_eq!(machine.layer_fixed, [Seconds::ms(0.25), Seconds::ms(0.35)]);
+    let rate = |lane: usize, copies| machine.lanes[lane].rates.at(copies).0 / 1e9;
+    let rates = [rate(0, 1), rate(0, 2), rate(0, 8), rate(1, 1), rate(2, 1)];
+    assert_eq!(rates, [1.5, 1.5, 3.0, 20.0, 18.0]);
+    let slots: Vec<_> = machine
+        .lanes
+        .iter()
+        .map(|lane| (lane.slots, lane.over))
+        .collect();
+    let one = Slots(1);
+    assert_eq!(
+        slots,
+        [(Slots(8), None), (one, None), (one, Some(LaneId(1)))]
+    );
+    // The host goes over each byte twice.
+    let ms: Vec<f64> = (machine.devices.iter())
+        .map(|device| device.takes(Bytes(1_000_000)).0 * 1e3)
+        .collect();
+    assert!(
+        (ms[0] - 0.05).abs() < 1e-9 && (ms[1] - 1.0 / 300.0).abs() < 1e-9,
+        "{ms:?}"
+    );
+    assert_eq!(live.oldest, ("copies to GPU 0".to_owned(), Seconds(90.0)));
+
+    let settings = Settings {
+        rotate: 0,
+        ..Settings::default()
+    };
+    let plan = example_plan(machine, model, settings).unwrap();
+    let workload = Workload {
+        tokens: Tokens(3),
+        seed: 1,
+        jitter: Seconds(0.0),
+    };
+    let trace = simulate(machine, model, &plan, &workload).unwrap();
+    assert_eq!((trace.tokens.len(), trace.summary.broken), (3, 0));
+}
+
+/// A value that yas has yet to measure is named.
+#[test]
+fn what_is_not_measured_is_named() {
+    let cases = [
+        ("/lanes/cards/0/from_host", "copies to GPU 0"),
+        ("/lanes/cards/0/to_host", "copies from GPU 0"),
+        ("/lanes/cards/0/steps", "experts run by GPU 0 in steps"),
+        (
+            "/lanes/host/from_disk",
+            "reads of experts from disk while answering",
+        ),
+        ("/lanes/host/steps", "experts run by the host in steps"),
+        ("/lanes/layers", "what layer 0 takes besides its experts"),
+        ("/lanes/experts", "any layer's experts"),
+    ];
+    for (at, name) in cases {
+        let mut stats = stats();
+        *stats.pointer_mut(at).unwrap() = json!([]);
+        match made(&stats, &experts()) {
+            Err(LiveError::Unmeasured(missing)) => assert_eq!(missing, name),
+            other => panic!("{at}: {other:?}"),
+        }
+    }
+    let mut stats = stats();
+    stats["lanes"] = Value::Null;
+    assert!(matches!(
+        made(&stats, &experts()),
+        Err(LiveError::Unmeasured(_))
+    ));
+}
+
+/// Picks told of other experts than the layers hold make no setup.
+#[test]
+fn every_expert_must_be_told_of() {
+    let mut experts = experts();
+    experts["layers"][1][1]["experts"] = json!([0, 2]);
+    let made = made(&stats(), &experts);
+    assert!(
+        matches!(
+            made,
+            Err(LiveError::Experts {
+                row: 1,
+                got: 3,
+                want: 4
+            })
+        ),
+        "{made:?}"
+    );
+}
