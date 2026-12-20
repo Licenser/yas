@@ -94,6 +94,16 @@ impl<'a> Routed<'a> {
         assert!(set.is_ok(), "experts read into memory once");
     }
 
+    /// The bytes of all places in memory, of every layer's experts.
+    pub(super) fn room(&self) -> Bytes {
+        let spaces = self
+            .spaces
+            .get()
+            .into_iter()
+            .flat_map(|spaces| spaces.iter());
+        Bytes(spaces.map(|space| space.size().0).sum())
+    }
+
     /// Expert `id`'s place in memory, when memory holds it.
     pub(super) fn space(&self, id: ExpertId) -> Option<&Space> {
         (self.spaces.get()?).get(self.homes[id.0].load(Ordering::Acquire))

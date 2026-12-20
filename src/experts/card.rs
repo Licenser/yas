@@ -208,10 +208,14 @@ impl<'a> Card<'a> {
         self.steps.learn()
     }
 
-    /// How fast its copies and its runs of experts went of late.
-    pub(super) fn lanes(&self) -> CardLanes {
-        let (passes, steps) = (&self.passes.prices, &self.steps.prices);
-        CardLanes::of(self.gpu.ordinal(), &self.link, passes, steps)
+    /// The room for experts in its slots and the `lent` memory, and how fast its copies and its runs of
+    /// them went of late.
+    pub(super) fn lanes(&self, lent: Bytes) -> CardLanes {
+        let runs = [&self.passes.prices, &self.steps.prices];
+        let kept = self.kept.iter().flatten().flatten();
+        let slots = kept.filter(|kept| kept.lasts);
+        let room = Bytes(slots.map(|kept| kept.slot.size().0).sum());
+        CardLanes::of(self.gpu.ordinal(), &self.link, runs, [room, lent])
     }
 
     /// The copies in use of the layer of row `row`.

@@ -112,6 +112,11 @@ impl Piece {
 }
 
 impl<'a> Disk<'a> {
+    /// How many experts are read at once ahead of their layer.
+    pub(super) fn at_once(&self) -> usize {
+        self.readers.current_num_threads()
+    }
+
     /// The files of `models`, each opened once, and the threads that read ahead on the CPUs of this
     /// one.
     ///

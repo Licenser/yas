@@ -324,6 +324,13 @@ pub(super) struct Loose {
 }
 
 impl Loose {
+    /// An expert of a byte that one token picked, for how often that is gone over.
+    const ONE: Self = Self {
+        id: ExpertId(0),
+        tokens: 1,
+        bytes: Bytes(1),
+    };
+
     /// The bytes the host goes over to run it: its own once to read them, and once for each token.
     pub(super) fn on_host(&self) -> Bytes {
         gone_over(self.bytes, self.tokens)
@@ -554,6 +561,15 @@ pub struct ReadAtOnce {
 pub struct CardLanes {
     /// The number CUDA gives the card.
     ordinal: Ordinal,
+    /// The bytes of its slots for experts, and of the memory lent to copies between long passes.
+    #[serde(rename = "room_bytes")]
+    room: Bytes,
+    #[serde(rename = "lent_bytes")]
+    lent: Bytes,
+    /// How many copies of experts, to it and from it, go at once.
+    copies_at_once: usize,
+    /// How many times it goes over an expert's bytes to run it for one token.
+    times_over: usize,
     /// The speed of the copies a pass waits for, which the split between them and the host goes by.
     link: Option<Speed>,
     /// Copies of experts from host memory by the bytes copied together, and back to it.
@@ -567,10 +583,19 @@ pub struct CardLanes {
 
 impl CardLanes {
     /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
-    /// `steps` priced.
-    pub(super) fn of(ordinal: Ordinal, link: &Link, passes: &Prices, steps: &Prices) -> Self {
+    /// `steps` priced, with `room` for experts and `lent` to them.
+    pub(super) fn of(
+        ordinal: Ordinal,
+        link: &Link,
+        [passes, steps]: [&Prices; 2],
+        [room, lent]: [Bytes; 2],
+    ) -> Self {
         Self {
             ordinal,
+            room,
+            lent,
+            copies_at_once: Lane::AT_ONCE,
+            times_over: Loose::ONE.on_card().0,
             link: link.rate.speed(),
             from_host: link.up.prices.speeds(),
             to_host: link.down.prices.speeds(),
@@ -581,8 +606,15 @@ impl CardLanes {
 }
 
 /// What the host was timed at of late.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostLanes {
+    /// The bytes of the places for experts in its memory.
+    #[serde(rename = "room_bytes")]
+    pub(super) room: Bytes,
+    /// How many experts are read from disk at once ahead of their layer, where some lie there.
+    pub(super) reads_at_once: usize,
+    /// How many times it goes over an expert's bytes to run it for one token.
+    pub(super) times_over: usize,
     /// Reads of an expert from disk into memory that a layer waited for alone, once timed.
     pub(super) one_from_disk: Option<Speed>,
     /// Reads of experts from disk that a layer waited for, by how many came at once.
@@ -590,6 +622,31 @@ pub struct HostLanes {
     /// Its runs of experts in passes of many tokens, and in steps, by the bytes they went over.
     pub(super) passes: Vec<Sized>,
     pub(super) steps: Vec<Sized>,
+}
+
+impl Default for HostLanes {
+    fn default() -> Self {
+        Self {
+            room: Bytes(0),
+            reads_at_once: 0,
+            times_over: Loose::ONE.on_host().0,
+            one_from_disk: None,
+            from_disk: Vec::new(),
+            passes: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+}
+
+/// The experts of the layer of row `row`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct LayerExperts {
+    pub(super) row: usize,
+    pub(super) experts: ExpertCount,
+    /// The bytes of the largest.
+    pub(super) bytes: Bytes,
+    /// How many of them each token picks.
+    pub(super) picks: ExpertCount,
 }
 
 /// How fast the ways experts go between places and the places' runs of them went of late, as yas
@@ -601,4 +658,6 @@ pub struct Lanes {
     pub(super) host: HostLanes,
     /// What layers take besides their experts in steps.
     pub(super) layers: Vec<LayerTime>,
+    /// The experts each layer picks among.
+    pub(super) experts: Vec<LayerExperts>,
 }

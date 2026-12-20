@@ -11,7 +11,7 @@ mod tests;
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Turn};
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{Costs, HostLanes, Lanes, PerToken, Prices, Told, Worth};
+use crate::experts::costs::{Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -35,6 +35,7 @@ use crate::gpu::{
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
+use crate::stats::ExpertCount;
 use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
@@ -126,6 +127,8 @@ pub struct Places<'a> {
 struct Layer<'a> {
     routed: Arc<Routed<'a>>,
     gguf: &'a Gguf,
+    /// How many of its experts each token picks.
+    used: usize,
     /// Whether memory holds each expert.
     backed: Vec<Backed>,
 }
@@ -162,6 +165,12 @@ impl Streaming {
     fn sizes(&self) -> [Bytes; 3] {
         let [first, second] = &self.ahead;
         [first, second, &self.routed].map(CopyMemory::size)
+    }
+
+    /// The bytes that hold copies between long passes.
+    fn between(&self) -> Bytes {
+        let sizes = self.sizes().iter().map(|size| size.0).sum::<usize>();
+        Bytes(sizes + self.loan.size().0)
     }
 
     /// The pieces lent from `lent` on, and the memories of long passes from `filled` on.
@@ -374,6 +383,7 @@ impl<'a> Places<'a> {
         state.layers[row] = Some(Layer {
             routed: Arc::clone(&moe.routed),
             gguf,
+            used: moe.router.used(),
             backed: vec![Backed::No; experts],
         });
     }
@@ -667,21 +677,45 @@ impl<'a> Places<'a> {
         self.state().by_row(|_, layer| layer.routed.take_picks())
     }
 
-    /// How fast the copies to each card, the reads from disk and each place's runs of experts went
-    /// of late.
+    /// The room for experts of each place as it stands, and how fast the copies to each card, the reads
+    /// from disk and each place's runs of experts went of late.
     #[must_use]
     pub fn lanes(&self) -> Lanes {
         let state = self.state();
         let disk = state.disk.as_ref();
+        let streaming = state.streaming.as_ref();
+        let lent = |c| {
+            let here = streaming.filter(|streaming| streaming.card == c);
+            here.map_or(Bytes(0), Streaming::between)
+        };
+        let layers = || state.layers.iter().enumerate();
+        let experts = layers().filter_map(|(row, layer)| {
+            let layer = layer.as_ref()?;
+            let sizes = (0..layer.routed.count()).map(|id| layer.needs(ExpertId(id)));
+            Some(LayerExperts {
+                row,
+                experts: ExpertCount(layer.routed.count()),
+                bytes: sizes.max()?,
+                picks: ExpertCount(layer.used),
+            })
+        });
+        // Every layer's experts lie in the same places.
+        let places = layers().find_map(|(_, layer)| layer.as_ref());
         Lanes {
-            cards: state.cards.iter().map(Card::lanes).collect(),
+            cards: (state.cards.iter().enumerate())
+                .map(|(c, card)| card.lanes(lent(c)))
+                .collect(),
             host: HostLanes {
+                room: places.map_or(Bytes(0), |layer| layer.routed.room()),
+                reads_at_once: disk.map_or(0, Disk::at_once),
                 one_from_disk: disk.and_then(|disk| disk.one.speed()),
                 from_disk: disk.map_or_else(Vec::new, |disk| disk.at_once.speeds()),
                 passes: state.host.speeds(),
                 steps: state.steps.speeds(),
+                ..HostLanes::default()
             },
             layers: state.besides.times(),
+            experts: experts.collect(),
         }
     }
 }

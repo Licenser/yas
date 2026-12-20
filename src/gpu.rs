@@ -783,6 +783,11 @@ pub enum Lane {
     Copies,
 }
 
+impl Lane {
+    /// How many pieces of what is queued on a lane run at once.
+    pub(crate) const AT_ONCE: usize = 1;
+}
+
 /// A point in one of a GPU's queues, which it reaches once what was queued before is done.
 #[derive(Debug)]
 pub struct Marker(Event);

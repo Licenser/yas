@@ -175,14 +175,11 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
 /// for those it runs, wherever they lie and whether the layers are captured or queued.
 #[test]
 fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
+    // Few enough that some stay in memory, though a layer's experts are smaller than the largest.
+    const FEWER: usize = EVERY - 4;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(24));
     for gpu in own_of_each_architecture() {
-        for (experts, captures) in [
-            (EVERY, true),
-            (EVERY - 1, true),
-            (EVERY - 1, false),
-            (0, true),
-        ] {
+        for (experts, captures) in [(EVERY, true), (FEWER, true), (FEWER, false), (0, true)] {
             gpu.set_captures(captures);
             let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
             // Other tests' work on the GPU may spoil the times of some passes.
@@ -204,7 +201,20 @@ fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
                 );
                 assert!(layer["milliseconds"].as_f64().unwrap() > 0.0, "{what}");
             }
-            let ran = told["cards"][0]["steps"].as_array().unwrap();
+            let card = &told["cards"][0];
+            let sizes = told["experts"].as_array().unwrap().iter();
+            let least = sizes
+                .map(|layer| layer["bytes"].as_u64().unwrap())
+                .min()
+                .unwrap();
+            let [room, lent] = ["room_bytes", "lent_bytes"].map(|of| card[of].as_u64().unwrap());
+            assert!(room >= least * experts as u64, "{what}");
+            assert_eq!(
+                (room > 0, lent > 0),
+                (experts > 0, experts < EVERY),
+                "{what}"
+            );
+            let ran = card["steps"].as_array().unwrap();
             assert!(!ran.is_empty() || experts == 0, "{what}");
         }
         gpu.set_captures(true);

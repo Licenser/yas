@@ -261,10 +261,15 @@ fn a_card_tells_its_link_and_its_runs() {
     let mut link = link(1e-9);
     link.up.prices = prices(2e-10);
     link.down.prices = prices(5e-10);
-    let card = CardLanes::of(Ordinal(2), &link, &prices(1e-10), &prices(4e-10));
+    let runs = [&prices(1e-10), &prices(4e-10)];
+    let card = CardLanes::of(Ordinal(2), &link, runs, [Bytes(70), Bytes(30)]);
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
     assert_eq!(told["ordinal"], 2);
+    assert_eq!(
+        (&told["room_bytes"], &told["lent_bytes"]),
+        (&json!(70), &json!(30))
+    );
     assert!(near(&told["link"]["bytes_per_second"], 1e9), "{told}");
     assert_eq!(told["passes"][0]["bytes"], json!(1_u64 << 40));
     assert!(near(&told["passes"][0]["bytes_per_second"], 1e10), "{told}");
@@ -275,9 +280,13 @@ fn a_card_tells_its_link_and_its_runs() {
     );
     assert!(near(&told["to_host"][0]["bytes_per_second"], 2e9), "{told}");
     let none = Prices::default();
-    let untimed = CardLanes::of(Ordinal(0), &Link::default(), &none, &none);
+    let untimed = CardLanes::of(Ordinal(0), &Link::default(), [&none; 2], [Bytes(0); 2]);
     let expected = json!({
         "ordinal": 0,
+        "room_bytes": 0,
+        "lent_bytes": 0,
+        "copies_at_once": 1,
+        "times_over": 1,
         "link": null,
         "from_host": [],
         "to_host": [],

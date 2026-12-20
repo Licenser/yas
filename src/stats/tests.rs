@@ -279,8 +279,17 @@ fn the_lanes_are_what_was_told_last() {
     board.lanes(Lanes::default());
     let expected = json!({
         "cards": [],
-        "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
+        "host": {
+            "room_bytes": 0,
+            "reads_at_once": 0,
+            "times_over": 2,
+            "one_from_disk": null,
+            "from_disk": [],
+            "passes": [],
+            "steps": [],
+        },
         "layers": [],
+        "experts": [],
     });
     assert_eq!(said(&board)["lanes"], expected);
 }

@@ -181,9 +181,27 @@ function besides(layers) {
   });
 }
 
+// A row for each place's room for experts as it stands, against the largest, and how many copies or
+// reads of experts go at once there.
+function rooms(cards, host) {
+  const places = cards.map((card) => {
+    const { room_bytes: room, lent_bytes: lent, copies_at_once: copies } = card;
+    const also = lent ? ` and ${gib(lent)} lent` : "";
+    const text = `${gib(room)}${also} GiB · copies at once: ${whole(copies)}`;
+    return [`GPU ${card.ordinal} · room for experts`, room + lent, text];
+  });
+  if (host.room_bytes) {
+    const reads = host.reads_at_once;
+    const text = notes(`${gib(host.room_bytes)} GiB`, reads && `reads at once: ${whole(reads)}`);
+    places.push(["Host · room for experts", host.room_bytes, text]);
+  }
+  const largest = Math.max(0, ...places.map(([, bytes]) => bytes));
+  return places.map(([name, bytes, text]) => row(name, bytes, largest, text));
+}
+
 // Draws how fast yas has measured the ways experts go and the places that run them, each against
-// the fastest, and how old each speed is; runs at the largest size of work timed. Hidden while
-// nothing is measured.
+// the fastest, and how old each speed is, after the room of each place; runs at the largest size of
+// work timed. Hidden while nothing is measured.
 function measured(stats) {
   const told = [];
   for (const read of stats.disk_reads) {
@@ -211,6 +229,7 @@ function measured(stats) {
   const fastest = Math.max(0, ...known.map(([, timed]) => timed.bytes_per_second));
   const rows = known.map(([name, { bytes_per_second: bytes, age_seconds: age }]) =>
     row(name, bytes, fastest, `${speed(bytes)} · ${span(age)} ago`));
+  rows.unshift(...rooms(cards, host));
   rows.push(...besides(stats.lanes?.layers ?? []));
   lanes.hidden = !rows.length;
   lanes.replaceChildren(lanesTitle, ...rows);

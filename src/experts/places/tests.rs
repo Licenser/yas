@@ -1117,17 +1117,28 @@ fn reads_are_timed_by_how_many_experts_come_at_once() {
     assert_eq!(places.state().disk.as_ref().unwrap().at_once.held(), reads);
 }
 
-/// The host tells how fast it read experts from disk and ran them once it timed both, and a host
-/// without cards tells of none.
+/// The host tells its room and the layers' experts, and how fast it read experts from disk and ran them
+/// once it timed both; a host without cards tells of none.
 #[test]
 fn the_host_tells_how_fast_it_read_and_ran_experts() {
     let files: Vec<&Gguf> = (0..2).map(|seed| layer(990 + seed)).collect();
     let (places, _) = laid_by(&files, None, half_on_disk);
     let lanes = |places: &Places| serde_json::to_value(places.lanes()).unwrap();
+    let each = places.state().layer(0).needs(ExpertId(0));
+    let experts = |row| json!({"row": row, "experts": EXPERTS, "bytes": each, "picks": 2});
     let untimed = json!({
         "cards": [],
-        "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
+        "host": {
+            "room_bytes": each.0 * EXPERTS,
+            "reads_at_once": 8,
+            "times_over": 2,
+            "one_from_disk": null,
+            "from_disk": [],
+            "passes": [],
+            "steps": [],
+        },
         "layers": [],
+        "experts": [experts(0), experts(1)],
     });
     assert_eq!(lanes(&places), untimed);
     {
