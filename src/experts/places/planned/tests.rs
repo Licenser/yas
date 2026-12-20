@@ -228,44 +228,6 @@ fn steps_without_a_card_go_by_no_plan() {
     }
 }
 
-/// Every step by a plan counts, and once the moves are done that yas tells of, their experts lie where they
-/// went.
-#[test]
-fn the_moves_that_yas_tells_of_are_made() {
-    let mut rng = StdRng::seed_from_u64(75);
-    for [gpu, _] in cards() {
-        let [(places, layers), _] = laid(&[gpu]);
-        assert!(places.planning().is_none());
-        plan(&places, &layers, &mut rng);
-        let told = || serde_json::to_value(places.planning().unwrap()).unwrap();
-        let before = told()["steps"].as_u64().unwrap();
-        let (mut moved, mut waits) = (0, 0);
-        for at in 1..=200 {
-            step(&places, &layers, &tokens(1, &mut rng));
-            let told = told();
-            assert_eq!(told["steps"], before + at);
-            let waited = told["waits"].as_array().unwrap().iter();
-            waits = waited.map(|waited| waited["steps"].as_u64().unwrap()).sum();
-            let state = places.state();
-            if !state.planned.as_ref().unwrap().ledger.executor().settled() {
-                continue;
-            }
-            for one in told["once"].as_array().unwrap() {
-                let number = |name| usize::try_from(one[name].as_u64().unwrap()).unwrap();
-                let (row, id) = (number("row"), ExpertId(number("expert")));
-                let there = if one["gpu"].is_null() {
-                    state.layer(row).routed.space(id).is_some()
-                } else {
-                    state.cards[0].holds((row, id))
-                };
-                assert_eq!(there, one["way"] == "to", "{one} after step {at}");
-                moved += 1;
-            }
-        }
-        assert!(moved > 0 && waits > 0, "{moved} moves, {waits} waits");
-    }
-}
-
 /// Steps by a plan use the copies in memory lent to experts, go on as it is taken back, and lend none.
 #[test]
 fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {

@@ -10,7 +10,7 @@ use yas_plan::heat::Heats;
 use yas_plan::live::{HOST, card_of};
 use yas_plan::machine::Machine;
 use yas_plan::model::Model;
-use yas_plan::plan::{Item, Target};
+use yas_plan::plan::{Entry, Item, Target, Transition};
 use yas_plan::planner::Hottest;
 use yas_plan::units;
 
@@ -143,6 +143,8 @@ struct Run<'m> {
     model: &'m Model,
     ledger: Ledger,
     places: Places,
+    /// Where the transitions so far put the experts.
+    told: Holdings,
     rng: StdRng,
 }
 
@@ -155,6 +157,8 @@ impl<'m> Run<'m> {
         let (transition, plan) = Hottest::new(machine, model)
             .unwrap()
             .first(&Heats::steady(model));
+        let mut told = held.clone();
+        lay(&mut told, &transition);
         let mut places = Places::vacant(machine);
         let steps = transition.moves.iter().flat_map(|entry| {
             let to = entry.steps.iter().filter_map(|action| match action.target {
@@ -175,6 +179,7 @@ impl<'m> Run<'m> {
             model,
             ledger: Ledger::new(rows, executor),
             places,
+            told,
             rng: StdRng::seed_from_u64(seed),
         }
     }
@@ -248,6 +253,7 @@ impl<'m> Run<'m> {
             let base = self.ledger.executor().base().clone();
             let planner = Hottest::new(self.machine, self.model).unwrap();
             let (transition, plan) = planner.next(&base, heats).expect("moves to other heats");
+            lay(&mut self.told, &transition);
             self.ledger.swap(transition, plan).unwrap();
             self.carry_out();
         }
@@ -259,24 +265,53 @@ impl<'m> Run<'m> {
         }
     }
 
-    /// Runs cycles until every move is made.
+    /// Runs cycles until every move is made, and checks that each expert lies where the transitions put it.
     fn settle(&mut self) {
         for _ in 0..1000 {
             if self.ledger.executor().settled() && !self.ledger.moving() {
-                return;
+                return self.lies_as_told();
             }
             self.cycle(None);
         }
         panic!("the moves never end");
     }
+
+    fn lies_as_told(&self) {
+        for (pool, _) in self.machine.pool_ids() {
+            let at = match card_of(pool) {
+                Some(card) => Some(card),
+                None if pool == HOST => None,
+                None => continue,
+            };
+            for expert in self.model.every() {
+                let owner = self.ledger.owner(expert);
+                let lies = self.places.held.contains_key(&(at, owner));
+                assert_eq!(lies, self.told.holds(pool, expert), "{expert:?} on {at:?}");
+            }
+        }
+    }
 }
 
-/// Carried out as the places do, with moves coming in any order, a ledger's orders run a layer only by a table
-/// that its card brought up to date after its experts last changed, take a copy from lent memory only while
-/// its layer is still, give no place out twice, and leave every place vacant or held once the moves are made,
-/// through the first plan and the change to the next.
+/// Has `held` hold the experts as `transition` leaves them.
+fn lay(held: &mut Holdings, transition: &Transition) {
+    for Entry { expert, steps } in &transition.moves {
+        for action in steps {
+            match action.target {
+                Target::Held { pool, place, .. } | Target::Brought { pool, place, .. } => {
+                    held.put(pool, *expert, place);
+                }
+                Target::Dropped { pool } => held.clear(pool, *expert),
+            }
+        }
+    }
+}
+
+/// Carried out as the places do, with moves coming in any order, a ledger's orders put every expert where the
+/// transitions say, run a layer only by a table that its card brought up to date after its experts last
+/// changed, take a copy from lent memory only while its layer is still, give no place out twice, and leave
+/// every place vacant or held once the moves are made, through the first plan and the change to the next.
 #[test]
-fn orders_keep_tables_up_to_date_and_places_whole() {
+fn orders_make_the_moves_and_keep_tables_up_to_date_and_places_whole() {
     for machine in [example::one_card(), example::two_cards()] {
         let mut kinds = HashSet::new();
         for seed in 0..3 {
