@@ -345,3 +345,26 @@ proptest! {
         prop_assert!((line.start - start).abs() < 1e-3, "{:?}", line);
     }
 }
+
+/// Once a load knows how fast it reads, it goes on knowing it, also as its reads grow longer.
+#[test]
+fn a_load_keeps_a_speed_as_its_reads_grow() {
+    let mut pace = Pace::new(Sizes::FIRST, 1, 1 << 30, ALIGN);
+    let (mut now, mut known) = (0.0, false);
+    for _ in 0..400 {
+        let len = pace.next().chunk;
+        // A disk that takes as long to start as to read 10 MB.
+        let read = 0.01 + 1e-9 * count(len);
+        now += read / count(pace.readers());
+        let took = Took {
+            len,
+            brought: len,
+            read,
+        };
+        pace.learn(took, now);
+        let speeds = pace.speeds();
+        assert!(!known || !speeds.is_empty());
+        known = !speeds.is_empty();
+    }
+    assert!(known && pace.chunk() > Sizes::FIRST.chunk);
+}

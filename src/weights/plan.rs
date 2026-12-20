@@ -8,7 +8,7 @@ mod stream;
 mod tests;
 
 use crate::gguf::Gguf;
-use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix};
+use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Ordinal};
 use crate::host;
 use crate::matrix::{Matrix, Region};
 use crate::progress::Phase;
@@ -17,6 +17,7 @@ use crate::weights::Weights;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use std::{io, mem};
 
 use cursor::{Piece, Sizes};
@@ -43,6 +44,15 @@ pub struct Planned(usize);
 /// The weights a [`Plan`] read, each taken once by its [`Planned`].
 pub struct Placed<'a> {
     weights: Vec<Option<Weights<'a>>>,
+    copies: Vec<CopyTime>,
+}
+
+/// What GPU `gpu` took to copy a matrix of `bytes` from memory, beside the reads of the files.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyTime {
+    pub gpu: Ordinal,
+    pub bytes: Bytes,
+    pub took: Duration,
 }
 
 /// Why the weights a plan placed cannot be read.
@@ -177,7 +187,7 @@ impl<'a> Plan<'a> {
         let copied: BTreeMap<_, _> = (pieces.iter())
             .map(|piece| (piece.from, piece.len))
             .collect();
-        Stream::new(paths, pieces, places, how, progress).run()?;
+        let timed = Stream::new(paths, pieces, places, how, progress).run()?;
         gguf.copied(Bytes(copied.values().sum()));
         let pinning = locks.or_else(|| slots.iter().find_map(Slot::on_gpu));
         let bytes = region.bytes_mut();
@@ -198,7 +208,10 @@ impl<'a> Plan<'a> {
                 }
             })
             .collect();
-        Ok(Placed { weights })
+        Ok(Placed {
+            weights,
+            copies: timed,
+        })
     }
 }
 
@@ -246,6 +259,12 @@ impl<'a> Slot<'a> {
 }
 
 impl<'a> Placed<'a> {
+    /// What some of the matrices' copies to GPUs took, one of each read at most, in their order.
+    #[must_use]
+    pub fn copies(&self) -> &[CopyTime] {
+        &self.copies
+    }
+
     /// The weights read to the place `planned` took.
     ///
     /// # Panics

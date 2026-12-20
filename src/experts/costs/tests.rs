@@ -3,7 +3,8 @@ use super::{
 };
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
-use crate::stats::{BytesPerSecond, ExpertCount};
+use crate::progress::ReadSpeed;
+use crate::stats::{BytesPerSecond, ExpertCount, Speed};
 use crate::timings::count;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -323,6 +324,33 @@ fn a_card_tells_its_link_and_its_runs() {
         "table_update": null,
     });
     assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
+}
+
+/// How fast the load read tells how fast experts are read until that is timed, for each number by itself, and
+/// those reads are asked for all the same.
+#[test]
+fn the_loads_read_speeds_hold_until_reads_of_as_many_experts_are_timed() {
+    let speed = |seconds| Speed::of(seconds, Instant::now()).unwrap();
+    let told = |reads: &AtOnce| {
+        let told = reads.speeds().into_iter();
+        let told = told.map(|read| (read.experts.0, read.speed.bytes_per_second));
+        told.collect::<Vec<_>>()
+    };
+    let per_second = |bytes| BytesPerSecond::of(1.0 / bytes).unwrap();
+    let mut reads = AtOnce::default();
+    let load = [(1, 1.0), (4, 0.25)];
+    reads.loaded(load.map(|(readers, seconds)| ReadSpeed {
+        readers,
+        speed: speed(seconds),
+    }));
+    assert_eq!(told(&reads), [(1, per_second(1.0)), (4, per_second(4.0))]);
+    assert_eq!(reads.stale(Instant::now(), 8), Some(1));
+    for _ in 0..3 {
+        reads.push(ExpertCount(1), Bytes(1), Duration::from_millis(500));
+        reads.push(ExpertCount(2), Bytes(1), Duration::from_millis(500));
+    }
+    let want = [(1, 2.0), (2, 2.0), (4, 4.0)].map(|(experts, bytes)| (experts, per_second(bytes)));
+    assert_eq!(told(&reads), want);
 }
 
 /// Reads are asked for from one expert at once to the most, each number as often as a speed needs and

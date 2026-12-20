@@ -7,10 +7,10 @@ use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::tokens::TokenId;
 use std::slice;
-use yas_plan::live::{AtOnce, Speed, Told, Took, machine_of};
+use yas_plan::live::{Told, Took, machine_of};
 
-/// After a trial a planner knows all it goes by but the disk's speed, every expert lies where the load put it, and
-/// none counts as picked.
+/// After a trial a planner knows all it goes by, every expert lies where the load put it, and none counts as
+/// picked.
 #[test]
 fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
     let gguf = tiny(LEVELS, VOCAB);
@@ -27,12 +27,7 @@ fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
         assert!(picks.iter().flatten().all(|picks| *picks == Picks(0)));
         assert!(places.steps_are_timed(), "{MOST} steps are too few");
         let told = serde_json::to_value(places.lanes()).unwrap();
-        let mut told: Told = serde_json::from_value(told).unwrap();
-        let speed = Speed {
-            bytes_per_second: 1e9,
-            age_seconds: 0.0,
-        };
-        told.host.from_disk.push(AtOnce { experts: 1, speed });
+        let told: Told = serde_json::from_value(told).unwrap();
         let sampling = Took {
             milliseconds: 0.1,
             age_seconds: 0.0,

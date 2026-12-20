@@ -10,6 +10,7 @@ use crate::experts::besides::{LayerTime, PassTime};
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
+use crate::progress::ReadSpeed;
 use crate::stats::{ExpertCount, Speed, Took};
 use crate::timings::{self, Timings, count};
 use serde::Serialize;
@@ -120,6 +121,13 @@ impl Prices {
         self.sizes.iter().filter_map(sized).collect()
     }
 
+    /// How many times of work of about `bytes` are kept.
+    #[cfg(test)]
+    pub(super) fn times(&self, bytes: Bytes) -> usize {
+        let price = self.sizes.get(&bytes.0.max(1).ilog2());
+        price.map_or(0, |price| price.latest.held())
+    }
+
     /// How many sizes were timed.
     #[cfg(test)]
     pub(super) fn sizes(&self) -> usize {
@@ -130,13 +138,23 @@ impl Prices {
 /// What reads from disk took of late, in seconds for each byte, for each doubling of how many experts
 /// they brought at once.
 #[derive(Debug, Default)]
-pub(super) struct AtOnce(BTreeMap<u32, Rate>);
+pub(super) struct AtOnce {
+    own: BTreeMap<u32, Rate>,
+    /// How fast the load read by as many readers at once, as each expert has a reader.
+    load: BTreeMap<u32, Speed>,
+}
 
 impl AtOnce {
+    /// Takes how fast the load read, which holds for as many experts until their own reads are timed.
+    pub(super) fn loaded(&mut self, speeds: impl IntoIterator<Item = ReadSpeed>) {
+        let sized = |read: ReadSpeed| Some((read.readers.checked_ilog2()?, read.speed));
+        self.load.extend(speeds.into_iter().filter_map(sized));
+    }
+
     /// Adds that reading `experts` experts of `bytes` in all took `took`.
     pub(super) fn push(&mut self, experts: ExpertCount, bytes: Bytes, took: Duration) {
         if let (Some(size), 1..) = (experts.0.checked_ilog2(), bytes.0) {
-            let rate = self.0.entry(size).or_default();
+            let rate = self.own.entry(size).or_default();
             rate.push(took.as_secs_f64() / count(bytes.0));
         }
     }
@@ -144,26 +162,29 @@ impl AtOnce {
     /// The fewest experts, of one, two, four and so on up to `most`, whose reads at once are not timed
     /// often enough or not since `since`.
     pub(super) fn stale(&self, since: Instant, most: usize) -> Option<usize> {
-        let stale = |size: &u32| (self.0.get(size)).is_none_or(|rate| rate.stale(since));
+        let stale = |size: &u32| (self.own.get(size)).is_none_or(|rate| rate.stale(since));
         Some(1 << (0..=most.checked_ilog2()?).find(stale)?)
     }
 
-    /// How fast reads went for each number that was timed as often as a rate, the fewest first.
+    /// How fast reads went for each number that was timed as often as a rate or that the load tried, the
+    /// fewest first.
     pub(super) fn speeds(&self) -> Vec<ReadAtOnce> {
-        let read = |(&size, rate): (&u32, &Rate)| {
-            Some(ReadAtOnce {
-                experts: ExpertCount(1 << size),
-                speed: rate.speed()?,
-            })
+        let own = self.own.iter();
+        let own = own.filter_map(|(&size, rate)| Some((size, rate.speed()?)));
+        let mut speeds = self.load.clone();
+        speeds.extend(own);
+        let read = |(size, speed): (u32, Speed)| ReadAtOnce {
+            experts: ExpertCount(1 << size),
+            speed,
         };
-        self.0.iter().filter_map(read).collect()
+        speeds.into_iter().map(read).collect()
     }
 
     /// How many reads are kept for each doubling.
     #[cfg(test)]
     pub(super) fn held(&self) -> BTreeMap<u32, usize> {
         let held = |(&size, rate): (&u32, &Rate)| (size, rate.held());
-        self.0.iter().map(held).collect()
+        self.own.iter().map(held).collect()
     }
 }
 

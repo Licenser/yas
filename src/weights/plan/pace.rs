@@ -5,6 +5,7 @@ mod tests;
 
 use super::cursor::Sizes;
 use crate::progress::ReadSpeed;
+use crate::stats::Speed;
 use crate::timings::{Line, Rate, SPENT, count};
 use std::collections::BTreeMap;
 
@@ -40,6 +41,8 @@ pub struct Pace {
     readers: usize,
     /// Seconds a byte took, by how many were read at once.
     speeds: BTreeMap<usize, Rate<1, 5>>,
+    /// How fast they were in the shorter reads before.
+    shorter: BTreeMap<usize, Speed>,
     round: Round,
     /// Rounds since a number of readers other than the quickest was tried.
     settled: usize,
@@ -78,6 +81,7 @@ impl Pace {
             reads: Vec::new(),
             readers,
             speeds: BTreeMap::new(),
+            shorter: BTreeMap::new(),
             round: Round::after(1),
             settled: 0,
         }
@@ -95,14 +99,20 @@ impl Pace {
         self.most
     }
 
-    /// How fast each number of readers tried at the reads' latest length read, the fewest first.
+    /// How fast each number of readers tried read, in the longest reads it made, the fewest first.
     #[must_use]
     pub fn speeds(&self) -> Vec<ReadSpeed> {
-        let speed = |(&readers, rate): (&usize, &Rate<1, 5>)| {
-            let speed = rate.speed()?;
-            Some(ReadSpeed { readers, speed })
-        };
-        self.speeds.iter().filter_map(speed).collect()
+        let speeds = self.known().into_iter();
+        let speed = |(readers, speed)| ReadSpeed { readers, speed };
+        speeds.map(speed).collect()
+    }
+
+    /// [`Pace::speeds`] by the number of readers.
+    fn known(&self) -> BTreeMap<usize, Speed> {
+        let mut known = self.shorter.clone();
+        let latest = self.speeds.iter();
+        known.extend(latest.filter_map(|(&readers, rate)| Some((readers, rate.speed()?))));
+        known
     }
 
     /// The longest of the reads to come, as far as known.
@@ -165,6 +175,7 @@ impl Pace {
         let best = self.best().map_or(self.readers, |(readers, _)| readers);
         if wanted >= longer && longer * best <= self.most {
             self.sizes.chunk = longer;
+            self.shorter = self.known();
             self.speeds.clear();
             self.set(best);
         }

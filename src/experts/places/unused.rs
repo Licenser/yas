@@ -179,15 +179,26 @@ fn time(parts: &[Part], stop: &AtomicBool) -> io::Result<Duration> {
 }
 
 impl Places<'_> {
-    /// Times the copies of an expert both ways and the update of a table on each card, as often as a speed
-    /// takes. Every expert stays where it lies.
+    /// Times the ways of an expert to and from each card, the updates of its tables and the reads from disk
+    /// that have no speed since the load began, as often as a speed takes. Every expert stays where it lies.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when a GPU cannot copy an expert.
+    /// [`GpuError::Driver`] when a GPU cannot copy an expert, [`GpuError::Disk`] when one cannot be read.
     pub fn time_links(&self) -> Result<(), GpuError> {
-        let (mut state, since) = (self.state(), Instant::now());
+        let mut state = self.state();
+        let since = state.made;
         while state.time_a_link(since)? {}
+        let mut turn = 0;
+        while state.reads.speeds().is_empty()
+            && let Some(expert) = state.in_turn(turn)
+        {
+            let parts = state.parts(expert);
+            let bytes = Bytes(parts.iter().map(|part| part.len).sum());
+            let took = time(&parts, &AtomicBool::new(false)).map_err(GpuError::Disk)?;
+            state.reads.push(ExpertCount(1), bytes, took);
+            turn += 1;
+        }
         Ok(())
     }
 }
@@ -204,8 +215,8 @@ impl State<'_> {
         Ok(false)
     }
 
-    /// Copies an expert of card `card` into memory of its own and back over itself, where one of the two
-    /// was not timed since `since`; gives whether it timed them.
+    /// Copies an expert of card `card` into memory of its own, and back over itself where that was not timed
+    /// since `since`, unless both were; gives whether it timed one.
     fn there_and_back(&mut self, card: usize, since: Instant) -> Result<bool, GpuError> {
         let card = &mut self.cards[card];
         let Some((row, id)) = card.any_for_good() else {
@@ -213,14 +224,12 @@ impl State<'_> {
         };
         let layer = self.layers[row].as_ref().expect("a layer that joined");
         let (gpu, needs, file) = (card.gpu, layer.needs(id), layer.routed.file(id));
-        let fresh = |card: &super::Card| {
-            let ways = [&card.link.up, &card.link.down];
-            ways.map(|way| !way.prices.stale(needs, since))
-        };
         // What passes left being timed is done by now.
         card.link.up.learn()?;
         card.link.down.learn()?;
-        if fresh(card) == [true; 2] {
+        let ways = [&card.link.up, &card.link.down];
+        let [up, down] = ways.map(|way| way.prices.stale(needs, since));
+        if !up && !down {
             return Ok(false);
         }
         let began = Instant::now();
@@ -228,20 +237,22 @@ impl State<'_> {
         let places = memory.matrices(file);
         let copy = card.copies(row).get(id).expect("a copy in use");
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
-        let down = card.link.down.time_after_work(gpu, needs, || {
+        let copied = card.link.down.time_after_work(gpu, needs, || {
             (matrices.iter().zip(&places)).try_for_each(|(matrix, place)| {
                 // SAFETY: the memory is this call's own, and it waits for the copies below.
                 unsafe { gpu.copy_back(matrix, place.bytes()) }
             })
         });
         gpu.mark_copies()?.wait()?;
-        down?;
-        let slot = Slot::of(matrices);
-        // SAFETY: no pass runs, and the memory stays until the copies are done below.
-        let back = || unsafe { slot.fill(gpu, &places) };
-        let up = card.link.up.time_after_work(gpu, needs, back);
-        gpu.mark_copies()?.wait()?;
-        up?;
+        copied?;
+        if up {
+            let slot = Slot::of(matrices);
+            // SAFETY: no pass runs, and the memory stays until the copies are done below.
+            let back = || unsafe { slot.fill(gpu, &places) };
+            let copied = card.link.up.time_after_work(gpu, needs, back);
+            gpu.mark_copies()?.wait()?;
+            copied?;
+        }
         card.link.up.learn()?;
         card.link.down.learn()?;
         let ways = [&card.link.up, &card.link.down];

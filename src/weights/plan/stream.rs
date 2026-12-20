@@ -5,10 +5,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::ReadError;
 use super::cursor::{Chunk, Cursor, Piece, Sizes};
 use super::pace::{Pace, Took};
-use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Pinned};
+use super::{CopyTime, ReadError};
+use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Lane, Ordinal, Pinned, TimedWork};
 use crate::host;
 use crate::progress::LoadProgress;
 use crate::threads::crew;
@@ -64,6 +64,8 @@ pub struct Stream<'s> {
     state: Mutex<State<'s>>,
     /// Told when a thread without a read may find one, or find that none is left.
     changed: Condvar,
+    /// Held while a copy to a GPU is queued, so that no other comes into the time of one that is timed.
+    queueing: Mutex<()>,
 }
 
 /// What the threads share.
@@ -79,6 +81,8 @@ struct State<'s> {
     /// Buffers without a read, and the bytes of all there are.
     idle: Vec<Buffer>,
     held: usize,
+    /// What the copies to GPUs that were timed took.
+    copies: Vec<CopyTime>,
     failed: Option<ReadError>,
 }
 
@@ -121,24 +125,27 @@ impl<'s> Stream<'s> {
                 free: 1,
                 idle: Vec::new(),
                 held: 0,
+                copies: Vec::new(),
                 failed: None,
             }),
             changed: Condvar::new(),
+            queueing: Mutex::new(()),
         }
     }
 
-    /// Reads every piece to its place, and tells the progress how fast each number of readers read.
+    /// Reads every piece to its place, and tells the progress how fast each number of readers read; gives
+    /// what the copies to GPUs that were timed took.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when a file cannot be read or a GPU cannot take its bytes.
-    pub fn run(self) -> Result<(), ReadError> {
+    pub fn run(self) -> Result<Vec<CopyTime>, ReadError> {
         thread::scope(|scope| self.read(scope));
         let progress = self.progress;
         let state = self.state.into_inner();
         let state = state.unwrap_or_else(PoisonError::into_inner);
         progress.read_at(state.pace.speeds());
-        state.failed.map_or(Ok(()), Err)
+        state.failed.map_or(Ok(state.copies), Err)
     }
 
     /// A thread's part: one read after another to its places, until none is left or one fails.
@@ -257,7 +264,8 @@ impl<'s> Stream<'s> {
                     in_memory += part.len;
                 }
                 Place::Gpu(gpu, copy) => {
-                    if let Err(error) = copying.queue(gpu, copy, bytes, part.at) {
+                    let queued = copying.queue(gpu, copy, bytes, part.at, &self.queueing);
+                    if let Err(error) = queued {
                         return Some(Err(ReadError::Gpu(error)));
                     }
                     on_gpus += part.len;
@@ -267,10 +275,12 @@ impl<'s> Stream<'s> {
         crew().copy(copies);
         self.progress.in_memory(Bytes(in_memory));
         let done = copying.finish().map_err(ReadError::Gpu);
-        if done.is_ok() {
+        Some(done.map(|copies| {
             self.progress.on_gpus(Bytes(on_gpus));
-        }
-        Some(done)
+            if !copies.is_empty() {
+                self.state().copies.extend(copies);
+            }
+        }))
     }
 }
 
@@ -367,29 +377,52 @@ impl Memory {
 #[derive(Default)]
 struct Copying<'b> {
     gpus: Vec<&'b Gpu>,
+    /// The first copy of a whole matrix to each of them.
+    timed: Vec<Timed>,
     bytes: PhantomData<&'b [u8]>,
 }
 
+/// A copy of a matrix of `bytes` to GPU `gpu` that is timed there.
+struct Timed {
+    gpu: Ordinal,
+    bytes: Bytes,
+    work: TimedWork,
+}
+
 impl<'b> Copying<'b> {
-    /// Queues a copy of `bytes` into `copy`, from its byte `at` on.
+    /// Queues a copy of `bytes` into `copy`, from its byte `at` on, while it holds `queueing`.
     fn queue(
         &mut self,
         gpu: &'b Gpu,
         copy: &Mutex<GpuMatrix>,
         bytes: &'b [u8],
         at: usize,
+        queueing: &Mutex<()>,
     ) -> Result<(), GpuError> {
         if !self.gpus.iter().any(|known| ptr::eq(*known, gpu)) {
             self.gpus.push(gpu);
         }
         let mut copy = copy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (ordinal, whole) = (gpu.ordinal(), bytes.len() == copy.bytes().len());
+        let timed = whole && self.timed.iter().all(|timed| timed.gpu != ordinal);
+        let _alone = queueing.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the bytes stay as they are while this borrows them, and it drops only once the
         // GPU is past their copies.
-        unsafe { gpu.copy_part(bytes, &mut copy, at) }
+        let mut queue = || unsafe { gpu.copy_part(bytes, &mut copy, at) };
+        if !timed {
+            return queue();
+        }
+        let ((), work) = gpu.time(Lane::Work, queue)?;
+        self.timed.push(Timed {
+            gpu: ordinal,
+            bytes: Bytes(bytes.len()),
+            work,
+        });
+        Ok(())
     }
 
-    /// Waits for the copies, and for nothing that others queue meanwhile.
-    fn finish(mut self) -> Result<(), GpuError> {
+    /// Waits for the copies, and for nothing that others queue meanwhile; gives what those timed took.
+    fn finish(mut self) -> Result<Vec<CopyTime>, GpuError> {
         let marks = (self.gpus.iter())
             .map(|gpu| gpu.mark())
             .collect::<Result<Vec<_>, _>>()?;
@@ -397,7 +430,14 @@ impl<'b> Copying<'b> {
             mark.wait()?;
         }
         self.gpus.clear();
-        Ok(())
+        let took = |Timed { gpu, bytes, work }: Timed| {
+            let took = work.took().transpose()?;
+            Some(took.map(|took| CopyTime { gpu, bytes, took }))
+        };
+        mem::take(&mut self.timed)
+            .into_iter()
+            .filter_map(took)
+            .collect()
     }
 }
 

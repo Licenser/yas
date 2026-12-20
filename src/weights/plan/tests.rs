@@ -1,5 +1,5 @@
 use super::cursor::Sizes;
-use super::{Plan, ReadError, Readers, buffers, fits};
+use super::{CopyTime, Plan, ReadError, Readers, buffers, fits};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, architecture, cuda_in_turn, gpu_of, in_turn};
@@ -83,6 +83,14 @@ fn read_to_their_places(gpu: &'static Gpu, sizes: Sizes, readers: Readers) {
         })
         .collect();
     let mut placed = plan.read_with(sizes, readers).unwrap();
+    if sizes == Sizes::FIRST {
+        // Reads as long as these bring whole matrices, whose copies to the GPU are timed.
+        let on_gpu = [1, 3].map(|i| Bytes(matrices[i].bytes().len()));
+        let timed = |copy: &CopyTime| {
+            copy.gpu == gpu.ordinal() && on_gpu.contains(&copy.bytes) && !copy.took.is_zero()
+        };
+        assert!(!placed.copies().is_empty() && placed.copies().iter().all(timed));
+    }
     for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
         let weights = placed.take(planned[i]);
         let (cols, rows) = (m.cols(), m.rows());

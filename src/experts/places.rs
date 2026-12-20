@@ -48,12 +48,12 @@ use crate::stats::ExpertCount;
 use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
-use crate::weights::plan::{Placed, Plan, Planned, ReadError};
+use crate::weights::plan::{CopyTime, Placed, Plan, Planned, ReadError};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{iter, mem, ptr};
 
 /// What the experts' places start from.
@@ -292,6 +292,8 @@ struct State<'a> {
     ram: Option<Bytes>,
     /// What reads of experts from disk take by themselves, by how many come at once.
     reads: AtOnce,
+    /// When the places were made, before a load timed anything.
+    made: Instant,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -365,6 +367,7 @@ impl<'a> Places<'a> {
                 worth: Worth::default(),
                 ram: settings.ram,
                 reads: AtOnce::default(),
+                made: Instant::now(),
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -566,9 +569,12 @@ impl<'a> Places<'a> {
     /// As [`Plan::read`], and [`ReadError::File`] when the files of experts left there do not open.
     pub fn settle(&self, placing: Placing<'a>, placed: &mut Placed<'a>) -> Result<(), ReadError> {
         let mut state = self.state();
+        state.loaded(placed.copies());
         let mut homes = state.seat(placing.seated, placed);
         for (plan, seated) in placing.before {
-            homes.extend(state.seat(seated, &mut plan.read()?));
+            let mut placed = plan.read()?;
+            state.loaded(placed.copies());
+            homes.extend(state.seat(seated, &mut placed));
         }
         state.house(homes);
         let held = state.cards.iter().map(|card| {
@@ -896,6 +902,21 @@ impl<'a> State<'a> {
             })
         };
         !lends && self.cards.get(c).is_none_or(runs_all)
+    }
+
+    /// Learns from the load how fast its files were read and the matrices' `copies` to the cards went: three
+    /// like one of those bring an expert.
+    fn loaded(&mut self, copies: &[CopyTime]) {
+        for CopyTime { gpu, bytes, took } in copies {
+            let cards = self.cards.iter_mut();
+            for card in cards.filter(|card| card.gpu.ordinal() == *gpu) {
+                card.link.up.prices.push(Bytes(3 * bytes.0), 3 * *took);
+            }
+        }
+        let files = self.layers.iter().flatten().map(|layer| layer.gguf);
+        for file in files {
+            self.reads.loaded(file.progress().reads());
+        }
     }
 
     /// Whether memory holds `expert`.

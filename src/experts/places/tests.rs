@@ -1498,6 +1498,25 @@ fn a_failed_read_fails_its_pass_alone() {
     assert_eq!(got, run(&memory, 0, &expected[0], &x));
 }
 
+/// A load tells how fast experts are copied to the card that it brought some to, as three of its matrices.
+#[test]
+fn a_load_times_the_copies_of_experts_to_the_cards() {
+    let file = layer(62);
+    for [gpu, _] in cards() {
+        let moe = layer_in(file, 2, 0.0);
+        let matrix = moe.routed.sizes(ExpertId(0)).map(|size| size.0);
+        let settings = Settings {
+            card: room(file, 3),
+            ..Settings::default()
+        };
+        let laid = Laid::placed(file, moe, [gpu], settings, 1);
+        let state = laid.places.state();
+        let up = &state.cards[0].link.up.prices;
+        let bytes = matrix.map(|bytes| Bytes(3 * bytes));
+        assert!(bytes.into_iter().any(|bytes| up.times(bytes) > 0));
+    }
+}
+
 /// Steps on trial leave every expert where it is and as hot as it was; those of answers do not.
 #[test]
 fn steps_on_trial_move_no_expert_and_heat_none() {
