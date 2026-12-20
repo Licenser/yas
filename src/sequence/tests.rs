@@ -392,6 +392,39 @@ proptest! {
     }
 }
 
+proptest! {
+    /// The room a pass counts on holds it and a step after it, whose rows take no more than it says;
+    /// a sequence that stays as it is for both keeps its room and takes nothing.
+    #[test]
+    fn a_pass_and_a_step_after_it_grow_no_further_than_counted(
+        held in 1_usize..1500,
+        pass in 1_usize..700,
+        step in 0..=STEP,
+    ) {
+        let mut sequence = Sequence::new(Toy::new(), TokenCount(MOST.try_into().unwrap()));
+        let tokens: Vec<TokenId> = (0..).map(TokenId).take(held).collect();
+        read(&mut sequence, None, &[], &tokens, false);
+        let (room, end) = (sequence.room(), Position::after(held + pass));
+        let (counted, stays) = (sequence.room_to(end), sequence.stays(pass));
+        let takes = sequence.takes(end, Bytes(0), false).0;
+        prop_assert_eq!(stays, (counted == room).then_some(room));
+        let rows = |sequence: &Sequence<Toy>| {
+            let toy = sequence.parts();
+            size_of_val(toy.each.on_host()) + size_of_val(toy.groups.on_host())
+        };
+        let mut grown = 0;
+        let after = (held + pass + step).min(MOST.max(held + pass));
+        for end in [held + pass, after] {
+            let from = rows(&sequence);
+            sequence.make_room(None, Position::after(end)).unwrap();
+            grown += if rows(&sequence) > from { rows(&sequence) } else { 0 };
+        }
+        prop_assert!(sequence.room() <= counted);
+        prop_assert!(grown <= takes, "{grown} bytes of {takes}");
+        prop_assert!(stays.is_none() || takes == 0);
+    }
+}
+
 /// A copy made after another takes the rows that the first holds as they are there, up to where the
 /// sequence went back since, and copies the others.
 #[test]

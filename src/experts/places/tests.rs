@@ -6,7 +6,7 @@ use crate::experts::fixture::{
     wait_for_copies,
 };
 use crate::experts::heat::{Heat, Weight};
-use crate::experts::limits::LENT_AHEAD;
+use crate::experts::limits::LENT_PIECE;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
@@ -206,7 +206,7 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
 /// `unused` bytes of it, and ends it.
 fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {
     let lending = Lending {
-        holds: 0,
+        room: None,
         unused: &mut |_| Ok(unused),
     };
     let held = laid.places.pass(Some(gpu), 0..1, tokens, Some(lending));
@@ -318,7 +318,7 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
             pass_beside(&laid, cards[0], LONG, two);
             assert_eq!(&there(&laid), stay, "the hottest stay");
             let lending = Lending {
-                holds: 0,
+                room: None,
                 unused: &mut |_| Ok(two),
             };
             let gpu = cards[0];
@@ -332,38 +332,41 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
     }
 }
 
-/// What a pass leaves unused counts the memory lent already, so a conversation that outgrows what it
-/// was lent beside has the experts give back the difference and no more.
+/// The loan is counted anew once the conversation's room changes, and no sooner: as it grows the
+/// experts give back the difference alone, and after it they borrow what it left.
 #[test]
-fn a_conversation_that_grows_takes_back_the_difference() {
+fn the_loan_follows_the_room_of_the_conversation() {
     let file = layer(61);
     let two = Bytes(2 * span(file).0);
     for [gpu, _] in cards() {
         let laid = loaded(file, [gpu], 2, None);
-        for unused in [two, Bytes(2 * two.0)] {
-            lend(&laid, gpu, unused);
-            pass_beside(&laid, gpu, LONG, unused);
-        }
-        let lent = Cell::new(None);
-        let grows = |holds: usize, unused: Bytes| {
+        lend(&laid, gpu, two);
+        pass_beside(&laid, gpu, LONG, two);
+        let pass = |tokens: usize, room: Option<usize>, unused: usize| {
+            let mut asked = None;
             let lending = Lending {
-                holds,
+                room,
                 unused: &mut |beside: Beside| {
-                    lent.set(Some(beside.lent));
-                    Ok(unused)
+                    asked = Some(beside.lent.0 / two.0);
+                    Ok(Bytes(unused))
                 },
             };
-            let held = laid.places.pass(Some(gpu), 0..1, 40, Some(lending));
+            let held = laid.places.pass(Some(gpu), 0..1, tokens, Some(lending));
             held.unwrap().end().unwrap();
-            (lent.take(), on_first(&laid))
+            (asked, on_first(&laid))
         };
-        assert_eq!(grows(LENT_AHEAD, two), (Some(Bytes(2 * two.0)), 4));
+        assert_eq!(pass(2, Some(1000), 2 * two.0), (Some(1), EXPERTS));
+        assert_eq!(pass(2, Some(1000), 0), (None, EXPERTS), "the same room");
+        assert_eq!(pass(40, Some(1000), 0), (None, EXPERTS), "the same room");
+        assert_eq!(pass(2, None, two.0), (Some(2), EXPERTS - 2), "it grows");
+        let more = two.0 + LENT_PIECE.0;
         assert_eq!(
-            grows(LENT_AHEAD, Bytes(0)),
-            (None, 4),
-            "room beside the loan"
+            pass(2, Some(2000), more),
+            (Some(1), EXPERTS),
+            "it has grown"
         );
-        assert_eq!(grows(1 << 30, Bytes(0)), (Some(two), 2));
+        assert_eq!(pass(2, Some(2000), 0), (None, EXPERTS), "the same room");
+        assert_eq!(pass(40, Some(3000), 0).0, Some(2), "another conversation");
     }
 }
 

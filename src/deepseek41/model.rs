@@ -669,7 +669,7 @@ impl<'a> Model<'a> {
         }
         let lengths = self.lengths().expect("the GPU's lengths");
         let lending = Lending {
-            holds: sequence.next().0 as usize,
+            room: sequence.stays(tokens.len()),
             unused: &mut |beside| lengths.free_beside(gpu, sequence, beside),
         };
         let held = (self.places).pass(Some(gpu), self.rows(), tokens.len(), Some(lending))?;

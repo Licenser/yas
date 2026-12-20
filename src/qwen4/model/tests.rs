@@ -319,6 +319,24 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
     }
 }
 
+/// A conversation that outgrows its room beside experts in memory lent to them gets the logits it gets
+/// with all of them on the GPU for good, and they stay there.
+#[test]
+fn a_conversation_grows_beside_the_loan() {
+    let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(1050));
+    let chunks = [&[1, 1019][..], &[8; 3], &[1; 6]].concat();
+    for gpu in own_of_each_architecture() {
+        let gpus = std::slice::from_ref(&gpu);
+        let want = each(&among(&gguf, gpus, false, EVERY, 0), &tokens, &chunks);
+        let model = among(&gguf, gpus, false, 0, 0);
+        let mut sequence = model.sequence();
+        let got = read(&model, &mut sequence, &tokens, &chunks);
+        assert!(sequence.room() > model.sequence().room_to(position(1)));
+        assert_close(&got, &want, HALVES, "growing");
+        assert_eq!(counts(&model, 1)[0], EVERY);
+    }
+}
+
 /// A pass in which a read gave up waiting gives that error in place of logits, and a new sequence
 /// the logits from before it.
 #[test]

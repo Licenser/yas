@@ -1,7 +1,7 @@
 use super::{Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
 use crate::deepseek41::config::{ARCHITECTURE, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
-use crate::experts::limits::{LENT_AHEAD, PREFETCH_TOKENS};
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
@@ -760,6 +760,14 @@ fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settin
     model
 }
 
+/// Leaves `model` the room that a pass of `tokens` takes with its sequence, so that it lends nothing
+/// beside one.
+fn leave_room(model: &mut Model, tokens: usize) {
+    let held = model.sequence().room_to(Position::after(tokens));
+    let unused = model.lengths().unwrap().unused(tokens, held);
+    model.on_gpu.as_mut().unwrap().room.0 -= unused.0 + SLACK.0;
+}
+
 /// How many experts lie in each of `places` places.
 fn counts(model: &Model, places: usize) -> Vec<usize> {
     let lie = model.places().places();
@@ -827,8 +835,8 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
 }
 
 /// Between long passes, the memory they copy experts into and the room left unused hold copies of
-/// experts off the GPU; a long pass after them leaves those in the room it does not need, copies the
-/// others again, and gives the logits it gave before, but for the order of its sums.
+/// experts off the GPU; a pass after them that needs all the room takes it back and gives the logits
+/// it gave before, but for the order of its sums: it copies ahead what the short passes picked most.
 #[test]
 fn the_room_of_long_passes_holds_copies_between_them() {
     for gpu in own_of_each_architecture() {
@@ -840,13 +848,11 @@ fn the_room_of_long_passes_holds_copies_between_them() {
         };
         let gpus = std::slice::from_ref(&gpu);
         let mut model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
-        let half = expert_bytes(&model.config) * every / 2;
-        let unused = model.lengths().unwrap().unused(1, LENT_AHEAD).0;
-        model.on_gpu.as_mut().unwrap().room.0 -= unused - half + SLACK.0;
+        leave_room(&mut model, 2 * PREFETCH_TOKENS);
         let reference = Reference::open("model.gguf");
         let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
         let long: Vec<TokenId> = (tokens.iter().copied().cycle())
-            .take(PREFETCH_TOKENS)
+            .take(2 * PREFETCH_TOKENS)
             .collect();
         let before = logits(&model, &long, &[long.len()]);
         assert_eq!(counts(&model, 2), [0, every]);
@@ -855,10 +861,10 @@ fn the_room_of_long_passes_holds_copies_between_them() {
             let got = logits(&model, &tokens, &chunks);
             assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
         }
-        assert!(counts(&model, 2)[0] > every / 2, "copies in both");
+        assert_eq!(counts(&model, 2), [every, 0]);
         let after = logits(&model, &long, &[long.len()]);
         assert_close(&after, &before, 4e-6, "a long pass after short ones");
-        assert_eq!(counts(&model, 2), [every / 2; 2]);
+        assert_eq!(counts(&model, 2), [0, every]);
     }
 }
 
@@ -890,7 +896,9 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
                 most: None,
                 bonus: None,
             };
-            let model = among(&tiny, &gpus[..count], PREFETCH_TOKENS, settings);
+            let mut model = among(&tiny, &gpus[..count], PREFETCH_TOKENS, settings);
+            // Without memory lent, where every expert would lie, each must take a place of its own.
+            leave_room(&mut model, 1);
             // The first pass fills the memory of long passes.
             logits(&model, &tokens[..4], &[4]);
             let (first, held) = (model.places().places(), counts(&model, count));

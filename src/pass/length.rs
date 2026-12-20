@@ -131,7 +131,7 @@ where
     }
 
     /// What the sequences on `gpu` leave of the room for experts, `beside` a pass of `sequence` and
-    /// what it grows to.
+    /// what it grows by for that and the step after it.
     ///
     /// # Errors
     ///
@@ -140,12 +140,12 @@ where
         &self,
         gpu: &Gpu,
         sequence: &mut Sequence<S>,
-        Beside { pass, held, lent }: Beside,
+        Beside { pass, lent }: Beside,
     ) -> Result<Bytes, GpuError> {
-        let reads = sequence.next()..Position::after(held);
-        let needs = sequence.needs(&reads, self.pass_bytes(counted(pass)), true);
-        let free = Bytes((gpu.available()?.0 + lent.0).saturating_sub(needs.0));
-        Ok(free.min(self.unused(pass, held)))
+        let end = Position::after(sequence.next().0 as usize + pass);
+        let takes = sequence.takes(end, self.pass_bytes(counted(pass)), false);
+        let free = Bytes((gpu.available()?.0 + lent.0).saturating_sub(takes.0));
+        Ok(free.min(self.unused(pass, sequence.room_to(end))))
     }
 
     /// The memory `gpu` lacks for `sequence` to read the positions `reads`, its next pass one of

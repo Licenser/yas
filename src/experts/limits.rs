@@ -36,7 +36,7 @@ pub(crate) const READY: usize = MOST_ARRIVING;
 /// Passes of a few tokens over which the weight of an expert's picks halves.
 pub(crate) const HALVED_OVER: f64 = 32.0;
 
-/// Tokens a sequence may add before its keys take the memory lent to kept copies back.
+/// Tokens of the conversation that the experts' places count on a loan beside.
 pub(crate) const LENT_AHEAD: usize = 8192;
 
 /// The most memory lent to kept copies that goes back at once, but for an expert larger than that.

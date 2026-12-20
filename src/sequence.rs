@@ -1043,6 +1043,31 @@ impl<P: Parts> Sequence<P> {
         self.room
     }
 
+    /// The positions its rows have room for once it reads those before `end` and a step after them.
+    #[must_use]
+    pub fn room_to(&self, end: Position) -> usize {
+        let to = self.reach(end);
+        if to > self.room {
+            room_for(to, self.most)
+        } else {
+            self.room
+        }
+    }
+
+    /// The positions that reading those before `end` and a step after them takes.
+    fn reach(&self, end: Position) -> usize {
+        let end = end.0 as usize;
+        (end + STEP).min(self.most.max(end))
+    }
+
+    /// The positions its rows have room for, unless a pass of `tokens` or the step after it has them
+    /// grow.
+    #[must_use]
+    pub fn stays(&self, tokens: usize) -> Option<usize> {
+        let end = Position::after(self.next + tokens);
+        Some(self.room).filter(|&room| room == self.room_to(end))
+    }
+
     /// The bytes it takes, its marks' among them.
     #[must_use]
     pub fn bytes(&self) -> Bytes {
@@ -1064,17 +1089,22 @@ impl<P: Parts> Sequence<P> {
     /// after them, where a pass, its states and its marks take `pass`; with more than one pass its
     /// rows may grow `again`. A step that it has room for runs in what the passes before left.
     pub fn needs(&mut self, reads: &Range<Position>, pass: Bytes, again: bool) -> Bytes {
-        let [start, end] = [reads.start, reads.end].map(|at| at.0 as usize);
-        let to = (end + STEP).min(self.most);
-        let grows = to > self.room;
-        if !grows && end - start <= STEP {
+        let tokens = (reads.end.0 - reads.start.0) as usize;
+        if tokens <= STEP && self.room_to(reads.end) == self.room {
             return Bytes(0);
         }
+        self.takes(reads.end, pass, again)
+    }
+
+    /// The memory it takes beyond what it holds, to read the positions before `end` and a step's drafts
+    /// after them, where a pass, its states and its marks take `pass`; with more than one pass its rows
+    /// may grow `again`.
+    pub fn takes(&mut self, end: Position, pass: Bytes, again: bool) -> Bytes {
+        let room = self.room_to(end);
+        let grows = room > self.room;
+        let to = self.reach(end);
         // Rows lie beside those they grow from.
-        let rooms = [
-            grows.then(|| room_for(to, self.most)),
-            (grows && again).then_some(to),
-        ];
+        let rooms = [grows.then_some(room), (grows && again).then_some(to)];
         let rows: usize = (rooms.into_iter().flatten())
             .map(|room| self.grown(room))
             .sum();

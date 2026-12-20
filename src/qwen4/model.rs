@@ -745,7 +745,7 @@ impl<'a> Model<'a> {
     ) -> Result<Held<'_, 'a>, GpuError> {
         let lengths = self.lengths();
         let lending = Lending {
-            holds: sequence.next().0 as usize,
+            room: sequence.stays(tokens),
             unused: &mut |beside| lengths.free_beside(self.gpu, sequence, beside),
         };
         let mut held = (self.places).pass(Some(self.gpu), rows.clone(), tokens, Some(lending))?;
