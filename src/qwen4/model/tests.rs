@@ -2,6 +2,7 @@ use super::{FEW, FIRST_IDS, Model, Sequence};
 use crate::drafting::{Drafting, Verify};
 use crate::experts::PlaceId;
 use crate::experts::limits::PREFETCH_TOKENS;
+use crate::experts::places::unused::Unused;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
@@ -20,6 +21,7 @@ use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
 use serde_json::{Value, json};
 use std::sync::Mutex;
+use std::time::Duration;
 use std::{iter, slice};
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
@@ -167,6 +169,45 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
                     "{on:?} {experts} {chunks:?}"
                 );
             }
+        }
+    }
+}
+
+/// Steps that go by a plan, their layers captured where none of their experts moves, give the logits of steps
+/// with every expert on the card but for rounding, which tips a near tie among experts now and then.
+#[test]
+fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
+    const STEPS: usize = 200;
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(STEPS));
+    for gpu in own_of_each_architecture() {
+        let one = slice::from_ref(&gpu);
+        let whole = among(&gguf, one, false, EVERY, 0);
+        // Few experts on the card, or as many as let a layer start whole there.
+        for experts in [4, 8] {
+            let mut part = among(&gguf, one, false, experts, 6);
+            // Without memory lent, where every expert would lie.
+            leave_room(&mut part, 1, STEPS);
+            let mut unused = Unused::default();
+            while unused.slice(part.places()).unwrap() {}
+            part.places().answers_singly(true);
+            let mut sequences = [&part, &whole].map(Model::sequence);
+            let (mut off, mut planned) = (Vec::new(), 0);
+            for token in tokens.chunks(1) {
+                let [by_plan, with_all] = &mut sequences;
+                let got = part.forward_each(token, by_plan).unwrap().remove(0);
+                let want = whole.forward_each(token, with_all).unwrap().remove(0);
+                part.places().sampled(Duration::from_micros(50));
+                planned += usize::from(part.places().by_plan());
+                let length = |values: &mut dyn Iterator<Item = f32>| {
+                    values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
+                };
+                let apart = length(&mut got.iter().zip(&want).map(|(got, want)| got - want));
+                off.push(apart / length(&mut want.iter().copied()));
+            }
+            off.sort_by(f64::total_cmp);
+            let what = format!("{:?}, {experts} on the card", gpu.architecture());
+            assert!(planned > STEPS / 2, "{what}: {planned} steps by a plan");
+            assert!(off[STEPS / 2] < 0.03, "{what}: off by {}", off[STEPS / 2]);
         }
     }
 }

@@ -22,6 +22,11 @@ impl<'a> Places<'a> {
         })
     }
 
+    /// Whether steps go by a plan.
+    pub(crate) fn by_plan(&self) -> bool {
+        self.state().planned.is_some()
+    }
+
     /// The experts that lie on disk alone.
     pub(crate) fn on_disk(&self) -> Vec<Owner> {
         let state = self.state();

@@ -31,6 +31,18 @@ pub(super) struct Place {
     lasts: bool,
 }
 
+impl Place {
+    /// The bytes of its slot.
+    pub(super) fn size(&self) -> Bytes {
+        self.slot.size()
+    }
+
+    /// Whether it is the card's for good.
+    pub(super) fn lasts(&self) -> bool {
+        self.lasts
+    }
+}
+
 /// A copy of an expert on a card.
 #[derive(Debug)]
 struct Kept {
@@ -466,16 +478,21 @@ impl<'a> Card<'a> {
                 waiting.push(arriving);
                 continue;
             }
-            for ((row, id), copy) in arriving.copies {
-                let kept = self.kept[row][id.0].as_mut();
-                kept.expect("a copy on its way").arriving = false;
-                self.layers[row].put(id, copy);
-                self.tables[row].let_go(id);
-                arrived.push((row, id));
+            for (expert, copy) in arriving.copies {
+                self.land(expert, copy);
+                arrived.push(expert);
             }
         }
         self.arriving = waiting;
         Ok(arrived)
+    }
+
+    /// Puts `copy` of `expert`, which is done, in use.
+    pub(super) fn land(&mut self, (row, id): Owner, copy: Expert<'a>) {
+        let kept = self.kept[row][id.0].as_mut();
+        kept.expect("a copy on its way").arriving = false;
+        self.layers[row].put(id, copy);
+        self.tables[row].let_go(id);
     }
 
     /// How many copies are on their way.

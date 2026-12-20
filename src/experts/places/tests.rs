@@ -63,12 +63,17 @@ pub(super) fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
 
 /// Asserts that `got` is `want` but for the rounding of tokens to int8, 3% of its norm.
 fn assert_near(got: &[f32], want: &[f32], what: &str) {
+    assert_within(0.03, got, want, what);
+}
+
+/// Asserts that `got` is off `want` by at most `most` of its norm.
+pub(super) fn assert_within(most: f64, got: &[f32], want: &[f32], what: &str) {
     let norm = |values: &mut dyn Iterator<Item = f32>| {
         values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
     };
     let off = norm(&mut got.iter().zip(want).map(|(g, w)| g - w));
     let off = off / norm(&mut want.iter().copied());
-    assert!(off <= 0.03, "{what}: off by {off}");
+    assert!(off <= most, "{what}: off by {off}");
 }
 
 /// The layer of `file` as a model loads it on the first of `cards`, with at most `experts` experts on
@@ -988,14 +993,25 @@ fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
     }
 }
 
-/// The layers of as many networks as memory needs to read one's experts from disk, on `gpu`, or on the
-/// host without one, each expert where `seat` says.
+/// The layers of as many networks as memory needs to read one's experts from disk, on the first of
+/// `cards`, or on the host without one, each expert where `seat` says.
 pub(super) fn laid_by(
     files: &[&'static Gguf],
-    gpu: Option<&'static Gpu>,
+    cards: impl IntoIterator<Item = &'static Gpu>,
     seat: impl Fn(Owner) -> Seat,
 ) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
-    let places = Places::new(gpu, Settings::default()).unwrap();
+    laid_in(files, cards, Settings::default(), seat)
+}
+
+/// As [`laid_by`], with `settings`.
+pub(super) fn laid_in(
+    files: &[&'static Gguf],
+    cards: impl IntoIterator<Item = &'static Gpu>,
+    settings: Settings,
+    seat: impl Fn(Owner) -> Seat,
+) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
+    let places = Places::new(cards, settings).unwrap();
+    let gpu = places.first();
     let join = |(row, file): (usize, &&'static Gguf)| {
         let mut layer = layer_in(file, 2, 0.0);
         places.join(file, row, &mut layer);

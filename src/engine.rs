@@ -1093,6 +1093,7 @@ fn answer<'d, 'a>(
         }
     };
     rest(conversation);
+    (model.places()).answers_singly(conversation.drafts.is_none());
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {

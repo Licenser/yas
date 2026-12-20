@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use std::{fs, io};
+use std::{fs, io, mem};
 
 /// Bytes a thread of the crew copies at a time.
 const COPIED: usize = 2 << 20;
@@ -110,6 +110,8 @@ impl Told {
 struct Engine {
     cpu: Option<Cpu>,
     crew: Crew,
+    /// The crew's CPUs.
+    others: Vec<Cpu>,
 }
 
 impl Engine {
@@ -117,6 +119,7 @@ impl Engine {
         Self {
             cpu: Some(cpus.engine),
             crew: Crew::new(&cpus.crew),
+            others: cpus.crew.clone(),
         }
     }
 }
@@ -132,6 +135,7 @@ fn engine() -> &'static Engine {
             Engine {
                 cpu: None,
                 crew: Crew::new(&[]),
+                others: Vec::new(),
             }
         }
     })
@@ -161,6 +165,27 @@ pub fn start() -> Result<(), ThreadsError> {
 pub fn keep_engine_core() {
     if let Some(cpu) = engine().cpu {
         pin(cpu);
+    }
+}
+
+/// Has the calling thread run on the crew's cores, where there are any, so that the engine thread, which
+/// may have started it, goes on beside it.
+pub fn leave_engine_core() {
+    let others = &engine().others;
+    if others.is_empty() {
+        return;
+    }
+    // SAFETY: a set of no CPUs is all zeros, and the call only reads it.
+    let left = unsafe {
+        let mut set: libc::cpu_set_t = mem::zeroed();
+        for cpu in others {
+            libc::CPU_SET(cpu.0, &mut set);
+        }
+        libc::sched_setaffinity(0, size_of_val(&set), &raw const set)
+    };
+    if left != 0 {
+        let err = io::Error::last_os_error();
+        tracing::warn!("cannot move a thread off the engine's core: {err}");
     }
 }
 

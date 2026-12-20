@@ -1,7 +1,7 @@
 //! What a planner makes plans of: the places as they stand, the speeds of late and how hot the experts are.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::disk::{Disk, READERS};
 use super::{Places, State, Streaming};
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use yas_plan::executor::Holdings;
 use yas_plan::heat::Heats;
-use yas_plan::live::{HOST, LayerExperts, LiveError, Setup, Told, pool_of, setup_of};
+use yas_plan::live::{HOST, LayerExperts, LiveError, Setup, Told, Took, pool_of, setup_of};
 use yas_plan::machine::Alike;
 use yas_plan::units::{self, Chance, PlaceCount};
 
@@ -26,6 +26,7 @@ pub struct Basis {
     pub held: Holdings,
     /// How hot they are.
     pub heats: Heats,
+    pub(super) sizes: Sizes,
 }
 
 /// Why there is none.
@@ -54,8 +55,8 @@ impl Places<'_> {
 
 /// The sizes of the experts planned. A place is told by the largest of them it holds, so that two places
 /// are alike where they hold the same experts, though a card lays an expert out in more bytes.
-#[derive(Debug, Default)]
-struct Sizes(Vec<Fits>);
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sizes(Vec<Fits>);
 
 /// What an expert, and each smaller one, takes of a place in memory and of one on a card.
 #[derive(Clone, Copy, Debug)]
@@ -87,12 +88,12 @@ impl Sizes {
     }
 
     /// The size of a place in memory of `room` bytes.
-    fn in_memory(&self, room: Bytes) -> Option<units::Bytes> {
+    pub(super) fn in_memory(&self, room: Bytes) -> Option<units::Bytes> {
         self.largest(room, |fits| fits.memory)
     }
 
     /// The size of a slot of a card of `room` bytes.
-    fn on_card(&self, room: Bytes) -> Option<units::Bytes> {
+    pub(super) fn on_card(&self, room: Bytes) -> Option<units::Bytes> {
         self.largest(room, |fits| fits.card)
     }
 }
@@ -116,13 +117,17 @@ impl Count {
 }
 
 impl State<'_> {
-    fn basis(&self, rows: Range<usize>) -> Result<Basis, BasisError> {
+    /// The rows of `rows` that have a layer.
+    pub(super) fn joined(&self, rows: Range<usize>) -> Vec<usize> {
+        rows.filter(|&row| matches!(self.layers.get(row), Some(Some(_))))
+            .collect()
+    }
+
+    pub(super) fn basis(&self, rows: Range<usize>) -> Result<Basis, BasisError> {
         if self.moving() {
             return Err(BasisError::Moving);
         }
-        let rows: Vec<usize> = rows
-            .filter(|&row| matches!(self.layers.get(row), Some(Some(_))))
-            .collect();
+        let rows = self.joined(rows);
         let each = rows.iter().map(|&row| self.fits(row));
         let sizes = Sizes::of(each.collect::<Result<Vec<_>, _>>()?);
         let mut held = Vec::new();
@@ -150,6 +155,10 @@ impl State<'_> {
         for size in self.free().filter_map(|size| sizes.in_memory(size)) {
             memory.add(size);
         }
+        for (count, slots) in cards.iter_mut().zip(&self.vacant.slots) {
+            let sizes = slots.iter().filter_map(|slot| sizes.on_card(slot.size()));
+            sizes.for_each(|size| count.add(size));
+        }
         let setup = self.setup(&rows, memory, cards)?;
         let Setup { machine, model } = &setup;
         let mut holdings = Holdings::cold(machine, model);
@@ -160,11 +169,12 @@ impl State<'_> {
             heats: self.heats.told(&rows, model.experts),
             held: holdings,
             setup,
+            sizes,
         })
     }
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
-    fn moving(&self) -> bool {
+    pub(super) fn moving(&self) -> bool {
         let fills = |streaming: &Streaming| streaming.filling.is_some();
         self.cards.iter().any(|card| card.arriving() > 0)
             || self.streaming.as_ref().is_some_and(fills)
@@ -208,13 +218,27 @@ impl State<'_> {
             .flatten()
             .next()
             .map(|layer| &layer.routed);
-        let free = self.disk.iter().flat_map(Disk::free);
+        let free = self.disk.iter().flat_map(|disk| &disk.free);
+        let free = free.chain(&self.vacant.homes);
         free.filter_map(move |home| Some(routed?.at(home).size()))
     }
 
     /// The machine with the places `memory` and those of `cards`, and the model of the layers of `rows`, by
     /// what was timed and picked of late.
     fn setup(&self, rows: &[usize], memory: Count, cards: Vec<Count>) -> Result<Setup, LiveError> {
+        let cards = cards.into_iter().map(Count::alike).collect();
+        let told = self.told(rows, memory.alike(), cards);
+        let experts = rows.iter().flat_map(|&row| {
+            let ids = (0..self.layer(row).routed.count()).map(ExpertId);
+            ids.map(move |id| (row, id))
+        });
+        let chances = experts.map(|expert| Chance(self.heats.rate(expert)));
+        Ok(setup_of(&told, self.sampled(), chances.collect())?.setup)
+    }
+
+    /// What was timed of late, of steps through the layers of `rows` and of memory and the cards with the
+    /// places `memory` and those of `cards`.
+    pub(super) fn told(&self, rows: &[usize], memory: Vec<Alike>, cards: Vec<Vec<Alike>>) -> Told {
         let experts = rows.iter().map(|&row| {
             let layer = self.layer(row);
             LayerExperts {
@@ -225,22 +249,18 @@ impl State<'_> {
             }
         });
         let cards = self.cards.iter().zip(cards);
-        let told = Told {
-            cards: cards
-                .map(|(card, places)| card.told(places.alike()))
-                .collect(),
-            host: told::host(memory.alike(), (&self.reads, READERS), &self.steps),
+        Told {
+            cards: cards.map(|(card, places)| card.told(places)).collect(),
+            host: told::host(memory, (&self.reads, READERS), &self.steps),
             begins: self.besides.begins().into_iter().map(Into::into).collect(),
             layers: self.besides.layers().into_iter().map(Into::into).collect(),
             heads: self.besides.heads().into_iter().map(Into::into).collect(),
             experts: experts.collect(),
-        };
-        let experts = rows.iter().flat_map(|&row| {
-            let ids = (0..self.layer(row).routed.count()).map(ExpertId);
-            ids.map(move |id| (row, id))
-        });
-        let chances = experts.map(|expert| Chance(self.heats.rate(expert)));
-        let sampling = self.sampling.took().map(Into::into);
-        Ok(setup_of(&told, sampling, chances.collect())?.setup)
+        }
+    }
+
+    /// What sampling a token took of late.
+    pub(super) fn sampled(&self) -> Option<Took> {
+        self.sampling.took().map(Into::into)
     }
 }

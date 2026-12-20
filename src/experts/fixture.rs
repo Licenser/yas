@@ -178,7 +178,8 @@ pub(super) fn wait_for_copies(gpu: &Gpu) {
 }
 
 /// Runs the few tokens of `x` through `layers` in one pass, the GPU picking among their experts by itself,
-/// as a model runs a step: each layer's outputs of the picks, a row each in their order.
+/// as a model runs a step: each layer's outputs of the picks, a row each in their order, or their sums where
+/// the card has none of its experts.
 pub(super) fn step<'a>(places: &Places<'a>, layers: &[Moe<'a>], x: &[f32]) -> Vec<Vec<f32>> {
     let gpu = places.first().unwrap();
     let kernels = RowKernels::new(gpu).unwrap();
@@ -188,7 +189,10 @@ pub(super) fn step<'a>(places: &Places<'a>, layers: &[Moe<'a>], x: &[f32]) -> Ve
     let x = gpu.upload(x).unwrap();
     let outs = layers.iter().map(|moe| {
         held.enter(Some(moe)).unwrap();
-        assert!(held.picks_here(moe, tokens), "a layer with a table");
+        if !held.picks_here(moe, tokens) {
+            let early = held.start(moe, Tokens::Floats(&x)).unwrap();
+            return held.finish(moe, Tokens::Floats(&x), early).unwrap();
+        }
         let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
         let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
         held.finish_picks(moe, picking.unwrap(), tokens).unwrap()

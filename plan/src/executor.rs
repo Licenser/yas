@@ -274,6 +274,11 @@ struct Row {
 }
 
 impl Row {
+    /// Whether it has all experts that its pool holds, and no others.
+    fn is_settled(self) -> bool {
+        !self.wanted && self.due.is_none() && !self.updating
+    }
+
     /// Whether it has to change before the layer's `run`.
     fn wanted(self, run: Event) -> bool {
         self.wanted || self.due.is_some_and(|due| due <= run)
@@ -606,6 +611,30 @@ impl Executor {
     /// Whether the transition is done and no plan is to take over, so that the next may be given.
     pub fn settled(&self) -> bool {
         self.transition.is_none() && self.next.is_none()
+    }
+
+    /// The cycle whose token is the next to come, while it is not there.
+    pub fn awaits(&self) -> Option<Cycle> {
+        (!self.place.token).then_some(self.place.cycle)
+    }
+
+    /// Whether the experts of `layer` stay where they are: neither the transition nor the plan has any of
+    /// them to move, and the rows have them all.
+    pub fn still(&self, layer: Layer) -> bool {
+        let at = layer.0 as usize;
+        let moved = self.transition.as_ref().is_none_or(|(once, progress)| {
+            let mut ranks = progress.ranks[at].iter().map(|rank| rank.0 as usize);
+            ranks.all(|rank| done(&once.moves[rank], &progress.cursors[rank]))
+        });
+        let rows = self.rows.rows.iter().filter_map(|rows| rows.get(at));
+        moved
+            && self.progress.ranks[at].is_empty()
+            && rows.copied().all(Row::is_settled)
+            && !self
+                .state
+                .leaving
+                .iter()
+                .any(|(_, one, _)| one.layer == layer)
     }
 
     /// Has happen whatever waits for nothing more.

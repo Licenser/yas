@@ -72,6 +72,11 @@ impl Unused {
             self.reading = None;
         }
         let mut state = places.state();
+        // The moves of a plan under way would take part of the links' time.
+        if state.moves_on_plan()? {
+            thread::yield_now();
+            return Ok(true);
+        }
         for card in 0..state.cards.len() {
             if state.there_and_back(card, self.since)?
                 || state.cards[card].update_unchanged(self.since)?

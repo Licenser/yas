@@ -685,6 +685,36 @@ fn no_layer_runs_on_a_row_that_names_an_expert_that_left() {
     assert_ne!(executor.run(ExpertId::new(2, 0)).unwrap().0.from, CARD);
 }
 
+/// A layer's experts are still once the transition's moves of them are done and the row has them; those the
+/// plan moves in every cycle never are.
+#[test]
+fn a_layer_is_still_once_nothing_of_it_moves() {
+    let mut executor = both_kinds();
+    let still = |executor: &Executor| [0, 1, 2].map(|layer| executor.still(Layer(layer)));
+    let out = reach(&mut executor, 0, start(0));
+    assert_eq!(still(&executor), [true, false, false]);
+    finish_all(&mut executor, out);
+    assert!(executor.holds(CARD, ExpertId::new(2, 0)));
+    assert_eq!(still(&executor), [true, false, false], "the row lacks it");
+    let out = reach(&mut executor, 0, end(2));
+    assert_eq!(updates(&out), [(1, 2, CARD)]);
+    finish_all(&mut executor, out);
+    assert_eq!(still(&executor), [true, false, true]);
+}
+
+#[test]
+fn the_token_awaited_is_the_one_of_the_next_cycle() {
+    let mut executor = executor(machine(4, 4, 1), Vec::new(), &[]);
+    for cycle in 0..2 {
+        assert_eq!(executor.awaits(), Some(Cycle(cycle)));
+        feed(&mut executor, Input::Token(Cycle(cycle)));
+        while executor.computing().is_some() {
+            assert_eq!(executor.awaits(), None);
+            go_on(&mut executor);
+        }
+    }
+}
+
 /// What the end of the last item lets go ahead does not wait for the next token.
 #[test]
 fn moves_go_on_while_no_token_is_there() {

@@ -1,0 +1,201 @@
+use crate::experts::fixture::{
+    DISK, Laid, MEMORY, both, cards, drawn_alike, on, step, wait_for_copies,
+};
+use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
+use crate::experts::places::tests::{
+    DIM, assert_within, laid_by, laid_in, layer, lend, loaded, span, tokens,
+};
+use crate::experts::places::unused::Unused;
+use crate::experts::places::{Places, Settings, State};
+use crate::experts::{ExpertId, Moe, Owner, PlaceId};
+use crate::gguf::{GgmlType, Gguf};
+use crate::gpu::{Bytes, Gpu};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::array;
+use std::slice;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
+const ROUNDING: f64 = 0.05;
+
+/// Layers whose experts lie in `cards`, in memory and on disk, every other of larger experts, and the same
+/// layers with every expert on the first card.
+fn laid(cards: &[&'static Gpu]) -> [(Arc<Places<'static>>, Vec<Moe<'static>>); 2] {
+    let kinds = [GgmlType::IQ1_M, GgmlType::IQ4_NL].into_iter().cycle();
+    let file = |(seed, kind)| drawn_alike(EXPERTS, seed, DIM, kind);
+    let files: Vec<&Gguf> = (1200..).zip(kinds.take(LAYERS)).map(file).collect();
+    let last = cards.len() - 1;
+    let settings = Settings {
+        ram: None,
+        ..Settings::default()
+    };
+    let seat = |(_, ExpertId(id)): Owner| match id {
+        0 => on(0),
+        1 => on(last),
+        2 => both(0),
+        7 => DISK,
+        _ => MEMORY,
+    };
+    let part = laid_in(&files, cards.iter().copied(), settings, seat);
+    let whole = laid_by(&files, cards[..1].iter().copied(), |_| on(0));
+    [part, whole].map(|(places, mut layers)| {
+        // Steps give what the routed experts do, with a table or without.
+        for moe in &mut layers {
+            moe.shared = None;
+        }
+        (places, layers)
+    })
+}
+
+/// Each layer's output for a token from those of its picks.
+fn sums(picks: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let sum = |rows: &Vec<f32>| {
+        let value = |i| rows.iter().skip(i).step_by(DIM).sum();
+        (0..DIM).map(value).collect()
+    };
+    picks.iter().map(sum).collect()
+}
+
+/// Runs the token `x` through the one layer of `laid`.
+fn step_of(laid: &Laid<'static>, x: &[f32]) -> Vec<f32> {
+    let picks = step(&laid.places, slice::from_ref(&laid.moe), x);
+    sums(&picks).remove(0)
+}
+
+/// Runs steps of single tokens through `layers` until they go by a plan.
+fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
+    let mut unused = Unused::default();
+    while unused.slice(places).unwrap() {}
+    places.answers_singly(true);
+    for _ in 0..300 {
+        step(places, layers, &tokens(1, rng));
+        places.sampled(Duration::from_micros(60));
+        if places.state().planned.is_some() {
+            return;
+        }
+        for gpu in places.state().cards.iter().map(|card| card.gpu) {
+            wait_for_copies(gpu);
+        }
+    }
+    panic!("no step goes by a plan");
+}
+
+/// The places there are: in memory, and on each card for good.
+fn count(state: &State) -> (usize, Vec<usize>) {
+    let homes = state
+        .experts()
+        .filter(|&(row, id)| state.layer(row).routed.space(id).is_some());
+    let disk = state.disk.iter();
+    let free = disk.map(|disk| disk.free.len() + disk.aside.as_ref().map_or(0, Vec::len));
+    let homes = homes.count() + free.sum::<usize>() + state.vacant.homes.len();
+    let slots = state.cards.iter().enumerate().map(|(c, card)| {
+        let held = state.experts().filter(|&expert| card.runs_for_good(expert));
+        held.count() + state.vacant.slots.get(c).map_or(0, Vec::len)
+    });
+    (homes, slots.collect())
+}
+
+/// Every expert that a step of the token `x` picks.
+fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
+    let picks = layers.iter().enumerate().flat_map(|(row, moe)| {
+        let routes = moe.router().route(x);
+        let picks = routes[0].iter().map(|choice| (row, choice.expert));
+        picks.collect::<Vec<_>>()
+    });
+    picks.collect()
+}
+
+/// Steps by a plan give what steps give with every expert on the card, while the plan moves experts and
+/// where passes of more tokens come between, and no place is lost.
+#[test]
+fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
+    let mut rng = StdRng::seed_from_u64(71);
+    for both in cards() {
+        for cards in [&both[..1], &both[..]] {
+            let [(places, layers), (all, whole)] = laid(cards);
+            plan(&places, &layers, &mut rng);
+            places.state().end_plan().unwrap();
+            let there = count(&places.state());
+            // Tokens that come again make their experts hot.
+            let often: [Vec<f32>; 3] = array::from_fn(|_| tokens(1, &mut rng));
+            let mut planned = 0;
+            for at in 0..150 {
+                let x = match rng.random_range(0..20) {
+                    0 => tokens(3, &mut rng),
+                    1..6 => tokens(1, &mut rng),
+                    _ => often[at / 50].clone(),
+                };
+                let (got, want) = (step(&places, &layers, &x), step(&all, &whole, &x));
+                let what = format!("step {at} on {} cards", cards.len());
+                if x.len() == DIM {
+                    for (got, want) in sums(&got).iter().zip(sums(&want)) {
+                        assert_within(ROUNDING, got, &want, &what);
+                    }
+                }
+                let state = places.state();
+                assert_eq!(state.planned.is_some(), x.len() == DIM, "{what}");
+                planned += usize::from(state.planned.is_some());
+            }
+            assert!(planned > 100);
+            places.state().end_plan().unwrap();
+            assert_eq!(count(&places.state()), there);
+            assert!(!places.state().moving());
+        }
+    }
+}
+
+/// The experts that tokens pick over and over come to the card, from the disk too, and make way for those
+/// picked after them.
+#[test]
+fn the_plan_brings_the_experts_that_tokens_pick() {
+    let mut rng = StdRng::seed_from_u64(72);
+    for [gpu, _] in cards() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        for _ in 0..2 {
+            let x = tokens(1, &mut rng);
+            let wanted = picked(&layers, &x);
+            let there = || {
+                let lie = places.for_good();
+                wanted.iter().all(|&(row, id)| lie[row][id.0] == PlaceId(0))
+            };
+            for at in 0.. {
+                assert!(at < 2000, "{wanted:?} in {:?}", places.for_good());
+                step(&places, &layers, &x);
+                if there() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Steps by a plan use the copies in memory lent to experts, go on as it is taken back, and lend none.
+#[test]
+fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
+    let mut rng = StdRng::seed_from_u64(73);
+    let file = layer(74);
+    for cards in cards() {
+        let laid = |experts| loaded(file, cards.into_iter().take(1), experts, None);
+        let (part, whole) = (laid(2), laid(EXPERTS));
+        plan(&part.places, slice::from_ref(&part.moe), &mut rng);
+        part.places.state().end_plan().unwrap();
+        lend(&part, cards[0], Bytes(2 * span(file).0));
+        for at in 0..60 {
+            if at == 30 {
+                assert!(part.places.give_back(Bytes(usize::MAX)).unwrap());
+            }
+            let x = tokens(1, &mut rng);
+            assert_within(
+                ROUNDING,
+                &step_of(&part, &x),
+                &step_of(&whole, &x),
+                &format!("step {at}"),
+            );
+            assert!(part.places.state().planned.is_some());
+            assert!(!part.places.fills());
+        }
+    }
+}

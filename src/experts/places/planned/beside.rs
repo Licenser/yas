@@ -1,0 +1,93 @@
+//! The planner on a thread of its own, beside the steps.
+
+use crate::threads;
+use std::io;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread;
+use yas_plan::executor::Holdings;
+use yas_plan::heat::Heats;
+use yas_plan::live::{Told, Took, machine_of};
+use yas_plan::model::Model;
+use yas_plan::plan::{Plan, Transition};
+use yas_plan::planner::Hottest;
+use yas_plan::units::Bytes;
+
+/// What a planner goes by.
+#[derive(Debug)]
+pub(super) struct Ask {
+    pub(super) told: Told,
+    pub(super) sampling: Option<Took>,
+    /// Where the experts lie once every move so far is done.
+    pub(super) held: Holdings,
+    pub(super) heats: Heats,
+}
+
+/// What it gives: the moves to make and the plan after them, or none where no expert is to move.
+type Answer = Option<(Transition, Plan)>;
+
+/// The planner's thread, which ends once this is dropped.
+#[derive(Debug)]
+pub(super) struct Beside {
+    asks: Sender<Ask>,
+    answers: Receiver<Answer>,
+    /// Whether it is at work.
+    asked: bool,
+}
+
+impl Beside {
+    /// One that plans for `model`, with at most `twice` bytes of memory for experts on a card too as far as
+    /// others would leave for them.
+    pub(super) fn start(model: Model, twice: Option<Bytes>) -> io::Result<Self> {
+        let (asks, asked) = channel();
+        let (answer, answers) = channel();
+        thread::Builder::new().name("plan".into()).spawn(move || {
+            threads::leave_engine_core();
+            for ask in asked {
+                // Nobody waits for it any more once the plan has ended.
+                if answer.send(planned(&model, twice, &ask)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            asks,
+            answers,
+            asked: false,
+        })
+    }
+
+    /// Has it plan by `ask`, unless it still plans.
+    pub(super) fn ask(&mut self, ask: impl FnOnce() -> Ask) {
+        if !self.asked {
+            self.asked = self.asks.send(ask()).is_ok();
+        }
+    }
+
+    /// What it planned, once it has.
+    pub(super) fn answer(&mut self) -> Answer {
+        if !self.asked {
+            return None;
+        }
+        let answer = self.answers.try_recv();
+        self.asked = answer == Err(TryRecvError::Empty);
+        answer.ok().flatten()
+    }
+}
+
+/// The next moves for `model` by `ask`.
+fn planned(model: &Model, twice: Option<Bytes>, ask: &Ask) -> Answer {
+    let machine = match machine_of(&ask.told, ask.sampling) {
+        Ok(machine) => machine,
+        Err(err) => {
+            tracing::warn!("no plan: {err}");
+            return None;
+        }
+    };
+    match Hottest::new(&machine, model) {
+        Ok(planner) => planner.within(twice).next(&ask.held, &ask.heats),
+        Err(err) => {
+            tracing::warn!("no plan: {err}");
+            None
+        }
+    }
+}

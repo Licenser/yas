@@ -13,10 +13,10 @@ use std::sync::Arc;
 /// An expert on its way back to memory.
 #[derive(Debug)]
 pub(super) struct Returning {
-    expert: Owner,
-    home: Home,
+    pub(super) expert: Owner,
+    pub(super) home: Home,
     /// Reached once it is there.
-    copied: Copied,
+    pub(super) copied: Copied,
 }
 
 impl<'a> State<'a> {
@@ -72,6 +72,18 @@ impl<'a> State<'a> {
         expert: Owner,
         home: Home,
     ) -> Result<(), GpuError> {
+        let returning = self.send_back(c, expert, home)?;
+        self.returning.push(returning);
+        Ok(())
+    }
+
+    /// As [`State::copy_back`], for the caller to [take in](State::take_back) once the copy is there.
+    pub(super) fn send_back(
+        &mut self,
+        c: usize,
+        expert: Owner,
+        home: Home,
+    ) -> Result<Returning, GpuError> {
         let (row, id) = expert;
         let card = &self.cards[c];
         let copy = card.copies(row).get(id).expect("a copy in use");
@@ -81,12 +93,27 @@ impl<'a> State<'a> {
         // copy on the card stays until memory holds the expert.
         let queue = || unsafe { routed.copy_home(card.gpu, copy, id, &home) };
         (card.link.down).time_after_work(card.gpu, needs, queue)?;
-        self.returning.push(Returning {
+        let returning = Returning {
             expert,
             home,
             copied: Copied::queued(card.gpu)?,
-        });
-        self.cards[c].link.down.learn()
+        };
+        self.cards[c].link.down.learn()?;
+        Ok(returning)
+    }
+
+    /// Has memory hold the expert of `returning`, whose copy is there.
+    pub(super) fn take_back(&mut self, returning: Returning) {
+        self.house_one(returning.expert, returning.home);
+    }
+
+    /// Has memory hold `expert` in `home`, where its bytes lie.
+    pub(super) fn house_one(&mut self, expert: Owner, home: Home) {
+        let (row, id) = expert;
+        let layer = self.layers[row].as_mut().expect("a layer that joined");
+        layer.routed.settle(id, home);
+        layer.backed[id.0] = Backed::Yes;
+        self.list(expert);
     }
 
     /// Queues copies of the experts of each of `each`, by the rows of their layers, into a memory of
@@ -143,15 +170,11 @@ impl<'a> State<'a> {
             }
         }
         for mut returning in mem::take(&mut self.returning) {
-            if !returning.copied.done()? {
+            if returning.copied.done()? {
+                self.take_back(returning);
+            } else {
                 self.returning.push(returning);
-                continue;
             }
-            let (row, id) = returning.expert;
-            let layer = self.layers[row].as_mut().expect("a layer that joined");
-            layer.routed.settle(id, returning.home);
-            layer.backed[id.0] = Backed::Yes;
-            self.list((row, id));
         }
         Ok(())
     }

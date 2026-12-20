@@ -57,6 +57,8 @@ pub struct Hottest<'a> {
     /// What a cycle takes besides its experts, and when in it each layer starts.
     cycle: Seconds,
     starts: Vec<Seconds>,
+    /// The most bytes of memory for experts that a card holds too, as far as others would leave for them.
+    twice: Option<Bytes>,
 }
 
 impl<'a> Hottest<'a> {
@@ -98,7 +100,14 @@ impl<'a> Hottest<'a> {
             cards: cards.into_iter().map(card).collect(),
             cycle,
             starts,
+            twice: None,
         })
+    }
+
+    /// The same, but that no expert leaves memory for one that a card holds too while those take `twice`
+    /// bytes there.
+    pub fn within(self, twice: Option<Bytes>) -> Self {
+        Self { twice, ..self }
     }
 
     /// The layout to begin with and the transition to it from a cold start: the hottest experts on the
@@ -393,6 +402,17 @@ impl<'a, 'p> Draft<'a, 'p> {
         self.after.holds(self.of.host, expert)
     }
 
+    /// Whether memory may hold `bytes` more of experts that a card holds too.
+    fn fits_twice(&self, bytes: Bytes) -> bool {
+        let Some(most) = self.of.twice else {
+            return true;
+        };
+        let twice = (self.of.model.every())
+            .filter(|&expert| self.in_memory(expert) && self.card(expert).is_some());
+        let twice: u64 = twice.map(|expert| self.of.model.bytes(expert).0).sum();
+        twice + bytes.0 <= most.0
+    }
+
     /// The places of `pool` that hold no expert.
     fn free(&self, pool: PoolId) -> Free {
         let mut free = Free::of(self.of.machine, pool);
@@ -570,8 +590,9 @@ impl<'a, 'p> Draft<'a, 'p> {
         for &Blocked { card, expert, over } in blocked {
             let colder = self.heats.of(over);
             let saves = self.saves(card, expert, over);
+            let needs = of.model.bytes(over);
             let pays = |draft: &Self, one: InMemory| {
-                one.heat < colder && draft.again(one.expert).0 < saves.0
+                one.heat < colder && draft.again(one.expert).0 < saves.0 && draft.fits_twice(needs)
             };
             self.back(&mut room, card, over, |_, _| true, pays);
         }

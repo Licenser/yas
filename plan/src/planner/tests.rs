@@ -255,6 +255,28 @@ fn a_hotter_expert_comes_from_the_disk() {
     );
 }
 
+/// Where memory has no place for the coldest on the card, the coldest that only memory holds makes way, but
+/// not beyond the bytes that memory may hold of the card's experts.
+#[test]
+fn the_coldest_make_way_within_what_memory_may_hold_twice() {
+    let machine = machine(&[(1, 3)], &[&[(1, 2)]], 10.0);
+    let model = model([1, 1], [9.0, 0.3, 0.0, 8.0, 0.0, 0.1]);
+    let held = [(CARD, 0, 0, 1), (CARD, 0, 1, 1), (HOST, 1, 0, 1)];
+    let held = [&held[..], &[(HOST, 1, 1, 1), (HOST, 1, 2, 1)]].concat();
+    let base = holdings(&machine, &model, &held);
+    let heats = Heats::steady(&model);
+    let moves = |twice| {
+        let planner = Hottest::new(&machine, &model).unwrap().within(twice);
+        let next = planner.next(&base, &heats);
+        next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves))
+    };
+    let way = (1, 1, vec![(HOST, None)]);
+    for twice in [None, Some(mb(1))] {
+        assert!(moves(twice).contains(&way), "{:?}", moves(twice));
+    }
+    assert!(!moves(Some(Bytes(0))).contains(&way));
+}
+
 /// The copies of a transition are no more than their lane does in a cycle, but one where none is as quick,
 /// and then no layer waits for it before it can be done.
 #[test]

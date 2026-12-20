@@ -55,6 +55,11 @@ pub fn pool_of(card: usize) -> PoolId {
     PoolId(u16::try_from(after).expect("a pool for the card"))
 }
 
+/// Which place among the cards has `pool`, if one does.
+pub fn card_of(pool: PoolId) -> Option<usize> {
+    usize::from(pool.0).checked_sub(usize::from(HOST.0) + 1)
+}
+
 /// A setup, and what to know of the values it is of.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Live {
@@ -176,6 +181,9 @@ struct Row {
     shares_ppm: Vec<f64>,
 }
 
+/// What is not told yet where no layer is.
+const NO_EXPERTS: &str = "any layer's experts";
+
 /// The values taken so far, of which the oldest is kept.
 struct Ages(Option<(String, f64)>);
 
@@ -237,6 +245,20 @@ pub fn setup_of(
 ) -> Result<Live, LiveError> {
     let mut ages = Ages(None);
     let model = model(&told.experts, chances)?;
+    let machine = machine(told, sampling, &mut ages)?;
+    let (name, age) = ages.0.expect("a speed at least");
+    Ok(Live {
+        setup: Setup { machine, model },
+        oldest: (name, Seconds(age)),
+    })
+}
+
+/// The machine of what yas `told`, as [`setup_of`] gives it.
+pub fn machine_of(told: &Told, sampling: Option<Took>) -> Result<Machine, LiveError> {
+    machine(told, sampling, &mut Ages(None))
+}
+
+fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machine, LiveError> {
     let pool = |name: &str, places: &[Alike]| Pool {
         name: name.to_owned(),
         capacity: Capacity::Places(places.to_vec()),
@@ -267,8 +289,9 @@ pub fn setup_of(
         times: told.host.times_over,
         row: None,
     }];
-    let mean = model.expert_bytes.iter().map(|bytes| bytes.0).sum::<u64>();
-    let mean = mean / model.expert_bytes.len() as u64;
+    let bytes = told.experts.iter().map(|layer| layer.bytes).sum::<u64>();
+    let mean = bytes.checked_div(told.experts.len() as u64);
+    let mean = mean.ok_or_else(|| LiveError::Unmeasured(NO_EXPERTS.to_owned()))?;
     for (place, card) in told.cards.iter().enumerate() {
         let n = card.ordinal;
         let its = pool_of(place);
@@ -326,7 +349,7 @@ pub fn setup_of(
         alone(&told.heads),
     )?;
     let sampling = ages.time("what sampling a token takes", sampling)?;
-    let machine = Machine {
+    Ok(Machine {
         name: "yas".to_owned(),
         pools,
         lanes,
@@ -335,11 +358,6 @@ pub fn setup_of(
         layer_fixed,
         head,
         sampling,
-    };
-    let (name, age) = ages.0.expect("a speed at least");
-    Ok(Live {
-        setup: Setup { machine, model },
-        oldest: (name, Seconds(age)),
     })
 }
 
@@ -368,7 +386,7 @@ fn chances(layers: &[LayerExperts], picked: &Picked) -> Result<Vec<Chance>, Live
 /// The model of `layers`, whose experts are as likely as `chances` say.
 fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveError> {
     let Some(first) = layers.first() else {
-        return Err(LiveError::Unmeasured("any layer's experts".to_owned()));
+        return Err(LiveError::Unmeasured(NO_EXPERTS.to_owned()));
     };
     for layer in layers {
         let row = layer.row;

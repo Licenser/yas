@@ -19,10 +19,10 @@ use yas_plan::planner::Hottest;
 use yas_plan::units;
 
 /// How many experts each layer here picks among, two for a token.
-const EXPERTS: usize = 8;
+pub(in crate::experts::places) const EXPERTS: usize = 8;
 
 /// As many layers as memory needs to read one's experts from disk.
-const LAYERS: usize = 8;
+pub(in crate::experts::places) const LAYERS: usize = 8;
 
 /// Layers on `gpu`, every other of larger experts: of each a few in every place and one on the card and in
 /// memory.
@@ -71,7 +71,9 @@ fn a_planner_gets_the_places_and_the_heats_as_they_are() {
             state.heats.picked(hot, Picks(1000), Weight::of(1));
             hot
         };
-        let Basis { setup, held, heats } = places.basis(0..layers.len()).unwrap();
+        let Basis {
+            setup, held, heats, ..
+        } = places.basis(0..layers.len()).unwrap();
         let (machine, model) = (&setup.machine, &setup.model);
         let state = places.state();
         let planned = |(row, id): Owner| {

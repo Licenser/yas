@@ -12,7 +12,7 @@ use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
 use crate::stats::ExpertCount;
-use crate::threads::crew;
+use crate::threads::{self, crew};
 use crate::timings;
 use crate::weights::plan::ReadError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -38,8 +38,8 @@ pub(super) struct Disk<'a> {
     /// The threads that read ahead.
     readers: ThreadPool,
     ahead: Option<Ahead>,
-    /// Places in memory that no expert has, as a read into them failed.
-    free: Vec<Home>,
+    /// Places in memory that no expert has, as a read into them failed or a plan left them.
+    pub(super) free: Vec<Home>,
     /// What a read of one expert that a layer waits for takes, in seconds a byte.
     pub(super) one: Rate,
     /// How many layers waited for reads.
@@ -50,6 +50,11 @@ pub(super) struct Disk<'a> {
     pub(super) alone: Vec<Owner>,
     /// The copies out of memory that the last pass queued.
     pub(super) queued: Option<Copied>,
+    /// Places in memory for the experts that a layer picks from disk, which leave again once it ran, while a
+    /// plan alone says what memory keeps.
+    pub(super) aside: Option<Vec<Home>>,
+    /// The experts that lie in those.
+    passing: Vec<Owner>,
 }
 
 /// Experts of the layer of row `row` that are read ahead of it.
@@ -110,8 +115,7 @@ impl Piece {
 }
 
 impl<'a> Disk<'a> {
-    /// The files of `models`, each opened once, and the threads that read ahead on the CPUs of this
-    /// one.
+    /// The files of `models`, each opened once, and the threads that read ahead beside the engine's.
     ///
     /// # Errors
     ///
@@ -139,6 +143,7 @@ impl<'a> Disk<'a> {
             .thread_name(|i| format!("read-experts-{i}"))
             // The thread that runs the layers takes the CPUs first.
             .start_handler(|_| {
+                threads::leave_engine_core();
                 // SAFETY: setpriority only lowers the calling thread's own priority.
                 unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
             })
@@ -153,17 +158,50 @@ impl<'a> Disk<'a> {
             untimed: 0,
             alone: Vec::new(),
             queued: None,
+            aside: None,
+            passing: Vec::new(),
         })
+    }
+
+    /// Has a thread read expert `id` of `layer` into `home`, unless others take it over by `taken` first;
+    /// gives what tells that it is there.
+    ///
+    /// # Errors
+    ///
+    /// When the place cannot be made writable.
+    pub(super) fn read_beside(
+        &self,
+        layer: &Layer<'a>,
+        id: ExpertId,
+        home: &Home,
+        taken: Arc<AtomicBool>,
+    ) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+        let pieces = self.pieces(layer, id, home, usize::MAX)?;
+        let (done, read) = mpsc::channel();
+        self.readers.spawn_fifo(move || {
+            if !taken.swap(true, Ordering::AcqRel) {
+                // SAFETY: the place was made writable and is no expert's until it is settled.
+                let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
+                // Nobody asks any more once the model is dropped.
+                let _ = done.send(read);
+            }
+        });
+        Ok(read)
+    }
+
+    /// Has the experts that lie in places set aside leave them, as their layer of `layers` ran.
+    pub(super) fn clear_aside(&mut self, layers: &[Option<Layer<'a>>]) {
+        for (row, id) in self.passing.drain(..) {
+            let layer = layers[row].as_ref().expect("a layer that joined");
+            self.aside
+                .get_or_insert_default()
+                .push(layer.routed.leave(id));
+        }
     }
 
     /// Whether experts are read ahead of their layer.
     pub(super) fn reads_ahead(&self) -> bool {
         self.ahead.is_some()
-    }
-
-    /// The places in memory that hold no expert.
-    pub(super) fn free(&self) -> impl Iterator<Item = &Home> {
-        self.free.iter()
     }
 
     /// What it takes to read an expert of `bytes` again whenever it is picked, `rate` times a token,
@@ -256,6 +294,9 @@ impl<'a> Fetch<'_, 'a> {
         if missing.is_empty() && ahead.is_none() && self.next.is_none() {
             return Ok(());
         }
+        if self.disk.aside.is_some() {
+            return self.bring_aside(row, &missing);
+        }
         let (began, count) = (Instant::now(), missing.len());
         // Those that make way may still be read by the copies of a pass on another card.
         drop(self.disk.queued.take());
@@ -316,6 +357,47 @@ impl<'a> Fetch<'_, 'a> {
         tracing::debug!(row, count, late, ?took, "experts read from disk");
         if let Some(next) = self.next {
             self.begin(next, &mut leaving);
+        }
+        Ok(())
+    }
+
+    /// Reads the experts `ids` of the layer of row `row` into places set aside, until
+    /// [`Disk::clear_aside`].
+    fn bring_aside(&mut self, row: usize, ids: &[ExpertId]) -> Result<(), GpuError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let layer = self.layers[row].as_ref().expect("a layer that joined");
+        let aside = self.disk.aside.get_or_insert_default();
+        let (began, mut coming) = (Instant::now(), Vec::new());
+        for &id in ids {
+            let holds = |home: &Home| layer.routed.at(home).size() >= layer.needs(id);
+            let at = aside.iter().position(holds);
+            let home = at.map(|at| aside.swap_remove(at));
+            let left = None;
+            coming.extend(home.map(|home| Coming { id, home, left }));
+        }
+        self.disk.waited += 1;
+        let read = if coming.len() == ids.len() {
+            self.read(row, &coming)
+        } else {
+            Err(io::Error::other("memory has no place for an expert"))
+        };
+        let took = began.elapsed();
+        let bytes = Bytes(ids.iter().map(|&id| self.layer(row).needs(id).0).sum());
+        for Coming { id, home, .. } in coming {
+            if read.is_ok() {
+                self.layer(row).routed.settle(id, home);
+                self.disk.passing.push((row, id));
+            } else {
+                self.disk.aside.get_or_insert_default().push(home);
+            }
+        }
+        read.map_err(GpuError::Disk)?;
+        self.reads.push(ExpertCount(ids.len()), bytes, took);
+        if ids.len() == 1 {
+            let bytes = timings::count(bytes.0);
+            self.disk.one.push(took.as_secs_f64() / bytes);
         }
         Ok(())
     }
@@ -453,22 +535,12 @@ impl<'a> Fetch<'_, 'a> {
             let Some(expert) = self.home((row, id), leaving, Bytes::eq) else {
                 break;
             };
-            let pieces = (self.disk).pieces(self.layer(row), id, &expert.home, usize::MAX);
-            let Ok(pieces) = pieces else {
+            let taken = Arc::new(AtomicBool::new(false));
+            let (layer, by) = (self.layer(row), Arc::clone(&taken));
+            let Ok(read) = self.disk.read_beside(layer, id, &expert.home, by) else {
                 self.give_back(expert);
                 break;
             };
-            let taken = Arc::new(AtomicBool::new(false));
-            let (done, read) = mpsc::channel();
-            let reads = Arc::clone(&taken);
-            self.disk.readers.spawn_fifo(move || {
-                if !reads.swap(true, Ordering::AcqRel) {
-                    // SAFETY: the place was made writable and is no expert's until it is settled.
-                    let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
-                    // Nobody asks any more once the model is dropped.
-                    let _ = done.send(read);
-                }
-            });
             experts.push(Reading {
                 expert,
                 taken,
