@@ -219,14 +219,13 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
 /// the layers are captured or queued.
 #[test]
 fn a_few_passes_that_time_every_part_know_them_all() {
-    const FEW: usize = 8;
+    const FEW: usize = 16;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(FEW));
     for gpu in own_of_each_architecture() {
         for (experts, captures) in [(EVERY, true), (4, true), (4, false), (0, true)] {
             gpu.set_captures(captures);
             let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
-            model.places().time_every_part(true);
-            each(&model, &tokens, &[1; FEW]);
+            (model.places()).on_trial(|| each(&model, &tokens, &[1; FEW]));
             let told = serde_json::to_value(model.places().lanes()).unwrap();
             let times = ["begins", "layers", "heads"].map(|of| told[of].as_array().unwrap().len());
             let on = gpu.architecture();

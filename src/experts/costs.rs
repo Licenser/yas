@@ -105,7 +105,7 @@ impl Prices {
     }
 
     /// Whether any size has a price.
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.sizes.values().any(|price| price.typical.is_some())
     }
 

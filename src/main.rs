@@ -261,9 +261,13 @@ impl Loading {
         };
         // Dropped before the model, whose memory takes seconds to free, also in a panic.
         let _alive = alive;
-        let _ = loaded.send(Ok(holding.context));
         // Pinned once the load's threads have started, which then keep every CPU.
         threads::keep_engine_core();
+        let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
+        if let Err(err) = engine::trial::run(&model, first) {
+            tracing::warn!("cannot time the model before its first answer: {err}");
+        }
+        let _ = loaded.send(Ok(holding.context));
         let drafts = reads.and_then(|(rule, breaker)| {
             let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
             Some((drafting, breaker))

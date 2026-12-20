@@ -1497,3 +1497,34 @@ fn a_failed_read_fails_its_pass_alone() {
     let got = run(&places, 3, &layers[3], &x);
     assert_eq!(got, run(&memory, 0, &expected[0], &x));
 }
+
+/// Steps on trial leave every expert where it is and as hot as it was; those of answers do not.
+#[test]
+fn steps_on_trial_move_no_expert_and_heat_none() {
+    let file = layer(60);
+    for [gpu, _] in cards() {
+        let settings = Settings {
+            card: room(file, 3),
+            ..Settings::default()
+        };
+        let seat = |id| if id < 3 { both(0) } else { MEMORY };
+        let laid = Laid::new(file, layer_in(file, 2, 0.0), [gpu], settings, seat);
+        let mut rng = StdRng::seed_from_u64(61);
+        let mut steps = || {
+            for _ in 0..16 {
+                laid.run(&tokens(1, &mut rng));
+                wait_for_copies(gpu);
+            }
+        };
+        let lie = || {
+            let heats = format!("{:?}", laid.places.state().heats);
+            (laid.places.places(), heats)
+        };
+        let before = lie();
+        laid.places.on_trial(&mut steps);
+        assert_eq!(lie(), before);
+        steps();
+        let after = lie();
+        assert!(after.0 != before.0 && after.1 != before.1);
+    }
+}

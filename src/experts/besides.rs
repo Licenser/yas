@@ -121,12 +121,21 @@ impl Besides {
         })
     }
 
+    /// Whether every part that passes were to time and came to has a time.
+    pub(super) fn all_timed(&self) -> bool {
+        let mut parts = self.passes.values().flat_map(|turns| turns.parts.values());
+        parts.all(|times| times.typical().is_some())
+    }
+
     /// Takes the part of `turn` under way in a pass of `tokens` tokens, done at `end`, unless it waited for
     /// the disk, as `read` layers had by then, or what its experts took is unknown.
     pub(super) fn ended(&mut self, turn: &mut Turn, tokens: TokenCount, end: Reached, read: usize) {
         let Some(UnderWay { part, began }) = turn.under_way.take() else {
             return;
         };
+        // Known as a part of these passes from now on, with or without a time.
+        let turns = self.passes.entry(tokens).or_default();
+        turns.parts.entry(part).or_default();
         let experts = match part {
             Part::Layer(row) => turn.experts.remove(&row),
             Part::Begin | Part::Head => Some(Duration::ZERO),

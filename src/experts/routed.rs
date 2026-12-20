@@ -223,6 +223,16 @@ impl<'a> Routed<'a> {
         steps.into_iter().zip(passes).map(weighed).collect()
     }
 
+    /// Forgets every pick counted so far.
+    pub(super) fn forget_picks(&self) {
+        for picked in self.picked.iter().flatten() {
+            picked.store(0, Ordering::Relaxed);
+        }
+        for taken in self.taken.iter().flatten() {
+            taken.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Each expert's picks in `pass` since the layer was loaded.
     fn picks_in(&self, pass: PickedIn) -> impl Iterator<Item = u64> {
         let (picked, taken) = (&self.picked[pass as usize], &self.taken[pass as usize]);

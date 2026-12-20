@@ -8,6 +8,7 @@ mod queue;
 mod teller;
 #[cfg(test)]
 mod tests;
+pub mod trial;
 mod unused;
 
 pub use learned::{Learned, LearnedError};

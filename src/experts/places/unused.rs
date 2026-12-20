@@ -77,12 +77,8 @@ impl Unused {
             thread::yield_now();
             return Ok(true);
         }
-        for card in 0..state.cards.len() {
-            if state.there_and_back(card, self.since)?
-                || state.cards[card].update_unchanged(self.since)?
-            {
-                return Ok(true);
-            }
+        if state.time_a_link(self.since)? {
+            return Ok(true);
         }
         if let Some(count) = state.reads.stale(self.since, READERS) {
             let experts = (self.read..).take(count);
@@ -182,7 +178,32 @@ fn time(parts: &[Part], stop: &AtomicBool) -> io::Result<Duration> {
     })
 }
 
+impl Places<'_> {
+    /// Times the copies of an expert both ways and the update of a table on each card, as often as a speed
+    /// takes. Every expert stays where it lies.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot copy an expert.
+    pub fn time_links(&self) -> Result<(), GpuError> {
+        let (mut state, since) = (self.state(), Instant::now());
+        while state.time_a_link(since)? {}
+        Ok(())
+    }
+}
+
 impl State<'_> {
+    /// Times one more way an expert goes to or from a card, or a table's update, of those that were not
+    /// timed since `since`; gives whether there was one.
+    fn time_a_link(&mut self, since: Instant) -> Result<bool, GpuError> {
+        for card in 0..self.cards.len() {
+            if self.there_and_back(card, since)? || self.cards[card].update_unchanged(since)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Copies an expert of card `card` into memory of its own and back over itself, where one of the two
     /// was not timed since `since`; gives whether it timed them.
     fn there_and_back(&mut self, card: usize, since: Instant) -> Result<bool, GpuError> {

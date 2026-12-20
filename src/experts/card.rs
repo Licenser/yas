@@ -220,6 +220,11 @@ impl<'a> Card<'a> {
         self.timings(tokens).prices.takes(bytes)
     }
 
+    /// Whether its runs of experts in steps have a price.
+    pub(super) fn times_steps(&self) -> bool {
+        self.steps.prices.any()
+    }
+
     /// Learns what its runs timed took, once they are done.
     ///
     /// # Errors

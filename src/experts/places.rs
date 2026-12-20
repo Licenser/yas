@@ -303,12 +303,24 @@ struct State<'a> {
     blocked: Vec<Blocked>,
     /// The hottest of them for each card, which the running pass tries again at its end.
     retries: Vec<Blocked>,
-    /// Whether the answer runs a token at a time, so that only plans move experts in its steps.
-    single: bool,
+    /// What moves experts in the steps to come.
+    moves: Moves,
     /// Whether no plan can be made of these places.
     unplanned: bool,
     /// The places that a plan has free.
     vacant: Vacant,
+}
+
+/// What moves experts between places in steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Moves {
+    /// What each picks, as in an answer with drafts.
+    #[default]
+    Picks,
+    /// Plans alone, as in an answer that runs a token at a time.
+    Plans,
+    /// Nothing, as a trial only times its steps: their picks count for none.
+    Nothing,
 }
 
 /// The places [`Places::place`] chose for experts, each expert's matrices still to be read there.
@@ -362,7 +374,7 @@ impl<'a> Places<'a> {
                 vacated: false,
                 blocked: Vec::new(),
                 retries: Vec::new(),
-                single: false,
+                moves: Moves::default(),
                 unplanned: false,
                 vacant: Vacant::default(),
             }),
@@ -614,23 +626,26 @@ impl<'a> Places<'a> {
             turn.begin(Part::Begin, gpu.reached()?, state.waited());
         }
         state.arrive()?;
-        state.make_room(tokens, lending)?;
+        if state.moves != Moves::Nothing {
+            state.make_room(tokens, lending)?;
+            state.heats.pass(tokens, rows.len());
+        }
         let settled = state.settled(here);
         if by_plan && !settled && state.planned.is_none() && state.go_by_plan(&rows)? {
             // The start of a plan is no step's part.
             turn = None;
             state.by_plan(ByPlan::begin)?;
         }
-        state.heats.pass(tokens, rows.len());
         // A few tokens' layers ask the crew for their host experts in quick succession.
         let awake = few && !settled && rows.clone().any(|row| !state.on_cards(row));
+        let trades = few && !settled && !by_plan && state.moves != Moves::Nothing;
         Ok(Held {
             here,
             state,
             rows,
             tokens,
             settled,
-            trades: few && !settled && !by_plan,
+            trades,
             ahead: Vec::new(),
             next: None,
             begun: None,
@@ -644,12 +659,43 @@ impl<'a> Places<'a> {
     /// Tells whether the answer that comes next runs a token at a time, as one without drafts does: its
     /// steps move experts by plans alone.
     pub fn answers_singly(&self, singly: bool) {
-        self.state().single = singly;
+        self.state().moves = if singly { Moves::Plans } else { Moves::Picks };
     }
 
-    /// Has each pass of a few tokens from now on time every one of its parts, or one in turn.
-    pub fn time_every_part(&self, every: bool) {
-        self.state().besides.time_every(every);
+    /// Runs `trial`, whose passes time their every part; they move no experts, and no expert counts as
+    /// picked by them or before.
+    pub fn on_trial<T>(&self, trial: impl FnOnce() -> T) -> T {
+        self.try_out(Moves::Nothing);
+        let tried = trial();
+        self.try_out(Moves::default());
+        tried
+    }
+
+    /// Begins a trial or ends it, with `moves` for the steps to come.
+    fn try_out(&self, moves: Moves) {
+        let mut state = self.state();
+        state.moves = moves;
+        state.besides.time_every(moves == Moves::Nothing);
+        for layer in state.layers.iter().flatten() {
+            layer.routed.forget_picks();
+        }
+    }
+
+    /// Whether the steps so far have timed all that they can: their parts, the sampling, and the runs of
+    /// experts by the host and by each card.
+    #[must_use]
+    pub fn steps_are_timed(&self) -> bool {
+        let state = self.state();
+        state.besides.all_timed()
+            && state.sampling.typical().is_some()
+            && state.steps.any()
+            && state.cards.iter().all(Card::times_steps)
+    }
+
+    /// Whether the first card runs every expert there is, or none is there, so that no expert ever moves.
+    #[must_use]
+    pub fn are_settled(&self) -> bool {
+        self.state().settled(0)
     }
 
     /// Learns that sampling a token by its scores took `took`.
@@ -1192,7 +1238,7 @@ impl<'a> State<'a> {
     /// Whether plans alone move experts in a pass of `tokens` tokens, as on cards in a step of an answer
     /// without drafts.
     fn moves_by_plan(&self, tokens: usize) -> bool {
-        self.single && tokens == 1 && !self.cards.is_empty()
+        self.moves == Moves::Plans && tokens == 1 && !self.cards.is_empty()
     }
 
     /// Whether copies fill a memory, or are to.
@@ -1653,8 +1699,11 @@ impl<'a> State<'a> {
     }
 
     /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
-    /// wants those it lacks, unless copies fill a memory or plans alone move experts.
+    /// wants those it lacks, unless copies fill a memory or plans alone move experts. A trial teaches nothing.
     fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>) {
+        if self.moves == Moves::Nothing {
+            return;
+        }
         let filling = self.filling();
         let by_plan = self.moves_by_plan(tokens);
         let weight = Weight::of(tokens);
@@ -1740,12 +1789,14 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Whether the experts of the layer of `moe` stay where they are until the pass has run it, so that its
-    /// work may be captured ahead.
+    /// Whether the work of the layer of `moe` may be captured ahead: its experts stay where they are until the
+    /// pass has run it, and where any may move, the pass's card has a time for its runs, which a capture does
+    /// not take.
     #[must_use]
-    pub fn stays(&self, moe: &Moe) -> bool {
-        let planned = self.state.planned.as_ref();
-        planned.is_none_or(|planned| planned.still(moe.row))
+    pub fn captures(&self, moe: &Moe) -> bool {
+        let (planned, card) = (self.state.planned.as_ref(), &self.state.cards[self.here]);
+        let timed = card.times_steps() || card.copies(moe.row).count() == 0;
+        (self.settled || timed) && planned.is_none_or(|planned| planned.still(moe.row))
     }
 
     /// Whether the GPU picks among the experts of `moe` by itself for `tokens` tokens, by
