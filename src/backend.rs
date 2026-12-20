@@ -220,7 +220,7 @@ pub(crate) struct Reads<K = Entry> {
     /// Up to 8 tokens.
     pub(crate) few: K,
     /// A single token and its route.
-    pub(crate) routed: Option<K>,
+    pub(crate) routed: Option<RoutedReads<K>>,
 }
 
 impl Reads {
@@ -229,8 +229,36 @@ impl Reads {
         Ok(Reads {
             one: self.one.map(&load).transpose()?,
             few: load(self.few)?,
-            routed: self.routed.map(&load).transpose()?,
+            routed: self.routed.map(|routed| routed.load(&load)).transpose()?,
         })
+    }
+}
+
+/// The kernels of [`Reads`] that route their token, by the type of the router.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoutedReads<K = Entry> {
+    pub(crate) f32: K,
+    pub(crate) bf16: K,
+}
+
+impl RoutedReads {
+    /// The kernels with what `load` makes of each.
+    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<RoutedReads<L>, E> {
+        Ok(RoutedReads {
+            f32: load(self.f32)?,
+            bf16: load(self.bf16)?,
+        })
+    }
+}
+
+impl<K> RoutedReads<K> {
+    /// The kernel for a router of type `router`, where there is one.
+    pub(crate) fn by(&self, router: WeightType) -> Option<&K> {
+        match router {
+            WeightType::F32 => Some(&self.f32),
+            WeightType::BF16 => Some(&self.bf16),
+            _ => None,
+        }
     }
 }
 
@@ -287,7 +315,10 @@ macro_rules! reads {
     (@ $qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal, one few routed) => {
         pastey::paste! {
             crate::backend::Reads {
-                routed: Some($qwen4::[<HYPER_READ_ROUTED_ $up _ $copies _ $dim _ $rank _256_8>]),
+                routed: Some(crate::backend::RoutedReads {
+                    f32: $qwen4::[<HYPER_READ_ROUTED_ $up _ $copies _ $dim _ $rank _256_8_F32>],
+                    bf16: $qwen4::[<HYPER_READ_ROUTED_ $up _ $copies _ $dim _ $rank _256_8_BF16>],
+                }),
                 ..crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank, one few)
             }
         }

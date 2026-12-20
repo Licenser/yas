@@ -637,14 +637,19 @@ constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;
 // The barrier of the routing block's first ROUTE_THREADS threads.
 __device__ __forceinline__ void route_sync() { asm volatile("bar.sync 1, %0;" ::"n"(ROUTE_THREADS) : "memory"); }
 
-// A token's hyper_read_persistent, then its route over the rows of the f32 `router`, the bits of matrix_f32 and route.
-template <typename Up, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
+// A router's value as a float, from an f32 or a bf16 one.
+__device__ __forceinline__ float router_value(float value) { return value; }
+__device__ __forceinline__ float router_value(uint16_t value) { return from_bf16(value); }
+
+// A token's hyper_read_persistent, then its route over the rows of `router`, of float for f32 or uint16_t for bf16: the
+// bits of matrix_f32 or matrix_bf16 and route.
+template <typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
 __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ streams, const float* __restrict__ weight,
                                                   const BlockQ8_0* __restrict__ down,
                                                   const typename Up::Block* __restrict__ up, float* projected,
                                                   float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                   uint8_t* x_row, float* sums, unsigned* arrived,
-                                                  const float* __restrict__ router,
+                                                  const Router* __restrict__ router,
                                                   const float* __restrict__ bias, float* logits, unsigned* ids,
                                                   float* weights, int down_rows, int blocks, float eps) {
     constexpr int ROUTERS = EXPERTS / ROUTE_ROWS, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS;
@@ -657,7 +662,7 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
         const uint4* regions[3] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up),
                                    reinterpret_cast<const uint4*>(router)};
         const size_t quads[3] = {quads_of<Q8_0Levels, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
-                                 static_cast<size_t>(EXPERTS) * DIM * sizeof(float) / 16};
+                                 static_cast<size_t>(EXPERTS) * DIM * sizeof(Router) / 16};
         warm_l2(regions, quads, blocks, arrived + 1);
         return;
     }
@@ -669,12 +674,12 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     }
     // Warp w < ROUTE_ROWS of block b loads router row ROUTE_ROWS b + w while the blocks wait for the whole mix.
     const bool routes = warp < ROUTE_ROWS;
-    const float* row = router + static_cast<size_t>(ROUTE_ROWS * b + warp) * DIM;
+    const Router* row = router + static_cast<size_t>(ROUTE_ROWS * b + warp) * DIM;
     float w[DIM / 32];
     if (routes) {
 #pragma unroll
         for (int k = 0; k < DIM / 32; ++k) {
-            w[k] = row[lane + 32 * k];
+            w[k] = router_value(row[lane + 32 * k]);
         }
     }
     grid_barrier(arrived, sense, ROUTERS, WAITER);
@@ -686,7 +691,7 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     }
     __syncthreads();
     if (routes) {
-        // A lane sums its columns in order, as matrix_f32 sums a single token.
+        // A lane sums its columns in order, as the matrix kernels sum a single token.
         float sum = 0.0f;
 #pragma unroll
         for (int k = 0; k < DIM / 32; ++k) {
@@ -715,17 +720,17 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     }
 }
 
-#define HYPER_READ_ROUTED(name, Up, copies, dim, rank, experts, used)                                                  \
+#define HYPER_READ_ROUTED(name, Up, copies, dim, rank, experts, used, router_name, Router)                             \
     extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
-        hyper_read_routed_##name##_##copies##_##dim##_##rank##_##experts##_##used(                                     \
+        hyper_read_routed_##name##_##copies##_##dim##_##rank##_##experts##_##used##_##router_name(                     \
             const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
             const Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows, \
-            uint8_t* x_row, float* sums, unsigned* arrived, const float* __restrict__ router,                          \
+            uint8_t* x_row, float* sums, unsigned* arrived, const Router* __restrict__ router,                         \
             const float* __restrict__ bias, float* logits, unsigned* ids, float* weights, int down_rows, int blocks,   \
             float eps) {                                                                                               \
-        hyper_read_routed<Up, copies, dim, rank, experts, used>(streams, weight, down, up, projected, mixed, rows,     \
-                                                                x_row, sums, arrived, router, bias, logits, ids,       \
-                                                                weights, down_rows, blocks, eps);                      \
+        hyper_read_routed<Up, Router, copies, dim, rank, experts, used>(streams, weight, down, up, projected, mixed,   \
+                                                                        rows, x_row, sums, arrived, router, bias,      \
+                                                                        logits, ids, weights, down_rows, blocks, eps); \
     }
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`

@@ -14,7 +14,10 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, _apart)
 
-// Those reads with the route of its router: 256 experts, 8 picked a token.
-HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8)
-HYPER_READ_ROUTED(q6_k, Q6KLevels, 4, 2048, 256, 256, 8)
-HYPER_READ_ROUTED(q8_0, Q8_0Levels, 4, 2048, 256, 256, 8)
+// Those reads with the route of its router, f32 or bf16: 256 experts, 8 picked a token.
+HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8, f32, float)
+HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8, bf16, uint16_t)
+HYPER_READ_ROUTED(q6_k, Q6KLevels, 4, 2048, 256, 256, 8, f32, float)
+HYPER_READ_ROUTED(q6_k, Q6KLevels, 4, 2048, 256, 256, 8, bf16, uint16_t)
+HYPER_READ_ROUTED(q8_0, Q8_0Levels, 4, 2048, 256, 256, 8, f32, float)
+HYPER_READ_ROUTED(q8_0, Q8_0Levels, 4, 2048, 256, 256, 8, bf16, uint16_t)

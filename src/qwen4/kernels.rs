@@ -692,8 +692,8 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Whether [`Kernels::hyper_read_routed`] takes the read through `by` and an f32 `router` of
-    /// `used` picks.
+    /// Whether [`Kernels::hyper_read_routed`] takes the read through `by` and a `router` of `used`
+    /// picks.
     #[must_use]
     pub fn routes_in_read(
         &self,
@@ -710,9 +710,8 @@ impl<'g> Kernels<'g> {
             used,
         };
         self.reads_persistent(by, dim, copies, 1)
-            && router.kind() == WeightType::F32
             && router.cols() == dim
-            && (self.routed_read(by.up.kind(), shape)).is_some_and(|function| {
+            && (self.routed_read(by.up.kind(), router.kind(), shape)).is_some_and(|function| {
                 read.blocks(by.down.rows()) <= self.resident(function, read)
             })
     }
@@ -748,11 +747,16 @@ impl<'g> Kernels<'g> {
         apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
     }
 
-    /// The routed read's kernel for `shape` through an up projection of type `up`, where it has
-    /// one.
-    fn routed_read(&self, up: WeightType, shape: RouteShape) -> Option<&Function> {
+    /// The routed read's kernel for `shape` through an up projection of type `up` and a router of
+    /// type `router`, where it has one.
+    fn routed_read(
+        &self,
+        up: WeightType,
+        router: WeightType,
+        shape: RouteShape,
+    ) -> Option<&Function> {
         let reads = self.reads_through(up, shape.read)?;
-        (reads.routed.as_ref()).filter(|_| shape == ROUTE_SHAPE)
+        (reads.routed.as_ref()?.by(router)).filter(|_| shape == ROUTE_SHAPE)
     }
 
     /// A token's persistent read, then the bits of its mix's product with `router` and its route.
@@ -795,7 +799,7 @@ impl<'g> Kernels<'g> {
             experts: router.rows(),
             used,
         };
-        let function = (self.routed_read(up.kind(), shape))
+        let function = (self.routed_read(up.kind(), router.kind(), shape))
             .expect("a kernel for the shape routes_in_read takes");
         let blocks = shape.read.blocks(down_rows);
         // SAFETY: the kernel writes each value before it reads it.

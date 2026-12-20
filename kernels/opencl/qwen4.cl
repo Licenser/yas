@@ -675,15 +675,16 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
 #define ROUTE_THREADS 256
 
 // Qwen4-35B-A3B's routed read: a token's hyper_read_persistent of 4 streams of 2048 through 256, then its route
-// over the rows of the f32 `router`, 256 experts of which it picks 8, the bits of matrix_f32 and route.
-#define HYPER_READ_ROUTED(name, NAME)                                                                              \
-    KERNEL void hyper_read_routed_##name##_4_2048_256_256_8(                                                       \
+// over the rows of `router`, of float for f32 or ushort for bf16 and read by `value`: 256 experts of which it picks 8,
+// the bits of matrix_f32 or matrix_bf16 and route.
+#define HYPER_READ_ROUTED(name, NAME, router_name, Router, value)                                                  \
+    KERNEL_OF(32 * PERSIST_WARPS(4, 256) + 32) void hyper_read_routed_##name##_4_2048_256_256_8_##router_name(     \
         __global const float* restrict streams, __global const float* restrict weight,                             \
         __global const Block_q8_0* restrict down, __global const Block_##name* restrict up,                        \
         __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,                  \
-        __global uchar* x_row, __global float* sums, __global uint* arrived, __global const float* restrict router,\
-        __global const float* restrict bias, __global float* logits, __global uint* ids, __global float* weights,  \
-        int down_rows, int blocks, float eps) {                                                                    \
+        __global uchar* x_row, __global float* sums, __global uint* arrived,                                       \
+        __global const Router* restrict router, __global const float* restrict bias, __global float* logits,       \
+        __global uint* ids, __global float* weights, int down_rows, int blocks, float eps) {                       \
         const int DIM = 2048, EXPERTS = 256, USED = 8, ROUTERS = EXPERTS / ROUTE_ROWS;                             \
         const int WAITER = 32 * PERSIST_WARPS(4, 256);                                                             \
         __local struct PersistOne_4_2048_256 shared;                                                               \
@@ -697,7 +698,7 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
                                                 (__global const uint4*)router};                                    \
             const size_t quads[3] = {(size_t)down_rows * (4 * DIM / 32) * sizeof(Block_q8_0) / 16,                 \
                                      (size_t)(4 * DIM) * (256 / NAME##_VALUES) * sizeof(Block_##name) / 16,        \
-                                     (size_t)EXPERTS * DIM * sizeof(float) / 16};                                  \
+                                     (size_t)EXPERTS * DIM * sizeof(Router) / 16};                                 \
             warm_l2(regions, quads, 3, blocks, arrived + 1);                                                       \
             return;                                                                                                \
         }                                                                                                          \
@@ -708,10 +709,10 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
         }                                                                                                          \
         /* Warp w < ROUTE_ROWS of block b loads router row ROUTE_ROWS b + w while the blocks wait for the mix. */  \
         const bool routes = warp < ROUTE_ROWS;                                                                     \
-        __global const float* row = router + (size_t)(ROUTE_ROWS * b + warp) * DIM;                                \
+        __global const Router* row = router + (size_t)(ROUTE_ROWS * b + warp) * DIM;                               \
         float w[2048 / 32];                                                                                        \
         for (int k = 0; k < DIM / 32; ++k) {                                                                       \
-            w[k] = routes ? row[lane + 32 * k] : 0.0f;                                                             \
+            w[k] = routes ? value(row[lane + 32 * k]) : 0.0f;                                                      \
         }                                                                                                          \
         grid_barrier(arrived, &sense, ROUTERS, WAITER);                                                            \
         /* The mix, staged once a block, each block starting at its own place to spread loads over the caches. */  \
@@ -721,7 +722,7 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         if (routes) {                                                                                              \
-            /* A lane sums its columns in order, as matrix_f32 sums a single token. */                             \
+            /* A lane sums its columns in order, as the matrix kernels sum a single token. */                      \
             float sum = 0.0f;                                                                                      \
             for (int k = 0; k < DIM / 32; ++k) {                                                                   \
                 sum = fma(w[k], x[lane + 32 * k], sum);                                                            \
@@ -749,9 +750,12 @@ PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
         }                                                                                                          \
     }
 
-HYPER_READ_ROUTED(q4_k, Q4_K)
-HYPER_READ_ROUTED(q6_k, Q6_K)
-HYPER_READ_ROUTED(q8_0, Q8_0)
+HYPER_READ_ROUTED(q4_k, Q4_K, f32, float, (float))
+HYPER_READ_ROUTED(q4_k, Q4_K, bf16, ushort, from_bf16)
+HYPER_READ_ROUTED(q6_k, Q6_K, f32, float, (float))
+HYPER_READ_ROUTED(q6_k, Q6_K, bf16, ushort, from_bf16)
+HYPER_READ_ROUTED(q8_0, Q8_0, f32, float, (float))
+HYPER_READ_ROUTED(q8_0, Q8_0, bf16, ushort, from_bf16)
 
 // Block `blockIdx.x` of `NAME_ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of
 // `w` with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as
