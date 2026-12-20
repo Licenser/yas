@@ -574,6 +574,28 @@ pub struct ReadAtOnce {
     speed: Speed,
 }
 
+/// Places for experts that are of one size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Alike {
+    bytes: Bytes,
+    count: ExpertCount,
+}
+
+impl Alike {
+    /// The places of `sizes` by their size, the smallest first.
+    pub(super) fn of(sizes: impl IntoIterator<Item = Bytes>) -> Vec<Self> {
+        let mut counts: BTreeMap<Bytes, usize> = BTreeMap::new();
+        for size in sizes {
+            *counts.entry(size).or_default() += 1;
+        }
+        let alike = |(bytes, count)| Self {
+            bytes,
+            count: ExpertCount(count),
+        };
+        counts.into_iter().map(alike).collect()
+    }
+}
+
 /// What a card was timed at of late.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CardLanes {
@@ -584,6 +606,8 @@ pub struct CardLanes {
     room: Bytes,
     #[serde(rename = "lent_bytes")]
     lent: Bytes,
+    /// The slots, with those that copies in the memory lent take, by their size.
+    places: Vec<Alike>,
     /// How many copies of experts, to it and from it, go at once.
     copies_at_once: usize,
     /// How many times it goes over an expert's bytes to run it for one token.
@@ -605,13 +629,14 @@ pub struct CardLanes {
 
 impl CardLanes {
     /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
-    /// `steps` priced, with `room` for experts and `lent` to them, and with `tables`, whose `updates`
-    /// were timed.
+    /// `steps` priced, with `room` for experts and `lent` to them in `places`, and with `tables`, whose
+    /// `updates` were timed.
     pub(super) fn of(
         ordinal: Ordinal,
         link: &Link,
         [passes, steps]: [&Prices; 2],
         [room, lent]: [Bytes; 2],
+        places: Vec<Alike>,
         (tables, updates): (usize, &Rate),
     ) -> Self {
         let took = updates.typical().zip(updates.last());
@@ -619,6 +644,7 @@ impl CardLanes {
             ordinal,
             room,
             lent,
+            places,
             copies_at_once: Lane::AT_ONCE,
             times_over: Loose::ONE.on_card().0,
             link: link.rate.speed(),
@@ -641,6 +667,8 @@ pub struct HostLanes {
     /// The bytes of the places for experts in its memory.
     #[serde(rename = "room_bytes")]
     pub(super) room: Bytes,
+    /// Those places by their size.
+    pub(super) places: Vec<Alike>,
     /// How many experts are read from disk at once ahead of their layer.
     pub(super) reads_at_once: usize,
     /// How many times it goes over an expert's bytes to run it for one token.
@@ -658,6 +686,7 @@ impl Default for HostLanes {
     fn default() -> Self {
         Self {
             room: Bytes(0),
+            places: Vec::new(),
             reads_at_once: 0,
             times_over: Loose::ONE.on_host().0,
             one_from_disk: None,

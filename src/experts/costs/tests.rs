@@ -1,5 +1,5 @@
 use super::{
-    AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth,
+    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth,
 };
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
@@ -273,6 +273,7 @@ fn a_card_tells_its_link_and_its_runs() {
         &link,
         runs,
         [Bytes(70), Bytes(30)],
+        Alike::of([40, 30, 30].map(Bytes)),
         (48, &updates),
     );
     let told = serde_json::to_value(&card).unwrap();
@@ -281,6 +282,10 @@ fn a_card_tells_its_link_and_its_runs() {
     assert_eq!(
         (&told["room_bytes"], &told["lent_bytes"]),
         (&json!(70), &json!(30))
+    );
+    assert_eq!(
+        told["places"],
+        json!([{"bytes": 30, "count": 2}, {"bytes": 40, "count": 1}])
     );
     assert!(near(&told["link"]["bytes_per_second"], 1e9), "{told}");
     assert_eq!(told["passes"][0]["bytes"], json!(1_u64 << 40));
@@ -299,12 +304,14 @@ fn a_card_tells_its_link_and_its_runs() {
         &Link::default(),
         [&none; 2],
         [Bytes(0); 2],
+        Vec::new(),
         (0, &Rate::default()),
     );
     let expected = json!({
         "ordinal": 0,
         "room_bytes": 0,
         "lent_bytes": 0,
+        "places": [],
         "copies_at_once": 1,
         "times_over": 1,
         "link": null,

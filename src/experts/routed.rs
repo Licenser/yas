@@ -94,14 +94,10 @@ impl<'a> Routed<'a> {
         assert!(set.is_ok(), "experts read into memory once");
     }
 
-    /// The bytes of all places in memory, of every layer's experts.
-    pub(super) fn room(&self) -> Bytes {
-        let spaces = self
-            .spaces
-            .get()
-            .into_iter()
-            .flat_map(|spaces| spaces.iter());
-        Bytes(spaces.map(|space| space.size().0).sum())
+    /// The bytes of each place in memory, of every layer's experts.
+    pub(super) fn rooms(&self) -> impl Iterator<Item = Bytes> {
+        let spaces = self.spaces.get().into_iter();
+        spaces.flat_map(|spaces| spaces.iter().map(Space::size))
     }
 
     /// Expert `id`'s place in memory, when memory holds it.

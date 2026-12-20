@@ -301,6 +301,7 @@ fn the_lanes_are_what_was_told_last() {
         "cards": [],
         "host": {
             "room_bytes": 0,
+            "places": [],
             "reads_at_once": 0,
             "times_over": 2,
             "one_from_disk": null,

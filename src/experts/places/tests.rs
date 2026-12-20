@@ -1169,6 +1169,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
         "cards": [],
         "host": {
             "room_bytes": each.0 * EXPERTS,
+            "places": [{"bytes": each, "count": EXPERTS}],
             "reads_at_once": 8,
             "times_over": 2,
             "one_from_disk": null,

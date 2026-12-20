@@ -13,7 +13,7 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Part, Turn};
 use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{
-    AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth,
+    Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth,
 };
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
@@ -710,13 +710,15 @@ impl<'a> Places<'a> {
             })
         });
         // Every layer's experts lie in the same places.
-        let places = layers().find_map(|(_, layer)| layer.as_ref());
+        let layer = layers().find_map(|(_, layer)| layer.as_ref());
+        let rooms: Vec<Bytes> = layer.map_or_else(Vec::new, |layer| layer.routed.rooms().collect());
         Lanes {
             cards: (state.cards.iter().enumerate())
                 .map(|(c, card)| card.lanes(lent(c)))
                 .collect(),
             host: HostLanes {
-                room: places.map_or(Bytes(0), |layer| layer.routed.room()),
+                room: Bytes(rooms.iter().map(|room| room.0).sum()),
+                places: Alike::of(rooms),
                 reads_at_once: READERS,
                 one_from_disk: disk.and_then(|disk| disk.one.speed()),
                 from_disk: state.reads.speeds(),

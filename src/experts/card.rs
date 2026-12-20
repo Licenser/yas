@@ -1,6 +1,6 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::{CardLanes, Link, Rate, Runs};
+use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs};
 use crate::experts::heat::Heat;
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::table::Table;
@@ -215,12 +215,20 @@ impl<'a> Card<'a> {
     /// them went of late.
     pub(super) fn lanes(&self, lent: Bytes) -> CardLanes {
         let runs = [&self.passes.prices, &self.steps.prices];
-        let kept = self.kept.iter().flatten().flatten();
-        let slots = kept.filter(|kept| kept.lasts);
+        let kept = || self.kept.iter().flatten().flatten();
+        let places = Alike::of(kept().map(|kept| kept.slot.size()));
+        let slots = kept().filter(|kept| kept.lasts);
         let room = Bytes(slots.map(|kept| kept.slot.size().0).sum());
         let with = |table: &&Tabled| matches!(table, Tabled::With(_));
         let tables = (self.tables.iter().filter(with).count(), &self.updates);
-        CardLanes::of(self.gpu.ordinal(), &self.link, runs, [room, lent], tables)
+        CardLanes::of(
+            self.gpu.ordinal(),
+            &self.link,
+            runs,
+            [room, lent],
+            places,
+            tables,
+        )
     }
 
     /// The copies in use of the layer of row `row`.

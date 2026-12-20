@@ -214,6 +214,11 @@ fn passes_of_a_token_time_their_every_part_and_the_cards_experts() {
                 .min()
                 .unwrap();
             let [room, lent] = ["room_bytes", "lent_bytes"].map(|of| card[of].as_u64().unwrap());
+            let places = card["places"].as_array().unwrap().iter();
+            let places =
+                places.map(|alike| ["bytes", "count"].map(|of| alike[of].as_u64().unwrap()));
+            let taken: u64 = places.map(|[bytes, count]| bytes * count).sum();
+            assert!((room..=room + lent).contains(&taken), "{what}");
             assert!(room >= least * experts as u64, "{what}");
             assert_eq!(
                 (room > 0, lent > 0),
