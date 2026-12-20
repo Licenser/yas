@@ -10,7 +10,7 @@ mod tests;
 pub mod unused;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
-use crate::experts::besides::{Besides, Turn};
+use crate::experts::besides::{Besides, Part, Turn};
 use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{
     AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth,
@@ -284,7 +284,7 @@ struct State<'a> {
     host: Prices,
     /// What it takes for those it runs in steps.
     steps: Prices,
-    /// What layers take besides their experts in steps.
+    /// What steps take besides their experts.
     besides: Besides,
     /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
     worth: Worth,
@@ -591,14 +591,18 @@ impl<'a> Places<'a> {
         let few = tokens <= STEP_TOKENS;
         let mut state = self.state();
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
+        state.besides.learn()?;
+        let mut turn = (gpu.filter(|_| few))
+            .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
+        if let Some((gpu, turn)) = &mut turn
+            && turn.part == Part::Begin
+        {
+            turn.began = Some((gpu.reached()?, state.waited()));
+        }
         state.arrive()?;
         state.make_room(tokens, lending)?;
         let settled = state.settled(here);
         state.heats.pass(tokens, rows.len());
-        state.besides.learn()?;
-        let turn = (few && gpu.is_some())
-            .then(|| state.besides.turn(TokenCount::of(tokens), &rows))
-            .flatten();
         // A few tokens' layers ask the crew for their host experts in quick succession.
         let awake = few && !settled && rows.clone().any(|row| !state.on_cards(row));
         Ok(Held {
@@ -614,7 +618,7 @@ impl<'a> Places<'a> {
             begun: None,
             picked: None,
             later: Vec::new(),
-            turn,
+            turn: turn.map(|(_, turn)| turn),
             _awake: awake.then(|| crew().awake()),
         })
     }
@@ -720,13 +724,20 @@ impl<'a> Places<'a> {
                 steps: state.steps.speeds(),
                 ..HostLanes::default()
             },
-            layers: state.besides.times(),
+            begins: state.besides.begins(),
+            layers: state.besides.layers(),
+            heads: state.besides.heads(),
             experts: experts.collect(),
         }
     }
 }
 
 impl<'a> State<'a> {
+    /// How many layers have waited for the disk.
+    fn waited(&self) -> usize {
+        self.disk.as_ref().map_or(0, |disk| disk.waited)
+    }
+
     fn layer(&self, row: usize) -> &Layer<'a> {
         self.layers[row].as_ref().expect("a layer that joined")
     }
@@ -1994,7 +2005,8 @@ impl<'a> Held<'_, 'a> {
         picked: &[Picked],
         host: Option<(Bytes, Duration)>,
     ) {
-        let Some(turn) = self.turn.as_mut().filter(|turn| turn.row == row) else {
+        let its = |turn: &&mut Turn| turn.part == Part::Layer(row);
+        let Some(turn) = self.turn.as_mut().filter(its) else {
             return;
         };
         let state = &*self.state;
@@ -2024,27 +2036,31 @@ impl<'a> Held<'_, 'a> {
         turn.experts = took.try_fold(host, |most, took| Some(most.max(took?)));
     }
 
-    /// Goes on to the layer of `moe`, or past the last: the layer this pass is to time begins there, or
+    /// Goes on to the layer of `moe`, or past the last: the part this pass is to time begins there, or
     /// ends.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot time it.
     pub fn enter(&mut self, moe: Option<&Moe<'a>>) -> Result<(), GpuError> {
-        let Some(mut turn) = self.turn.take() else {
-            return Ok(());
-        };
-        let gpu = self.state.cards[self.here].gpu;
-        let read = self.state.disk.as_ref().map_or(0, |disk| disk.waited);
-        if turn.began.is_some() {
-            let (tokens, end) = (TokenCount::of(self.tokens), gpu.reached()?);
+        if self.turn.as_ref().is_some_and(|turn| turn.began.is_some()) {
+            return self.timed();
+        }
+        let to = moe.map_or(Part::Head, |moe| Part::Layer(moe.row));
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.part == to) {
+            let gpu = self.state.cards[self.here].gpu;
+            turn.began = Some((gpu.reached()?, self.state.waited()));
+        }
+        Ok(())
+    }
+
+    /// Ends the part this pass times.
+    fn timed(&mut self) -> Result<(), GpuError> {
+        if let Some(turn) = self.turn.take() {
+            let end = self.state.cards[self.here].gpu.reached()?;
+            let (tokens, read) = (TokenCount::of(self.tokens), self.state.waited());
             self.state.besides.ended(turn, tokens, end, read);
-            return Ok(());
         }
-        if moe.is_some_and(|moe| moe.row == turn.row) {
-            turn.began = Some((gpu.reached()?, read));
-        }
-        self.turn = Some(turn);
         Ok(())
     }
 
@@ -2117,6 +2133,9 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn end(mut self) -> Result<(), GpuError> {
+        if (self.turn.as_ref()).is_some_and(|turn| turn.part == Part::Head) {
+            self.timed()?;
+        }
         self.keep_up()?;
         self.catch_up()?;
         let retries = mem::take(&mut self.state.retries);

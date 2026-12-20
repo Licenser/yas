@@ -34,6 +34,7 @@ fn answer() -> Measured {
         finish: Some((FinishReason::Stop, TokenCount(9))),
         drafted: TokenCount(5),
         drafts_kept: TokenCount(3),
+        sampling: Some(Duration::from_millis(2)),
     }
 }
 
@@ -46,6 +47,9 @@ fn said(board: &Board) -> Value {
     for sample in fields["recent"].as_array_mut().unwrap() {
         let sample = sample.as_object_mut().unwrap();
         assert!(sample.remove("ended_unix_ms").unwrap().is_u64());
+    }
+    if let Some(sampling) = fields["sampling"].as_object_mut() {
+        assert!(sampling.remove("age_seconds").unwrap().is_number());
     }
     stats
 }
@@ -84,6 +88,7 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
             "decode_tokens_per_second": 4.0,
             "finish": "stop",
         }],
+        "sampling": {"milliseconds": 2.0},
         "gpus": [],
         "conversations": {
             "on_gpu": 0,
@@ -97,6 +102,21 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
         "experts_version": 0,
     });
     assert_eq!(said(&board), expected);
+}
+
+/// The time to sample a token is that of the latest answer long enough to know it.
+#[test]
+fn the_time_to_sample_a_token_is_the_latest_known() {
+    let board = Board::new();
+    assert_eq!(said(&board)["sampling"], Value::Null);
+    for (millis, told) in [(Some(2), 2.0), (None, 2.0), (Some(1), 1.0)] {
+        let sampling = millis.map(Duration::from_millis);
+        board.record(Measured {
+            sampling,
+            ..answer()
+        });
+        assert_eq!(said(&board)["sampling"], json!({"milliseconds": told}));
+    }
 }
 
 /// An answer ends at the wall clock's time when the board records it.
@@ -288,7 +308,9 @@ fn the_lanes_are_what_was_told_last() {
             "passes": [],
             "steps": [],
         },
+        "begins": [],
         "layers": [],
+        "heads": [],
         "experts": [],
     });
     assert_eq!(said(&board)["lanes"], expected);

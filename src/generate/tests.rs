@@ -737,6 +737,21 @@ fn a_spans_time_runs_from_its_first_call_to_its_last() {
     assert_eq!(times, [250, 500].map(Duration::from_millis));
 }
 
+/// What passes from one call to the next is the time to sample a token, told once there are a few.
+#[test]
+fn the_time_between_calls_is_that_to_sample_a_token() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    pace.record(count(500), at(0), at(250));
+    pace.record(count(1), at(252), at(400));
+    pace.record(count(1), at(409), at(500));
+    assert_eq!(pace.sampling.typical(), None);
+    pace.record(count(1), at(503), at(700));
+    let typical = pace.sampling.typical().unwrap();
+    assert!((typical - 3e-3).abs() < 1e-9, "{typical}");
+}
+
 /// The first call reads the prompt; the rest decode, timed from the prompt's end to the last one's,
 /// so the work between calls counts too.
 #[test]

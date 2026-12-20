@@ -13,6 +13,7 @@ use crate::prompt::form::{Form, Stage};
 use crate::sampler::{Sampler, Settings};
 use crate::stats::Stretch;
 use crate::stop::{Passed, StopFilter};
+use crate::timings::Rate;
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use crate::tools::{CallReader, Part};
@@ -121,6 +122,8 @@ pub struct Pace {
     pub prefill: Option<Span>,
     /// The calls after it, from the prompt's end.
     pub decode: Option<Span>,
+    /// The times between the latest calls, which sample a token each and send it.
+    pub sampling: Rate<3, 15>,
 }
 
 impl Pace {
@@ -145,6 +148,7 @@ impl Pace {
                 from: prefill.to,
                 to: prefill.to,
             });
+            self.sampling.push((begun - decode.to).as_secs_f64());
             decode.tokens.0 += tokens.0;
             decode.to = ended;
         } else {

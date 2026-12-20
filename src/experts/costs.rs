@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::experts::ExpertId;
-use crate::experts::besides::LayerTime;
+use crate::experts::besides::{LayerTime, PassTime};
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
@@ -674,8 +674,12 @@ pub struct Lanes {
     /// The cards, in their order as places.
     pub(super) cards: Vec<CardLanes>,
     pub(super) host: HostLanes,
+    /// What steps take before their first layer.
+    pub(super) begins: Vec<PassTime>,
     /// What layers take besides their experts in steps.
     pub(super) layers: Vec<LayerTime>,
+    /// What steps take after their last layer.
+    pub(super) heads: Vec<PassTime>,
     /// The experts each layer picks among.
     pub(super) experts: Vec<LayerExperts>,
 }

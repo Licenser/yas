@@ -83,6 +83,15 @@ pub(crate) fn age<S: Serializer>(timed: &Instant, serializer: S) -> Result<S::Ok
 #[serde(transparent)]
 pub struct Milliseconds(pub f64);
 
+/// What work took of late, and when it was last timed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Took {
+    pub milliseconds: Milliseconds,
+    /// Told as the seconds gone by since.
+    #[serde(rename = "age_seconds", serialize_with = "age")]
+    pub timed: Instant,
+}
+
 /// The time a token takes, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -130,6 +139,8 @@ pub struct Measured {
     /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
     pub drafted: TokenCount,
     pub drafts_kept: TokenCount,
+    /// What sampling a token took, from its logits until the model went on, where there were a few.
+    pub sampling: Option<Duration>,
 }
 
 impl From<&Answered> for Measured {
@@ -146,6 +157,7 @@ impl From<&Answered> for Measured {
             finish: answered.finish,
             drafted: answered.drafted,
             drafts_kept: answered.drafts_kept,
+            sampling: (answered.pace.sampling.typical()).map(Duration::from_secs_f64),
         }
     }
 }
@@ -508,6 +520,8 @@ pub struct Stats {
     speeds: Speeds,
     /// The latest answers, oldest first.
     recent: Vec<Sample>,
+    /// What sampling a token took of late.
+    sampling: Option<Took>,
     gpus: Vec<GpuMemory>,
     host: Option<HostMemory>,
     /// The memory the kept conversations held when the GPUs' was told.
@@ -586,6 +600,7 @@ struct State {
     decoding: Duration,
     /// The latest answers, oldest first.
     recent: VecDeque<Sample>,
+    sampling: Option<Took>,
     gpus: Told<Vec<GpuMemory>>,
     conversations: Conversations,
     disk_reads: Vec<ReadSpeed>,
@@ -669,6 +684,12 @@ impl Board {
             state.recent.pop_front();
         }
         state.recent.push_back(sample);
+        if let Some(took) = answer.sampling {
+            state.sampling = Some(Took {
+                milliseconds: Milliseconds(took.as_secs_f64() * 1e3),
+                timed: Instant::now(),
+            });
+        }
         state.gpus.changed = true;
         state.placement.changed = true;
         state.lanes.changed = true;
@@ -756,6 +777,7 @@ impl Board {
                 state.decoding,
             ),
             recent: state.recent.iter().cloned().collect(),
+            sampling: state.sampling,
             gpus,
             host,
             conversations: state.conversations,

@@ -1,69 +1,84 @@
-//! What layers take besides their experts in passes of a few tokens, timed one layer a pass.
+//! What passes of a few tokens take besides their experts, timed one part a pass.
 
 #[cfg(test)]
 mod tests;
 
 use crate::gpu::{GpuError, Reached, TimedWork};
-use crate::stats::{Milliseconds, age};
+use crate::stats::{Milliseconds, Took};
 use crate::timings::Rate;
 use crate::tokens::TokenCount;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// The latest times of each layer, by the tokens of their passes.
+/// The latest times of each part of a pass, by the tokens of the passes.
 #[derive(Debug, Default)]
 pub(super) struct Besides {
     passes: BTreeMap<TokenCount, Turns>,
-    /// The layer timed last, until the GPU is done with it.
+    /// The part timed last, until the GPU is done with it.
     timing: Option<Timing>,
 }
 
-/// The times of a pass's layers by their rows, in seconds, and how many passes were to time one.
+/// A part of a pass that is timed by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Part {
+    /// From the pass's start to its first layer.
+    Begin,
+    /// The layer of a row, but for its experts.
+    Layer(usize),
+    /// From the last layer's end to the pass's, which gives the logits.
+    Head,
+}
+
+/// The times of a pass's parts, in seconds, and how many passes were to time one.
 #[derive(Debug, Default)]
 struct Turns {
-    rows: BTreeMap<usize, Rate<3, 15>>,
+    parts: BTreeMap<Part, Rate<3, 15>>,
     taken: usize,
 }
 
-/// The layer of row `row` in a pass of `tokens` tokens, whose experts took `experts`.
+/// The work of `part` in a pass of `tokens` tokens, whose experts took `experts`.
 #[derive(Debug)]
 struct Timing {
     tokens: TokenCount,
-    row: usize,
-    layer: TimedWork,
+    part: Part,
+    work: TimedWork,
     experts: Duration,
 }
 
-/// The layer a pass is to time.
+/// The part a pass is to time.
 #[derive(Debug)]
 pub(super) struct Turn {
-    pub(super) row: usize,
-    /// Where the GPU was done with the layer before, and how many layers had waited for the disk.
+    pub(super) part: Part,
+    /// Where the GPU was done with what came before, and how many layers had waited for the disk.
     pub(super) began: Option<(Reached, usize)>,
     /// What its experts took, the longest of the places that ran them, once known.
     pub(super) experts: Option<Duration>,
 }
 
 impl Besides {
-    /// The layer of those of `rows` that a pass of `tokens` tokens is to time, each in turn; none
-    /// while the GPU is at the one before.
+    /// The part that a pass of `tokens` tokens through the layers of `rows` is to time, each in turn;
+    /// none while the GPU is at the one before.
     pub(super) fn turn(&mut self, tokens: TokenCount, rows: &Range<usize>) -> Option<Turn> {
         if self.timing.is_some() || rows.is_empty() {
             return None;
         }
         let turns = self.passes.entry(tokens).or_default();
-        let row = rows.start + turns.taken % rows.len();
+        let part = match turns.taken % (rows.len() + 2) {
+            0 => Part::Begin,
+            nth if nth <= rows.len() => Part::Layer(rows.start + nth - 1),
+            _ => Part::Head,
+        };
         turns.taken += 1;
         Some(Turn {
-            row,
+            part,
             began: None,
-            experts: None,
+            experts: (!matches!(part, Part::Layer(_))).then_some(Duration::ZERO),
         })
     }
 
-    /// Takes the layer of `turn` in a pass of `tokens` tokens, done at `end`, unless it waited for the
+    /// Takes the part of `turn` in a pass of `tokens` tokens, done at `end`, unless it waited for the
     /// disk, as `read` layers had by then, or what its experts took is unknown.
     pub(super) fn ended(&mut self, turn: Turn, tokens: TokenCount, end: Reached, read: usize) {
         let Some(((began, before), experts)) = turn.began.zip(turn.experts) else {
@@ -71,13 +86,13 @@ impl Besides {
         };
         self.timing = (before == read).then(|| Timing {
             tokens,
-            row: turn.row,
-            layer: began.until(end),
+            part: turn.part,
+            work: began.until(end),
             experts,
         });
     }
 
-    /// Learns what the layer timed took, once it is done.
+    /// Learns what the part timed took, once it is done.
     ///
     /// # Errors
     ///
@@ -86,37 +101,64 @@ impl Besides {
         let Some(timing) = &self.timing else {
             return Ok(());
         };
-        if let Some(took) = timing.layer.took()? {
-            let (tokens, row) = (timing.tokens, timing.row);
+        if let Some(took) = timing.work.took()? {
+            let (tokens, part) = (timing.tokens, timing.part);
             // A layer quicker than its experts usually are tells nothing of the rest.
             if let Some(besides) = took.checked_sub(timing.experts) {
-                self.push(tokens, row, besides);
+                self.push(tokens, part, besides);
             }
             self.timing = None;
         }
         Ok(())
     }
 
-    /// Adds that the layer of row `row` took `took` besides its experts in a pass of `tokens` tokens.
-    fn push(&mut self, tokens: TokenCount, row: usize, took: Duration) {
+    /// Adds that `part` took `took` besides its experts in a pass of `tokens` tokens.
+    fn push(&mut self, tokens: TokenCount, part: Part, took: Duration) {
         let turns = self.passes.entry(tokens).or_default();
-        turns.rows.entry(row).or_default().push(took.as_secs_f64());
+        turns
+            .parts
+            .entry(part)
+            .or_default()
+            .push(took.as_secs_f64());
     }
 
-    /// Each layer's time that was timed often enough, by the tokens of the passes, then by the rows.
-    pub(super) fn times(&self) -> Vec<LayerTime> {
-        let layers = self.passes.iter().flat_map(|(&tokens, turns)| {
-            (turns.rows.iter()).map(move |(&row, times)| (tokens, row, times))
+    /// The time of each part timed often enough, by the tokens of the passes, then in their order.
+    fn times(&self) -> impl Iterator<Item = (TokenCount, Part, Took)> {
+        let parts = self.passes.iter().flat_map(|(&tokens, turns)| {
+            (turns.parts.iter()).map(move |(&part, times)| (tokens, part, times))
         });
-        layers
-            .filter_map(|(tokens, row, times)| {
-                Some(LayerTime {
-                    row,
-                    tokens,
-                    milliseconds: Milliseconds(times.typical()? * 1e3),
-                    timed: times.last()?,
-                })
-            })
+        parts.filter_map(|(tokens, part, times)| {
+            let took = Took {
+                milliseconds: Milliseconds(times.typical()? * 1e3),
+                timed: times.last()?,
+            };
+            Some((tokens, part, took))
+        })
+    }
+
+    /// Each layer's time, by the tokens of the passes, then by the rows.
+    pub(super) fn layers(&self) -> Vec<LayerTime> {
+        let layers = self.times().filter_map(|(tokens, part, took)| match part {
+            Part::Layer(row) => Some(LayerTime { row, tokens, took }),
+            Part::Begin | Part::Head => None,
+        });
+        layers.collect()
+    }
+
+    /// The time passes take before their first layer, by their tokens.
+    pub(super) fn begins(&self) -> Vec<PassTime> {
+        self.of(Part::Begin)
+    }
+
+    /// The time passes take after their last layer, by their tokens.
+    pub(super) fn heads(&self) -> Vec<PassTime> {
+        self.of(Part::Head)
+    }
+
+    /// The time of `part`, by the tokens of the passes.
+    fn of(&self, part: Part) -> Vec<PassTime> {
+        let its = self.times().filter(|(_, other, _)| *other == part);
+        its.map(|(tokens, _, took)| PassTime { tokens, took })
             .collect()
     }
 }
@@ -126,7 +168,14 @@ impl Besides {
 pub struct LayerTime {
     row: usize,
     tokens: TokenCount,
-    milliseconds: Milliseconds,
-    #[serde(rename = "age_seconds", serialize_with = "age")]
-    timed: Instant,
+    #[serde(flatten)]
+    took: Took,
+}
+
+/// What a part that every pass has once took of late in a pass of `tokens` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PassTime {
+    tokens: TokenCount,
+    #[serde(flatten)]
+    took: Took,
 }

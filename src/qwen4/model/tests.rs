@@ -171,10 +171,11 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
     }
 }
 
-/// Passes of a token tell what each layer takes besides its experts, and the passes' card what it takes
-/// for those it runs, wherever they lie and whether the layers are captured or queued.
+/// Passes of a token tell what each layer takes besides its experts and what comes before the first and
+/// after the last, and the passes' card what it takes for the experts it runs, wherever they lie and
+/// whether the layers are captured or queued.
 #[test]
-fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
+fn passes_of_a_token_time_their_every_part_and_the_cards_experts() {
     // Few enough that some stay in memory, though a layer's experts are smaller than the largest.
     const FEWER: usize = EVERY - 4;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(24));
@@ -187,8 +188,9 @@ fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
                 each(&model, &tokens, &[1; 24]);
                 serde_json::to_value(model.places().lanes()).unwrap()
             });
-            let rows = |told: &Value| told["layers"].as_array().map_or(0, Vec::len);
-            let told = read.by_ref().take(20).find(|told| rows(told) == 3);
+            let times = |told: &Value, of: &str| told[of].as_array().map_or(0, Vec::len);
+            let every = |told: &Value| ["begins", "layers", "heads"].map(|of| times(told, of));
+            let told = read.by_ref().take(20).find(|told| every(told) == [1, 3, 1]);
             let on = gpu.architecture();
             let told = told.unwrap_or_else(|| panic!("{on:?} {experts} {captures}: no times"));
             let layers = told["layers"].as_array().unwrap();
@@ -200,6 +202,10 @@ fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
                     "{what}"
                 );
                 assert!(layer["milliseconds"].as_f64().unwrap() > 0.0, "{what}");
+            }
+            for around in [&told["begins"][0], &told["heads"][0]] {
+                assert_eq!(around["tokens"], json!(1), "{what}");
+                assert!(around["milliseconds"].as_f64().unwrap() > 0.0, "{what}");
             }
             let card = &told["cards"][0];
             let sizes = told["experts"].as_array().unwrap().iter();

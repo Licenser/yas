@@ -168,6 +168,12 @@ function draw(stats) {
   measured(stats);
 }
 
+// A row for each number of tokens that `times` of a part of a step were taken with.
+function around(name, times) {
+  return times.map(({ tokens, milliseconds: ms, age_seconds: age }) =>
+    row(`${name}, steps of ${whole(tokens)}`, ms, ms, `${fixed(ms, 3)} ms · ${span(age)} ago`));
+}
+
 // A row for each number of tokens that layers were timed with: what a layer takes besides its experts
 // on average, against the slowest layer, and how old the oldest time of it is.
 function besides(layers) {
@@ -230,7 +236,13 @@ function measured(stats) {
   const rows = known.map(([name, { bytes_per_second: bytes, age_seconds: age }]) =>
     row(name, bytes, fastest, `${speed(bytes)} · ${span(age)} ago`));
   rows.unshift(...rooms(cards, host));
+  rows.push(...around("Before the first layer", stats.lanes?.begins ?? []));
   rows.push(...besides(stats.lanes?.layers ?? []));
+  rows.push(...around("After the last layer", stats.lanes?.heads ?? []));
+  if (stats.sampling) {
+    const { milliseconds: ms, age_seconds: age } = stats.sampling;
+    rows.push(row("Sampling a token", ms, ms, `${fixed(ms, 3)} ms · ${span(age)} ago`));
+  }
   lanes.hidden = !rows.length;
   lanes.replaceChildren(lanesTitle, ...rows);
 }
