@@ -1,6 +1,6 @@
 use super::{
-    available, block, evictable, group, interleave, left_in, list, make_writable, movable, near,
-    page, read_into, room, swapless,
+    LARGE_PAGE, available, block, evictable, group, interleave, left_in, list, make_writable,
+    movable, near, page, read_into, room, room_for, swapless,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -192,4 +192,34 @@ proptest! {
             prop_assert_eq!(memory[end], 7);
         }
     }
+}
+
+/// Room for many values lies in memory that the system may give large pages.
+#[test]
+fn room_for_many_values_is_in_large_pages() {
+    if !Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
+        return;
+    }
+    let advised = |values: &Vec<u32>| {
+        let at = values.as_ptr().addr() + values.capacity() * size_of::<u32>() / 2;
+        let maps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut held = false;
+        for line in maps.lines() {
+            let range = line
+                .split(' ')
+                .next()
+                .and_then(|range| range.split_once('-'));
+            let ends = range.map(|(a, b)| [a, b].map(|end| usize::from_str_radix(end, 16)));
+            if let Some([Ok(from), Ok(to)]) = ends {
+                held = (from..to).contains(&at);
+            } else if held && let Some(flags) = line.strip_prefix("VmFlags:") {
+                return flags.split_whitespace().any(|flag| flag == "hg");
+            }
+        }
+        panic!("no mapping holds {at:x}");
+    };
+    let many: Vec<u32> = room_for(64 * LARGE_PAGE / size_of::<u32>());
+    assert!(many.is_empty() && many.capacity() * size_of::<u32>() >= 64 * LARGE_PAGE);
+    assert!(advised(&many));
+    assert!(room_for::<u32>(10).capacity() >= 10);
 }

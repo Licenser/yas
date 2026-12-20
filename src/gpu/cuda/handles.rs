@@ -2,6 +2,7 @@
 
 use crate::gpu::handles::Waits;
 use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
+use crate::host;
 use cudarc::driver::sys::{self, CU_MEMHOSTALLOC_PORTABLE, CUevent_flags};
 use cudarc::driver::{
     self, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr,
@@ -273,7 +274,11 @@ impl Queue {
         &self,
         from: &View<'_, T>,
     ) -> Result<Vec<T>, DriverError> {
-        Ok(OnCuda::into_values(self.0.clone_dtoh(&from.0)?))
+        let mut values = host::room_for(from.0.len());
+        // SAFETY: the copy writes every value, or they are dropped unread.
+        unsafe { values.set_len(from.0.len()) };
+        self.0.memcpy_dtoh(&from.0, &mut values)?;
+        Ok(OnCuda::into_values(values))
     }
 
     /// Queues the zeroing of `to`.

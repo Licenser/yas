@@ -3,6 +3,7 @@
 use crate::gpu::handles::Waits;
 use crate::gpu::opencl as cl;
 use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
+use crate::host;
 use std::alloc::{self, Layout};
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -424,7 +425,7 @@ impl Queue {
         &self,
         from: &View<'_, T>,
     ) -> Result<Vec<T>, cl::ClError> {
-        let mut values: Vec<T> = Vec::with_capacity(from.len);
+        let mut values: Vec<T> = host::room_for(from.len);
         let (to, bytes) = (values.as_mut_ptr().cast(), from.len * size_of::<T>());
         // SAFETY: the copy writes the `len` values whole before it returns.
         let copy = || unsafe { self.0.copy_raw(to, pointer(from.at), bytes, true) };

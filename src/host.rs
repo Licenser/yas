@@ -26,6 +26,27 @@ pub fn page() -> usize {
     })
 }
 
+/// Bytes of a large page of the system's memory.
+const LARGE_PAGE: usize = 2 << 20;
+
+/// An empty vector with room for `len` values, in large pages where it has room for whole ones: the
+/// system clears each page as it is first written, which takes longer than a GPU's copy for small ones.
+pub(crate) fn room_for<T>(len: usize) -> Vec<T> {
+    let mut values = Vec::with_capacity(len);
+    let bytes = len * size_of::<T>();
+    if bytes >= 2 * LARGE_PAGE {
+        let at: *mut T = values.as_mut_ptr();
+        let skipped = at.addr().next_multiple_of(page()) - at.addr();
+        // SAFETY: the pages from there on lie in the vector's memory, whose bytes stay as they are;
+        // a system without large pages only says so.
+        unsafe {
+            let from = at.byte_add(skipped).cast();
+            libc::madvise(from, bytes - skipped, libc::MADV_HUGEPAGE);
+        }
+    }
+    values
+}
+
 /// Lets the process write the pages that hold `bytes`, mapped memory of its own.
 ///
 /// # Errors
