@@ -1,9 +1,7 @@
-use crate::experts::fixture::{
-    DISK, Laid, MEMORY, both, cards, drawn_alike, on, step, wait_for_copies,
-};
+use crate::experts::fixture::{DISK, Laid, MEMORY, both, drawn_alike, on, step, wait_for_copies};
 use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
 use crate::experts::places::tests::{
-    DIM, assert_within, laid_by, laid_in, layer, lend, loaded, span, tokens,
+    DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
 };
 use crate::experts::places::{Places, Settings, State};
 use crate::experts::{ExpertId, Moe, Owner, PlaceId};
@@ -113,7 +111,7 @@ fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
 #[test]
 fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
     let mut rng = StdRng::seed_from_u64(71);
-    for both in cards() {
+    for both in one_card() {
         for cards in [&both[..1], &both[..]] {
             let [(places, layers), (all, whole)] = laid(cards);
             plan(&places, &layers, &mut rng);
@@ -165,7 +163,7 @@ fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
 #[test]
 fn the_plan_brings_the_experts_that_tokens_pick() {
     let mut rng = StdRng::seed_from_u64(72);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let [(places, layers), _] = laid(&[gpu]);
         plan(&places, &layers, &mut rng);
         for _ in 0..2 {
@@ -191,7 +189,7 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
 #[test]
 fn experts_stay_on_their_cards_until_there_is_a_plan() {
     let mut rng = StdRng::seed_from_u64(76);
-    for cards in cards() {
+    for cards in one_card() {
         let [(places, layers), _] = laid(&cards);
         let there = || {
             let on = |&place: &PlaceId| (place.0 < cards.len()).then_some(place);
@@ -202,7 +200,8 @@ fn experts_stay_on_their_cards_until_there_is_a_plan() {
         let (before, x) = (there(), tokens(1, &mut rng));
         for singly in [true, false] {
             places.answers_singly(singly);
-            for _ in 0..40 {
+            // With drafts, the experts that a token picks move in its first step.
+            for _ in 0..4 {
                 step(&places, &layers, &x);
                 for gpu in cards {
                     wait_for_copies(gpu);
@@ -233,7 +232,7 @@ fn steps_without_a_card_go_by_no_plan() {
 fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
     let mut rng = StdRng::seed_from_u64(73);
     let file = layer(74);
-    for cards in cards() {
+    for cards in one_card() {
         let laid = |experts| loaded(file, cards.into_iter().take(1), experts, None);
         let (part, whole) = (laid(2), laid(EXPERTS));
         plan(&part.places, slice::from_ref(&part.moe), &mut rng);
@@ -262,7 +261,7 @@ fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
 fn the_first_step_goes_by_a_plan_though_lent_memory_is_to_be_filled() {
     let mut rng = StdRng::seed_from_u64(79);
     let file = layer(80);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let laid = loaded(file, [gpu], 2, None);
         plan(&laid.places, slice::from_ref(&laid.moe), &mut rng);
         {
@@ -285,7 +284,7 @@ fn the_first_step_goes_by_a_plan_though_lent_memory_is_to_be_filled() {
 #[test]
 fn a_read_beside_the_steps_tells_what_it_took() {
     let mut rng = StdRng::seed_from_u64(81);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let [(places, layers), _] = laid(&[gpu]);
         plan(&places, &layers, &mut rng);
         let mut state = places.state();

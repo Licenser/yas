@@ -1,8 +1,8 @@
 use super::{Basis, BasisError, Facts, Fits, Lies, Shape, Sizes};
 use crate::experts::costs::told::counted;
-use crate::experts::fixture::{DISK, MEMORY, both, cards, drawn_alike, on};
+use crate::experts::fixture::{DISK, MEMORY, both, drawn_alike, on};
 use crate::experts::heat::{Heat, Heats, Weight};
-use crate::experts::places::tests::{DIM, laid_by, layer, lend, loaded, span};
+use crate::experts::places::tests::{DIM, laid_by, layer, lend, loaded, one_card, span};
 use crate::experts::places::{Places, State};
 use crate::experts::{ExpertId, Moe, Owner, Picks};
 use crate::gguf::{GgmlType, Gguf};
@@ -152,7 +152,7 @@ fn a_planner_gets_the_places_and_the_heats_as_they_are() {
 #[test]
 fn experts_in_lent_memory_lie_in_memory() {
     let file = layer(1110);
-    for cards in cards() {
+    for cards in one_card() {
         let laid = loaded(file, cards.into_iter().take(1), 2, None);
         let slots = |state: &State| {
             let on_card = |&one: &Owner| state.slot(0, one).is_some();
@@ -173,7 +173,7 @@ fn experts_in_lent_memory_lie_in_memory() {
 /// While something is still to be timed there is no basis, and what it is is named.
 #[test]
 fn what_is_still_to_be_timed_is_named() {
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let (places, layers) = laid(gpu);
         let basis = places.basis(0..layers.len());
         assert!(

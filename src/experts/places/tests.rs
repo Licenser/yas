@@ -28,6 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, iter};
 
+/// The first card twice, as what places do with experts is the same on any card.
+pub(super) fn one_card() -> impl Iterator<Item = [&'static Gpu; 2]> {
+    cards().take(1)
+}
+
 /// The width of the layers' tokens.
 pub(super) const DIM: usize = 256;
 
@@ -167,7 +172,7 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
     let second = iter::repeat_with(|| tokens(1, &mut rng))
         .find(|x| picks(x).iter().all(|id| !picks(&first).contains(id)))
         .unwrap();
-    for cards in cards() {
+    for cards in one_card() {
         let others = |e: usize| (picks(&first).contains(&e), picks(&second).contains(&e));
         // Two experts in each place but memory, none of them hot yet; memory holds one of each two.
         let cold: Vec<usize> = (0..EXPERTS)
@@ -216,7 +221,7 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
 fn picks_the_gpu_runs_by_itself_follow_the_experts() {
     let mut rng = StdRng::seed_from_u64(53);
     let file = layer(54);
-    for cards in cards() {
+    for cards in one_card() {
         let laid = |seat: fn(usize) -> Seat| {
             Laid::new(
                 file,
@@ -259,7 +264,7 @@ fn picks_the_gpu_runs_by_itself_follow_the_experts() {
 fn a_table_is_timed_as_it_is_brought_up_to_date() {
     let mut rng = StdRng::seed_from_u64(55);
     let file = layer(54);
-    for cards in cards() {
+    for cards in one_card() {
         let laid = |seat: fn(usize) -> Seat| {
             let moe = layer_in(file, 2, 0.0);
             Laid::new(file, moe, cards, Settings::default(), seat)
@@ -331,7 +336,7 @@ fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
     let (long, short) = (tokens(LONG, &mut rng), tokens(2, &mut rng));
     let (long_out, short_out) = (host.run(&long), host.run(&short));
     let lent = Bytes(2 * span(file).0);
-    for cards in cards() {
+    for cards in one_card() {
         for count in [1, 2] {
             let laid = loaded(file, cards.into_iter().take(count), 2, None);
             let heats = |laid: &Laid| -> Vec<Owner> { laid.places.state().heats.hottest() };
@@ -384,7 +389,7 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
     let long = tokens(LONG, &mut rng);
     let want = host.run(&long);
     let two = Bytes(2 * span(file).0);
-    for cards in cards() {
+    for cards in one_card() {
         for first_is_hotter in [true, false] {
             let laid = loaded(file, [cards[0]], 2, None);
             let lent = |unused: Bytes| {
@@ -439,7 +444,7 @@ fn copies_come_back_over_the_passes_after_a_long_one() {
     let short = tokens(2, &mut rng);
     let want = host.run(&short);
     let two = Bytes(2 * span(file).0);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         for at_once in [1, 3, AT_ONCE] {
             let laid = loaded(file, [gpu], 2, None);
             laid.places.state().streaming.as_mut().unwrap().at_once = at_once;
@@ -484,7 +489,7 @@ fn copies_come_back_over_the_passes_after_a_long_one() {
 fn the_loan_follows_the_room_of_the_conversation() {
     let file = layer(61);
     let two = Bytes(2 * span(file).0);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let laid = loaded(file, [gpu], 2, None);
         lend(&laid, gpu, two);
         pass_beside(&laid, gpu, LONG, two);
@@ -532,7 +537,7 @@ fn the_loan_follows_the_room_of_the_conversation() {
 fn a_sequence_that_lacks_memory_gets_back_what_experts_were_lent() {
     let file = layer(56);
     let two = Bytes(2 * span(file).0);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let laid = loaded(file, [gpu], 2, None);
         for unused in [two, Bytes(2 * two.0)] {
             lend(&laid, gpu, unused);
@@ -559,7 +564,7 @@ fn a_sequence_that_lacks_memory_gets_back_what_experts_were_lent() {
 #[test]
 fn with_every_expert_on_the_card_nothing_is_kept_for_others() {
     let file = layer(55);
-    for cards in cards() {
+    for cards in one_card() {
         let laid = loaded(file, cards, EXPERTS, None);
         assert_eq!(laid.places.places(), [vec![PlaceId(0); EXPERTS]]);
         let held = laid.places.pass(Some(cards[0]), 0..1, 1, None).unwrap();
@@ -583,7 +588,7 @@ fn networks_share_the_places_by_one_order_of_heat() {
     let bytes: Vec<u8> = counts.flat_map(u32::to_le_bytes).collect();
     let profile = Profile::from_bytes(&bytes, EXPERTS).unwrap();
     let x = tokens(40, &mut rng);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let settings = Settings {
             profile: Some(&profile),
             card: room(files[0], EXPERTS),
@@ -621,7 +626,7 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
     };
     let x = tokens(4 * STEP_TOKENS, &mut rng);
     let want = laid(&[]).run(&x);
-    for [card, _] in cards() {
+    for [card, _] in one_card() {
         for (link, host) in [(1e-3, 1e-9), (1e-9, 1e-3)] {
             let laid = laid(&[card]);
             {
@@ -645,7 +650,7 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
 fn the_hosts_experts_are_timed_apart_in_steps_and_in_chunks() {
     let mut rng = StdRng::seed_from_u64(67);
     let file = layer(68);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         for (count, want) in [
             (1, [1, 0]),
             (STEP_TOKENS, [1, 0]),
@@ -688,7 +693,7 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
     let x = tokens(LONG, &mut rng);
     let moe = layer_in(file, 2, 0.0);
     let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
-    for [card, _] in cards() {
+    for [card, _] in one_card() {
         for (link, host) in [(1e-3, 1e-12), (1e-15, 1e-3)] {
             let laid = loaded(file, [card], 2, None);
             {
@@ -724,7 +729,7 @@ fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
         ram: Some(Bytes(0)),
         ..Settings::default()
     };
-    for [card, _] in cards() {
+    for [card, _] in one_card() {
         let (places, layers) = together(&files, &[card], settings, LONG);
         {
             let state = places.state();
@@ -750,7 +755,7 @@ fn copies_ahead_go_over_until_a_wait_ends() {
     let x = tokens(LONG, &mut rng);
     let moe = layer_in(file, 2, 0.0);
     let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
-    for [card, _] in cards() {
+    for [card, _] in one_card() {
         let laid = loaded(file, [card], 2, None);
         for (polls, whole) in [(0, None), (2, Some(false)), (usize::MAX, Some(true))] {
             let mut held = laid.places.pass(Some(card), 0..1, LONG, None).unwrap();
@@ -798,7 +803,7 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
         card: room(files[0], 4),
         ..Settings::default()
     };
-    for cards in cards() {
+    for cards in one_card() {
         for count in [1, 2] {
             let (places, layers) = together(&files, &cards[..count], settings, LONG);
             {
@@ -898,7 +903,7 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
             let (x, picks) = text.unwrap();
             (row, host[row].run(&x), x, picks)
         });
-        for cards in cards() {
+        for cards in one_card() {
             let settings = Settings {
                 card,
                 ram: Some(Bytes(ram)),
@@ -939,7 +944,7 @@ fn an_expert_gets_the_place_chosen_for_it() {
     let large = drawn_alike(5, 65, DIM, GgmlType::Q8_0);
     let small = drawn_alike(8, 66, DIM, GgmlType::IQ1_M);
     let [wide, moving, narrow] = [(0, ExpertId(0)), (1, ExpertId(0)), (1, ExpertId(1))];
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let seat = |expert| if expert == moving { on(0) } else { both(0) };
         let (places, layers) = laid_by(&[large, small], Some(gpu), seat);
         let queue = |run, layers| {
@@ -971,7 +976,7 @@ fn an_expert_gets_the_place_chosen_for_it() {
 fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
     let file = layer(67);
     let [old, kept, new] = [0, 1, 2].map(|id| (0, ExpertId(id)));
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let seat = |expert| match expert {
             _ if expert == old => both(0),
             _ if expert == kept => on(0),
@@ -1033,7 +1038,7 @@ fn half_on_disk((_, ExpertId(id)): Owner) -> Seat {
 #[test]
 fn experts_on_disk_run_as_those_in_memory() {
     let files: Vec<&Gguf> = (0..8).map(|seed| layer(900 + seed)).collect();
-    let gpus = iter::once(None).chain(cards().map(|[gpu, _]| Some(gpu)));
+    let gpus = iter::once(None).chain(one_card().map(|[gpu, _]| Some(gpu)));
     for gpu in gpus {
         let (memory, expected) = laid_by(&files, gpu, |_| MEMORY);
         let (disk, layers) = laid_by(&files, gpu, half_on_disk);
@@ -1069,7 +1074,7 @@ fn long_passes_run_experts_on_disk() {
     let files: Vec<&Gguf> = (0..8).map(|seed| layer(920 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(18);
     let x = tokens(LONG, &mut rng);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let settings = |most| Settings {
             card: room(files[0], 6),
             most,
@@ -1111,7 +1116,7 @@ fn long_passes_run_experts_on_disk() {
 /// memory for each long pass, wherever it runs: smaller ones never take their places.
 #[test]
 fn smaller_experts_from_disk_leave_larger_ones_their_places() {
-    let [gpu, _] = cards().next().unwrap();
+    let [gpu, _] = one_card().next().unwrap();
     let mut rng = StdRng::seed_from_u64(21);
     let x = tokens(LONG, &mut rng);
     for large in [2, 4, 7] {
@@ -1323,7 +1328,7 @@ fn the_coldest_make_way_for_copies_where_that_saves_time() {
     };
     let mut rng = StdRng::seed_from_u64(23);
     let (text, many) = (tokens(1, &mut rng), tokens(40, &mut rng));
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let (whole, expected) = laid_by(&files, Some(gpu), |_| MEMORY);
         let want = [&text, &many].map(|x| run_all(&whole, &expected, x));
         let two = Bytes(2 * bytes(files[0]));
@@ -1376,7 +1381,7 @@ fn the_copies_of_swaps_are_timed_each_way() {
         _ => MEMORY,
     };
     let mut rng = StdRng::seed_from_u64(25);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let (places, layers) = tight(&files, gpu, seat, 0.0, None);
         for _ in 0..30 {
             run_all(&places, &layers, &tokens(1, &mut rng));
@@ -1419,7 +1424,7 @@ fn ways_that_passes_leave_unused_are_timed_between_them() {
     let files: Vec<&Gguf> = (0..3).map(|seed| layer(1070 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(27);
     let x = tokens(40, &mut rng);
-    let gpus = cards().map(|[gpu, _]| Some(gpu));
+    let gpus = one_card().map(|[gpu, _]| Some(gpu));
     for gpu in iter::once(None).chain(gpus) {
         let seat = |(_, ExpertId(id)): Owner| match gpu {
             Some(_) if id < 3 => on(0),
@@ -1463,7 +1468,7 @@ fn copies_without_use_give_their_places_to_experts_from_disk() {
     };
     let mut rng = StdRng::seed_from_u64(24);
     let text = tokens(1, &mut rng);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let (places, layers) = tight(&files, gpu, seat, 0.0, None);
         let there = places.on_disk().len();
         for _ in 0..31 {
@@ -1502,7 +1507,7 @@ fn a_failed_read_fails_its_pass_alone() {
 #[test]
 fn a_load_times_the_copies_of_experts_to_the_cards() {
     let file = layer(62);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let moe = layer_in(file, 2, 0.0);
         let matrix = moe.routed.sizes(ExpertId(0)).map(|size| size.0);
         let settings = Settings {
@@ -1521,7 +1526,7 @@ fn a_load_times_the_copies_of_experts_to_the_cards() {
 #[test]
 fn steps_on_trial_move_no_expert_and_heat_none() {
     let file = layer(60);
-    for [gpu, _] in cards() {
+    for [gpu, _] in one_card() {
         let settings = Settings {
             card: room(file, 3),
             ..Settings::default()
