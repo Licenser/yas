@@ -5,7 +5,6 @@ use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
 use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, span, tokens,
 };
-use crate::experts::places::unused::Unused;
 use crate::experts::places::{Places, Settings, State};
 use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
@@ -64,24 +63,24 @@ fn step_of(laid: &Laid<'static>, x: &[f32]) -> Vec<f32> {
     sums(&picks).remove(0)
 }
 
-/// Runs steps of single tokens through `layers` until they go by a plan.
+/// Times the steps through `layers` and the ways of experts as a load does, then runs a prompt and a step of a
+/// single token, which goes by a plan.
 fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
+    // A layer that waits for the disk in a step goes untimed in it.
+    let timed = places.on_trial(|| {
+        (0..100).any(|_| {
+            step(places, layers, &tokens(1, rng));
+            places.sampled(Duration::from_micros(60));
+            places.steps_are_timed()
+        })
+    });
+    assert!(timed, "steps time every part");
+    places.time_links().unwrap();
     places.answers_singly(true);
-    // The tables are there from the first step on.
+    step(places, layers, &tokens(8, rng));
     step(places, layers, &tokens(1, rng));
-    let mut unused = Unused::default();
-    while unused.slice(places).unwrap() {}
-    for _ in 0..300 {
-        step(places, layers, &tokens(1, rng));
-        places.sampled(Duration::from_micros(60));
-        if places.state().planned.is_some() {
-            return;
-        }
-        for gpu in places.state().cards.iter().map(|card| card.gpu) {
-            wait_for_copies(gpu);
-        }
-    }
-    panic!("no step goes by a plan");
+    let planned = places.state().planned.is_some();
+    assert!(planned, "the first step goes by a plan");
 }
 
 /// The places there are: in memory, and on each card for good.
