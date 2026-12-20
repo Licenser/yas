@@ -10,9 +10,9 @@ use crate::experts::places::{Places, Settings, State};
 use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu};
+use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
-use std::array;
+use std::iter;
 use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,8 +109,9 @@ fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
     picks.collect()
 }
 
-/// Steps by a plan give what steps give with every expert on the card, while the plan moves experts and
-/// where passes of more tokens come between, and no place is lost.
+/// Steps by a plan give what steps give with every expert on the card while its copies, reads and table updates
+/// bring a token's experts to the card, one from disk too; a pass of a few tokens ends the plan, the next step
+/// starts another, and no place is lost.
 #[test]
 fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
     let mut rng = StdRng::seed_from_u64(71);
@@ -120,14 +121,30 @@ fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
             plan(&places, &layers, &mut rng);
             places.state().end_plan().unwrap();
             let there = count(&places.state());
-            // Tokens that come again make their experts hot.
-            let often: [Vec<f32>; 3] = array::from_fn(|_| tokens(1, &mut rng));
-            let mut planned = 0;
-            for at in 0..150 {
-                let x = match rng.random_range(0..20) {
-                    0 => tokens(3, &mut rng),
-                    1..6 => tokens(1, &mut rng),
-                    _ => often[at / 50].clone(),
+            let lies = |expert: Owner| {
+                let state = places.state();
+                let held = state.layer(expert.0).routed.space(expert.1).is_some();
+                held || state.cards.iter().any(|card| card.holds(expert))
+            };
+            // A token that picks an expert that only the disk holds.
+            let (x, read) = iter::repeat_with(|| tokens(1, &mut rng))
+                .find_map(|x| {
+                    let read = picked(&layers, &x).into_iter().find(|&one| !lies(one));
+                    read.map(|read| (x, read))
+                })
+                .unwrap();
+            let before = places.for_good();
+            for at in 0..20 {
+                if at == 10 {
+                    assert!(
+                        lies(read) && places.for_good() != before,
+                        "{read:?} on disk"
+                    );
+                }
+                let x = if at == 10 {
+                    tokens(3, &mut rng)
+                } else {
+                    x.clone()
                 };
                 let (got, want) = (step(&places, &layers, &x), step(&all, &whole, &x));
                 let what = format!("step {at} on {} cards", cards.len());
@@ -136,11 +153,8 @@ fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
                         assert_within(ROUNDING, got, &want, &what);
                     }
                 }
-                let state = places.state();
-                assert_eq!(state.planned.is_some(), x.len() == DIM, "{what}");
-                planned += usize::from(state.planned.is_some());
+                assert_eq!(places.state().planned.is_some(), x.len() == DIM, "{what}");
             }
-            assert!(planned > 100);
             places.state().end_plan().unwrap();
             assert_eq!(count(&places.state()), there);
             assert!(!places.state().moving());
