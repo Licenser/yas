@@ -1,4 +1,5 @@
-//! What passes of a few tokens take besides their experts, timed one part a pass.
+//! What passes of a few tokens take besides their experts, timed one part a pass, or every part where that
+//! is asked for.
 
 #[cfg(test)]
 mod tests;
@@ -8,7 +9,7 @@ use crate::stats::Took;
 use crate::timings::Rate;
 use crate::tokens::TokenCount;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 use yas_plan::live;
@@ -17,8 +18,10 @@ use yas_plan::live;
 #[derive(Debug, Default)]
 pub(super) struct Besides {
     passes: BTreeMap<TokenCount, Turns>,
-    /// The part timed last, until the GPU is done with it.
-    timing: Option<Timing>,
+    /// Whether each pass times every part.
+    every: bool,
+    /// The parts timed last, until the GPU is done with them.
+    timing: VecDeque<Timing>,
 }
 
 /// A part of a pass that is timed by itself.
@@ -48,22 +51,62 @@ struct Timing {
     experts: Duration,
 }
 
-/// The part a pass is to time.
-#[derive(Debug)]
+/// What a pass is to time.
+#[derive(Debug, Default)]
 pub(super) struct Turn {
-    pub(super) part: Part,
+    /// The only part to time, or every one.
+    only: Option<Part>,
+    under_way: Option<UnderWay>,
+    /// What the experts of the layers run so far took, by the rows, where known.
+    experts: BTreeMap<usize, Duration>,
+}
+
+/// A part that a pass is at.
+#[derive(Debug)]
+struct UnderWay {
+    part: Part,
     /// Where the GPU was done with what came before, and how many layers had waited for the disk.
-    pub(super) began: Option<(Reached, usize)>,
-    /// What its experts took, the longest of the places that ran them, once known.
-    pub(super) experts: Option<Duration>,
+    began: (Reached, usize),
+}
+
+impl Turn {
+    /// Whether `part` is to be timed.
+    pub(super) fn times(&self, part: Part) -> bool {
+        self.only.is_none_or(|only| only == part)
+    }
+
+    /// Has `part` begin where the GPU has `reached`, once `read` layers had waited for the disk.
+    pub(super) fn begin(&mut self, part: Part, reached: Reached, read: usize) {
+        let began = (reached, read);
+        self.under_way = Some(UnderWay { part, began });
+    }
+
+    /// The part being timed.
+    pub(super) fn under_way(&self) -> Option<Part> {
+        self.under_way.as_ref().map(|under_way| under_way.part)
+    }
+
+    /// Notes that the experts of the layer of row `row` took `took`, the longest of the places that ran
+    /// them, where that is known.
+    pub(super) fn ran(&mut self, row: usize, took: Option<Duration>) {
+        self.experts.extend(took.map(|took| (row, took)));
+    }
 }
 
 impl Besides {
-    /// The part that a pass of `tokens` tokens through the layers of `rows` is to time, each in turn;
-    /// none while the GPU is at the one before.
+    /// Has each pass from now on time every part, or one in turn.
+    pub(super) fn time_every(&mut self, every: bool) {
+        self.every = every;
+    }
+
+    /// What a pass of `tokens` tokens through the layers of `rows` is to time: every part, or each in
+    /// turn; nothing while the GPU is at what was timed before.
     pub(super) fn turn(&mut self, tokens: TokenCount, rows: &Range<usize>) -> Option<Turn> {
-        if self.timing.is_some() || rows.is_empty() {
+        if !self.timing.is_empty() || rows.is_empty() {
             return None;
+        }
+        if self.every {
+            return Some(Turn::default());
         }
         let turns = self.passes.entry(tokens).or_default();
         let part = match turns.taken % (rows.len() + 2) {
@@ -73,38 +116,43 @@ impl Besides {
         };
         turns.taken += 1;
         Some(Turn {
-            part,
-            began: None,
-            experts: (!matches!(part, Part::Layer(_))).then_some(Duration::ZERO),
+            only: Some(part),
+            ..Turn::default()
         })
     }
 
-    /// Takes the part of `turn` in a pass of `tokens` tokens, done at `end`, unless it waited for the
-    /// disk, as `read` layers had by then, or what its experts took is unknown.
-    pub(super) fn ended(&mut self, turn: Turn, tokens: TokenCount, end: Reached, read: usize) {
-        let Some(((began, before), experts)) = turn.began.zip(turn.experts) else {
+    /// Takes the part of `turn` under way in a pass of `tokens` tokens, done at `end`, unless it waited for
+    /// the disk, as `read` layers had by then, or what its experts took is unknown.
+    pub(super) fn ended(&mut self, turn: &mut Turn, tokens: TokenCount, end: Reached, read: usize) {
+        let Some(UnderWay { part, began }) = turn.under_way.take() else {
             return;
         };
-        self.timing = (before == read).then(|| Timing {
+        let experts = match part {
+            Part::Layer(row) => turn.experts.remove(&row),
+            Part::Begin | Part::Head => Some(Duration::ZERO),
+        };
+        let (began, before) = began;
+        let timing = experts.filter(|_| before == read).map(|experts| Timing {
             tokens,
-            part: turn.part,
+            part,
             work: began.until(end),
             experts,
         });
+        self.timing.extend(timing);
     }
 
-    /// Learns what the part timed took, once it is done.
+    /// Learns what the parts timed took, as far as they are done.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when its work failed.
+    /// [`GpuError::Driver`] when their work failed.
     pub(super) fn learn(&mut self) -> Result<(), GpuError> {
-        let Some(timing) = &self.timing else {
-            return Ok(());
-        };
-        if let Some(took) = timing.work.took()? {
+        while let Some(timing) = self.timing.front() {
+            let Some(took) = timing.work.took()? else {
+                break;
+            };
             self.push(timing.tokens, timing.part, took, timing.experts);
-            self.timing = None;
+            self.timing.pop_front();
         }
         Ok(())
     }

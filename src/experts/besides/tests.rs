@@ -19,7 +19,8 @@ proptest! {
         let mut turns = vec![BTreeMap::from_iter(parts.map(|part| (part, 0_usize))); 4];
         for tokens in passes {
             let turn = besides.turn(TokenCount(tokens), &rows).unwrap();
-            *turns[tokens as usize].get_mut(&turn.part).expect("a part of the pass") += 1;
+            let part = turn.only.expect("one part");
+            *turns[tokens as usize].get_mut(&part).expect("a part of the pass") += 1;
         }
         for parts in &turns {
             let (least, most) = (parts.values().min().unwrap(), parts.values().max().unwrap());

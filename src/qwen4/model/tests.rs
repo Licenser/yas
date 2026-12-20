@@ -215,6 +215,27 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
     }
 }
 
+/// Passes of a token that time every part know them all after a few, wherever the experts lie and whether
+/// the layers are captured or queued.
+#[test]
+fn a_few_passes_that_time_every_part_know_them_all() {
+    const FEW: usize = 8;
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(FEW));
+    for gpu in own_of_each_architecture() {
+        for (experts, captures) in [(EVERY, true), (4, true), (4, false), (0, true)] {
+            gpu.set_captures(captures);
+            let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
+            model.places().time_every_part(true);
+            each(&model, &tokens, &[1; FEW]);
+            let told = serde_json::to_value(model.places().lanes()).unwrap();
+            let times = ["begins", "layers", "heads"].map(|of| told[of].as_array().unwrap().len());
+            let on = gpu.architecture();
+            assert_eq!(times, [1, 3, 1], "{on:?} {experts} {captures}");
+        }
+        gpu.set_captures(true);
+    }
+}
+
 /// Passes of a token tell what each layer takes besides its experts and what comes before the first and
 /// after the last, and the passes' card what it takes for the experts it runs, wherever they lie and
 /// whether the layers are captured or queued.

@@ -609,9 +609,9 @@ impl<'a> Places<'a> {
         let mut turn = (gpu.filter(|_| few))
             .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
         if let Some((gpu, turn)) = &mut turn
-            && turn.part == Part::Begin
+            && turn.times(Part::Begin)
         {
-            turn.began = Some((gpu.reached()?, state.waited()));
+            turn.begin(Part::Begin, gpu.reached()?, state.waited());
         }
         state.arrive()?;
         state.make_room(tokens, lending)?;
@@ -645,6 +645,11 @@ impl<'a> Places<'a> {
     /// steps move experts by plans alone.
     pub fn answers_singly(&self, singly: bool) {
         self.state().single = singly;
+    }
+
+    /// Has each pass of a few tokens from now on time every one of its parts, or one in turn.
+    pub fn time_every_part(&self, every: bool) {
+        self.state().besides.time_every(every);
     }
 
     /// Learns that sampling a token by its scores took `took`.
@@ -1988,9 +1993,9 @@ impl<'a> Held<'_, 'a> {
         Ok(out)
     }
 
-    /// Notes what the experts of the layer of row `row` took, where that is the one to time: the
-    /// longest of the host's run `host` and the cards' of the `picked` ones each holds, the pass's of
-    /// `here` bytes where told.
+    /// Notes what the experts of the layer of row `row` took, where that is to be timed: the longest of
+    /// the host's run `host` and the cards' of the `picked` ones each holds, the pass's of `here` bytes
+    /// where told.
     fn ran(
         &mut self,
         row: usize,
@@ -1998,7 +2003,7 @@ impl<'a> Held<'_, 'a> {
         picked: &[Picked],
         host: Option<(Bytes, Duration)>,
     ) {
-        let its = |turn: &&mut Turn| turn.part == Part::Layer(row);
+        let its = |turn: &&mut Turn| turn.times(Part::Layer(row));
         let Some(turn) = self.turn.as_mut().filter(its) else {
             return;
         };
@@ -2026,36 +2031,37 @@ impl<'a> Held<'_, 'a> {
             .filter(|(bytes, _)| *bytes > 0)
             .map(|(bytes, card)| card.takes(self.tokens, Bytes(bytes)));
         let host = host.map_or(Duration::ZERO, |(_, took)| took);
-        turn.experts = took.try_fold(host, |most, took| Some(most.max(took?)));
+        turn.ran(row, took.try_fold(host, |most, took| Some(most.max(took?))));
     }
 
-    /// Goes on to the layer of `moe`, or past the last: the part this pass is to time begins there, or
-    /// ends.
+    /// Goes on to the layer of `moe`, or past the last: a part that this pass times ends there, and the
+    /// next that it is to time begins.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot time it.
     pub fn enter(&mut self, moe: Option<&Moe<'a>>) -> Result<(), GpuError> {
-        let timing = (self.turn.as_ref()).is_some_and(|turn| turn.began.is_some());
-        if timing {
+        if self.under_way().is_some() {
             self.timed()?;
         }
         let row = moe.map(|moe| moe.row);
         (self.state).by_plan(|planned, state| planned.enter(state, row))?;
-        if timing {
-            return Ok(());
-        }
-        let to = moe.map_or(Part::Head, |moe| Part::Layer(moe.row));
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.part == to) {
+        let to = row.map_or(Part::Head, Part::Layer);
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.times(to)) {
             let gpu = self.state.cards[self.here].gpu;
-            turn.began = Some((gpu.reached()?, self.state.waited()));
+            turn.begin(to, gpu.reached()?, self.state.waited());
         }
         Ok(())
     }
 
-    /// Ends the part this pass times.
+    /// The part this pass is timing.
+    fn under_way(&self) -> Option<Part> {
+        self.turn.as_ref().and_then(Turn::under_way)
+    }
+
+    /// Ends the part this pass is timing.
     fn timed(&mut self) -> Result<(), GpuError> {
-        if let Some(turn) = self.turn.take() {
+        if let Some(turn) = &mut self.turn {
             let end = self.state.cards[self.here].gpu.reached()?;
             let (tokens, read) = (TokenCount::of(self.tokens), self.state.waited());
             self.state.besides.ended(turn, tokens, end, read);
@@ -2128,7 +2134,7 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn end(mut self) -> Result<(), GpuError> {
-        if (self.turn.as_ref()).is_some_and(|turn| turn.part == Part::Head) {
+        if self.under_way() == Some(Part::Head) {
             self.timed()?;
         }
         self.keep_up()?;
