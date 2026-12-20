@@ -108,21 +108,17 @@ enum Unplanned {
 }
 
 impl<'a> State<'a> {
-    /// Whether the answer's steps may go by a plan.
-    fn plans(&self) -> bool {
-        self.single && !self.unplanned && !self.fills()
-    }
-
     /// Whether a step through the layers of `rows` goes on by the plan of the one before.
     pub(super) fn goes_on(&self, rows: &Range<usize>) -> bool {
         let planned = self.planned.as_ref();
-        self.single && planned.is_some_and(|planned| planned.goes_on(rows))
+        planned.is_some_and(|planned| planned.goes_on(rows))
     }
 
     /// Has the steps through the layers of `rows` go by a plan from now on, once all is timed that a planner
     /// goes by; gives whether they do.
     pub(super) fn go_by_plan(&mut self, rows: &Range<usize>) -> Result<bool, GpuError> {
-        if !self.plans() || self.disk.as_ref().is_some_and(Disk::reads_ahead) {
+        let reads = self.disk.as_ref().is_some_and(Disk::reads_ahead);
+        if self.unplanned || self.fills() || reads {
             return Ok(false);
         }
         let joined = self.joined(rows.clone());
@@ -141,7 +137,7 @@ impl<'a> State<'a> {
                 self.planned = Some(Box::new(planned));
             }
             Err(err) => {
-                tracing::warn!("answers go without a plan: {err}");
+                tracing::warn!("answers without drafts move no experts between places: {err}");
                 self.unplanned = true;
                 self.vacate();
             }

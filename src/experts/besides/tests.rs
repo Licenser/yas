@@ -35,7 +35,8 @@ fn a_parts_time_is_told_once_known() {
     let parts = [(Part::Begin, 1), (Part::Layer(7), 3), (Part::Head, 5)];
     for (part, least) in parts {
         for (tokens, took) in [(1, least - 1), (1, least + 6), (2, least)] {
-            besides.push(TokenCount(tokens), part, Duration::from_millis(took));
+            let took = Duration::from_millis(took);
+            besides.push(TokenCount(tokens), part, took, Duration::ZERO);
         }
     }
     assert_eq!(
@@ -43,7 +44,12 @@ fn a_parts_time_is_told_once_known() {
         Default::default()
     );
     for (part, least) in parts {
-        besides.push(TokenCount(1), part, Duration::from_millis(least));
+        besides.push(
+            TokenCount(1),
+            part,
+            Duration::from_millis(least),
+            Duration::ZERO,
+        );
     }
     let layers = besides.layers();
     let layers: Vec<_> = (layers.iter())
@@ -60,4 +66,21 @@ fn a_parts_time_is_told_once_known() {
         (begins, heads),
         (vec![(TokenCount(1), 1.0)], vec![(TokenCount(1), 5.0)])
     );
+}
+
+/// A layer has a time even where it is always quicker than its experts usually are.
+#[test]
+fn a_layer_quicker_than_its_experts_usually_are_has_a_time() {
+    for (took, left) in [(5, 2.0), (3, 0.0), (1, 0.0)] {
+        let mut besides = Besides::default();
+        for _ in 0..3 {
+            let [took, experts] = [took, 3].map(Duration::from_millis);
+            besides.push(TokenCount(1), Part::Layer(0), took, experts);
+        }
+        let layers = besides.layers();
+        let times: Vec<f64> = (layers.iter())
+            .map(|time| time.took.milliseconds.0)
+            .collect();
+        assert_eq!(times, [left], "{took:?}");
+    }
 }

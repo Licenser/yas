@@ -66,9 +66,11 @@ fn step_of(laid: &Laid<'static>, x: &[f32]) -> Vec<f32> {
 
 /// Runs steps of single tokens through `layers` until they go by a plan.
 fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
+    places.answers_singly(true);
+    // The tables are there from the first step on.
+    step(places, layers, &tokens(1, rng));
     let mut unused = Unused::default();
     while unused.slice(places).unwrap() {}
-    places.answers_singly(true);
     for _ in 0..300 {
         step(places, layers, &tokens(1, rng));
         places.sampled(Duration::from_micros(60));
@@ -169,6 +171,48 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
                 }
             }
         }
+    }
+}
+
+/// Steps of an answer without drafts leave the experts on the cards where they are while no plan can be made
+/// yet, and move them once the answer has drafts.
+#[test]
+fn experts_stay_on_their_cards_until_there_is_a_plan() {
+    let mut rng = StdRng::seed_from_u64(76);
+    for cards in cards() {
+        let [(places, layers), _] = laid(&cards);
+        let there = || {
+            let on = |&place: &PlaceId| (place.0 < cards.len()).then_some(place);
+            let lie = places.for_good();
+            let lie = lie.iter().map(|lie| lie.iter().map(on).collect());
+            lie.collect::<Vec<Vec<_>>>()
+        };
+        let (before, x) = (there(), tokens(1, &mut rng));
+        for singly in [true, false] {
+            places.answers_singly(singly);
+            for _ in 0..40 {
+                step(&places, &layers, &x);
+                for gpu in cards {
+                    wait_for_copies(gpu);
+                }
+                assert!(places.planning().is_none());
+            }
+            assert_eq!(there() == before, singly);
+        }
+    }
+}
+
+/// An answer without drafts runs on the host alone as one with them does.
+#[test]
+fn steps_without_a_card_go_by_no_plan() {
+    let mut rng = StdRng::seed_from_u64(77);
+    let file = layer(78);
+    let [single, drafted] = [(); 2].map(|()| loaded(file, None, 0, None));
+    single.places.answers_singly(true);
+    for _ in 0..3 {
+        let x = tokens(1, &mut rng);
+        assert_eq!(single.run(&x), drafted.run(&x));
+        assert!(single.places.planning().is_none());
     }
 }
 

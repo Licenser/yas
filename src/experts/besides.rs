@@ -103,24 +103,22 @@ impl Besides {
             return Ok(());
         };
         if let Some(took) = timing.work.took()? {
-            let (tokens, part) = (timing.tokens, timing.part);
-            // A layer quicker than its experts usually are tells nothing of the rest.
-            if let Some(besides) = took.checked_sub(timing.experts) {
-                self.push(tokens, part, besides);
-            }
+            self.push(timing.tokens, timing.part, took, timing.experts);
             self.timing = None;
         }
         Ok(())
     }
 
-    /// Adds that `part` took `took` besides its experts in a pass of `tokens` tokens.
-    fn push(&mut self, tokens: TokenCount, part: Part, took: Duration) {
+    /// Adds that `part` took `took` in a pass of `tokens` tokens, with experts that usually take `experts`.
+    fn push(&mut self, tokens: TokenCount, part: Part, took: Duration, experts: Duration) {
+        // One quicker than its experts usually are counts as well, so that every part gets a time.
+        let besides = took.saturating_sub(experts);
         let turns = self.passes.entry(tokens).or_default();
         turns
             .parts
             .entry(part)
             .or_default()
-            .push(took.as_secs_f64());
+            .push(besides.as_secs_f64());
     }
 
     /// The time of each part timed often enough, by the tokens of the passes, then in their order.

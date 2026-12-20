@@ -297,15 +297,13 @@ struct State<'a> {
     trades: (Vec<Trade>, usize),
     /// The experts the running pass picked that the first GPU lacks.
     wanted: Vec<Owner>,
-    /// Those that got no slot there, and those that lost theirs, which the next GPUs may take in.
-    left: Vec<Owner>,
     /// Whether slots may hold copies of experts that run on a card before too.
     vacated: bool,
     /// The hottest that the last passes found blocked.
     blocked: Vec<Blocked>,
     /// The hottest of them for each card, which the running pass tries again at its end.
     retries: Vec<Blocked>,
-    /// Whether the answer runs a token at a time.
+    /// Whether the answer runs a token at a time, so that only plans move experts in its steps.
     single: bool,
     /// Whether no plan can be made of these places.
     unplanned: bool,
@@ -361,7 +359,6 @@ impl<'a> Places<'a> {
                 planned: None,
                 disk: None,
                 wanted: Vec::new(),
-                left: Vec::new(),
                 vacated: false,
                 blocked: Vec::new(),
                 retries: Vec::new(),
@@ -603,8 +600,8 @@ impl<'a> Places<'a> {
         let mut state = self.state();
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
-        let alone = tokens == 1 && gpu.is_some();
-        if alone && state.goes_on(&rows) {
+        let by_plan = state.moves_by_plan(tokens);
+        if by_plan && state.goes_on(&rows) {
             state.by_plan(ByPlan::begin)?;
         } else {
             state.end_plan()?;
@@ -619,12 +616,11 @@ impl<'a> Places<'a> {
         state.arrive()?;
         state.make_room(tokens, lending)?;
         let settled = state.settled(here);
-        if alone && !settled && state.planned.is_none() && state.go_by_plan(&rows)? {
+        if by_plan && !settled && state.planned.is_none() && state.go_by_plan(&rows)? {
             // The start of a plan is no step's part.
             turn = None;
             state.by_plan(ByPlan::begin)?;
         }
-        let planned = state.planned.is_some();
         state.heats.pass(tokens, rows.len());
         // A few tokens' layers ask the crew for their host experts in quick succession.
         let awake = few && !settled && rows.clone().any(|row| !state.on_cards(row));
@@ -634,8 +630,7 @@ impl<'a> Places<'a> {
             rows,
             tokens,
             settled,
-            tables: false,
-            trades: few && !settled && !planned,
+            trades: few && !settled && !by_plan,
             ahead: Vec::new(),
             next: None,
             begun: None,
@@ -646,7 +641,8 @@ impl<'a> Places<'a> {
         })
     }
 
-    /// Tells whether the answer that comes next runs a token at a time, as one without drafts does.
+    /// Tells whether the answer that comes next runs a token at a time, as one without drafts does: its
+    /// steps move experts by plans alone.
     pub fn answers_singly(&self, singly: bool) {
         self.state().single = singly;
     }
@@ -1188,6 +1184,12 @@ impl<'a> State<'a> {
         self.cards.iter().any(Card::filling)
     }
 
+    /// Whether plans alone move experts in a pass of `tokens` tokens, as on cards in a step of an answer
+    /// without drafts.
+    fn moves_by_plan(&self, tokens: usize) -> bool {
+        self.single && tokens == 1 && !self.cards.is_empty()
+    }
+
     /// Whether copies fill a memory, or are to.
     fn fills(&self) -> bool {
         let filling = |streaming: &Streaming| streaming.filling.is_some();
@@ -1533,22 +1535,17 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    /// Copies the hottest of `wanted` to card `c`, over the coldest experts there that memory holds
-    /// too, in slots that hold them, where those are colder, until `most` are on their way; gives
+    /// Copies the hottest of `wanted` to card `c`, over the coldest experts there that memory holds too, in
+    /// slots that hold them, where those are colder, until [`MOST_ARRIVING`] are on their way; gives
     /// the experts that got no slot and those that lost theirs.
-    fn take_in(
-        &mut self,
-        c: usize,
-        mut wanted: Vec<Owner>,
-        most: usize,
-    ) -> Result<Vec<Owner>, GpuError> {
+    fn take_in(&mut self, c: usize, mut wanted: Vec<Owner>) -> Result<Vec<Owner>, GpuError> {
         wanted.retain(|&expert| !self.cards[..=c].iter().any(|card| card.holds(expert)));
         wanted.sort_unstable_by_key(|&expert| Reverse((self.heats.of(expert), expert)));
         wanted.dedup();
         let arriving = self.cards[c].arriving();
         let (mut copies, mut left, mut blocked) = (Vec::new(), Vec::new(), 0);
         for (tried, &expert) in wanted.iter().enumerate() {
-            if arriving + copies.len() >= most {
+            if arriving + copies.len() >= MOST_ARRIVING {
                 probes::experts_refused(wanted.len() - tried, || Refusal::Full);
                 left.extend_from_slice(&wanted[tried..]);
                 break;
@@ -1651,16 +1648,17 @@ impl<'a> State<'a> {
     }
 
     /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
-    /// wants those it lacks, unless copies fill a memory.
+    /// wants those it lacks, unless copies fill a memory or plans alone move experts.
     fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>) {
         let filling = self.filling();
+        let by_plan = self.moves_by_plan(tokens);
         let weight = Weight::of(tokens);
         for Picked { expert, tokens } in picked {
             probes::expert_picked(row, expert.0, tokens.0);
             let expert = (row, expert);
             self.heats.picked(expert, tokens, weight);
             let first = self.cards.first();
-            let wants = !filling && self.planned.is_none();
+            let wants = !filling && !by_plan;
             if wants && first.is_some_and(|card| !card.holds(expert)) {
                 self.wanted.push(expert);
             }
@@ -1678,8 +1676,6 @@ pub struct Held<'p, 'a> {
     tokens: usize,
     /// Whether its card runs every expert there is, so that none moves.
     settled: bool,
-    /// Whether the GPU picks among the experts of its layers by itself.
-    tables: bool,
     /// Whether the pass is still to choose its trades.
     trades: bool,
     /// Copies of layers' experts queued ahead of them, by the layers' rows, and their bytes.
@@ -1724,7 +1720,6 @@ impl<'a> Held<'_, 'a> {
     where
         'a: 'm,
     {
-        self.tables = true;
         let State { cards, planned, .. } = &mut *self.state;
         // A plan has the tables updated as it moves experts.
         let changed = planned
@@ -2068,16 +2063,20 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Learns from what the layer run last picked, and moves a single token's hottest to the first
-    /// card while the GPU runs the next layers, or what a plan says; nothing is left of it until another
-    /// layer is run.
+    /// Learns from what the layer run last picked, and goes on with the moves that a plan, or else the
+    /// pass's trades, have due; nothing is left of it until another layer is run.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn keep_up(&mut self) -> Result<(), GpuError> {
         let state = &mut *self.state;
-        if state.planned.is_some() {
+        if let Some(disk) = &mut state.disk {
+            for expert in mem::take(&mut disk.alone) {
+                state.list(expert);
+            }
+        }
+        if state.moves_by_plan(self.tokens) {
             if let Some((row, tokens, picked)) = self.picked.take() {
                 state.learn(row, tokens, picked);
             }
@@ -2086,11 +2085,6 @@ impl<'a> Held<'_, 'a> {
                 return Ok(());
             }
             return state.by_plan(|planned, state| planned.poll(state).map(drop));
-        }
-        if let Some(disk) = &mut state.disk {
-            for expert in mem::take(&mut disk.alone) {
-                state.list(expert);
-            }
         }
         if mem::take(&mut self.trades) {
             state.choose_trades();
@@ -2103,10 +2097,6 @@ impl<'a> Held<'_, 'a> {
             state.queue_trades(run, self.rows.len())?;
         }
         state.learn(row, tokens, picked);
-        // A layer to come whose experts the GPU picks by itself may run any of their copies.
-        if self.tokens == 1 && !self.tables {
-            self.promote(usize::MAX)?;
-        }
         Ok(())
     }
 
@@ -2130,16 +2120,6 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Takes the experts wanted so far in on the first card, until `most` are on their way there.
-    fn promote(&mut self, most: usize) -> Result<(), GpuError> {
-        let wanted = mem::take(&mut self.state.wanted);
-        if !wanted.is_empty() {
-            let left = self.state.take_in(0, wanted, most)?;
-            self.state.left.extend(left);
-        }
-        Ok(())
-    }
-
     /// Ends the pass: learns from its last layer, passes the experts each card leaves on to the next,
     /// and fills the slots of those that moved on to a card before. Tells a tracer of every card's
     /// work.
@@ -2153,7 +2133,7 @@ impl<'a> Held<'_, 'a> {
         }
         self.keep_up()?;
         self.catch_up()?;
-        if self.state.planned.is_some() {
+        if self.state.moves_by_plan(self.tokens) {
             self.state.by_plan(ByPlan::end)?;
             return self.report();
         }
@@ -2162,17 +2142,15 @@ impl<'a> Held<'_, 'a> {
             let here = retries.iter().filter(move |retry| retry.card == c);
             here.map(|retry| retry.expert)
         };
-        self.state.wanted.extend(again(0));
-        self.promote(MOST_ARRIVING)?;
-        let mut left = mem::take(&mut self.state.left);
-        for card in 1..self.state.cards.len() {
+        let mut left = mem::take(&mut self.state.wanted);
+        for card in 0..self.state.cards.len() {
             left.extend(again(card));
-            left = self.state.take_in(card, left, MOST_ARRIVING)?;
+            left = self.state.take_in(card, left)?;
         }
         if mem::take(&mut self.state.vacated) {
             for card in 1..self.state.cards.len() {
                 let hottest = self.state.refill(card);
-                self.state.take_in(card, hottest, MOST_ARRIVING)?;
+                self.state.take_in(card, hottest)?;
             }
         }
         let State { cards, disk, .. } = &mut *self.state;
