@@ -9,9 +9,11 @@ use crate::experts::limits::{AHEAD_SHARE, MOST_ARRIVING};
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
+use crate::pass::length::largest;
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 /// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
 /// 8-byte entry a page.
@@ -187,6 +189,29 @@ pub(super) fn beside_copies<S>(
         }
         last = (next, less);
     }
+}
+
+/// The longest of `passes`, by their tokens, for which none of the `experts`' bytes leave the cards,
+/// where `cards` hold all of them beside the shortest; else as long as those that leave take at most
+/// half of what memory has `free` beside the others, and no more than its `limit` leaves them.
+pub(super) fn longest_pass(
+    passes: RangeInclusive<usize>,
+    experts: Bytes,
+    cards: impl Fn(usize) -> Bytes,
+    (free, limit): (Option<Bytes>, Option<Bytes>),
+) -> usize {
+    let (least, most) = passes.into_inner();
+    let off = |tokens| experts.0.saturating_sub(cards(tokens).0);
+    let anyway = off(least);
+    let beside = |of: Bytes| Bytes(of.0.saturating_sub(anyway));
+    let leave = if anyway == 0 {
+        Bytes(0)
+    } else {
+        let wanted = beside(Bytes(off(most)));
+        let wanted = limit.map_or(wanted, |limit| wanted.min(beside(limit)));
+        host::room(Bytes(0), free.map(beside), Some(wanted))
+    };
+    least + largest(most - least, |more| off(least + more) <= anyway + leave.0)
 }
 
 /// Says so where `seats` got only the bytes `given` of the `most` that were set, and more would have

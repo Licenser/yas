@@ -54,7 +54,7 @@ fn a_prompt_is_cut_into_even_passes() {
 
 proptest! {
     /// A pass fits beside what its sequence keeps and takes every token that fits, at most as many as
-    /// asked for; a sequence's first pass takes as many as a pass holds.
+    /// a sequence's first; that one takes at least as many as asked for, and all that fit the room.
     #[test]
     fn passes_take_what_fits_beside_what_is_kept(
         costs in costs(),
@@ -63,7 +63,10 @@ proptest! {
         left in 1_usize..100,
     ) {
         let lengths = lengths(most, costs);
-        let (tokens, most) = (lengths.longest(held, left), most.min(left));
+        let first = lengths.longest(0, 1 << 20);
+        prop_assert!(first >= most);
+        prop_assert!(lengths.fits(0, first) && !lengths.fits(0, first + 1));
+        let (tokens, most) = (lengths.longest(held, left), first.min(left));
         prop_assert!(tokens <= most);
         prop_assert!(tokens == 0 || lengths.fits(held, tokens));
         prop_assert!(tokens == most || !lengths.fits(held, tokens + 1));

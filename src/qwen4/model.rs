@@ -30,7 +30,7 @@ use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Projections, Route, RoutedRead,
 };
-use crate::qwen4::memory::{self, KEPT, PASS};
+use crate::qwen4::memory::{self, KEPT};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
@@ -195,6 +195,8 @@ struct Ple<'a> {
 /// A Qwen4 model, its weights on one GPU, its routed experts where its places put them.
 pub struct Model<'a> {
     config: Config,
+    /// The tokens of the pass that the GPU was to keep room for.
+    pass: usize,
     /// What passes and sequences have of the GPU's memory together.
     room: Bytes,
     gpu: &'a Gpu,
@@ -400,6 +402,7 @@ impl<'a> Model<'a> {
             next,
             gpu,
             places,
+            pass: 1,
             room: Bytes(0),
             graphs: Graphs::new(config.layers.len()),
             config,
@@ -677,10 +680,12 @@ impl<'a> Model<'a> {
         let mut plan = Plan::new(gguf);
         // The weights every token needs take their memory before the experts measure theirs.
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
-        let lengths = memory::lengths(&config, drafts);
+        let room = |pass| memory::lengths(&config, drafts, pass).room();
+        let pass = places.longest_pass(gpu, memory::passes(&config), room, plan.in_memory())?;
+        let lengths = memory::lengths(&config, drafts, pass);
         let blocks = Blocks {
             gpu,
-            pass: PASS,
+            pass: lengths.longest(0, config.context),
             dim: config.dim,
             looked_up,
             room: lengths.room(),
@@ -690,6 +695,7 @@ impl<'a> Model<'a> {
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;
+        self.pass = pass;
         Ok(())
     }
 
@@ -817,7 +823,7 @@ impl<'a> Model<'a> {
 
     /// How long its passes are.
     fn lengths(&self) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
-        memory::lengths(&self.config, self.next.is_some()).within(self.room)
+        memory::lengths(&self.config, self.next.is_some(), self.pass).within(self.room)
     }
 
     /// A sequence that holds no tokens yet.
@@ -877,7 +883,7 @@ impl<'a> Model<'a> {
     ) -> Result<Bytes, GpuError> {
         let lengths = self.lengths();
         let left = (reads.end.0 - reads.start.0) as usize;
-        let next = lengths.longest(reads.start.0 as usize, left);
+        let next = lengths.even(reads.start.0 as usize, left);
         lengths.lacks((self.gpu, &self.places), sequence, reads, next)
     }
 
@@ -893,8 +899,8 @@ impl<'a> Model<'a> {
         Ok(sequence)
     }
 
-    /// Runs `tokens` through the model after the sequence's earlier tokens, in as long passes as fit;
-    /// the next token's logits.
+    /// Runs `tokens` through the model after the sequence's earlier tokens, in as few passes as fit; the
+    /// next token's logits.
     ///
     /// # Errors
     ///
@@ -946,7 +952,7 @@ impl<'a> Model<'a> {
         sequence: &Sequence,
     ) -> (&'t [TokenId], &'t [TokenId]) {
         let held = sequence.next().0 as usize;
-        let next = self.lengths().longest(held, tokens.len());
+        let next = self.lengths().even(held, tokens.len());
         assert!(
             next > 0 || tokens.is_empty(),
             "the sequence fits the context"
@@ -960,7 +966,7 @@ impl<'a> Model<'a> {
         self.output.rows()
     }
 
-    /// Runs `tokens` in as long passes as fit; the logits after the last token, or after each token of
+    /// Runs `tokens` in as few passes as fit; the logits after the last token, or after each token of
     /// the last pass where `each`, a vector a row.
     fn forward_rows(
         &self,

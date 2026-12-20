@@ -16,7 +16,8 @@ use crate::experts::limits::{
     LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
 use crate::experts::placement::{
-    Buffers, Room, Seat, beside_copies, making_way, seats_within, tell_less,
+    Buffers, Room, Seat, beside_copies, locked_per_table_byte, longest_pass, making_way,
+    seats_within, tell_less,
 };
 use crate::experts::places::disk::{Disk, Fetch, gives};
 use crate::experts::profile::Profile;
@@ -38,7 +39,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{iter, mem, ptr};
 
@@ -312,6 +313,48 @@ impl<'a> Places<'a> {
             gguf,
             backed: vec![Backed::No; experts],
         });
+    }
+
+    /// The most tokens of a pass on `gpu`, among `passes`, whose `room` there leaves every expert that
+    /// joined a place: one on the GPUs where these hold all beside the shortest, else in memory, which
+    /// holds `in_memory` bytes of other weights.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot tell its memory.
+    ///
+    /// # Panics
+    ///
+    /// When `gpu` is none of the places.
+    pub fn longest_pass(
+        &self,
+        gpu: &Gpu,
+        passes: RangeInclusive<usize>,
+        room: impl Fn(usize) -> Bytes,
+        in_memory: Bytes,
+    ) -> Result<usize, GpuError> {
+        let state = self.state();
+        let runs = state.card_of(gpu);
+        let frees = (state.cards.iter())
+            .map(|card| card.gpu.free())
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let spans = state
+            .experts()
+            .map(|(row, id)| Slot::span(state.layer(row).routed.sizes(id)).0);
+        let (experts, largest) =
+            spans.fold((0, 0), |(all, most), span| (all + span, most.max(span)));
+        // The page tables of the memory locked, and what is left over where the next expert is larger.
+        let beside = (experts + in_memory.0).div_ceil(locked_per_table_byte()) + largest;
+        let cards = |tokens| {
+            let held = frees.iter().enumerate().map(|(c, free)| {
+                let spare = if c == runs { room(tokens) } else { SPARE };
+                free.0.saturating_sub(spare.0 + beside).min(self.card.0)
+            });
+            Bytes(held.fold(0, usize::saturating_add))
+        };
+        let left = |of: Bytes| Bytes(of.0.saturating_sub(in_memory.0));
+        let memory = (host::lockable().map(left), self.most.map(left));
+        Ok(longest_pass(passes, Bytes(experts), cards, memory))
     }
 
     /// Places every expert that joined, the hottest in the first place: plans those of `gguf` in

@@ -6,31 +6,42 @@ mod tests;
 use super::config::{Config, Mixer};
 use super::moe::FEW;
 use crate::experts;
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
 use crate::pass::length::Lengths;
 use crate::sequence::MARKS;
 use half::f16;
-
-/// The most tokens a pass through the layers takes.
-pub(super) const PASS: usize = 2048;
+use std::ops::RangeInclusive;
 
 /// The context a GPU without room for every expert keeps room for.
 const LEAST_CONTEXT: usize = 32_768;
+
+/// The passes that read such a context: each copies experts over, but longer ones leave fewer experts
+/// on the GPU for good, which slows answers.
+const READ_IN: usize = 2;
 
 /// The trunk's rows of streams a sequence keeps for the next-token layer at most: fewer than a few
 /// tokens' before the layer catches up, the one before them, and those of a pass of a few.
 pub(super) const KEPT: usize = 2 * FEW;
 
+/// The tokens of a pass that a GPU which runs the model `config` describes may have room for: from
+/// those of the shortest that copies experts ahead.
+pub(super) fn passes(config: &Config) -> RangeInclusive<usize> {
+    let most = LEAST_CONTEXT.min(config.context).div_ceil(READ_IN);
+    PREFETCH_TOKENS.min(most)..=most
+}
+
 /// How long passes are on a GPU that runs the model `config` describes, with its next-token layer
-/// where `next`.
+/// where `next`, in room for one of `pass` tokens.
 pub(super) fn lengths(
     config: &Config,
     next: bool,
+    pass: usize,
 ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
     let (token, states) = (token_bytes(config, next), state_bytes(config, next));
     let row = config.row_bytes(next).0;
     Lengths::new(
-        PASS,
+        pass,
         LEAST_CONTEXT.min(config.context),
         move |tokens| Bytes(tokens * token + states),
         move |held| Bytes(held * row),

@@ -1,6 +1,6 @@
 use super::{
-    Buffers, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, making_way, seats,
-    seats_within,
+    Buffers, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, longest_pass,
+    making_way, seats, seats_within,
 };
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
@@ -269,5 +269,36 @@ proptest! {
         if sizes.iter().all(|&size| size == sizes[0]) {
             prop_assert_eq!(buffers, off(&seated));
         }
+    }
+}
+
+proptest! {
+    /// A pass grows as long as no expert leaves the cards for it, where they hold all beside the
+    /// shortest; else as long as memory holds those that leave in half of what it has left beside the
+    /// others, and within its limit.
+    #[test]
+    fn passes_are_as_long_as_the_experts_find_places(
+        experts in 0_usize..3000,
+        card in 0_usize..3000,
+        free in proptest::option::of(0_usize..6000),
+        limit in proptest::option::of(0_usize..6000),
+        (least, longer, token) in (1_usize..50, 0_usize..200, 1_usize..20),
+    ) {
+        let most = least + longer;
+        let cards = |tokens: usize| Bytes(card.saturating_sub(tokens * token));
+        let off = |tokens: usize| experts.saturating_sub(cards(tokens).0);
+        let given = (free.map(Bytes), limit.map(Bytes));
+        let tokens = longest_pass(least..=most, Bytes(experts), cards, given);
+        prop_assert!((least..=most).contains(&tokens));
+        let holds = |tokens: usize| {
+            let leave = off(tokens) - off(least);
+            let beside = |of: usize| of.saturating_sub(off(least));
+            leave == 0
+                || off(least) > 0
+                    && free.is_none_or(|free| leave <= beside(free) / 2)
+                    && limit.is_none_or(|limit| leave <= beside(limit))
+        };
+        prop_assert!(holds(tokens));
+        prop_assert!(tokens == most || !holds(tokens + 1));
     }
 }

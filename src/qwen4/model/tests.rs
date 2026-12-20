@@ -1,4 +1,4 @@
-use super::{FEW, FIRST_IDS, Model, PASS, Sequence};
+use super::{FEW, FIRST_IDS, Model, Sequence};
 use crate::drafting::{Drafting, Verify};
 use crate::experts::PlaceId;
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -353,34 +353,42 @@ fn a_pass_whose_read_gave_up_gives_no_logits() {
     }
 }
 
-/// A prompt longer than a pass takes is read in passes of [`PASS`].
+/// The most tokens `model` reads in one pass, after having it keep room for short ones.
+fn shorten(model: &mut Model) -> usize {
+    model.pass = 256;
+    model.lengths().longest(0, model.config.context)
+}
+
+/// A prompt longer than a pass takes is read in even passes, also where a pass reads all but a few of
+/// its tokens.
 #[test]
-fn a_long_prompt_is_read_in_passes() {
-    on_each(&QWEN4, |model| {
-        let tokens = text(PASS + 40);
-        let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
-        let mut sequence = model.sequence();
-        model.forward(&tokens[..PASS], &mut sequence).unwrap();
-        let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
-        assert!(bits(&whole) == bits(&cut), "the same logits");
-        assert_eq!(sequence.next(), position(tokens.len()));
-        // The rest of a prompt may be as short as a step.
-        let tokens = &tokens[..PASS + 3];
-        let whole = model.forward(tokens, &mut model.sequence()).unwrap();
-        let mut sequence = model.sequence();
-        model.forward(&tokens[..PASS], &mut sequence).unwrap();
-        let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
-        assert!(bits(&whole) == bits(&cut), "the same logits");
-    });
+fn a_long_prompt_is_read_in_even_passes() {
+    let gguf = tiny(LEVELS, VOCAB);
+    for gpu in own_of_each_architecture() {
+        let mut model = Model::load(&gguf, std::slice::from_ref(&*gpu), true, None).unwrap();
+        let most = shorten(&mut model);
+        for more in [40, 3] {
+            let tokens = text(most + more);
+            let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
+            let mut sequence = model.sequence();
+            let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
+            model.forward(first, &mut sequence).unwrap();
+            let cut = model.forward(last, &mut sequence).unwrap();
+            assert!(bits(&whole) == bits(&cut), "the same logits");
+            assert_eq!(sequence.next(), position(tokens.len()));
+        }
+    }
 }
 
 /// Without a next-token layer, a prompt's passes before the last leave out the last layer's experts,
 /// and the logits are those of passes that run them.
 #[test]
 fn passes_before_a_prompts_last_leave_out_the_last_layers_experts() {
-    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(PASS + 40));
+    let gguf = tiny(LEVELS, VOCAB);
     for gpu in own_of_each_architecture() {
-        let model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
+        let mut model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
+        let tokens = text(shorten(&mut model) + 40);
+        let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
         let got = model.forward(&tokens, &mut model.sequence()).unwrap();
         let picks = model.places().take_picks();
         let picks = picks
@@ -388,11 +396,11 @@ fn passes_before_a_prompts_last_leave_out_the_last_layers_experts() {
             .map(|layer| layer.iter().map(|picks| picks.0).sum::<u32>());
         let used = u32::try_from(model.config.moe.used).unwrap();
         let ran: Vec<u32> = picks.map(|picks| picks / used).collect();
-        let all = position(tokens.len()).0;
-        assert_eq!(ran, [all, all, 40], "{:?}", gpu.architecture());
+        let [all, last_alone] = [tokens.len(), last.len()].map(|tokens| position(tokens).0);
+        assert_eq!(ran, [all, all, last_alone], "{:?}", gpu.architecture());
         let mut sequence = model.sequence();
-        model.forward(&tokens[..PASS], &mut sequence).unwrap();
-        let want = model.forward(&tokens[PASS..], &mut sequence).unwrap();
+        model.forward(first, &mut sequence).unwrap();
+        let want = model.forward(last, &mut sequence).unwrap();
         assert!(bits(&got) == bits(&want), "{:?}", gpu.architecture());
     }
 }

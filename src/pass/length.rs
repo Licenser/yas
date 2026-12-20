@@ -34,17 +34,19 @@ where
     P: Fn(usize) -> Bytes,
     K: Fn(usize) -> Bytes,
 {
-    /// The lengths of passes of at most `most` tokens, whose buffers take `pass` of their tokens
-    /// beside the `kept` of the sequence's, in room for the longest pass that reads a whole
-    /// sequence, or for one of `least` tokens.
-    pub fn new(most: usize, least: usize, pass: P, kept: K) -> Self {
+    /// The lengths of passes whose buffers take `pass` of their tokens beside the `kept` of the
+    /// sequence's, in room for a pass of `tokens` that reads a whole sequence, or one of `least` tokens;
+    /// the longest is the first of a sequence that fills that.
+    pub fn new(tokens: usize, least: usize, pass: P, kept: K) -> Self {
+        let held = tokens.max(least);
         let mut lengths = Self {
             pass,
             kept,
-            most,
+            most: held,
             room: Bytes(0),
         };
-        lengths.room = lengths.needs(most, most.max(least));
+        lengths.room = lengths.needs(tokens, held);
+        lengths.most = lengths.longest(0, held);
         lengths
     }
 
@@ -179,7 +181,7 @@ fn counted(tokens: usize) -> usize {
 }
 
 /// The largest count up to `most` that `fits`, which holds up to some count and fails after it.
-fn largest(most: usize, fits: impl Fn(usize) -> bool) -> usize {
+pub(crate) fn largest(most: usize, fits: impl Fn(usize) -> bool) -> usize {
     let (mut fit, mut over) = (0, most + 1);
     while over - fit > 1 {
         let mid = fit + (over - fit) / 2;
