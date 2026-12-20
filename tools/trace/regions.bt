@@ -1,0 +1,76 @@
+#!/usr/bin/env bpftrace
+// Where the time of an answer's passes goes, by region, for each answer: before the layers, the
+// layers, the head, sampling, and between those. It follows yas's thread, so what a GPU still has to
+// do shows up where the thread waits for it. It needs a yas built with `--features probes`:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/regions.bt
+
+// Each edge ends a region, whose time is that since the edge before it. The stages: 1 sampled,
+// 2 before the layers, 3 in the layers, 4 in the head, 5 past the head, 6 sampling.
+usdt:*:yas:forward_start /@stage[tid] == 1/ {
+    @between += nsecs - @edge[tid];
+    @edge[tid] = nsecs;
+    @stage[tid] = 2;
+}
+
+usdt:*:yas:mixer_start /@stage[tid] == 2/ {
+    @begin += nsecs - @edge[tid];
+    @edge[tid] = nsecs;
+    @stage[tid] = 3;
+}
+
+usdt:*:yas:head_start /@stage[tid] == 3/ {
+    @layers += nsecs - @edge[tid];
+    @edge[tid] = nsecs;
+    @stage[tid] = 4;
+}
+
+usdt:*:yas:head_done /@stage[tid] == 4/ {
+    @head += nsecs - @edge[tid];
+    @edge[tid] = nsecs;
+    @stage[tid] = 5;
+    @passes += 1;
+}
+
+usdt:*:yas:sample_start /@stage[tid] == 5/ {
+    @between += nsecs - @edge[tid];
+    @edge[tid] = nsecs;
+    @stage[tid] = 6;
+}
+
+// A pass that checked drafts samples several tokens in a row; the prompt's pass leads to the first.
+usdt:*:yas:sample_done {
+    if (@stage[tid] == 6 || @stage[tid] == 1) {
+        @sampling += nsecs - @edge[tid];
+        @tokens += 1;
+    }
+    @edge[tid] = nsecs;
+    @stage[tid] = 1;
+}
+
+usdt:*:yas:answer_done {
+    $passes = @passes > 0 ? (uint64)@passes : 1;
+    printf("%d tokens in %d passes, us a pass: %d before the layers, %d layers, %d head, %d sampling, %d between\n",
+        @tokens, @passes, @begin / $passes / 1000, @layers / $passes / 1000, @head / $passes / 1000,
+        @sampling / $passes / 1000, @between / $passes / 1000);
+    @tokens = 0;
+    @passes = 0;
+    @begin = 0;
+    @layers = 0;
+    @head = 0;
+    @sampling = 0;
+    @between = 0;
+    clear(@edge);
+    clear(@stage);
+}
+
+END {
+    clear(@tokens);
+    clear(@passes);
+    clear(@begin);
+    clear(@layers);
+    clear(@head);
+    clear(@sampling);
+    clear(@between);
+    clear(@edge);
+    clear(@stage);
+}
