@@ -29,18 +29,18 @@ use std::time::Duration;
 use std::{fs, iter};
 
 /// The width of the layers' tokens.
-const DIM: usize = 256;
+pub(super) const DIM: usize = 256;
 
 /// Tokens of a pass long enough to copy experts over a layer ahead.
 const LONG: usize = 1100;
 
 /// The file of a layer of `IQ1_M` experts drawn from `seed`.
-fn layer(seed: u64) -> &'static Gguf {
+pub(super) fn layer(seed: u64) -> &'static Gguf {
     drawn(seed, DIM, |_| [GgmlType::IQ1_M; 3])
 }
 
 /// The bytes an expert of the layer takes of a card.
-fn span(file: &Gguf) -> Bytes {
+pub(super) fn span(file: &Gguf) -> Bytes {
     Slot::span(layer_in(file, 2, 0.0).routed.sizes(ExpertId(0)))
 }
 
@@ -55,7 +55,7 @@ fn bytes(file: &Gguf) -> usize {
     sizes.iter().map(|size| size.0).sum()
 }
 
-fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
+pub(super) fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
     (0..count * DIM)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect()
@@ -73,7 +73,7 @@ fn assert_near(got: &[f32], want: &[f32], what: &str) {
 
 /// The layer of `file` as a model loads it on the first of `cards`, with at most `experts` experts on
 /// each, and passes of up to [`LONG`] tokens.
-fn loaded<'a>(
+pub(super) fn loaded<'a>(
     file: &'a Gguf,
     cards: impl IntoIterator<Item = &'a Gpu>,
     experts: usize,
@@ -299,7 +299,7 @@ fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {
 
 /// Runs short passes of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it, until
 /// copies fill them.
-fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
+pub(super) fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
     laid.places.fill(|| pass_beside(laid, gpu, 2, unused));
 }
 
@@ -990,7 +990,7 @@ fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
 
 /// The layers of as many networks as memory needs to read one's experts from disk, on `gpu`, or on the
 /// host without one, each expert where `seat` says.
-fn laid_by(
+pub(super) fn laid_by(
     files: &[&'static Gguf],
     gpu: Option<&'static Gpu>,
     seat: impl Fn(Owner) -> Seat,

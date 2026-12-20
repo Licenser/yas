@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::stats::Speed;
+use crate::stats::{Milliseconds, Speed, Took};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -78,6 +78,15 @@ impl<const ENOUGH: usize, const HELD: usize> Rate<ENOUGH, HELD> {
     #[must_use]
     pub fn speed(&self) -> Option<Speed> {
         Speed::of(self.typical()?, self.last?)
+    }
+
+    /// The time work takes whose times are in seconds, as old as its last.
+    #[must_use]
+    pub fn took(&self) -> Option<Took> {
+        Some(Took {
+            milliseconds: Milliseconds(self.typical()? * 1e3),
+            timed: self.last?,
+        })
     }
 
     /// Whether they have no median yet, or the last was taken before `since`.

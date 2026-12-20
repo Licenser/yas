@@ -1094,7 +1094,11 @@ fn answer<'d, 'a>(
     };
     rest(conversation);
     let mut before = conversation.counts();
+    let mut gave: Option<Instant> = None;
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
+        if let Some(gave) = gave {
+            model.places().sampled(gave.elapsed());
+        }
         let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
             let held = conversation.read.len();
             let reads = Position::after(held)..Position::after(held + tokens.len());
@@ -1109,7 +1113,9 @@ fn answer<'d, 'a>(
             before = conversation.counts();
             logits = feed(conversation, &again);
         }
-        logits.unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
+        let logits = logits.unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
+        gave = Some(Instant::now());
+        logits
     });
     let drafts = (conversation.settle(model, before))
         .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));

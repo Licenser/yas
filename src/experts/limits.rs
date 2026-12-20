@@ -34,7 +34,7 @@ pub(crate) const MOST_ARRIVING: usize = 16;
 pub(crate) const READY: usize = MOST_ARRIVING;
 
 /// Passes of a few tokens over which the weight of an expert's picks halves.
-pub(crate) const HALVED_OVER: f64 = 32.0;
+pub(crate) const HALVED_OVER: f64 = yas_plan::heat::HALVED_OVER;
 
 /// Tokens of the conversation that the experts' places count on a loan beside.
 pub(crate) const LENT_AHEAD: usize = 8192;

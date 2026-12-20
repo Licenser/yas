@@ -156,6 +156,16 @@ impl<'a> Disk<'a> {
         })
     }
 
+    /// Whether experts are read ahead of their layer.
+    pub(super) fn reads_ahead(&self) -> bool {
+        self.ahead.is_some()
+    }
+
+    /// The places in memory that hold no expert.
+    pub(super) fn free(&self) -> impl Iterator<Item = &Home> {
+        self.free.iter()
+    }
+
     /// What it takes to read an expert of `bytes` again whenever it is picked, `rate` times a token,
     /// once reads were timed.
     pub(super) fn again(&self, rate: f64, bytes: Bytes) -> Option<PerToken> {

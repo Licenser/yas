@@ -3,13 +3,14 @@
 
 #[cfg(test)]
 mod tests;
+pub(super) mod told;
 
 use crate::experts::ExpertId;
 use crate::experts::besides::{LayerTime, PassTime};
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
-use crate::stats::{ExpertCount, Milliseconds, Speed, Took};
+use crate::stats::{ExpertCount, Speed, Took};
 use crate::timings::{self, Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -639,7 +640,6 @@ impl CardLanes {
         places: Vec<Alike>,
         (tables, updates): (usize, &Rate),
     ) -> Self {
-        let took = updates.typical().zip(updates.last());
         Self {
             ordinal,
             room,
@@ -653,10 +653,7 @@ impl CardLanes {
             passes: passes.speeds(),
             steps: steps.speeds(),
             tables,
-            table_update: took.map(|(seconds, timed)| Took {
-                milliseconds: Milliseconds(seconds * 1e3),
-                timed,
-            }),
+            table_update: updates.took(),
         }
     }
 }

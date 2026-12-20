@@ -41,6 +41,20 @@ pub enum LiveError {
     },
 }
 
+/// The pools of a setup: the disk, the host's memory and each card's after them.
+pub const DISK: PoolId = PoolId(0);
+pub const HOST: PoolId = PoolId(1);
+
+/// The pool of the card of place `card`.
+///
+/// # Panics
+///
+/// When a machine cannot have so many.
+pub fn pool_of(card: usize) -> PoolId {
+    let after = usize::from(HOST.0) + 1 + card;
+    PoolId(u16::try_from(after).expect("a pool for the card"))
+}
+
 /// A setup, and what to know of the values it is of.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Live {
@@ -56,89 +70,98 @@ struct Stats {
     sampling: Option<Took>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-struct Took {
-    milliseconds: f64,
-    age_seconds: f64,
+/// What work took of late, and how long ago it was last timed.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Took {
+    pub milliseconds: f64,
+    pub age_seconds: f64,
 }
 
-#[derive(Deserialize)]
-struct PassTime {
-    tokens: u32,
+/// What a part that every pass has once took in passes of `tokens` tokens.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct PassTime {
+    pub tokens: u32,
     #[serde(flatten)]
-    took: Took,
+    pub took: Took,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-struct Speed {
-    bytes_per_second: f64,
-    age_seconds: f64,
+/// How fast work went of late, and how long ago it was last timed.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Speed {
+    pub bytes_per_second: f64,
+    pub age_seconds: f64,
 }
 
-#[derive(Deserialize)]
-struct Told {
-    cards: Vec<Card>,
-    host: Host,
+/// What yas measured of its machine, and the experts its model's layers pick among.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Told {
+    /// The cards, in their order as places.
+    pub cards: Vec<Card>,
+    pub host: Host,
     #[serde(default)]
-    begins: Vec<PassTime>,
-    layers: Vec<LayerTime>,
+    pub begins: Vec<PassTime>,
+    pub layers: Vec<LayerTime>,
     #[serde(default)]
-    heads: Vec<PassTime>,
-    experts: Vec<LayerExperts>,
+    pub heads: Vec<PassTime>,
+    pub experts: Vec<LayerExperts>,
 }
 
-#[derive(Deserialize)]
-struct Card {
-    ordinal: u32,
+#[derive(Clone, Debug, Deserialize)]
+pub struct Card {
+    pub ordinal: u32,
     /// Its slots for experts by their size, those in the memory lent to it too.
-    places: Vec<Alike>,
-    copies_at_once: u32,
-    times_over: u32,
-    from_host: Vec<Sized>,
-    to_host: Vec<Sized>,
-    steps: Vec<Sized>,
+    pub places: Vec<Alike>,
+    pub copies_at_once: u32,
+    pub times_over: u32,
+    pub from_host: Vec<Sized>,
+    pub to_host: Vec<Sized>,
+    pub steps: Vec<Sized>,
     /// The layers whose experts it picks by a table, and what bringing one up to date takes.
-    tables: u32,
-    table_update: Option<Took>,
+    pub tables: u32,
+    pub table_update: Option<Took>,
 }
 
-#[derive(Deserialize)]
-struct Host {
-    places: Vec<Alike>,
-    reads_at_once: u32,
-    times_over: u32,
-    from_disk: Vec<AtOnce>,
-    steps: Vec<Sized>,
+#[derive(Clone, Debug, Deserialize)]
+pub struct Host {
+    pub places: Vec<Alike>,
+    pub reads_at_once: u32,
+    pub times_over: u32,
+    pub from_disk: Vec<AtOnce>,
+    pub steps: Vec<Sized>,
 }
 
-#[derive(Deserialize)]
-struct Sized {
-    bytes: u64,
+/// How fast work of `bytes` up to twice as many went.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Sized {
+    pub bytes: u64,
     #[serde(flatten)]
-    speed: Speed,
+    pub speed: Speed,
 }
 
-#[derive(Deserialize)]
-struct AtOnce {
-    experts: u64,
+/// How fast reads of `experts` up to twice as many experts at once went.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct AtOnce {
+    pub experts: u64,
     #[serde(flatten)]
-    speed: Speed,
+    pub speed: Speed,
 }
 
-#[derive(Deserialize)]
-struct LayerTime {
-    row: usize,
-    tokens: u32,
+/// What the layer of row `row` took besides its experts in passes of `tokens` tokens.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LayerTime {
+    pub row: usize,
+    pub tokens: u32,
     #[serde(flatten)]
-    took: Took,
+    pub took: Took,
 }
 
-#[derive(Deserialize)]
-struct LayerExperts {
-    row: usize,
-    experts: u32,
-    bytes: u64,
-    picks: u32,
+/// The experts of the layer of row `row`, each of at most `bytes`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LayerExperts {
+    pub row: usize,
+    pub experts: u32,
+    pub bytes: u64,
+    pub picks: u32,
 }
 
 /// What `/api/experts` says of them: each layer's in each place, with their shares of its picks.
@@ -195,20 +218,30 @@ fn sized(speeds: &[Sized]) -> impl Iterator<Item = (u64, Speed)> {
 
 /// The setup of what yas told: `stats` as `/api/stats` gives it and `experts` as
 /// `/api/experts?heat=steps` does.
-///
-/// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
-/// to or from a card goes at the speed of copies of the model's mean expert.
 pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     let Stats { lanes, sampling } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
-    let picked: Picked = serde_json::from_str(experts)?;
+    let chances = chances(&told.experts, &serde_json::from_str(experts)?)?;
+    setup_of(&told, sampling, chances)
+}
+
+/// The setup of what yas `told`, where sampling a token takes `sampling` and the experts are picked as
+/// `chances` say, layer by layer.
+///
+/// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
+/// to or from a card goes at the speed of copies of the model's mean expert.
+pub fn setup_of(
+    told: &Told,
+    sampling: Option<Took>,
+    chances: Vec<Chance>,
+) -> Result<Live, LiveError> {
     let mut ages = Ages(None);
-    let model = model(&told.experts, &picked)?;
+    let model = model(&told.experts, chances)?;
     let pool = |name: &str, places: &[Alike]| Pool {
         name: name.to_owned(),
         capacity: Capacity::Places(places.to_vec()),
     };
-    let (disk, host) = (PoolId(0), PoolId(1));
+    let host = HOST;
     let mut pools = vec![
         Pool {
             name: "disk".to_owned(),
@@ -221,7 +254,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     let reads = ages.rates("reads of experts from disk while answering", reads)?;
     let mut lanes = vec![Lane {
         name: "read".to_owned(),
-        from: disk,
+        from: DISK,
         to: host,
         rates: reads,
         slots: Slots(told.host.reads_at_once),
@@ -236,9 +269,9 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     }];
     let mean = model.expert_bytes.iter().map(|bytes| bytes.0).sum::<u64>();
     let mean = mean / model.expert_bytes.len() as u64;
-    for card in &told.cards {
+    for (place, card) in told.cards.iter().enumerate() {
         let n = card.ordinal;
-        let its = PoolId(pools.len() as u16);
+        let its = pool_of(place);
         pools.push(pool(&format!("card{n}"), &card.places));
         let up = LaneId(lanes.len() as u16);
         let ways = [
@@ -310,24 +343,11 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     })
 }
 
-/// The model of `layers`, whose experts are as likely as their shares of the picks told.
-fn model(layers: &[LayerExperts], picked: &Picked) -> Result<Model, LiveError> {
-    let Some(first) = layers.first() else {
-        return Err(LiveError::Unmeasured("any layer's experts".to_owned()));
-    };
+/// Each expert's chance by its share of the picks told, layer by layer.
+fn chances(layers: &[LayerExperts], picked: &Picked) -> Result<Vec<Chance>, LiveError> {
     let mut chances = Vec::new();
     for layer in layers {
-        let row = layer.row;
-        if (layer.experts, layer.picks) != (first.experts, first.picks) {
-            return Err(LiveError::Uneven {
-                row,
-                got: layer.experts,
-                got_picks: layer.picks,
-                want: first.experts,
-                want_picks: first.picks,
-            });
-        }
-        let want = layer.experts as usize;
+        let (row, want) = (layer.row, layer.experts as usize);
         let mut shares = vec![None; want];
         let places = picked.layers.get(row).map_or(&[][..], Vec::as_slice);
         for (id, share) in (places.iter()).flat_map(|row| row.experts.iter().zip(&row.shares_ppm)) {
@@ -340,11 +360,35 @@ fn model(layers: &[LayerExperts], picked: &Picked) -> Result<Model, LiveError> {
             let got = told.len();
             return Err(LiveError::Experts { row, got, want });
         }
-        if told.iter().all(|chance| chance.0 == 0.0) {
-            let name = format!("which experts of layer {row} answers pick");
+        chances.extend(told);
+    }
+    Ok(chances)
+}
+
+/// The model of `layers`, whose experts are as likely as `chances` say.
+fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveError> {
+    let Some(first) = layers.first() else {
+        return Err(LiveError::Unmeasured("any layer's experts".to_owned()));
+    };
+    for layer in layers {
+        let row = layer.row;
+        if (layer.experts, layer.picks) != (first.experts, first.picks) {
+            return Err(LiveError::Uneven {
+                row,
+                got: layer.experts,
+                got_picks: layer.picks,
+                want: first.experts,
+                want_picks: first.picks,
+            });
+        }
+    }
+    let each = chances.chunks(first.experts as usize);
+    for (layer, chances) in layers.iter().zip(each) {
+        let picked = chances.iter().filter(|chance| chance.0 > 0.0).count();
+        if picked < first.picks as usize {
+            let name = format!("which experts of layer {} answers pick", layer.row);
             return Err(LiveError::Unmeasured(name));
         }
-        chances.extend(told);
     }
     Ok(Model {
         name: "yas".to_owned(),

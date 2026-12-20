@@ -8,7 +8,7 @@ use crate::units::{ExpertId, Experts};
 use std::cmp::Ordering;
 
 /// Tokens over which the weight of a pick halves.
-const HALVED_OVER: f64 = 32.0;
+pub const HALVED_OVER: f64 = 32.0;
 
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
 /// weighed before the first token, so heats noted at different times compare.
@@ -39,6 +39,11 @@ impl Heat {
     /// That of an expert never picked, colder than any other.
     const NONE: Self = Self(f64::MIN);
 
+    /// That of picks whose weight has the logarithm `log`.
+    pub fn of(log: f64) -> Self {
+        Self(log)
+    }
+
     /// That of an expert that got `picks` of every token before the first.
     fn steady(picks: f64) -> Self {
         Self((picks * steady()).log2()).max(Self::NONE)
@@ -53,7 +58,8 @@ fn steady() -> f64 {
 /// The heat of every expert. A heat only grows: the later picks weigh more.
 #[derive(Clone, Debug)]
 pub struct Heats {
-    tokens: u32,
+    /// The tokens so far, one that ran through some of the layers as their share.
+    tokens: f64,
     /// The experts of each layer.
     experts: Experts,
     /// The heat of each expert, by `ExpertId::flat`.
@@ -70,9 +76,18 @@ impl Heats {
             chances.iter().map(move |own| Heat::steady(own.0 * each))
         });
         Self {
-            tokens: 0,
+            tokens: 0.0,
             experts: model.experts,
             heats: heats.collect(),
+        }
+    }
+
+    /// Those noted over `tokens` tokens of layers of `experts` experts each, one after another.
+    pub fn noted(tokens: f64, experts: Experts, heats: Vec<Heat>) -> Self {
+        Self {
+            tokens,
+            experts,
+            heats,
         }
     }
 
@@ -88,7 +103,7 @@ impl Heats {
 
     /// Notes that another token runs through the layers.
     pub fn token(&mut self) {
-        self.tokens += 1;
+        self.tokens += 1.0;
     }
 
     /// Notes that the running token picked `expert`.
@@ -100,6 +115,6 @@ impl Heats {
 
     /// How often the weight of a pick before the first token has halved.
     fn halvings(&self) -> f64 {
-        f64::from(self.tokens) / HALVED_OVER
+        self.tokens / HALVED_OVER
     }
 }

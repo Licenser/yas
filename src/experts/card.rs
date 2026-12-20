@@ -1,6 +1,6 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs};
+use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs, told};
 use crate::experts::heat::Heat;
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::table::Table;
@@ -12,6 +12,7 @@ use std::mem;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use yas_plan::{live, machine};
 
 /// Whether memory holds an expert that lies on a card too, so that another may take its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,16 +226,26 @@ impl<'a> Card<'a> {
         let places = Alike::of(kept().map(|kept| kept.place.slot.size()));
         let slots = kept().filter(|kept| kept.place.lasts);
         let room = Bytes(slots.map(|kept| kept.place.slot.size().0).sum());
-        let with = |table: &&Tabled| matches!(table, Tabled::With(_));
-        let tables = (self.tables.iter().filter(with).count(), &self.updates);
         CardLanes::of(
             self.gpu.ordinal(),
             &self.link,
             runs,
             [room, lent],
             places,
-            tables,
+            self.tabled(),
         )
+    }
+
+    /// How many layers' experts it picks by tables, and the times of their updates.
+    fn tabled(&self) -> (usize, &Rate) {
+        let with = |table: &&Tabled| matches!(table, Tabled::With(_));
+        (self.tables.iter().filter(with).count(), &self.updates)
+    }
+
+    /// The card as a planner takes it, which has `places` for the experts planned.
+    pub(super) fn told(&self, places: Vec<machine::Alike>) -> live::Card {
+        let steps = &self.steps.prices;
+        told::card(self.gpu.ordinal(), places, &self.link, steps, self.tabled())
     }
 
     /// The copies in use of the layer of row `row`.

@@ -4,13 +4,14 @@
 mod tests;
 
 use crate::gpu::{GpuError, Reached, TimedWork};
-use crate::stats::{Milliseconds, Took};
+use crate::stats::Took;
 use crate::timings::Rate;
 use crate::tokens::TokenCount;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Duration;
+use yas_plan::live;
 
 /// The latest times of each part of a pass, by the tokens of the passes.
 #[derive(Debug, Default)]
@@ -127,13 +128,7 @@ impl Besides {
         let parts = self.passes.iter().flat_map(|(&tokens, turns)| {
             (turns.parts.iter()).map(move |(&part, times)| (tokens, part, times))
         });
-        parts.filter_map(|(tokens, part, times)| {
-            let took = Took {
-                milliseconds: Milliseconds(times.typical()? * 1e3),
-                timed: times.last()?,
-            };
-            Some((tokens, part, took))
-        })
+        parts.filter_map(|(tokens, part, times)| Some((tokens, part, times.took()?)))
     }
 
     /// Each layer's time, by the tokens of the passes, then by the rows.
@@ -160,6 +155,20 @@ impl Besides {
         let its = self.times().filter(|(_, other, _)| *other == part);
         its.map(|(tokens, _, took)| PassTime { tokens, took })
             .collect()
+    }
+}
+
+impl From<LayerTime> for live::LayerTime {
+    fn from(LayerTime { row, tokens, took }: LayerTime) -> Self {
+        let (tokens, took) = (tokens.0, took.into());
+        Self { row, tokens, took }
+    }
+}
+
+impl From<PassTime> for live::PassTime {
+    fn from(PassTime { tokens, took }: PassTime) -> Self {
+        let (tokens, took) = (tokens.0, took.into());
+        Self { tokens, took }
     }
 }
 

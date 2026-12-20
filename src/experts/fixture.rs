@@ -5,10 +5,10 @@ use super::places::{Blocks, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
 use crate::gguf::fixture::{Spec, model, spec};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu, Tokens, opened};
+use crate::gpu::{Buffer, Bytes, Gpu, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::fixture::drawn_within;
-use crate::rows::Score;
+use crate::rows::{RowKernels, Score};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
@@ -177,6 +177,28 @@ pub(super) fn wait_for_copies(gpu: &Gpu) {
     gpu.download(&gpu.upload(&[0.0_f32]).unwrap()).unwrap();
 }
 
+/// Runs the few tokens of `x` through `layers` in one pass, the GPU picking among their experts by itself,
+/// as a model runs a step: each layer's outputs of the picks, a row each in their order.
+pub(super) fn step<'a>(places: &Places<'a>, layers: &[Moe<'a>], x: &[f32]) -> Vec<Vec<f32>> {
+    let gpu = places.first().unwrap();
+    let kernels = RowKernels::new(gpu).unwrap();
+    let tokens = x.len() / layers[0].width();
+    let mut held = (places.pass(Some(gpu), 0..layers.len(), tokens, None)).unwrap();
+    held.ready(layers).unwrap();
+    let x = gpu.upload(x).unwrap();
+    let outs = layers.iter().map(|moe| {
+        held.enter(Some(moe)).unwrap();
+        assert!(held.picks_here(moe, tokens), "a layer with a table");
+        let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
+        held.finish_picks(moe, picking.unwrap(), tokens).unwrap()
+    });
+    let outs: Vec<Buffer<f32>> = outs.collect();
+    held.enter(None).unwrap();
+    held.end().unwrap();
+    outs.iter().map(|out| gpu.download(out).unwrap()).collect()
+}
+
 /// A layer and the places its experts lie in.
 pub(super) struct Laid<'a> {
     pub(super) places: Arc<Places<'a>>,
@@ -251,7 +273,7 @@ impl<'a> Laid<'a> {
             return None;
         }
         let x = gpu.upload(x).unwrap();
-        let kernels = crate::rows::RowKernels::new(gpu).unwrap();
+        let kernels = RowKernels::new(gpu).unwrap();
         let (ids, weights) = self.moe.router().pick_on_gpu(&kernels, &x).unwrap();
         let picking = (held.start_picks(&self.moe, Tokens::Floats(&x), (&ids, &weights))).unwrap();
         let products = held.finish_picks(&self.moe, picking, tokens).unwrap();

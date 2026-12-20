@@ -2,6 +2,7 @@
 //! lie in the first, and each moves on to the place before as it gets hotter, while what it pushes out
 //! moves one back.
 
+pub mod basis;
 pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
@@ -14,7 +15,7 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Part, Turn};
 use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{
-    Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth,
+    Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
 };
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
@@ -279,6 +280,8 @@ struct State<'a> {
     steps: Prices,
     /// What steps take besides their experts.
     besides: Besides,
+    /// What sampling a token takes, in seconds.
+    sampling: Rate,
     /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
     worth: Worth,
     ram: Option<Bytes>,
@@ -337,6 +340,7 @@ impl<'a> Places<'a> {
                 host: Prices::default(),
                 steps: Prices::default(),
                 besides: Besides::default(),
+                sampling: Rate::default(),
                 worth: Worth::default(),
                 ram: settings.ram,
                 reads: AtOnce::default(),
@@ -614,6 +618,11 @@ impl<'a> Places<'a> {
             turn: turn.map(|(_, turn)| turn),
             _awake: awake.then(|| crew().awake()),
         })
+    }
+
+    /// Learns that sampling a token by its scores took `took`.
+    pub fn sampled(&self, took: Duration) {
+        self.state().sampling.push(took.as_secs_f64());
     }
 
     /// Has experts give at least `bytes` of the memory lent to them back, or all of it where that is

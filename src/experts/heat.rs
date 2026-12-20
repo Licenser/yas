@@ -6,6 +6,7 @@ mod tests;
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Owner, Picks};
 use std::cmp::{Ordering, Reverse};
+use yas_plan::units::Experts;
 
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
 /// weighed before the first token, so heats noted at different times compare.
@@ -121,6 +122,13 @@ impl Heats {
         let heat = &mut self.experts[row][id.0];
         let now = (heat.0 - halvings).exp2() + f64::from(picks.0) * weight.0;
         *heat = Heat(now.log2() + halvings);
+    }
+
+    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them.
+    pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
+        let heats = rows.iter().flat_map(|&row| &self.experts[row]);
+        let heats = heats.map(|heat| yas_plan::heat::Heat::of(heat.0));
+        yas_plan::heat::Heats::noted(self.tokens, experts, heats.collect())
     }
 
     /// Every expert, the hottest first; of equally hot ones the last layer's last first.
