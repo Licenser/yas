@@ -1,4 +1,5 @@
-//! Times the ways experts go between places that answers leave unused, so that each has a speed of late.
+//! Times the ways experts go between places that answers leave unused, and the updates of the cards'
+//! tables, so that each has a time of late.
 
 #[cfg(test)]
 mod tests;
@@ -45,8 +46,8 @@ impl Default for Unused {
 }
 
 impl Unused {
-    /// Times one more way an expert goes in `places`, or sees whether a read is done, for which it does
-    /// not wait; gives whether there was one. Every expert stays where it lies.
+    /// Times one more way an expert goes in `places` or a table's update, or sees whether a read is done,
+    /// for which it does not wait; gives whether there was one. Every expert stays where it lies.
     ///
     /// # Errors
     ///
@@ -72,7 +73,9 @@ impl Unused {
         }
         let mut state = places.state();
         for card in 0..state.cards.len() {
-            if state.there_and_back(card, self.since)? {
+            if state.there_and_back(card, self.since)?
+                || state.cards[card].update_unchanged(self.since)?
+            {
                 return Ok(true);
             }
         }

@@ -264,7 +264,17 @@ fn a_card_tells_its_link_and_its_runs() {
     link.up.prices = prices(2e-10);
     link.down.prices = prices(5e-10);
     let runs = [&prices(1e-10), &prices(4e-10)];
-    let card = CardLanes::of(Ordinal(2), &link, runs, [Bytes(70), Bytes(30)]);
+    let mut updates = Rate::default();
+    for took in [1e-5, 2e-5, 9e-5] {
+        updates.push(took);
+    }
+    let card = CardLanes::of(
+        Ordinal(2),
+        &link,
+        runs,
+        [Bytes(70), Bytes(30)],
+        (48, &updates),
+    );
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
     assert_eq!(told["ordinal"], 2);
@@ -281,8 +291,16 @@ fn a_card_tells_its_link_and_its_runs() {
         "{told}"
     );
     assert!(near(&told["to_host"][0]["bytes_per_second"], 2e9), "{told}");
+    assert_eq!(told["tables"], 48);
+    assert!(near(&told["table_update"]["milliseconds"], 0.02), "{told}");
     let none = Prices::default();
-    let untimed = CardLanes::of(Ordinal(0), &Link::default(), [&none; 2], [Bytes(0); 2]);
+    let untimed = CardLanes::of(
+        Ordinal(0),
+        &Link::default(),
+        [&none; 2],
+        [Bytes(0); 2],
+        (0, &Rate::default()),
+    );
     let expected = json!({
         "ordinal": 0,
         "room_bytes": 0,
@@ -294,6 +312,8 @@ fn a_card_tells_its_link_and_its_runs() {
         "to_host": [],
         "passes": [],
         "steps": [],
+        "tables": 0,
+        "table_update": null,
     });
     assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
 }

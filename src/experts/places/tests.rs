@@ -248,6 +248,44 @@ fn picks_the_gpu_runs_by_itself_follow_the_experts() {
     }
 }
 
+/// The time of a table's update is that of experts that came or went, not of the table's making; a table
+/// that no expert changes is updated between passes to time that, and the GPU picks by it as before.
+#[test]
+fn a_table_is_timed_as_it_is_brought_up_to_date() {
+    let mut rng = StdRng::seed_from_u64(55);
+    let file = layer(54);
+    for cards in cards() {
+        let laid = |seat: fn(usize) -> Seat| {
+            let moe = layer_in(file, 2, 0.0);
+            Laid::new(file, moe, cards, Settings::default(), seat)
+        };
+        let told = |laid: &Laid| {
+            let lanes = serde_json::to_value(laid.places.lanes()).unwrap();
+            let card = &lanes["cards"][0];
+            let took = card["table_update"]["milliseconds"].as_f64();
+            (card["tables"].as_u64().unwrap(), took)
+        };
+        let whole = laid(|_| on(0));
+        assert_eq!(told(&whole), (0, None));
+        let x = tokens(1, &mut rng);
+        let picked = whole.picked(&x).expect("picks on the GPU");
+        assert_eq!(told(&whole), (1, None));
+        let mut unused = Unused::default();
+        while unused.slice(&whole.places).unwrap() {}
+        assert!(told(&whole).1.is_some_and(|took| took > 0.0));
+        assert!(whole.picked(&x) == Some(picked), "other picks");
+
+        let part = laid(|e| if e < EXPERTS / 2 { both(0) } else { MEMORY });
+        for _ in 0..36 {
+            part.picked(&tokens(1, &mut rng)).expect("picks on the GPU");
+            for gpu in cards {
+                wait_for_copies(gpu);
+            }
+        }
+        assert!(told(&part).1.is_some_and(|took| took > 0.0));
+    }
+}
+
 /// Starts a pass of `tokens` tokens of `laid` on `gpu` beside a conversation that leaves the experts
 /// `unused` bytes of it, and ends it.
 fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {

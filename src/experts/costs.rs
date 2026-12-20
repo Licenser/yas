@@ -9,7 +9,7 @@ use crate::experts::besides::{LayerTime, PassTime};
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
-use crate::stats::{ExpertCount, Speed};
+use crate::stats::{ExpertCount, Milliseconds, Speed, Took};
 use crate::timings::{self, Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -597,17 +597,24 @@ pub struct CardLanes {
     /// over.
     passes: Vec<Sized>,
     steps: Vec<Sized>,
+    /// How many layers' experts it picks by itself, each by a table of where they lie.
+    tables: usize,
+    /// What bringing one up to date took, once experts of its layer came or went.
+    table_update: Option<Took>,
 }
 
 impl CardLanes {
     /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
-    /// `steps` priced, with `room` for experts and `lent` to them.
+    /// `steps` priced, with `room` for experts and `lent` to them, and with `tables`, whose `updates`
+    /// were timed.
     pub(super) fn of(
         ordinal: Ordinal,
         link: &Link,
         [passes, steps]: [&Prices; 2],
         [room, lent]: [Bytes; 2],
+        (tables, updates): (usize, &Rate),
     ) -> Self {
+        let took = updates.typical().zip(updates.last());
         Self {
             ordinal,
             room,
@@ -619,6 +626,11 @@ impl CardLanes {
             to_host: link.down.prices.speeds(),
             passes: passes.speeds(),
             steps: steps.speeds(),
+            tables,
+            table_update: took.map(|(seconds, timed)| Took {
+                milliseconds: Milliseconds(seconds * 1e3),
+                timed,
+            }),
         }
     }
 }

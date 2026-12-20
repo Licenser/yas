@@ -235,6 +235,11 @@ function measured(stats) {
   const fastest = Math.max(0, ...known.map(([, timed]) => timed.bytes_per_second));
   const rows = known.map(([name, { bytes_per_second: bytes, age_seconds: age }]) =>
     row(name, bytes, fastest, `${speed(bytes)} · ${span(age)} ago`));
+  for (const { ordinal, table_update: took } of cards) {
+    if (!took) continue;
+    const { milliseconds: ms, age_seconds: age } = took;
+    rows.push(row(`GPU ${ordinal} · updates a layer's table`, ms, ms, `${fixed(ms, 3)} ms · ${span(age)} ago`));
+  }
   rows.unshift(...rooms(cards, host));
   rows.push(...around("Before the first layer", stats.lanes?.begins ?? []));
   rows.push(...besides(stats.lanes?.layers ?? []));

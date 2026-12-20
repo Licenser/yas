@@ -1,6 +1,6 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::{CardLanes, Link, Runs};
+use crate::experts::costs::{CardLanes, Link, Rate, Runs};
 use crate::experts::heat::Heat;
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::table::Table;
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::RangeBounds;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether memory holds an expert that lies on a card too, so that another may take its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +148,8 @@ pub(crate) struct Card<'a> {
     /// Each layer's table, by its row, and the zeros that stand in them for experts elsewhere.
     tables: Vec<Tabled>,
     gap: Option<Arc<Buffer<u8>>>,
+    /// The times that bringing a table up to date took the host, in seconds.
+    updates: Rate,
 }
 
 impl<'a> Card<'a> {
@@ -170,6 +172,7 @@ impl<'a> Card<'a> {
             steps: Runs::of(gpu.ordinal()),
             tables: Vec::new(),
             gap: None,
+            updates: Rate::default(),
         })
     }
 
@@ -215,7 +218,9 @@ impl<'a> Card<'a> {
         let kept = self.kept.iter().flatten().flatten();
         let slots = kept.filter(|kept| kept.lasts);
         let room = Bytes(slots.map(|kept| kept.slot.size().0).sum());
-        CardLanes::of(self.gpu.ordinal(), &self.link, runs, [room, lent])
+        let with = |table: &&Tabled| matches!(table, Tabled::With(_));
+        let tables = (self.tables.iter().filter(with).count(), &self.updates);
+        CardLanes::of(self.gpu.ordinal(), &self.link, runs, [room, lent], tables)
     }
 
     /// The copies in use of the layer of row `row`.
@@ -231,7 +236,15 @@ impl<'a> Card<'a> {
     pub(super) fn ready(&mut self, row: usize) -> Result<(), GpuError> {
         let (copies, gap) = (&self.layers[row], &mut self.gap);
         let ready = match &mut self.tables[row] {
-            Tabled::With(table) => table.mend(self.gpu, copies, gap)?,
+            Tabled::With(table) if table.is_whole() => true,
+            Tabled::With(table) => {
+                let began = Instant::now();
+                let mended = table.mend(self.gpu, copies, gap)?;
+                if mended {
+                    self.updates.push(began.elapsed().as_secs_f64());
+                }
+                mended
+            }
             Tabled::Without => true,
             Tabled::Changed => false,
         };
@@ -240,6 +253,28 @@ impl<'a> Card<'a> {
             self.tables[row] = table.map_or(Tabled::Without, |table| Tabled::With(Box::new(table)));
         }
         Ok(())
+    }
+
+    /// Brings a table up to date that no expert changed, where none was timed since `since`; gives whether
+    /// it timed one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot take it.
+    pub(super) fn update_unchanged(&mut self, since: Instant) -> Result<bool, GpuError> {
+        let rows = 0..self.tables.len();
+        let expert = |row: usize| {
+            self.table(row)?;
+            let in_use = self.layers[row].experts.iter().position(Option::is_some)?;
+            Some((row, ExpertId(in_use)))
+        };
+        let Some((row, id)) = rows.filter(|_| self.updates.stale(since)).find_map(expert) else {
+            return Ok(false);
+        };
+        let began = Instant::now();
+        self.tables[row].let_go(id);
+        self.ready(row)?;
+        Ok(self.updates.last() >= Some(began))
     }
 
     /// The table of the layer of row `row`, once readied, where the GPU can pick among its experts.
