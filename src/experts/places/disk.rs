@@ -3,7 +3,7 @@
 
 use super::Layer;
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{PerToken, Rate, Worth};
+use crate::experts::costs::{AtOnce, PerToken, Rate, Worth};
 use crate::experts::heat::{Heat, Heats};
 use crate::experts::routed::Home;
 use crate::experts::{ExpertId, Owner};
@@ -11,6 +11,7 @@ use crate::gguf::{Gguf, Location};
 use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
+use crate::stats::ExpertCount;
 use crate::threads::crew;
 use crate::timings;
 use crate::weights::plan::ReadError;
@@ -41,6 +42,8 @@ pub(super) struct Disk<'a> {
     free: Vec<Home>,
     /// What a read of one expert that a layer waits for takes, in seconds a byte.
     pub(super) one: Rate,
+    /// What the reads themselves take that a layer waits for, by how many experts come at once.
+    pub(super) at_once: AtOnce,
     /// How many experts left memory for copies before such a read was timed.
     pub(super) untimed: usize,
     /// Experts on cards that gave up their places in memory, until the cards list them so.
@@ -146,6 +149,7 @@ impl<'a> Disk<'a> {
             ahead: None,
             free: Vec::new(),
             one: Rate::default(),
+            at_once: AtOnce::default(),
             untimed: 0,
             alone: Vec::new(),
             queued: None,
@@ -271,10 +275,16 @@ impl<'a> Fetch<'_, 'a> {
             }
             _ => None,
         };
+        let needs = coming.iter().map(|one| self.layer(row).needs(one.id).0);
+        let (bytes, reads) = (Bytes(needs.sum()), Instant::now());
         let mut read = match homes {
             Some(()) => self.read(row, &coming),
             None => Err(io::Error::other("memory has no place for an expert")),
         };
+        if read.is_ok() && started.is_empty() {
+            let at_once = &mut self.disk.at_once;
+            at_once.push(ExpertCount(late), bytes, reads.elapsed());
+        }
         for expert in coming {
             self.land(row, expert, read.is_ok());
         }

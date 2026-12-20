@@ -663,11 +663,13 @@ impl<'a> Places<'a> {
     pub fn lanes(&self) -> Lanes {
         let state = self.state();
         let card = |card: &Card| CardLanes::of(card.gpu.ordinal(), &card.link, &card.runs.prices);
-        let read = state.disk.as_ref().and_then(|disk| disk.one.typical());
+        let disk = state.disk.as_ref();
+        let one = disk.and_then(|disk| disk.one.typical());
         Lanes {
             cards: state.cards.iter().map(card).collect(),
             host: HostLanes {
-                from_disk: read.and_then(BytesPerSecond::of),
+                one_from_disk: one.and_then(BytesPerSecond::of),
+                from_disk: disk.map_or_else(Vec::new, |disk| disk.at_once.speeds()),
                 passes: state.host.speeds(),
                 steps: state.steps.speeds(),
             },

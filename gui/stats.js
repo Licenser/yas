@@ -177,7 +177,10 @@ function measured(stats) {
   }
   const { cards = [], host = {} } = stats.lanes ?? {};
   const largest = (runs) => runs?.at(-1)?.bytes_per_second;
-  told.push(["Host · reads an expert from disk", host.from_disk_bytes_per_second]);
+  for (const { experts, bytes_per_second: read } of host.from_disk ?? []) {
+    const many = experts === 1 ? "an expert" : `${whole(experts)} experts and up at once`;
+    told.push([`Host · reads ${many} from disk`, read]);
+  }
   for (const card of cards) {
     const { ordinal, from_host: up = [], to_host: down = [] } = card;
     for (const copied of up) {

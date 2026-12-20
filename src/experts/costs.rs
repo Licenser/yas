@@ -8,7 +8,7 @@ use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
-use crate::stats::BytesPerSecond;
+use crate::stats::{BytesPerSecond, ExpertCount};
 use crate::timings::{Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -104,6 +104,39 @@ impl Prices {
     #[cfg(test)]
     pub(super) fn sizes(&self) -> usize {
         self.sizes.len()
+    }
+}
+
+/// What reads from disk took of late, in seconds for each byte, for each doubling of how many experts
+/// they brought at once.
+#[derive(Debug, Default)]
+pub(super) struct AtOnce(BTreeMap<u32, Rate>);
+
+impl AtOnce {
+    /// Adds that reading `experts` experts of `bytes` in all took `took`.
+    pub(super) fn push(&mut self, experts: ExpertCount, bytes: Bytes, took: Duration) {
+        if let (Some(size), 1..) = (experts.0.checked_ilog2(), bytes.0) {
+            let rate = self.0.entry(size).or_default();
+            rate.push(took.as_secs_f64() / count(bytes.0));
+        }
+    }
+
+    /// How fast reads went for each number that was timed as often as a rate, the fewest first.
+    pub(super) fn speeds(&self) -> Vec<ReadAtOnce> {
+        let read = |(&size, rate): (&u32, &Rate)| {
+            Some(ReadAtOnce {
+                experts: ExpertCount(1 << size),
+                speed: BytesPerSecond::of(rate.typical()?)?,
+            })
+        };
+        self.0.iter().filter_map(read).collect()
+    }
+
+    /// How many reads are kept for each doubling.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> BTreeMap<u32, usize> {
+        let held = |(&size, rate): (&u32, &Rate)| (size, rate.held());
+        self.0.iter().map(held).collect()
     }
 }
 
@@ -497,6 +530,14 @@ pub struct Sized {
     speed: BytesPerSecond,
 }
 
+/// How fast reads from disk went of late that brought `experts` up to twice as many experts at once.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ReadAtOnce {
+    experts: ExpertCount,
+    #[serde(rename = "bytes_per_second")]
+    speed: BytesPerSecond,
+}
+
 /// What a card was timed at of late.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CardLanes {
@@ -530,7 +571,9 @@ impl CardLanes {
 pub struct HostLanes {
     /// Reads of an expert from disk into memory that a layer waited for alone, once timed.
     #[serde(rename = "from_disk_bytes_per_second")]
-    pub(super) from_disk: Option<BytesPerSecond>,
+    pub(super) one_from_disk: Option<BytesPerSecond>,
+    /// Reads of experts from disk that a layer waited for, by how many came at once.
+    pub(super) from_disk: Vec<ReadAtOnce>,
     /// Its runs of experts in passes of many tokens, and in steps, by the bytes they went over.
     pub(super) passes: Vec<Sized>,
     pub(super) steps: Vec<Sized>,
