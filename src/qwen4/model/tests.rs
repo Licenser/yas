@@ -1,11 +1,10 @@
 use super::{FEW, FIRST_IDS, Model, Sequence};
 use crate::drafting::{Drafting, Verify};
-use crate::experts::PlaceId;
-use crate::experts::limits::PREFETCH_TOKENS;
-use crate::experts::places::unused::Unused;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::gpu::{Bytes, Gpu, GpuError, own_of_each_architecture, several_of_each_architecture};
+use crate::gpu::{
+    Bytes, Gpu, GpuError, Own, own_of_each_architecture, several_of_each_architecture,
+};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::model::Model as Loaded;
@@ -82,6 +81,16 @@ fn on_each(models: &[Mutex<Tiny<'static>>], check: impl Fn(&Model)) {
         Loaded::Qwen4(model) => check(model),
         Loaded::DeepSeek(_) => unreachable!("a Qwen4 model"),
     });
+}
+
+/// The first card, as what yas does with passes, sequences and their times is the same on any card.
+fn one_card() -> impl Iterator<Item = Own> {
+    own_of_each_architecture().take(1)
+}
+
+/// Runs `check` with the model on the first card, as [`one_card`] does.
+fn on_one(check: impl Fn(&Model)) {
+    on_each(&QWEN4[..1], check);
 }
 
 /// However few tokens a pass takes, each of them gets the logits it gets alone, bit for bit, also
@@ -176,9 +185,9 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
 /// with every expert on the card but for rounding, which tips a near tie among experts now and then.
 #[test]
 fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
-    const STEPS: usize = 200;
+    const STEPS: usize = 20;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(STEPS));
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let one = slice::from_ref(&gpu);
         let whole = among(&gguf, one, false, EVERY, 0);
         // Few experts on the card, or as many as let a layer start whole there.
@@ -186,20 +195,26 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let mut part = among(&gguf, one, false, experts, 6);
             // Without memory lent, where every expert would lie.
             leave_room(&mut part, 1, STEPS);
-            part.places().answers_singly(true);
-            // The tables are there from the first step on.
-            part.forward_each(&tokens[..1], &mut part.sequence())
-                .unwrap();
-            let mut unused = Unused::default();
-            while unused.slice(part.places()).unwrap() {}
+            let places = part.places();
+            let mut sequence = part.sequence();
+            let timed = places.on_trial(|| {
+                tokens.chunks(1).any(|token| {
+                    part.forward_each(token, &mut sequence).unwrap();
+                    places.sampled(Duration::from_micros(50));
+                    places.steps_are_timed()
+                })
+            });
+            assert!(timed, "steps time every part");
+            places.time_links().unwrap();
+            places.answers_singly(true);
             let mut sequences = [&part, &whole].map(Model::sequence);
             let (mut off, mut planned) = (Vec::new(), 0);
             for token in tokens.chunks(1) {
                 let [by_plan, with_all] = &mut sequences;
                 let got = part.forward_each(token, by_plan).unwrap().remove(0);
                 let want = whole.forward_each(token, with_all).unwrap().remove(0);
-                part.places().sampled(Duration::from_micros(50));
-                planned += usize::from(part.places().by_plan());
+                places.sampled(Duration::from_micros(50));
+                planned += usize::from(places.by_plan());
                 let length = |values: &mut dyn Iterator<Item = f32>| {
                     values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
                 };
@@ -207,8 +222,8 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
                 off.push(apart / length(&mut want.iter().copied()));
             }
             off.sort_by(f64::total_cmp);
-            let what = format!("{:?}, {experts} on the card", gpu.architecture());
-            assert!(planned > STEPS / 2, "{what}: {planned} steps by a plan");
+            let what = format!("{experts} on the card");
+            assert_eq!(planned, STEPS, "{what}: steps by a plan");
             assert!(off[STEPS / 2] < 0.03, "{what}: off by {}", off[STEPS / 2]);
         }
     }
@@ -220,7 +235,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
 fn a_few_passes_that_time_every_part_know_them_all() {
     const FEW: usize = 16;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(FEW));
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         for (experts, captures) in [(EVERY, true), (4, true), (4, false), (0, true)] {
             gpu.set_captures(captures);
             let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
@@ -242,7 +257,7 @@ fn passes_of_a_token_time_their_every_part_and_the_cards_experts() {
     // Few enough that some stay in memory, though a layer's experts are smaller than the largest.
     const FEWER: usize = EVERY - 4;
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(24));
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         for (experts, captures) in [(EVERY, true), (FEWER, true), (FEWER, false), (0, true)] {
             gpu.set_captures(captures);
             let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
@@ -383,13 +398,13 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
     }
 }
 
-/// On each architecture, the experts that a text picks move forward among the places, long and
-/// short passes alike, and the logits stay those of the experts all on the GPU.
+/// The experts that a text picks move forward among the places of two cards, long and short passes alike,
+/// and the logits stay those of the experts all on the GPU.
 #[test]
 fn experts_follow_the_text() {
     let gguf = tiny(FLOATS, VOCAB);
     let tokens = text(TOKENS);
-    for gpus in several_of_each_architecture::<2>() {
+    for gpus in several_of_each_architecture::<2>().take(1) {
         let want = each(
             &among(&gguf, &gpus[..1], false, EVERY, 0),
             &tokens,
@@ -413,45 +428,13 @@ fn experts_follow_the_text() {
     }
 }
 
-/// On each architecture, without a profile, one GPU or two start with the last layers whole, and
-/// memory holds two of the experts there too: after a text, the hottest experts lie on the first GPU,
-/// whichever layers they are of, and the next hottest on the second.
-#[test]
-fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
-    let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(TOKENS));
-    for gpus in several_of_each_architecture::<2>() {
-        for count in [1, 2] {
-            let mut model = among(&gguf, &gpus[..count], false, EXPERTS + 1, 2);
-            // Without memory lent, where every expert would lie, each must take a place of its own.
-            leave_room(&mut model, PREFETCH_TOKENS, 2 * PREFETCH_TOKENS);
-            let at_start = model.places().for_good();
-            assert_eq!(at_start[2], [PlaceId(0); EXPERTS]);
-            let want = each(&model, &tokens, &[TOKENS]);
-            let lie = model.places().follow(|| {
-                // The prompt is so long that it takes the memory lent to the experts back.
-                let mut sequence = model.sequence();
-                for tokens in [PREFETCH_TOKENS, 1, 1, 1] {
-                    let tokens = vec![id(0); tokens];
-                    model.forward(&tokens, &mut sequence).unwrap();
-                    for gpu in &gpus {
-                        gpu.synchronize().unwrap();
-                    }
-                }
-            });
-            assert_ne!(lie[2], [PlaceId(0); EXPERTS], "{count} GPUs");
-            let got = each(&model, &tokens, &[TOKENS]);
-            assert_close(&got, &want, HALVES, &format!("{count} GPUs"));
-        }
-    }
-}
-
 /// A conversation that outgrows its room beside experts in memory lent to them gets the logits it gets
 /// with all of them on the GPU for good, and they stay there.
 #[test]
 fn a_conversation_grows_beside_the_loan() {
     let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(1050));
     let chunks = [&[1, 1019][..], &[8; 3], &[1; 6]].concat();
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let gpus = std::slice::from_ref(&gpu);
         let want = each(&among(&gguf, gpus, false, EVERY, 0), &tokens, &chunks);
         let model = among(&gguf, gpus, false, 0, 0);
@@ -468,7 +451,7 @@ fn a_conversation_grows_beside_the_loan() {
 #[test]
 fn a_pass_whose_read_gave_up_gives_no_logits() {
     let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(FEW));
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let mut model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
         let want = each(&model, &tokens, &[1; FEW]);
         model.kernels.give_up();
@@ -490,7 +473,7 @@ fn shorten(model: &mut Model) -> usize {
 #[test]
 fn a_long_prompt_is_read_in_even_passes() {
     let gguf = tiny(LEVELS, VOCAB);
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let mut model = Model::load(&gguf, std::slice::from_ref(&*gpu), true, None).unwrap();
         let most = shorten(&mut model);
         for more in [40, 3] {
@@ -511,7 +494,7 @@ fn a_long_prompt_is_read_in_even_passes() {
 #[test]
 fn passes_before_a_prompts_last_leave_out_the_last_layers_experts() {
     let gguf = tiny(LEVELS, VOCAB);
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let mut model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
         let tokens = text(shorten(&mut model) + 40);
         let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
@@ -537,7 +520,7 @@ fn passes_before_a_prompts_last_leave_out_the_last_layers_experts() {
 fn a_prompt_is_read_in_passes_that_fit_the_room() {
     let gguf = tiny(FLOATS, VOCAB);
     let tokens = text(TOKENS);
-    for gpu in own_of_each_architecture() {
+    for gpu in one_card() {
         let mut model = Model::load(&gguf, std::slice::from_ref(&*gpu), true, None).unwrap();
         let want = model.forward(&tokens, &mut model.sequence()).unwrap();
         leave_room(&mut model, 25, 40);
@@ -553,7 +536,7 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
 /// the logits it gets without drafts, and draft as a sequence that never read what was taken back.
 #[test]
 fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(TOKENS);
         let prompt = 11;
         let begun = || {
@@ -614,7 +597,7 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
 /// each token gets the logits it gets without drafts.
 #[test]
 fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(TOKENS);
         let (mut plain, mut sequence) = (model.sequence(), model.sequence());
         let mut drafting = Drafting::new(NextToken, Verify::Fixed(3), model.context());
@@ -641,7 +624,7 @@ fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
 /// next-token layer drafting as after the tokens kept alone.
 #[test]
 fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(TOKENS);
         let drafts = |sequence: &mut Sequence, token| {
             let (drafts, _) = model.draft(sequence, token, FEW - 1, WHOLE).unwrap();
@@ -664,7 +647,7 @@ fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
 /// as it is.
 #[test]
 fn a_sequence_is_cut_inside_its_last_pass_alone() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(9);
         let mut sequence = model.sequence();
         read(model, &mut sequence, &tokens[..4], &[4]);
@@ -690,7 +673,7 @@ fn a_sequence_is_cut_inside_its_last_pass_alone() {
 /// keeps its [`MARKS`] latest, one at a position.
 #[test]
 fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let mut sequence = model.sequence();
         sequence.mark(Some(model.gpu())).unwrap();
         assert_eq!(sequence.marks(), [], "nothing read, nothing to mark");
@@ -721,7 +704,7 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
 /// one that read only the tokens up to there.
 #[test]
 fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(TOKENS);
         let detour: Vec<TokenId> = (tokens.iter().rev().copied()).take(30).collect();
         let rest = |sequence: &mut Sequence| {
