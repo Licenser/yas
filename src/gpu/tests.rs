@@ -660,6 +660,51 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Whichever matrices leave a table's places and take them over, its addresses on the GPU are those
+    /// of a table made anew, and the memory of one that leaves is let go of at once.
+    #[test]
+    fn a_table_mended_is_the_one_made_anew(
+        architecture in architecture(),
+        places in 1..40_usize,
+        rounds in 1..5_usize,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let kind = KINDS[1][0];
+        let (rows, cols) = (2, kind.layout().unwrap().block.max(128));
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = || gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
+        let gap = Arc::new(gpu.lasting_zeros(matrix().bytes().len()).unwrap());
+        let mut there: Vec<Option<GpuMatrix>> =
+            (0..places).map(|_| rng.random_bool(0.5).then(matrix)).collect();
+        there[0].get_or_insert_with(matrix);
+        let table = |there: &[Option<GpuMatrix>]| {
+            let there: Vec<Option<&GpuMatrix>> = there.iter().map(Option::as_ref).collect();
+            gpu.matrix_table(&there, Some(&gap)).unwrap()
+        };
+        let mut mended = table(&there);
+        for _ in 0..rounds {
+            let changed = rng.random_range(0..=places);
+            for place in sample(&mut rng, places, changed) {
+                mended.let_go(place);
+                let left = there[place].take();
+                prop_assert!(left.is_none_or(|left| Arc::strong_count(&left.memory) == 1));
+                there[place] = rng.random_bool(0.5).then(matrix);
+            }
+            gpu.mend_table(&mut mended, |place| there[place].as_ref(), Some(&gap)).unwrap();
+            prop_assert!(mended.is_whole());
+            let anew = if there.iter().any(Option::is_some) { table(&there) } else { continue };
+            let [got, want] = [&mended, &anew].map(|table| gpu.download(&table.on_gpu).unwrap());
+            prop_assert_eq!(got, want);
+        }
+    }
+}
+
+proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 

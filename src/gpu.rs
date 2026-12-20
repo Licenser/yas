@@ -1031,21 +1031,57 @@ pub(crate) struct TokenPicks<'a> {
 /// Matrices of one type and shape that the GPU multiplies a single token with in int8, by their
 /// addresses on the GPU, for a kernel to pick among there.
 pub(crate) struct MatrixTable {
-    addresses: Buffer<u64>,
+    /// The addresses, and the same where the kernels read them.
+    addresses: Vec<u64>,
+    on_gpu: Buffer<u64>,
     kind: WeightType,
     rows: i32,
     cols: i32,
     /// Bytes of each matrix.
     bytes: usize,
-    /// The memory the addresses point into, held as long as the table.
-    _held: Vec<Arc<Slice<u8>>>,
-    _gap: Option<Arc<Buffer<u8>>>,
+    /// The memory each address points into, held as long as its matrix is in the table; none for a gap.
+    held: Vec<Option<Arc<Slice<u8>>>>,
+    gap: Option<Arc<Buffer<u8>>>,
+    /// The places whose matrices were let go of, with no other there yet.
+    open: BTreeSet<usize>,
 }
 
 impl MatrixTable {
     /// Rows of each matrix.
     pub(crate) fn rows(&self) -> usize {
         self.rows.unsigned_abs() as usize
+    }
+
+    /// Bytes of each matrix.
+    pub(crate) fn matrix_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether `matrix` is of the table's type and shape.
+    pub(crate) fn takes(&self, matrix: &GpuMatrix) -> bool {
+        (matrix.kind, matrix.rows, matrix.cols) == (self.kind, self.rows, self.cols)
+    }
+
+    /// Lets go of the matrix at `place` and of its memory: no kernel picks from the table until
+    /// [`Gpu::mend_table`] put another there.
+    pub(crate) fn let_go(&mut self, place: usize) {
+        self.held[place] = None;
+        self.open.insert(place);
+    }
+
+    /// How many places there are.
+    pub(crate) fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    /// The places whose matrices were let go of.
+    pub(crate) fn open(&self) -> impl Iterator<Item = usize> {
+        self.open.iter().copied()
+    }
+
+    /// Whether every place has its matrix, or the gap's zeros.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.open.is_empty()
     }
 }
 
@@ -1962,25 +1998,58 @@ impl Gpu {
             self.int8_for(first.kind, first.cols()).is_some() && there().all(alike),
             "int8 matrices of one type and shape"
         );
-        let addresses: Vec<u64> = (matrices.iter())
-            .map(|matrix| {
-                if let Some(matrix) = matrix {
-                    return matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64;
-                }
-                let gap = gap.expect("zeros for the gaps");
-                assert!(gap.len() >= first.at.len(), "zeros for a whole matrix");
-                gap.device_ptr(&self.stream).0
-            })
-            .collect();
-        Ok(MatrixTable {
-            addresses: self.upload(&addresses)?,
+        let mut table = MatrixTable {
+            addresses: vec![0; matrices.len()],
+            // SAFETY: the table is mended in every place before a kernel picks from it.
+            on_gpu: unsafe { self.unwritten(matrices.len()) }?,
             kind: first.kind,
             rows: first.rows,
             cols: first.cols,
             bytes: first.at.len(),
-            _held: there().map(|m| Arc::clone(&m.memory)).collect(),
-            _gap: gap.cloned(),
-        })
+            held: vec![None; matrices.len()],
+            gap: None,
+            open: (0..matrices.len()).collect(),
+        };
+        self.mend_table(&mut table, |place| matrices[place], gap)?;
+        Ok(table)
+    }
+
+    /// Puts the matrix that `matrix` gives for a place of `table` there, for each place whose own was
+    /// let go of; `gap` stands for none as in [`Gpu::matrix_table`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot take the addresses.
+    ///
+    /// # Panics
+    ///
+    /// When a matrix is not one that `table` takes, or `gap` is missing or short where one is none.
+    pub(crate) fn mend_table<'m>(
+        &self,
+        table: &mut MatrixTable,
+        matrix: impl Fn(usize) -> Option<&'m GpuMatrix>,
+        gap: Option<&Arc<Buffer<u8>>>,
+    ) -> Result<(), GpuError> {
+        for &place in &table.open {
+            let matrix = matrix(place);
+            table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
+            table.addresses[place] = if let Some(matrix) = matrix {
+                assert!(
+                    table.takes(matrix),
+                    "a matrix of the table's type and shape"
+                );
+                matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64
+            } else {
+                let gap =
+                    (table.gap).get_or_insert_with(|| Arc::clone(gap.expect("zeros for the gaps")));
+                assert!(gap.len() >= table.bytes, "zeros for a whole matrix");
+                gap.device_ptr(&self.stream).0
+            };
+        }
+        // Small enough to pass the copies of experts that are queued.
+        self.upload_into(&table.addresses, &mut table.on_gpu.slice_mut(..))?;
+        table.open.clear();
+        Ok(())
     }
 
     /// Multiplies the matrix of `table` that each of `picks` names with the pick's int8 row of
@@ -1994,9 +2063,9 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When `picks` is empty or not as many for each of at most [`FEW_TOKENS`] tokens, `table` is not
-    /// `runs` equal runs, `rounded` does not hold the picks' rows, or `out` does not hold their
-    /// products.
+    /// When `picks` is empty or not as many for each of at most [`FEW_TOKENS`] tokens, `table` lacks a
+    /// matrix let go of or is not `runs` equal runs, `rounded` does not hold the picks' rows, or `out`
+    /// does not hold their products.
     pub(crate) fn picked_int8_products(
         &self,
         table: &MatrixTable,
@@ -2015,6 +2084,7 @@ impl Gpu {
             (1..=FEW_TOKENS).contains(&tokens) && count.is_multiple_of(tokens),
             "as many picks for each of a few tokens"
         );
+        assert!(table.is_whole(), "a matrix in every place");
         let matrices = table.addresses.len();
         assert!(
             runs > 0 && matrices.is_multiple_of(runs),
@@ -2056,7 +2126,7 @@ impl Gpu {
             [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
         let mut launch = self.launcher(&kernel.function);
         launch
-            .arg(&*table.addresses)
+            .arg(&*table.on_gpu)
             .arg(ids)
             .arg(rounded)
             .arg(out)

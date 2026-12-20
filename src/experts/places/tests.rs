@@ -202,6 +202,49 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
     }
 }
 
+/// While experts trade places, the picks that the GPU runs by itself and those the host adds sum up to
+/// what they give with the whole layer on the card.
+#[test]
+fn picks_the_gpu_runs_by_itself_follow_the_experts() {
+    let mut rng = StdRng::seed_from_u64(53);
+    let file = layer(54);
+    for cards in cards() {
+        let laid = |seat: fn(usize) -> Seat| {
+            Laid::new(
+                file,
+                layer_in(file, 2, 0.0),
+                cards,
+                Settings::default(),
+                seat,
+            )
+        };
+        let (whole, part) = (
+            laid(|_| on(0)),
+            laid(|e| if e < EXPERTS / 2 { both(0) } else { MEMORY }),
+        );
+        let mut lay = BTreeSet::new();
+        for _ in 0..6 {
+            let x = tokens(1, &mut rng);
+            let sum = |laid: &Laid| {
+                let (ids, rows) = laid.picked(&x).expect("picks on the GPU");
+                let sum = |i| rows.iter().skip(i).step_by(DIM).sum();
+                (ids, (0..DIM).map(sum).collect::<Vec<f32>>())
+            };
+            let (ids, want) = sum(&whole);
+            for _ in 0..6 {
+                let (same, got) = sum(&part);
+                assert_eq!(same, ids);
+                assert_near(&got, &want, "picks while experts move");
+                lay.insert(part.places.places());
+                for gpu in cards {
+                    wait_for_copies(gpu);
+                }
+            }
+        }
+        assert!(lay.len() > 2, "experts that move");
+    }
+}
+
 /// Starts a pass of `tokens` tokens of `laid` on `gpu` beside a conversation that leaves the experts
 /// `unused` bytes of it, and ends it.
 fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {

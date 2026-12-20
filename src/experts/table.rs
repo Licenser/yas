@@ -60,15 +60,64 @@ impl Table {
         if copies.count() < copies.experts.len() {
             let matrices = gates_ups.iter().chain(&downs).flatten();
             let most = matrices.map(|m| m.bytes().len()).max().unwrap_or(0);
-            if gap.as_ref().is_none_or(|gap| gap.len() < most) {
-                *gap = Some(Arc::new(gpu.lasting_zeros(most)?));
-            }
+            grow(gap, gpu, most)?;
         }
         Ok(Some(Self {
             gates_ups: gpu.matrix_table(&gates_ups, gap.as_ref())?,
             downs: gpu.matrix_table(&downs, gap.as_ref())?,
             limit,
         }))
+    }
+
+    /// Lets go of the matrices of expert `id`, whose copy in use changed.
+    pub(super) fn let_go(&mut self, id: ExpertId) {
+        let up = self.downs.len() + id.0;
+        self.gates_ups.let_go(id.0);
+        self.gates_ups.let_go(up);
+        self.downs.let_go(id.0);
+    }
+
+    /// Whether it has the copies in use of every expert.
+    pub(super) fn is_whole(&self) -> bool {
+        self.downs.is_whole()
+    }
+
+    /// Puts the copies that `copies` has by now on `gpu` in the places let go of, where they are of the
+    /// others' shape and limit, with `gap` as in [`Table::of`]; gives whether they are.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot take them.
+    pub(super) fn mend(
+        &mut self,
+        gpu: &Gpu,
+        copies: &Copies,
+        gap: &mut Option<Arc<Buffer<u8>>>,
+    ) -> Result<bool, GpuError> {
+        if self.is_whole() {
+            return Ok(true);
+        }
+        let of = |id: usize| copies.experts[id].as_ref()?.matrices_on(gpu);
+        let fits = |id: usize| {
+            copies.experts[id].as_ref().is_none_or(|expert| {
+                let alike = |[gate, up, down]: [&GpuMatrix; 3]| {
+                    self.gates_ups.takes(gate) && self.gates_ups.takes(up) && self.downs.takes(down)
+                };
+                expert.limit.to_bits() == self.limit.to_bits() && of(id).is_some_and(alike)
+            })
+        };
+        if copies.count() == 0 || !self.downs.open().all(fits) {
+            return Ok(false);
+        }
+        if copies.count() < copies.experts.len() {
+            let most = self.gates_ups.matrix_bytes().max(self.downs.matrix_bytes());
+            grow(gap, gpu, most)?;
+        }
+        let count = copies.experts.len();
+        let gates_ups = |place: usize| Some(of(place % count)?[place / count]);
+        gpu.mend_table(&mut self.gates_ups, gates_ups, gap.as_ref())?;
+        gpu.mend_table(&mut self.downs, |id| Some(of(id)?[2]), gap.as_ref())?;
+        Ok(true)
     }
 
     /// The outputs of the experts that `picks` name, each times its one of `weights`: the picks read
@@ -100,6 +149,14 @@ impl Table {
         gpu.picked_int8_products(&self.downs, picks, (&activated, stride), 1, &mut products)?;
         Ok(products)
     }
+}
+
+/// Has `gap` hold at least `bytes` zeros on `gpu`.
+fn grow(gap: &mut Option<Arc<Buffer<u8>>>, gpu: &Gpu, bytes: usize) -> Result<(), GpuError> {
+    if gap.as_ref().is_none_or(|gap| gap.len() < bytes) {
+        *gap = Some(Arc::new(gpu.lasting_zeros(bytes)?));
+    }
+    Ok(())
 }
 
 /// A few tokens' picks that a card runs by its own routes.

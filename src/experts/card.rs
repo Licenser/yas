@@ -108,12 +108,22 @@ impl Coldest {
 /// A layer's experts on a card as the GPU picks among them by itself.
 #[derive(Debug, Default)]
 enum Tabled {
-    /// The copies in use changed since a pass last readied the layer.
+    /// No table was made of the copies in use.
     #[default]
     Changed,
     /// The GPU runs them only as the host names them.
     Without,
     With(Box<Table>),
+}
+
+impl Tabled {
+    /// Lets go of the copy of expert `id`, as the one in use changed.
+    fn let_go(&mut self, id: ExpertId) {
+        match self {
+            Self::With(table) => table.let_go(id),
+            Self::Changed | Self::Without => *self = Self::Changed,
+        }
+    }
 }
 
 /// A GPU that holds copies of experts and runs them.
@@ -175,14 +185,20 @@ impl<'a> Card<'a> {
         &self.layers[row]
     }
 
-    /// Makes the table of the layer of row `row` anew, where its copies in use changed.
+    /// Brings the table of the layer of row `row` up to its copies in use.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold it.
     pub(super) fn ready(&mut self, row: usize) -> Result<(), GpuError> {
-        if matches!(self.tables[row], Tabled::Changed) {
-            let table = Table::of(self.gpu, &self.layers[row], &mut self.gap)?;
+        let (copies, gap) = (&self.layers[row], &mut self.gap);
+        let ready = match &mut self.tables[row] {
+            Tabled::With(table) => table.mend(self.gpu, copies, gap)?,
+            Tabled::Without => true,
+            Tabled::Changed => false,
+        };
+        if !ready {
+            let table = Table::of(self.gpu, copies, gap)?;
             self.tables[row] = table.map_or(Tabled::Without, |table| Tabled::With(Box::new(table)));
         }
         Ok(())
@@ -191,7 +207,9 @@ impl<'a> Card<'a> {
     /// The table of the layer of row `row`, once readied, where the GPU can pick among its experts.
     pub(super) fn table(&self, row: usize) -> Option<&Table> {
         match &self.tables[row] {
-            Tabled::With(table) => Some(table),
+            Tabled::With(table) => Some(table)
+                .filter(|table| table.is_whole())
+                .map(|table| &**table),
             Tabled::Changed | Tabled::Without => None,
         }
     }
@@ -224,7 +242,7 @@ impl<'a> Card<'a> {
             arriving: false,
         });
         self.layers[row].put(id, copy);
-        self.tables[row] = Tabled::Changed;
+        self.tables[row].let_go(id);
     }
 
     /// Lists the copy of `expert` in use, as hot as `heat` here, by whether it is `backed`.
@@ -290,7 +308,7 @@ impl<'a> Card<'a> {
     /// Gives `expert` the slot of the copy of `old`, which it lets go of: its copy is on its way.
     pub(super) fn replace(&mut self, old: Owner, expert: Owner) -> Slot {
         self.layers[old.0].take(old.1);
-        self.tables[old.0] = Tabled::Changed;
+        self.tables[old.0].let_go(old.1);
         let mut kept = (self.kept[old.0][old.1.0].take()).expect("a copy in use");
         kept.arriving = true;
         let slot = kept.slot.clone();
@@ -336,7 +354,7 @@ impl<'a> Card<'a> {
                 let kept = self.kept[row][id.0].as_mut();
                 kept.expect("a copy on its way").arriving = false;
                 self.layers[row].put(id, copy);
-                self.tables[row] = Tabled::Changed;
+                self.tables[row].let_go(id);
                 arrived.push((row, id));
             }
         }
@@ -381,7 +399,7 @@ impl<'a> Card<'a> {
                 }
                 left.push((row, ExpertId(id)));
                 if copies.take(ExpertId(id)).is_some() {
-                    *table = Tabled::Changed;
+                    table.let_go(ExpertId(id));
                 }
             }
         }
