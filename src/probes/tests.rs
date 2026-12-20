@@ -6,13 +6,14 @@ use std::ffi::CStr;
 use std::fs;
 
 /// The scripts that read the probes: the lanes of work, the experts that change places, how the
-/// experts on no card are split, and where the picked experts lay and ran.
+/// experts on no card are split, where the picked experts lay and ran, and which were picked.
 #[cfg(feature = "probes")]
-const SCRIPTS: [&str; 4] = [
+const SCRIPTS: [&str; 5] = [
     include_str!("../../tools/trace/lanes.bt"),
     include_str!("../../tools/trace/experts.bt"),
     include_str!("../../tools/trace/split.bt"),
     include_str!("../../tools/trace/places.bt"),
+    include_str!("../../tools/trace/picks.bt"),
 ];
 
 /// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.

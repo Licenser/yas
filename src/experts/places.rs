@@ -1601,6 +1601,7 @@ impl<'a> State<'a> {
         let filling = self.filling();
         let weight = Weight::of(tokens);
         for Picked { expert, tokens } in picked {
+            probes::expert_picked(row, expert.0, tokens.0);
             let expert = (row, expert);
             self.heats.picked(expert, tokens, weight);
             let first = self.cards.first();

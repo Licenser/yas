@@ -281,6 +281,13 @@ pub fn expert_moved(layer: usize, expert: usize, from: Option<Ordinal>, to: Opti
     probe!(yas, expert_moved, layer, expert, from, to);
 }
 
+/// `tokens` tokens of a pass picked expert `expert` of layer `layer`; a pass tells all of its picks
+/// before it is done.
+#[inline(always)]
+pub fn expert_picked(layer: usize, expert: usize, tokens: u32) {
+    probe!(yas, expert_picked, layer, expert, tokens);
+}
+
 /// Why an expert a pass missed gets no place on the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
