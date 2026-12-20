@@ -1,21 +1,18 @@
-use super::{Basis, BasisError, Fits, Sizes};
-use crate::experts::fixture::{DISK, MEMORY, both, cards, drawn_alike, on, step, wait_for_copies};
-use crate::experts::heat::Weight;
-use crate::experts::places::tests::{DIM, laid_by, layer, lend, loaded, span, tokens};
-use crate::experts::places::unused::Unused;
+use super::{Basis, BasisError, Facts, Fits, Lies, Shape, Sizes};
+use crate::experts::costs::told::counted;
+use crate::experts::fixture::{DISK, MEMORY, both, cards, drawn_alike, on};
+use crate::experts::heat::{Heat, Heats, Weight};
+use crate::experts::places::tests::{DIM, laid_by, layer, lend, loaded, span};
 use crate::experts::places::{Places, State};
 use crate::experts::{ExpertId, Moe, Owner, Picks};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
 use proptest::collection::vec;
 use proptest::prelude::*;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
+use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
-use yas_plan::executor::Holdings;
-use yas_plan::live::{HOST, LiveError, pool_of};
-use yas_plan::plan::{Action, Entry, Target};
+use yas_plan::live::{HOST, LiveError, Told, Took, pool_of};
+use yas_plan::plan::{Action, Entry};
 use yas_plan::planner::Hottest;
 use yas_plan::units;
 
@@ -39,94 +36,116 @@ fn laid(gpu: &'static Gpu) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
     })
 }
 
-/// The basis of `places` once steps through `layers` and the time between them timed all that it takes, and
-/// the experts they moved are there.
-fn timed(places: &Places<'static>, layers: &[Moe<'static>]) -> Basis {
-    let mut rng = StdRng::seed_from_u64(31);
-    let mut unused = Unused::default();
-    while unused.slice(places).unwrap() {}
-    for _ in 0..200 {
-        step(places, layers, &tokens(1, &mut rng));
-        places.sampled(Duration::from_micros(60));
-        wait_for_copies(places.first().unwrap());
-        places.state().arrive().unwrap();
-        if let Ok(basis) = places.basis(0..layers.len()) {
-            return basis;
-        }
-    }
-    panic!("{:?}", places.basis(0..layers.len()));
+/// What yas tells of one card and memory, in a way that a planner can plan with.
+fn told() -> Told {
+    let speed =
+        |by: &str, gb: f64| json!({by: 1, "bytes_per_second": gb * 1e9, "age_seconds": 1.0});
+    let part = json!([{"tokens": 1, "milliseconds": 0.5, "age_seconds": 1.0}]);
+    let layer =
+        |row: usize, bytes: u64| json!({"row": row, "experts": 4, "bytes": bytes, "picks": 2});
+    let time =
+        |row: usize| json!({"row": row, "tokens": 1, "milliseconds": 0.25, "age_seconds": 1.0});
+    serde_json::from_value(json!({
+        "cards": [{
+            "ordinal": 0, "places": [], "copies_at_once": 1, "times_over": 1,
+            "from_host": [speed("bytes", 20.0)], "to_host": [speed("bytes", 20.0)],
+            "steps": [speed("bytes", 300.0)], "tables": 0, "table_update": null,
+        }],
+        "host": {
+            "places": [], "reads_at_once": 1, "times_over": 1,
+            "from_disk": [speed("experts", 3.0)], "steps": [speed("bytes", 40.0)],
+        },
+        "begins": part, "heads": part,
+        "layers": [time(1), time(3)],
+        "experts": [layer(1, 1000), layer(3, 2000)],
+    }))
+    .unwrap()
 }
 
-/// What a planner gets is where each expert lies, with as many places as there are, and how hot each is, in
-/// the order yas has them; and by it the hottest expert moves from memory to the card.
+/// Layers of rows 1 and 3, of four small experts and four large ones, on the card, in memory, in both and in
+/// neither, with places free in memory and on the card.
+fn facts() -> Facts {
+    let shape = |row, memory, card| Shape {
+        row,
+        experts: 4,
+        fits: Fits {
+            memory: Bytes(memory),
+            card: Bytes(card),
+        },
+    };
+    let lies = |row, id, card, room| Lies {
+        row,
+        id: ExpertId(id),
+        card,
+        room: Bytes(room),
+    };
+    Facts {
+        layers: vec![shape(1, 1000, 1024), shape(3, 2000, 2048)],
+        lies: vec![
+            lies(1, 0, Some(0), 1024),
+            lies(1, 1, Some(0), 1024),
+            lies(1, 1, None, 1000),
+            lies(1, 2, None, 1000),
+            lies(3, 0, Some(0), 2048),
+            lies(3, 1, None, 2000),
+            lies(3, 2, None, 2000),
+        ],
+        free: [2000, 1000, 1500].map(Bytes).to_vec(),
+        vacant: vec![[2048, 1024].map(Bytes).to_vec()],
+    }
+}
+
+/// What a planner gets is where each expert lies, as many places of each size as there are, and how hot each
+/// expert is, by the layers planned in their order; and by it the hottest expert moves from memory to the card.
 #[test]
 fn a_planner_gets_the_places_and_the_heats_as_they_are() {
-    for [gpu, _] in cards() {
-        let (places, layers) = laid(gpu);
-        timed(&places, &layers);
-        let hot = {
-            let mut state = places.state();
-            let mut experts = state.experts().collect::<Vec<_>>().into_iter();
-            let hot = experts.find(|&one| !state.cards[0].runs(one) && state.home(one).is_some());
-            let hot = hot.expect("an expert that memory alone holds");
-            state.heats.picked(hot, Picks(1000), Weight::of(1));
-            hot
-        };
-        let Basis {
-            setup, held, heats, ..
-        } = places.basis(0..layers.len()).unwrap();
-        let (machine, model) = (&setup.machine, &setup.model);
-        let state = places.state();
-        let planned = |(row, id): Owner| {
-            let [row, id] = [row, id.0].map(|n| u32::try_from(n).unwrap());
-            units::ExpertId::new(row, id)
-        };
-        let mut experts: Vec<Owner> = state.experts().collect();
-        for &expert in &experts {
-            let lies = [state.cards[0].runs(expert), state.home(expert).is_some()];
-            let told = [pool_of(0), HOST].map(|pool| held.holds(pool, planned(expert)));
+    let mut heats = Heats::default();
+    for row in [1, 3] {
+        heats.join(row, vec![Heat::steady(0.5); 4]);
+    }
+    let hot = (3, ExpertId(2));
+    heats.picked(hot, Picks(1000), Weight::of(1));
+    let sampled = Some(Took {
+        milliseconds: 0.05,
+        age_seconds: 1.0,
+    });
+    let basis = Basis::of(facts(), told(), sampled, &heats).unwrap();
+    let (machine, model) = (&basis.setup.machine, &basis.setup.model);
+    let planned = |(row, id): Owner| units::ExpertId::new(u32::from(row == 3), counted(id.0));
+    let lies = facts().lies;
+    for row in [1, 3] {
+        for expert in (0..4).map(|id| (row, ExpertId(id))) {
+            let lies = [Some(0), None].map(|card| {
+                (lies.iter()).any(|one| (one.row, one.id, one.card) == (row, expert.1, card))
+            });
+            let told = [pool_of(0), HOST].map(|pool| basis.held.holds(pool, planned(expert)));
             assert_eq!(told, lies, "{expert:?}");
-            let (rate, told) = (state.heats.rate(expert), heats.rate(planned(expert)));
+            let (rate, told) = (heats.rate(expert), basis.heats.rate(planned(expert)));
             assert!((rate - told).abs() < 1e-9, "{expert:?}: {rate} {told}");
+            let chance = model.chances(planned(expert).layer)[expert.1.0].0;
+            assert!((chance - rate).abs() < 1e-9, "{expert:?}: {chance} {rate}");
         }
-        experts.sort_by_key(|&expert| heats.of(planned(expert)));
-        assert!(experts.is_sorted_by_key(|&expert| state.heats.of(expert)));
-        for (pool, each) in [(pool_of(0), 3), (HOST, 5)] {
-            let places = machine.pool(pool).places().iter();
-            let counts: Vec<usize> = places.map(|alike| alike.count.0 as usize).collect();
-            assert_eq!(counts, [each * LAYERS / 2; 2], "{pool:?}");
-        }
-
-        let hottest = Hottest::new(machine, model).unwrap();
-        let (mut held, mut comes) = (held, false);
-        // It waits a transition where memory first takes back the card's expert that it replaces.
-        for _ in 0..3 {
-            let Some((transition, _)) = hottest.next(&held, &heats) else {
-                break;
-            };
-            for Entry { expert, steps } in &transition.moves {
-                for Action { target, .. } in steps {
-                    let to_card = target.place_in(pool_of(0)).is_some();
-                    comes |= *expert == planned(hot) && to_card;
-                    lay(&mut held, *expert, *target);
-                }
-            }
-            if comes {
-                break;
-            }
-        }
-        assert!(comes, "the hottest expert stays off the card");
     }
-}
-
-/// Has `held` hold `expert` as `target` says.
-fn lay(held: &mut Holdings, expert: units::ExpertId, target: Target) {
-    match target {
-        Target::Held { pool, place, .. } | Target::Brought { pool, place, .. } => {
-            held.put(pool, expert, place);
-        }
-        Target::Dropped { pool } => held.clear(pool, expert),
+    // Places of 1500 bytes hold the small experts alone.
+    for (pool, counts) in [(pool_of(0), [3, 2]), (HOST, [4, 3])] {
+        let places = machine.pool(pool).places().iter();
+        let counts_of = places.map(|alike| (alike.bytes.0, alike.count.0));
+        assert_eq!(
+            counts_of.collect::<Vec<_>>(),
+            [(1000, counts[0]), (2000, counts[1])]
+        );
     }
+
+    let hottest = Hottest::new(machine, model).unwrap();
+    let (transition, _) = hottest.next(&basis.held, &basis.heats).unwrap();
+    let brought = transition.moves.iter().any(|Entry { expert, steps }| {
+        let to_card = |Action { target, .. }: &Action| target.place_in(pool_of(0)).is_some();
+        *expert == planned(hot) && steps.iter().any(to_card)
+    });
+    assert!(
+        brought,
+        "the hottest expert stays off the card: {transition:?}"
+    );
 }
 
 /// Memory lent to experts is no place of the basis: the experts copied there lie in memory.

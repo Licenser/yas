@@ -5,15 +5,15 @@ pub(super) mod tests;
 
 use super::disk::{Disk, READERS};
 use super::{Places, State, Streaming};
-use crate::experts::card::Backed;
+use crate::experts::card::{Backed, Place};
 use crate::experts::costs::told::{self, counted, sized};
+use crate::experts::heat::Heats;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
 use crate::matrix::Space;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use yas_plan::executor::Holdings;
-use yas_plan::heat::Heats;
 use yas_plan::live::{HOST, LayerExperts, LiveError, Setup, Told, Took, pool_of, setup_of};
 use yas_plan::machine::Alike;
 use yas_plan::units::{self, Chance, PlaceCount};
@@ -25,7 +25,7 @@ pub struct Basis {
     /// Where the experts lie.
     pub held: Holdings,
     /// How hot they are.
-    pub heats: Heats,
+    pub heats: yas_plan::heat::Heats,
     pub(super) sizes: Sizes,
 }
 
@@ -98,6 +98,97 @@ impl Sizes {
     }
 }
 
+/// What `State` tells of the places for a basis.
+struct Facts {
+    layers: Vec<Shape>,
+    /// Each expert in a place for good.
+    lies: Vec<Lies>,
+    /// The bytes of the places in memory and of each card's slots that hold no expert.
+    free: Vec<Bytes>,
+    vacant: Vec<Vec<Bytes>>,
+}
+
+/// A layer planned: its row, how many experts it has, and what one takes of a place.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    row: usize,
+    experts: usize,
+    fits: Fits,
+}
+
+/// An expert in a place for good of `room` bytes, on card `card` or in memory where none.
+#[derive(Clone, Copy, Debug)]
+struct Lies {
+    row: usize,
+    id: ExpertId,
+    card: Option<usize>,
+    room: Bytes,
+}
+
+impl Basis {
+    /// The basis of `facts`, with what was `told` and `sampled` of late and the experts' `heats`.
+    fn of(
+        facts: Facts,
+        mut told: Told,
+        sampled: Option<Took>,
+        heats: &Heats,
+    ) -> Result<Self, BasisError> {
+        let sizes = Sizes::of(facts.layers.iter().map(|shape| shape.fits));
+        let rows: Vec<usize> = facts.layers.iter().map(|shape| shape.row).collect();
+        let (mut memory, mut cards) = (Count::default(), Vec::new());
+        cards.resize_with(facts.vacant.len(), Count::default);
+        let mut held = Vec::new();
+        for Lies {
+            row,
+            id,
+            card,
+            room,
+        } in facts.lies
+        {
+            let layer = rows.iter().position(|&planned| planned == row);
+            let expert =
+                units::ExpertId::new(counted(layer.expect("a layer planned")), counted(id.0));
+            let (count, pool, size) = match card {
+                Some(c) => (&mut cards[c], pool_of(c), sizes.on_card(room)),
+                None => (&mut memory, HOST, sizes.in_memory(room)),
+            };
+            if let Some(size) = size {
+                count.add(size);
+                held.push((pool, expert, size));
+            }
+        }
+        let free = facts
+            .free
+            .into_iter()
+            .filter_map(|room| sizes.in_memory(room));
+        free.for_each(|size| memory.add(size));
+        for (count, slots) in cards.iter_mut().zip(facts.vacant) {
+            let sizes = slots.into_iter().filter_map(|room| sizes.on_card(room));
+            sizes.for_each(|size| count.add(size));
+        }
+        told.host.places = memory.alike();
+        for (card, count) in told.cards.iter_mut().zip(cards) {
+            card.places = count.alike();
+        }
+        let experts = facts.layers.iter().flat_map(|shape| {
+            let ids = (0..shape.experts).map(ExpertId);
+            ids.map(|id| (shape.row, id))
+        });
+        let chances = experts.map(|expert| Chance(heats.rate(expert)));
+        let setup = setup_of(&told, sampled, chances.collect())?.setup;
+        let mut holdings = Holdings::cold(&setup.machine, &setup.model);
+        for (pool, expert, size) in held {
+            holdings.put(pool, expert, size);
+        }
+        Ok(Self {
+            heats: heats.told(&rows, setup.model.experts),
+            held: holdings,
+            setup,
+            sizes,
+        })
+    }
+}
+
 /// Places by their size.
 #[derive(Debug, Default)]
 struct Count(BTreeMap<units::Bytes, u32>);
@@ -128,49 +219,43 @@ impl State<'_> {
             return Err(BasisError::Moving);
         }
         let rows = self.joined(rows);
-        let each = rows.iter().map(|&row| self.fits(row));
-        let sizes = Sizes::of(each.collect::<Result<Vec<_>, _>>()?);
-        let mut held = Vec::new();
-        let mut memory = Count::default();
-        let mut cards: Vec<Count> = self.cards.iter().map(|_| Count::default()).collect();
-        for (layer, &row) in (0..).zip(&rows) {
-            for (index, id) in (0..self.layer(row).routed.count())
-                .map(ExpertId)
-                .enumerate()
-            {
-                let expert = units::ExpertId::new(layer, counted(index));
-                for (c, count) in cards.iter_mut().enumerate() {
-                    if let Some(size) = self.slot(c, (row, id)).and_then(|size| sizes.on_card(size))
-                    {
-                        count.add(size);
-                        held.push((pool_of(c), expert, size));
-                    }
-                }
-                if let Some(size) = self.home((row, id)).and_then(|size| sizes.in_memory(size)) {
-                    memory.add(size);
-                    held.push((HOST, expert, size));
+        let shape = |row: usize| {
+            let experts = self.layer(row).routed.count();
+            Ok(Shape {
+                row,
+                experts,
+                fits: self.fits(row)?,
+            })
+        };
+        let layers = rows.iter().map(|&row| shape(row));
+        let layers = layers.collect::<Result<Vec<_>, BasisError>>()?;
+        let mut lies = Vec::new();
+        for shape in &layers {
+            for expert in (0..shape.experts).map(|id| (shape.row, ExpertId(id))) {
+                let cards = (0..self.cards.len()).map(Some);
+                for card in cards.chain([None]) {
+                    let room = card.map_or_else(|| self.home(expert), |c| self.slot(c, expert));
+                    lies.extend(room.map(|room| Lies {
+                        row: expert.0,
+                        id: expert.1,
+                        card,
+                        room,
+                    }));
                 }
             }
         }
-        for size in self.free().filter_map(|size| sizes.in_memory(size)) {
-            memory.add(size);
-        }
-        for (count, slots) in cards.iter_mut().zip(&self.vacant.slots) {
-            let sizes = slots.iter().filter_map(|slot| sizes.on_card(slot.size()));
-            sizes.for_each(|size| count.add(size));
-        }
-        let setup = self.setup(&rows, memory, cards)?;
-        let Setup { machine, model } = &setup;
-        let mut holdings = Holdings::cold(machine, model);
-        for (pool, expert, size) in held {
-            holdings.put(pool, expert, size);
-        }
-        Ok(Basis {
-            heats: self.heats.told(&rows, model.experts),
-            held: holdings,
-            setup,
-            sizes,
-        })
+        let vacant = (0..self.cards.len()).map(|c| {
+            let slots = self.vacant.slots.get(c).into_iter().flatten();
+            slots.map(Place::size).collect()
+        });
+        let facts = Facts {
+            layers,
+            lies,
+            free: self.free().collect(),
+            vacant: vacant.collect(),
+        };
+        let told = self.told(&rows, Vec::new(), vec![Vec::new(); self.cards.len()]);
+        Basis::of(facts, told, self.sampled(), &self.heats)
     }
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
@@ -221,19 +306,6 @@ impl State<'_> {
         let free = self.disk.iter().flat_map(|disk| &disk.free);
         let free = free.chain(&self.vacant.homes);
         free.filter_map(move |home| Some(routed?.at(home).size()))
-    }
-
-    /// The machine with the places `memory` and those of `cards`, and the model of the layers of `rows`, by
-    /// what was timed and picked of late.
-    fn setup(&self, rows: &[usize], memory: Count, cards: Vec<Count>) -> Result<Setup, LiveError> {
-        let cards = cards.into_iter().map(Count::alike).collect();
-        let told = self.told(rows, memory.alike(), cards);
-        let experts = rows.iter().flat_map(|&row| {
-            let ids = (0..self.layer(row).routed.count()).map(ExpertId);
-            ids.map(move |id| (row, id))
-        });
-        let chances = experts.map(|expert| Chance(self.heats.rate(expert)));
-        Ok(setup_of(&told, self.sampled(), chances.collect())?.setup)
     }
 
     /// What was timed of late, of steps through the layers of `rows` and of memory and the cards with the
