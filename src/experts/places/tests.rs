@@ -6,7 +6,7 @@ use crate::experts::fixture::{
     wait_for_copies,
 };
 use crate::experts::heat::{Heat, Weight};
-use crate::experts::limits::LENT_PIECE;
+use crate::experts::limits::{AT_ONCE, LENT_PIECE};
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
@@ -213,9 +213,10 @@ fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {
     held.unwrap().end().unwrap();
 }
 
-/// Runs a short pass of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it.
+/// Runs short passes of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it, until
+/// copies fill them.
 fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
-    pass_beside(laid, gpu, 2, unused);
+    laid.places.fill(|| pass_beside(laid, gpu, 2, unused));
 }
 
 /// How many experts of `laid` lie on the first card.
@@ -332,6 +333,62 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
     }
 }
 
+/// Short passes after a long one bring the copies back, the hottest first and so many a pass at least,
+/// and give the host's outputs meanwhile; a long pass or one that takes the loan back stops those
+/// still to come.
+#[test]
+fn copies_come_back_over_the_passes_after_a_long_one() {
+    let mut rng = StdRng::seed_from_u64(62);
+    let file = layer(63);
+    let host = Laid::new(
+        file,
+        layer_in(file, 2, 0.0),
+        [],
+        Settings::default(),
+        |_| MEMORY,
+    );
+    let short = tokens(2, &mut rng);
+    let want = host.run(&short);
+    let two = Bytes(2 * span(file).0);
+    for [gpu, _] in cards() {
+        for at_once in [1, 3, AT_ONCE] {
+            let laid = loaded(file, [gpu], 2, None);
+            laid.places.state().streaming.as_mut().unwrap().at_once = at_once;
+            let slots = there(&laid);
+            let hottest = laid.places.state().heats.hottest().into_iter();
+            let mut left: Vec<usize> = (hottest.map(|(_, id)| id.0))
+                .filter(|id| !slots.contains(id))
+                .collect();
+            laid.places.fill(|| {
+                let before = there(&laid);
+                pass_beside(&laid, gpu, 2, two);
+                let came = &there(&laid) - &before;
+                assert!(came.len() >= at_once.min(left.len()));
+                let rest = left.split_off(came.len());
+                assert_eq!(came, left.iter().copied().collect(), "the hottest");
+                left = rest;
+            });
+            assert!(left.is_empty(), "{left:?} stayed in memory");
+            assert_near(&laid.run(&short), &want, "a step from the copies");
+        }
+        let laid = loaded(file, [gpu], 2, None);
+        laid.places.state().streaming.as_mut().unwrap().at_once = 1;
+        for stop in [
+            &(|| pass_beside(&laid, gpu, LONG, Bytes(0))) as &dyn Fn(),
+            &|| assert!(laid.places.give_back(Bytes(usize::MAX)).unwrap()),
+        ] {
+            pass_beside(&laid, gpu, LONG, Bytes(0));
+            let slots = there(&laid);
+            assert_eq!(slots.len(), 2, "the slots' experts alone");
+            pass_beside(&laid, gpu, 2, two);
+            assert!(laid.places.fills(), "more is to come");
+            stop();
+            assert_eq!(there(&laid), slots, "nothing is lent any more");
+            assert_near(&laid.run(&short), &want, "a step without the copies");
+        }
+    }
+}
+
 /// The loan is counted anew once the conversation's room changes, and no sooner: as it grows the
 /// experts give back the difference alone, and after it they borrow what it left.
 #[test]
@@ -353,6 +410,16 @@ fn the_loan_follows_the_room_of_the_conversation() {
             };
             let held = laid.places.pass(Some(gpu), 0..1, tokens, Some(lending));
             held.unwrap().end().unwrap();
+            if tokens == 2 {
+                laid.places.fill(|| {
+                    let lending = Lending {
+                        room,
+                        unused: &mut |_| Ok(Bytes(unused)),
+                    };
+                    let held = laid.places.pass(Some(gpu), 0..1, tokens, Some(lending));
+                    held.unwrap().end().unwrap();
+                });
+            }
             (asked, on_first(&laid))
         };
         assert_eq!(pass(2, Some(1000), 2 * two.0), (Some(1), EXPERTS));

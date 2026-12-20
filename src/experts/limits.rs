@@ -42,6 +42,10 @@ pub(crate) const LENT_AHEAD: usize = 8192;
 /// The most memory lent to kept copies that goes back at once, but for an expert larger than that.
 pub(crate) const LENT_PIECE: Bytes = Bytes::mib(256);
 
+/// Copies between long passes after which a pass leaves the rest to the next: the driver's queue holds
+/// about a thousand, and a pass that queues more waits for the first.
+pub(crate) const AT_ONCE: usize = 512;
+
 /// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
 pub(crate) const SPARE: Bytes = Bytes::gib(2);
 

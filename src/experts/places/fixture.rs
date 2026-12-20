@@ -31,6 +31,24 @@ impl<'a> Places<'a> {
         state.experts().filter(alone).collect()
     }
 
+    /// Runs `pass`, of few tokens, until no more copies are to come between long passes.
+    pub(crate) fn fill(&self, mut pass: impl FnMut()) {
+        pass();
+        while self.fills() {
+            for card in &self.state().cards {
+                card.gpu.synchronize().unwrap();
+            }
+            pass();
+        }
+    }
+
+    /// Whether copies are on their way into the memory between long passes, or still to come.
+    pub(crate) fn fills(&self) -> bool {
+        let state = self.state();
+        let streaming = state.streaming.as_ref();
+        state.filling() || streaming.is_some_and(|streaming| streaming.filling.is_some())
+    }
+
     /// Runs `text` until the experts it picks are the hottest and none of them lies for good in a
     /// place after that of a colder one; gives where every expert lies.
     pub(crate) fn follow(&self, text: impl Fn()) -> Vec<Vec<PlaceId>> {
