@@ -35,7 +35,7 @@ use crate::executor::{
     Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, List, Output, Updating,
     Wait, Waiting,
 };
-use crate::machine::{Capacity, Machine, Run};
+use crate::machine::{Machine, Run};
 use crate::model::Model;
 use crate::plan::{Item, Plan, Transition};
 use crate::recording::Recording;
@@ -750,7 +750,7 @@ impl<'a, 'p> Sim<'a, 'p> {
     /// Records each pool's bytes where they changed, and anything over a limit.
     fn sample(&mut self) {
         let now = self.now;
-        for (id, pool) in self.machine.pool_ids() {
+        for (id, _) in self.machine.pool_ids() {
             let used = self.executor.used(id);
             let samples = &mut self.occupancy[usize::from(id.0)];
             match samples.last_mut() {
@@ -758,14 +758,12 @@ impl<'a, 'p> Sim<'a, 'p> {
                 Some(last) if last.at == now => last.used = used,
                 _ => samples.push(Sample { at: now, used }),
             }
-            if let Capacity::Bytes(capacity) = pool.capacity
-                && used > capacity
-            {
-                let pool = id;
+            let taken = self.executor.taken(id);
+            for (places, taken) in taken.filter(|(places, taken)| *taken > places.count) {
                 self.broken.push(Broken::PoolOver {
-                    pool,
-                    used,
-                    capacity,
+                    pool: id,
+                    places,
+                    taken,
                     at: now,
                 });
             }

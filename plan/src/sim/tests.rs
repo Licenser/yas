@@ -1,14 +1,14 @@
 use super::{SimError, Workload, simulate_by};
 use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Holdings, Wait};
-use crate::machine::{Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::recording::Recording;
 use crate::trace::{ItemSpan, Parts, Trace};
 use crate::units::{
-    Bytes, Chance, Cycle, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate,
-    Rates, Seconds, Slots, Tokens,
+    Bytes, Chance, Cycle, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PlaceCount,
+    PoolId, Rate, Rates, Seconds, Slots, Tokens,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -26,12 +26,18 @@ fn each_in(took: Seconds) -> Rates {
     Rates::flat(Rate(MB.0 as f64 / took.0))
 }
 
+/// So many places of `bytes`.
+fn places(bytes: Bytes, count: u32) -> Capacity {
+    let count = PlaceCount(count);
+    Capacity::Places(vec![Alike { bytes, count }])
+}
+
 /// A machine whose host holds four experts and whose card two; the disk is read at a gigabyte a
 /// second by `reads` readers, and the card is fed at ten.
 fn machine(reads: u32) -> Machine {
     let memory = |name: &str, experts: u64| Pool {
         name: name.to_owned(),
-        capacity: Capacity::Bytes(Bytes(MB.0 * experts)),
+        capacity: places(MB, experts as u32),
     };
     let lane = |name: &str, from, to, rate, slots| Lane {
         name: name.to_owned(),
@@ -85,9 +91,21 @@ fn model(experts: u32, picks: u32) -> Model {
 
 fn held(pool: PoolId, lane: LaneId) -> Action {
     Action {
-        target: Target::Held { pool, lane },
+        target: Target::Held {
+            pool,
+            lane,
+            place: MB,
+        },
         gate: Moment::FIRST,
         expiry: Expiry::next(Moment::FIRST),
+    }
+}
+
+/// As [`held`], in a place of `place` bytes.
+fn held_in(place: Bytes, pool: PoolId, lane: LaneId) -> Action {
+    Action {
+        target: Target::Held { pool, lane, place },
+        ..held(pool, lane)
     }
 }
 
@@ -174,9 +192,11 @@ fn copies_go_at_the_rate_measured_for_as_many() {
         expert_bytes: vec![MB, Bytes(3 * MB.0)],
         ..model(4, 0)
     };
+    let place = model.expert_bytes[1];
+    machine.pools[usize::from(HOST.0)].capacity = places(place, 2);
     let read = |expert| Entry {
         expert,
-        steps: vec![held(HOST, READ)],
+        steps: vec![held_in(place, HOST, READ)],
     };
     let entries = [ExpertId::new(0, 0), ExpertId::new(1, 0)]
         .map(read)
@@ -253,16 +273,19 @@ fn a_machine_must_tell_each_layers_time() {
     assert_eq!(ran.unwrap_err(), SimError::Layers { got: 1, want: 2 });
 }
 
+/// A copy takes as long as the bytes of its expert do, whatever the size of the place it goes to.
 #[test]
 fn a_copy_takes_the_bytes_of_its_layers_experts() {
-    let mut model = model(4, 0);
-    model.expert_bytes[1] = Bytes(2 * MB.0);
+    let (mut machine, mut model) = (machine(1), model(4, 0));
+    let place = Bytes(2 * MB.0);
+    machine.pools[usize::from(HOST.0)].capacity = places(place, 2);
+    model.expert_bytes[1] = place;
     let read = |layer| Entry {
         expert: ExpertId::new(layer, 0),
-        steps: vec![held(HOST, READ)],
+        steps: vec![held_in(place, HOST, READ)],
     };
     let plan = plan(vec![read(0), read(1)]);
-    let trace = simulate(&machine(1), &model, &plan, &workload(1, 1)).unwrap();
+    let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
     let spans = spans(&trace);
     assert!(close(spans[0].1 - spans[0].0, 1e-3) && close(spans[1].1 - spans[1].0, 2e-3));
     assert_eq!(trace.summary.copied[READ.0 as usize], Bytes(3 * MB.0));
@@ -496,7 +519,9 @@ fn a_copy_on_the_way_stays_while_its_expert_runs_there() {
     action.target = Target::Brought {
         pool: CARD,
         by: READ,
+        via: MB,
         lane: UP,
+        place: MB,
     };
     let expert = ExpertId::new(0, 0);
     let steps = vec![action];
@@ -534,7 +559,9 @@ fn a_layer_waits_until_its_row_has_its_experts() {
         target: Target::Brought {
             pool: CARD,
             by: READ,
+            via: MB,
             lane: UP,
+            place: MB,
         },
         expiry: Expiry::within(Moment::start(Layer(1))),
         ..held(CARD, UP)
@@ -573,7 +600,7 @@ fn board(due: &[u32]) -> Trace {
     let expert_bytes = Bytes(40 * MB.0);
     let card = Pool {
         name: "card".to_owned(),
-        capacity: Capacity::Bytes(Bytes(expert_bytes.0 * due.len() as u64)),
+        capacity: places(expert_bytes, due.len() as u32),
     };
     let mut machine = machine(1);
     machine.pools = vec![machine.pools[0].clone(), card];
@@ -595,7 +622,7 @@ fn board(due: &[u32]) -> Trace {
         expert: ExpertId::new(layer, index as u32),
         steps: vec![Action {
             expiry: Expiry::within(Moment::start(Layer(layer))),
-            ..held(PoolId(1), READ)
+            ..held_in(expert_bytes, PoolId(1), READ)
         }],
     };
     let entries = due.iter().enumerate().map(copy).collect();

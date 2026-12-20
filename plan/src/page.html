@@ -299,12 +299,15 @@ function derive(trace) {
   let n = 0;
   m.pools.forEach((p, i) => { slot[i] = isDisk(i) ? 0 : (n < 8 ? ++n : 0); });
   const memory = m.pools.map((p, i) => i).filter((i) => !isDisk(i));
-  const capacity = (p) => (isDisk(p) ? Infinity : m.pools[p].capacity.bytes);
+  const places = (p) => (isDisk(p) ? [] : m.pools[p].capacity.places);
+  const capacity = (p) => (isDisk(p) ? Infinity : places(p).reduce((sum, a) => sum + a.bytes * a.count, 0));
+  // The size of a place, where the pool has several.
+  const placeName = (p, bytes) => (places(p).length > 1 ? ` in a place of ${fmtB(bytes)}` : "");
   const laneName = (l) => `${m.lanes[l].name} (${m.pools[m.lanes[l].from].name}→${m.pools[m.lanes[l].to].name})`;
   const targetName = (t) => (t.kind === "held"
-    ? `held in ${m.pools[t.pool].name} via ${m.lanes[t.lane].name}`
+    ? `held in ${m.pools[t.pool].name}${placeName(t.pool, t.place)} via ${m.lanes[t.lane].name}`
     : t.kind === "brought"
-      ? `held in ${m.pools[t.pool].name} via ${m.lanes[t.by].name} and ${m.lanes[t.lane].name}, no copy left on the way`
+      ? `held in ${m.pools[t.pool].name}${placeName(t.pool, t.place)} via ${m.lanes[t.by].name} and ${m.lanes[t.lane].name}, no copy left on the way`
       : `dropped from ${m.pools[t.pool].name}`);
   const end = Math.max(
     maxOf(trace.tokens, (t) => t.end, 0),
@@ -352,7 +355,7 @@ function derive(trace) {
   const drops = trace.drops.slice().sort((a, b) => a.at - b.at);
   const maxCopy = copies.reduce((a, c) => Math.max(a, c.end - c.start), 0);
   const itemAt = new Map(trace.plans[0].plan.items.map((item, i) => [itemName(item), i]));
-  return { isDisk, slot, memory, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy, itemAt };
+  return { isDisk, slot, memory, places, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy, itemAt };
 }
 
 // ---- tooltip ---------------------------------------------------------------------------------
@@ -970,9 +973,9 @@ function machineTables() {
   const w = T.workload;
   $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtSizes(md.expert_bytes)}, ${md.picks} picks a token. ` +
     `${m.name}: begin ${fmtT(m.begin)}, ${fmtSpan(m.layer_fixed)} fixed part a layer, head ${fmtT(m.head)}, sampling ${fmtT(m.sampling)}.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
-  let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th></tr></thead><tbody>';
+  let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th><th class="num">Places</th></tr></thead><tbody>';
   m.pools.forEach((p, i) => {
-    s += `<tr><td><span class="chip"><i class="bg${D.slot[i]}"></i>${esc(p.name)}</span></td><td class="num">${D.isDisk(i) ? "every expert" : esc(fmtB(p.capacity.bytes))}</td></tr>`;
+    s += `<tr><td><span class="chip"><i class="bg${D.slot[i]}"></i>${esc(p.name)}</span></td><td class="num">${D.isDisk(i) ? "every expert" : esc(fmtB(D.capacity(i)))}</td><td class="num">${D.places(i).map((a) => esc(`${fmtN(a.count)} of ${fmtB(a.bytes)}`)).join("<br>") || "–"}</td></tr>`;
   });
   s += '</tbody></table><br><table><thead><tr><th>Lane</th><th>From → to</th><th class="num">Rate</th><th class="num">Slots</th><th class="num">Copied</th></tr></thead><tbody>';
   m.lanes.forEach((l, i) => {
@@ -1009,7 +1012,7 @@ function brokenTable() {
   let s = '<table><thead><tr><th class="num">At</th><th>What</th></tr></thead><tbody>';
   bs.slice(0, 400).forEach((b) => {
     let what = b.kind;
-    if (b.kind === "pool_over") what = `${m.pools[b.pool].name} held ${fmtB(b.used)} of ${fmtB(b.capacity)}`;
+    if (b.kind === "pool_over") what = `${m.pools[b.pool].name} had ${b.taken} of ${b.places.count} places of ${fmtB(b.places.bytes)} taken`;
     if (b.kind === "lane_over") what = `${m.lanes[b.lane].name} ran ${b.running} copies on ${b.slots} slots`;
     if (b.kind === "dropped_while_running") what = `${expertName(b.expert)} dropped from ${m.pools[b.pool].name} while it ran`;
     s += `<tr><td class="num">${esc(fmtT(b.at))}</td><td>▲ ${esc(what)}</td></tr>`;

@@ -2,13 +2,13 @@
 //! record the same later.
 
 use crate::executor::{Counts, Instance, Updating, Wait};
-use crate::machine::Machine;
+use crate::machine::{Alike, Machine};
 use crate::model::Model;
 use crate::plan::{Event, Item, Plan, Transition};
 use crate::sim::Workload;
 use crate::units::{
-    Bytes, Cycle, DeviceId, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Slot, Slots, Time,
-    Tokens,
+    Bytes, Cycle, DeviceId, ExpertId, LaneId, Layer, PlaceCount, Places, PoolId, Seconds, Slot,
+    Slots, Time, Tokens,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,11 +150,12 @@ pub struct Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Broken {
-    /// A pool held more than it may.
+    /// A pool held more experts than it has places for.
     PoolOver {
         pool: PoolId,
-        used: Bytes,
-        capacity: Bytes,
+        /// Its places of one size, and how many of them were taken.
+        places: Alike,
+        taken: PlaceCount,
         at: Time,
     },
     /// A lane ran more copies than it may.

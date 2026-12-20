@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::machine::{Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::units::{
     Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
@@ -90,8 +90,8 @@ struct Told {
 #[derive(Deserialize)]
 struct Card {
     ordinal: u32,
-    room_bytes: u64,
-    lent_bytes: u64,
+    /// Its slots for experts by their size, those in the memory lent to it too.
+    places: Vec<Alike>,
     copies_at_once: u32,
     times_over: u32,
     from_host: Vec<Sized>,
@@ -104,7 +104,7 @@ struct Card {
 
 #[derive(Deserialize)]
 struct Host {
-    room_bytes: u64,
+    places: Vec<Alike>,
     reads_at_once: u32,
     times_over: u32,
     from_disk: Vec<AtOnce>,
@@ -204,9 +204,9 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     let picked: Picked = serde_json::from_str(experts)?;
     let mut ages = Ages(None);
     let model = model(&told.experts, &picked)?;
-    let pool = |name: &str, bytes| Pool {
+    let pool = |name: &str, places: &[Alike]| Pool {
         name: name.to_owned(),
-        capacity: Capacity::Bytes(Bytes(bytes)),
+        capacity: Capacity::Places(places.to_vec()),
     };
     let (disk, host) = (PoolId(0), PoolId(1));
     let mut pools = vec![
@@ -214,7 +214,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
             name: "disk".to_owned(),
             capacity: Capacity::Everything,
         },
-        pool("host", told.host.room_bytes),
+        pool("host", &told.host.places),
     ];
     let reads = told.host.from_disk.iter();
     let reads = reads.map(|read| (read.experts, read.speed));
@@ -239,7 +239,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
     for card in &told.cards {
         let n = card.ordinal;
         let its = PoolId(pools.len() as u16);
-        pools.push(pool(&format!("card{n}"), card.room_bytes + card.lent_bytes));
+        pools.push(pool(&format!("card{n}"), &card.places));
         let up = LaneId(lanes.len() as u16);
         let ways = [
             ("up", "to", host, its, &card.from_host, None),

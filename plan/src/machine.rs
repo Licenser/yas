@@ -5,12 +5,14 @@
 mod tests;
 
 use crate::plan::Item;
-use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rates, Seconds, Slots};
+use crate::units::{Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rates, Seconds, Slots};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// The most pools of a machine, so that an expert's fit into a word.
-pub const MOST_POOLS: usize = 32;
+/// The most pools of a machine, and the most sizes of a pool's places, so that where an expert lies
+/// takes a byte a pool.
+pub const MOST_POOLS: usize = 16;
+pub const MOST_SIZES: usize = 255;
 
 /// The pools, lanes and devices of one machine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,13 +42,30 @@ pub struct Pool {
 }
 
 /// How much a pool holds.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capacity {
-    /// At most so many bytes of experts.
-    Bytes(Bytes),
+    /// An expert in each of its places, by their size, the smallest first.
+    Places(Vec<Alike>),
     /// Every expert, always: the disk.
     Everything,
+}
+
+/// Places for experts that are of one size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alike {
+    pub bytes: Bytes,
+    pub count: PlaceCount,
+}
+
+impl Pool {
+    /// Its places for experts by their size, the smallest first; a disk has none.
+    pub fn places(&self) -> &[Alike] {
+        match &self.capacity {
+            Capacity::Places(places) => places,
+            Capacity::Everything => &[],
+        }
+    }
 }
 
 /// A way to copy experts from one pool to another, as from the disk to host memory.
@@ -105,6 +124,10 @@ pub enum MachineError {
     NoDisk,
     #[error("{0} pools are more than the {MOST_POOLS} a machine may have")]
     Pools(usize),
+    #[error(
+        "pool {0:?} must tell its places by size, the smallest first, and at most {MOST_SIZES}"
+    )]
+    Places(PoolId),
     #[error("lane {0:?} names a pool that does not exist")]
     LanePool(LaneId),
     #[error("lane {0:?} copies a pool to itself")]
@@ -186,6 +209,13 @@ impl Machine {
         }
         if pools > MOST_POOLS {
             return Err(MachineError::Pools(pools));
+        }
+        for (id, pool) in self.pool_ids() {
+            let places = pool.places();
+            let rising = places.is_sorted_by(|a, b| a.bytes < b.bytes);
+            if !rising || places.len() > MOST_SIZES {
+                return Err(MachineError::Places(id));
+            }
         }
         for (id, lane) in self.lane_ids() {
             if usize::from(lane.from.0) >= pools || usize::from(lane.to.0) >= pools {

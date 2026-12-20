@@ -16,7 +16,7 @@ mod tests;
 
 use crate::machine::Machine;
 use crate::model::{Model, Shape};
-use crate::units::{Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
+use crate::units::{Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -112,14 +112,21 @@ pub struct Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
-    /// The expert is held in `pool`, copied over `lane` where it is not; the lane copies into it.
-    Held { pool: PoolId, lane: LaneId },
-    /// As `Held`, where `by` copies the expert to what the lane copies from if that lacks it; the copy
-    /// there leaves again once `pool` holds the expert.
+    /// The expert is held in `pool`, copied over `lane` into one of its places of `place` bytes where it
+    /// is not; the lane copies into it.
+    Held {
+        pool: PoolId,
+        lane: LaneId,
+        place: Bytes,
+    },
+    /// As `Held`, where `by` copies the expert to what the lane copies from if that lacks it, into a place
+    /// of `via` bytes; the copy there leaves again once `pool` holds the expert.
     Brought {
         pool: PoolId,
         by: LaneId,
+        via: Bytes,
         lane: LaneId,
+        place: Bytes,
     },
     /// The expert is not held in `pool`, which frees its space there.
     Dropped { pool: PoolId },
@@ -130,6 +137,15 @@ impl Target {
     pub fn pool(self) -> PoolId {
         match self {
             Self::Held { pool, .. } | Self::Brought { pool, .. } | Self::Dropped { pool } => pool,
+        }
+    }
+
+    /// The size of the place that a copy for it takes in `pool`, if one goes there.
+    pub fn place_in(self, pool: PoolId) -> Option<Bytes> {
+        match self {
+            Self::Held { place, .. } => (pool == self.pool()).then_some(place),
+            Self::Brought { via, place, .. } => Some(if pool == self.pool() { place } else { via }),
+            Self::Dropped { .. } => None,
         }
     }
 }
@@ -234,6 +250,8 @@ pub enum PlanError {
     Missing(Rank, Step),
     #[error("step {1:?} of entry {0:?} copies over a lane into another pool")]
     LaneElsewhere(Rank, Step),
+    #[error("step {1:?} of entry {0:?} names a place the pool does not have or that is too small")]
+    Place(Rank, Step),
     #[error("step {1:?} of entry {0:?} drops from the disk")]
     DropsDisk(Rank, Step),
     #[error("step {1:?} of entry {0:?} names an item the plan does not have")]
@@ -269,11 +287,16 @@ impl Plan {
     ///
     /// This does not check that space is freed before it is wanted; see the crate's notes on why.
     pub fn check(&self, machine: &Machine, model: &Model) -> Result<(), PlanError> {
-        self.check_for(machine, model.shape())
+        self.check_for(machine, model.shape(), &model.expert_bytes)
     }
 
-    /// As [`Plan::check`], for a model of `shape`.
-    pub(crate) fn check_for(&self, machine: &Machine, shape: Shape) -> Result<(), PlanError> {
+    /// As [`Plan::check`], for a model of `shape` whose layers' experts are of `sizes`.
+    pub(crate) fn check_for(
+        &self,
+        machine: &Machine,
+        shape: Shape,
+        sizes: &[Bytes],
+    ) -> Result<(), PlanError> {
         let mut before = *self.items.last().ok_or(PlanError::NoItems)?;
         let mut items = HashSet::with_capacity(self.items.len());
         for (nth, &item) in self.items.iter().enumerate() {
@@ -285,7 +308,7 @@ impl Plan {
             }
             before = item;
         }
-        check_entries(&self.entries, &items, machine, shape)
+        check_entries(&self.entries, &items, machine, shape, sizes)
     }
 }
 
@@ -293,18 +316,19 @@ impl Transition {
     /// Fails unless the entries hang together as those of a plan do, and each is done with its expert
     /// before `plan` first moves that.
     pub fn check(&self, plan: &Plan, machine: &Machine, model: &Model) -> Result<(), PlanError> {
-        self.check_for(plan, machine, model.shape())
+        self.check_for(plan, machine, model.shape(), &model.expert_bytes)
     }
 
-    /// As [`Transition::check`], for a model of `shape`.
+    /// As [`Transition::check`], for a model of `shape` whose layers' experts are of `sizes`.
     pub(crate) fn check_for(
         &self,
         plan: &Plan,
         machine: &Machine,
         shape: Shape,
+        sizes: &[Bytes],
     ) -> Result<(), PlanError> {
         let items = plan.items.iter().copied().collect();
-        check_entries(&self.moves, &items, machine, shape)?;
+        check_entries(&self.moves, &items, machine, shape, sizes)?;
         let first = |entry: &Entry| Some((entry.expert, entry.steps.first()?.gate));
         let first: HashMap<_, _> = plan.entries.iter().filter_map(first).collect();
         for (rank, entry) in ranked(&self.moves) {
@@ -318,13 +342,14 @@ impl Transition {
     }
 }
 
-/// Fails unless each of `entries` names an expert of a model of `shape` once, and its steps fit
-/// `machine`, name only `items` and follow one another.
+/// Fails unless each of `entries` names an expert of a model of `shape` once, whose layers' experts are
+/// of `sizes`, and its steps fit `machine`, name only `items` and follow one another.
 fn check_entries(
     entries: &[Entry],
     items: &HashSet<Item>,
     machine: &Machine,
     shape: Shape,
+    sizes: &[Bytes],
 ) -> Result<(), PlanError> {
     let mut seen = HashSet::with_capacity(entries.len());
     for (rank, entry) in ranked(entries) {
@@ -339,7 +364,8 @@ fn check_entries(
         }
         let mut gate = Moment::FIRST;
         for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
-            check_action(machine, items, entry.expert, action)
+            let bytes = sizes[entry.expert.layer.0 as usize];
+            check_action(machine, items, entry.expert, bytes, action)
                 .map_err(|error| error(rank, step))?;
             if action.gate < gate {
                 return Err(PlanError::GateBack(rank, step));
@@ -350,12 +376,13 @@ fn check_entries(
     Ok(())
 }
 
-/// Fails unless `action` of `expert` fits `machine` and names only `items`; the error wants the rank and
-/// step.
+/// Fails unless `action` of `expert`, of `bytes`, fits `machine` and names only `items`; the error wants
+/// the rank and step.
 fn check_action(
     machine: &Machine,
     items: &HashSet<Item>,
     expert: ExpertId,
+    bytes: Bytes,
     action: &Action,
 ) -> Result<(), fn(Rank, Step) -> PlanError> {
     let pools = machine.pools.len();
@@ -363,22 +390,38 @@ fn check_action(
     if usize::from(pool.0) >= pools {
         return Err(PlanError::Missing);
     }
+    let holds = |pool: PoolId, place: Bytes| {
+        let mut places = machine.pool(pool).places().iter();
+        place >= bytes && places.any(|alike| alike.bytes == place && alike.count.0 > 0)
+    };
     match action.target {
-        Target::Held { pool, lane } => {
+        Target::Held { pool, lane, place } => {
             if usize::from(lane.0) >= machine.lanes.len() {
                 return Err(PlanError::Missing);
             }
             if machine.lane(lane).to != pool {
                 return Err(PlanError::LaneElsewhere);
             }
+            if !holds(pool, place) {
+                return Err(PlanError::Place);
+            }
         }
-        Target::Brought { pool, by, lane } => {
+        Target::Brought {
+            pool,
+            by,
+            via,
+            lane,
+            place,
+        } => {
             if usize::from(by.0.max(lane.0)) >= machine.lanes.len() {
                 return Err(PlanError::Missing);
             }
             let (by, lane) = (machine.lane(by), machine.lane(lane));
             if lane.to != pool || by.to != lane.from {
                 return Err(PlanError::LaneElsewhere);
+            }
+            if !holds(pool, place) || !holds(by.to, via) {
+                return Err(PlanError::Place);
             }
         }
         Target::Dropped { pool } => {

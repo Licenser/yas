@@ -1,18 +1,22 @@
 use super::{Action, Edge, Entry, Expiry, Item, Moment, Plan, PlanError, Target};
 use crate::example::{Settings, Skew, example_plan, model, one_card};
-use crate::units::{ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
+use crate::machine::{Alike, Capacity};
+use crate::units::{Bytes, ExpertId, LaneId, Layer, Layers, PlaceCount, PoolId, Rank, Step};
 
 const DISK: PoolId = PoolId(0);
 const HOST: PoolId = PoolId(1);
 const CARD: PoolId = PoolId(2);
 const READ: LaneId = LaneId(0);
 const UP: LaneId = LaneId(1);
+/// The size of the example model's experts and of the example machine's places.
+const PLACE: Bytes = Bytes::mib(8);
 
 fn read(gate: Moment, expiry: Expiry) -> Action {
     Action {
         target: Target::Held {
             pool: HOST,
             lane: READ,
+            place: PLACE,
         },
         gate,
         expiry,
@@ -57,7 +61,13 @@ fn an_expert_is_brought_to_where_the_next_lane_starts() {
     let brought = |by, lane| {
         let mut action = read(Moment::FIRST, AT_ONCE);
         let pool = CARD;
-        action.target = Target::Brought { pool, by, lane };
+        action.target = Target::Brought {
+            pool,
+            by,
+            via: PLACE,
+            lane,
+            place: PLACE,
+        };
         check(first(vec![action]))
     };
     assert_eq!(brought(READ, UP), Ok(()));
@@ -73,12 +83,14 @@ fn a_copy_goes_over_a_lane_into_its_pool() {
     action.target = Target::Held {
         pool: CARD,
         lane: READ,
+        place: PLACE,
     };
     let error = Err(PlanError::LaneElsewhere(Rank(0), Step(0)));
     assert_eq!(check(first(vec![action])), error);
     action.target = Target::Held {
         pool: CARD,
         lane: LaneId(40),
+        place: PLACE,
     };
     assert_eq!(
         check(first(vec![action])),
@@ -87,8 +99,40 @@ fn a_copy_goes_over_a_lane_into_its_pool() {
     action.target = Target::Held {
         pool: CARD,
         lane: UP,
+        place: PLACE,
     };
     assert_eq!(check(first(vec![action])), Ok(()));
+}
+
+/// A step names a place of a size that the pool has and that holds the expert, on the way too.
+#[test]
+fn a_copy_goes_to_a_place_that_holds_it() {
+    let (mut machine, mut model) = (one_card(), model(Skew::Even, 1));
+    model.expert_bytes.fill(Bytes::mib(7));
+    let alike = |(mib, count)| Alike {
+        bytes: Bytes::mib(mib),
+        count: PlaceCount(count),
+    };
+    for pool in [HOST, CARD] {
+        let places = [(5, 1), (7, 1), (9, 1), (11, 0)].map(alike).to_vec();
+        machine.pools[usize::from(pool.0)].capacity = Capacity::Places(places);
+    }
+    let named = |via, place| {
+        let mut action = read(Moment::FIRST, AT_ONCE);
+        action.target = Target::Brought {
+            pool: CARD,
+            by: READ,
+            via: Bytes::mib(via),
+            lane: UP,
+            place: Bytes::mib(place),
+        };
+        Plan::new(model.layers, first(vec![action])).check(&machine, &model)
+    };
+    assert_eq!((named(7, 9), named(9, 7)), (Ok(()), Ok(())));
+    for (via, place) in [(5, 7), (7, 5), (8, 7), (7, 8), (11, 7), (7, 11)] {
+        let wrong = Err(PlanError::Place(Rank(0), Step(0)));
+        assert_eq!(named(via, place), wrong, "{via} {place}");
+    }
 }
 
 #[test]

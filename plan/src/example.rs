@@ -6,12 +6,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::machine::{Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target, Transition};
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Rates, Seconds,
-    Slots,
+    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
+    Rates, Seconds, Slots,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -166,10 +166,15 @@ fn disk() -> Pool {
     }
 }
 
-fn memory(name: &str, capacity: Bytes) -> Pool {
+/// A pool whose places fill `bytes`, each for an expert of the example model.
+fn memory(name: &str, bytes: Bytes) -> Pool {
+    let places = Alike {
+        bytes: EXPERT,
+        count: PlaceCount((bytes.0 / EXPERT.0) as u32),
+    };
     Pool {
         name: name.to_owned(),
-        capacity: Capacity::Bytes(capacity),
+        capacity: Capacity::Places(vec![places]),
     }
 }
 
@@ -221,6 +226,22 @@ pub enum ExampleError {
     NoHost,
     #[error("the lookahead must be at least one layer and fewer than the model has")]
     Lookahead,
+    #[error("card {0:?} has too few places of any one size for the experts that take turns")]
+    Turns(PoolId),
+}
+
+/// The places of a pool that no expert was given yet.
+struct Free(Vec<Alike>);
+
+impl Free {
+    /// Takes `count` places of the smallest size of which there are as many and that hold `bytes`; gives
+    /// the size.
+    fn take(&mut self, bytes: Bytes, count: u32) -> Option<Bytes> {
+        let fits = |alike: &&mut Alike| alike.bytes >= bytes && alike.count.0 >= count;
+        let places = self.0.iter_mut().find(fits)?;
+        places.count.0 -= count;
+        Some(places.bytes)
+    }
 }
 
 /// The pools and lanes the example builder uses.
@@ -268,16 +289,23 @@ pub fn example_plan(
     if lookahead == 0 || lookahead >= model.layers.0 {
         return Err(ExampleError::Lookahead);
     }
-    let bytes = |pool: PoolId| match machine.pool(pool).capacity {
-        Capacity::Bytes(capacity) => capacity.0,
-        Capacity::Everything => u64::MAX,
+    let free = |pool: PoolId| Free(machine.pool(pool).places().to_vec());
+    let mut host = free(roles.host);
+    // The size of the smallest of the host's places that hold `bytes`, for one that only passes.
+    let via = |bytes: Bytes| {
+        let mut places = machine.pool(roles.host).places().iter();
+        let holds = places.find(|alike| alike.bytes >= bytes && alike.count.0 > 0);
+        holds.map(|alike| alike.bytes)
     };
-    let mut host_room = bytes(roles.host);
     // The experts that take turns may be of the largest layers.
-    let largest = model.expert_bytes.iter().max().map_or(0, |bytes| bytes.0);
-    let reserve = u64::from(settings.rotate * (lookahead + 1)) * largest;
-    let rooms = roles.cards.iter().map(|(pool, _)| bytes(*pool));
-    let mut card_room: Vec<u64> = rooms.map(|room| room.saturating_sub(reserve)).collect();
+    let largest = model.expert_bytes.iter().max().copied().unwrap_or_default();
+    let (mut cards, mut turns) = (Vec::new(), Vec::new());
+    for &(pool, _) in &roles.cards {
+        let mut card = free(pool);
+        let turn = card.take(largest, settings.rotate * (lookahead + 1));
+        turns.push(turn.ok_or(ExampleError::Turns(pool))?);
+        cards.push(card);
+    }
 
     let mut hottest: Vec<ExpertId> = model.every().collect();
     hottest.sort_by(|a, b| model.heat(*b).total_cmp(&model.heat(*a)));
@@ -287,18 +315,19 @@ pub fn example_plan(
     let mut kept = Vec::new();
     let mut turn = 0;
     for &expert in &hottest {
-        let bytes = model.bytes(expert).0;
-        if card_room.iter().all(|room| *room < bytes) {
-            break;
-        }
-        while card_room[turn % card_room.len()] < bytes {
-            turn += 1;
-        }
-        let card = turn % card_room.len();
-        card_room[card] -= bytes;
-        turn += 1;
+        let bytes = model.bytes(expert);
+        let Some(via) = via(bytes) else {
+            continue;
+        };
+        let count = cards.len();
+        let mut next = (0..count).map(|n| (turn + n) % count);
+        let found = next.find_map(|card| Some((card, cards[card].take(bytes, 1)?)));
+        let Some((card, place)) = found else {
+            continue;
+        };
+        turn = card + 1;
         placed[expert.flat(model.experts)] = true;
-        kept.push((expert, card));
+        kept.push((expert, card, [via, place]));
     }
 
     // The hottest others of each layer rotate onto the layer's card.
@@ -311,13 +340,10 @@ pub fn example_plan(
             let others = others.take(settings.rotate as usize).copied();
             let others: Vec<ExpertId> = others.collect();
             for expert in others {
-                let bytes = model.bytes(expert).0;
-                if host_room < bytes {
-                    break;
+                if let Some(place) = host.take(model.bytes(expert), 1) {
+                    placed[expert.flat(model.experts)] = true;
+                    rotating.push((expert, card, place));
                 }
-                host_room -= bytes;
-                placed[expert.flat(model.experts)] = true;
-                rotating.push((expert, card));
             }
         }
     }
@@ -325,20 +351,17 @@ pub fn example_plan(
     // The hottest of the rest stay in host memory.
     let mut hosted = Vec::new();
     for &expert in &hottest {
-        let bytes = model.bytes(expert).0;
-        if host_room < bytes {
-            break;
-        }
-        if !placed[expert.flat(model.experts)] {
-            host_room -= bytes;
-            placed[expert.flat(model.experts)] = true;
-            hosted.push(expert);
+        if !placed[expert.flat(model.experts)]
+            && let Some(place) = host.take(model.bytes(expert), 1)
+        {
+            hosted.push((expert, place));
         }
     }
 
-    let read = Target::Held {
+    let read = |place: Bytes| Target::Held {
         pool: roles.host,
         lane: roles.read,
+        place,
     };
     let once = |target: Target, expiry: Expiry| Action {
         target,
@@ -348,17 +371,24 @@ pub fn example_plan(
     let stable = |target, expert: ExpertId| once(target, Expiry::next(Moment::start(expert.layer)));
     let up = |card: usize| {
         let (pool, lane) = roles.cards[card];
-        Target::Held { pool, lane }
+        let place = turns[card];
+        Target::Held { pool, lane, place }
     };
     let mut moves = Vec::with_capacity(kept.len() + rotating.len() + hosted.len());
     let mut entries = Vec::with_capacity(rotating.len());
-    for (expert, card) in kept {
+    for (expert, card, [via, place]) in kept {
         let (pool, lane) = roles.cards[card];
-        let by = roles.read;
-        let steps = vec![stable(Target::Brought { pool, by, lane }, expert)];
+        let brought = Target::Brought {
+            pool,
+            by: roles.read,
+            via,
+            lane,
+            place,
+        };
+        let steps = vec![stable(brought, expert)];
         moves.push(Entry { expert, steps });
     }
-    for (expert, card) in rotating {
+    for (expert, card, place) in rotating {
         let (pool, _) = roles.cards[card];
         let layers = model.layers.0;
         let own = expert.layer.0;
@@ -378,7 +408,10 @@ pub fn example_plan(
                 gate,
                 expiry: Expiry::within(Moment::start(expert.layer)),
             };
-            (vec![once(read, Expiry::within(gate))], vec![copy, drop])
+            (
+                vec![once(read(place), Expiry::within(gate))],
+                vec![copy, drop],
+            )
         } else {
             // The copy for this layer starts near the end of the cycle before, so that each cycle starts
             // with the expert on the card.
@@ -388,7 +421,10 @@ pub fn example_plan(
                 expiry: Expiry::next(Moment::start(expert.layer)),
             };
             let due = Expiry::within(Moment::start(expert.layer));
-            (vec![once(read, due), once(up(card), due)], vec![drop, copy])
+            (
+                vec![once(read(place), due), once(up(card), due)],
+                vec![drop, copy],
+            )
         };
         moves.push(Entry {
             expert,
@@ -396,10 +432,10 @@ pub fn example_plan(
         });
         entries.push(Entry { expert, steps });
     }
-    for expert in hosted {
+    for (expert, place) in hosted {
         moves.push(Entry {
             expert,
-            steps: vec![stable(read, expert)],
+            steps: vec![stable(read(place), expert)],
         });
     }
     Ok((Transition { moves }, Plan::new(model.layers, entries)))

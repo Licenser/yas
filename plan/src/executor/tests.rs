@@ -2,14 +2,14 @@ use super::{
     Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Wait,
 };
 use crate::example;
-use crate::machine::{Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{
     Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition,
 };
 use crate::units::{
-    Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rank,
-    Rate, Rates, Seconds, Slot, Slots, Step,
+    Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount,
+    PoolId, Rank, Rate, Rates, Seconds, Slot, Slots, Step,
 };
 
 const DISK: PoolId = PoolId(0);
@@ -21,12 +21,24 @@ const UP: LaneId = LaneId(1);
 const DOWN: LaneId = LaneId(2);
 const UP1: LaneId = LaneId(3);
 
+/// The size of an expert, and of a place for one.
+const ONE: Bytes = Bytes::mib(1);
+
+/// Places by their size in MiB, the smallest first, and how many there are of each.
+fn places(places: &[(u64, u32)]) -> Capacity {
+    let alike = |&(mib, count): &(u64, u32)| Alike {
+        bytes: Bytes::mib(mib),
+        count: PlaceCount(count),
+    };
+    Capacity::Places(places.iter().map(alike).collect())
+}
+
 /// A machine with host memory and two cards that hold so many experts of one MiB each, and a read
 /// lane with `reads` slots; the other lanes have one slot each.
 fn machine(host: u64, card: u64, reads: u32) -> Machine {
     let memory = |name: &str, experts: u64| Pool {
         name: name.to_owned(),
-        capacity: Capacity::Bytes(Bytes::mib(experts)),
+        capacity: places(&[(1, experts as u32)]),
     };
     let disk = Pool {
         name: "disk".to_owned(),
@@ -100,7 +112,11 @@ fn end(layer: u32) -> Moment {
 /// An action that copies into `pool` over `lane` after `gate`, due by the end of the cycle.
 fn held(pool: PoolId, lane: LaneId, gate: Moment) -> Action {
     Action {
-        target: Target::Held { pool, lane },
+        target: Target::Held {
+            pool,
+            lane,
+            place: ONE,
+        },
         gate,
         expiry: Expiry::within(end(3)),
     }
@@ -137,7 +153,7 @@ fn moving(
     let model = model();
     let mut held = Holdings::cold(&machine, &model);
     for &(pool, index) in warm {
-        held.set(pool, expert(index), true);
+        held.put(pool, expert(index), ONE);
     }
     let plan = Plan::new(model.layers, entries);
     Executor::new(machine, &model, Transition { moves }, plan, held).unwrap()
@@ -155,6 +171,11 @@ fn copies(out: &[Output]) -> Vec<Copying> {
         _ => None,
     };
     out.iter().filter_map(copy).collect()
+}
+
+/// The wait for one of the places in `pool` for an expert.
+fn space(pool: PoolId) -> Option<Wait> {
+    Some(Wait::Space { pool, place: ONE })
 }
 
 /// The experts copied in `out`, and where to.
@@ -311,25 +332,6 @@ fn an_entry_moves_on_once_its_copy_is_done() {
 }
 
 #[test]
-fn each_expert_takes_the_space_of_its_layers_experts() {
-    // The host has room for four experts of layer 0, or for one of layer 1 and one of layer 0.
-    let mut model = model();
-    model.expert_bytes[1] = Bytes::mib(3);
-    let read = |layer, index| Entry {
-        expert: ExpertId::new(layer, index),
-        steps: vec![held(HOST, READ, start(0))],
-    };
-    let entries = vec![read(1, 0), read(0, 0), read(0, 1)];
-    let plan = Plan::new(model.layers, entries);
-    let machine = machine(4, 2, 3);
-    let cold = Holdings::cold(&machine, &model);
-    let mut executor = Executor::new(machine, &model, Transition::default(), plan, cold).unwrap();
-    reach(&mut executor, 0, start(0));
-    assert_eq!(executor.used(HOST), Bytes::mib(4));
-    assert_eq!(executor.running(READ), 2);
-}
-
-#[test]
 fn freed_space_goes_to_the_earliest_waiting_copy() {
     // The host is full with expert 7; the entry that drops it is last in plan order.
     let plan = vec![
@@ -340,10 +342,9 @@ fn freed_space_goes_to_the_earliest_waiting_copy() {
     let mut executor = executor(machine(1, 4, 4), plan, &[(HOST, 7)]);
     let out = reach(&mut executor, 0, start(0));
     assert!(copies(&out).is_empty());
-    let space = Some(Wait::Space { pool: HOST });
     assert_eq!(
         waiting(&executor),
-        vec![(0, space), (1, space), (7, Some(Wait::Gate))]
+        vec![(0, space(HOST)), (1, space(HOST)), (7, Some(Wait::Gate))]
     );
     // The drop is later in plan order, yet its space goes to the first entry in the same event.
     let out = reach(&mut executor, 0, end(0));
@@ -367,12 +368,14 @@ fn no_later_copy_takes_space_ahead_of_an_earlier_one() {
     let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(0, HOST)]);
     let lane = Some(Wait::Lane { lane: READ });
-    let space = Some(Wait::Space { pool: HOST });
-    assert_eq!(waiting(&executor), vec![(1, lane), (2, space)]);
+    assert_eq!(waiting(&executor), vec![(1, lane), (2, space(HOST))]);
     let out = finish(&mut executor, &out);
     assert_eq!(copied(&out), vec![(1, HOST)]);
     // Entry 0 is done, and waits for the next cycle.
-    assert_eq!(waiting(&executor), vec![(0, Some(Wait::Gate)), (2, space)]);
+    assert_eq!(
+        waiting(&executor),
+        vec![(0, Some(Wait::Gate)), (2, space(HOST))]
+    );
     assert_eq!(executor.used(HOST), Bytes::mib(2));
 }
 
@@ -386,10 +389,7 @@ fn a_wait_in_one_pool_holds_up_no_other() {
     let mut executor = executor(machine(4, 1, 1), plan, &warm);
     let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), vec![(1, CARD1)]);
-    assert_eq!(
-        waiting(&executor),
-        vec![(0, Some(Wait::Space { pool: CARD }))]
-    );
+    assert_eq!(waiting(&executor), vec![(0, space(CARD))]);
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn hosted(entries: Vec<Entry>, card: u64) -> Executor {
     let (model, machine) = (model(), machine(32, card, 1));
     let mut held = Holdings::cold(&machine, &model);
     for entry in &entries {
-        held.set(HOST, entry.expert, true);
+        held.put(HOST, entry.expert, ONE);
     }
     let plan = Plan::new(model.layers, entries);
     Executor::new(machine, &model, Transition::default(), plan, held).unwrap()
@@ -784,8 +784,8 @@ fn the_first_holdings_must_fit() {
     let model = model();
     let machine = machine(1, 4, 1);
     let mut held = Holdings::cold(&machine, &model);
-    held.set(HOST, expert(0), true);
-    held.set(HOST, expert(1), true);
+    held.put(HOST, expert(0), ONE);
+    held.put(HOST, expert(1), ONE);
     let plan = Plan::new(model.layers, Vec::new());
     let made = Executor::new(machine, &model, Transition::default(), plan, held);
     assert_eq!(made.err(), Some(ExecutorError::Overfull(HOST)));
@@ -806,7 +806,9 @@ fn brought() -> Action {
     let target = Target::Brought {
         pool: CARD,
         by: READ,
+        via: ONE,
         lane: UP,
+        place: ONE,
     };
     Action {
         target,
@@ -825,8 +827,7 @@ fn an_expert_brought_by_way_of_the_host_leaves_it_again() {
     let mut executor = executor(machine(1, 2, 2), bringing(2), &[]);
     let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), [(0, HOST)]);
-    let space = Some(Wait::Space { pool: HOST });
-    assert_eq!(waiting(&executor), [(1, space)]);
+    assert_eq!(waiting(&executor), [(1, space(HOST))]);
     let out = finish(&mut executor, &out);
     assert_eq!(copied(&out), [(0, CARD)]);
     // Layer 0 runs, which may run the expert from the host until it ends.
@@ -851,7 +852,7 @@ fn an_expert_sets_out_only_once_it_has_room_where_it_goes() {
     let mut executor = executor(machine(4, 1, 2), bringing(2), &[]);
     let out = reach(&mut executor, 0, start(0));
     assert_eq!(copied(&out), [(0, HOST)]);
-    assert_eq!(waiting(&executor), [(1, Some(Wait::Space { pool: CARD }))]);
+    assert_eq!(waiting(&executor), [(1, space(CARD))]);
     assert_eq!(executor.used(HOST), Bytes::mib(1));
 }
 
@@ -895,7 +896,11 @@ fn every_expert_brought_arrives_in_any_room() {
 /// A step that puts an expert into `pool` over `lane` once, due by the start of the first layer.
 fn at_first(pool: PoolId, lane: LaneId) -> Action {
     Action {
-        target: Target::Held { pool, lane },
+        target: Target::Held {
+            pool,
+            lane,
+            place: ONE,
+        },
         gate: Moment::FIRST,
         expiry: Expiry::within(start(0)),
     }
@@ -989,8 +994,8 @@ fn both_kinds() -> Executor {
     let mut first = Holdings::cold(&machine, &model);
     let turns = of(1, 0, vec![raised(1, start(0)), dropped(CARD, end(1))]);
     let moves = vec![of(2, 0, vec![later])];
-    first.set(HOST, moves[0].expert, true);
-    first.set(HOST, turns.expert, true);
+    first.put(HOST, moves[0].expert, ONE);
+    first.put(HOST, turns.expert, ONE);
     let plan = Plan::new(model.layers, vec![turns]);
     Executor::new(machine, &model, Transition { moves }, plan, first).unwrap()
 }
@@ -1086,7 +1091,7 @@ fn read_first(index: u32) -> Transition {
 fn turning() -> Executor {
     let (machine, model) = (machine(8, 8, 1), model());
     let mut first = Holdings::cold(&machine, &model);
-    first.set(HOST, ExpertId::new(1, 0), true);
+    first.put(HOST, ExpertId::new(1, 0), ONE);
     let mut executor =
         Executor::new(machine, &model, Transition::default(), turns(0), first).unwrap();
     cycle(&mut executor);
@@ -1136,7 +1141,7 @@ fn a_swap_waits_for_the_copies_before_it() {
     let (machine, model) = (machine(8, 8, 1), model());
     let mut first = Holdings::cold(&machine, &model);
     for pool in [HOST, CARD] {
-        first.set(pool, around.expert, true);
+        first.put(pool, around.expert, ONE);
     }
     let plan = Plan::new(model.layers, vec![around]);
     let nothing = Transition::default();
@@ -1188,4 +1193,117 @@ fn a_row_outlasts_the_plan_it_changed_by() {
     assert_eq!(updates(&out), [(1, 1, CARD)]);
     assert_eq!(executor.run(ExpertId::new(1, 0)).unwrap().0.from, HOST);
     assert!(updates(&cycle(&mut executor)).is_empty());
+}
+
+/// An action that copies from the host to the card, into a place of `mib`, after `gate`.
+fn into(mib: u64, gate: Moment) -> Action {
+    let target = Target::Held {
+        pool: CARD,
+        lane: UP,
+        place: Bytes::mib(mib),
+    };
+    Action {
+        target,
+        ..held(CARD, UP, gate)
+    }
+}
+
+/// A card with a place of one MiB and one of three, beside a host for four experts.
+fn mixed() -> Machine {
+    let mut machine = machine(4, 1, 1);
+    machine.pools[usize::from(CARD.0)].capacity = places(&[(1, 1), (3, 1)]);
+    machine
+}
+
+/// A copy waits for a place of the size its step names though others are free, and holds up only those
+/// that go to places of that size.
+#[test]
+fn a_copy_takes_a_place_of_the_size_its_step_names() {
+    let plan = vec![
+        entry(0, vec![into(1, start(0))]),
+        entry(1, vec![into(1, start(0))]),
+        entry(2, vec![into(3, start(0))]),
+    ];
+    let mut executor = executor(mixed(), plan, &[(HOST, 0), (HOST, 1), (HOST, 2)]);
+    let out = reach(&mut executor, 0, start(0));
+    assert_eq!(
+        (copied(&out), copies(&out)[0].place),
+        (vec![(0, CARD)], ONE)
+    );
+    let out = finish(&mut executor, &out);
+    let large = Bytes::mib(3);
+    assert_eq!(
+        (copied(&out), copies(&out)[0].place),
+        (vec![(2, CARD)], large)
+    );
+    assert!(waiting(&executor).contains(&(1, space(CARD))));
+    let taken: Vec<_> = executor.taken(CARD).map(|(_, taken)| taken.0).collect();
+    assert_eq!((taken, executor.used(CARD)), (vec![1, 1], Bytes::mib(4)));
+}
+
+/// The base knows the size of each place, and what a transition dropped frees a place of its size.
+#[test]
+fn the_base_knows_the_size_of_each_place() {
+    let due = |action| Action {
+        expiry: Expiry::within(start(0)),
+        ..action
+    };
+    let moves = vec![
+        entry(0, vec![due(into(3, Moment::FIRST))]),
+        entry(5, vec![due(dropped(CARD, Moment::FIRST))]),
+    ];
+    let model = model();
+    let mut held = Holdings::cold(&mixed(), &model);
+    held.put(HOST, expert(0), ONE);
+    held.put(CARD, expert(5), Bytes::mib(3));
+    let plan = Plan::new(model.layers, Vec::new());
+    let mut executor = Executor::new(mixed(), &model, Transition { moves }, plan, held).unwrap();
+    assert_eq!(executor.base().place(CARD, expert(5)), Some(Bytes::mib(3)));
+    let out = reach(&mut executor, 0, Moment::FIRST);
+    assert_eq!(
+        (drops(&out), copied(&out)),
+        (vec![(5, CARD)], vec![(0, CARD)])
+    );
+    finish(&mut executor, &out);
+    let base = executor.base();
+    let lie = [0, 5].map(|index| base.place(CARD, expert(index)));
+    assert_eq!(lie, [Some(Bytes::mib(3)), None]);
+}
+
+/// An expert that a plan brings back into a place of another size does not lie where it did.
+#[test]
+fn a_plan_brings_an_expert_back_to_a_place_of_the_same_size() {
+    for (mib, back) in [(1, true), (3, false)] {
+        let around = entry(0, vec![dropped(CARD, end(0)), into(mib, end(0))]);
+        let mut executor = executor(mixed(), vec![around], &[(HOST, 0), (CARD, 0)]);
+        cycle(&mut executor);
+        let none = Plan::new(model().layers, Vec::new());
+        let got = executor.swap(Transition::default(), none, &mut Vec::new());
+        let want = if back {
+            Ok(())
+        } else {
+            Err(ExecutorError::Astray(Rank(0)))
+        };
+        assert_eq!(got, want, "{mib} MiB");
+    }
+}
+
+#[test]
+fn nothing_starts_in_a_place_that_is_too_small_or_taken_twice() {
+    let (machine, mut large) = (mixed(), model());
+    large.expert_bytes.fill(Bytes::mib(2));
+    let starts = |model: &Model, experts: &[(u32, u64)]| {
+        let mut held = Holdings::cold(&machine, model);
+        for &(index, mib) in experts {
+            held.put(CARD, expert(index), Bytes::mib(mib));
+        }
+        let plan = Plan::new(model.layers, Vec::new());
+        let nothing = Transition::default();
+        Executor::new(machine.clone(), model, nothing, plan, held).map(|_| ())
+    };
+    assert_eq!(starts(&model(), &[(0, 1), (1, 3)]), Ok(()));
+    let full = Err(ExecutorError::Overfull(CARD));
+    assert_eq!(starts(&model(), &[(0, 1), (1, 1)]), full);
+    assert_eq!(starts(&large, &[(0, 3)]), Ok(()));
+    assert_eq!(starts(&large, &[(0, 1)]), Err(ExecutorError::Holdings));
 }

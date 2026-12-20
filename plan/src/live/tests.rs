@@ -18,8 +18,7 @@ fn stats() -> Value {
         "lanes": {
             "cards": [{
                 "ordinal": 0,
-                "room_bytes": 3_000_000,
-                "lent_bytes": 1_000_000,
+                "places": [{"bytes": 1_000_000, "count": 2}, {"bytes": 2_000_000, "count": 1}],
                 "copies_at_once": 1,
                 "times_over": 1,
                 "link": null,
@@ -31,7 +30,7 @@ fn stats() -> Value {
                 "table_update": {"milliseconds": 0.015, "age_seconds": 6.0},
             }],
             "host": {
-                "room_bytes": 16_000_000,
+                "places": [{"bytes": 2_000_000, "count": 8}],
                 "reads_at_once": 8,
                 "times_over": 2,
                 "one_from_disk": null,
@@ -70,6 +69,16 @@ fn a_setup_is_what_yas_told() {
     let chances: Vec<f64> = model.chances.iter().map(|chance| chance.0 / 1e5).collect();
     assert_eq!(chances, [3.0, 0.0, 5.0, 2.0, 2.0, 4.0, 2.0, 2.0]);
     assert_eq!(model.expert_bytes, [Bytes(1_000_000), Bytes(2_000_000)]);
+    let places = |pool: usize| -> Vec<(u64, u32)> {
+        let places = machine.pools[pool].places().iter();
+        places.map(|alike| (alike.bytes.0, alike.count.0)).collect()
+    };
+    let told = [
+        vec![],
+        vec![(2_000_000, 8)],
+        vec![(1_000_000, 2), (2_000_000, 1)],
+    ];
+    assert_eq!([0, 1, 2].map(places), told);
     assert_eq!(machine.layer_fixed, [Seconds::ms(0.25), Seconds::ms(0.35)]);
     let around = [machine.begin, machine.head, machine.sampling];
     assert_eq!(around, [0.5, 1.0, 0.05].map(Seconds::ms));

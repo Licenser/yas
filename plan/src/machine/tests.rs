@@ -1,6 +1,6 @@
-use super::{Capacity, Device, Lane, MOST_POOLS, MachineError};
+use super::{Alike, Capacity, Device, Lane, MOST_POOLS, MachineError};
 use crate::example::one_card;
-use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Rates, Slots};
+use crate::units::{Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rate, Rates, Slots};
 
 const DISK: PoolId = PoolId(0);
 const HOST: PoolId = PoolId(1);
@@ -14,12 +14,30 @@ fn an_example_machine_hangs_together() {
 #[test]
 fn a_machine_needs_a_disk_it_can_read() {
     let mut machine = one_card();
-    machine.pools[0].capacity = Capacity::Bytes(Bytes::gib(1));
+    machine.pools[0].capacity = machine.pools[1].capacity.clone();
     assert_eq!(machine.check(), Err(MachineError::NoDisk));
 
     let mut machine = one_card();
     machine.lanes.retain(|lane| lane.from != DISK);
     assert_eq!(machine.check(), Err(MachineError::NoRead));
+}
+
+#[test]
+fn places_come_by_size_the_smallest_first() {
+    let mut machine = one_card();
+    let mut sized = |sizes: &[u64]| {
+        let alike = |&mib: &u64| Alike {
+            bytes: Bytes::mib(mib),
+            count: PlaceCount(1),
+        };
+        let places = sizes.iter().map(alike).collect();
+        machine.pools[1].capacity = Capacity::Places(places);
+        machine.check()
+    };
+    assert_eq!(sized(&[8, 9]), Ok(()));
+    for sizes in [&[9, 8][..], &[8, 8], &Vec::from_iter(1..=256)] {
+        assert_eq!(sized(sizes), Err(MachineError::Places(HOST)));
+    }
 }
 
 #[test]

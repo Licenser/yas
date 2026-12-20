@@ -1,9 +1,10 @@
 use super::{Settings, Skew, example_plan, machines, model};
 use crate::executor::List;
-use crate::machine::Capacity;
+use crate::machine::{Alike, Capacity, Machine};
 use crate::plan::{Entry, Target};
 use crate::sim::{Workload, simulate};
-use crate::units::{Bytes, Cycle, Layers, Seconds, Tokens};
+use crate::units::{Bytes, Cycle, Layers, PlaceCount, Seconds, Tokens};
+use std::collections::BTreeMap;
 
 fn zipf() -> crate::model::Model {
     model(Skew::Zipf { exponent: 1.0 }, 3)
@@ -36,44 +37,60 @@ fn skewed_chances_are_shuffled_in_each_layer() {
     assert_eq!(sorted[0].0, 1.0);
 }
 
+/// `machine` with places for the experts of [`sized`], a third of them of each size.
+fn places_sized(mut machine: Machine) -> Machine {
+    for pool in &mut machine.pools {
+        if let Capacity::Places(places) = &mut pool.capacity {
+            let alike = |mib| Alike {
+                bytes: Bytes::mib(mib),
+                count: PlaceCount(places[0].count.0 / 3),
+            };
+            *places = [5, 8, 11].map(alike).to_vec();
+        }
+    }
+    machine
+}
+
+/// The experts kept take every place of every pool, but for those of one size on each card that the ones
+/// that take turns need.
 #[test]
 fn the_example_plans_fit_every_machine() {
     let settings = Settings::default();
-    let reserve = u64::from(settings.rotate * (settings.lookahead.0 + 1));
-    let models = [zipf(), sized()];
-    for (model, machine) in models
-        .iter()
-        .flat_map(|m| machines().into_iter().map(move |k| (m, k)))
-    {
-        let largest = model.expert_bytes.iter().max().unwrap().0;
-        let (transition, plan) = example_plan(&machine, model, settings).unwrap();
-        assert_eq!(plan.check(&machine, model), Ok(()), "{}", machine.name);
-        let checked = transition.check(&plan, &machine, model);
+    let reserve = settings.rotate * (settings.lookahead.0 + 1);
+    let alike = machines().into_iter().map(|machine| (zipf(), machine));
+    let mixed = (machines().into_iter()).map(|machine| (sized(), places_sized(machine)));
+    for (model, machine) in &alike.chain(mixed).collect::<Vec<_>>() {
+        let largest = model.expert_bytes.iter().max().unwrap();
+        let (transition, plan) = example_plan(machine, model, settings).unwrap();
+        assert_eq!(plan.check(machine, model), Ok(()), "{}", machine.name);
+        let checked = transition.check(&plan, machine, model);
         assert_eq!(checked, Ok(()), "{}", machine.name);
         let host = machine.devices[0].pool;
-        // The experts each pool keeps, and the room it saves for those that take turns, fit it.
-        for (id, pool) in machine.pool_ids() {
-            let Capacity::Bytes(capacity) = pool.capacity else {
-                continue;
-            };
-            let holds =
-                |target: Target| target != Target::Dropped { pool: id } && target.pool() == id;
-            let drops = Target::Dropped { pool: id };
-            let leaves = |moved: &Entry| {
+        for (id, pool) in machine.pool_ids().filter(|(id, _)| !machine.is_disk(*id)) {
+            let places = pool.places().iter();
+            let mut free: BTreeMap<Bytes, u32> =
+                places.map(|alike| (alike.bytes, alike.count.0)).collect();
+            let turns = |moved: &Entry| {
                 let mut entries = plan.entries.iter();
-                let entry = entries.find(|entry| entry.expert == moved.expert);
-                entry.is_some_and(|entry| entry.steps.iter().any(|step| step.target == drops))
+                id != host && entries.any(|entry| entry.expert == moved.expert)
             };
-            let kept = transition.moves.iter().filter(|moved| {
-                let mut targets = moved.steps.iter().map(|action| action.target);
-                targets.any(holds) && !leaves(moved)
-            });
-            let kept: u64 = kept.map(|entry| model.bytes(entry.expert).0).sum();
-            let saved = if id == host { 0 } else { reserve * largest };
-            let what = format!("{} {}", machine.name, pool.name);
-            assert!(kept + saved <= capacity.0, "{what}");
-            // Less than one more expert is left of the room.
-            assert!(kept + saved + largest > capacity.0, "{what}");
+            for step in transition.moves.iter().filter(|moved| !turns(moved)) {
+                for target in step.steps.iter().map(|step| step.target) {
+                    if target.pool() == id {
+                        let place = target.place_in(id).unwrap();
+                        assert!(place >= model.bytes(step.expert));
+                        *free.get_mut(&place).unwrap() -= 1;
+                    }
+                }
+            }
+            free.retain(|_, count| *count > 0);
+            let left: Vec<(Bytes, u32)> = free.into_iter().collect();
+            let want = if id == host {
+                vec![]
+            } else {
+                vec![(*largest, reserve)]
+            };
+            assert_eq!(left, want, "{} {}", machine.name, pool.name);
         }
     }
 }
