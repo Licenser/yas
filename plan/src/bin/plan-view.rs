@@ -11,7 +11,8 @@ use yas_plan::example::{self, ExampleError, Settings, Skew};
 use yas_plan::machine::Machine;
 use yas_plan::model::Model;
 use yas_plan::page::page;
-use yas_plan::sim::{SimError, Workload, simulate};
+use yas_plan::recording::{Recording, RecordingError};
+use yas_plan::sim::{SimError, Workload, play, simulate};
 use yas_plan::trace::Trace;
 use yas_plan::units::{Layers, Seconds, Tokens};
 
@@ -47,9 +48,13 @@ struct Simulate {
     /// A JSON file with a machine and a model to run instead, as the `.setup.json` files written.
     #[arg(long)]
     setup: Option<PathBuf>,
-    /// The tokens to decode.
-    #[arg(long, default_value_t = 32)]
-    tokens: u32,
+    /// A file of picks that `tools/trace/picks.bt` recorded from the model of `--setup`, to play back
+    /// instead of drawing them.
+    #[arg(long, requires = "setup")]
+    picks: Option<PathBuf>,
+    /// The tokens to decode; unless given, all that were recorded, or 32.
+    #[arg(long)]
+    tokens: Option<u32>,
     /// Seeds the picks, the jitter and the made-up chances.
     #[arg(long, default_value_t = 7)]
     seed: u64,
@@ -102,6 +107,8 @@ enum ViewError {
     #[error(transparent)]
     Example(#[from] ExampleError),
     #[error(transparent)]
+    Recording(#[from] RecordingError),
+    #[error(transparent)]
     Sim(#[from] SimError),
 }
 
@@ -141,16 +148,23 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
         rotate: args.rotate,
         lookahead: Layers(args.lookahead),
     };
-    let workload = Workload {
-        tokens: Tokens(args.tokens),
-        seed: args.seed,
-        jitter: Seconds::ms(args.jitter_ms),
-    };
+    let picks = args.picks.as_deref().map(read).transpose()?;
     mkdir(&args.out)?;
     for setup in setups {
         let Setup { machine, model } = &setup;
         let plan = example::example_plan(machine, model, settings)?;
-        let trace = simulate(machine, model, &plan, &workload)?;
+        let recording = picks.as_deref().map(|picks| Recording::parse(picks, model));
+        let recording = recording.transpose()?;
+        let all = recording.as_ref().map_or(Tokens(32), Recording::tokens);
+        let workload = Workload {
+            tokens: args.tokens.map_or(all, Tokens),
+            seed: args.seed,
+            jitter: Seconds::ms(args.jitter_ms),
+        };
+        let trace = match &recording {
+            Some(recording) => play(machine, model, &plan, &workload, recording)?,
+            None => simulate(machine, model, &plan, &workload)?,
+        };
         let name = &machine.name;
         write(
             &args.out.join(format!("{name}.setup.json")),

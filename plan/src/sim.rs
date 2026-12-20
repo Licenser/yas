@@ -3,8 +3,8 @@
 //!
 //! Each token runs the layers in order. A layer starts once the one before it has ended and every
 //! step due by its start is done, so it waits for its copies. It runs its fixed part, then its picks
-//! are drawn from the pick chances with a seeded random generator, and each picked expert runs where
-//! it lies at that moment. The devices run their experts at once, each its share one after another,
+//! are drawn from the pick chances with a seeded random generator, or taken from a recording, and
+//! each picked expert runs where it lies at that moment. The devices run their experts at once, each its share one after another,
 //! and the layer ends when the slowest is done. An expert that lies only on the disk is read and run
 //! by the device the machine finds soonest for it.
 //!
@@ -30,6 +30,7 @@ use crate::executor::{Executor, ExecutorError, Expired, Holdings, Input, Instanc
 use crate::machine::{Capacity, Machine};
 use crate::model::Model;
 use crate::plan::{Edge, Event, Moment, Plan};
+use crate::recording::Recording;
 use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, LayerSpan, RunMark, Sample, Summary, Tally, TokenSpan,
     Trace, WaitSpan, Waits,
@@ -60,6 +61,8 @@ pub enum SimError {
     Executor(#[from] ExecutorError),
     #[error("{:?} of {} can never be done, and {:?} waits for it", .0.instance, .0.expert, .0.expiry)]
     Stuck(Expired),
+    #[error("{} tokens were recorded, fewer than the {} to play", .got.0, .want.0)]
+    Recorded { got: Tokens, want: Tokens },
 }
 
 /// The bytes left below which a copy counts as moved, against rounding.
@@ -72,9 +75,35 @@ pub fn simulate(
     plan: &Plan,
     workload: &Workload,
 ) -> Result<Trace, SimError> {
+    run(machine, model, plan, workload, None)
+}
+
+/// As [`simulate`], but the tokens pick what those of `recording`, one of `model`, picked.
+pub fn play(
+    machine: &Machine,
+    model: &Model,
+    plan: &Plan,
+    workload: &Workload,
+    recording: &Recording,
+) -> Result<Trace, SimError> {
+    let (got, want) = (recording.tokens(), workload.tokens);
+    if got < want {
+        return Err(SimError::Recorded { got, want });
+    }
+    run(machine, model, plan, workload, Some(recording))
+}
+
+fn run(
+    machine: &Machine,
+    model: &Model,
+    plan: &Plan,
+    workload: &Workload,
+    recording: Option<&Recording>,
+) -> Result<Trace, SimError> {
     let held = Holdings::cold(machine, model);
     let executor = Executor::new(machine.clone(), model, plan.clone(), held)?;
     let mut sim = Sim::new(machine, model, plan, workload, executor);
+    sim.recording = recording;
     sim.run()?;
     Ok(sim.finish())
 }
@@ -177,6 +206,8 @@ struct Sim<'a> {
     model: &'a Model,
     plan: &'a Plan,
     workload: &'a Workload,
+    /// The picks to play back; drawn where none.
+    recording: Option<&'a Recording>,
     executor: Executor,
     rng: StdRng,
     queue: BinaryHeap<Reverse<Due>>,
@@ -193,7 +224,7 @@ struct Sim<'a> {
     running: Vec<(ExpertId, PoolId)>,
     /// What each device has to run in the layer.
     shares: Vec<Seconds>,
-    /// Scratch for drawing picks.
+    /// Scratch for the layer's picks and what they drew.
     keys: Vec<(f64, u32)>,
     token_start: Time,
     /// When the latest layer ended.
@@ -236,6 +267,7 @@ impl<'a> Sim<'a> {
             model,
             plan,
             workload,
+            recording: None,
             rng: StdRng::seed_from_u64(workload.seed),
             queue: BinaryHeap::new(),
             seq: 0,
@@ -344,7 +376,14 @@ impl<'a> Sim<'a> {
     }
 
     fn route(&mut self, cycle: Cycle, layer: Layer) -> Result<(), SimError> {
-        self.draw(layer);
+        match self.recording {
+            Some(recording) => {
+                let picks = recording.picks(cycle, layer).iter();
+                self.keys.clear();
+                self.keys.extend(picks.map(|index| (0.0, index.0)));
+            }
+            None => self.draw(layer),
+        }
         self.shares.fill(Seconds(0.0));
         let picks = mem::take(&mut self.keys);
         for &(_, index) in &picks {

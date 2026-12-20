@@ -1,8 +1,9 @@
-use super::{SimError, Workload, simulate};
+use super::{SimError, Workload, play, simulate};
 use crate::executor::Wait;
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
+use crate::recording::Recording;
 use crate::trace::{Broken, Trace};
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Seconds, Slots,
@@ -192,6 +193,37 @@ fn picks_are_distinct_and_follow_the_chances() {
     }
     assert_eq!(picked.len(), 40);
     assert!(picked.values().all(|picks| picks.len() == 3));
+}
+
+#[test]
+fn recorded_picks_are_played_back() {
+    let model = model(4, 2);
+    let text =
+        "answer 1\npass 1 1\n0 3 1\n0 1 1\n1 0 1\n1 2 1\npass 1 2\n0 0 1\n0 2 1\n1 1 1\n1 3 1\n";
+    let recording = Recording::parse(text, &model).unwrap();
+    let run = |tokens| {
+        let workload = workload(tokens, 1);
+        play(&machine(1), &model, &reads(1), &workload, &recording)
+    };
+    let trace = run(2).unwrap();
+    let told = |run: &crate::trace::RunMark| (run.cycle.0, run.layer.0, run.expert.index.0);
+    let ran: Vec<_> = trace.runs.iter().map(told).collect();
+    let expected = [
+        (0, 0, 3),
+        (0, 0, 1),
+        (0, 1, 0),
+        (0, 1, 2),
+        (1, 0, 0),
+        (1, 0, 2),
+        (1, 1, 1),
+        (1, 1, 3),
+    ];
+    assert_eq!(ran, expected);
+    let short = SimError::Recorded {
+        got: Tokens(2),
+        want: Tokens(3),
+    };
+    assert_eq!(run(3), Err(short));
 }
 
 #[test]

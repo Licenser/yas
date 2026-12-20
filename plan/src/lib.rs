@@ -5,6 +5,7 @@
 //!   function; it is not designed yet, and [`example`] only builds example plans.
 //! - [`executor`]: the one executor. Events go in, actions to start come out; it does no I/O.
 //! - [`sim`]: feeds the executor events from a modelled machine and records a [`trace`].
+//! - [`recording`]: picks recorded from a model that ran, to play back in the simulator.
 //! - [`page`]: the HTML page that shows a trace.
 //!
 //! Not modelled yet: prefill, drafting and conversation caches.
@@ -21,6 +22,7 @@ pub mod machine;
 pub mod model;
 pub mod page;
 pub mod plan;
+pub mod recording;
 pub mod sim;
 pub mod trace;
 pub mod units;
