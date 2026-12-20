@@ -171,6 +171,16 @@ usdt:*:yas:read_in_start {
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
+// The experts' layers are counted by their rows, and -1 stands for no expert in particular.
+usdt:*:yas:move_wait_start {
+    $t = nsecs;
+    $row = (int64)arg0;
+    $expert = (int64)arg1;
+    printf("{\"ph\":\"B\",\"name\":\"wait for moves\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"row\":%lld,\"expert\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, $row, $expert);
+}
+
+usdt:*:yas:move_wait_done,
 usdt:*:yas:answer_done,
 usdt:*:yas:forward_done,
 usdt:*:yas:ngrams_done,

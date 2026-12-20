@@ -8,7 +8,7 @@ pub(crate) mod scale;
 mod tests;
 
 use crate::experts::places::Places;
-use crate::experts::{ExpertId, Lanes, PickedIn, PlaceId};
+use crate::experts::{ExpertId, Lanes, PickedIn, PlaceId, Planning};
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::openai::FinishReason;
@@ -530,6 +530,8 @@ pub struct Stats {
     disk_reads: Vec<ReadSpeed>,
     /// How fast experts went between places and ran in each, as of the last telling.
     lanes: Option<Lanes>,
+    /// The plan that the steps of the last answer went by, if they did.
+    plan: Option<Planning>,
     /// The telling of the experts the board holds, which the page asks for when it is a new one.
     #[serde(rename = "experts_version")]
     told: Telling,
@@ -587,6 +589,8 @@ pub(crate) enum Wanted {
     Experts,
     /// How fast experts go between places and run in each.
     Lanes,
+    /// The plan that steps go by.
+    Plan,
 }
 
 /// What a board counts.
@@ -608,6 +612,7 @@ struct State {
     placement: Told<Option<Arc<Placement>>>,
     told: Telling,
     lanes: Told<Option<Lanes>>,
+    plan: Told<Option<Planning>>,
 }
 
 /// What the engine has counted and measured since it started, shared with the API.
@@ -693,6 +698,7 @@ impl Board {
         state.gpus.changed = true;
         state.placement.changed = true;
         state.lanes.changed = true;
+        state.plan.changed = true;
     }
 
     /// What somebody looks at that an answer has changed since the board was told of it.
@@ -701,7 +707,8 @@ impl Board {
         let memory = state.gpus.wanted().then_some(Wanted::Memory);
         let experts = || state.placement.wanted().then_some(Wanted::Experts);
         let lanes = || state.lanes.wanted().then_some(Wanted::Lanes);
-        memory.or_else(experts).or_else(lanes)
+        let plan = || state.plan.wanted().then_some(Wanted::Plan);
+        memory.or_else(experts).or_else(lanes).or_else(plan)
     }
 
     /// Tells the board the GPUs' memory as it stands.
@@ -722,6 +729,11 @@ impl Board {
     /// Tells the board how fast experts went between places and ran in each, as it stands.
     pub fn lanes(&self, lanes: Lanes) {
         self.state().lanes.tell(Some(lanes));
+    }
+
+    /// Tells the board the plan that the steps of the last answer went by, if they did.
+    pub fn plan(&self, plan: Option<Planning>) {
+        self.state().plan.tell(plan);
     }
 
     /// Tells the board where the experts are and how hot, as it stands.
@@ -753,7 +765,7 @@ impl Board {
         }
     }
 
-    /// What the board holds now; somebody looks at the GPUs' memory and the lanes from now on.
+    /// What the board holds now; somebody looks at all of it but the experts from now on.
     #[must_use]
     pub fn stats(&self) -> Stats {
         // Read before the state is held, which the engine waits for at an answer's end.
@@ -761,6 +773,7 @@ impl Board {
         let mut state = self.state();
         let gpus = state.gpus.look().clone();
         let lanes = state.lanes.look().clone();
+        let plan = state.plan.look().clone();
         let (answers, tokens) = (state.answers, state.tokens);
         let ended = answers.finished.0 + answers.cut.0;
         Stats {
@@ -783,6 +796,7 @@ impl Board {
             conversations: state.conversations,
             disk_reads: state.disk_reads.clone(),
             lanes,
+            plan,
             told: state.told,
         }
     }

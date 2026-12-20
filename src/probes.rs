@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::experts::Owner;
 use crate::gpu::{Bytes, Ordinal};
 use crate::tokens::{Position, TokenCount, TokenId};
 #[cfg(feature = "probes")]
@@ -279,6 +280,21 @@ pub fn expert_back(layer: usize, back: usize, from_layer: usize, from: usize) {
 pub fn expert_moved(layer: usize, expert: usize, from: Option<Ordinal>, to: Option<Ordinal>) {
     let [from, to] = [from, to].map(|gpu| gpu.map_or(-1, |gpu| gpu.0.cast_signed()));
     probe!(yas, expert_moved, layer, expert, from, to);
+}
+
+/// A step waits for a move of `expert`, an expert of the layer of a row, and for others after it.
+#[inline(always)]
+pub fn move_wait_start(expert: Option<Owner>) {
+    let (row, expert) = expert.map_or((-1, -1), |(row, id)| {
+        (row.cast_signed(), id.0.cast_signed())
+    });
+    probe!(yas, move_wait_start, row, expert);
+}
+
+/// The moves are done.
+#[inline(always)]
+pub fn move_wait_done() {
+    probe!(yas, move_wait_done);
 }
 
 /// `tokens` tokens of a pass picked expert `expert` of layer `layer`; a pass tells all of its picks

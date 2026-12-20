@@ -28,6 +28,7 @@ use crate::experts::placement::{
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
 use crate::experts::places::moves::Returning;
+pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed};
@@ -669,6 +670,14 @@ impl<'a> Places<'a> {
     #[must_use]
     pub fn first(&self) -> Option<&'a Gpu> {
         self.state().cards.first().map(|card| card.gpu)
+    }
+
+    /// The plan that the last answer's steps went by, if they did, and what they waited for.
+    #[must_use]
+    pub fn planning(&self) -> Option<Planning> {
+        let state = self.state();
+        let cards: Vec<Ordinal> = state.cards.iter().map(|card| card.gpu.ordinal()).collect();
+        Some(state.planned.as_ref()?.told(&cards))
     }
 
     /// The CUDA ordinals of the GPUs among the places, in their order.

@@ -1276,7 +1276,9 @@ select {
   align-content: space-between;
 }
 
-.meters .card__title {
+.meters .card__title,
+.meters .chart__subtitle,
+.meters .chart__table {
   grid-column: 1 / -1;
 }
 

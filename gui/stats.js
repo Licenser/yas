@@ -12,6 +12,7 @@ const notice = document.getElementById("stats-notice");
 const tiles = document.getElementById("tiles");
 const memory = document.getElementById("memory");
 const lanes = document.getElementById("lanes");
+const plan = document.getElementById("plan");
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
 
@@ -78,6 +79,10 @@ function row(name, part, all, figure) {
 const memoryTitle = element("h2", "card__title", "Memory");
 memory.append(memoryTitle);
 const lanesTitle = element("h2", "card__title", "Lanes");
+const planTitle = element("h2", "card__title", "Plan");
+const planNote = element("span", "chart__subtitle");
+const everyStep = folded("Moves of every step");
+const once = folded("Moves that led to the plan");
 const answersTile = tile("Answers");
 const tokensTile = tile("Answer tokens");
 const keptTile = tile("Prompt tokens kept");
@@ -166,6 +171,7 @@ function draw(stats) {
   }
   memory.replaceChildren(memoryTitle, ...rows);
   measured(stats);
+  planned(stats.plan);
 }
 
 // A row for each number of tokens that `times` of a part of a step were taken with.
@@ -250,6 +256,63 @@ function measured(stats) {
   }
   lanes.hidden = !rows.length;
   lanes.replaceChildren(lanesTitle, ...rows);
+}
+
+// A table of moves that `name` unfolds.
+function folded(name) {
+  const box = element("details", "chart__table");
+  const summary = element("summary", "");
+  const grid = document.createElement("table");
+  box.append(summary, grid);
+  return { name, box, summary, grid };
+}
+
+// The part of a step that the plan calls `part`.
+function partName(part) {
+  if (part === "begin") return "the step";
+  return part === "head" || part === "sampling" ? part : `layer ${part.layer}`;
+}
+
+// Where `move` takes its expert or takes it from.
+function goes({ way, gpu }) {
+  return `${way} ${gpu === null ? "memory" : `GPU ${gpu}`}`;
+}
+
+// Draws `moves` in `table`, hidden where there are none.
+function tabulate({ name, box, summary, grid }, moves) {
+  box.hidden = !moves.length;
+  summary.textContent = `${name}: ${whole(moves.length)}`;
+  const line = (cell, texts) => {
+    const made = element("tr", "");
+    made.append(...texts.map((text) => element(cell, "", text)));
+    return made;
+  };
+  const edge = ({ item, edge: end }) => `${partName(item)}'s ${end}`;
+  const rows = moves.map((move) => {
+    const { row: layer, expert, after, by } = move;
+    const due = `${edge(by.moment)}${by.cycles ? ", next step" : ""}`;
+    return line("td", [`${layer}`, `${expert}`, goes(move), edge(after), due]);
+  });
+  grid.replaceChildren(line("th", ["Layer", "Expert", "Goes", "Not before", "Due by"]), ...rows);
+}
+
+// Draws the plan that the last answer's steps went by, and what each part of a step waited for, against
+// the longest. Hidden where they went by none.
+function planned(told) {
+  plan.hidden = !told;
+  if (!told) return;
+  const { steps, plans, waits } = told;
+  const longest = Math.max(0, ...waits.map((wait) => wait.milliseconds));
+  const rows = waits.map(({ part, steps: waited, milliseconds: ms, for: move }) => {
+    const last = move && `last for expert ${move.expert} of layer ${move.row} ${goes(move)}`;
+    const text = notes(`${fixed(ms / steps, 3)} ms a step`, `${whole(waited)} steps waited`, last);
+    return row(`Before ${partName(part)}`, ms, longest, text);
+  });
+  const count = `the last answer's ${whole(steps)} steps went by ${whole(plans)} plans`;
+  planNote.textContent = notes(count, waits.length ? "" : "no step waited for a move");
+  tabulate(everyStep, told.every_step);
+  tabulate(once, told.once);
+  plan.replaceChildren(planTitle, planNote, ...rows, everyStep.box, once.box);
 }
 
 // Draws the experts when they or the view's width are new.

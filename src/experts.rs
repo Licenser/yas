@@ -34,6 +34,7 @@ use crate::threads::crew;
 use crate::weights::Weights;
 pub use costs::Lanes;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
+pub use places::Planning;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::str::FromStr;

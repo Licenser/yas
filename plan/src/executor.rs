@@ -47,7 +47,9 @@ pub use layout::Holdings;
 
 use crate::machine::{Alike, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
-use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked};
+use crate::plan::{
+    Action, Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked,
+};
 use crate::units::{
     Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PlaceCount, Places, PoolId, Rank, Slot,
     Step,
@@ -899,6 +901,16 @@ impl Executor {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    /// What the step of `instance` makes true, while its list is there.
+    pub fn action(&self, instance: Instance) -> Option<&Action> {
+        let Instance { rank, step, .. } = instance;
+        let entries = match instance.list {
+            List::Transition => &self.transition()?.moves,
+            List::Plan => &self.plan.entries,
+        };
+        entries.get(rank.0 as usize)?.steps.get(step.0 as usize)
     }
 
     /// The moves made once, while any of them is still to be done.

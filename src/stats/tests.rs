@@ -4,7 +4,7 @@ use super::{
     Board, BytesPerSecond, ConversationCount, Conversations, GpuMemory, Heat, Measured,
     PartsPerMillion, Placement, RECENT, Speed, Stretch, Telling, UnixMillis, Wanted, field,
 };
-use crate::experts::{ExpertId, Lanes, PlaceId};
+use crate::experts::{ExpertId, Lanes, PlaceId, Planning};
 use crate::gpu::{Bytes, Ordinal};
 use crate::openai::FinishReason;
 use crate::progress::ReadSpeed;
@@ -99,6 +99,7 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
         },
         "disk_reads": [],
         "lanes": null,
+        "plan": null,
         "experts_version": 0,
     });
     assert_eq!(said(&board), expected);
@@ -223,6 +224,8 @@ fn the_board_wants_what_is_looked_at_and_has_changed() {
     board.placement(placement());
     assert_eq!(board.wanted(), Some(Wanted::Lanes));
     board.lanes(Lanes::default());
+    assert_eq!(board.wanted(), Some(Wanted::Plan));
+    board.plan(None);
     assert_eq!(board.wanted(), None);
 
     board.record(answer());
@@ -235,6 +238,8 @@ fn the_board_wants_what_is_looked_at_and_has_changed() {
     board.gpus(Vec::new());
     assert_eq!(board.wanted(), Some(Wanted::Lanes));
     board.lanes(Lanes::default());
+    assert_eq!(board.wanted(), Some(Wanted::Plan));
+    board.plan(None);
 
     let (_, _) = (board.stats(), board.experts(None));
     assert_eq!(board.wanted(), None, "nothing has changed");
@@ -315,6 +320,18 @@ fn the_lanes_are_what_was_told_last() {
         "experts": [],
     });
     assert_eq!(said(&board)["lanes"], expected);
+}
+
+/// The plan is what the board was told last, none where the last answer's steps went by none.
+#[test]
+fn the_plan_is_what_was_told_last() {
+    let board = Board::new();
+    assert_eq!(said(&board)["plan"], Value::Null);
+    board.plan(Some(Planning::default()));
+    let expected = json!({"steps": 0, "plans": 0, "every_step": [], "once": [], "waits": []});
+    assert_eq!(said(&board)["plan"], expected);
+    board.plan(None);
+    assert_eq!(said(&board)["plan"], Value::Null);
 }
 
 /// A memory figure is read from its line of a `/proc` file, in bytes; a file without the line,

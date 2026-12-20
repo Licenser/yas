@@ -503,6 +503,7 @@ fn an_item_waits_for_the_steps_due_by_its_start() {
     let out = reach(&mut executor, 0, start(2));
     assert_eq!((started(&out), expired(&out)), (None, 1));
     assert_eq!(executor.missing().unwrap().instance, running);
+    assert_eq!(executor.action(running), Some(&copy));
     // It starts once the copy is done, and the copy isn't counted again.
     let out = feed(&mut executor, Input::Copied(running));
     let layer = Item::Layer(Layer(2));

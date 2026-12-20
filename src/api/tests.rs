@@ -657,6 +657,7 @@ async fn a_look_wakes_an_engine_only_for_what_it_has_not_told() {
                 engine.board().gpus(Vec::new());
                 engine.board().placement(placement());
                 engine.board().lanes(Lanes::default());
+                engine.board().plan(None);
             }
             assert!(jobs.waiting().unwrap().is_none());
             let (status, _) = call(router(Some(loaded(engine)), None), look).await;

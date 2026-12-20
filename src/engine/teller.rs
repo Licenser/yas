@@ -8,7 +8,7 @@ use crate::stats::{Board, GpuMemory, Placement, Wanted};
 use std::sync::Arc;
 
 /// What tells the board of the GPUs' memory and the conversations', of where the experts are and
-/// of how fast they go between places, while somebody looks.
+/// of how fast they go between places and by which plan, while somebody looks.
 pub struct Teller<'g> {
     pub(super) board: Arc<Board>,
     gpus: &'g [Gpu],
@@ -38,6 +38,7 @@ impl Work<Desk<'_, '_, '_, '_>> for Teller<'_> {
                 self.board.gpus(told.filter_map(Result::ok).collect());
             }
             Some(Wanted::Lanes) => self.board.lanes(desk.model.places().lanes()),
+            Some(Wanted::Plan) => self.board.plan(desk.model.places().planning()),
             Some(Wanted::Experts) => match self.places.take() {
                 None => self.places = Some(desk.model.places().places()),
                 Some(places) => {

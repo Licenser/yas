@@ -2,6 +2,7 @@
 //! the places make the moves.
 
 mod beside;
+pub(super) mod shown;
 #[cfg(test)]
 mod tests;
 
@@ -13,21 +14,24 @@ use crate::experts::card::{Copied, Place};
 use crate::experts::costs::told::sized;
 use crate::experts::routed::Home;
 use crate::experts::{Expert, ExpertId, Owner};
-use crate::gpu::{Bytes, GpuError};
+use crate::gpu::{Bytes, GpuError, Ordinal};
+use crate::probes;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
+use shown::{Log, Planning};
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
 use std::{io, mem, thread};
 use yas_plan::executor::{
     Copying, Dropping, Executor, ExecutorError, Input, Instance, Output, Updating,
 };
 use yas_plan::live::{DISK, HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
-use yas_plan::plan::{Item, Plan, Transition};
+use yas_plan::plan::{Action, Item, Plan, Transition};
 use yas_plan::units::{self, Experts, PoolId};
 
 /// Places that hold no expert.
@@ -83,6 +87,7 @@ pub(super) struct Planned<'a> {
     landed: Vec<Landed<'a>>,
     planner: Beside,
     out: Vec<Output>,
+    log: Log,
     /// Whether copies in use changed besides the plan, so that the cards' tables may be out of date.
     changed: bool,
 }
@@ -262,6 +267,7 @@ impl<'a> State<'a> {
             landed: Vec::new(),
             planner: Beside::start(model, twice)?,
             out: Vec::new(),
+            log: Log::default(),
             changed: true,
         })
     }
@@ -334,9 +340,13 @@ impl<'a> Planned<'a> {
         }
         if let Some((transition, plan)) = self.planner.answer() {
             let mut out = mem::take(&mut self.out);
-            let moves = transition.moves.len();
+            let once = transition.clone();
             match self.executor.swap(transition, plan, &mut out) {
-                Ok(()) => tracing::debug!("a plan moves {moves} experts"),
+                Ok(()) => {
+                    tracing::debug!("a plan moves {} experts", once.moves.len());
+                    self.log.plans.0 += 1;
+                    self.log.once = once;
+                }
                 Err(err) => tracing::error!("a plan is not taken: {err}"),
             }
             self.out = out;
@@ -345,6 +355,7 @@ impl<'a> Planned<'a> {
         if let Some(cycle) = self.executor.awaits() {
             self.tell(state, Input::Token(cycle))?;
         }
+        self.log.steps.0 += 1;
         self.go_to(state, Item::Begin)
     }
 
@@ -455,21 +466,45 @@ impl<'a> Planned<'a> {
     /// Goes on to `item` of the step, the ones before it done, and waits for the moves due by its start.
     fn go_to(&mut self, state: &mut State<'a>, item: Item) -> Result<(), GpuError> {
         state.ran();
+        let mut wait = None;
         loop {
             match self.executor.computing() {
-                Some(computing) if computing.item == item => return Ok(()),
+                Some(computing) if computing.item == item => break,
                 Some(done) => self.tell(state, Input::Computed(done))?,
                 None => {
                     assert!(
                         !(self.coming.is_empty() && self.late.is_empty()),
                         "{item:?} waits for a move that never comes"
                     );
+                    if wait.is_none() {
+                        let missing = self.missing();
+                        let expert = missing.map(|(expert, _)| self.owner(expert));
+                        probes::move_wait_start(expert);
+                        wait = Some((Instant::now(), missing));
+                    }
                     if !self.poll(state)? {
                         thread::yield_now();
                     }
                 }
             }
         }
+        if let Some((since, missing)) = wait {
+            probes::move_wait_done();
+            self.log.waited(item, since.elapsed(), missing);
+        }
+        Ok(())
+    }
+
+    /// The first move that the step waits for.
+    fn missing(&self) -> Option<(units::ExpertId, Action)> {
+        let missing = self.executor.missing()?;
+        let action = self.executor.action(missing.instance)?;
+        Some((missing.expert, *action))
+    }
+
+    /// What the page shows of the plan and of the steps so far, with the experts on `cards`.
+    pub(super) fn told(&self, cards: &[Ordinal]) -> Planning {
+        self.log.told(self.executor.plan(), &self.rows, cards)
     }
 
     /// Takes in the copies and reads that are there by now; gives whether one was.
