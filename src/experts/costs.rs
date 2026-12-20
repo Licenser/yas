@@ -8,15 +8,15 @@ use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
-use crate::stats::{BytesPerSecond, ExpertCount};
-use crate::timings::{Timings, count};
+use crate::stats::{ExpertCount, Speed};
+use crate::timings::{self, Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The latest times of work alike, in seconds for each byte gone over.
-pub(super) type Rate = Timings<3, 15>;
+pub(super) type Rate = timings::Rate<3, 15>;
 
 /// What running experts took of late by the bytes gone over, for each doubling of them, as little
 /// work is mostly what any takes to start.
@@ -94,7 +94,7 @@ impl Prices {
         let sized = |(&size, price): (&u32, &Price)| {
             Some(Sized {
                 bytes: Bytes(1 << size),
-                speed: BytesPerSecond::of(price.typical?)?,
+                speed: price.latest.speed()?,
             })
         };
         self.sizes.iter().filter_map(sized).collect()
@@ -126,7 +126,7 @@ impl AtOnce {
         let read = |(&size, rate): (&u32, &Rate)| {
             Some(ReadAtOnce {
                 experts: ExpertCount(1 << size),
-                speed: BytesPerSecond::of(rate.typical()?)?,
+                speed: rate.speed()?,
             })
         };
         self.0.iter().filter_map(read).collect()
@@ -526,16 +526,16 @@ impl Split {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Sized {
     bytes: Bytes,
-    #[serde(rename = "bytes_per_second")]
-    speed: BytesPerSecond,
+    #[serde(flatten)]
+    speed: Speed,
 }
 
 /// How fast reads from disk went of late that brought `experts` up to twice as many experts at once.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ReadAtOnce {
     experts: ExpertCount,
-    #[serde(rename = "bytes_per_second")]
-    speed: BytesPerSecond,
+    #[serde(flatten)]
+    speed: Speed,
 }
 
 /// What a card was timed at of late.
@@ -543,10 +543,9 @@ pub struct ReadAtOnce {
 pub struct CardLanes {
     /// The number CUDA gives the card.
     ordinal: Ordinal,
-    /// Copies of experts from host memory to the card, once timed.
-    #[serde(rename = "from_host_bytes_per_second")]
-    latest: Option<BytesPerSecond>,
-    /// The same by the bytes copied together, and copies of experts back to host memory.
+    /// The speed of the copies a pass waits for, which the split between them and the host goes by.
+    link: Option<Speed>,
+    /// Copies of experts from host memory by the bytes copied together, and back to it.
     from_host: Vec<Sized>,
     to_host: Vec<Sized>,
     /// Its runs of the experts it holds in passes of many tokens, by the bytes they went over.
@@ -558,7 +557,7 @@ impl CardLanes {
     pub(super) fn of(ordinal: Ordinal, link: &Link, runs: &Prices) -> Self {
         Self {
             ordinal,
-            latest: link.rate.typical().and_then(BytesPerSecond::of),
+            link: link.rate.speed(),
             from_host: link.up.prices.speeds(),
             to_host: link.down.prices.speeds(),
             runs: runs.speeds(),
@@ -570,8 +569,7 @@ impl CardLanes {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct HostLanes {
     /// Reads of an expert from disk into memory that a layer waited for alone, once timed.
-    #[serde(rename = "from_disk_bytes_per_second")]
-    pub(super) one_from_disk: Option<BytesPerSecond>,
+    pub(super) one_from_disk: Option<Speed>,
     /// Reads of experts from disk that a layer waited for, by how many came at once.
     pub(super) from_disk: Vec<ReadAtOnce>,
     /// Its runs of experts in passes of many tokens, and in steps, by the bytes they went over.

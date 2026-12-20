@@ -2,7 +2,7 @@ use super::fixture::placement;
 use super::scale::NAMES;
 use super::{
     Board, BytesPerSecond, ConversationCount, Conversations, GpuMemory, Heat, Measured,
-    PartsPerMillion, Placement, RECENT, Stretch, Telling, UnixMillis, Wanted, field,
+    PartsPerMillion, Placement, RECENT, Speed, Stretch, Telling, UnixMillis, Wanted, field,
 };
 use crate::experts::{ExpertId, Lanes, PlaceId};
 use crate::gpu::{Bytes, Ordinal};
@@ -13,7 +13,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A stretch of `tokens` tokens over `millis` milliseconds.
 fn stretch(tokens: u32, millis: u32) -> Stretch {
@@ -245,20 +245,30 @@ fn the_conversations_memory_is_what_was_told_last() {
     assert_eq!(said(&board)["conversations"], expected);
 }
 
-/// The speeds of the load's reads are what the board was told, by the number of readers.
+/// The speeds of the load's reads are what the board was told, by the number of readers, each with its
+/// age at the time of asking.
 #[test]
 fn the_loads_reads_are_what_was_told() {
     let board = Board::new();
-    let read = |readers, bytes| ReadSpeed {
+    let read = |readers, bytes, age| ReadSpeed {
         readers,
-        speed: BytesPerSecond(bytes),
+        speed: Speed {
+            bytes_per_second: BytesPerSecond(bytes),
+            timed: (Instant::now().checked_sub(Duration::from_secs(age))).unwrap(),
+        },
     };
-    board.disk_reads(vec![read(1, 2e9), read(8, 6e9)]);
-    let expected = json!([
-        {"readers": 1, "bytes_per_second": 2e9},
-        {"readers": 8, "bytes_per_second": 6e9},
-    ]);
-    assert_eq!(said(&board)["disk_reads"], expected);
+    board.disk_reads(vec![read(1, 2e9, 0), read(8, 6e9, 90)]);
+    let said = said(&board);
+    let reads = said["disk_reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 2);
+    for (read, (readers, bytes, age)) in reads.iter().zip([(1, 2e9, 0.0), (8, 6e9, 90.0)]) {
+        assert_eq!(
+            (&read["readers"], &read["bytes_per_second"]),
+            (&json!(readers), &json!(bytes))
+        );
+        let told = read["age_seconds"].as_f64().unwrap();
+        assert!((age..age + 5.0).contains(&told), "{told} for {age}");
+    }
 }
 
 /// The lanes are what the board was told last, none before it was told.
@@ -269,7 +279,7 @@ fn the_lanes_are_what_was_told_last() {
     board.lanes(Lanes::default());
     let expected = json!({
         "cards": [],
-        "host": {"from_disk_bytes_per_second": null, "from_disk": [], "passes": [], "steps": []},
+        "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
     });
     assert_eq!(said(&board)["lanes"], expected);
 }

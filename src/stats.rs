@@ -15,7 +15,7 @@ use crate::openai::FinishReason;
 use crate::progress::ReadSpeed;
 use crate::tokens::TokenCount;
 use scale::Step;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -50,6 +50,32 @@ impl BytesPerSecond {
     pub fn of(seconds: f64) -> Option<Self> {
         (seconds > 0.0).then(|| Self(seconds.recip()))
     }
+}
+
+/// How fast work went of late, and when it was last timed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Speed {
+    pub bytes_per_second: BytesPerSecond,
+    /// Told as the seconds gone by since.
+    #[serde(rename = "age_seconds", serialize_with = "age")]
+    pub timed: Instant,
+}
+
+impl Speed {
+    /// That of work that takes `seconds` a byte, last `timed` then, where it takes any time.
+    #[must_use]
+    pub fn of(seconds: f64, timed: Instant) -> Option<Self> {
+        let bytes_per_second = BytesPerSecond::of(seconds)?;
+        Some(Self {
+            bytes_per_second,
+            timed,
+        })
+    }
+}
+
+/// Writes the seconds gone by since `timed`.
+fn age<S: Serializer>(timed: &Instant, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(timed.elapsed().as_secs_f64())
 }
 
 /// The time a token takes, in milliseconds.

@@ -301,7 +301,7 @@ fn each_number_of_readers_tried_tells_how_fast_it_read() {
     for ReadSpeed { readers, speed } in speeds {
         let wanted = count(readers) * 1e9;
         assert!(
-            (speed.0 / wanted - 1.0).abs() < 1e-6,
+            (speed.bytes_per_second.0 / wanted - 1.0).abs() < 1e-6,
             "{readers}: {speed:?}"
         );
     }

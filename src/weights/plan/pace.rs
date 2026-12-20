@@ -5,8 +5,7 @@ mod tests;
 
 use super::cursor::Sizes;
 use crate::progress::ReadSpeed;
-use crate::stats::BytesPerSecond;
-use crate::timings::{Line, SPENT, Timings, count};
+use crate::timings::{Line, Rate, SPENT, count};
 use std::collections::BTreeMap;
 
 /// The share of its time that a read may lose to its start, while others go on.
@@ -40,7 +39,7 @@ pub struct Pace {
     reads: Vec<Took>,
     readers: usize,
     /// Seconds a byte took, by how many were read at once.
-    speeds: BTreeMap<usize, Timings<1, 5>>,
+    speeds: BTreeMap<usize, Rate<1, 5>>,
     round: Round,
     /// Rounds since a number of readers other than the quickest was tried.
     settled: usize,
@@ -99,8 +98,8 @@ impl Pace {
     /// How fast each number of readers tried at the reads' latest length read, the fewest first.
     #[must_use]
     pub fn speeds(&self) -> Vec<ReadSpeed> {
-        let speed = |(&readers, times): (&usize, &Timings<1, 5>)| {
-            let speed = BytesPerSecond::of(times.typical()?)?;
+        let speed = |(&readers, rate): (&usize, &Rate<1, 5>)| {
+            let speed = rate.speed()?;
             Some(ReadSpeed { readers, speed })
         };
         self.speeds.iter().filter_map(speed).collect()
@@ -182,7 +181,7 @@ impl Pace {
             .into_iter()
             .filter(fits)
             .find(|beside| {
-                let speed = self.speeds.get(beside).and_then(Timings::typical);
+                let speed = self.speeds.get(beside).and_then(Rate::typical);
                 speed.is_none_or(|speed| {
                     let behind = (speed / quickest - 1.0).max(GAIN);
                     count(self.settled) * SPENT >= behind
@@ -213,7 +212,7 @@ impl Pace {
 
     /// The least that a byte took with any number of readers.
     fn least(&self) -> Option<f64> {
-        (self.speeds.values().filter_map(Timings::typical)).min_by(f64::total_cmp)
+        (self.speeds.values().filter_map(Rate::typical)).min_by(f64::total_cmp)
     }
 }
 

@@ -1126,7 +1126,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
     let lanes = |places: &Places| serde_json::to_value(places.lanes()).unwrap();
     let untimed = json!({
         "cards": [],
-        "host": {"from_disk_bytes_per_second": null, "from_disk": [], "passes": [], "steps": []},
+        "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
     });
     assert_eq!(lanes(&places), untimed);
     {
@@ -1143,7 +1143,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
     let told = lanes(&places);
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
     assert!(
-        near(&told["host"]["from_disk_bytes_per_second"], 1e9),
+        near(&told["host"]["one_from_disk"]["bytes_per_second"], 1e9),
         "{told}"
     );
     let at_once = &told["host"]["from_disk"][0];

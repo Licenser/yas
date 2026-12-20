@@ -34,7 +34,6 @@ use crate::gpu::{
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
-use crate::stats::BytesPerSecond;
 use crate::threads::{Awake, crew};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
@@ -664,11 +663,10 @@ impl<'a> Places<'a> {
         let state = self.state();
         let card = |card: &Card| CardLanes::of(card.gpu.ordinal(), &card.link, &card.runs.prices);
         let disk = state.disk.as_ref();
-        let one = disk.and_then(|disk| disk.one.typical());
         Lanes {
             cards: state.cards.iter().map(card).collect(),
             host: HostLanes {
-                one_from_disk: one.and_then(BytesPerSecond::of),
+                one_from_disk: disk.and_then(|disk| disk.one.speed()),
                 from_disk: disk.map_or_else(Vec::new, |disk| disk.at_once.speeds()),
                 passes: state.host.speeds(),
                 steps: state.steps.speeds(),

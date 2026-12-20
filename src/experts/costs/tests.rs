@@ -265,7 +265,7 @@ fn a_card_tells_its_link_and_its_runs() {
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
     assert_eq!(told["ordinal"], 2);
-    assert!(near(&told["from_host_bytes_per_second"], 1e9), "{told}");
+    assert!(near(&told["link"]["bytes_per_second"], 1e9), "{told}");
     assert_eq!(told["runs"][0]["bytes"], json!(1_u64 << 40));
     assert!(near(&told["runs"][0]["bytes_per_second"], 1e10), "{told}");
     assert!(
@@ -276,7 +276,7 @@ fn a_card_tells_its_link_and_its_runs() {
     let untimed = CardLanes::of(Ordinal(0), &Link::default(), &Prices::default());
     let expected = json!({
         "ordinal": 0,
-        "from_host_bytes_per_second": null,
+        "link": null,
         "from_host": [],
         "to_host": [],
         "runs": [],

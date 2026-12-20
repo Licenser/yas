@@ -169,35 +169,34 @@ function draw(stats) {
 }
 
 // Draws how fast yas has measured the ways experts go and the places that run them, each against
-// the fastest; runs at the largest size of work timed. Hidden while nothing is measured.
+// the fastest, and how old each speed is; runs at the largest size of work timed. Hidden while
+// nothing is measured.
 function measured(stats) {
   const told = [];
   for (const read of stats.disk_reads) {
-    told.push([`Disk · ${whole(read.readers)} at once, at the load`, read.bytes_per_second]);
+    told.push([`Disk · ${whole(read.readers)} at once, at the load`, read]);
   }
   const { cards = [], host = {} } = stats.lanes ?? {};
-  const largest = (runs) => runs?.at(-1)?.bytes_per_second;
-  for (const { experts, bytes_per_second: read } of host.from_disk ?? []) {
+  for (const read of host.from_disk ?? []) {
+    const { experts } = read;
     const many = experts === 1 ? "an expert" : `${whole(experts)} experts and up at once`;
     told.push([`Host · reads ${many} from disk`, read]);
   }
-  for (const card of cards) {
-    const { ordinal, from_host: up = [], to_host: down = [] } = card;
+  for (const { ordinal, from_host: up = [], to_host: down = [], runs = [] } of cards) {
     for (const copied of up) {
-      const name = `GPU ${ordinal} · copies from host, ${size(copied.bytes)} and up`;
-      told.push([name, copied.bytes_per_second]);
+      told.push([`GPU ${ordinal} · copies from host, ${size(copied.bytes)} and up`, copied]);
     }
     for (const copied of down) {
-      const name = `GPU ${ordinal} · copies to host, ${size(copied.bytes)} and up`;
-      told.push([name, copied.bytes_per_second]);
+      told.push([`GPU ${ordinal} · copies to host, ${size(copied.bytes)} and up`, copied]);
     }
-    told.push([`GPU ${card.ordinal} · runs experts`, largest(card.runs)]);
+    told.push([`GPU ${ordinal} · runs experts`, runs.at(-1)]);
   }
-  told.push(["Host · runs experts in passes", largest(host.passes)]);
-  told.push(["Host · runs experts in steps", largest(host.steps)]);
-  const known = told.filter(([, bytes]) => bytes);
-  const fastest = Math.max(0, ...known.map(([, bytes]) => bytes));
-  const rows = known.map(([name, bytes]) => row(name, bytes, fastest, speed(bytes)));
+  told.push(["Host · runs experts in passes", host.passes?.at(-1)]);
+  told.push(["Host · runs experts in steps", host.steps?.at(-1)]);
+  const known = told.filter(([, timed]) => timed);
+  const fastest = Math.max(0, ...known.map(([, timed]) => timed.bytes_per_second));
+  const rows = known.map(([name, { bytes_per_second: bytes, age_seconds: age }]) =>
+    row(name, bytes, fastest, `${speed(bytes)} · ${span(age)} ago`));
   lanes.hidden = !rows.length;
   lanes.replaceChildren(lanesTitle, ...rows);
 }

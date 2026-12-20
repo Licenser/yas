@@ -1,6 +1,23 @@
-use super::{Line, Timings};
+use super::{Line, Rate, Timings};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::time::{Duration, Instant};
+
+/// A speed is as old as the last time that went into it, so that one no work renews grows old.
+#[test]
+fn a_speed_is_as_old_as_its_last_time() {
+    let mut rate = Rate::<1, 5>::default();
+    assert!(rate.speed().is_none());
+    rate.push(1e-9);
+    let before = Instant::now().checked_sub(Duration::from_secs(60));
+    rate.last = before;
+    let old = rate.speed().unwrap();
+    assert_eq!(Some(old.timed), before);
+    rate.push(1e-9);
+    let renewed = rate.speed().unwrap();
+    assert_eq!(renewed.bytes_per_second, old.bytes_per_second);
+    assert!(renewed.timed > old.timed);
+}
 
 proptest! {
     /// A minority of slow times among the latest leaves what is typical within the usual ones.

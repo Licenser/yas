@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod tests;
 
+use crate::stats::Speed;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 /// The share of the time that may be lost to one kind of measuring.
 pub const SPENT: f64 = 0.01;
@@ -43,6 +45,39 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
     #[must_use]
     pub fn least(&self) -> Option<f64> {
         self.0.iter().copied().min_by(f64::total_cmp)
+    }
+}
+
+/// The latest times of work alike, in seconds for each byte gone over, and when the last was taken.
+#[derive(Clone, Debug, Default)]
+pub struct Rate<const ENOUGH: usize, const HELD: usize> {
+    times: Timings<ENOUGH, HELD>,
+    last: Option<Instant>,
+}
+
+impl<const ENOUGH: usize, const HELD: usize> Rate<ENOUGH, HELD> {
+    /// Adds the latest time.
+    pub fn push(&mut self, seconds: f64) {
+        self.times.push(seconds);
+        self.last = Some(Instant::now());
+    }
+
+    /// Their median, once there are enough.
+    #[must_use]
+    pub fn typical(&self) -> Option<f64> {
+        self.times.typical()
+    }
+
+    /// How fast such work goes, as old as its last time.
+    #[must_use]
+    pub fn speed(&self) -> Option<Speed> {
+        Speed::of(self.typical()?, self.last?)
+    }
+
+    /// How many times are kept.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.times.held()
     }
 }
 

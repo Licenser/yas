@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::gpu::Bytes;
-use crate::stats::BytesPerSecond;
+use crate::stats::Speed;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -67,8 +67,8 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ReadSpeed {
     pub readers: usize,
-    #[serde(rename = "bytes_per_second")]
-    pub speed: BytesPerSecond,
+    #[serde(flatten)]
+    pub speed: Speed,
 }
 
 /// A load's progress, which the loading thread updates as it goes.
