@@ -4,6 +4,7 @@
 #include "../matrix.cuh"
 #include "../spread.cuh"
 #include "../spread_halves.cuh"
+#include "../spread_picked.cuh"
 
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)

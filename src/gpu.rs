@@ -1095,6 +1095,11 @@ impl MatrixTable {
         self.rows.unsigned_abs() as usize
     }
 
+    /// Columns of each matrix.
+    fn cols(&self) -> usize {
+        self.cols.unsigned_abs() as usize
+    }
+
     /// Bytes of each matrix.
     pub(crate) fn matrix_bytes(&self) -> usize {
         self.bytes
@@ -1372,11 +1377,13 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 two,
                 eight,
                 whole,
+                picked,
                 tables,
             } => Few::Rows {
                 two: sharing(two, spread)?,
                 eight: sharing(eight, spread)?,
                 whole: sharing(whole, spread)?,
+                picked: sharing(picked, spread)?,
                 tables,
             },
             Few::Row(row) => Few::Row(sharing(row, spread)?),
@@ -2144,6 +2151,11 @@ impl Gpu {
             "an int8 row for each pick"
         );
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
+        if stride == int8_row_bytes(cols)
+            && let Some(spreading) = self.spreading_picked(table, count / per_row, count)
+        {
+            return self.spread_picked(&spreading, table, picks, rounded, runs, out);
+        }
         let kernels = (self.int8_for(table.kind, cols)).expect("checked by the table");
         // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
         let packed = !(cols / 64).is_multiple_of(single_lanes(cols));

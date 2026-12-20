@@ -499,6 +499,9 @@ pub(crate) enum Few<K = Entry> {
         eight: K,
         /// Eight, for the floats of [`Grouped::Whole`] or else of [`Int8`]'s tiles.
         whole: K,
+        /// Four, of the matrices that tokens pick from a table on the GPU, for the floats of the
+        /// single-token kernels.
+        picked: K,
         /// Bytes of shared memory a block's tables take, the `TABLES` of the kernels' decoder.
         tables: usize,
     },
@@ -521,6 +524,7 @@ macro_rules! few_bit {
                     two: $matrix::[<INT8_SPREAD_ $kind _2>],
                     eight: $matrix::[<INT8_SPREAD_ $kind _8>],
                     whole: $matrix::[<INT8_SPREAD_ $sums _ $kind>],
+                    picked: $matrix::[<INT8_SPREAD_PICKED_ $kind>],
                     tables: crate::backend::[<$kind _TABLES>],
                 }
             )

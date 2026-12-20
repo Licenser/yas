@@ -764,9 +764,14 @@ __device__ __forceinline__ void spread_tokens(const SpreadRows& to, const Spread
     Rows::template run<TOKENS>(to, shape, x, ahead);
 }
 
+// Names the rows of tokens in the order they lie.
+struct InOrder {
+    __device__ __forceinline__ uint32_t operator[](uint32_t row) const { return row; }
+};
+
 // Fills the block's shared memory with the tables of `Decoder` and the `count` rows of `x` that `rows` names.
-template <typename Decoder, typename Tokens>
-__device__ __forceinline__ void spread_stage(const uint32_t* rows, uint32_t count, const uint8_t* x, uint32_t cols,
+template <typename Decoder, typename Tokens, typename Rows>
+__device__ __forceinline__ void spread_stage(Rows rows, uint32_t count, const uint8_t* x, uint32_t cols,
                                              uint32_t staged_bytes) {
     constexpr uint32_t WORDS = Decoder::WORDS, EACH = (WORDS + SPREAD_THREADS - 1) / SPREAD_THREADS;
     constexpr uint32_t AT_ONCE = 4, NONE = 0xFFFFFFFF;

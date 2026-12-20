@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use super::{Gpu, GpuError, GpuMatrix, MatrixTable, TokenPicks, int8_row_bytes, packed_lanes};
 use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
@@ -38,6 +38,17 @@ const STAGED_ALIGN: usize = 64;
 
 /// Bytes of shared memory a block takes past its tables and staged rows.
 const POSITIVE: usize = size_of::<u32>();
+
+/// Most picks of a run that the picked kernels take, the kernels' `PICKED_MOST`.
+const PICKED: usize = 128;
+
+/// Lanes that a row takes in the picked kernels, and rows a warp, the kernels' `PICKED_LANES`.
+const PICKED_LANES: usize = 8;
+const PICKED_ROWS: usize = LANES / PICKED_LANES;
+
+/// Bytes of shared memory a block of the picked kernels takes past its tables and staged rows, the
+/// size of the kernels' `PickedRun`.
+const PICKED_RUN: usize = 2720;
 
 /// Columns the kernels take a whole number of.
 const COLUMNS: usize = 256;
@@ -84,6 +95,13 @@ struct Spreading<'a> {
     most_tokens: usize,
     /// Whether a single token's products come sooner so too.
     single: bool,
+}
+
+/// What multiplies the matrices that tokens pick from a table on the GPU.
+pub(super) struct SpreadingPicked<'a> {
+    kernel: &'a Kernel,
+    /// Bytes of shared memory a block takes.
+    shared: usize,
 }
 
 impl Levels<Kernel> {
@@ -383,6 +401,73 @@ impl Gpu {
             drop(read);
         }
         Ok(())
+    }
+
+    /// What spreads the matrices of `table` that `count` picks name, whose tokens are `staged` int8
+    /// rows; none where the GPU has no kernel for their type and shape.
+    pub(super) fn spreading_picked(
+        &self,
+        table: &MatrixTable,
+        staged: usize,
+        count: usize,
+    ) -> Option<SpreadingPicked<'_>> {
+        let Few::Rows { picked, tables, .. } = &self.levels_of(table.kind)?.few else {
+            return None;
+        };
+        let cols = table.cols();
+        let shared = tables + staged * Sums::Single.staged_bytes(cols) + PICKED_RUN;
+        (packed_lanes(cols) == PICKED_LANES
+            && table.rows().is_multiple_of(PICKED_ROWS)
+            && count <= PICKED
+            && shared <= self.spread_shared)
+            .then_some(SpreadingPicked {
+                kernel: picked,
+                shared,
+            })
+    }
+
+    /// Multiplies the matrices of `table` that `picks` name as [`Gpu::picked_int8_products`] does, the
+    /// rows of `rounded` one after another.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn spread_picked(
+        &self,
+        &SpreadingPicked { kernel, shared }: &SpreadingPicked,
+        table: &MatrixTable,
+        picks: TokenPicks,
+        rounded: &Slice<u8>,
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let config = LaunchConfig {
+            grid_dim: (self.multiprocessors, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
+        };
+        let count = picks.ids.len();
+        let [per_row, count_arg, span, runs_arg] =
+            [picks.per_row, count, table.addresses.len() / runs, runs]
+                .map(|n| i32::try_from(n).expect("fits in i32"));
+        let mut launch = self.launcher(&kernel.function);
+        launch
+            .arg(&*table.on_gpu)
+            .arg(picks.ids)
+            .arg(rounded)
+            .arg(out)
+            .arg(&table.rows)
+            .arg(&table.cols)
+            .arg(&per_row)
+            .arg(&count_arg)
+            .arg(&span)
+            .arg(&runs_arg);
+        self.timed(kernel.name, runs * count * table.bytes, || {
+            // SAFETY: the blocks read the matrices the picks name in each run, held by the table, and
+            // the picks' rows of `rounded`, and write each pick's `rows` floats of `out` once.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// Runs `launch` of matrices of the shape of `like` with `shared` bytes of shared memory a
