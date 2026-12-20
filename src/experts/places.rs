@@ -1081,7 +1081,7 @@ impl<'a> State<'a> {
             }
             each.push(ids);
         }
-        let mut copies = Vec::new();
+        let (mut copies, mut timed) = (Vec::new(), None);
         for (memory, ids) in streaming.memories(lent, filled).zip(each) {
             let from: Vec<(&Routed, Vec<ExpertId>)> = (ids.iter())
                 .map(|(&row, ids)| {
@@ -1089,7 +1089,13 @@ impl<'a> State<'a> {
                     (&*layer.routed, ids.clone())
                 })
                 .collect();
-            let on_card = copy_layers(gpu, &from, memory)?;
+            let experts = ids
+                .iter()
+                .flat_map(|(&row, ids)| ids.iter().map(move |&id| (row, id)));
+            let bytes = Bytes(experts.map(|expert| Self::apart(layers, expert).0).sum());
+            let up = &self.cards[c].link.up;
+            let (on_card, run) = up.time(gpu, bytes, || copy_layers(gpu, &from, memory))?;
+            timed = timed.or(run);
             for (mut layer, (row, ids)) in on_card.into_iter().zip(ids) {
                 for id in ids {
                     let copy = layer.take(id).expect("a copy of each expert named");
@@ -1103,6 +1109,7 @@ impl<'a> State<'a> {
         } else if filling.borrows() || streaming.filled < all {
             streaming.filling = Some(filling);
         }
+        self.cards[c].link.up.learn(timed)?;
         for (expert, copy) in &copies {
             let before = self.card_with(*expert);
             self.cards[c].lend(*expert, copy);
@@ -1452,18 +1459,21 @@ impl<'a> State<'a> {
                 from,
                 home,
             } = trade;
-            let card = &self.cards[card];
+            let at = card;
+            let card = &self.cards[at];
             let copy = card.copies(back.0).get(back.1).expect("a copy in use");
-            let layer = self.layers[back.0].as_ref();
-            let routed = &layer.expect("a layer that joined").routed;
+            let layer = self.layers[back.0].as_ref().expect("a layer that joined");
+            let (routed, needs) = (&layer.routed, layer.needs(back.1));
             // SAFETY: no copy of `from` is on its way and the host runs it no more, as a card does;
             // the copy of `back` stays until memory holds it.
-            unsafe { routed.copy_home(card.gpu, copy, back.1, &home) }?;
+            let queue = || unsafe { routed.copy_home(card.gpu, copy, back.1, &home) };
+            let ((), timed) = card.link.down.time_after_work(card.gpu, needs, queue)?;
             self.returning.push(Returning {
                 expert: back,
                 home,
                 copied: Copied::queued(card.gpu)?,
             });
+            self.cards[at].link.down.learn(timed)?;
             probes::expert_back(back.0, back.1.0, from.0, from.1.0);
         }
         Ok(())
@@ -1510,7 +1520,11 @@ impl<'a> State<'a> {
                 self.list(expert);
                 // SAFETY: the expert's place stays its own while its copy is on its way, and the pass
                 // queues no more work that reads `old` here.
-                let copy = unsafe { slot.fill(gpu, &matrices) }?;
+                let fill = || unsafe { slot.fill(gpu, &matrices) };
+                let needs = self.needs(expert);
+                let up = &mut self.cards[c].link.up;
+                let (copy, timed) = up.time_after_work(gpu, needs, fill)?;
+                up.learn(timed)?;
                 copies.push((expert, routed.copy(gpu, id, copy)));
                 left.push(old);
                 continue;

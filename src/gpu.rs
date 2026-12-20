@@ -3509,6 +3509,15 @@ impl Gpu {
         self.stream.join(&self.copies)
     }
 
+    /// Makes the copies queued next wait for the work queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the wait.
+    pub(crate) fn copies_wait_for_work(&self) -> Result<(), GpuError> {
+        self.copies.join(&self.stream)
+    }
+
     /// A marker after the copies queued so far.
     ///
     /// # Errors

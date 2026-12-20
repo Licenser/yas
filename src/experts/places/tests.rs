@@ -1238,6 +1238,29 @@ fn the_coldest_make_way_for_copies_where_that_saves_time() {
     }
 }
 
+/// The copies of experts that change places while an answer is written are timed on their way to the
+/// card and back to memory, by the bytes of an expert.
+#[test]
+fn the_copies_of_swaps_are_timed_each_way() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1040 + seed)).collect();
+    let seat = |id| match id {
+        0 | 1 => on(0),
+        6 | 7 => DISK,
+        _ => MEMORY,
+    };
+    let mut rng = StdRng::seed_from_u64(25);
+    for [gpu, _] in cards() {
+        let (places, layers) = tight(&files, gpu, seat, 0.0, None);
+        for _ in 0..30 {
+            run_all(&places, &layers, &tokens(1, &mut rng));
+        }
+        let state = places.state();
+        let link = &state.cards[0].link;
+        let timed = [&link.up, &link.down].map(|way| way.prices.sizes());
+        assert!(timed.iter().all(|sizes| *sizes > 0), "{timed:?}");
+    }
+}
+
 /// Copies in memory that no choice of trades needed for long give their places to the experts that the
 /// text brings from disk, which leaves fewer there; until then, as many stay as at first.
 #[test]

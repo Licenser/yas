@@ -6,7 +6,7 @@ mod tests;
 
 use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
-use crate::gpu::{Bytes, GpuError, Ordinal, TimedWork};
+use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
 use crate::stats::BytesPerSecond;
 use crate::timings::{Timings, count};
@@ -22,9 +22,18 @@ pub(super) type Rate = Timings<3, 15>;
 /// work is mostly what any takes to start.
 #[derive(Debug, Default)]
 pub(super) struct Prices {
-    /// The GPU whose work they price, or the host's where `None`.
-    place: Option<Ordinal>,
+    of: Priced,
     sizes: BTreeMap<u32, Price>,
+}
+
+/// Whose work is priced.
+#[derive(Clone, Copy, Debug, Default)]
+enum Priced {
+    #[default]
+    Host,
+    Gpu(Ordinal),
+    /// The way between memory and a card, whose copies tracers see by themselves.
+    Link,
 }
 
 /// What work of about one size takes, in seconds for each byte, once timed as often as a rate.
@@ -35,13 +44,10 @@ struct Price {
 }
 
 impl Prices {
-    /// Those of the work of GPU `gpu`.
-    pub(super) fn of(gpu: Ordinal) -> Self {
+    /// Those of `of`, none yet.
+    fn none(of: Priced) -> Self {
         let sizes = BTreeMap::new();
-        Self {
-            place: Some(gpu),
-            sizes,
-        }
+        Self { of, sizes }
     }
 
     /// Adds that going over `bytes` took `took`.
@@ -52,7 +58,12 @@ impl Prices {
         let price = self.sizes.entry(size).or_default();
         (price.latest).push(took.as_secs_f64() / count(bytes.0));
         price.typical = price.latest.typical();
-        probes::priced(self.place, bytes, took, price.typical);
+        let place = match self.of {
+            Priced::Host => None,
+            Priced::Gpu(gpu) => Some(gpu),
+            Priced::Link => return,
+        };
+        probes::priced(place, bytes, took, price.typical);
     }
 
     /// The price of work of `bytes`, by the nearest size that has one.
@@ -96,15 +107,16 @@ impl Prices {
     }
 }
 
-/// A card's runs of the experts it holds.
+/// Work of a card on experts that is timed, a piece at a time: its runs of those it holds, or their
+/// copies one way.
 #[derive(Debug)]
 pub(super) struct Runs {
     pub(super) prices: Prices,
-    /// A run being timed.
+    /// The piece being timed.
     timing: Option<Run>,
 }
 
-/// A run of experts on a card that goes over so many bytes, timed there.
+/// A piece of a card's work that goes over so many bytes of experts, timed there.
 #[derive(Debug)]
 pub(super) struct Run {
     pub(super) bytes: Bytes,
@@ -112,13 +124,50 @@ pub(super) struct Run {
 }
 
 impl Runs {
-    /// Those of GPU `gpu`, none timed yet.
+    /// The runs of GPU `gpu`, none timed yet.
     pub(super) fn of(gpu: Ordinal) -> Self {
-        let prices = Prices::of(gpu);
+        let prices = Prices::none(Priced::Gpu(gpu));
         Self {
             prices,
             timing: None,
         }
+    }
+
+    /// Copies one way between memory and a card, none timed yet.
+    fn over_link() -> Self {
+        let prices = Prices::none(Priced::Link);
+        Self {
+            prices,
+            timing: None,
+        }
+    }
+
+    /// Runs `queue`, which queues copies of `bytes` of experts on `gpu`, and times them unless
+    /// others still are; what it gives beside is to be learned.
+    pub(super) fn time<R>(
+        &self,
+        gpu: &Gpu,
+        bytes: Bytes,
+        queue: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<(R, Option<Run>), GpuError> {
+        if self.timing.is_some() {
+            return Ok((queue()?, None));
+        }
+        let (queued, timed) = gpu.time(Lane::Copies, queue)?;
+        Ok((queued, Some(Run { bytes, timed })))
+    }
+
+    /// As [`Runs::time`] for copies that wait for the work of `gpu` queued so far, without the wait.
+    pub(super) fn time_after_work<R>(
+        &self,
+        gpu: &Gpu,
+        bytes: Bytes,
+        queue: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<(R, Option<Run>), GpuError> {
+        if self.timing.is_none() {
+            gpu.copies_wait_for_work()?;
+        }
+        self.time(gpu, bytes, queue)
     }
 
     /// Learns what the run timed took, once it is done; `run` is timed next.
@@ -145,13 +194,28 @@ pub(super) struct Copying {
 }
 
 /// The way from memory to a card.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Link {
     pub(super) rate: Rate,
+    /// Copies of experts to the card and back to memory, by their bytes.
+    pub(super) up: Runs,
+    pub(super) down: Runs,
     /// Copies being timed.
     timing: Option<Copying>,
     /// When the copies queued so far are done, by the rate.
     done: Option<Instant>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            rate: Rate::default(),
+            up: Runs::over_link(),
+            down: Runs::over_link(),
+            timing: None,
+            done: None,
+        }
+    }
 }
 
 impl Link {
@@ -162,6 +226,7 @@ impl Link {
             && let Some(took) = timed.took()?
         {
             self.rate.push(took.as_secs_f64() / count(bytes.0));
+            self.up.prices.push(*bytes, took);
             self.timing = None;
         }
         if let Some(copies) = copies {
@@ -439,7 +504,10 @@ pub struct CardLanes {
     ordinal: Ordinal,
     /// Copies of experts from host memory to the card, once timed.
     #[serde(rename = "from_host_bytes_per_second")]
-    from_host: Option<BytesPerSecond>,
+    latest: Option<BytesPerSecond>,
+    /// The same by the bytes copied together, and copies of experts back to host memory.
+    from_host: Vec<Sized>,
+    to_host: Vec<Sized>,
     /// Its runs of the experts it holds in passes of many tokens, by the bytes they went over.
     runs: Vec<Sized>,
 }
@@ -449,7 +517,9 @@ impl CardLanes {
     pub(super) fn of(ordinal: Ordinal, link: &Link, runs: &Prices) -> Self {
         Self {
             ordinal,
-            from_host: link.rate.typical().and_then(BytesPerSecond::of),
+            latest: link.rate.typical().and_then(BytesPerSecond::of),
+            from_host: link.up.prices.speeds(),
+            to_host: link.down.prices.speeds(),
             runs: runs.speeds(),
         }
     }

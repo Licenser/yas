@@ -254,18 +254,32 @@ fn work_without_time_has_no_speed() {
     assert_eq!(BytesPerSecond::of(0.5), Some(BytesPerSecond(2.0)));
 }
 
-/// A card tells how fast its link copied experts over and how fast it ran them, under the names the
-/// page reads; a link not timed yet tells nothing.
+/// A card tells how fast its link copied experts over, in all and by the copies' size each way, and
+/// how fast it ran them, under the names the page reads; a link not timed yet tells nothing.
 #[test]
 fn a_card_tells_its_link_and_its_runs() {
-    let card = CardLanes::of(Ordinal(2), &link(1e-9), &prices(1e-10));
+    let mut link = link(1e-9);
+    link.up.prices = prices(2e-10);
+    link.down.prices = prices(5e-10);
+    let card = CardLanes::of(Ordinal(2), &link, &prices(1e-10));
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
     assert_eq!(told["ordinal"], 2);
     assert!(near(&told["from_host_bytes_per_second"], 1e9), "{told}");
     assert_eq!(told["runs"][0]["bytes"], json!(1_u64 << 40));
     assert!(near(&told["runs"][0]["bytes_per_second"], 1e10), "{told}");
+    assert!(
+        near(&told["from_host"][0]["bytes_per_second"], 5e9),
+        "{told}"
+    );
+    assert!(near(&told["to_host"][0]["bytes_per_second"], 2e9), "{told}");
     let untimed = CardLanes::of(Ordinal(0), &Link::default(), &Prices::default());
-    let expected = json!({"ordinal": 0, "from_host_bytes_per_second": null, "runs": []});
+    let expected = json!({
+        "ordinal": 0,
+        "from_host_bytes_per_second": null,
+        "from_host": [],
+        "to_host": [],
+        "runs": [],
+    });
     assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
 }

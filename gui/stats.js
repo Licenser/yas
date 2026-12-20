@@ -22,6 +22,8 @@ const fixed = (value, digits = 1) =>
   value.toLocaleString("en", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const gib = (bytes) => fixed(bytes / 2 ** 30);
 const speed = (bytes) => `${fixed(bytes / 1e9, 2)} GB/s`;
+const size = (bytes) =>
+  bytes < 2 ** 20 ? `${whole(bytes / 2 ** 10)} KiB` : `${whole(bytes / 2 ** 20)} MiB`;
 // The parts of a note that there are, joined.
 const notes = (...parts) => parts.filter(Boolean).join(" · ");
 
@@ -177,7 +179,15 @@ function measured(stats) {
   const largest = (runs) => runs?.at(-1)?.bytes_per_second;
   told.push(["Host · reads an expert from disk", host.from_disk_bytes_per_second]);
   for (const card of cards) {
-    told.push([`GPU ${card.ordinal} · copies from host`, card.from_host_bytes_per_second]);
+    const { ordinal, from_host: up = [], to_host: down = [] } = card;
+    for (const copied of up) {
+      const name = `GPU ${ordinal} · copies from host, ${size(copied.bytes)} and up`;
+      told.push([name, copied.bytes_per_second]);
+    }
+    for (const copied of down) {
+      const name = `GPU ${ordinal} · copies to host, ${size(copied.bytes)} and up`;
+      told.push([name, copied.bytes_per_second]);
+    }
     told.push([`GPU ${card.ordinal} · runs experts`, largest(card.runs)]);
   }
   told.push(["Host · runs experts in passes", largest(host.passes)]);
