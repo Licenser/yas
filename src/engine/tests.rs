@@ -6,6 +6,7 @@ use super::unused::Unused;
 use super::{
     Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
     Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
+    trial,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -23,6 +24,8 @@ use crate::model::{Drafting, Model};
 use crate::openai::Timings;
 use crate::payoff::{Phase, Rule};
 use crate::prompt::form::Form;
+use crate::qwen4::config::Config;
+use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::replay::greedy;
 use crate::stats::{Board, ConversationCount, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
@@ -1736,6 +1739,31 @@ fn ways_left_unused_are_timed_after_each_answer() {
             unused.give_way();
         }
     });
+}
+
+/// Every step of an answer without drafts goes by a plan, of the first after the load as well and where the next
+/// job already waits.
+#[test]
+fn answers_go_by_plans_from_their_first_step_on() {
+    let gguf = tiny(LEVELS, VOCAB);
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let experts = config.layers.len() * config.moe.experts;
+    for gpu in own_of_each_architecture() {
+        let among = || among(&gguf, slice::from_ref(&gpu), false, experts / 2, 0);
+        for jobs in 1..4 {
+            let mut model = Model::Qwen4(Box::new(among()));
+            trial::run(&model, TokenId(0)).unwrap();
+            let asked = (1..=jobs).map(|job| asking(ids(&[3, job, 5]), 12));
+            let (jobs, mut events): (Vec<Job>, Vec<_>) = asked.unzip();
+            served(&mut model, jobs);
+            let last = sent(events.pop().unwrap()).pop();
+            let Some(Event::Finish { completion, .. }) = last else {
+                panic!("{last:?}");
+            };
+            let planning = serde_json::to_value(model.places().planning()).unwrap();
+            assert_eq!(planning["steps"], completion.0 - 1);
+        }
+    }
 }
 
 /// [`the_experts_are_told_between_answers_while_somebody_looks`] with the model of `tiny`.

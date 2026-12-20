@@ -20,9 +20,9 @@ use std::cmp::Reverse;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 /// The most bytes a read takes, so that the crew shares an expert's.
@@ -35,8 +35,9 @@ pub(super) const READERS: usize = 8;
 #[derive(Debug)]
 pub(super) struct Disk<'a> {
     files: Vec<(&'a Gguf, Vec<Arc<File>>)>,
-    /// The threads that read ahead.
+    /// The threads that read ahead, and how many experts they and the crew read now.
     readers: ThreadPool,
+    reading: Arc<AtomicUsize>,
     ahead: Option<Ahead>,
     /// Places in memory that no expert has, as a read into them failed or a plan left them.
     pub(super) free: Vec<Home>,
@@ -79,8 +80,11 @@ struct Reading {
     expert: Coming,
     /// Set by the first to take it.
     taken: Arc<AtomicBool>,
-    read: mpsc::Receiver<io::Result<()>>,
+    read: mpsc::Receiver<io::Result<Took>>,
 }
+
+/// How many experts were read at once while one was and how long that took, unless the number changed.
+pub(super) type Took = Option<(ExpertCount, Duration)>;
 
 /// An expert and the place in memory it is read into.
 #[derive(Debug)]
@@ -151,6 +155,7 @@ impl<'a> Disk<'a> {
         Ok(Self {
             files,
             readers: readers.expect("the threads that read experts ahead start"),
+            reading: Arc::default(),
             ahead: None,
             free: Vec::new(),
             one: Rate::default(),
@@ -175,15 +180,19 @@ impl<'a> Disk<'a> {
         id: ExpertId,
         home: &Home,
         taken: Arc<AtomicBool>,
-    ) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+    ) -> io::Result<mpsc::Receiver<io::Result<Took>>> {
         let pieces = self.pieces(layer, id, home, usize::MAX)?;
         let (done, read) = mpsc::channel();
+        let reading = Arc::clone(&self.reading);
         self.readers.spawn_fifo(move || {
             if !taken.swap(true, Ordering::AcqRel) {
+                let (began, others) = (Instant::now(), reading.fetch_add(1, Ordering::Relaxed));
                 // SAFETY: the place was made writable and is no expert's until it is settled.
                 let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
+                let same = reading.fetch_sub(1, Ordering::Relaxed) == others + 1;
+                let took = same.then(|| (ExpertCount(others + 1), began.elapsed()));
                 // Nobody asks any more once the model is dropped.
-                let _ = done.send(read);
+                let _ = done.send(read.map(|()| took));
             }
         });
         Ok(read)
@@ -345,7 +354,7 @@ impl<'a> Fetch<'_, 'a> {
             let done = reading.read.recv().expect("a thread that reads");
             self.land(of, reading.expert, done.is_ok());
             if picked {
-                read = read.and(done);
+                read = read.and(done.map(drop));
             }
         }
         read.map_err(GpuError::Disk)?;
@@ -519,8 +528,11 @@ impl<'a> Fetch<'_, 'a> {
         let layer = self.layer(row);
         let pieces = |Coming { id, home, .. }: &Coming| self.disk.pieces(layer, *id, home, PIECE);
         let pieces: Vec<Vec<Piece>> = coming.iter().map(pieces).collect::<io::Result<_>>()?;
+        let reading = &self.disk.reading;
+        reading.fetch_add(coming.len(), Ordering::Relaxed);
         // SAFETY: the places were made writable and are no expert's until they are settled.
         let read = crew().map(pieces.concat(), |piece| unsafe { piece.read() });
+        reading.fetch_sub(coming.len(), Ordering::Relaxed);
         read.into_iter().collect()
     }
 

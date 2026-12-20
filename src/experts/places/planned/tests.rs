@@ -281,3 +281,52 @@ fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
         }
     }
 }
+
+/// The first step of an answer fills the memory lent to experts, however many steps that takes by itself, and
+/// goes by a plan.
+#[test]
+fn the_first_step_goes_by_a_plan_though_lent_memory_is_to_be_filled() {
+    let mut rng = StdRng::seed_from_u64(79);
+    let file = layer(80);
+    for [gpu, _] in cards() {
+        let laid = loaded(file, [gpu], 2, None);
+        plan(&laid.places, slice::from_ref(&laid.moe), &mut rng);
+        {
+            let mut state = laid.places.state();
+            state.end_plan().unwrap();
+            let streaming = state.streaming.as_mut().unwrap();
+            streaming.at_once = 1;
+            state.give_back(Bytes(usize::MAX)).unwrap();
+            state.plan_copies(Bytes(3 * span(file).0));
+            assert!(state.fills());
+        }
+        step_of(&laid, &tokens(1, &mut rng));
+        let state = laid.places.state();
+        assert!(state.planned.is_some() && !state.fills());
+        assert!(state.streaming.as_ref().unwrap().between() >= span(file));
+    }
+}
+
+/// The read of an expert beside the steps tells how long it took, and that it was read alone.
+#[test]
+fn a_read_beside_the_steps_tells_what_it_took() {
+    let mut rng = StdRng::seed_from_u64(81);
+    for [gpu, _] in cards() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        let mut state = places.state();
+        state.end_plan().unwrap();
+        let (row, id) = (0, ExpertId(7));
+        let needs = state.layer(row).needs(id);
+        let routed = Arc::clone(&state.layer(row).routed);
+        let disk = state.disk.as_mut().unwrap();
+        let mut free = disk.free.iter();
+        let at = free.position(|home| routed.at(home).size() >= needs);
+        let home = disk.free.swap_remove(at.unwrap());
+        let disk = state.disk.as_ref().unwrap();
+        let read = disk.read_beside(state.layer(row), id, &home, Arc::default());
+        let (experts, took) = read.unwrap().recv().unwrap().unwrap().unwrap();
+        assert!(experts.0 == 1 && !took.is_zero());
+        state.disk.as_mut().unwrap().free.push(home);
+    }
+}

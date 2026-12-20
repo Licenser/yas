@@ -7,7 +7,7 @@ pub(super) mod shown;
 mod tests;
 
 use super::basis::{Basis, BasisError, Sizes};
-use super::disk::Disk;
+use super::disk::{Disk, Took};
 use super::moves::Returning;
 use super::{Layer, State};
 use crate::experts::card::{Copied, Place};
@@ -56,7 +56,9 @@ enum Coming<'a> {
     Read {
         expert: Owner,
         home: Home,
-        read: Receiver<io::Result<()>>,
+        read: Receiver<io::Result<Took>>,
+        /// What it took, once it is there.
+        took: Took,
     },
 }
 
@@ -117,8 +119,11 @@ impl<'a> State<'a> {
     /// Has the steps through the layers of `rows` go by a plan from now on, once all is timed that a planner
     /// goes by; gives whether they do.
     pub(super) fn go_by_plan(&mut self, rows: &Range<usize>) -> Result<bool, GpuError> {
-        let reads = self.disk.as_ref().is_some_and(Disk::reads_ahead);
-        if self.unplanned || self.fills() || reads {
+        if self.unplanned {
+            return Ok(false);
+        }
+        if self.disk.as_ref().is_some_and(Disk::reads_ahead) {
+            tracing::trace!("no plan yet: experts are read ahead of a layer");
             return Ok(false);
         }
         let joined = self.joined(rows.clone());
@@ -129,6 +134,7 @@ impl<'a> State<'a> {
         }
         self.come_to_rest()?;
         if self.moving() {
+            tracing::trace!("no plan yet: experts are on their way");
             return Ok(false);
         }
         match self.planned(rows.clone(), joined) {
@@ -145,16 +151,22 @@ impl<'a> State<'a> {
         Ok(self.planned.is_some())
     }
 
-    /// Waits until every copy of experts is there.
+    /// Waits until every copy of experts is there, and those that are to fill memory lent to them as well.
     fn come_to_rest(&mut self) -> Result<(), GpuError> {
         self.queue_trades(1, 1)?;
-        for card in &self.cards {
-            card.gpu.mark_copies()?.wait()?;
+        loop {
+            for card in &self.cards {
+                card.gpu.mark_copies()?.wait()?;
+            }
+            if let Some(disk) = &mut self.disk {
+                drop(disk.queued.take());
+            }
+            self.arrive()?;
+            if !self.fills() {
+                return Ok(());
+            }
+            self.fill_next()?;
         }
-        if let Some(disk) = &mut self.disk {
-            drop(disk.queued.take());
-        }
-        self.arrive()
     }
 
     /// Sets places in memory aside that hold the experts that a token picks of any layer of `rows`: free ones,
@@ -428,8 +440,10 @@ impl<'a> Planned<'a> {
                     drop(copied);
                     state.house_one(expert, home);
                 }
-                Coming::Read { expert, home, read } => match read.recv() {
-                    Ok(Ok(())) => state.house_one(expert, home),
+                Coming::Read {
+                    expert, home, read, ..
+                } => match read.recv() {
+                    Ok(Ok(_)) => state.house_one(expert, home),
                     _ => state.vacant.homes.push(home),
                 },
             }
@@ -540,7 +554,15 @@ impl<'a> Planned<'a> {
                 }
             }
             Coming::Down(returning) => state.take_back(returning),
-            Coming::Read { expert, home, .. } => state.house_one(expert, home),
+            Coming::Read {
+                expert, home, took, ..
+            } => {
+                if let Some((experts, took)) = took {
+                    let bytes = Bytes(experts.0 * state.layer(expert.0).needs(expert.1).0);
+                    state.reads.push(experts, bytes, took);
+                }
+                state.house_one(expert, home);
+            }
         }
     }
 
@@ -617,7 +639,12 @@ impl<'a> Planned<'a> {
         let disk = state.disk.as_ref().expect("the experts' files");
         let taken = Arc::new(AtomicBool::new(false));
         match disk.read_beside(state.layer(row), id, &home, taken) {
-            Ok(read) => Ok(Coming::Read { expert, home, read }),
+            Ok(read) => Ok(Coming::Read {
+                expert,
+                home,
+                read,
+                took: None,
+            }),
             Err(err) => {
                 state.vacant.homes.push(home);
                 Err(GpuError::Disk(err))
@@ -693,8 +720,11 @@ impl Coming<'_> {
         match self {
             Self::Up { copied, .. } => copied.done(),
             Self::Down(returning) => returning.copied.done(),
-            Self::Read { read, .. } => match read.try_recv() {
-                Ok(read) => read.map(|()| true).map_err(GpuError::Disk),
+            Self::Read { read, took, .. } => match read.try_recv() {
+                Ok(read) => {
+                    *took = read.map_err(GpuError::Disk)?;
+                    Ok(true)
+                }
                 Err(TryRecvError::Empty) => Ok(false),
                 Err(TryRecvError::Disconnected) => {
                     Err(GpuError::Disk(io::Error::other("the read stopped")))
