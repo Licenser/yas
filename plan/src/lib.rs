@@ -1,0 +1,26 @@
+//! Plans for moving experts between a machine's memories, the executor that runs them, and a
+//! simulator to try them on.
+//!
+//! - [`plan`]: what a plan is. A planner is to make one from a machine description, as a pure
+//!   function; it is not designed yet, and [`example`] only builds example plans.
+//! - [`executor`]: the one executor. Events go in, actions to start come out; it does no I/O.
+//! - [`sim`]: feeds the executor events from a modelled machine and records a [`trace`].
+//! - [`page`]: the HTML page that shows a trace.
+//!
+//! Not modelled yet: prefill, drafting and conversation caches.
+//!
+//! Plans are not checked for whether each move's space is freed by something earlier in the plan
+//! order. That rule is not clear for cyclic plans: where two experts take turns in one slot, each
+//! frees the space the other's move takes, so whichever is earlier in the plan has its space freed
+//! by the later one, in every cycle. What "earlier" should mean there is an open question. The
+//! simulator fails on a plan that leaves a layer waiting for ever.
+
+pub mod example;
+pub mod executor;
+pub mod machine;
+pub mod model;
+pub mod page;
+pub mod plan;
+pub mod sim;
+pub mod trace;
+pub mod units;

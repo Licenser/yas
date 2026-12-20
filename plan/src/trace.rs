@@ -1,0 +1,202 @@
+//! What a run did, in the form the page reads: the simulator writes it now, and the engine is to
+//! record the same later.
+
+use crate::executor::{Counts, Instance, Wait};
+use crate::machine::Machine;
+use crate::model::Model;
+use crate::plan::{Event, Plan};
+use crate::sim::Workload;
+use crate::units::{
+    Bytes, Cycle, DeviceId, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Slot, Slots, Time,
+    Tokens,
+};
+use serde::{Deserialize, Serialize};
+
+/// The version of the format, raised when a change would confuse an older page.
+pub const FORMAT: u32 = 1;
+
+/// Everything one run did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    pub format: u32,
+    /// What ran it: the simulator, or the engine.
+    pub source: String,
+    pub machine: Machine,
+    pub model: Model,
+    pub plan: Plan,
+    /// What the simulator was asked to run; none where the engine recorded it.
+    pub workload: Option<Workload>,
+    pub tokens: Vec<TokenSpan>,
+    pub layers: Vec<LayerSpan>,
+    pub copies: Vec<CopySpan>,
+    pub drops: Vec<DropMark>,
+    /// Waits for a source, space or a lane. Waits for gates are only tallied in the summary, as
+    /// nearly every step waits for its gate.
+    pub waits: Vec<WaitSpan>,
+    pub expiries: Vec<ExpiryMark>,
+    pub runs: Vec<RunMark>,
+    /// For each pool, the bytes held or being copied into it, from each time they changed.
+    pub occupancy: Vec<Vec<Sample>>,
+    pub broken: Vec<Broken>,
+    pub summary: Summary,
+}
+
+/// When a token ran, from the end of the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenSpan {
+    pub cycle: Cycle,
+    pub start: Time,
+    pub end: Time,
+}
+
+/// When a layer of a token ran.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerSpan {
+    pub cycle: Cycle,
+    pub layer: Layer,
+    /// When every step due by its start was done and the layer before it had ended.
+    pub start: Time,
+    /// When its fixed part was done and its experts were picked.
+    pub routed: Time,
+    pub end: Time,
+}
+
+/// A copy, from start to end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CopySpan {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub lane: LaneId,
+    pub slot: Slot,
+    pub from: PoolId,
+    pub to: PoolId,
+    pub bytes: Bytes,
+    pub start: Time,
+    pub end: Time,
+}
+
+/// A drop.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DropMark {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub pool: PoolId,
+    pub at: Time,
+}
+
+/// A wait of one step, for one thing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaitSpan {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub wait: Wait,
+    pub start: Time,
+    pub end: Time,
+}
+
+/// A step that was not done when its expiry was due, which waited for it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExpiryMark {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub expiry: Event,
+    pub at: Time,
+}
+
+/// Where a picked expert ran, and what that took.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunMark {
+    pub cycle: Cycle,
+    pub layer: Layer,
+    pub expert: ExpertId,
+    pub device: DeviceId,
+    pub from: PoolId,
+    pub cost: Seconds,
+    /// In how many pools besides the disk it lay.
+    pub places: Places,
+}
+
+/// The bytes a pool held from `at` on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    pub at: Time,
+    pub used: Bytes,
+}
+
+/// Something that broke a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Broken {
+    /// A pool held more than it may.
+    PoolOver {
+        pool: PoolId,
+        used: Bytes,
+        capacity: Bytes,
+        at: Time,
+    },
+    /// A lane ran more copies than it may.
+    LaneOver {
+        lane: LaneId,
+        running: u32,
+        slots: Slots,
+        at: Time,
+    },
+    /// An expert was dropped from the pool it ran from, while its layer ran.
+    DroppedWhileRunning {
+        expert: ExpertId,
+        pool: PoolId,
+        at: Time,
+    },
+}
+
+/// The numbers at a glance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub tokens: Tokens,
+    /// From the first token's start to the last token's end.
+    pub seconds: Seconds,
+    /// The mean time of a token.
+    pub per_token: Seconds,
+    /// The mean time of a token in the run's second half, once the first cycles moved the stable
+    /// experts into place.
+    pub steady_per_token: Seconds,
+    /// How many layers waited for steps due by their start, and how long.
+    pub layers_waited: Tally,
+    /// What the executor counted; `two_places` is the open measurement of how often a picked
+    /// expert lay in two places.
+    pub counts: Counts,
+    pub waits: Waits,
+    /// The bytes each lane copied.
+    pub copied: Vec<Bytes>,
+    pub broken: u64,
+}
+
+/// How often and how long steps waited, by what for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Waits {
+    pub gate: Tally,
+    pub source: Tally,
+    pub space: Tally,
+    pub lane: Tally,
+}
+
+/// How many waits, and how long they took together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tally {
+    pub count: u64,
+    pub seconds: Seconds,
+}
+
+impl Waits {
+    /// Adds a wait for `wait` that took `took`.
+    pub fn add(&mut self, wait: Wait, took: Seconds) {
+        let tally = match wait {
+            Wait::Gate => &mut self.gate,
+            Wait::Source { .. } => &mut self.source,
+            Wait::Space { .. } => &mut self.space,
+            Wait::Lane { .. } => &mut self.lane,
+        };
+        tally.count += 1;
+        tally.seconds += took;
+    }
+}

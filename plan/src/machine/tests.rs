@@ -1,0 +1,80 @@
+use super::{Capacity, Device, Lane, MachineError};
+use crate::example::one_card;
+use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Seconds, Slots};
+
+const DISK: PoolId = PoolId(0);
+const HOST: PoolId = PoolId(1);
+const CARD: PoolId = PoolId(2);
+
+#[test]
+fn an_example_machine_hangs_together() {
+    assert_eq!(one_card().check(), Ok(()));
+}
+
+#[test]
+fn a_machine_needs_a_disk_it_can_read() {
+    let mut machine = one_card();
+    machine.pools[0].capacity = Capacity::Bytes(Bytes::gib(1));
+    assert_eq!(machine.check(), Err(MachineError::NoDisk));
+
+    let mut machine = one_card();
+    machine.lanes.retain(|lane| lane.from != DISK);
+    assert_eq!(machine.check(), Err(MachineError::NoRead));
+}
+
+#[test]
+fn lanes_and_devices_must_name_fitting_pools() {
+    let mut machine = one_card();
+    machine.lanes[1].to = DISK;
+    assert_eq!(machine.check(), Err(MachineError::LaneIntoDisk(LaneId(1))));
+
+    let mut machine = one_card();
+    machine.lanes[1].to = machine.lanes[1].from;
+    assert_eq!(machine.check(), Err(MachineError::LaneLoop(LaneId(1))));
+
+    let mut machine = one_card();
+    machine.lanes[2].from = PoolId(9);
+    assert_eq!(machine.check(), Err(MachineError::LanePool(LaneId(2))));
+
+    let mut machine = one_card();
+    machine.lanes[0].slots = Slots(0);
+    assert_eq!(machine.check(), Err(MachineError::LaneIdle(LaneId(0))));
+
+    let mut machine = one_card();
+    machine.devices[1].pool = DISK;
+    assert_eq!(machine.check(), Err(MachineError::DevicePool(DeviceId(1))));
+}
+
+#[test]
+fn an_expert_runs_where_it_lies_even_where_a_read_would_be_quicker() {
+    // A very quick lane from the disk to the card, and a very slow CPU.
+    let mut machine = one_card();
+    machine.devices[0].expert = Seconds(1.0);
+    machine.lanes.push(Lane {
+        name: "direct".to_owned(),
+        from: DISK,
+        to: CARD,
+        rate: Rate::gb(1e6),
+        slots: Slots(1),
+    });
+    let bytes = Bytes::mib(8);
+    let run = machine.fastest(bytes, |pool| pool == HOST || pool == DISK);
+    assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
+    // Only what lies on the disk alone is read, and then by the quickest lane and device.
+    let run = machine.fastest(bytes, |pool| pool == DISK).unwrap();
+    assert_eq!((run.device, run.from), (DeviceId(1), DISK));
+}
+
+#[test]
+fn of_devices_as_quick_the_first_runs_it() {
+    let mut machine = one_card();
+    let quick = machine.devices[1].expert;
+    machine.devices[0].expert = quick;
+    machine.devices.push(Device {
+        name: "again".to_owned(),
+        pool: CARD,
+        expert: quick,
+    });
+    let run = machine.fastest(Bytes::mib(8), |pool| pool != DISK);
+    assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
+}

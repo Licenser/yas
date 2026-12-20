@@ -1,0 +1,114 @@
+use super::{Action, Entry, Expiry, Moment, Plan, PlanError, Target};
+use crate::example::{Settings, Skew, example_plan, model, one_card};
+use crate::units::{ExpertId, LaneId, Layer, PoolId, Rank, Step};
+
+const DISK: PoolId = PoolId(0);
+const HOST: PoolId = PoolId(1);
+const CARD: PoolId = PoolId(2);
+const READ: LaneId = LaneId(0);
+const UP: LaneId = LaneId(1);
+
+fn read(gate: Moment, expiry: Expiry) -> Action {
+    Action {
+        target: Target::Held {
+            pool: HOST,
+            lane: READ,
+        },
+        gate,
+        expiry,
+    }
+}
+
+fn check(entries: Vec<Entry>) -> Result<(), PlanError> {
+    let model = model(Skew::Even, 1);
+    Plan { entries }.check(&one_card(), &model)
+}
+
+fn first(steps: Vec<Action>) -> Vec<Entry> {
+    let expert = ExpertId::new(0, 0);
+    vec![Entry { expert, steps }]
+}
+
+const AT_ONCE: Expiry = Expiry::within(Moment::end(Layer(0)));
+
+#[test]
+fn the_example_plan_hangs_together() {
+    let model = model(Skew::Zipf { exponent: 1.0 }, 1);
+    let machine = one_card();
+    let plan = example_plan(&machine, &model, Settings::default()).unwrap();
+    assert_eq!(plan.check(&machine, &model), Ok(()));
+}
+
+#[test]
+fn an_entry_names_an_expert_of_the_model_once_and_has_steps() {
+    assert_eq!(check(first(Vec::new())), Err(PlanError::NoSteps(Rank(0))));
+    let steps = vec![read(Moment::FIRST, AT_ONCE)];
+    let mut entries = first(steps.clone());
+    entries[0].expert = ExpertId::new(99, 0);
+    assert_eq!(check(entries), Err(PlanError::Expert(Rank(0))));
+    let mut entries = first(steps.clone());
+    entries.extend(first(steps));
+    assert_eq!(check(entries), Err(PlanError::Repeated(Rank(1))));
+}
+
+#[test]
+fn a_copy_goes_over_a_lane_into_its_pool() {
+    let mut action = read(Moment::FIRST, AT_ONCE);
+    action.target = Target::Held {
+        pool: CARD,
+        lane: READ,
+    };
+    let error = Err(PlanError::LaneElsewhere(Rank(0), Step(0)));
+    assert_eq!(check(first(vec![action])), error);
+    action.target = Target::Held {
+        pool: CARD,
+        lane: LaneId(40),
+    };
+    assert_eq!(
+        check(first(vec![action])),
+        Err(PlanError::Missing(Rank(0), Step(0)))
+    );
+    action.target = Target::Held {
+        pool: CARD,
+        lane: UP,
+    };
+    assert_eq!(check(first(vec![action])), Ok(()));
+}
+
+#[test]
+fn nothing_drops_from_the_disk() {
+    let mut action = read(Moment::FIRST, AT_ONCE);
+    action.target = Target::Dropped { pool: DISK };
+    assert_eq!(
+        check(first(vec![action])),
+        Err(PlanError::DropsDisk(Rank(0), Step(0)))
+    );
+}
+
+#[test]
+fn gates_do_not_go_back_within_a_cycle() {
+    let later = read(Moment::end(Layer(3)), Expiry::next(Moment::FIRST));
+    let earlier = read(Moment::start(Layer(2)), Expiry::next(Moment::FIRST));
+    assert_eq!(check(first(vec![later, later])), Ok(()));
+    let back = Err(PlanError::GateBack(Rank(0), Step(1)));
+    assert_eq!(check(first(vec![later, earlier])), back);
+}
+
+#[test]
+fn an_action_expires_after_its_gate() {
+    let gate = Moment::end(Layer(2));
+    let same = Err(PlanError::ExpiresFirst(Rank(0), Step(0)));
+    assert_eq!(check(first(vec![read(gate, Expiry::within(gate))])), same);
+    let before = Expiry::within(Moment::start(Layer(2)));
+    assert_eq!(check(first(vec![read(gate, before)])), same);
+    // An expiry in a later cycle may name an earlier moment.
+    assert_eq!(
+        check(first(vec![read(gate, Expiry::next(Moment::FIRST))])),
+        Ok(())
+    );
+    let beyond = Expiry::within(Moment::start(Layer(99)));
+    assert_eq!(
+        check(first(vec![read(gate, beyond)])),
+        Err(PlanError::Layer(Rank(0), Step(0)))
+    );
+}

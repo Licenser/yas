@@ -1,0 +1,366 @@
+use super::{SimError, Workload, simulate};
+use crate::executor::Wait;
+use crate::machine::{Capacity, Device, Lane, Machine, Pool};
+use crate::model::Model;
+use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
+use crate::trace::{Broken, Trace};
+use crate::units::{
+    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Seconds, Slots,
+    Tokens,
+};
+use std::collections::{HashMap, HashSet};
+
+const DISK: PoolId = PoolId(0);
+const HOST: PoolId = PoolId(1);
+const CARD: PoolId = PoolId(2);
+const READ: LaneId = LaneId(0);
+const UP: LaneId = LaneId(1);
+
+/// A megabyte, which the read lane moves in a millisecond.
+const MB: Bytes = Bytes(1_000_000);
+
+/// A machine whose host holds four experts and whose card two; the disk is read at a gigabyte a
+/// second by `reads` readers, and the card is fed at ten.
+fn machine(reads: u32) -> Machine {
+    let memory = |name: &str, experts: u64| Pool {
+        name: name.to_owned(),
+        capacity: Capacity::Bytes(Bytes(MB.0 * experts)),
+    };
+    let lane = |name: &str, from, to, rate, slots| Lane {
+        name: name.to_owned(),
+        from,
+        to,
+        rate,
+        slots: Slots(slots),
+    };
+    let device = |name: &str, pool, ms| Device {
+        name: name.to_owned(),
+        pool,
+        expert: Seconds::ms(ms),
+    };
+    Machine {
+        name: "test".to_owned(),
+        pools: vec![
+            Pool {
+                name: "disk".to_owned(),
+                capacity: Capacity::Everything,
+            },
+            memory("host", 4),
+            memory("card", 2),
+        ],
+        lanes: vec![
+            lane("read", DISK, HOST, Rate::gb(1.0), reads),
+            lane("up", HOST, CARD, Rate::gb(10.0), 1),
+        ],
+        devices: vec![device("cpu", HOST, 1.0), device("card", CARD, 0.1)],
+        layer_fixed: Seconds::ms(0.2),
+    }
+}
+
+/// A model of 2 layers of `experts` experts of a megabyte, of which each token picks `picks`.
+fn model(experts: u32, picks: u32) -> Model {
+    Model {
+        name: "test".to_owned(),
+        layers: Layers(2),
+        experts: Experts(experts),
+        expert_bytes: MB,
+        picks: Picks(picks),
+        chances: vec![Chance(1.0); 2 * experts as usize],
+    }
+}
+
+fn held(pool: PoolId, lane: LaneId) -> Action {
+    Action {
+        target: Target::Held { pool, lane },
+        gate: Moment::FIRST,
+        expiry: Expiry::next(Moment::FIRST),
+    }
+}
+
+/// A plan that reads each of `experts` of layer 0 into the host.
+fn reads(experts: u32) -> Plan {
+    let entry = |index| Entry {
+        expert: ExpertId::new(0, index),
+        steps: vec![held(HOST, READ)],
+    };
+    Plan {
+        entries: (0..experts).map(entry).collect(),
+    }
+}
+
+fn workload(tokens: u32, seed: u64) -> Workload {
+    Workload {
+        tokens: Tokens(tokens),
+        seed,
+        jitter: Seconds(0.0),
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn spans(trace: &Trace) -> Vec<(f64, f64)> {
+    let copies = trace.copies.iter();
+    copies.map(|copy| (copy.start.0, copy.end.0)).collect()
+}
+
+#[test]
+fn a_copy_takes_its_bytes_over_the_rate() {
+    let trace = simulate(&machine(1), &model(4, 1), &reads(1), &workload(1, 1)).unwrap();
+    let [(start, end)] = spans(&trace)[..] else {
+        panic!("one copy");
+    };
+    assert!(close(start, 0.0) && close(end, 1e-3));
+}
+
+#[test]
+fn copies_at_once_share_their_lane() {
+    let trace = simulate(&machine(2), &model(4, 1), &reads(2), &workload(1, 1)).unwrap();
+    for (start, end) in spans(&trace) {
+        assert!(close(start, 0.0) && close(end, 2e-3));
+    }
+    // With one slot, the second waits for the lane and then has it to itself.
+    let trace = simulate(&machine(1), &model(4, 1), &reads(2), &workload(1, 1)).unwrap();
+    let spans = spans(&trace);
+    assert!(close(spans[0].1, 1e-3) && close(spans[1].0, 1e-3) && close(spans[1].1, 2e-3));
+    let wait = trace.waits[0];
+    assert_eq!(wait.wait, Wait::Lane { lane: READ });
+    assert!(close(wait.start.0, 0.0) && close(wait.end.0, 1e-3));
+}
+
+#[test]
+fn a_layer_takes_its_fixed_part_and_then_its_slowest_device() {
+    // Two experts go to the host and on to the card; the others stay on the disk.
+    let card = |index| Entry {
+        expert: ExpertId::new(0, index),
+        steps: vec![held(HOST, READ), held(CARD, UP)],
+    };
+    let plan = Plan {
+        entries: vec![card(0), card(1)],
+    };
+    let machine = machine(2);
+    let trace = simulate(&machine, &model(4, 2), &plan, &workload(6, 2)).unwrap();
+    assert_eq!(trace.layers.len(), 12);
+    let mut shares: HashMap<(u32, u32, u16), f64> = HashMap::new();
+    for run in &trace.runs {
+        let key = (run.cycle.0, run.layer.0, run.device.0);
+        *shares.entry(key).or_default() += run.cost.0;
+    }
+    let mut previous = 0.0;
+    for span in &trace.layers {
+        assert!(close(span.start.0, previous));
+        assert!(close((span.routed - span.start).0, machine.layer_fixed.0));
+        let devices = 0..machine.devices.len() as u16;
+        let share = |device| shares.get(&(span.cycle.0, span.layer.0, device)).copied();
+        let slowest = devices.filter_map(share).fold(0.0, f64::max);
+        assert!(close((span.end - span.routed).0, slowest));
+        previous = span.end.0;
+    }
+    // Once on the card, those two run there.
+    let late = trace
+        .runs
+        .iter()
+        .filter(|run| run.cycle.0 >= 2 && run.layer == Layer(0));
+    for run in late.filter(|run| run.expert.index.0 < 2) {
+        assert_eq!((run.from, run.places.0), (CARD, 2));
+    }
+}
+
+#[test]
+fn the_same_seed_gives_the_same_trace() {
+    let (machine, model, plan) = (machine(2), model(4, 2), reads(2));
+    let once = simulate(&machine, &model, &plan, &workload(8, 9)).unwrap();
+    let again = simulate(&machine, &model, &plan, &workload(8, 9)).unwrap();
+    assert_eq!(once, again);
+    let other = simulate(&machine, &model, &plan, &workload(8, 10)).unwrap();
+    assert_ne!(once.runs, other.runs);
+}
+
+#[test]
+fn picks_are_distinct_and_follow_the_chances() {
+    let mut model = model(8, 3);
+    for (index, chance) in model.chances.iter_mut().enumerate() {
+        *chance = Chance(if index % 2 == 0 { 1.0 } else { 0.0 });
+    }
+    let trace = simulate(&machine(1), &model, &reads(1), &workload(20, 4)).unwrap();
+    let mut picked: HashMap<(u32, u32), HashSet<u32>> = HashMap::new();
+    for run in &trace.runs {
+        assert_eq!(run.expert.index.0 % 2, 0);
+        let fresh = picked.entry((run.cycle.0, run.layer.0)).or_default();
+        assert!(fresh.insert(run.expert.index.0));
+    }
+    assert_eq!(picked.len(), 40);
+    assert!(picked.values().all(|picks| picks.len() == 3));
+}
+
+#[test]
+fn jitter_only_delays_copies_and_by_no_more_than_its_length() {
+    let jitter = Seconds::ms(5.0);
+    let workload = Workload {
+        jitter,
+        ..workload(1, 6)
+    };
+    let trace = simulate(&machine(4), &model(4, 1), &reads(4), &workload).unwrap();
+    let took: Vec<f64> = spans(&trace)
+        .iter()
+        .map(|(start, end)| end - start)
+        .collect();
+    // Four copies share the lane for 4 ms, then each waits a little more.
+    assert!(
+        took.iter()
+            .all(|took| *took >= 4e-3 - 1e-9 && *took <= 4e-3 + jitter.0)
+    );
+    assert!(took.iter().any(|took| *took > 4e-3 + 1e-9));
+}
+
+#[test]
+fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
+    // The expert reaches the host quickly and runs there for long; meanwhile its slow copy to the
+    // card finishes, and the next step drops it from the host while it runs.
+    let mut machine = machine(1);
+    machine.lanes[READ.0 as usize].rate = Rate::gb(10.0);
+    machine.lanes[UP.0 as usize].rate = Rate::gb(0.1);
+    machine.devices[0].expert = Seconds::ms(20.0);
+    let model = Model {
+        experts: Experts(1),
+        picks: Picks(1),
+        chances: vec![Chance(1.0); 2],
+        ..model(1, 1)
+    };
+    let drop = Action {
+        target: Target::Dropped { pool: HOST },
+        gate: Moment::FIRST,
+        expiry: Expiry::next(Moment::FIRST),
+    };
+    let plan = Plan {
+        entries: vec![Entry {
+            expert: ExpertId::new(0, 0),
+            steps: vec![held(HOST, READ), held(CARD, UP), drop],
+        }],
+    };
+    let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
+    let expert = ExpertId::new(0, 0);
+    let broken = [Broken::DroppedWhileRunning {
+        expert,
+        pool: HOST,
+        at: trace.drops[0].at,
+    }];
+    assert_eq!(trace.broken, broken);
+    assert_eq!(trace.summary.broken, 1);
+}
+
+#[test]
+fn the_occupancy_follows_copies_and_drops() {
+    let trace = simulate(&machine(1), &model(4, 1), &reads(3), &workload(2, 1)).unwrap();
+    let host = &trace.occupancy[HOST.0 as usize];
+    // Space is taken when a copy starts.
+    let used: Vec<u64> = host.iter().map(|sample| sample.used.0 / MB.0).collect();
+    assert_eq!(used, vec![1, 2, 3]);
+    assert!(close(host[1].at.0, 1e-3) && close(host[2].at.0, 2e-3));
+    assert_eq!(trace.summary.copied[READ.0 as usize], Bytes(3 * MB.0));
+}
+
+/// The layers of the board's test case in the order they run, from the start of layer 2.
+const L3: u32 = 1;
+const L4: u32 = 2;
+const NEXT_L1: u32 = 3;
+
+/// Runs the board's test case: layers of 2 ms, and one copy at a time of 2 ms each, for the layers
+/// `due` names.
+fn board(due: &[u32]) -> Trace {
+    let ms = Seconds::ms(2.0);
+    let expert_bytes = Bytes(40 * MB.0);
+    let card = Pool {
+        name: "card".to_owned(),
+        capacity: Capacity::Bytes(Bytes(expert_bytes.0 * due.len() as u64)),
+    };
+    let mut machine = machine(1);
+    machine.pools = vec![machine.pools[0].clone(), card];
+    machine.lanes = vec![Lane {
+        from: DISK,
+        to: PoolId(1),
+        rate: Rate::gb(20.0),
+        ..machine.lanes[0].clone()
+    }];
+    machine.devices.truncate(1);
+    machine.layer_fixed = ms;
+    let model = Model {
+        layers: Layers(4),
+        expert_bytes,
+        chances: vec![Chance(1.0); 4 * due.len()],
+        ..model(due.len() as u32, 0)
+    };
+    let copy = |(index, &layer): (usize, &u32)| Entry {
+        expert: ExpertId::new(layer, index as u32),
+        steps: vec![Action {
+            expiry: Expiry::within(Moment::start(Layer(layer))),
+            ..held(PoolId(1), READ)
+        }],
+    };
+    let plan = Plan {
+        entries: due.iter().enumerate().map(copy).collect(),
+    };
+    simulate(&machine, &model, &plan, &workload(1, 1)).unwrap()
+}
+
+/// When each layer starts, in whole milliseconds.
+fn starts(trace: &Trace) -> Vec<u32> {
+    let starts = trace.layers.iter().map(|layer| layer.start.0 * 1e3);
+    starts.map(|ms| ms.round() as u32).collect()
+}
+
+#[test]
+fn layers_wait_for_their_copies_as_in_the_boards_test_case() {
+    // Case 1: A for layer 3, B for layer 4, C for the next layer 1: every copy is in time.
+    assert_eq!(starts(&board(&[L3, L4, NEXT_L1])), [0, 2, 4, 6]);
+    // D, of layer 3, is picked and comes back before B; or E, of layer 1, after C. Both cost 2 ms,
+    // and E is picked more often, so D is the one to drop.
+    assert_eq!(starts(&board(&[L3, L3, L4, NEXT_L1])), [0, 4, 6, 8]);
+    assert_eq!(starts(&board(&[L3, L4, NEXT_L1, NEXT_L1])), [0, 2, 4, 8]);
+    // Case 2: B and C both for layer 4, which waits for C.
+    assert_eq!(starts(&board(&[L3, L4, L4])), [0, 2, 6, 8]);
+    // D costs 2 ms again, but E is back in time, so E is the one to drop.
+    assert_eq!(starts(&board(&[L3, L3, L4, L4])), [0, 4, 8, 10]);
+    assert_eq!(starts(&board(&[L3, L4, L4, NEXT_L1])), [0, 2, 6, 8]);
+}
+
+#[test]
+fn a_layer_that_waits_shows_in_the_trace_and_the_summary() {
+    // Layer 4 waits for C from 4 ms to 6 ms.
+    let trace = board(&[L3, L4, L4]);
+    let waited = trace.summary.layers_waited;
+    assert!(waited.count == 1 && close(waited.seconds.0, 2e-3));
+    assert_eq!(trace.summary.counts.would_expire, 1);
+    let late = trace.expiries[0];
+    assert_eq!(late.expert, ExpertId::new(L4, 2));
+    assert!(close(late.at.0, 4e-3));
+}
+
+#[test]
+fn a_token_takes_its_first_layers_wait_in() {
+    // Every read is due by the start of token 1, and takes longer than token 0.
+    let trace = simulate(&machine(1), &model(4, 0), &reads(4), &workload(3, 1)).unwrap();
+    let mut previous = 0.0;
+    for token in &trace.tokens {
+        assert!(close(token.start.0, previous));
+        previous = token.end.0;
+    }
+    let first = trace.layers.iter().find(|span| span.cycle.0 == 1).unwrap();
+    let read = trace
+        .copies
+        .iter()
+        .map(|copy| copy.end.0)
+        .fold(0.0, f64::max);
+    assert!(close(first.start.0, read) && first.start > trace.tokens[1].start);
+}
+
+#[test]
+fn a_plan_that_leaves_a_layer_waiting_for_ever_fails() {
+    // The host holds four; the fifth read is due by the next token, and nothing makes room.
+    let stuck = simulate(&machine(1), &model(5, 1), &reads(5), &workload(2, 1));
+    let Err(SimError::Stuck(step)) = stuck else {
+        panic!("{stuck:?}");
+    };
+    assert_eq!(step.expert, ExpertId::new(0, 4));
+}

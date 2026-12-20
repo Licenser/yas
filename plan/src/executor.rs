@@ -1,0 +1,588 @@
+//! The executor: events go in, actions to start come out. It is pure: it neither waits nor copies,
+//! and there is only one, whether the simulator or the engine feeds it.
+//!
+//! Each entry of the plan has a cursor: a cycle and a step. A step's gate is that event of the
+//! cursor's cycle. Once an entry's last step of cycle `c` is done, its cursor moves to step 0 of
+//! cycle `c + 1`; an entry that runs late simply runs late, and skips nothing.
+//!
+//! On every event and every finished copy the executor walks the entries in plan order and moves
+//! each on as far as it goes:
+//!
+//! - A step whose target already holds is done at once.
+//! - A drop happens once its gate is open; it only frees space, as weights never change.
+//! - A copy starts once its gate is open, its source holds the expert, its destination's allocator
+//!   gives it space, and its lane has a free slot.
+//!
+//! Each pool has an allocator that hands out space in plan order: a copy that waits for space
+//! blocks every later copy into the same pool, and a copy that has space but waits for its lane
+//! keeps that space from later ones. Pools are independent, and lanes only cap how many copies run
+//! at once. A walk that drops from a pool an earlier copy waits for is walked again, so that space
+//! freed later in plan order is handed out at once rather than at the next event.
+//!
+//! Every copy started runs to its end, and an event happens once every step due by it is done: a
+//! layer waits for its copies. The steps an event had to wait for are counted.
+
+#[cfg(test)]
+mod tests;
+
+use crate::machine::{Capacity, Machine, MachineError, Run};
+use crate::model::{Model, ModelError};
+use crate::plan::{Entry, Event, Plan, PlanError, Target};
+use crate::units::{Bytes, Cycle, ExpertId, Experts, LaneId, Places, PoolId, Rank, Slot, Step};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Runs a plan by the events it is told of.
+#[derive(Clone, Debug)]
+pub struct Executor {
+    plan: Plan,
+    machine: Machine,
+    bytes: Bytes,
+    state: State,
+    cursors: Vec<Cursor>,
+    /// The latest event that happened, if any.
+    seen: Option<Event>,
+    /// The event that waits for the steps due by it, if any.
+    due: Option<Event>,
+    counts: Counts,
+}
+
+/// What the executor is told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Input {
+    /// An event is due, as a layer's start is once the layer before it has ended. Events come in
+    /// order, each after the one before happened.
+    Event(Event),
+    /// A copy the executor started is done.
+    Copied(Instance),
+}
+
+/// One step of one entry in one cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Instance {
+    pub rank: Rank,
+    pub cycle: Cycle,
+    pub step: Step,
+}
+
+/// What the executor asks for, and notes on what it does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Output {
+    /// The event happens now, as every step due by it is done.
+    Happens(Event),
+    /// Start this copy, and tell the executor once it is done.
+    Copy(Copying),
+    /// The expert is dropped from the pool: free its space now.
+    Drop(Dropping),
+    /// What a step waits for changed; `None` once it waits no more.
+    Wait(Waiting),
+    /// A step was not done when an event was due, which waits for it.
+    WouldExpire(Expired),
+}
+
+/// A copy to start.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Copying {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub lane: LaneId,
+    /// The lane's slot it runs in.
+    pub slot: Slot,
+    pub from: PoolId,
+    pub to: PoolId,
+    pub bytes: Bytes,
+}
+
+/// A drop that happened.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dropping {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub pool: PoolId,
+    pub bytes: Bytes,
+}
+
+/// What a step waits for, from now on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub wait: Option<Wait>,
+}
+
+/// Why a step does not start yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "snake_case")]
+pub enum Wait {
+    /// Its gate is not open yet.
+    Gate,
+    /// The lane's source does not hold the expert.
+    Source { pool: PoolId },
+    /// The destination's allocator has no space for it yet.
+    Space { pool: PoolId },
+    /// Every slot of its lane is busy.
+    Lane { lane: LaneId },
+}
+
+/// A step not done by its expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Expired {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub expiry: Event,
+}
+
+/// How often the executor did what.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub copies: u64,
+    pub drops: u64,
+    /// Steps whose target already held.
+    pub done_at_once: u64,
+    pub would_expire: u64,
+    /// Picked experts run.
+    pub runs: u64,
+    /// Picked experts that lay in two or more pools besides the disk.
+    pub two_places: u64,
+}
+
+/// What the executor refuses.
+#[derive(Debug, Error, PartialEq)]
+pub enum ExecutorError {
+    #[error(transparent)]
+    Machine(#[from] MachineError),
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error("the experts held at first do not fit pool {0:?}")]
+    Overfull(PoolId),
+    #[error("the holdings are not of this machine and model")]
+    Holdings,
+    #[error("event {got:?} does not come after {after:?}")]
+    EventBack { got: Event, after: Event },
+    #[error("event {got:?} comes while {due:?} still waits for its steps")]
+    StillDue { got: Event, due: Event },
+    #[error("no copy of {0:?} is running")]
+    UnknownCopy(Instance),
+    #[error("{0} lies nowhere a device can run it from")]
+    NowhereToRun(ExpertId),
+}
+
+/// Which pools hold which experts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Holdings {
+    experts: Experts,
+    /// For each pool, whether it holds each expert, by `ExpertId::flat`.
+    held: Vec<Vec<bool>>,
+}
+
+impl Holdings {
+    /// What a machine holds before anything is copied: the disks hold every expert, and the other
+    /// pools none.
+    pub fn cold(machine: &Machine, model: &Model) -> Self {
+        let pool = |(id, _)| vec![machine.is_disk(id); model.count()];
+        let held = machine.pool_ids().map(pool).collect();
+        Self {
+            experts: model.experts,
+            held,
+        }
+    }
+
+    /// Whether `pool` holds `expert`.
+    pub fn holds(&self, pool: PoolId, expert: ExpertId) -> bool {
+        self.held[usize::from(pool.0)][expert.flat(self.experts)]
+    }
+
+    /// Makes `pool` hold `expert`, or not.
+    pub fn set(&mut self, pool: PoolId, expert: ExpertId, held: bool) {
+        self.held[usize::from(pool.0)][expert.flat(self.experts)] = held;
+    }
+
+    /// How many experts `pool` holds.
+    pub fn count(&self, pool: PoolId) -> u64 {
+        let held = self.held[usize::from(pool.0)].iter().filter(|held| **held);
+        held.count() as u64
+    }
+}
+
+/// What lies where and what is busy.
+#[derive(Clone, Debug)]
+struct State {
+    held: Holdings,
+    /// The bytes held in each pool or being copied into it.
+    used: Vec<Bytes>,
+    /// What each pool holds at most; `None` for the disks.
+    capacity: Vec<Option<Bytes>>,
+    /// Each lane's slots, and whether each runs a copy.
+    busy: Vec<Vec<bool>>,
+    /// The space the walk so far set aside in each pool for copies that wait only for a lane.
+    claimed: Vec<Bytes>,
+    /// Whether a copy earlier in the walk waits for space in each pool.
+    blocked: Vec<bool>,
+}
+
+impl State {
+    /// Whether the allocator of `pool` gives `bytes` to the copy the walk is at.
+    fn room(&self, pool: PoolId, bytes: Bytes) -> bool {
+        let at = usize::from(pool.0);
+        if self.blocked[at] {
+            return false;
+        }
+        let Some(capacity) = self.capacity[at] else {
+            return true;
+        };
+        self.used[at] + self.claimed[at] + bytes <= capacity
+    }
+
+    /// A slot of `lane` that runs no copy.
+    fn free_slot(&self, lane: LaneId) -> Option<Slot> {
+        let busy = &self.busy[usize::from(lane.0)];
+        let free = busy.iter().position(|busy| !busy)?;
+        Some(Slot(free as u32))
+    }
+}
+
+/// Where an entry is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cursor {
+    cycle: Cycle,
+    step: Step,
+    /// The slot its step's copy runs in, while it runs.
+    copying: Option<(LaneId, Slot)>,
+    wait: Option<Wait>,
+}
+
+impl Executor {
+    /// One that runs `plan` on `machine` for `model`, from what `held` holds.
+    pub fn new(
+        machine: Machine,
+        model: &Model,
+        plan: Plan,
+        held: Holdings,
+    ) -> Result<Self, ExecutorError> {
+        machine.check()?;
+        model.check()?;
+        plan.check(&machine, model)?;
+        let shaped = held.experts == model.experts
+            && held.held.len() == machine.pools.len()
+            && held.held.iter().all(|pool| pool.len() == model.count());
+        if !shaped {
+            return Err(ExecutorError::Holdings);
+        }
+        let bytes = model.expert_bytes;
+        let mut used = Vec::with_capacity(machine.pools.len());
+        let mut capacity = Vec::with_capacity(machine.pools.len());
+        for (id, pool) in machine.pool_ids() {
+            let cap = match pool.capacity {
+                Capacity::Bytes(cap) => Some(cap),
+                Capacity::Everything => None,
+            };
+            let taken = if cap.is_some() {
+                Bytes(held.count(id) * bytes.0)
+            } else {
+                Bytes(0)
+            };
+            if cap.is_some_and(|cap| taken > cap) {
+                return Err(ExecutorError::Overfull(id));
+            }
+            used.push(taken);
+            capacity.push(cap);
+        }
+        let slots = |lane: &crate::machine::Lane| vec![false; lane.slots.0 as usize];
+        let busy = machine.lanes.iter().map(slots).collect();
+        let pools = machine.pools.len();
+        let state = State {
+            held,
+            used,
+            capacity,
+            busy,
+            claimed: vec![Bytes(0); pools],
+            blocked: vec![false; pools],
+        };
+        let cursors = vec![Cursor::default(); plan.entries.len()];
+        Ok(Self {
+            plan,
+            machine,
+            bytes,
+            state,
+            cursors,
+            seen: None,
+            due: None,
+            counts: Counts::default(),
+        })
+    }
+
+    /// Takes in `input` and pushes what to start, and notes on what happened, to `out`.
+    pub fn handle(&mut self, input: Input, out: &mut Vec<Output>) -> Result<(), ExecutorError> {
+        match input {
+            Input::Event(event) => {
+                if let Some(due) = self.due {
+                    return Err(ExecutorError::StillDue { got: event, due });
+                }
+                if let Some(after) = self.seen
+                    && event <= after
+                {
+                    return Err(ExecutorError::EventBack { got: event, after });
+                }
+                self.due = Some(event);
+                let before = out.len();
+                out.extend(self.undone(event).map(Output::WouldExpire));
+                self.counts.would_expire += (out.len() - before) as u64;
+            }
+            Input::Copied(instance) => {
+                self.copied(instance, out)?;
+                self.walk(out);
+            }
+        }
+        if let Some(event) = self.due
+            && self.missing().is_none()
+        {
+            self.due = None;
+            self.seen = Some(event);
+            out.push(Output::Happens(event));
+            self.walk(out);
+        }
+        Ok(())
+    }
+
+    /// The first step in plan order that the event now due still waits for.
+    pub fn missing(&self) -> Option<Expired> {
+        self.undone(self.due?).next()
+    }
+
+    /// The steps due by `event` that are not done, in plan order.
+    fn undone(&self, event: Event) -> impl Iterator<Item = Expired> {
+        let entries = self.plan.ranked().zip(&self.cursors);
+        let steps = entries.flat_map(move |((rank, entry), cursor)| {
+            let cycles = (cursor.cycle.0..=event.cycle.0).map(Cycle);
+            cycles.flat_map(move |cycle| {
+                let ahead = cycle > cursor.cycle;
+                let done = if ahead { 0 } else { cursor.step.0 as usize };
+                let steps = (0u32..).map(Step).zip(&entry.steps).skip(done);
+                steps.map(move |(step, action)| Expired {
+                    instance: Instance { rank, cycle, step },
+                    expert: entry.expert,
+                    expiry: Event::expiry(cycle, action.expiry),
+                })
+            })
+        });
+        steps.filter(move |step| step.expiry <= event)
+    }
+
+    /// Where picked `expert` runs: where it already lies, on the device that runs it soonest. Counts
+    /// how often it lay in two places or more.
+    pub fn run(&mut self, expert: ExpertId) -> Result<(Run, Places), ExecutorError> {
+        let held = self.machine.pool_ids();
+        let held = held.filter(|(id, _)| !self.machine.is_disk(*id) && self.holds(*id, expert));
+        let places = Places(held.count() as u32);
+        self.counts.runs += 1;
+        if places.0 >= 2 {
+            self.counts.two_places += 1;
+        }
+        let holds = |pool| self.state.held.holds(pool, expert);
+        let run = self.machine.fastest(self.bytes, holds);
+        let run = run.ok_or(ExecutorError::NowhereToRun(expert))?;
+        Ok((run, places))
+    }
+
+    /// Whether `pool` holds `expert`, copied in full.
+    pub fn holds(&self, pool: PoolId, expert: ExpertId) -> bool {
+        self.state.held.holds(pool, expert)
+    }
+
+    /// The bytes held in `pool` or being copied into it.
+    pub fn used(&self, pool: PoolId) -> Bytes {
+        self.state.used[usize::from(pool.0)]
+    }
+
+    /// How many copies `lane` runs.
+    pub fn running(&self, lane: LaneId) -> u32 {
+        let busy = self.state.busy[usize::from(lane.0)].iter();
+        busy.filter(|busy| **busy).count() as u32
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// Takes in that the copy of `instance` is done.
+    fn copied(&mut self, instance: Instance, out: &mut Vec<Output>) -> Result<(), ExecutorError> {
+        let cursor = self.cursors.get_mut(instance.rank.0 as usize);
+        let running = cursor
+            .filter(|cursor| (cursor.cycle, cursor.step) == (instance.cycle, instance.step))
+            .and_then(|cursor| Some((cursor.copying?, cursor)));
+        let ((lane, slot), cursor) = running.ok_or(ExecutorError::UnknownCopy(instance))?;
+        let entry = self.plan.entry(instance.rank);
+        let pool = self.machine.lane(lane).to;
+        self.state.held.set(pool, entry.expert, true);
+        self.state.busy[usize::from(lane.0)][slot.0 as usize] = false;
+        next(instance, entry, cursor, out);
+        Ok(())
+    }
+
+    /// Moves every entry on as far as it goes, in plan order.
+    fn walk(&mut self, out: &mut Vec<Output>) {
+        let Some(seen) = self.seen else {
+            return;
+        };
+        loop {
+            self.state.claimed.fill(Bytes(0));
+            self.state.blocked.fill(false);
+            let mut walk = Walk {
+                machine: &self.machine,
+                bytes: self.bytes,
+                seen,
+                state: &mut self.state,
+                counts: &mut self.counts,
+                out,
+            };
+            let mut again = false;
+            for ((rank, entry), cursor) in self.plan.ranked().zip(&mut self.cursors) {
+                again |= walk.advance(rank, entry, cursor);
+            }
+            if !again {
+                return;
+            }
+        }
+    }
+}
+
+/// One walk over the entries.
+struct Walk<'a> {
+    machine: &'a Machine,
+    bytes: Bytes,
+    seen: Event,
+    state: &'a mut State,
+    counts: &'a mut Counts,
+    out: &'a mut Vec<Output>,
+}
+
+impl Walk<'_> {
+    /// Moves `entry` on as far as it goes. True where it dropped from a pool that an earlier copy of
+    /// this walk waits for space in.
+    fn advance(&mut self, rank: Rank, entry: &Entry, cursor: &mut Cursor) -> bool {
+        let mut again = false;
+        let expert = entry.expert;
+        loop {
+            let instance = Instance {
+                rank,
+                cycle: cursor.cycle,
+                step: cursor.step,
+            };
+            let action = &entry.steps[cursor.step.0 as usize];
+            if cursor.copying.is_some() {
+                return again;
+            }
+            let gate = Event {
+                cycle: cursor.cycle,
+                moment: action.gate,
+            };
+            if gate > self.seen {
+                wait(instance, expert, cursor, Some(Wait::Gate), self.out);
+                return again;
+            }
+            match action.target {
+                Target::Held { pool, lane } => {
+                    if self.state.held.holds(pool, expert) {
+                        self.counts.done_at_once += 1;
+                        next(instance, entry, cursor, self.out);
+                        continue;
+                    }
+                    let from = self.machine.lane(lane).from;
+                    if !self.state.held.holds(from, expert) {
+                        let source = Some(Wait::Source { pool: from });
+                        wait(instance, expert, cursor, source, self.out);
+                        return again;
+                    }
+                    let at = usize::from(pool.0);
+                    if !self.state.room(pool, self.bytes) {
+                        self.state.blocked[at] = true;
+                        let space = Some(Wait::Space { pool });
+                        wait(instance, expert, cursor, space, self.out);
+                        return again;
+                    }
+                    let Some(slot) = self.state.free_slot(lane) else {
+                        self.state.claimed[at] += self.bytes;
+                        let busy = Some(Wait::Lane { lane });
+                        wait(instance, expert, cursor, busy, self.out);
+                        return again;
+                    };
+                    self.state.used[at] += self.bytes;
+                    self.state.busy[usize::from(lane.0)][slot.0 as usize] = true;
+                    cursor.copying = Some((lane, slot));
+                    wait(instance, expert, cursor, None, self.out);
+                    self.counts.copies += 1;
+                    self.out.push(Output::Copy(Copying {
+                        instance,
+                        expert,
+                        lane,
+                        slot,
+                        from,
+                        to: pool,
+                        bytes: self.bytes,
+                    }));
+                    return again;
+                }
+                Target::Dropped { pool } => {
+                    if !self.state.held.holds(pool, expert) {
+                        self.counts.done_at_once += 1;
+                        next(instance, entry, cursor, self.out);
+                        continue;
+                    }
+                    let at = usize::from(pool.0);
+                    self.state.held.set(pool, expert, false);
+                    self.state.used[at] -= self.bytes;
+                    again |= self.state.blocked[at];
+                    self.counts.drops += 1;
+                    self.out.push(Output::Drop(Dropping {
+                        instance,
+                        expert,
+                        pool,
+                        bytes: self.bytes,
+                    }));
+                    next(instance, entry, cursor, self.out);
+                }
+            }
+        }
+    }
+}
+
+/// Notes what the step of `instance` waits for, where that changed.
+fn wait(
+    instance: Instance,
+    expert: ExpertId,
+    cursor: &mut Cursor,
+    wait: Option<Wait>,
+    out: &mut Vec<Output>,
+) {
+    if cursor.wait == wait {
+        return;
+    }
+    cursor.wait = wait;
+    let waiting = Waiting {
+        instance,
+        expert,
+        wait,
+    };
+    out.push(Output::Wait(waiting));
+}
+
+/// Moves the cursor past the step of `instance`, which is done, onto the next cycle after the last.
+fn next(instance: Instance, entry: &Entry, cursor: &mut Cursor, out: &mut Vec<Output>) {
+    wait(instance, entry.expert, cursor, None, out);
+    cursor.copying = None;
+    cursor.step.0 += 1;
+    if cursor.step.0 as usize == entry.steps.len() {
+        cursor.step = Step(0);
+        cursor.cycle.0 += 1;
+    }
+}

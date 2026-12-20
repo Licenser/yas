@@ -1,0 +1,1015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yas plan view</title>
+<style>
+:root {
+  color-scheme: light;
+  --plane: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --ring: rgba(11, 11, 11, 0.10);
+  --wash: rgba(11, 11, 11, 0.04);
+  --neutral-1: #d9d9d9;
+  --neutral-2: #a6a6a6;
+  --neutral-3: #7a7a7a;
+  --critical: #dc3c3d;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --plane: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --ring: rgba(255, 255, 255, 0.10);
+    --wash: rgba(255, 255, 255, 0.05);
+    --neutral-1: #3a3a3a;
+    --neutral-2: #5c5c5c;
+    --neutral-3: #858585;
+    --critical: #dc3c3d;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--plane); color: var(--ink);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+header {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--ring);
+  position: sticky; top: 0; z-index: 5;
+}
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+header .what { color: var(--ink-2); }
+header .load { margin-left: auto; display: flex; gap: 10px; align-items: center; color: var(--ink-2); }
+button, .button {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
+  border-radius: 6px; padding: 3px 10px; cursor: pointer;
+}
+button:hover, .button:hover { background: var(--wash); }
+button[aria-pressed="true"] { border-color: var(--ink); font-weight: 600; }
+input[type="file"] { display: none; }
+input[type="search"], input[type="number"] {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
+  border-radius: 6px; padding: 3px 8px;
+}
+main { padding: 16px 24px 48px; display: grid; gap: 16px; }
+.card {
+  background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 14px 16px;
+  min-width: 0;
+}
+.card h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+.card .sub { color: var(--ink-2); margin: 0 0 10px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.tile { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 10px 12px; }
+.tile .label { color: var(--ink-2); font-size: 12px; }
+.tile .value { font-size: 22px; font-weight: 600; margin-top: 2px; }
+.tile .note { color: var(--ink-2); font-size: 12px; }
+.tile.alert .value::before { content: "\25B2 "; color: var(--critical); font-size: 14px; vertical-align: 3px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.controls .gap { width: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--ink-2); margin: 4px 0 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; }
+.legend i.tri { width: 0; height: 0; border-radius: 0; border-left: 6px solid transparent;
+  border-right: 6px solid transparent; border-bottom: 10px solid var(--critical); }
+svg { display: block; }
+svg text { fill: var(--ink-2); font-size: 11px; }
+svg text.ink { fill: var(--ink); }
+svg .grid { stroke: var(--grid); }
+svg .axis { stroke: var(--axis); }
+.pc0 { fill: var(--neutral-3); } .ps0 { stroke: var(--neutral-3); }
+.pc1 { fill: var(--s1); } .pc2 { fill: var(--s2); } .pc3 { fill: var(--s3); } .pc4 { fill: var(--s4); }
+.pc5 { fill: var(--s5); } .pc6 { fill: var(--s6); } .pc7 { fill: var(--s7); } .pc8 { fill: var(--s8); }
+.ps1 { stroke: var(--s1); } .ps2 { stroke: var(--s2); } .ps3 { stroke: var(--s3); } .ps4 { stroke: var(--s4); }
+.ps5 { stroke: var(--s5); } .ps6 { stroke: var(--s6); } .ps7 { stroke: var(--s7); } .ps8 { stroke: var(--s8); }
+.bg1 { background: var(--s1); } .bg2 { background: var(--s2); } .bg3 { background: var(--s3); } .bg4 { background: var(--s4); }
+.bg5 { background: var(--s5); } .bg6 { background: var(--s6); } .bg7 { background: var(--s7); } .bg8 { background: var(--s8); }
+.bg0 { background: var(--neutral-3); }
+.fixed { fill: var(--neutral-1); } .experts { fill: var(--neutral-2); }
+.band { fill: var(--wash); }
+.layerwait { fill: var(--critical); opacity: 0.35; }
+.waitfill { fill: var(--neutral-2); opacity: 0.8; }
+.crit { fill: var(--critical); } .critline { stroke: var(--critical); }
+.late { stroke: var(--critical); stroke-width: 1.5; }
+[data-k]:hover { opacity: 0.75; }
+.scroll { overflow: auto; max-height: 520px; border: 1px solid var(--ring); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--ink-2); font-weight: 500; position: sticky; top: 0; background: var(--surface); }
+td.num, th.num { text-align: right; }
+.chip {
+  display: inline-block; border: 1px solid var(--ring); border-radius: 6px; padding: 1px 6px; margin: 1px 4px 1px 0;
+  white-space: nowrap; background: var(--wash);
+}
+.chip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+.chip.click { cursor: pointer; }
+.chip.click:hover { border-color: var(--ink-2); }
+.muted { color: var(--ink-2); }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1100px) { .two { grid-template-columns: minmax(0, 1fr); } }
+#tip {
+  position: fixed; pointer-events: none; z-index: 10; display: none; max-width: 380px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15); padding: 8px 10px; font-size: 12px;
+}
+#tip .v { font-weight: 600; font-size: 13px; }
+#tip .r { color: var(--ink-2); }
+#drop {
+  position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 20;
+  background: rgba(37, 125, 224, 0.12); border: 3px dashed var(--s1); font-size: 18px; font-weight: 600;
+}
+#drop.on { display: flex; }
+#empty { padding: 60px 24px; text-align: center; color: var(--ink-2); font-size: 15px; }
+#error { color: var(--critical); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>yas plan view</h1>
+  <span class="what" id="what"></span>
+  <span class="load">
+    <span id="error"></span>
+    <label class="button" for="file">Load trace…</label>
+    <input type="file" id="file" accept=".json,application/json">
+    <span>or drop a trace JSON anywhere</span>
+  </span>
+</header>
+<div id="drop">Drop the trace JSON to view it</div>
+<div id="tip"></div>
+<div id="empty">No trace yet. Load a trace JSON with the button above, or drop one on the page.</div>
+<main id="main" hidden>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Time per token</h2>
+    <p class="sub">Each bar is one token, which runs the plan's cycle once. Click a bar to show that token in the timeline.</p>
+    <div id="tokens"></div>
+  </section>
+
+  <section class="card">
+    <h2>Timeline</h2>
+    <p class="sub">Compute on top, then every lane with one row per slot, drops, how many steps wait for what, would-expire marks, and what each pool holds. Scroll to zoom, drag to pan, hover for details.</p>
+    <div class="controls">
+      <button id="fit">Whole run</button>
+      <button id="zin">Zoom in</button>
+      <button id="zout">Zoom out</button>
+      <span class="gap"></span>
+      <button id="prev">◀ Token</button>
+      <span>token <input type="number" id="tok" min="0" value="0" style="width: 70px"></span>
+      <button id="next">Token ▶</button>
+      <span class="gap"></span>
+      <span class="muted" id="window"></span>
+    </div>
+    <div class="legend" id="legend"></div>
+    <div id="timeline"></div>
+  </section>
+
+  <section class="card">
+    <h2>The plan at a glance</h2>
+    <p class="sub">One row per entry, in plan order (rank 0 on top), across one cycle. Each copy is a solid mark at its gate and a faint bar to its expiry, coloured by the pool it fills; drops are grey marks at their gates. A bar that reaches the right edge expires in the next cycle; windows of a whole cycle or more are left out, so experts that stay put show only their gates.</p>
+    <div class="legend" id="glancelegend"></div>
+    <div id="glance"></div>
+  </section>
+
+  <section class="two">
+    <section class="card">
+      <h2>Steps per layer</h2>
+      <p class="sub">For each layer, the actions whose gate its start or its end opens. Click a chip to list those entries.</p>
+      <div class="scroll" id="perlayer"></div>
+    </section>
+    <section class="card">
+      <h2>Entries in plan order</h2>
+      <p class="sub">Each expert's actions in order: gate → target via lane ⇥ expiry.</p>
+      <div class="controls"><input type="search" id="filter" placeholder="Filter: L3E12, card0, gate:end-L5" style="width: 280px"><span class="muted" id="shown"></span></div>
+      <div class="scroll" id="entries"></div>
+    </section>
+  </section>
+
+  <section class="two">
+    <section class="card">
+      <h2>Where picked experts ran</h2>
+      <p class="sub">Picked experts run where they lie; the fastest device runs one that lies in two places.</p>
+      <div id="runs"></div>
+    </section>
+    <section class="card">
+      <h2>Machine and model</h2>
+      <p class="sub" id="modelline"></p>
+      <div id="machine"></div>
+    </section>
+  </section>
+
+  <section class="two">
+    <section class="card">
+      <h2>Would expire</h2>
+      <p class="sub">Steps that were not done when the layer they are due by could have started. The layer waited for them.</p>
+      <div class="scroll" id="expiries"></div>
+    </section>
+    <section class="card">
+      <h2>Broken limits</h2>
+      <p class="sub">Anything that went over a pool's capacity or a lane's slots, or dropped an expert while it ran.</p>
+      <div id="broken"></div>
+    </section>
+  </section>
+</main>
+
+<script type="application/json" id="trace">__TRACE__</script>
+<script>
+"use strict";
+
+// ---- small helpers -------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtT = (s) => {
+  if (!isFinite(s)) return "–";
+  const a = Math.abs(s);
+  if (a >= 1) return s.toFixed(3) + " s";
+  if (a >= 1e-3) return (s * 1e3).toFixed(2) + " ms";
+  return (s * 1e6).toFixed(1) + " µs";
+};
+// An instant, precise enough to tell copies a few microseconds apart.
+const fmtAt = (t) => (t * 1e3).toFixed(3) + " ms";
+// A tick label, with as many digits as the step between ticks needs.
+const fmtTick = (t, step) => {
+  if (t === 0) return "0";
+  if (step >= 0.1) return t.toFixed(Math.max(0, -Math.floor(Math.log10(step) + 1e-9))) + " s";
+  return (t * 1e3).toFixed(Math.max(0, -Math.floor(Math.log10(step * 1e3) + 1e-9))) + " ms";
+};
+const fmtB = (b) => {
+  if (b >= 2 ** 30) return (b / 2 ** 30).toFixed(2) + " GiB";
+  if (b >= 2 ** 20) return (b / 2 ** 20).toFixed(1) + " MiB";
+  return b + " B";
+};
+const fmtN = (n) => Number(n).toLocaleString("en-US");
+const maxOf = (arr, f, init) => arr.reduce((m, x) => Math.max(m, f(x)), init);
+const pct = (a, b) => (b > 0 ? ((100 * a) / b).toFixed(1) + "%" : "–");
+const expertName = (e) => `L${e.layer}E${e.index}`;
+const momentName = (m) => `${m.edge} L${m.layer}`;
+const momentKey = (m) => `${m.edge}-L${m.layer}`;
+const momentIndex = (m) => 2 * m.layer + (m.edge === "end" ? 1 : 0);
+const expiryName = (x) => (x.cycles > 0 ? `${momentName(x.moment)} +${x.cycles} cycle${x.cycles > 1 ? "s" : ""}` : momentName(x.moment));
+function lastAtOrBefore(arr, t, key) {
+  let lo = 0, hi = arr.length - 1, found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid][key] <= t) { found = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return found;
+}
+
+// ---- the trace and what is derived from it --------------------------------------------------
+
+let T = null; // the trace
+let D = null; // derived
+let view = { t0: 0, t1: 1 };
+
+function derive(trace) {
+  const m = trace.machine;
+  const isDisk = (p) => m.pools[p].capacity === "everything";
+  // Colour slots follow the pool, in id order of the memory pools; the disk is neutral.
+  const slot = [];
+  let n = 0;
+  m.pools.forEach((p, i) => { slot[i] = isDisk(i) ? 0 : (n < 8 ? ++n : 0); });
+  const memory = m.pools.map((p, i) => i).filter((i) => !isDisk(i));
+  const capacity = (p) => (isDisk(p) ? Infinity : m.pools[p].capacity.bytes);
+  const laneName = (l) => `${m.lanes[l].name} (${m.pools[m.lanes[l].from].name}→${m.pools[m.lanes[l].to].name})`;
+  const targetName = (t) => (t.kind === "held"
+    ? `held in ${m.pools[t.pool].name} via ${m.lanes[t.lane].name}`
+    : `dropped from ${m.pools[t.pool].name}`);
+  const end = Math.max(
+    maxOf(trace.tokens, (t) => t.end, 0),
+    maxOf(trace.copies, (c) => c.end, 0),
+    maxOf(trace.layers, (l) => l.end, 0),
+  );
+  // Each layer's share of each device, from the runs.
+  const spanOf = new Map();
+  trace.layers.forEach((l, i) => spanOf.set(`${l.cycle}:${l.layer}`, i));
+  const shares = [];
+  for (const r of trace.runs) {
+    const i = spanOf.get(`${r.cycle}:${r.layer}`);
+    if (i === undefined) continue;
+    const key = `${i}:${r.device}`;
+    let s = shares[key];
+    if (!s) { s = shares[key] = { span: i, device: r.device, cost: 0, n: 0, two: 0, disk: 0 }; }
+    s.cost += r.cost; s.n += 1;
+    if (r.places >= 2) s.two += 1;
+    if (isDisk(r.from)) s.disk += 1;
+  }
+  const shareList = Object.values(shares);
+  // How many steps wait for each thing over time, as steps of a staircase.
+  const waitSeries = {};
+  for (const reason of ["space", "lane", "source"]) {
+    const ev = [];
+    for (const w of trace.waits) {
+      if (w.wait.for !== reason) continue;
+      ev.push([w.start, 1]);
+      ev.push([w.end, -1]);
+    }
+    ev.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const pts = [{ at: 0, n: 0 }];
+    let c = 0;
+    for (const [t, d] of ev) {
+      c += d;
+      if (pts[pts.length - 1].at === t) pts[pts.length - 1].n = c; else pts.push({ at: t, n: c });
+    }
+    const peak = maxOf(pts, (p) => p.n, 0);
+    waitSeries[reason] = { pts, peak, max: Math.max(1, peak) };
+  }
+  const late = new Set(trace.expiries.map((x) => `${x.instance.rank}:${x.instance.cycle}:${x.instance.step}`));
+  const copies = trace.copies.slice().sort((a, b) => a.start - b.start);
+  const drops = trace.drops.slice().sort((a, b) => a.at - b.at);
+  const maxCopy = copies.reduce((a, c) => Math.max(a, c.end - c.start), 0);
+  return { isDisk, slot, memory, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy };
+}
+
+// ---- tooltip ---------------------------------------------------------------------------------
+
+const tip = $("tip");
+function showTip(ev, value, rows) {
+  tip.replaceChildren();
+  const v = document.createElement("div");
+  v.className = "v";
+  v.textContent = value;
+  tip.appendChild(v);
+  for (const r of rows) {
+    const d = document.createElement("div");
+    d.className = "r";
+    d.textContent = r;
+    tip.appendChild(d);
+  }
+  tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + w > window.innerWidth - 8) x = ev.clientX - w - 14;
+  if (y + h > window.innerHeight - 8) y = ev.clientY - h - 14;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+const hideTip = () => { tip.style.display = "none"; };
+
+// ---- summary tiles -------------------------------------------------------------------------
+
+function tiles() {
+  const s = T.summary, c = s.counts, w = s.waits;
+  const copied = s.copied.reduce((a, b) => a + b, 0);
+  const items = [
+    ["Time per token", fmtT(s.per_token), `mean of ${fmtN(s.tokens)} tokens`],
+    ["Steady time per token", fmtT(s.steady_per_token), "mean of the second half"],
+    ["Layers waited", fmtT(s.layers_waited.seconds), `${fmtN(s.layers_waited.count)} layers waited for copies`, s.layers_waited.count > 0],
+    ["Would expire", fmtN(c.would_expire), "late steps a layer waited for", c.would_expire > 0],
+    ["Lay in two places", fmtN(c.two_places), `${pct(c.two_places, c.runs)} of ${fmtN(c.runs)} picks`],
+    ["Copies", fmtN(c.copies), `${fmtB(copied)} moved; ${fmtN(c.drops)} drops`],
+    ["Done at once", fmtN(c.done_at_once), "steps whose target held"],
+    ["Waits for space", fmtN(w.space.count), fmtT(w.space.seconds) + " in all"],
+    ["Waits for a lane", fmtN(w.lane.count), fmtT(w.lane.seconds) + " in all"],
+    ["Waits for a source", fmtN(w.source.count), fmtT(w.source.seconds) + " in all"],
+    ["Broken limits", fmtN(s.broken), s.broken ? "see the list below" : "none", s.broken > 0],
+  ];
+  $("tiles").innerHTML = items.map(([label, value, note, alert]) =>
+    `<div class="tile${alert ? " alert" : ""}"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div><div class="note">${esc(note)}</div></div>`).join("");
+}
+
+// ---- time per token ------------------------------------------------------------------------
+
+function tokenChart() {
+  const host = $("tokens");
+  const W = Math.max(400, host.clientWidth || 800), H = 150, L = 76, B = 22, top = 8;
+  const toks = T.tokens;
+  if (!toks.length) { host.innerHTML = '<p class="muted">No tokens.</p>'; return; }
+  const times = toks.map((t) => t.end - t.start);
+  const max = maxOf(times, (t) => t, 0) || 1;
+  const bw = (W - L - 8) / toks.length;
+  const y = (v) => top + (H - top - B) * (1 - v / max);
+  let s = `<svg width="${W}" height="${H}" role="img" aria-label="Time per token">`;
+  for (const f of [0, 0.5, 1]) {
+    const v = max * f;
+    s += `<line class="grid" x1="${L}" x2="${W - 8}" y1="${y(v)}" y2="${y(v)}"/>`;
+    s += `<text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${esc(v === 0 ? "0" : fmtT(v))}</text>`;
+  }
+  toks.forEach((t, i) => {
+    const x = L + i * bw + Math.min(1, bw * 0.15), w = Math.max(1, bw - 2 * Math.min(1, bw * 0.15));
+    const h = Math.max(1, y(0) - y(times[i]));
+    s += `<rect data-k="tok" data-i="${i}" class="pc1" x="${x}" y="${y(0) - h}" width="${w}" height="${h}" rx="${Math.min(2, w / 2)}"/>`;
+  });
+  s += `<line class="axis" x1="${L}" x2="${W - 8}" y1="${y(0)}" y2="${y(0)}"/>`;
+  const every = Math.max(1, Math.ceil(toks.length / Math.floor((W - L) / 36)));
+  toks.forEach((t, i) => {
+    if (i % every === 0) s += `<text x="${L + (i + 0.5) * bw}" y="${H - 6}" text-anchor="middle">${t.cycle}</text>`;
+  });
+  s += "</svg>";
+  host.innerHTML = s;
+}
+
+// ---- timeline ------------------------------------------------------------------------------
+
+const GUTTER = 150;
+let rows = [];
+
+function layoutRows() {
+  const m = T.machine;
+  rows = [];
+  const add = (r) => rows.push(r);
+  add({ kind: "axis", h: 20, label: "" });
+  add({ kind: "tokens", h: 16, label: "tokens" });
+  add({ kind: "layers", h: 18, label: "layers (wait | fixed | experts)" });
+  m.devices.forEach((d, i) => add({ kind: "device", device: i, h: 14, label: `${d.name} runs` }));
+  add({ kind: "gap", h: 8, label: "" });
+  m.lanes.forEach((l, i) => {
+    for (let s = 0; s < l.slots; s++) {
+      add({ kind: "slot", lane: i, slot: s, h: l.slots > 4 ? 9 : 12, label: s === 0 ? D.laneName(i) : "", first: s === 0 });
+    }
+    add({ kind: "gap", h: 4, label: "" });
+  });
+  D.memory.forEach((p) => add({ kind: "drops", pool: p, h: 12, label: `drops from ${m.pools[p].name}` }));
+  add({ kind: "gap", h: 6, label: "" });
+  for (const reason of ["space", "lane", "source"]) {
+    add({ kind: "wait", reason, h: 24, label: `waiting for ${reason}`, note: `at most ${D.waitSeries[reason].peak} at once` });
+  }
+  add({ kind: "expire", h: 16, label: "would expire" });
+  add({ kind: "gap", h: 6, label: "" });
+  D.memory.forEach((p) => add({ kind: "occ", pool: p, h: 44, label: `${m.pools[p].name} holds`, note: `of ${fmtB(D.capacity(p))}` }));
+  let y = 0;
+  for (const r of rows) { r.y = y; y += r.h + (r.kind === "gap" ? 0 : 2); }
+  return y;
+}
+
+function legend() {
+  const m = T.machine;
+  let s = D.memory.map((p) => `<span><i class="bg${D.slot[p]}"></i>copy into ${esc(m.pools[p].name)}</span>`).join("");
+  s += `<span><i style="background: var(--neutral-1)"></i>layer's fixed part</span>`;
+  s += `<span><i style="background: var(--neutral-2)"></i>experts / waiting steps</span>`;
+  s += `<span><i style="background: var(--critical); opacity: 0.35"></i>layer waits for its copies</span>`;
+  s += `<span><i style="border: 2px solid var(--critical); height: 10px"></i>copy a layer waited for</span>`;
+  s += `<span><i class="tri"></i>would expire</span>`;
+  $("legend").innerHTML = s;
+}
+
+function niceStep(span, px) {
+  const raw = span / Math.max(1, px / 90);
+  const p = 10 ** Math.floor(Math.log10(raw));
+  for (const f of [1, 2, 5, 10]) if (raw <= f * p) return f * p;
+  return 10 * p;
+}
+
+function timeline() {
+  const host = $("timeline");
+  const W = Math.max(600, host.clientWidth || 1000);
+  const H = layoutRows();
+  const { t0, t1 } = view;
+  const PW = W - GUTTER - 8;
+  const x = (t) => GUTTER + ((t - t0) / (t1 - t0)) * PW;
+  const vis = (a, b) => b >= t0 && a <= t1;
+  const cx = (t) => Math.max(GUTTER - 2, Math.min(W, x(t)));
+  const m = T.machine;
+  let s = `<svg id="tl" width="${W}" height="${H}" role="img" aria-label="Timeline">`;
+  s += `<defs><clipPath id="clip"><rect x="${GUTTER}" y="0" width="${PW}" height="${H}"/></clipPath></defs>`;
+  // Grid and axis.
+  const step = niceStep(t1 - t0, PW);
+  let grid = "";
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+    grid += `<line class="grid" x1="${x(t)}" x2="${x(t)}" y1="16" y2="${H}"/>`;
+    grid += `<text x="${x(t)}" y="12" text-anchor="middle">${esc(fmtTick(t, step))}</text>`;
+  }
+  s += grid;
+  let body = "";
+  let labels = "";
+  for (const r of rows) {
+    if (r.label) {
+      const mid = r.y + r.h / 2 + 4 - (r.note ? 6 : 0);
+      labels += `<text class="${r.first || r.kind !== "slot" ? "ink" : ""}" x="${GUTTER - 8}" y="${mid}" text-anchor="end">${esc(r.label)}</text>`;
+      if (r.note) labels += `<text x="${GUTTER - 8}" y="${mid + 12}" text-anchor="end">${esc(r.note)}</text>`;
+    }
+    const y = r.y, h = r.h;
+    if (r.kind === "tokens") {
+      T.tokens.forEach((tk, i) => {
+        if (!vis(tk.start, tk.end)) return;
+        const a = cx(tk.start), b = cx(tk.end);
+        if (i % 2 === 0) body += `<rect class="band" x="${a}" y="16" width="${Math.max(0, b - a)}" height="${H - 16}"/>`;
+        body += `<rect data-k="token" data-i="${i}" class="${i % 2 ? "experts" : "fixed"}" x="${a}" y="${y}" width="${Math.max(1, b - a)}" height="${h}" rx="2"/>`;
+        if (b - a > 28) body += `<text class="ink" x="${(a + b) / 2}" y="${y + h - 4}" text-anchor="middle">t${tk.cycle}</text>`;
+      });
+    } else if (r.kind === "layers") {
+      T.layers.forEach((l, i) => {
+        const due = i ? T.layers[i - 1].end : 0;
+        if (!vis(due, l.end)) return;
+        if (l.start > due) body += `<rect data-k="layerwait" data-i="${i}" class="layerwait" x="${cx(due)}" y="${y}" width="${Math.max(0.5, cx(l.start) - cx(due))}" height="${h}"/>`;
+        const a = cx(l.start), b = cx(l.routed), c = cx(l.end);
+        body += `<rect data-k="layer" data-i="${i}" class="fixed" x="${a}" y="${y}" width="${Math.max(0.5, b - a)}" height="${h}"/>`;
+        body += `<rect data-k="layer" data-i="${i}" class="experts" x="${b}" y="${y}" width="${Math.max(0.5, c - b)}" height="${h}"/>`;
+        if (c - a > 18) body += `<text class="ink" x="${(a + c) / 2}" y="${y + h - 5}" text-anchor="middle">${l.layer}</text>`;
+      });
+    } else if (r.kind === "device") {
+      const cls = `pc${D.slot[m.devices[r.device].pool]}`;
+      D.shareList.forEach((sh, i) => {
+        if (sh.device !== r.device) return;
+        const l = T.layers[sh.span];
+        const a0 = l.routed, b0 = l.routed + sh.cost;
+        if (!vis(a0, b0)) return;
+        const a = cx(a0), b = cx(b0);
+        body += `<rect data-k="share" data-i="${i}" class="${cls}" x="${a}" y="${y + 2}" width="${Math.max(1, b - a)}" height="${h - 4}" rx="1.5"/>`;
+      });
+    } else if (r.kind === "slot") {
+      const cls = `pc${D.slot[m.lanes[r.lane].to]}`;
+      const cs = D.copies;
+      // Copies are sorted by start, so skip those that end before the window.
+      let i = Math.max(0, lastAtOrBefore(cs, t0 - D.maxCopy, "start"));
+      for (; i < cs.length && cs[i].start <= t1; i++) {
+        const c = cs[i];
+        if (c.lane !== r.lane || c.slot !== r.slot || c.end < t0) continue;
+        const a = cx(c.start), b = cx(c.end);
+        const late = D.late.has(`${c.instance.rank}:${c.instance.cycle}:${c.instance.step}`);
+        body += `<rect data-k="copy" data-i="${i}" class="${cls}${late ? " late" : ""}" x="${a}" y="${y}" width="${Math.max(1, b - a - (b - a > 4 ? 1 : 0))}" height="${h}" rx="${Math.min(2, h / 3)}"/>`;
+      }
+    } else if (r.kind === "drops") {
+      const ds = D.drops;
+      let i = Math.max(0, lastAtOrBefore(ds, t0, "at"));
+      for (; i < ds.length && ds[i].at <= t1; i++) {
+        const d = ds[i];
+        if (d.pool !== r.pool || d.at < t0) continue;
+        const a = x(d.at);
+        body += `<rect data-k="drop" data-i="${i}" class="pc0" x="${a - 1}" y="${y}" width="2" height="${h}"/>`;
+      }
+    } else if (r.kind === "wait") {
+      const ser = D.waitSeries[r.reason];
+      let d = "";
+      const pts = ser.pts;
+      const yv = (n) => y + h - (h * n) / ser.max;
+      let started = false;
+      let prev = null;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const nextAt = i + 1 < pts.length ? pts[i + 1].at : D.end;
+        if (nextAt < t0 || p.at > t1) { prev = p; continue; }
+        const a = cx(p.at), b = cx(nextAt);
+        if (!started) { d += `M${a},${y + h}`; started = true; }
+        d += `L${a},${yv(p.n)}L${b},${yv(p.n)}`;
+        prev = p;
+      }
+      if (started) {
+        d += `L${cx(Math.min(t1, D.end))},${y + h}Z`;
+        body += `<path class="waitfill" d="${d}"/>`;
+      }
+      body += `<line class="axis" x1="${GUTTER}" x2="${W - 8}" y1="${y + h}" y2="${y + h}"/>`;
+      void prev;
+    } else if (r.kind === "expire") {
+      T.expiries.forEach((xp, i) => {
+        if (xp.at < t0 || xp.at > t1) return;
+        const a = x(xp.at);
+        body += `<path data-k="expiry" data-i="${i}" class="crit" d="M${a},${y + 2}L${a + 5},${y + h - 2}L${a - 5},${y + h - 2}Z"/>`;
+      });
+    } else if (r.kind === "occ") {
+      const samples = T.occupancy[r.pool] || [];
+      const cap = D.capacity(r.pool);
+      const max = maxOf(samples, (p) => p.used, cap) || 1;
+      const yv = (u) => y + h - (h * u) / max;
+      let d = "";
+      let started = false;
+      for (let i = 0; i < samples.length; i++) {
+        const p = samples[i];
+        const nextAt = i + 1 < samples.length ? samples[i + 1].at : D.end;
+        if (nextAt < t0 || p.at > t1) continue;
+        const a = cx(p.at), b = cx(nextAt);
+        if (!started) { d += `M${a},${y + h}`; started = true; }
+        d += `L${a},${yv(p.used)}L${b},${yv(p.used)}`;
+      }
+      if (started) {
+        d += `L${cx(Math.min(t1, D.end))},${y + h}Z`;
+        body += `<path class="pc${D.slot[r.pool]}" opacity="0.85" d="${d}"/>`;
+      }
+      body += `<line class="critline" stroke-dasharray="4 3" x1="${GUTTER}" x2="${W - 8}" y1="${yv(cap)}" y2="${yv(cap)}"/>`;
+      body += `<line class="axis" x1="${GUTTER}" x2="${W - 8}" y1="${y + h}" y2="${y + h}"/>`;
+    }
+  }
+  s += `<g clip-path="url(#clip)">${body}</g>${labels}`;
+  s += `<line id="cross" class="axis" pointer-events="none" x1="0" x2="0" y1="16" y2="${H}" visibility="hidden"/>`;
+  s += "</svg>";
+  host.innerHTML = s;
+  $("window").textContent = `showing ${fmtAt(t0)} to ${fmtAt(t1)}`;
+  const svg = $("tl");
+  svg.addEventListener("pointermove", (ev) => timelineHover(ev, svg, W, PW));
+  svg.addEventListener("pointerleave", () => { hideTip(); $("cross").setAttribute("visibility", "hidden"); });
+}
+
+function timelineHover(ev, svg, W, PW) {
+  const rect = svg.getBoundingClientRect();
+  const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+  const cross = $("cross");
+  if (px < GUTTER) { cross.setAttribute("visibility", "hidden"); hideTip(); return; }
+  cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+  const t = view.t0 + ((px - GUTTER) / PW) * (view.t1 - view.t0);
+  const m = T.machine;
+  const el = ev.target.closest && ev.target.closest("[data-k]");
+  if (el) {
+    const i = +el.dataset.i;
+    const k = el.dataset.k;
+    if (k === "copy") {
+      const c = D.copies[i];
+      const action = T.plan.entries[c.instance.rank].steps[c.instance.step];
+      const late = D.late.has(`${c.instance.rank}:${c.instance.cycle}:${c.instance.step}`);
+      return showTip(ev, `${expertName(c.expert)} → ${m.pools[c.to].name}`, [
+        `copy over ${D.laneName(c.lane)}, slot ${c.slot}`,
+        `${fmtAt(c.start)} to ${fmtAt(c.end)} (${fmtT(c.end - c.start)}), ${fmtB(c.bytes)}`,
+        `rank ${c.instance.rank}, step ${c.instance.step}, cycle ${c.instance.cycle}`,
+        `gate ${momentName(action.gate)}, expiry ${expiryName(action.expiry)}${late ? " (late)" : ""}`,
+      ]);
+    }
+    if (k === "drop") {
+      const d = D.drops[i];
+      return showTip(ev, `${expertName(d.expert)} dropped from ${m.pools[d.pool].name}`, [
+        `at ${fmtAt(d.at)}`, `rank ${d.instance.rank}, step ${d.instance.step}, cycle ${d.instance.cycle}`]);
+    }
+    if (k === "expiry") {
+      const xp = T.expiries[i];
+      const action = T.plan.entries[xp.instance.rank].steps[xp.instance.step];
+      return showTip(ev, `${expertName(xp.expert)} would expire`, [
+        `${D.targetName(action.target)}`,
+        `expiry ${momentName(xp.expiry.moment)} of cycle ${xp.expiry.cycle}, seen at ${fmtAt(xp.at)}`,
+        `rank ${xp.instance.rank}, step ${xp.instance.step}, cycle ${xp.instance.cycle}`]);
+    }
+    if (k === "layerwait") {
+      const l = T.layers[i];
+      const due = i ? T.layers[i - 1].end : 0;
+      return showTip(ev, `layer ${l.layer} of token ${l.cycle} waits ${fmtT(l.start - due)} for its copies`, [
+        `${fmtAt(due)} to ${fmtAt(l.start)}`]);
+    }
+    if (k === "layer") {
+      const l = T.layers[i];
+      return showTip(ev, `layer ${l.layer} of token ${l.cycle}: ${fmtT(l.end - l.start)}`, [
+        `fixed part ${fmtT(l.routed - l.start)}, experts ${fmtT(l.end - l.routed)}`,
+        `${fmtAt(l.start)} to ${fmtAt(l.end)}`]);
+    }
+    if (k === "token") {
+      const tk = T.tokens[i];
+      return showTip(ev, `token ${tk.cycle}: ${fmtT(tk.end - tk.start)}`, [`${fmtAt(tk.start)} to ${fmtAt(tk.end)}`]);
+    }
+    if (k === "share") {
+      const sh = D.shareList[i];
+      const l = T.layers[sh.span];
+      const rows2 = [`${sh.n} expert${sh.n === 1 ? "" : "s"} in layer ${l.layer} of token ${l.cycle}`];
+      if (sh.two) rows2.push(`${sh.two} lay in two places`);
+      if (sh.disk) rows2.push(`${sh.disk} read from the disk first`);
+      return showTip(ev, `${m.devices[sh.device].name}: ${fmtT(sh.cost)}`, rows2);
+    }
+  }
+  const row = rows.find((r) => py >= r.y && py < r.y + r.h + 2);
+  if (row && row.kind === "wait") {
+    const ser = D.waitSeries[row.reason];
+    const j = lastAtOrBefore(ser.pts, t, "at");
+    const n = j >= 0 ? ser.pts[j].n : 0;
+    const who = T.waits.filter((w) => w.wait.for === row.reason && w.start <= t && w.end > t);
+    const names = who.slice(0, 6).map((w) => {
+      const what = w.wait.pool !== undefined ? m.pools[w.wait.pool].name : m.lanes[w.wait.lane].name;
+      return `${expertName(w.expert)} (rank ${w.instance.rank}) for ${what}`;
+    });
+    if (who.length > 6) names.push(`and ${who.length - 6} more`);
+    return showTip(ev, `${n} step${n === 1 ? "" : "s"} waiting for ${row.reason}`, [`at ${fmtAt(t)}`, ...names]);
+  }
+  if (row && row.kind === "occ") {
+    const samples = T.occupancy[row.pool] || [];
+    const j = lastAtOrBefore(samples, t, "at");
+    const used = j >= 0 ? samples[j].used : 0;
+    const cap = D.capacity(row.pool);
+    return showTip(ev, `${fmtB(used)} of ${fmtB(cap)}`, [`${m.pools[row.pool].name} at ${fmtAt(t)}`, `${pct(used, cap)} full, copies running included`]);
+  }
+  showTip(ev, fmtAt(t), []);
+}
+
+function setView(t0, t1) {
+  const span = Math.max(1e-6, t1 - t0);
+  const end = Math.max(D.end, 1e-6);
+  if (span >= end) { t0 = 0; t1 = end; } else {
+    if (t0 < 0) { t1 -= t0; t0 = 0; }
+    if (t1 > end) { t0 -= t1 - end; t1 = end; }
+  }
+  view = { t0, t1 };
+  timeline();
+}
+
+function showToken(i) {
+  const n = T.tokens.length;
+  if (!n) return;
+  i = Math.max(0, Math.min(n - 1, i));
+  $("tok").value = T.tokens[i].cycle;
+  const tk = T.tokens[i];
+  const pad = (tk.end - tk.start) * 0.04;
+  setView(tk.start - pad, tk.end + pad);
+}
+
+function wireTimeline() {
+  const host = $("timeline");
+  host.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    const rect = host.getBoundingClientRect();
+    const PW = rect.width - GUTTER - 8;
+    const f = Math.max(0, Math.min(1, (ev.clientX - rect.left - GUTTER) / PW));
+    const at = view.t0 + f * (view.t1 - view.t0);
+    const k = ev.deltaY > 0 ? 1.25 : 0.8;
+    const span = (view.t1 - view.t0) * k;
+    setView(at - f * span, at + (1 - f) * span);
+  }, { passive: false });
+  let drag = null;
+  host.addEventListener("pointerdown", (ev) => { drag = { x: ev.clientX, t0: view.t0, t1: view.t1 }; host.setPointerCapture(ev.pointerId); });
+  host.addEventListener("pointermove", (ev) => {
+    if (!drag || !(ev.buttons & 1)) return;
+    const PW = host.getBoundingClientRect().width - GUTTER - 8;
+    const dt = ((ev.clientX - drag.x) / PW) * (drag.t1 - drag.t0);
+    if (Math.abs(ev.clientX - drag.x) > 2) setView(drag.t0 - dt, drag.t1 - dt);
+  });
+  host.addEventListener("pointerup", () => { drag = null; });
+  $("fit").onclick = () => setView(0, D.end);
+  $("zin").onclick = () => { const c = (view.t0 + view.t1) / 2, h = (view.t1 - view.t0) / 4; setView(c - h, c + h); };
+  $("zout").onclick = () => { const c = (view.t0 + view.t1) / 2, h = view.t1 - view.t0; setView(c - h, c + h); };
+  const current = () => T.tokens.findIndex((tk) => tk.cycle === +$("tok").value);
+  $("prev").onclick = () => showToken(Math.max(0, current() - 1));
+  $("next").onclick = () => showToken(current() + 1);
+  $("tok").onchange = () => showToken(current());
+  $("tokens").addEventListener("pointermove", (ev) => {
+    const el = ev.target.closest && ev.target.closest("[data-k]");
+    if (!el) return hideTip();
+    const tk = T.tokens[+el.dataset.i];
+    showTip(ev, fmtT(tk.end - tk.start), [`token ${tk.cycle}`, `${fmtAt(tk.start)} to ${fmtAt(tk.end)}`]);
+  });
+  $("tokens").addEventListener("pointerleave", hideTip);
+  $("tokens").addEventListener("click", (ev) => {
+    const el = ev.target.closest && ev.target.closest("[data-k]");
+    if (el) { showToken(+el.dataset.i); $("timeline").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  });
+}
+
+// ---- the plan at a glance -----------------------------------------------------------------
+
+function glance() {
+  const host = $("glance");
+  const entries = T.plan.entries;
+  const layers = T.model.layers;
+  const W = Math.max(500, host.clientWidth || 900);
+  const rowH = Math.max(1, Math.min(6, 640 / Math.max(1, entries.length)));
+  const top = 22, L = 70;
+  const H = top + entries.length * rowH + 4;
+  const PW = W - L - 12;
+  const moments = 2 * layers;
+  const x = (i) => L + (i / moments) * PW;
+  const m = T.machine;
+  let s = `<svg id="gl" width="${W}" height="${H}" role="img" aria-label="The plan at a glance">`;
+  for (let l = 0; l <= layers; l++) {
+    const every = Math.max(1, Math.ceil(layers / (PW / 40)));
+    s += `<line class="grid" x1="${x(2 * l)}" x2="${x(2 * l)}" y1="${top - 4}" y2="${H}"/>`;
+    if (l < layers && l % every === 0) s += `<text x="${x(2 * l + 1)}" y="14" text-anchor="middle">L${l}</text>`;
+  }
+  const label = (r) => `<text x="${L - 6}" y="${top + r * rowH + 4}" text-anchor="end">${r}</text>`;
+  s += label(0);
+  if (entries.length > 1) s += label(entries.length - 1);
+  const hh = Math.max(1, rowH - (rowH > 2 ? 1 : 0));
+  entries.forEach((e, r) => {
+    const y = top + r * rowH;
+    e.steps.forEach((a, k) => {
+      const g = x(momentIndex(a.gate) + 0.5);
+      const hit = `data-k="act" data-i="${r}" data-j="${k}"`;
+      if (a.target.kind === "dropped") {
+        s += `<rect ${hit} class="pc0" x="${g - 1}" y="${y}" width="2" height="${hh}"/>`;
+        return;
+      }
+      // The window from gate to expiry is faint, unless it lasts a cycle or more; the gate is solid.
+      const e2 = momentIndex(a.expiry.moment) + moments * a.expiry.cycles;
+      const cls = `pc${D.slot[a.target.pool]}`;
+      if (e2 - momentIndex(a.gate) < moments) {
+        const b = Math.min(x(Math.min(e2, moments)), W - 12);
+        s += `<rect ${hit} class="${cls}" opacity="0.3" x="${g}" y="${y}" width="${Math.max(1, b - g)}" height="${hh}"/>`;
+      }
+      s += `<rect ${hit} class="${cls}" x="${g - 1}" y="${y}" width="3" height="${hh}"/>`;
+    });
+  });
+  s += "</svg>";
+  host.innerHTML = s;
+  $("glancelegend").innerHTML = D.memory.map((p) => `<span><i class="bg${D.slot[p]}"></i>copy into ${esc(m.pools[p].name)}</span>`).join("") +
+    '<span><i class="bg0"></i>drop</span>';
+  const svg = $("gl");
+  svg.addEventListener("pointermove", (ev) => {
+    const el = ev.target.closest && ev.target.closest("[data-k]");
+    if (!el) return hideTip();
+    const e = entries[+el.dataset.i];
+    const steps = e.steps.map((a, k) => `${k}: ${momentName(a.gate)} → ${D.targetName(a.target)} ⇥ ${expiryName(a.expiry)}`);
+    showTip(ev, `${expertName(e.expert)}, rank ${el.dataset.i}`, steps);
+  });
+  svg.addEventListener("pointerleave", hideTip);
+}
+
+// ---- steps per layer and entries -----------------------------------------------------------
+
+function actionChip(a, click) {
+  const cls = a.target.kind === "held" ? D.slot[a.target.pool] : 0;
+  return `<span class="chip${click ? " click" : ""}"${click ? ` data-f="${esc(click)}"` : ""}><i class="bg${cls}"></i>${esc(momentName(a.gate))} → ${esc(D.targetName(a.target))} ⇥ ${esc(expiryName(a.expiry))}</span>`;
+}
+
+function perLayer() {
+  const m = T.machine;
+  const groups = new Map();
+  T.plan.entries.forEach((e) => e.steps.forEach((a) => {
+    const key = momentKey(a.gate);
+    const what = a.target.kind === "held" ? `copy → ${m.pools[a.target.pool].name} via ${m.lanes[a.target.lane].name}` : `drop from ${m.pools[a.target.pool].name}`;
+    const cls = a.target.kind === "held" ? D.slot[a.target.pool] : 0;
+    if (!groups.has(key)) groups.set(key, new Map());
+    const g = groups.get(key);
+    g.set(what, { n: (g.get(what)?.n || 0) + 1, cls });
+  }));
+  const cell = (m2) => {
+    const g = groups.get(momentKey(m2));
+    if (!g) return '<span class="muted">–</span>';
+    return [...g.entries()].map(([what, { n, cls }]) =>
+      `<span class="chip click" data-f="gate:${esc(momentKey(m2))}"><i class="bg${cls}"></i>${n} × ${esc(what)}</span>`).join("");
+  };
+  let s = "<table><thead><tr><th>Layer</th><th>When it starts</th><th>When it ends</th></tr></thead><tbody>";
+  for (let l = 0; l < T.model.layers; l++) {
+    s += `<tr><td class="num">${l}</td><td>${cell({ layer: l, edge: "start" })}</td><td>${cell({ layer: l, edge: "end" })}</td></tr>`;
+  }
+  s += "</tbody></table>";
+  $("perlayer").innerHTML = s;
+  $("perlayer").onclick = (ev) => {
+    const el = ev.target.closest && ev.target.closest("[data-f]");
+    if (!el) return;
+    $("filter").value = el.dataset.f;
+    entriesTable();
+    $("entries").scrollTop = 0;
+  };
+}
+
+let entryText = [];
+function entriesTable() {
+  const m = T.machine;
+  if (entryText.length !== T.plan.entries.length) {
+    entryText = T.plan.entries.map((e) => [
+      expertName(e.expert),
+      ...e.steps.map((a) => `gate:${momentKey(a.gate)} ${momentName(a.gate)} ${D.targetName(a.target)} ${expiryName(a.expiry)}`),
+    ].join(" ").toLowerCase());
+  }
+  const q = $("filter").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const rowsOut = [];
+  let shown = 0;
+  T.plan.entries.forEach((e, r) => {
+    if (q.length && !q.every((w) => entryText[r].includes(w))) return;
+    shown += 1;
+    if (rowsOut.length < 600) {
+      rowsOut.push(`<tr><td class="num">${r}</td><td>${esc(expertName(e.expert))}</td><td>${e.steps.map((a) => actionChip(a)).join("")}</td></tr>`);
+    }
+  });
+  $("entries").innerHTML = `<table><thead><tr><th class="num">Rank</th><th>Expert</th><th>Steps</th></tr></thead><tbody>${rowsOut.join("")}</tbody></table>`;
+  $("shown").textContent = `${fmtN(shown)} of ${fmtN(T.plan.entries.length)} entries${shown > 600 ? ", the first 600 listed" : ""}`;
+  void m;
+}
+
+// ---- runs, machine, expiries, broken -------------------------------------------------------
+
+function runsTable() {
+  const m = T.machine;
+  const per = m.devices.map(() => ({ n: 0, cost: 0, two: 0, disk: 0 }));
+  for (const r of T.runs) {
+    const p = per[r.device];
+    p.n += 1; p.cost += r.cost;
+    if (r.places >= 2) p.two += 1;
+    if (D.isDisk(r.from)) p.disk += 1;
+  }
+  const total = T.runs.length;
+  let s = '<table><thead><tr><th>Device</th><th class="num">Picks run</th><th class="num">Share</th><th class="num">Read from disk</th><th class="num">Lay in two places</th><th class="num">Time in all</th></tr></thead><tbody>';
+  m.devices.forEach((d, i) => {
+    const p = per[i];
+    s += `<tr><td><span class="chip"><i class="bg${D.slot[d.pool]}"></i>${esc(d.name)}</span></td><td class="num">${fmtN(p.n)}</td><td class="num">${pct(p.n, total)}</td><td class="num">${fmtN(p.disk)}</td><td class="num">${fmtN(p.two)}</td><td class="num">${esc(fmtT(p.cost))}</td></tr>`;
+  });
+  s += "</tbody></table>";
+  const byPlaces = {};
+  for (const r of T.runs) byPlaces[r.places] = (byPlaces[r.places] || 0) + 1;
+  s += `<p class="muted">Picks by how many pools besides the disk held them: ${Object.keys(byPlaces).sort().map((k) => `${k}: ${fmtN(byPlaces[k])} (${pct(byPlaces[k], total)})`).join(", ")}.</p>`;
+  $("runs").innerHTML = s;
+}
+
+function machineTables() {
+  const m = T.machine, md = T.model;
+  const w = T.workload;
+  $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtB(md.expert_bytes)}, ${md.picks} picks a token. ` +
+    `${m.name}: ${fmtT(m.layer_fixed)} fixed part a layer.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
+  let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th></tr></thead><tbody>';
+  m.pools.forEach((p, i) => {
+    s += `<tr><td><span class="chip"><i class="bg${D.slot[i]}"></i>${esc(p.name)}</span></td><td class="num">${D.isDisk(i) ? "every expert" : esc(fmtB(p.capacity.bytes))}</td></tr>`;
+  });
+  s += '</tbody></table><br><table><thead><tr><th>Lane</th><th>From → to</th><th class="num">Rate</th><th class="num">Slots</th><th class="num">Copied</th></tr></thead><tbody>';
+  m.lanes.forEach((l, i) => {
+    s += `<tr><td>${esc(l.name)}</td><td>${esc(m.pools[l.from].name)} → ${esc(m.pools[l.to].name)}</td><td class="num">${(l.rate / 1e9).toFixed(2)} GB/s</td><td class="num">${l.slots}</td><td class="num">${esc(fmtB((T.summary.copied || [])[i] || 0))}</td></tr>`;
+  });
+  s += '</tbody></table><br><table><thead><tr><th>Device</th><th>Runs from</th><th class="num">One expert</th></tr></thead><tbody>';
+  m.devices.forEach((d) => {
+    s += `<tr><td>${esc(d.name)}</td><td>${esc(m.pools[d.pool].name)}</td><td class="num">${esc(fmtT(d.expert))}</td></tr>`;
+  });
+  s += "</tbody></table>";
+  $("machine").innerHTML = s;
+}
+
+function expiriesTable() {
+  const xs = T.expiries;
+  if (!xs.length) { $("expiries").innerHTML = '<p class="muted" style="padding: 8px">None.</p>'; return; }
+  const byCycle = {};
+  for (const x of xs) byCycle[x.instance.cycle] = (byCycle[x.instance.cycle] || 0) + 1;
+  let s = `<p class="muted" style="padding: 0 8px">By the cycle of the step: ${Object.keys(byCycle).map((k) => `${k}: ${byCycle[k]}`).join(", ")}.</p>`;
+  s += '<table><thead><tr><th class="num">Seen at</th><th class="num">Cycle</th><th class="num">Rank</th><th>Expert</th><th>Action</th><th>Expiry</th></tr></thead><tbody>';
+  xs.slice(0, 400).forEach((x) => {
+    const a = T.plan.entries[x.instance.rank].steps[x.instance.step];
+    s += `<tr><td class="num">${esc(fmtT(x.at))}</td><td class="num">${x.instance.cycle}</td><td class="num">${x.instance.rank}</td><td>${esc(expertName(x.expert))}</td><td>${esc(D.targetName(a.target))}</td><td>${esc(momentName(x.expiry.moment))} of cycle ${x.expiry.cycle}</td></tr>`;
+  });
+  s += "</tbody></table>";
+  if (xs.length > 400) s += `<p class="muted" style="padding: 8px">The first 400 of ${fmtN(xs.length)}.</p>`;
+  $("expiries").innerHTML = s;
+}
+
+function brokenTable() {
+  const m = T.machine;
+  const bs = T.broken;
+  if (!bs.length) { $("broken").innerHTML = '<p class="muted">None.</p>'; return; }
+  let s = '<table><thead><tr><th class="num">At</th><th>What</th></tr></thead><tbody>';
+  bs.slice(0, 400).forEach((b) => {
+    let what = b.kind;
+    if (b.kind === "pool_over") what = `${m.pools[b.pool].name} held ${fmtB(b.used)} of ${fmtB(b.capacity)}`;
+    if (b.kind === "lane_over") what = `${m.lanes[b.lane].name} ran ${b.running} copies on ${b.slots} slots`;
+    if (b.kind === "dropped_while_running") what = `${expertName(b.expert)} dropped from ${m.pools[b.pool].name} while it ran`;
+    s += `<tr><td class="num">${esc(fmtT(b.at))}</td><td>▲ ${esc(what)}</td></tr>`;
+  });
+  s += "</tbody></table>";
+  $("broken").innerHTML = s;
+}
+
+// ---- loading -------------------------------------------------------------------------------
+
+function show(trace) {
+  for (const key of ["machine", "model", "plan", "tokens", "layers", "copies", "drops", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
+    if (!(key in trace)) throw new Error(`the trace has no "${key}"`);
+  }
+  T = trace;
+  D = derive(trace);
+  entryText = [];
+  $("what").textContent = `${trace.source} · ${trace.machine.name} · ${trace.model.name} · ${trace.plan.entries.length} entries in the plan`;
+  $("empty").hidden = true;
+  $("main").hidden = false;
+  tiles();
+  tokenChart();
+  legend();
+  view = { t0: 0, t1: Math.max(D.end, 1e-6) };
+  timeline();
+  glance();
+  perLayer();
+  $("filter").value = "";
+  entriesTable();
+  runsTable();
+  machineTables();
+  expiriesTable();
+  brokenTable();
+  document.title = `yas plan view · ${trace.machine.name}`;
+}
+
+function load(text, name) {
+  try {
+    show(JSON.parse(text));
+    $("error").textContent = "";
+  } catch (err) {
+    $("error").textContent = `Could not show ${name}: ${err.message}`;
+  }
+}
+
+$("file").addEventListener("change", (ev) => {
+  const f = ev.target.files[0];
+  if (f) f.text().then((t) => load(t, f.name));
+  ev.target.value = "";
+});
+let depth = 0;
+window.addEventListener("dragenter", (ev) => { ev.preventDefault(); depth++; $("drop").classList.add("on"); });
+window.addEventListener("dragover", (ev) => ev.preventDefault());
+window.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; $("drop").classList.remove("on"); } });
+window.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  depth = 0;
+  $("drop").classList.remove("on");
+  const f = ev.dataTransfer.files[0];
+  if (f) f.text().then((t) => load(t, f.name));
+});
+$("filter").addEventListener("input", entriesTable);
+let resizeTimer = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (T) { tokenChart(); timeline(); glance(); } }, 150);
+});
+wireTimeline();
+
+const embedded = JSON.parse($("trace").textContent);
+if (embedded) show(embedded);
+</script>
+</body>
+</html>
