@@ -74,9 +74,14 @@ impl Speed {
 }
 
 /// Writes the seconds gone by since `timed`.
-fn age<S: Serializer>(timed: &Instant, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn age<S: Serializer>(timed: &Instant, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_f64(timed.elapsed().as_secs_f64())
 }
+
+/// A time in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Milliseconds(pub f64);
 
 /// The time a token takes, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]

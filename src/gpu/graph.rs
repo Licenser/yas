@@ -307,7 +307,7 @@ impl Gpu {
     }
 
     /// Whether a capture runs.
-    pub(super) fn is_capturing(&self) -> bool {
+    pub(crate) fn is_capturing(&self) -> bool {
         self.capturing().is_some()
     }
 

@@ -44,6 +44,8 @@ pub(super) struct Disk<'a> {
     pub(super) one: Rate,
     /// What the reads themselves take that a layer waits for, by how many experts come at once.
     pub(super) at_once: AtOnce,
+    /// How many layers waited for reads.
+    pub(super) waited: usize,
     /// How many experts left memory for copies before such a read was timed.
     pub(super) untimed: usize,
     /// Experts on cards that gave up their places in memory, until the cards list them so.
@@ -149,6 +151,7 @@ impl<'a> Disk<'a> {
             ahead: None,
             free: Vec::new(),
             one: Rate::default(),
+            waited: 0,
             at_once: AtOnce::default(),
             untimed: 0,
             alone: Vec::new(),
@@ -261,6 +264,7 @@ impl<'a> Fetch<'_, 'a> {
         }
         let (mut leaving, mut kept) = self.leaving(row);
         let late = coming.len() + missing.len();
+        self.disk.waited += usize::from(late + started.len() > 0);
         let homes = missing.into_iter().try_for_each(|id| {
             // A larger place only where none of its own size is left: a larger expert may need it.
             let home = (self.home((row, id), &mut leaving, Bytes::eq))

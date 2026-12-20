@@ -168,6 +168,19 @@ function draw(stats) {
   measured(stats);
 }
 
+// A row for each number of tokens that layers were timed with: what a layer takes besides its experts
+// on average, against the slowest layer, and how old the oldest time of it is.
+function besides(layers) {
+  const by = Map.groupBy(layers, (layer) => layer.tokens);
+  return [...by].map(([tokens, timed]) => {
+    const took = timed.map((layer) => layer.milliseconds);
+    const mean = took.reduce((sum, ms) => sum + ms, 0) / took.length;
+    const age = Math.max(...timed.map((layer) => layer.age_seconds));
+    const name = `A layer besides its experts, steps of ${whole(tokens)}`;
+    return row(name, mean, Math.max(...took), `${fixed(mean, 3)} ms · ${span(age)} ago`);
+  });
+}
+
 // Draws how fast yas has measured the ways experts go and the places that run them, each against
 // the fastest, and how old each speed is; runs at the largest size of work timed. Hidden while
 // nothing is measured.
@@ -182,14 +195,15 @@ function measured(stats) {
     const many = experts === 1 ? "an expert" : `${whole(experts)} experts and up at once`;
     told.push([`Host · reads ${many} from disk`, read]);
   }
-  for (const { ordinal, from_host: up = [], to_host: down = [], runs = [] } of cards) {
+  for (const { ordinal, from_host: up = [], to_host: down = [], passes = [], steps = [] } of cards) {
     for (const copied of up) {
       told.push([`GPU ${ordinal} · copies from host, ${size(copied.bytes)} and up`, copied]);
     }
     for (const copied of down) {
       told.push([`GPU ${ordinal} · copies to host, ${size(copied.bytes)} and up`, copied]);
     }
-    told.push([`GPU ${ordinal} · runs experts`, runs.at(-1)]);
+    told.push([`GPU ${ordinal} · runs experts in passes`, passes.at(-1)]);
+    told.push([`GPU ${ordinal} · runs experts in steps`, steps.at(-1)]);
   }
   told.push(["Host · runs experts in passes", host.passes?.at(-1)]);
   told.push(["Host · runs experts in steps", host.steps?.at(-1)]);
@@ -197,6 +211,7 @@ function measured(stats) {
   const fastest = Math.max(0, ...known.map(([, timed]) => timed.bytes_per_second));
   const rows = known.map(([name, { bytes_per_second: bytes, age_seconds: age }]) =>
     row(name, bytes, fastest, `${speed(bytes)} · ${span(age)} ago`));
+  rows.push(...besides(stats.lanes?.layers ?? []));
   lanes.hidden = !rows.length;
   lanes.replaceChildren(lanesTitle, ...rows);
 }

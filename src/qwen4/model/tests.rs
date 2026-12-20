@@ -18,8 +18,9 @@ use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, am
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
-use std::slice;
+use serde_json::{Value, json};
 use std::sync::Mutex;
+use std::{iter, slice};
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
 /// for a long call of the delta nets.
@@ -167,6 +168,46 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
                 );
             }
         }
+    }
+}
+
+/// Passes of a token tell what each layer takes besides its experts, and the passes' card what it takes
+/// for those it runs, wherever they lie and whether the layers are captured or queued.
+#[test]
+fn passes_of_a_token_time_every_layer_and_the_cards_experts() {
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(24));
+    for gpu in own_of_each_architecture() {
+        for (experts, captures) in [
+            (EVERY, true),
+            (EVERY - 1, true),
+            (EVERY - 1, false),
+            (0, true),
+        ] {
+            gpu.set_captures(captures);
+            let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
+            // Other tests' work on the GPU may spoil the times of some passes.
+            let mut read = iter::repeat_with(|| {
+                each(&model, &tokens, &[1; 24]);
+                serde_json::to_value(model.places().lanes()).unwrap()
+            });
+            let rows = |told: &Value| told["layers"].as_array().map_or(0, Vec::len);
+            let told = read.by_ref().take(20).find(|told| rows(told) == 3);
+            let on = gpu.architecture();
+            let told = told.unwrap_or_else(|| panic!("{on:?} {experts} {captures}: no times"));
+            let layers = told["layers"].as_array().unwrap();
+            let what = format!("{on:?} {experts} {captures}: {told}");
+            for (row, layer) in layers.iter().enumerate() {
+                assert_eq!(
+                    (&layer["row"], &layer["tokens"]),
+                    (&json!(row), &json!(1)),
+                    "{what}"
+                );
+                assert!(layer["milliseconds"].as_f64().unwrap() > 0.0, "{what}");
+            }
+            let ran = told["cards"][0]["steps"].as_array().unwrap();
+            assert!(!ran.is_empty() || experts == 0, "{what}");
+        }
+        gpu.set_captures(true);
     }
 }
 

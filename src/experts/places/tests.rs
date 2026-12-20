@@ -1127,6 +1127,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
     let untimed = json!({
         "cards": [],
         "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
+        "layers": [],
     });
     assert_eq!(lanes(&places), untimed);
     {

@@ -280,6 +280,7 @@ fn the_lanes_are_what_was_told_last() {
     let expected = json!({
         "cards": [],
         "host": {"one_from_disk": null, "from_disk": [], "passes": [], "steps": []},
+        "layers": [],
     });
     assert_eq!(said(&board)["lanes"], expected);
 }

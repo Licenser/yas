@@ -807,6 +807,20 @@ impl Marker {
     }
 }
 
+/// A point in the queue of a GPU's work, which records when the GPU reaches it.
+#[derive(Debug)]
+pub(crate) struct Reached(Event);
+
+impl Reached {
+    /// The work queued from here to `end`.
+    pub(crate) fn until(self, end: Self) -> TimedWork {
+        TimedWork {
+            start: self.0,
+            end: end.0,
+        }
+    }
+}
+
 /// Work queued on a GPU between two events that record when it reaches them.
 #[derive(Debug)]
 pub(crate) struct TimedWork {
@@ -3525,6 +3539,15 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub fn mark_copies(&self) -> Result<Marker, GpuError> {
         Ok(Marker(self.copies.record(STAGED)?))
+    }
+
+    /// The point after the work queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue it.
+    pub(crate) fn reached(&self) -> Result<Reached, GpuError> {
+        Ok(Reached(self.stream.record(TIMED)?))
     }
 
     /// Runs `queue`, with what it queues on `lane` timed from when the GPU is done with what was

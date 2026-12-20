@@ -1,7 +1,8 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::{Link, Runs};
+use crate::experts::costs::{CardLanes, Link, Runs};
 use crate::experts::heat::Heat;
+use crate::experts::limits::STEP_TOKENS;
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::RangeBounds;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Whether memory holds an expert that lies on a card too, so that another may take its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,8 +142,9 @@ pub(crate) struct Card<'a> {
     alone: Coldest,
     arriving: Vec<Arriving<'a>>,
     pub(super) link: Link,
-    /// Its runs of the experts it holds, in passes of many tokens.
-    pub(super) runs: Runs,
+    /// Its runs of the experts it holds, in passes of many tokens and in steps.
+    passes: Runs,
+    steps: Runs,
     /// Each layer's table, by its row, and the zeros that stand in them for experts elsewhere.
     tables: Vec<Tabled>,
     gap: Option<Arc<Buffer<u8>>>,
@@ -163,7 +166,8 @@ impl<'a> Card<'a> {
             alone: Coldest::default(),
             arriving: Vec::new(),
             link: Link::default(),
-            runs: Runs::of(gpu.ordinal()),
+            passes: Runs::of(gpu.ordinal()),
+            steps: Runs::of(gpu.ordinal()),
             tables: Vec::new(),
             gap: None,
         })
@@ -178,6 +182,36 @@ impl<'a> Card<'a> {
         }
         self.layers[row] = Copies::none(experts);
         self.kept[row] = (0..experts).map(|_| None).collect();
+    }
+
+    /// Its runs of the experts it holds in passes of `tokens` tokens.
+    pub(super) fn timings(&self, tokens: usize) -> &Runs {
+        if tokens > STEP_TOKENS {
+            &self.passes
+        } else {
+            &self.steps
+        }
+    }
+
+    /// How long its run of `bytes` of experts takes in a pass of `tokens` tokens, once timed.
+    pub(super) fn takes(&self, tokens: usize, bytes: Bytes) -> Option<Duration> {
+        self.timings(tokens).prices.takes(bytes)
+    }
+
+    /// Learns what its runs timed took, once they are done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when one failed.
+    pub(super) fn learn(&mut self) -> Result<(), GpuError> {
+        self.passes.learn()?;
+        self.steps.learn()
+    }
+
+    /// How fast its copies and its runs of experts went of late.
+    pub(super) fn lanes(&self) -> CardLanes {
+        let (passes, steps) = (&self.passes.prices, &self.steps.prices);
+        CardLanes::of(self.gpu.ordinal(), &self.link, passes, steps)
     }
 
     /// The copies in use of the layer of row `row`.

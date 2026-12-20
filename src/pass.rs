@@ -112,6 +112,7 @@ pub fn run<'a, L: Layers<'a>>(
         if reach.tokens == 0 {
             break;
         }
+        held.enter(Some(layers.moe(layer)))?;
         looked_up.copy(layer)?;
         // A large pass's streamed experts are copied a layer ahead, beside the work before them.
         held.copy_ahead(layers.moe(layer), reach.experts)?;
@@ -144,5 +145,5 @@ pub fn run<'a, L: Layers<'a>>(
             held.copy_ahead(layers.moe(layer + 1), layers.reach(layer + 1).experts)?;
         }
     }
-    Ok(())
+    held.enter(None)
 }

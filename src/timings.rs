@@ -48,7 +48,7 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
     }
 }
 
-/// The latest times of work alike, in seconds for each byte gone over, and when the last was taken.
+/// The latest times of work alike, in seconds or seconds for each byte, and when the last was taken.
 #[derive(Clone, Debug, Default)]
 pub struct Rate<const ENOUGH: usize, const HELD: usize> {
     times: Timings<ENOUGH, HELD>,
@@ -68,7 +68,13 @@ impl<const ENOUGH: usize, const HELD: usize> Rate<ENOUGH, HELD> {
         self.times.typical()
     }
 
-    /// How fast such work goes, as old as its last time.
+    /// When the last was taken.
+    #[must_use]
+    pub fn last(&self) -> Option<Instant> {
+        self.last
+    }
+
+    /// How fast work goes whose times are for each byte, as old as its last time.
     #[must_use]
     pub fn speed(&self) -> Option<Speed> {
         Speed::of(self.typical()?, self.last?)

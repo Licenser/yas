@@ -4,8 +4,8 @@
 use crate::experts::card::Card;
 use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
 use crate::gpu::{
-    Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, TokenPicks, Tokens,
-    int8_row_bytes,
+    Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, Lane, MatrixTable, Slice, TokenPicks,
+    Tokens, int8_row_bytes,
 };
 use crate::rows::RowKernels;
 use std::array;
@@ -20,6 +20,8 @@ pub(super) struct Table {
     gates_ups: MatrixTable,
     downs: MatrixTable,
     limit: f32,
+    /// The bytes of an expert, all of one size.
+    each: Bytes,
 }
 
 impl Table {
@@ -53,6 +55,9 @@ impl Table {
                 gpu.multiplies_singles(&[first]) && there.all(|m| shape(m) == shape(first))
             })
         };
+        let (gates, ups) = gates_ups.split_at(copies.experts.len());
+        let first = [gates, ups, &downs].map(|matrices| matrices.iter().flatten().next());
+        let each = first.iter().flatten().map(|m| m.bytes().len()).sum();
         let limits = there().all(|expert| expert.limit.to_bits() == limit.to_bits());
         if !(limits && alike(&gates_ups) && alike(&downs)) {
             return Ok(None);
@@ -66,6 +71,7 @@ impl Table {
             gates_ups: gpu.matrix_table(&gates_ups, gap.as_ref())?,
             downs: gpu.matrix_table(&downs, gap.as_ref())?,
             limit,
+            each: Bytes(each),
         }))
     }
 
@@ -165,6 +171,8 @@ pub struct Picking<'g> {
     products: Buffer<f32>,
     /// How many experts each token picks.
     used: usize,
+    /// The bytes the card goes over for them.
+    pub(super) bytes: Bytes,
     back: Option<Back<'g>>,
 }
 
@@ -227,9 +235,12 @@ impl<'a> Moe<'a> {
         };
         let rows = (&*rounded, int8_row_bytes(dim));
         let table = card.table(self.row).expect("a layer with a table");
+        let bytes = Bytes(tokens * used * table.each.0);
+        let products = || table.products(&card.kernels, rows, picks, weights);
         Ok(Picking {
-            products: table.products(&card.kernels, rows, picks, weights)?,
+            products: (card.timings(tokens)).time(gpu, Lane::Work, bytes, products)?,
             used,
+            bytes,
             back,
         })
     }
@@ -247,6 +258,7 @@ impl<'a> Moe<'a> {
             mut products,
             used,
             back,
+            ..
         } = picking;
         let Some(Back { ids, missing }) = back else {
             return Ok((products, Known::Nothing));

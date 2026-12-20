@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::experts::ExpertId;
+use crate::experts::besides::LayerTime;
 use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane, Ordinal, TimedWork};
 use crate::probes;
@@ -13,6 +14,7 @@ use crate::timings::{self, Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The latest times of work alike, in seconds for each byte gone over.
@@ -84,6 +86,12 @@ impl Prices {
         Some(self.nearest(over)? * count(over.0))
     }
 
+    /// How long work of `bytes` takes, once any has a price.
+    pub(super) fn takes(&self, bytes: Bytes) -> Option<Duration> {
+        let seconds = self.nearest(bytes)? * count(bytes.0);
+        Some(Duration::from_secs_f64(seconds))
+    }
+
     /// Whether any size has a price.
     fn any(&self) -> bool {
         self.sizes.values().any(|price| price.typical.is_some())
@@ -146,48 +154,47 @@ impl AtOnce {
 pub(super) struct Runs {
     pub(super) prices: Prices,
     /// The piece being timed.
-    timing: Option<Run>,
+    timing: Mutex<Option<Run>>,
 }
 
 /// A piece of a card's work that goes over so many bytes of experts, timed there.
 #[derive(Debug)]
-pub(super) struct Run {
-    pub(super) bytes: Bytes,
-    pub(super) timed: TimedWork,
+struct Run {
+    bytes: Bytes,
+    timed: TimedWork,
 }
 
 impl Runs {
     /// The runs of GPU `gpu`, none timed yet.
     pub(super) fn of(gpu: Ordinal) -> Self {
-        let prices = Prices::none(Priced::Gpu(gpu));
-        Self {
-            prices,
-            timing: None,
-        }
+        Self::priced(Priced::Gpu(gpu))
     }
 
     /// Copies one way between memory and a card, none timed yet.
     fn over_link() -> Self {
-        let prices = Prices::none(Priced::Link);
-        Self {
-            prices,
-            timing: None,
-        }
+        Self::priced(Priced::Link)
     }
 
-    /// Runs `queue`, which queues copies of `bytes` of experts on `gpu`, and times them unless
-    /// others still are; what it gives beside is to be learned.
+    fn priced(of: Priced) -> Self {
+        let (prices, timing) = (Prices::none(of), Mutex::default());
+        Self { prices, timing }
+    }
+
+    /// Runs `queue`, which queues work on `lane` of `gpu` that goes over `bytes` of experts, and times
+    /// it unless other such work still is or a capture takes it.
     pub(super) fn time<R>(
         &self,
         gpu: &Gpu,
+        lane: Lane,
         bytes: Bytes,
         queue: impl FnOnce() -> Result<R, GpuError>,
-    ) -> Result<(R, Option<Run>), GpuError> {
-        if self.timing.is_some() {
-            return Ok((queue()?, None));
+    ) -> Result<R, GpuError> {
+        if self.busy() || gpu.is_capturing() {
+            return queue();
         }
-        let (queued, timed) = gpu.time(Lane::Copies, queue)?;
-        Ok((queued, Some(Run { bytes, timed })))
+        let (queued, timed) = gpu.time(lane, queue)?;
+        *self.timing() = Some(Run { bytes, timed });
+        Ok(queued)
     }
 
     /// As [`Runs::time`] for copies that wait for the work of `gpu` queued so far, without the wait.
@@ -196,25 +203,31 @@ impl Runs {
         gpu: &Gpu,
         bytes: Bytes,
         queue: impl FnOnce() -> Result<R, GpuError>,
-    ) -> Result<(R, Option<Run>), GpuError> {
-        if self.timing.is_none() {
+    ) -> Result<R, GpuError> {
+        if !self.busy() {
             gpu.copies_wait_for_work()?;
         }
-        self.time(gpu, bytes, queue)
+        self.time(gpu, Lane::Copies, bytes, queue)
     }
 
-    /// Learns what the run timed took, once it is done; `run` is timed next.
-    pub(super) fn learn(&mut self, run: Option<Run>) -> Result<(), GpuError> {
-        if let Some(Run { bytes, timed }) = &self.timing
+    /// Learns what the piece timed took, once it is done, so that another is timed next.
+    pub(super) fn learn(&mut self) -> Result<(), GpuError> {
+        let timing = (self.timing.get_mut()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(Run { bytes, timed }) = timing
             && let Some(took) = timed.took()?
         {
             self.prices.push(*bytes, took);
-            self.timing = None;
-        }
-        if self.timing.is_none() {
-            self.timing = run;
+            *timing = None;
         }
         Ok(())
+    }
+
+    fn timing(&self) -> MutexGuard<'_, Option<Run>> {
+        self.timing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn busy(&self) -> bool {
+        self.timing().is_some()
     }
 }
 
@@ -387,14 +400,12 @@ pub(super) struct Rows {
     pub(super) anyway: bool,
 }
 
-/// What a layer told of its work: the copies to its card, the card's run of the experts it held,
-/// the bytes the host went over for those it ran, and what it says of the copies ahead of the next.
+/// What a layer told of its work: the copies to its card, and the bytes the host went over for the
+/// experts it ran.
 #[derive(Debug, Default)]
 pub(super) struct Timed {
     pub(super) copies: Option<Copying>,
-    pub(super) card: Option<Run>,
     pub(super) host: Option<(Bytes, Duration)>,
-    pub(super) told: Option<Told>,
 }
 
 /// Which of a layer's loose experts are copied, and what that says of the next layer.
@@ -548,19 +559,23 @@ pub struct CardLanes {
     /// Copies of experts from host memory by the bytes copied together, and back to it.
     from_host: Vec<Sized>,
     to_host: Vec<Sized>,
-    /// Its runs of the experts it holds in passes of many tokens, by the bytes they went over.
-    runs: Vec<Sized>,
+    /// Its runs of the experts it holds in passes of many tokens, and in steps, by the bytes they went
+    /// over.
+    passes: Vec<Sized>,
+    steps: Vec<Sized>,
 }
 
 impl CardLanes {
-    /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `runs` priced.
-    pub(super) fn of(ordinal: Ordinal, link: &Link, runs: &Prices) -> Self {
+    /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
+    /// `steps` priced.
+    pub(super) fn of(ordinal: Ordinal, link: &Link, passes: &Prices, steps: &Prices) -> Self {
         Self {
             ordinal,
             link: link.rate.speed(),
             from_host: link.up.prices.speeds(),
             to_host: link.down.prices.speeds(),
-            runs: runs.speeds(),
+            passes: passes.speeds(),
+            steps: steps.speeds(),
         }
     }
 }
@@ -584,4 +599,6 @@ pub struct Lanes {
     /// The cards, in their order as places.
     pub(super) cards: Vec<CardLanes>,
     pub(super) host: HostLanes,
+    /// What layers take besides their experts in steps.
+    pub(super) layers: Vec<LayerTime>,
 }
