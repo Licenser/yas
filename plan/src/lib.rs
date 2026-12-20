@@ -24,6 +24,7 @@ pub mod model;
 pub mod page;
 pub mod plan;
 pub mod recording;
+mod roles;
 pub mod sim;
 pub mod trace;
 pub mod units;

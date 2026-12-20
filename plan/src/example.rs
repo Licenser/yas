@@ -9,9 +9,10 @@ mod tests;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target, Transition};
+use crate::roles::{Free, Roles};
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
-    Rates, Seconds, Slots,
+    Bytes, Chance, ExpertId, Experts, Layer, Layers, Picks, PlaceCount, PoolId, Rate, Rates,
+    Seconds, Slots,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -230,46 +231,6 @@ pub enum ExampleError {
     Turns(PoolId),
 }
 
-/// The places of a pool that no expert was given yet.
-struct Free(Vec<Alike>);
-
-impl Free {
-    /// Takes `count` places of the smallest size of which there are as many and that hold `bytes`; gives
-    /// the size.
-    fn take(&mut self, bytes: Bytes, count: u32) -> Option<Bytes> {
-        let fits = |alike: &&mut Alike| alike.bytes >= bytes && alike.count.0 >= count;
-        let places = self.0.iter_mut().find(fits)?;
-        places.count.0 -= count;
-        Some(places.bytes)
-    }
-}
-
-/// The pools and lanes the example builder uses.
-#[derive(Clone, Debug, PartialEq)]
-struct Roles {
-    host: PoolId,
-    /// The lane that reads the disk into the host's memory.
-    read: LaneId,
-    /// Each card's pool and the lane that copies into it from the host.
-    cards: Vec<(PoolId, LaneId)>,
-}
-
-impl Roles {
-    /// Finds the host as the pool a disk is read into that a device runs from, and the cards as
-    /// the other pools devices run from that the host copies into.
-    fn find(machine: &Machine) -> Option<Self> {
-        let runs = |pool: PoolId| machine.devices.iter().any(|device| device.pool == pool);
-        let lanes = machine.lane_ids();
-        let mut reads = lanes.filter(|(_, lane)| machine.is_disk(lane.from) && runs(lane.to));
-        let (read, host) = reads.next().map(|(id, lane)| (id, lane.to))?;
-        let cards = machine
-            .lane_ids()
-            .filter(|(_, lane)| lane.from == host && runs(lane.to));
-        let cards = cards.map(|(id, lane)| (lane.to, id)).collect();
-        Some(Self { host, read, cards })
-    }
-}
-
 /// An example plan, only to have something to run, and the transition to it from a cold start: it keeps
 /// the hottest experts on the cards and in host memory, and rotates a few experts of each layer onto a
 /// card for their layer.
@@ -289,8 +250,7 @@ pub fn example_plan(
     if lookahead == 0 || lookahead >= model.layers.0 {
         return Err(ExampleError::Lookahead);
     }
-    let free = |pool: PoolId| Free(machine.pool(pool).places().to_vec());
-    let mut host = free(roles.host);
+    let mut host = Free::of(machine, roles.host);
     // The size of the smallest of the host's places that hold `bytes`, for one that only passes.
     let via = |bytes: Bytes| {
         let mut places = machine.pool(roles.host).places().iter();
@@ -301,7 +261,7 @@ pub fn example_plan(
     let largest = model.expert_bytes.iter().max().copied().unwrap_or_default();
     let (mut cards, mut turns) = (Vec::new(), Vec::new());
     for &(pool, _) in &roles.cards {
-        let mut card = free(pool);
+        let mut card = Free::of(machine, pool);
         let turn = card.take(largest, settings.rotate * (lookahead + 1));
         turns.push(turn.ok_or(ExampleError::Turns(pool))?);
         cards.push(card);
