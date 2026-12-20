@@ -1,7 +1,11 @@
-use super::{Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, Output, Wait};
+use super::{
+    Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Wait,
+};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
-use crate::plan::{Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, Target};
+use crate::plan::{
+    Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition,
+};
 use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rank,
     Rate, Rates, Seconds, Slot, Slots, Step,
@@ -119,13 +123,23 @@ fn entry(index: u32, steps: Vec<Action>) -> Entry {
 
 /// An executor of `entries` on `machine`, from the holdings `warm` adds to a cold start.
 fn executor(machine: Machine, entries: Vec<Entry>, warm: &[(PoolId, u32)]) -> Executor {
+    moving(machine, Vec::new(), entries, warm)
+}
+
+/// As [`executor`], with `moves` made once before.
+fn moving(
+    machine: Machine,
+    moves: Vec<Entry>,
+    entries: Vec<Entry>,
+    warm: &[(PoolId, u32)],
+) -> Executor {
     let model = model();
     let mut held = Holdings::cold(&machine, &model);
     for &(pool, index) in warm {
         held.set(pool, expert(index), true);
     }
     let plan = Plan::new(model.layers, entries);
-    Executor::new(machine, &model, plan, held).unwrap()
+    Executor::new(machine, &model, Transition { moves }, plan, held).unwrap()
 }
 
 fn feed(executor: &mut Executor, input: Input) -> Vec<Output> {
@@ -159,7 +173,8 @@ fn drops(out: &[Output]) -> Vec<(u32, PoolId)> {
 
 /// What each expert that waits, waits for now.
 fn waiting(executor: &Executor) -> Vec<(u32, Option<Wait>)> {
-    let entries = executor.plan.entries.iter().zip(&executor.cursors);
+    let entries = executor.plan.entries.iter();
+    let entries = entries.zip(&executor.progress.cursors);
     let waits = entries.map(|(entry, cursor)| (entry.expert.index.0, cursor.wait));
     waits.filter(|(_, wait)| wait.is_some()).collect()
 }
@@ -295,7 +310,7 @@ fn each_expert_takes_the_space_of_its_layers_experts() {
     let plan = Plan::new(model.layers, entries);
     let machine = machine(4, 2, 3);
     let cold = Holdings::cold(&machine, &model);
-    let mut executor = Executor::new(machine, &model, plan, cold).unwrap();
+    let mut executor = Executor::new(machine, &model, Transition::default(), plan, cold).unwrap();
     reach(&mut executor, 0, start(0));
     assert_eq!(executor.used(HOST), Bytes::mib(4));
     assert_eq!(executor.running(READ), 2);
@@ -569,7 +584,7 @@ fn hosted(entries: Vec<Entry>, card: u64) -> Executor {
         held.set(HOST, entry.expert, true);
     }
     let plan = Plan::new(model.layers, entries);
-    Executor::new(machine, &model, plan, held).unwrap()
+    Executor::new(machine, &model, Transition::default(), plan, held).unwrap()
 }
 
 /// A layer's row is brought up to date once, when the last of the moves due before the layer runs is
@@ -739,6 +754,7 @@ fn only_a_running_copy_can_be_done() {
     let plan = vec![entry(0, vec![held(HOST, READ, start(0))])];
     let mut executor = executor(machine(4, 4, 1), plan, &[]);
     let stray = Instance {
+        list: List::Plan,
         rank: Rank(0),
         cycle: Cycle(0),
         step: Step(0),
@@ -747,6 +763,7 @@ fn only_a_running_copy_can_be_done() {
     let done = executor.handle(Input::Copied(stray), &mut out);
     assert_eq!(done, Err(ExecutorError::UnknownCopy(stray)));
     let elsewhere = Instance {
+        list: List::Plan,
         rank: Rank(5),
         ..stray
     };
@@ -762,7 +779,7 @@ fn the_first_holdings_must_fit() {
     held.set(HOST, expert(0), true);
     held.set(HOST, expert(1), true);
     let plan = Plan::new(model.layers, Vec::new());
-    let made = Executor::new(machine, &model, plan, held);
+    let made = Executor::new(machine, &model, Transition::default(), plan, held);
     assert_eq!(made.err(), Some(ExecutorError::Overfull(HOST)));
 }
 
@@ -865,4 +882,89 @@ fn every_expert_brought_arrives_in_any_room() {
         reach(&mut executor, 1, start(0));
         assert_eq!(executor.counts().copies, copied, "{what}");
     }
+}
+
+/// A step that puts an expert into `pool` over `lane` once, due by the start of the first layer.
+fn at_first(pool: PoolId, lane: LaneId) -> Action {
+    Action {
+        target: Target::Held { pool, lane },
+        gate: Moment::FIRST,
+        expiry: Expiry::within(start(0)),
+    }
+}
+
+#[test]
+fn a_transition_is_made_once_and_then_let_go() {
+    let moves = vec![entry(0, vec![at_first(HOST, READ)])];
+    let mut executor = moving(machine(4, 4, 1), moves.clone(), Vec::new(), &[]);
+    let out = go_on(&mut executor);
+    assert_eq!(copied(&out), vec![(0, HOST)]);
+    assert_eq!(executor.transition(), Some(&Transition { moves }));
+    finish(&mut executor, &out);
+    assert_eq!(executor.transition(), None);
+    for _ in 0..2 {
+        let out = cycle(&mut executor);
+        assert!(copies(&out).is_empty() && drops(&out).is_empty());
+    }
+    assert!(executor.holds(HOST, expert(0)));
+}
+
+#[test]
+fn a_transition_goes_before_the_plan() {
+    // Both want the read lane's one slot, the plan's expert to come and go in every cycle.
+    let moves = vec![entry(1, vec![at_first(HOST, READ)])];
+    let steps = vec![held(HOST, READ, Moment::FIRST), dropped(HOST, end(0))];
+    let mut executor = moving(machine(4, 4, 1), moves, vec![entry(0, steps)], &[]);
+    let out = go_on(&mut executor);
+    assert_eq!(copied(&out), vec![(1, HOST)]);
+    let out = finish(&mut executor, &out);
+    assert_eq!(copied(&out), vec![(0, HOST)]);
+}
+
+#[test]
+fn a_layer_waits_for_the_moves_of_a_transition_due_by_its_start() {
+    let moves = vec![entry(0, vec![at_first(HOST, READ)])];
+    let mut executor = moving(machine(4, 4, 1), moves, Vec::new(), &[]);
+    let read = go_on(&mut executor);
+    let out = go_on(&mut executor);
+    assert_eq!((started(&out), expired(&out)), (None, 1));
+    let out = finish(&mut executor, &read);
+    assert_eq!(started(&out), Some(Item::Layer(Layer(0))));
+}
+
+#[test]
+fn a_transition_goes_on_into_the_next_cycles() {
+    let later = Action {
+        expiry: Expiry::next(start(0)),
+        ..at_first(HOST, READ)
+    };
+    let moves = vec![entry(0, vec![later])];
+    let mut executor = moving(machine(4, 4, 1), moves, Vec::new(), &[]);
+    let read = go_on(&mut executor);
+    let out = reach(&mut executor, 1, start(0));
+    assert_eq!((started(&out), expired(&out)), (None, 1));
+    assert!(executor.transition().is_some());
+    let out = finish(&mut executor, &read);
+    assert_eq!(started(&out), Some(Item::Layer(Layer(0))));
+    assert_eq!(executor.transition(), None);
+}
+
+#[test]
+fn a_transition_is_done_with_an_expert_before_the_plan_moves_it() {
+    let model = model();
+    let late = Action {
+        expiry: Expiry::within(end(1)),
+        ..at_first(HOST, READ)
+    };
+    let steps = vec![held(CARD, UP, end(0)), dropped(CARD, end(1))];
+    let plan = Plan::new(model.layers, vec![entry(0, steps)]);
+    let made = |step| {
+        let machine = machine(4, 4, 1);
+        let held = Holdings::cold(&machine, &model);
+        let moves = vec![entry(0, vec![step])];
+        Executor::new(machine, &model, Transition { moves }, plan.clone(), held)
+    };
+    let refused = ExecutorError::Transition(PlanError::Late(Rank(0)));
+    assert_eq!(made(late).err(), Some(refused));
+    assert!(made(at_first(HOST, READ)).is_ok());
 }

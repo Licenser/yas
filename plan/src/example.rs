@@ -8,7 +8,7 @@ mod tests;
 
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
-use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
+use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target, Transition};
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PoolId, Rate, Rates, Seconds,
     Slots,
@@ -249,18 +249,20 @@ impl Roles {
     }
 }
 
-/// An example plan, only to have something to run: it keeps the hottest experts on the cards and
-/// in host memory, and rotates a few experts of each layer onto a card for their layer.
+/// An example plan, only to have something to run, and the transition to it from a cold start: it keeps
+/// the hottest experts on the cards and in host memory, and rotates a few experts of each layer onto a
+/// card for their layer.
 ///
-/// An expert kept on a card gets there by way of host memory and leaves no copy there, as nothing takes
-/// its place; one that rotates keeps its copy there, from which it comes back in every cycle. Its
-/// order is the cards' experts, hottest first, then the rotating ones by layer, then the others kept
-/// in host memory, hottest first.
+/// The transition puts every expert where it stays, and those that rotate where each cycle starts with
+/// them, so the plan has only the latter. An expert kept on a card gets there by way of host memory and
+/// leaves no copy there, as nothing takes its place; one that rotates keeps its copy there, from which
+/// it comes back in every cycle. The transition's order is the cards' experts, hottest first, then the
+/// rotating ones by layer, then the others kept in host memory, hottest first.
 pub fn example_plan(
     machine: &Machine,
     model: &Model,
     settings: Settings,
-) -> Result<Plan, ExampleError> {
+) -> Result<(Transition, Plan), ExampleError> {
     let roles = Roles::find(machine).ok_or(ExampleError::NoHost)?;
     let lookahead = settings.lookahead.0;
     if lookahead == 0 || lookahead >= model.layers.0 {
@@ -338,21 +340,23 @@ pub fn example_plan(
         pool: roles.host,
         lane: roles.read,
     };
-    let stable = |target: Target, expert: ExpertId| Action {
+    let once = |target: Target, expiry: Expiry| Action {
         target,
         gate: Moment::FIRST,
-        expiry: Expiry::next(Moment::start(expert.layer)),
+        expiry,
     };
+    let stable = |target, expert: ExpertId| once(target, Expiry::next(Moment::start(expert.layer)));
     let up = |card: usize| {
         let (pool, lane) = roles.cards[card];
         Target::Held { pool, lane }
     };
-    let mut entries = Vec::with_capacity(kept.len() + rotating.len() + hosted.len());
+    let mut moves = Vec::with_capacity(kept.len() + rotating.len() + hosted.len());
+    let mut entries = Vec::with_capacity(rotating.len());
     for (expert, card) in kept {
         let (pool, lane) = roles.cards[card];
         let by = roles.read;
         let steps = vec![stable(Target::Brought { pool, by, lane }, expert)];
-        entries.push(Entry { expert, steps });
+        moves.push(Entry { expert, steps });
     }
     for (expert, card) in rotating {
         let (pool, _) = roles.cards[card];
@@ -367,30 +371,36 @@ pub fn example_plan(
                 Expiry::next(Moment::start(Layer(0)))
             },
         };
-        let mut steps = vec![stable(read, expert)];
-        if own >= lookahead {
+        let (before, steps) = if own >= lookahead {
+            let gate = Moment::start(Layer(own - lookahead));
             let copy = Action {
                 target: up(card),
-                gate: Moment::start(Layer(own - lookahead)),
+                gate,
                 expiry: Expiry::within(Moment::start(expert.layer)),
             };
-            steps.extend([copy, drop]);
+            (vec![once(read, Expiry::within(gate))], vec![copy, drop])
         } else {
-            // The copy for this layer starts near the end of the cycle before.
+            // The copy for this layer starts near the end of the cycle before, so that each cycle starts
+            // with the expert on the card.
             let copy = Action {
                 target: up(card),
                 gate: Moment::start(Layer(layers + own - lookahead)),
                 expiry: Expiry::next(Moment::start(expert.layer)),
             };
-            steps.extend([drop, copy]);
-        }
+            let due = Expiry::within(Moment::start(expert.layer));
+            (vec![once(read, due), once(up(card), due)], vec![drop, copy])
+        };
+        moves.push(Entry {
+            expert,
+            steps: before,
+        });
         entries.push(Entry { expert, steps });
     }
     for expert in hosted {
-        entries.push(Entry {
+        moves.push(Entry {
             expert,
             steps: vec![stable(read, expert)],
         });
     }
-    Ok(Plan::new(model.layers, entries))
+    Ok((Transition { moves }, Plan::new(model.layers, entries)))
 }

@@ -1,12 +1,15 @@
-//! Plans: what each cycle computes, and what each expert that moves should do in it, step by step.
+//! Plans: what each cycle computes, and what each expert that moves should do in it, step by step; and
+//! transitions, the moves made once that take the experts to where a plan starts from.
 //!
 //! A plan runs once for each token. Its items are what the cycle computes, in order: each reads what
 //! the one before it gives, and the first reads the token that the last one gave, so the plan goes round
-//! by itself. Its entries are in the planner's order, which decides between
-//! ready actions that want the same space or lane; each entry is one expert's actions in the order
+//! by itself. Its entries are the experts that move in every cycle, and are back before the first layer
+//! where they were before it. An expert that neither has stays where it lies.
+//!
+//! Entries are in the planner's order, which decides between ready actions that want the same space or
+//! lane, those of a transition first; each entry is one expert's actions in the order
 //! they run, so an expert's next step is simply its next action. An action is a target, so it is
-//! done at once where its target already holds: the first cycle makes every move, and later cycles
-//! only those that rotate.
+//! done at once where its target already holds.
 
 #[cfg(test)]
 mod tests;
@@ -15,17 +18,25 @@ use crate::machine::Machine;
 use crate::model::Model;
 use crate::units::{Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
-/// What a cycle computes, and the moves around it.
+/// What a cycle computes, and the moves around it: lives for as long as its cycles go round.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// What is computed, in order.
     pub items: Vec<Item>,
-    /// The experts that move, in the planner's order: the index is an expert's `Rank`, not its id, so
-    /// the plan holds only the experts that move.
+    /// The experts that move in every cycle, in the planner's order: the index is an expert's `Rank`,
+    /// not its id, so the plan holds only the experts that move.
     pub entries: Vec<Entry>,
+}
+
+/// The moves that take the experts from where they lie to where a plan starts from, as the planner
+/// worked them out: made once, from the plan's first cycle on, and then gone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Transition {
+    /// The experts that move, in the planner's order. Their gates are events of the first cycle.
+    pub moves: Vec<Entry>,
 }
 
 /// Something a cycle computes, done once what it gives is there.
@@ -80,7 +91,7 @@ impl Item {
     }
 }
 
-/// One expert's actions, in the order they run within each cycle.
+/// One expert's actions, in the order they run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub expert: ExpertId,
@@ -233,6 +244,13 @@ pub enum PlanError {
     ExpiresFirst(Rank, Step),
     #[error("step {1:?} of entry {0:?} may drop its expert while its layer runs")]
     DropsWhileRunning(Rank, Step),
+    #[error("entry {0:?} of the transition may still move its expert when the plan first does")]
+    Late(Rank),
+}
+
+/// `entries` with their ranks.
+pub fn ranked(entries: &[Entry]) -> impl Iterator<Item = (Rank, &Entry)> {
+    (0u32..).map(Rank).zip(entries)
 }
 
 impl Plan {
@@ -242,16 +260,6 @@ impl Plan {
             items: Item::cycle(layers),
             entries,
         }
-    }
-
-    /// The entries with their ranks.
-    pub fn ranked(&self) -> impl Iterator<Item = (Rank, &Entry)> {
-        (0u32..).map(Rank).zip(&self.entries)
-    }
-
-    /// The entry of `rank`.
-    pub fn entry(&self, rank: Rank) -> &Entry {
-        &self.entries[rank.0 as usize]
     }
 
     /// Fails unless each item reads what the one before it gives, the first what the last one gives,
@@ -272,29 +280,59 @@ impl Plan {
             }
             before = item;
         }
-        let mut seen = HashSet::with_capacity(self.entries.len());
-        for (rank, entry) in self.ranked() {
-            if entry.steps.is_empty() {
-                return Err(PlanError::NoSteps(rank));
-            }
-            if !model.has(entry.expert) {
-                return Err(PlanError::Expert(rank));
-            }
-            if !seen.insert(entry.expert) {
-                return Err(PlanError::Repeated(rank));
-            }
-            let mut gate = Moment::FIRST;
-            for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
-                check_action(machine, &items, entry.expert, action)
-                    .map_err(|error| error(rank, step))?;
-                if action.gate < gate {
-                    return Err(PlanError::GateBack(rank, step));
-                }
-                gate = action.gate;
+        check_entries(&self.entries, &items, machine, model)
+    }
+}
+
+impl Transition {
+    /// Fails unless the entries hang together as those of a plan do, and each is done with its expert
+    /// before `plan` first moves that.
+    pub fn check(&self, plan: &Plan, machine: &Machine, model: &Model) -> Result<(), PlanError> {
+        let items = plan.items.iter().copied().collect();
+        check_entries(&self.moves, &items, machine, model)?;
+        let first = |entry: &Entry| Some((entry.expert, entry.steps.first()?.gate));
+        let first: HashMap<_, _> = plan.entries.iter().filter_map(first).collect();
+        for (rank, entry) in ranked(&self.moves) {
+            let due = entry.steps.iter().map(|action| action.expiry).max();
+            let gate = first.get(&entry.expert).copied().map(Expiry::within);
+            if gate.is_some_and(|gate| due > Some(gate)) {
+                return Err(PlanError::Late(rank));
             }
         }
         Ok(())
     }
+}
+
+/// Fails unless each of `entries` names an expert of `model` once, and its steps fit `machine`, name
+/// only `items` and follow one another.
+fn check_entries(
+    entries: &[Entry],
+    items: &HashSet<Item>,
+    machine: &Machine,
+    model: &Model,
+) -> Result<(), PlanError> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (rank, entry) in ranked(entries) {
+        if entry.steps.is_empty() {
+            return Err(PlanError::NoSteps(rank));
+        }
+        if !model.has(entry.expert) {
+            return Err(PlanError::Expert(rank));
+        }
+        if !seen.insert(entry.expert) {
+            return Err(PlanError::Repeated(rank));
+        }
+        let mut gate = Moment::FIRST;
+        for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
+            check_action(machine, items, entry.expert, action)
+                .map_err(|error| error(rank, step))?;
+            if action.gate < gate {
+                return Err(PlanError::GateBack(rank, step));
+            }
+            gate = action.gate;
+        }
+    }
+    Ok(())
 }
 
 /// Fails unless `action` of `expert` fits `machine` and names only `items`; the error wants the rank and

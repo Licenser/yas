@@ -5,12 +5,13 @@
 //! start is, the first of a cycle once the token is there that it reads. While none is there, the moves
 //! go on.
 //!
-//! Each entry of the plan has a cursor: a cycle and a step. A step's gate is that event of the
-//! cursor's cycle. Once an entry's last step of cycle `c` is done, its cursor moves to step 0 of
-//! cycle `c + 1`; an entry that runs late simply runs late, and skips nothing.
+//! Each entry has a cursor: a cycle and a step. A step's gate is that event of the
+//! cursor's cycle. Once the last step of a plan's entry is done in cycle `c`, its cursor moves to step 0
+//! of cycle `c + 1`; an entry that runs late simply runs late, and skips nothing. An entry of the
+//! transition is done with its last step, and once all are, the transition is let go.
 //!
-//! On every event and every finished copy the executor walks the entries in plan order and moves
-//! each on as far as it goes:
+//! On every event and every finished copy the executor walks the entries, the transition's and then the
+//! plan's, each in the planner's order, and moves each on as far as it goes:
 //!
 //! - A step whose target already holds is done at once.
 //! - A drop happens once its gate is open; it only frees space, as weights never change.
@@ -39,9 +40,10 @@ mod tests;
 
 use crate::machine::{Capacity, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
-use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target};
+use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked};
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Layer, Places, PoolId, Rank, Slot, Step,
+    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Layer, Layers, Places, PoolId, Rank, Slot,
+    Step,
 };
 use serde::{Deserialize, Serialize};
 use std::mem;
@@ -56,7 +58,10 @@ pub struct Executor {
     bytes: Vec<Bytes>,
     state: State,
     rows: Rows,
-    cursors: Vec<Cursor>,
+    /// The moves made once and where they are, until all are done.
+    transition: Option<(Transition, Progress)>,
+    /// Where the plan's entries are.
+    progress: Progress,
     place: Place,
     /// The latest event that happened, if any.
     seen: Option<Event>,
@@ -104,9 +109,18 @@ pub enum Input {
     Updated(Updating),
 }
 
+/// The list an entry is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum List {
+    Transition,
+    Plan,
+}
+
 /// One step of one entry in one cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Instance {
+    pub list: List,
     pub rank: Rank,
     pub cycle: Cycle,
     pub step: Step,
@@ -206,6 +220,8 @@ pub enum ExecutorError {
     Model(#[from] ModelError),
     #[error(transparent)]
     Plan(#[from] PlanError),
+    #[error("the transition: {0}")]
+    Transition(PlanError),
     #[error("the experts held at first do not fit pool {0:?}")]
     Overfull(PoolId),
     #[error("the holdings are not of this machine and model")]
@@ -268,8 +284,6 @@ struct Rows {
     listed: Holdings,
     /// The rows of each pool that has some, by layer; none for other pools.
     rows: Vec<Vec<Row>>,
-    /// The ranks of each layer's experts, by layer.
-    ranks: Vec<Vec<Rank>>,
 }
 
 /// How a layer's row for a pool stands.
@@ -290,21 +304,16 @@ impl Row {
 }
 
 impl Rows {
-    /// Those for `plan` on `machine`, which have what `held` holds.
-    fn new(machine: &Machine, model: &Model, plan: &Plan, held: &Holdings) -> Self {
+    /// Those for `model` on `machine`, which have what `held` holds.
+    fn new(machine: &Machine, model: &Model, held: &Holdings) -> Self {
         let layers = model.layers.0 as usize;
         let rows = machine.pool_ids().map(|(id, _)| {
             let rows = machine.row(id).map(|_| vec![Row::default(); layers]);
             rows.unwrap_or_default()
         });
-        let mut ranks = vec![Vec::new(); layers];
-        for (rank, entry) in plan.ranked() {
-            ranks[entry.expert.layer.0 as usize].push(rank);
-        }
         Self {
             listed: held.clone(),
             rows: rows.collect(),
-            ranks,
         }
     }
 
@@ -407,17 +416,77 @@ struct Cursor {
     wait: Option<Wait>,
 }
 
+/// Where the entries of a list are.
+#[derive(Clone, Debug)]
+struct Progress {
+    /// Each entry's cursor, by its rank.
+    cursors: Vec<Cursor>,
+    /// The ranks of each layer's experts, by layer.
+    ranks: Vec<Vec<Rank>>,
+}
+
+impl Progress {
+    /// `entries` of a model of `layers` layers before their first step.
+    fn new(entries: &[Entry], layers: Layers) -> Self {
+        let mut ranks = vec![Vec::new(); layers.0 as usize];
+        for (rank, entry) in ranked(entries) {
+            ranks[entry.expert.layer.0 as usize].push(rank);
+        }
+        let cursors = vec![Cursor::default(); entries.len()];
+        Self { cursors, ranks }
+    }
+}
+
+/// Whether the steps of `entry`, one of a transition, are done.
+fn done(entry: &Entry, cursor: &Cursor) -> bool {
+    cursor.step.0 as usize == entry.steps.len()
+}
+
+/// The steps of `entry` due by `event` that are not done.
+fn undone(
+    (list, rank): (List, Rank),
+    entry: &Entry,
+    cursor: &Cursor,
+    event: Event,
+) -> impl Iterator<Item = Expired> {
+    let last = match list {
+        List::Transition => cursor.cycle,
+        List::Plan => event.cycle,
+    };
+    let cycles = (cursor.cycle.0..=last.0).map(Cycle);
+    let steps = cycles.flat_map(move |cycle| {
+        let ahead = cycle > cursor.cycle;
+        let done = if ahead { 0 } else { cursor.step.0 as usize };
+        let steps = (0u32..).map(Step).zip(&entry.steps).skip(done);
+        steps.map(move |(step, action)| Expired {
+            instance: Instance {
+                list,
+                rank,
+                cycle,
+                step,
+            },
+            expert: entry.expert,
+            expiry: Event::expiry(cycle, action.expiry),
+        })
+    });
+    steps.filter(move |step| step.expiry <= event)
+}
+
 impl Executor {
-    /// One that runs `plan` on `machine` for `model`, from what `held` holds.
+    /// One that takes `machine` from what `held` holds by `transition` to where `plan` starts from, and
+    /// runs that for `model`.
     pub fn new(
         machine: Machine,
         model: &Model,
+        transition: Transition,
         plan: Plan,
         held: Holdings,
     ) -> Result<Self, ExecutorError> {
         machine.check()?;
         model.check()?;
         plan.check(&machine, model)?;
+        let checked = transition.check(&plan, &machine, model);
+        checked.map_err(ExecutorError::Transition)?;
         let shaped = held.experts == model.experts
             && held.held.len() == machine.pools.len()
             && held.held.iter().all(|pool| pool.len() == model.count());
@@ -446,7 +515,7 @@ impl Executor {
         let slots = |lane: &crate::machine::Lane| vec![false; lane.slots.0 as usize];
         let busy = machine.lanes.iter().map(slots).collect();
         let pools = machine.pools.len();
-        let rows = Rows::new(&machine, model, &plan, &held);
+        let rows = Rows::new(&machine, model, &held);
         let state = State {
             held,
             used,
@@ -456,14 +525,15 @@ impl Executor {
             blocked: vec![false; pools],
             leaving: Vec::new(),
         };
-        let cursors = vec![Cursor::default(); plan.entries.len()];
+        let once = Progress::new(&transition.moves, model.layers);
         Ok(Self {
+            transition: Some((transition, once)),
+            progress: Progress::new(&plan.entries, model.layers),
             plan,
             machine,
             bytes: model.expert_bytes.clone(),
             state,
             rows,
-            cursors,
             place: Place::default(),
             seen: None,
             due: None,
@@ -611,38 +681,37 @@ impl Executor {
         }
     }
 
-    /// The first step in plan order that the event now due still waits for.
+    /// The transition's entries while there is one, and then the plan's, each with where they are.
+    fn lists(&self) -> impl Iterator<Item = (List, &[Entry], &Progress)> {
+        let once = self.transition.iter();
+        let once = once.map(|(once, progress)| (List::Transition, &once.moves[..], progress));
+        once.chain([(List::Plan, &self.plan.entries[..], &self.progress)])
+    }
+
+    /// The first step in the planner's order that the event now due still waits for.
     pub fn missing(&self) -> Option<Expired> {
         self.undone(self.due?).next()
     }
 
     /// Whether no move of the experts of `layer` is due by `run` any more.
     fn moved(&self, layer: Layer, run: Event) -> bool {
-        let mut ranks = self.rows.ranks[layer.0 as usize].iter();
-        ranks.all(|rank| self.undone_of(*rank, run).next().is_none())
-    }
-
-    /// The steps due by `event` that are not done, in plan order.
-    fn undone(&self, event: Event) -> impl Iterator<Item = Expired> {
-        let ranks = self.plan.ranked().map(|(rank, _)| rank);
-        ranks.flat_map(move |rank| self.undone_of(rank, event))
-    }
-
-    /// The steps of the entry of `rank` due by `event` that are not done.
-    fn undone_of(&self, rank: Rank, event: Event) -> impl Iterator<Item = Expired> {
-        let (entry, cursor) = (self.plan.entry(rank), &self.cursors[rank.0 as usize]);
-        let cycles = (cursor.cycle.0..=event.cycle.0).map(Cycle);
-        let steps = cycles.flat_map(move |cycle| {
-            let ahead = cycle > cursor.cycle;
-            let done = if ahead { 0 } else { cursor.step.0 as usize };
-            let steps = (0u32..).map(Step).zip(&entry.steps).skip(done);
-            steps.map(move |(step, action)| Expired {
-                instance: Instance { rank, cycle, step },
-                expert: entry.expert,
-                expiry: Event::expiry(cycle, action.expiry),
+        self.lists().all(|(list, entries, progress)| {
+            let mut ranks = progress.ranks[layer.0 as usize].iter();
+            ranks.all(|&rank| {
+                let at = rank.0 as usize;
+                let mut due = undone((list, rank), &entries[at], &progress.cursors[at], run);
+                due.next().is_none()
             })
-        });
-        steps.filter(move |step| step.expiry <= event)
+        })
+    }
+
+    /// The steps due by `event` that are not done, in the planner's order.
+    fn undone(&self, event: Event) -> impl Iterator<Item = Expired> {
+        self.lists().flat_map(move |(list, entries, progress)| {
+            let entries = ranked(entries).zip(&progress.cursors);
+            entries
+                .flat_map(move |((rank, entry), cursor)| undone((list, rank), entry, cursor, event))
+        })
     }
 
     /// Where picked `expert` runs: where it already lies, on the device that runs it soonest. Counts
@@ -690,18 +759,32 @@ impl Executor {
         &self.plan
     }
 
+    /// The moves made once, while any of them is still to be done.
+    pub fn transition(&self) -> Option<&Transition> {
+        self.transition.as_ref().map(|(transition, _)| transition)
+    }
+
     pub fn machine(&self) -> &Machine {
         &self.machine
     }
 
     /// Takes in that the copy of `instance` is done.
     fn copied(&mut self, instance: Instance, out: &mut Vec<Output>) -> Result<(), ExecutorError> {
-        let cursor = self.cursors.get_mut(instance.rank.0 as usize);
-        let running = cursor
-            .filter(|cursor| (cursor.cycle, cursor.step) == (instance.cycle, instance.step))
-            .and_then(|cursor| Some((cursor.copying?, cursor)));
-        let ((lane, slot), cursor) = running.ok_or(ExecutorError::UnknownCopy(instance))?;
-        let entry = self.plan.entry(instance.rank);
+        let list = match instance.list {
+            List::Transition => {
+                let once = self.transition.as_mut();
+                once.map(|(once, progress)| (&once.moves, progress))
+            }
+            List::Plan => Some((&self.plan.entries, &mut self.progress)),
+        };
+        let at = instance.rank.0 as usize;
+        let found = list.and_then(|(entries, progress)| {
+            Some((entries.get(at)?, progress.cursors.get_mut(at)?))
+        });
+        let running = found
+            .filter(|(_, cursor)| (cursor.cycle, cursor.step) == (instance.cycle, instance.step))
+            .and_then(|(entry, cursor)| Some((cursor.copying?, entry, cursor)));
+        let ((lane, slot), entry, cursor) = running.ok_or(ExecutorError::UnknownCopy(instance))?;
         let pool = self.machine.lane(lane).to;
         self.state.held.set(pool, entry.expert, true);
         let queue = self.machine.queue(lane);
@@ -746,7 +829,8 @@ impl Executor {
         }
     }
 
-    /// Moves every entry on as far as it goes, in plan order.
+    /// Moves every entry on as far as it goes, in the planner's order, and lets go of a transition that
+    /// is done.
     fn walk(&mut self, out: &mut Vec<Output>) {
         let Some(seen) = self.seen else {
             return;
@@ -764,13 +848,23 @@ impl Executor {
                 out,
             };
             let mut again = false;
-            for ((rank, entry), cursor) in self.plan.ranked().zip(&mut self.cursors) {
-                again |= walk.advance(rank, entry, cursor);
+            let once = self.transition.iter_mut().flat_map(|(once, progress)| {
+                let moves = ranked(&once.moves).zip(&mut progress.cursors);
+                moves.map(|entry| (List::Transition, entry))
+            });
+            let plan = ranked(&self.plan.entries).zip(&mut self.progress.cursors);
+            let plan = plan.map(|entry| (List::Plan, entry));
+            for (list, ((rank, entry), cursor)) in once.chain(plan) {
+                again |= walk.advance((list, rank), entry, cursor);
             }
             if !again {
-                return;
+                break;
             }
         }
+        self.transition.take_if(|(once, progress)| {
+            let mut moves = once.moves.iter().zip(&progress.cursors);
+            moves.all(|(entry, cursor)| done(entry, cursor))
+        });
     }
 }
 
@@ -789,20 +883,21 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Moves `entry` on as far as it goes. True where it dropped from a pool that an earlier copy of
     /// this walk waits for space in.
-    fn advance(&mut self, rank: Rank, entry: &Entry, cursor: &mut Cursor) -> bool {
+    fn advance(&mut self, (list, rank): (List, Rank), entry: &Entry, cursor: &mut Cursor) -> bool {
         let mut again = false;
         let expert = entry.expert;
         let bytes = self.bytes[expert.layer.0 as usize];
         loop {
             let instance = Instance {
+                list,
                 rank,
                 cycle: cursor.cycle,
                 step: cursor.step,
             };
-            let action = &entry.steps[cursor.step.0 as usize];
-            if cursor.copying.is_some() {
+            if cursor.copying.is_some() || done(entry, cursor) {
                 return again;
             }
+            let action = &entry.steps[cursor.step.0 as usize];
             let gate = Event {
                 cycle: cursor.cycle,
                 moment: action.gate,
@@ -922,12 +1017,13 @@ fn wait(
     out.push(Output::Wait(waiting));
 }
 
-/// Moves the cursor past the step of `instance`, which is done, onto the next cycle after the last.
+/// Moves the cursor past the step of `instance`, which is done; past the last of a plan's entry, onto
+/// the next cycle.
 fn next(instance: Instance, entry: &Entry, cursor: &mut Cursor, out: &mut Vec<Output>) {
     wait(instance, entry.expert, cursor, None, out);
     cursor.copying = None;
     cursor.step.0 += 1;
-    if cursor.step.0 as usize == entry.steps.len() {
+    if instance.list == List::Plan && done(entry, cursor) {
         cursor.step = Step(0);
         cursor.cycle.0 += 1;
     }

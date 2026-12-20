@@ -104,13 +104,13 @@ fn a_setup_is_what_yas_told() {
         rotate: 0,
         ..Settings::default()
     };
-    let plan = example_plan(machine, model, settings).unwrap();
+    let (transition, plan) = example_plan(machine, model, settings).unwrap();
     let workload = Workload {
         tokens: Tokens(3),
         seed: 1,
         jitter: Seconds(0.0),
     };
-    let trace = simulate(machine, model, &plan, &workload).unwrap();
+    let trace = simulate(machine, model, &transition, &plan, &workload).unwrap();
     assert_eq!((trace.tokens.len(), trace.summary.broken), (3, 0));
 }
 

@@ -32,24 +32,26 @@
 mod tests;
 
 use crate::executor::{
-    Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Updating, Wait,
+    Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, List, Output, Updating,
+    Wait, Waiting,
 };
 use crate::machine::{Capacity, Machine, Run};
 use crate::model::Model;
-use crate::plan::{Item, Plan};
+use crate::plan::{Item, Plan, Transition};
 use crate::recording::Recording;
 use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, RunMark, Sample, Summary, Tally,
     TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
 };
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rates, Seconds, Time, Tokens,
+    Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rank, Rates, Seconds, Time,
+    Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::mem;
 use thiserror::Error;
 
@@ -79,20 +81,23 @@ pub enum SimError {
 /// The bytes left below which a copy counts as moved, against rounding.
 const MOVED: f64 = 1.0;
 
-/// Runs `plan` on `machine` for `model` as `workload` says, and records what happened.
+/// Runs `plan`, with `transition` to it from a cold start, on `machine` for `model` as `workload` says,
+/// and records what happened.
 pub fn simulate(
     machine: &Machine,
     model: &Model,
+    transition: &Transition,
     plan: &Plan,
     workload: &Workload,
 ) -> Result<Trace, SimError> {
-    run(machine, model, plan, workload, None)
+    run(machine, model, transition, plan, workload, None)
 }
 
 /// As [`simulate`], but the tokens pick what those of `recording`, one of `model`, picked.
 pub fn play(
     machine: &Machine,
     model: &Model,
+    transition: &Transition,
     plan: &Plan,
     workload: &Workload,
     recording: &Recording,
@@ -101,12 +106,13 @@ pub fn play(
     if got < want {
         return Err(SimError::Recorded { got, want });
     }
-    run(machine, model, plan, workload, Some(recording))
+    run(machine, model, transition, plan, workload, Some(recording))
 }
 
 fn run(
     machine: &Machine,
     model: &Model,
+    transition: &Transition,
     plan: &Plan,
     workload: &Workload,
     recording: Option<&Recording>,
@@ -116,8 +122,9 @@ fn run(
         return Err(SimError::Layers { got, want });
     }
     let held = Holdings::cold(machine, model);
-    let executor = Executor::new(machine.clone(), model, plan.clone(), held)?;
-    let mut sim = Sim::new(machine, model, plan, workload, executor);
+    let (once, round) = (transition.clone(), plan.clone());
+    let executor = Executor::new(machine.clone(), model, once, round, held)?;
+    let mut sim = Sim::new(machine, model, transition, plan, workload, executor);
     sim.recording = recording;
     sim.run()?;
     Ok(sim.finish())
@@ -242,6 +249,7 @@ impl Flows {
 struct Sim<'a> {
     machine: &'a Machine,
     model: &'a Model,
+    transition: &'a Transition,
     plan: &'a Plan,
     workload: &'a Workload,
     /// The picks to play back; drawn where none.
@@ -255,8 +263,8 @@ struct Sim<'a> {
     out: Vec<Output>,
     /// The copies running, by where they are in the trace.
     copying: HashMap<Instance, usize>,
-    /// Each entry's wait, by rank: what for, since when, and for which step.
-    waiting: Vec<Option<(Wait, Time, Instance)>>,
+    /// What each entry waits for, where it does, and since when.
+    waiting: BTreeMap<(List, Rank), (Wait, Time, Instance, ExpertId)>,
     waits: Waits,
     /// The experts the layer runs, and the pools they run from, between its routing and its end.
     running: Vec<(ExpertId, PoolId)>,
@@ -287,6 +295,7 @@ impl<'a> Sim<'a> {
     fn new(
         machine: &'a Machine,
         model: &'a Model,
+        transition: &'a Transition,
         plan: &'a Plan,
         workload: &'a Workload,
         executor: Executor,
@@ -307,6 +316,7 @@ impl<'a> Sim<'a> {
         Self {
             machine,
             model,
+            transition,
             plan,
             workload,
             recording: None,
@@ -317,7 +327,7 @@ impl<'a> Sim<'a> {
             flows: machine.lanes.iter().map(flows).collect(),
             out: Vec::new(),
             copying: HashMap::new(),
-            waiting: vec![None; plan.entries.len()],
+            waiting: BTreeMap::new(),
             waits: Waits::default(),
             running: Vec::new(),
             free: vec![Time(0.0); machine.devices.len()],
@@ -646,20 +656,19 @@ impl<'a> Sim<'a> {
                 self.push(end, Happening::Updated(row));
             }
             Output::Wait(waiting) => {
-                let rank = waiting.instance.rank.0 as usize;
-                if let Some((wait, since, instance)) = self.waiting[rank].take() {
-                    self.waits.add(wait, now - since);
-                    if wait != Wait::Gate {
-                        self.spans.push(WaitSpan {
-                            instance,
-                            expert: waiting.expert,
-                            wait,
-                            start: since,
-                            end: now,
-                        });
-                    }
-                }
-                self.waiting[rank] = waiting.wait.map(|wait| (wait, now, waiting.instance));
+                let Waiting {
+                    instance,
+                    expert,
+                    wait,
+                } = waiting;
+                let entry = (instance.list, instance.rank);
+                let before = match wait {
+                    Some(wait) => self.waiting.insert(entry, (wait, now, instance, expert)),
+                    None => self.waiting.remove(&entry),
+                };
+                before
+                    .into_iter()
+                    .for_each(|before| self.waited_for(before));
             }
             Output::WouldExpire(expired) => self.expiries.push(ExpiryMark {
                 instance: expired.instance,
@@ -667,6 +676,21 @@ impl<'a> Sim<'a> {
                 expiry: expired.expiry,
                 at: now,
             }),
+        }
+    }
+
+    /// Records a wait that ends now.
+    fn waited_for(&mut self, (wait, start, instance, expert): (Wait, Time, Instance, ExpertId)) {
+        let end = self.now;
+        self.waits.add(wait, end - start);
+        if wait != Wait::Gate {
+            self.spans.push(WaitSpan {
+                instance,
+                expert,
+                wait,
+                start,
+                end,
+            });
         }
     }
 
@@ -729,22 +753,8 @@ impl<'a> Sim<'a> {
     }
 
     fn finish(mut self) -> Trace {
-        let now = self.now;
-        for (rank, open) in self.waiting.iter_mut().enumerate() {
-            let Some((wait, since, instance)) = open.take() else {
-                continue;
-            };
-            self.waits.add(wait, now - since);
-            if wait != Wait::Gate {
-                let expert = self.plan.entries[rank].expert;
-                self.spans.push(WaitSpan {
-                    instance,
-                    expert,
-                    wait,
-                    start: since,
-                    end: now,
-                });
-            }
+        for open in mem::take(&mut self.waiting).into_values() {
+            self.waited_for(open);
         }
         let mut copied = vec![Bytes(0); self.machine.lanes.len()];
         for copy in &self.copies {
@@ -772,6 +782,7 @@ impl<'a> Sim<'a> {
             source: "simulator".to_owned(),
             machine: self.machine.clone(),
             model: self.model.clone(),
+            transition: self.transition.clone(),
             plan: self.plan.clone(),
             workload: Some(*self.workload),
             tokens: self.tokens,

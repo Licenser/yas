@@ -167,7 +167,7 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     mkdir(&args.out)?;
     for setup in setups {
         let Setup { machine, model } = &setup;
-        let plan = example::example_plan(machine, model, settings)?;
+        let (transition, plan) = example::example_plan(machine, model, settings)?;
         let recording = picks.as_deref().map(|picks| Recording::parse(picks, model));
         let recording = recording.transpose()?;
         let all = recording.as_ref().map_or(Tokens(32), Recording::tokens);
@@ -177,8 +177,8 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
             jitter: Seconds::ms(args.jitter_ms),
         };
         let trace = match &recording {
-            Some(recording) => play(machine, model, &plan, &workload, recording)?,
-            None => simulate(machine, model, &plan, &workload)?,
+            Some(recording) => play(machine, model, &transition, &plan, &workload, recording)?,
+            None => simulate(machine, model, &transition, &plan, &workload)?,
         };
         let name = &machine.name;
         write(
@@ -226,9 +226,10 @@ fn report(name: &str, trace: &Trace) {
     let summary = &trace.summary;
     let (counts, parts) = (summary.counts, summary.parts);
     println!(
-        "{name}: {} entries; {:.2} ms a token ({:.2} ms steady: begin {:.2}, layers {:.2}, head {:.2}, \
+        "{name}: {} experts moved once, {} in every cycle; {:.2} ms a token ({:.2} ms steady: begin {:.2}, layers {:.2}, head {:.2}, \
          sampling {:.2}, waits {:.2}); {} copies; {} rows brought up to date; items waited {} times, {:.2} ms in all, for {} late \
          steps; {} of {} picks lay in two places, {} were read from the disk; {} broken limits",
+        trace.transition.moves.len(),
         trace.plan.entries.len(),
         summary.per_token.0 * 1e3,
         summary.steady_per_token.0 * 1e3,

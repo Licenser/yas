@@ -1,9 +1,9 @@
-use super::{SimError, Workload, play, simulate};
+use super::{SimError, Workload};
 use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
-use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target};
+use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::recording::Recording;
 use crate::trace::{ItemSpan, Parts, Trace};
 use crate::units::{
@@ -89,6 +89,28 @@ fn held(pool: PoolId, lane: LaneId) -> Action {
         gate: Moment::FIRST,
         expiry: Expiry::next(Moment::FIRST),
     }
+}
+
+/// Simulates `plan` from a cold start, with nothing moved before.
+fn simulate(
+    machine: &Machine,
+    model: &Model,
+    plan: &Plan,
+    workload: &Workload,
+) -> Result<Trace, SimError> {
+    super::simulate(machine, model, &Transition::default(), plan, workload)
+}
+
+/// As [`simulate`], with the picks of `recording`.
+fn play(
+    machine: &Machine,
+    model: &Model,
+    plan: &Plan,
+    workload: &Workload,
+    recording: &Recording,
+) -> Result<Trace, SimError> {
+    let nothing = Transition::default();
+    super::play(machine, model, &nothing, plan, workload, recording)
 }
 
 /// A plan for [`model`] in which `entries` move.
@@ -638,12 +660,12 @@ fn a_tokens_parts_add_up_to_its_time() {
     let model = example::model(Skew::Zipf { exponent: 1.0 }, 3);
     let mut waits = Vec::new();
     for (machine, jitter) in example::machines().into_iter().zip([0.0, 1.0, 40.0]) {
-        let plan = example_plan(&machine, &model, Settings::default()).unwrap();
+        let (transition, plan) = example_plan(&machine, &model, Settings::default()).unwrap();
         let workload = Workload {
             jitter: Seconds::ms(jitter),
             ..workload(9, 7)
         };
-        let summary = simulate(&machine, &model, &plan, &workload)
+        let summary = super::simulate(&machine, &model, &transition, &plan, &workload)
             .unwrap()
             .summary;
         let Parts {

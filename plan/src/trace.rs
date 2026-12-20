@@ -4,7 +4,7 @@
 use crate::executor::{Counts, Instance, Updating, Wait};
 use crate::machine::Machine;
 use crate::model::Model;
-use crate::plan::{Event, Item, Plan};
+use crate::plan::{Event, Item, Plan, Transition};
 use crate::sim::Workload;
 use crate::units::{
     Bytes, Cycle, DeviceId, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Slot, Slots, Time,
@@ -13,7 +13,7 @@ use crate::units::{
 use serde::{Deserialize, Serialize};
 
 /// The version of the format, raised when a change would confuse an older page.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 /// Everything one run did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub struct Trace {
     pub source: String,
     pub machine: Machine,
     pub model: Model,
+    /// The moves made once, from where the run began to where the plan starts from.
+    pub transition: Transition,
     pub plan: Plan,
     /// What the simulator was asked to run; none where the engine recorded it.
     pub workload: Option<Workload>,

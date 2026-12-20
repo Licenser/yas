@@ -35,8 +35,9 @@ const AT_ONCE: Expiry = Expiry::within(Moment::end(Layer(0)));
 fn the_example_plan_hangs_together() {
     let model = model(Skew::Zipf { exponent: 1.0 }, 1);
     let machine = one_card();
-    let plan = example_plan(&machine, &model, Settings::default()).unwrap();
+    let (transition, plan) = example_plan(&machine, &model, Settings::default()).unwrap();
     assert_eq!(plan.check(&machine, &model), Ok(()));
+    assert_eq!(transition.check(&plan, &machine, &model), Ok(()));
 }
 
 #[test]
