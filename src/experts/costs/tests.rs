@@ -1,7 +1,9 @@
-use super::{CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth};
+use super::{
+    AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth,
+};
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
-use crate::stats::BytesPerSecond;
+use crate::stats::{BytesPerSecond, ExpertCount};
 use crate::timings::count;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -294,4 +296,22 @@ fn a_card_tells_its_link_and_its_runs() {
         "steps": [],
     });
     assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
+}
+
+/// Reads are asked for from one expert at once to the most, each number as often as a speed needs and
+/// once more after a new start.
+#[test]
+fn reads_at_once_are_asked_for_until_each_number_is_timed() {
+    let asked = |reads: &mut AtOnce, since: Instant| {
+        let mut asked = Vec::new();
+        while let Some(experts) = reads.stale(since, 8) {
+            reads.push(ExpertCount(experts), Bytes(experts), Duration::from_secs(1));
+            asked.push(experts);
+        }
+        asked
+    };
+    let mut reads = AtOnce::default();
+    let all = asked(&mut reads, Instant::now());
+    assert_eq!(all, [1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8]);
+    assert_eq!(asked(&mut reads, Instant::now()), [1, 2, 4, 8]);
 }

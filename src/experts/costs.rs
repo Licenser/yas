@@ -92,6 +92,17 @@ impl Prices {
         Some(Duration::from_secs_f64(seconds))
     }
 
+    /// Whether work of about `bytes` has no price yet, or was last timed before `since`.
+    pub(super) fn stale(&self, bytes: Bytes, since: Instant) -> bool {
+        let size = bytes.0.max(1).ilog2();
+        (self.sizes.get(&size)).is_none_or(|price| price.latest.stale(since))
+    }
+
+    /// Whether work of any size was timed at `since` or later.
+    pub(super) fn timed_since(&self, since: Instant) -> bool {
+        (self.sizes.values()).any(|price| price.latest.last() >= Some(since))
+    }
+
     /// Whether any size has a price.
     fn any(&self) -> bool {
         self.sizes.values().any(|price| price.typical.is_some())
@@ -127,6 +138,13 @@ impl AtOnce {
             let rate = self.0.entry(size).or_default();
             rate.push(took.as_secs_f64() / count(bytes.0));
         }
+    }
+
+    /// The fewest experts, of one, two, four and so on up to `most`, whose reads at once are not timed
+    /// often enough or not since `since`.
+    pub(super) fn stale(&self, since: Instant, most: usize) -> Option<usize> {
+        let stale = |size: &u32| (self.0.get(size)).is_none_or(|rate| rate.stale(since));
+        Some(1 << (0..=most.checked_ilog2()?).find(stale)?)
     }
 
     /// How fast reads went for each number that was timed as often as a rate, the fewest first.
@@ -611,7 +629,7 @@ pub struct HostLanes {
     /// The bytes of the places for experts in its memory.
     #[serde(rename = "room_bytes")]
     pub(super) room: Bytes,
-    /// How many experts are read from disk at once ahead of their layer, where some lie there.
+    /// How many experts are read from disk at once ahead of their layer.
     pub(super) reads_at_once: usize,
     /// How many times it goes over an expert's bytes to run it for one token.
     pub(super) times_over: usize,

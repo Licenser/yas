@@ -1,3 +1,4 @@
+use super::unused::{Unused, blank};
 use super::{Beside, Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::costs::Rate;
@@ -1114,7 +1115,7 @@ fn reads_are_timed_by_how_many_experts_come_at_once() {
         }
     }
     assert!(reads.len() > 1, "{reads:?}");
-    assert_eq!(places.state().disk.as_ref().unwrap().at_once.held(), reads);
+    assert_eq!(places.state().reads.held(), reads);
 }
 
 /// The host tells its room and the layers' experts, and how fast it read experts from disk and ran them
@@ -1148,8 +1149,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
         (0..3).for_each(|_| disk.one.push(1e-9));
         let second = Duration::from_secs(1);
         for _ in 0..3 {
-            disk.at_once
-                .push(ExpertCount(5), Bytes(3_000_000_000), second);
+            (state.reads).push(ExpertCount(5), Bytes(3_000_000_000), second);
         }
     }
     let told = lanes(&places);
@@ -1300,6 +1300,69 @@ fn the_copies_of_swaps_are_timed_each_way() {
         let link = &state.cards[0].link;
         let timed = [&link.up, &link.down].map(|way| way.prices.sizes());
         assert!(timed.iter().all(|sizes| *sizes > 0), "{timed:?}");
+    }
+}
+
+/// The bytes of each expert that the first card holds, by its layer's row and its own number.
+fn on_first_card(places: &Places<'static>, gpu: &Gpu) -> BTreeMap<(usize, usize), Vec<u8>> {
+    let state = places.state();
+    let mut held = BTreeMap::new();
+    let layers = state.layers.iter().enumerate();
+    for (row, layer) in layers.filter_map(|(row, layer)| Some((row, layer.as_ref()?))) {
+        for id in 0..layer.routed.count() {
+            let Some(copy) = state.cards[0].copies(row).get(ExpertId(id)) else {
+                continue;
+            };
+            let file = layer.routed.file(ExpertId(id));
+            let memory = blank(file, gpu).unwrap().remove(0);
+            let to = memory.matrices(file);
+            for (matrix, to) in copy.matrices_on(gpu).unwrap().into_iter().zip(&to) {
+                // SAFETY: nothing reads the memory until the GPU is done.
+                unsafe { gpu.copy_back(matrix, to.bytes()) }.unwrap();
+            }
+            gpu.mark_copies().unwrap().wait().unwrap();
+            held.insert((row, id), to.map(|to| to.bytes()).concat());
+        }
+    }
+    held
+}
+
+/// Every way that no pass used is timed until each has a speed, then each once more when asked anew; every
+/// expert keeps its place and its bytes.
+#[test]
+fn ways_that_passes_leave_unused_are_timed_between_them() {
+    let files: Vec<&Gguf> = (0..3).map(|seed| layer(1070 + seed)).collect();
+    let mut rng = StdRng::seed_from_u64(27);
+    let x = tokens(40, &mut rng);
+    let gpus = cards().map(|[gpu, _]| Some(gpu));
+    for gpu in iter::once(None).chain(gpus) {
+        let seat = |(_, ExpertId(id)): Owner| match gpu {
+            Some(_) if id < 3 => on(0),
+            _ => MEMORY,
+        };
+        let (places, layers) = laid_by(&files, gpu, seat);
+        for (row, layer) in layers.iter().enumerate() {
+            run(&places, row, layer, &x);
+        }
+        let lie = || (places.places(), gpu.map(|gpu| on_first_card(&places, gpu)));
+        let before = lie();
+        let mut unused = Unused::default();
+        // How many reads of one, two, four and eight experts are timed, each as often.
+        for times in [3, 4] {
+            while unused.slice(&places).unwrap() {}
+            let held = BTreeMap::from([0, 1, 2, 3].map(|size| (size, times)));
+            assert_eq!(places.state().reads.held(), held);
+            unused.give_way();
+        }
+        let told = serde_json::to_value(places.lanes()).unwrap();
+        let reads = told["host"]["from_disk"].as_array().unwrap();
+        let reads: Vec<&Value> = reads.iter().map(|read| &read["experts"]).collect();
+        assert_eq!(reads, [1, 2, 4, 8], "{told}");
+        for way in gpu.iter().flat_map(|_| ["from_host", "to_host"]) {
+            let speeds = told["cards"][0][way].as_array().unwrap();
+            assert!(!speeds.is_empty(), "{way}: {told}");
+        }
+        assert!(before == lie(), "an expert moved or changed");
     }
 }
 

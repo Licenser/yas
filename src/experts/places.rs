@@ -7,11 +7,14 @@ pub(super) mod disk;
 mod fixture;
 #[cfg(test)]
 mod tests;
+pub mod unused;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Turn};
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth};
+use crate::experts::costs::{
+    AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Told, Worth,
+};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -20,7 +23,7 @@ use crate::experts::placement::{
     Buffers, Room, Seat, beside_copies, locked_per_table_byte, longest_pass, making_way,
     seats_within, tell_less,
 };
-use crate::experts::places::disk::{Disk, Fetch, gives};
+use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
@@ -286,6 +289,8 @@ struct State<'a> {
     /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
     worth: Worth,
     ram: Option<Bytes>,
+    /// What reads of experts from disk take by themselves, by how many come at once.
+    reads: AtOnce,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -341,6 +346,7 @@ impl<'a> Places<'a> {
                 besides: Besides::default(),
                 worth: Worth::default(),
                 ram: settings.ram,
+                reads: AtOnce::default(),
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -707,9 +713,9 @@ impl<'a> Places<'a> {
                 .collect(),
             host: HostLanes {
                 room: places.map_or(Bytes(0), |layer| layer.routed.room()),
-                reads_at_once: disk.map_or(0, Disk::at_once),
+                reads_at_once: READERS,
                 one_from_disk: disk.and_then(|disk| disk.one.speed()),
-                from_disk: disk.map_or_else(Vec::new, |disk| disk.at_once.speeds()),
+                from_disk: state.reads.speeds(),
                 passes: state.host.speeds(),
                 steps: state.steps.speeds(),
                 ..HostLanes::default()
@@ -1648,6 +1654,7 @@ impl<'a> State<'a> {
                 cards,
                 heats,
                 worth: &mut self.worth,
+                reads: &mut self.reads,
                 next: None,
             }),
             ..Spread::default()
@@ -1903,6 +1910,7 @@ impl<'a> Held<'_, 'a> {
             host,
             steps,
             worth,
+            reads,
             layers,
             disk,
             ..
@@ -1932,6 +1940,7 @@ impl<'a> Held<'_, 'a> {
                 cards,
                 heats,
                 worth,
+                reads,
                 next: next.as_ref().map(|next| next.row),
             }),
         };

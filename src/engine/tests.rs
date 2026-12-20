@@ -2,6 +2,7 @@ use super::ahead::Copying;
 use super::between::Work;
 use super::learned::START;
 use super::queue::queue;
+use super::unused::Unused;
 use super::{
     Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
     Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
@@ -1716,6 +1717,25 @@ fn told(board: &Board) -> (u64, Vec<usize>, Vec<u64>) {
 #[test]
 fn the_experts_are_told_between_answers_while_somebody_looks() {
     on_each_counting(told_while_somebody_looks);
+}
+
+/// After each answer the ways experts go that it left unused are timed once more, each in a slice of its
+/// own, and then no more until the next.
+#[test]
+fn ways_left_unused_are_timed_after_each_answer() {
+    on_each_counting(|tiny| {
+        let mut desk = Desk {
+            model: &mut tiny.model,
+            idle: Idle::default(),
+        };
+        let mut unused = Unused::new();
+        for _ in ["the load", "an answer"] {
+            assert!(unused.slice(&mut desk));
+            while unused.slice(&mut desk) {}
+            assert!(!unused.slice(&mut desk));
+            unused.give_way();
+        }
+    });
 }
 
 /// [`the_experts_are_told_between_answers_while_somebody_looks`] with the model of `tiny`.

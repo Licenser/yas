@@ -8,6 +8,7 @@ mod queue;
 mod teller;
 #[cfg(test)]
 mod tests;
+mod unused;
 
 pub use learned::{Learned, LearnedError};
 pub use queue::Queue;
@@ -40,6 +41,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use unused::Unused;
 
 /// The marks a sequence has for earlier user turns beside the three that each prompt leaves: in front
 /// of its last user turn, in front of its trailer, and at its end.
@@ -997,9 +999,9 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// answer, `drafts` hold what decodes a new conversation with drafts and the breaker that rests the
 /// drafter, where something drafts for the model, `teller` the board that counts what each answer
 /// came to, and `cards` are all GPUs that work on the answers. While no job waits it does the work
-/// between answers, in the order of its list: it learns the picks, tells the board what somebody
-/// looks at, copies the conversations on the GPU to host memory, and times the products that the
-/// answers made.
+/// between answers, in the order of its list: it learns the picks, tells the board what somebody looks
+/// at, copies the conversations on the GPU to host memory, and times the products that the answers made
+/// and the ways experts go that the last one left unused.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1018,11 +1020,17 @@ pub fn serve(
     let (drafts, breaker) = drafts.unzip();
     let mut breaker = breaker.flatten();
     let mut products = Products::new(cards);
+    let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
     loop {
-        let works: &mut [&mut dyn Work<Desk>] =
-            &mut [&mut learned, &mut teller, &mut Copying, &mut products];
+        let works: &mut [&mut dyn Work<Desk>] = &mut [
+            &mut learned,
+            &mut teller,
+            &mut Copying,
+            &mut products,
+            &mut unused,
+        ];
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };

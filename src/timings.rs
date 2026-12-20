@@ -80,6 +80,12 @@ impl<const ENOUGH: usize, const HELD: usize> Rate<ENOUGH, HELD> {
         Speed::of(self.typical()?, self.last?)
     }
 
+    /// Whether they have no median yet, or the last was taken before `since`.
+    #[must_use]
+    pub fn stale(&self, since: Instant) -> bool {
+        self.typical().is_none() || self.last.is_none_or(|last| last < since)
+    }
+
     /// How many times are kept.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {

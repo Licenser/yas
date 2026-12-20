@@ -26,10 +26,10 @@ use std::time::Instant;
 use std::{io, ptr};
 
 /// The most bytes a read takes, so that the crew shares an expert's.
-const PIECE: usize = 1 << 20;
+pub(super) const PIECE: usize = 1 << 20;
 
 /// The experts read at once ahead of a layer, as many as keep a fast disk busy.
-const READERS: usize = 8;
+pub(super) const READERS: usize = 8;
 
 /// The files that experts are read from, and what their reading waits for.
 #[derive(Debug)]
@@ -42,8 +42,6 @@ pub(super) struct Disk<'a> {
     free: Vec<Home>,
     /// What a read of one expert that a layer waits for takes, in seconds a byte.
     pub(super) one: Rate,
-    /// What the reads themselves take that a layer waits for, by how many experts come at once.
-    pub(super) at_once: AtOnce,
     /// How many layers waited for reads.
     pub(super) waited: usize,
     /// How many experts left memory for copies before such a read was timed.
@@ -112,11 +110,6 @@ impl Piece {
 }
 
 impl<'a> Disk<'a> {
-    /// How many experts are read at once ahead of their layer.
-    pub(super) fn at_once(&self) -> usize {
-        self.readers.current_num_threads()
-    }
-
     /// The files of `models`, each opened once, and the threads that read ahead on the CPUs of this
     /// one.
     ///
@@ -157,7 +150,6 @@ impl<'a> Disk<'a> {
             free: Vec::new(),
             one: Rate::default(),
             waited: 0,
-            at_once: AtOnce::default(),
             untimed: 0,
             alone: Vec::new(),
             queued: None,
@@ -229,6 +221,8 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
     pub(super) cards: &'p [Card<'a>],
     pub(super) heats: &'p Heats,
     pub(super) worth: &'p mut Worth,
+    /// What the reads a layer waits for take by themselves.
+    pub(super) reads: &'p mut AtOnce,
     /// The row of the next layer of a long pass, which picks nearly all of its experts.
     pub(super) next: Option<usize>,
 }
@@ -291,8 +285,7 @@ impl<'a> Fetch<'_, 'a> {
             None => Err(io::Error::other("memory has no place for an expert")),
         };
         if read.is_ok() && started.is_empty() {
-            let at_once = &mut self.disk.at_once;
-            at_once.push(ExpertCount(late), bytes, reads.elapsed());
+            self.reads.push(ExpertCount(late), bytes, reads.elapsed());
         }
         for expert in coming {
             self.land(row, expert, read.is_ok());
