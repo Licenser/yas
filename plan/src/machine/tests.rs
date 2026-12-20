@@ -1,4 +1,4 @@
-use super::{Capacity, Device, Lane, MachineError};
+use super::{Capacity, Device, Lane, MOST_POOLS, MachineError};
 use crate::example::one_card;
 use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rate, Rates, Slots};
 
@@ -98,4 +98,14 @@ fn of_devices_as_quick_the_first_runs_it() {
     });
     let run = machine.fastest(Bytes::mib(8), |pool| pool != DISK);
     assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
+}
+
+#[test]
+fn a_machine_has_no_more_pools_than_an_expert_can_tell() {
+    let mut machine = one_card();
+    let pool = machine.pools[1].clone();
+    machine.pools.resize(MOST_POOLS, pool.clone());
+    assert_eq!(machine.check(), Ok(()));
+    machine.pools.push(pool);
+    assert_eq!(machine.check(), Err(MachineError::Pools(MOST_POOLS + 1)));
 }

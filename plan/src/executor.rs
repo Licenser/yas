@@ -8,7 +8,8 @@
 //! Each entry has a cursor: a cycle and a step. A step's gate is that event of the
 //! cursor's cycle. Once the last step of a plan's entry is done in cycle `c`, its cursor moves to step 0
 //! of cycle `c + 1`; an entry that runs late simply runs late, and skips nothing. An entry of the
-//! transition is done with its last step, and once all are, the transition is let go.
+//! transition is done with its last step; once all are and the rows have them, the transition is let go,
+//! and only the plan's experts are still tracked: the others lie where the base has them.
 //!
 //! On every event and every finished copy the executor walks the entries, the transition's and then the
 //! plan's, each in the planner's order, and moves each on as far as it goes:
@@ -35,16 +36,19 @@
 //! Every copy started runs to its end, and an event, an item's start or end, happens once every step due
 //! by it is done: a layer waits for its copies. The steps an event had to wait for are counted.
 
+mod layout;
 #[cfg(test)]
 mod tests;
+
+pub use layout::Holdings;
 
 use crate::machine::{Capacity, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
 use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked};
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Layer, Layers, Places, PoolId, Rank, Slot,
-    Step,
+    Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Layers, Places, PoolId, Rank, Slot, Step,
 };
+use layout::{Layout, Pools, Spot};
 use serde::{Deserialize, Serialize};
 use std::mem;
 use thiserror::Error;
@@ -58,7 +62,7 @@ pub struct Executor {
     bytes: Vec<Bytes>,
     state: State,
     rows: Rows,
-    /// The moves made once and where they are, until all are done.
+    /// The moves made once and where they are, until all are done and the rows have them.
     transition: Option<(Transition, Progress)>,
     /// Where the plan's entries are.
     progress: Progress,
@@ -238,50 +242,9 @@ pub enum ExecutorError {
     NowhereToRun(ExpertId),
 }
 
-/// Which pools hold which experts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Holdings {
-    experts: Experts,
-    /// For each pool, whether it holds each expert, by `ExpertId::flat`.
-    held: Vec<Vec<bool>>,
-}
-
-impl Holdings {
-    /// What a machine holds before anything is copied: the disks hold every expert, and the other
-    /// pools none.
-    pub fn cold(machine: &Machine, model: &Model) -> Self {
-        let pool = |(id, _)| vec![machine.is_disk(id); model.count()];
-        let held = machine.pool_ids().map(pool).collect();
-        Self {
-            experts: model.experts,
-            held,
-        }
-    }
-
-    /// Whether `pool` holds `expert`.
-    pub fn holds(&self, pool: PoolId, expert: ExpertId) -> bool {
-        self.held[usize::from(pool.0)][expert.flat(self.experts)]
-    }
-
-    /// Makes `pool` hold `expert`, or not.
-    pub fn set(&mut self, pool: PoolId, expert: ExpertId, held: bool) {
-        self.held[usize::from(pool.0)][expert.flat(self.experts)] = held;
-    }
-
-    /// Makes `pool` hold those experts of `layer` that it holds in `other`.
-    fn copy_layer(&mut self, pool: PoolId, layer: Layer, other: &Self) {
-        let first = ExpertId::new(layer.0, 0).flat(self.experts);
-        let its = first..first + self.experts.0 as usize;
-        let pool = usize::from(pool.0);
-        self.held[pool][its.clone()].copy_from_slice(&other.held[pool][its]);
-    }
-}
-
 /// The rows by which devices pick.
 #[derive(Clone, Debug)]
 struct Rows {
-    /// What each row has, by pool, as of its latest update.
-    listed: Holdings,
     /// The rows of each pool that has some, by layer; none for other pools.
     rows: Vec<Vec<Row>>,
 }
@@ -304,15 +267,14 @@ impl Row {
 }
 
 impl Rows {
-    /// Those for `model` on `machine`, which have what `held` holds.
-    fn new(machine: &Machine, model: &Model, held: &Holdings) -> Self {
+    /// Those for `model` on `machine`, up to date.
+    fn new(machine: &Machine, model: &Model) -> Self {
         let layers = model.layers.0 as usize;
         let rows = machine.pool_ids().map(|(id, _)| {
             let rows = machine.row(id).map(|_| vec![Row::default(); layers]);
             rows.unwrap_or_default()
         });
         Self {
-            listed: held.clone(),
             rows: rows.collect(),
         }
     }
@@ -321,21 +283,17 @@ impl Rows {
         self.rows[usize::from(pool.0)].get_mut(layer.0 as usize)
     }
 
-    /// Takes in that `pool` holds `expert`, as the plan has it `due`.
-    fn arrived(&mut self, pool: PoolId, expert: ExpertId, due: Event) {
-        if self.listed.holds(pool, expert) {
-            return;
-        }
-        if let Some(row) = self.of(pool, expert.layer) {
+    /// Takes in that `pool` holds an expert of `layer` that the row lacks, as the plan has it `due`.
+    fn arrived(&mut self, pool: PoolId, layer: Layer, due: Event) {
+        if let Some(row) = self.of(pool, layer) {
             row.due = Some(row.due.map_or(due, |other| other.min(due)));
         }
     }
 
-    /// Takes in that `expert` left `pool`.
-    fn left(&mut self, pool: PoolId, expert: ExpertId) {
-        let listed = self.listed.holds(pool, expert);
-        if let Some(row) = self.of(pool, expert.layer) {
-            row.wanted |= listed;
+    /// Takes in that an expert of `layer` left `pool` that the row has.
+    fn left(&mut self, pool: PoolId, layer: Layer) {
+        if let Some(row) = self.of(pool, layer) {
+            row.wanted = true;
         }
     }
 
@@ -361,7 +319,7 @@ impl Rows {
 /// What lies where and what is busy.
 #[derive(Clone, Debug)]
 struct State {
-    held: Holdings,
+    layout: Layout,
     /// The bytes held in each pool or being copied into it.
     used: Vec<Bytes>,
     /// What each pool holds at most; `None` for the disks.
@@ -407,6 +365,8 @@ impl State {
 /// Where an entry is.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cursor {
+    /// Its expert among those that move.
+    spot: Spot,
     cycle: Cycle,
     step: Step,
     /// The slot its step's copy runs in, while it runs.
@@ -426,14 +386,27 @@ struct Progress {
 }
 
 impl Progress {
-    /// `entries` of a model of `layers` layers before their first step.
-    fn new(entries: &[Entry], layers: Layers) -> Self {
+    /// `entries` of a model of `layers` layers before their first step, their experts among those that
+    /// move in `layout`.
+    fn new(entries: &[Entry], layers: Layers, layout: &Layout) -> Self {
         let mut ranks = vec![Vec::new(); layers.0 as usize];
         for (rank, entry) in ranked(entries) {
             ranks[entry.expert.layer.0 as usize].push(rank);
         }
-        let cursors = vec![Cursor::default(); entries.len()];
-        Self { cursors, ranks }
+        let mut progress = Self {
+            cursors: vec![Cursor::default(); entries.len()],
+            ranks,
+        };
+        progress.find(entries, layout);
+        progress
+    }
+
+    /// Finds the experts of `entries` among those that move in `layout`.
+    fn find(&mut self, entries: &[Entry], layout: &Layout) {
+        for (entry, cursor) in entries.iter().zip(&mut self.cursors) {
+            let spot = layout.find(entry.expert);
+            cursor.spot = spot.expect("an entry's expert among those that move");
+        }
     }
 }
 
@@ -487,10 +460,7 @@ impl Executor {
         plan.check(&machine, model)?;
         let checked = transition.check(&plan, &machine, model);
         checked.map_err(ExecutorError::Transition)?;
-        let shaped = held.experts == model.experts
-            && held.held.len() == machine.pools.len()
-            && held.held.iter().all(|pool| pool.len() == model.count());
-        if !shaped {
+        if !held.fit(&machine, model) {
             return Err(ExecutorError::Holdings);
         }
         let mut used = Vec::with_capacity(machine.pools.len());
@@ -515,9 +485,16 @@ impl Executor {
         let slots = |lane: &crate::machine::Lane| vec![false; lane.slots.0 as usize];
         let busy = machine.lanes.iter().map(slots).collect();
         let pools = machine.pools.len();
-        let rows = Rows::new(&machine, model, &held);
+        let rows = Rows::new(&machine, model);
+        let by_row = machine.pool_ids().map(|(id, _)| id);
+        let by_row = Pools::of(by_row.filter(|id| machine.row(*id).is_some()));
+        let experts = |entries: &[Entry]| entries.iter().map(|entry| entry.expert).collect();
+        let [once, planned]: [Vec<_>; 2] = [experts(&transition.moves), experts(&plan.entries)];
+        let layout = Layout::new(held, once.into_iter(), planned.into_iter(), by_row);
+        let once = Progress::new(&transition.moves, model.layers, &layout);
+        let progress = Progress::new(&plan.entries, model.layers, &layout);
         let state = State {
-            held,
+            layout,
             used,
             capacity,
             busy,
@@ -525,10 +502,9 @@ impl Executor {
             blocked: vec![false; pools],
             leaving: Vec::new(),
         };
-        let once = Progress::new(&transition.moves, model.layers);
         Ok(Self {
             transition: Some((transition, once)),
-            progress: Progress::new(&plan.entries, model.layers),
+            progress,
             plan,
             machine,
             bytes: model.expert_bytes.clone(),
@@ -578,7 +554,23 @@ impl Executor {
             self.happen(event, out);
             self.update(out);
         }
+        self.settle();
         Ok(())
+    }
+
+    /// Lets go of the transition, and of the experts that it alone moved, once all of its moves are done
+    /// and the rows have them.
+    fn settle(&mut self) {
+        let layout = &self.state.layout;
+        let settled = self.transition.take_if(|(once, progress)| {
+            let mut moves = once.moves.iter().zip(&progress.cursors);
+            moves.all(|(entry, cursor)| done(entry, cursor)) && layout.settled()
+        });
+        if settled.is_some() {
+            self.state.layout.forget();
+            let layout = &self.state.layout;
+            self.progress.find(&self.plan.entries, layout);
+        }
     }
 
     /// Whether the rows are ready for `event`.
@@ -622,7 +614,7 @@ impl Executor {
                         ..Row::default()
                     };
                 }
-                self.rows.listed.copy_layer(pool, layer, &self.state.held);
+                self.state.layout.list(pool, layer);
                 self.counts.rows += 1;
                 let cycle = run.cycle;
                 out.push(Output::Update(Updating { cycle, layer, pool }));
@@ -724,9 +716,7 @@ impl Executor {
         if places.0 >= 2 {
             self.counts.two_places += 1;
         }
-        let by_row = |pool| self.machine.row(pool).is_some();
-        let listed = |pool| !by_row(pool) || self.rows.listed.holds(pool, expert);
-        let holds = |pool| self.state.held.holds(pool, expert) && listed(pool);
+        let holds = |pool| self.state.layout.found(pool, expert);
         let run = self
             .machine
             .fastest(self.bytes[expert.layer.0 as usize], holds);
@@ -736,7 +726,13 @@ impl Executor {
 
     /// Whether `pool` holds `expert`, copied in full.
     pub fn holds(&self, pool: PoolId, expert: ExpertId) -> bool {
-        self.state.held.holds(pool, expert)
+        self.state.layout.holds(pool, expert)
+    }
+
+    /// Where each expert lies before the first layer of every cycle, once the transition is done: what
+    /// the next plan starts from.
+    pub fn base(&self) -> &Holdings {
+        &self.state.layout.base
     }
 
     /// The bytes held in `pool` or being copied into it.
@@ -786,7 +782,9 @@ impl Executor {
             .and_then(|(entry, cursor)| Some((cursor.copying?, entry, cursor)));
         let ((lane, slot), entry, cursor) = running.ok_or(ExecutorError::UnknownCopy(instance))?;
         let pool = self.machine.lane(lane).to;
-        self.state.held.set(pool, entry.expert, true);
+        let moving = &mut self.state.layout[cursor.spot];
+        moving.held.set(pool, true);
+        let listed = moving.listed.has(pool);
         let queue = self.machine.queue(lane);
         self.state.busy[usize::from(queue.0)][slot.0 as usize] = false;
         if pool != entry.steps[instance.step.0 as usize].target.pool() {
@@ -798,8 +796,10 @@ impl Executor {
         }
         let expiry = entry.steps[instance.step.0 as usize].expiry;
         let due = Event::expiry(instance.cycle, expiry);
-        self.rows.arrived(pool, entry.expert, due);
-        next(instance, entry, cursor, out);
+        if !listed {
+            self.rows.arrived(pool, entry.expert.layer, due);
+        }
+        next(instance, entry, cursor, &mut self.state.layout.base, out);
         Ok(())
     }
 
@@ -816,8 +816,9 @@ impl Executor {
                 continue;
             }
             let bytes = self.bytes[expert.layer.0 as usize];
-            self.state.held.set(pool, expert, false);
-            self.rows.left(pool, expert);
+            if self.state.layout.leave(pool, expert) {
+                self.rows.left(pool, expert.layer);
+            }
             self.state.used[usize::from(pool.0)] -= bytes;
             self.counts.drops += 1;
             out.push(Output::Drop(Dropping {
@@ -829,8 +830,7 @@ impl Executor {
         }
     }
 
-    /// Moves every entry on as far as it goes, in the planner's order, and lets go of a transition that
-    /// is done.
+    /// Moves every entry on as far as it goes, in the planner's order.
     fn walk(&mut self, out: &mut Vec<Output>) {
         let Some(seen) = self.seen else {
             return;
@@ -858,13 +858,9 @@ impl Executor {
                 again |= walk.advance((list, rank), entry, cursor);
             }
             if !again {
-                break;
+                return;
             }
         }
-        self.transition.take_if(|(once, progress)| {
-            let mut moves = once.moves.iter().zip(&progress.cursors);
-            moves.all(|(entry, cursor)| done(entry, cursor))
-        });
     }
 }
 
@@ -906,16 +902,20 @@ impl Walk<'_> {
                 wait(instance, expert, cursor, Some(Wait::Gate), self.out);
                 return again;
             }
+            let moving = self.state.layout[cursor.spot];
             match action.target {
                 Target::Held { pool, lane } | Target::Brought { pool, lane, .. } => {
-                    if self.state.held.holds(pool, expert) {
+                    if moving.held.has(pool) {
                         // A copy that a plan asks for stays, though it was only on the way before.
                         let stays = |&(_, other, at): &(_, _, _)| (other, at) != (expert, pool);
                         self.state.leaving.retain(stays);
                         let due = Event::expiry(cursor.cycle, action.expiry);
-                        self.rows.arrived(pool, expert, due);
+                        if !moving.listed.has(pool) {
+                            self.rows.arrived(pool, expert.layer, due);
+                        }
                         self.counts.done_at_once += 1;
-                        next(instance, entry, cursor, self.out);
+                        let base = &mut self.state.layout.base;
+                        next(instance, entry, cursor, base, self.out);
                         continue;
                     }
                     let source = self.machine.lane(lane).from;
@@ -923,10 +923,10 @@ impl Walk<'_> {
                         Target::Brought { by, .. } => Some(by),
                         _ => None,
                     };
-                    let by = by.filter(|_| !self.state.held.holds(source, expert));
+                    let by = by.filter(|_| !moving.held.has(source));
                     let lane = by.unwrap_or(lane);
                     let from = self.machine.lane(lane).from;
-                    if !self.state.held.holds(from, expert) {
+                    if !moving.held.has(from) {
                         let source = Some(Wait::Source { pool: from });
                         wait(instance, expert, cursor, source, self.out);
                         return again;
@@ -973,14 +973,16 @@ impl Walk<'_> {
                     return again;
                 }
                 Target::Dropped { pool } => {
-                    if !self.state.held.holds(pool, expert) {
+                    if !moving.held.has(pool) {
                         self.counts.done_at_once += 1;
-                        next(instance, entry, cursor, self.out);
+                        let base = &mut self.state.layout.base;
+                        next(instance, entry, cursor, base, self.out);
                         continue;
                     }
                     let at = usize::from(pool.0);
-                    self.state.held.set(pool, expert, false);
-                    self.rows.left(pool, expert);
+                    if self.state.layout.leave(pool, expert) {
+                        self.rows.left(pool, expert.layer);
+                    }
                     self.state.used[at] -= bytes;
                     again |= self.state.blocked[at];
                     self.counts.drops += 1;
@@ -990,7 +992,8 @@ impl Walk<'_> {
                         pool,
                         bytes,
                     }));
-                    next(instance, entry, cursor, self.out);
+                    let base = &mut self.state.layout.base;
+                    next(instance, entry, cursor, base, self.out);
                 }
             }
         }
@@ -1018,9 +1021,20 @@ fn wait(
 }
 
 /// Moves the cursor past the step of `instance`, which is done; past the last of a plan's entry, onto
-/// the next cycle.
-fn next(instance: Instance, entry: &Entry, cursor: &mut Cursor, out: &mut Vec<Output>) {
+/// the next cycle. What a transition's step does stays, so `base` has it from then on.
+fn next(
+    instance: Instance,
+    entry: &Entry,
+    cursor: &mut Cursor,
+    base: &mut Holdings,
+    out: &mut Vec<Output>,
+) {
     wait(instance, entry.expert, cursor, None, out);
+    if instance.list == List::Transition {
+        let target = entry.steps[instance.step.0 as usize].target;
+        let held = !matches!(target, Target::Dropped { .. });
+        base.set(target.pool(), entry.expert, held);
+    }
     cursor.copying = None;
     cursor.step.0 += 1;
     if instance.list == List::Plan && done(entry, cursor) {

@@ -1,6 +1,7 @@
 use super::{
     Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Wait,
 };
+use crate::example;
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::plan::{
@@ -967,4 +968,96 @@ fn a_transition_is_done_with_an_expert_before_the_plan_moves_it() {
     let refused = ExecutorError::Transition(PlanError::Late(Rank(0)));
     assert_eq!(made(late).err(), Some(refused));
     assert!(made(at_first(HOST, READ)).is_ok());
+}
+
+/// An executor whose transition takes an expert of layer 2 to the card, due only by the next cycle, and
+/// whose plan has one of layer 1 come to the card for its layer and leave again; the host has both.
+fn both_kinds() -> Executor {
+    let later = Action {
+        expiry: Expiry::next(start(2)),
+        ..held(CARD, UP, start(0))
+    };
+    let model = model();
+    let machine = machine(8, 8, 1);
+    let mut first = Holdings::cold(&machine, &model);
+    let turns = of(1, 0, vec![raised(1, start(0)), dropped(CARD, end(1))]);
+    let moves = vec![of(2, 0, vec![later])];
+    first.set(HOST, moves[0].expert, true);
+    first.set(HOST, turns.expert, true);
+    let plan = Plan::new(model.layers, vec![turns]);
+    Executor::new(machine, &model, Transition { moves }, plan, first).unwrap()
+}
+
+/// The base has what the transition did, and nothing of what the plan does.
+#[test]
+fn the_base_is_where_every_cycle_starts_from() {
+    let mut executor = both_kinds();
+    let (once, turns) = (ExpertId::new(2, 0), ExpertId::new(1, 0));
+    let lies = |executor: &Executor, expert| {
+        let base = executor.base();
+        [HOST, CARD].map(|pool| (base.holds(pool, expert), executor.holds(pool, expert)))
+    };
+    assert_eq!(lies(&executor, once), [(true, true), (false, false)]);
+    let mut out = reach(&mut executor, 0, start(0));
+    while !out.is_empty() {
+        out = finish(&mut executor, &out);
+    }
+    assert_eq!(lies(&executor, once), [(true, true), (true, true)]);
+    assert_eq!(lies(&executor, turns), [(true, true), (false, true)]);
+    reach(&mut executor, 0, end(1));
+    assert_eq!(lies(&executor, turns), [(true, true), (false, false)]);
+}
+
+/// An expert that only the transition moves is tracked until the row has it, as until then it runs where
+/// the row says; from then on only those of the plan are.
+#[test]
+fn only_the_plans_experts_stay_tracked() {
+    let mut executor = both_kinds();
+    let tracked = |executor: &Executor| executor.state.layout.count();
+    let once = ExpertId::new(2, 0);
+    let from = |executor: &mut Executor| executor.run(once).unwrap().0.from;
+    let mut out = reach(&mut executor, 0, start(0));
+    while !out.is_empty() {
+        out = finish(&mut executor, &out);
+    }
+    assert!(executor.holds(CARD, once));
+    assert_eq!((tracked(&executor), from(&mut executor)), (2, HOST));
+    assert!(executor.transition().is_some());
+    cycle(&mut executor);
+    assert_eq!((tracked(&executor), from(&mut executor)), (1, CARD));
+    assert!(executor.transition().is_none() && executor.holds(CARD, once));
+    let turns = executor.base().clone();
+    cycle(&mut executor);
+    assert_eq!(executor.base(), &turns);
+}
+
+/// Before the first layer of a cycle, with its copies done, the plan's experts are back where the base
+/// has them: where the planner starts the next plan from.
+#[test]
+fn every_cycle_comes_back_to_the_base() {
+    let model = example::model(example::Skew::Zipf { exponent: 1.0 }, 3);
+    for machine in example::machines() {
+        for lookahead in [1, 3] {
+            let settings = example::Settings {
+                lookahead: Layers(lookahead),
+                ..example::Settings::default()
+            };
+            let (transition, plan) = example::example_plan(&machine, &model, settings).unwrap();
+            let cold = Holdings::cold(&machine, &model);
+            let mut executor =
+                Executor::new(machine.clone(), &model, transition, plan, cold).unwrap();
+            for _ in 0..3 {
+                cycle(&mut executor);
+            }
+            assert!(executor.transition().is_none());
+            let mut lies = model.every().flat_map(|expert| {
+                let pools = machine.pool_ids().map(|(pool, _)| pool);
+                pools.map(move |pool| (pool, expert))
+            });
+            let back = |(pool, expert)| {
+                executor.base().holds(pool, expert) == executor.holds(pool, expert)
+            };
+            assert!(lies.all(back), "{} {lookahead}", machine.name);
+        }
+    }
 }

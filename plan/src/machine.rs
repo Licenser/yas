@@ -9,6 +9,9 @@ use crate::units::{Bytes, DeviceId, LaneId, PoolId, Rates, Seconds, Slots};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// The most pools of a machine, so that an expert's fit into a word.
+pub const MOST_POOLS: usize = 32;
+
 /// The pools, lanes and devices of one machine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
@@ -100,6 +103,8 @@ pub struct Run {
 pub enum MachineError {
     #[error("no pool holds every expert, so none can be read")]
     NoDisk,
+    #[error("{0} pools are more than the {MOST_POOLS} a machine may have")]
+    Pools(usize),
     #[error("lane {0:?} names a pool that does not exist")]
     LanePool(LaneId),
     #[error("lane {0:?} copies a pool to itself")]
@@ -178,6 +183,9 @@ impl Machine {
         let pools = self.pools.len();
         if !self.pool_ids().any(|(id, _)| self.is_disk(id)) {
             return Err(MachineError::NoDisk);
+        }
+        if pools > MOST_POOLS {
+            return Err(MachineError::Pools(pools));
         }
         for (id, lane) in self.lane_ids() {
             if usize::from(lane.from.0) >= pools || usize::from(lane.to.0) >= pools {
