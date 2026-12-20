@@ -58,7 +58,8 @@ fn machine(reads: u32) -> Machine {
     }
 }
 
-/// A model of 2 layers of `experts` experts of a megabyte, of which each token picks `picks`.
+/// A model of 2 layers of `experts` experts of a megabyte, of which each token picks `picks`. Where it
+/// picks none, the copies have the lanes to themselves.
 fn model(experts: u32, picks: u32) -> Model {
     Model {
         name: "test".to_owned(),
@@ -108,7 +109,7 @@ fn spans(trace: &Trace) -> Vec<(f64, f64)> {
 
 #[test]
 fn a_copy_takes_its_bytes_over_the_rate() {
-    let trace = simulate(&machine(1), &model(4, 1), &reads(1), &workload(1, 1)).unwrap();
+    let trace = simulate(&machine(1), &model(4, 0), &reads(1), &workload(1, 1)).unwrap();
     let [(start, end)] = spans(&trace)[..] else {
         panic!("one copy");
     };
@@ -117,7 +118,7 @@ fn a_copy_takes_its_bytes_over_the_rate() {
 
 #[test]
 fn a_copy_takes_the_bytes_of_its_layers_experts() {
-    let mut model = model(4, 1);
+    let mut model = model(4, 0);
     model.expert_bytes[1] = Bytes(2 * MB.0);
     let read = |layer| Entry {
         expert: ExpertId::new(layer, 0),
@@ -146,12 +147,12 @@ fn a_model_gives_every_layer_a_size() {
 
 #[test]
 fn copies_at_once_share_their_lane() {
-    let trace = simulate(&machine(2), &model(4, 1), &reads(2), &workload(1, 1)).unwrap();
+    let trace = simulate(&machine(2), &model(4, 0), &reads(2), &workload(1, 1)).unwrap();
     for (start, end) in spans(&trace) {
         assert!(close(start, 0.0) && close(end, 2e-3));
     }
     // With one slot, the second waits for the lane and then has it to itself.
-    let trace = simulate(&machine(1), &model(4, 1), &reads(2), &workload(1, 1)).unwrap();
+    let trace = simulate(&machine(1), &model(4, 0), &reads(2), &workload(1, 1)).unwrap();
     let spans = spans(&trace);
     assert!(close(spans[0].1, 1e-3) && close(spans[1].0, 1e-3) && close(spans[1].1, 2e-3));
     let wait = trace.waits[0];
@@ -172,19 +173,24 @@ fn a_layer_takes_its_fixed_part_and_then_its_slowest_device() {
     let machine = machine(2);
     let trace = simulate(&machine, &model(4, 2), &plan, &workload(6, 2)).unwrap();
     assert_eq!(trace.layers.len(), 12);
-    let mut shares: HashMap<(u32, u32, u16), f64> = HashMap::new();
+    // A device runs one expert after another.
+    let mut ends: HashMap<(u32, u32, u16), f64> = HashMap::new();
     for run in &trace.runs {
         let key = (run.cycle.0, run.layer.0, run.device.0);
-        *shares.entry(key).or_default() += run.cost.0;
+        let end = ends.entry(key).or_default();
+        assert!(run.start.0 >= *end);
+        *end = (run.start + run.cost).0;
     }
     let mut previous = 0.0;
     for span in &trace.layers {
         assert!(close(span.start.0, previous));
         assert!(close((span.routed - span.start).0, machine.layer_fixed.0));
         let devices = 0..machine.devices.len() as u16;
-        let share = |device| shares.get(&(span.cycle.0, span.layer.0, device)).copied();
-        let slowest = devices.filter_map(share).fold(0.0, f64::max);
-        assert!(close((span.end - span.routed).0, slowest));
+        let end = |device| ends.get(&(span.cycle.0, span.layer.0, device)).copied();
+        assert!(close(
+            span.end.0,
+            devices.filter_map(end).fold(0.0, f64::max)
+        ));
         previous = span.end.0;
     }
     // Once on the card, those two run there.
@@ -256,13 +262,35 @@ fn recorded_picks_are_played_back() {
 }
 
 #[test]
+fn a_pick_read_from_the_disk_shares_the_lane_with_the_copies() {
+    let model = model(3, 1);
+    let recording = Recording::parse("answer 1\npass 1 1\n0 1 1\n1 2 1\n", &model).unwrap();
+    let plan = Plan {
+        entries: vec![Entry {
+            expert: ExpertId::new(1, 0),
+            steps: vec![held(HOST, READ)],
+        }],
+    };
+    let trace = play(&machine(1), &model, &plan, &workload(1, 1), &recording).unwrap();
+    // The copy has 0.8 MB left as layer 0 picks an expert on the disk; both then get half the rate
+    // until the copy is done, and the read moves its last 0.2 MB alone.
+    let copy = trace.copies[0];
+    assert!(close(copy.start.0, 0.0) && close(copy.end.0, 1.8e-3));
+    assert!(close(trace.runs[0].start.0, 2.0e-3) && close(trace.layers[0].end.0, 3.0e-3));
+    // Layer 1 has the lane to itself.
+    assert!(close(trace.runs[1].start.0, 4.2e-3) && close(trace.layers[1].end.0, 5.2e-3));
+    assert_eq!(trace.summary.picks_read.count, 2);
+    assert!(close(trace.summary.picks_read.seconds.0, 1.8e-3 + 1.0e-3));
+}
+
+#[test]
 fn jitter_only_delays_copies_and_by_no_more_than_its_length() {
     let jitter = Seconds::ms(5.0);
     let workload = Workload {
         jitter,
         ..workload(1, 6)
     };
-    let trace = simulate(&machine(4), &model(4, 1), &reads(4), &workload).unwrap();
+    let trace = simulate(&machine(4), &model(4, 0), &reads(4), &workload).unwrap();
     let took: Vec<f64> = spans(&trace)
         .iter()
         .map(|(start, end)| end - start)
@@ -313,7 +341,7 @@ fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
 
 #[test]
 fn the_occupancy_follows_copies_and_drops() {
-    let trace = simulate(&machine(1), &model(4, 1), &reads(3), &workload(2, 1)).unwrap();
+    let trace = simulate(&machine(1), &model(4, 0), &reads(3), &workload(2, 1)).unwrap();
     let host = &trace.occupancy[HOST.0 as usize];
     // Space is taken when a copy starts.
     let used: Vec<u64> = host.iter().map(|sample| sample.used.0 / MB.0).collect();

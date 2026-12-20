@@ -511,8 +511,7 @@ fn a_picked_expert_runs_where_it_lies() {
     // One only on the disk is read into the host and run there.
     let (run, places) = executor.run(expert(6)).unwrap();
     assert_eq!((run.device, run.from, places.0), (DeviceId(0), DISK, 0));
-    let read = Bytes::mib(1).at(Rate::gb(1.0));
-    assert!((run.cost.0 - (read.0 + 1e-3)).abs() < 1e-12);
+    assert_eq!((run.read, run.cost), (Some(READ), Seconds::ms(1.0)));
     assert_eq!(executor.counts().runs, 5);
 }
 

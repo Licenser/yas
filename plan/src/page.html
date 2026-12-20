@@ -294,17 +294,19 @@ function derive(trace) {
     maxOf(trace.copies, (c) => c.end, 0),
     maxOf(trace.layers, (l) => l.end, 0),
   );
-  // Each layer's share of each device, from the runs.
+  // Each layer's share of each device, from the runs, with those read from the disk first apart.
   const spanOf = new Map();
   trace.layers.forEach((l, i) => spanOf.set(`${l.cycle}:${l.layer}`, i));
   const shares = [];
   for (const r of trace.runs) {
     const i = spanOf.get(`${r.cycle}:${r.layer}`);
     if (i === undefined) continue;
-    const key = `${i}:${r.device}`;
+    const key = `${i}:${r.device}:${isDisk(r.from)}`;
     let s = shares[key];
-    if (!s) { s = shares[key] = { span: i, device: r.device, cost: 0, n: 0, two: 0, disk: 0 }; }
+    if (!s) { s = shares[key] = { span: i, device: r.device, start: r.start, end: r.start, cost: 0, n: 0, two: 0, disk: 0 }; }
     s.cost += r.cost; s.n += 1;
+    s.start = Math.min(s.start, r.start);
+    s.end = Math.max(s.end, r.start + r.cost);
     if (r.places >= 2) s.two += 1;
     if (isDisk(r.from)) s.disk += 1;
   }
@@ -515,8 +517,7 @@ function timeline() {
       const cls = `pc${D.slot[m.devices[r.device].pool]}`;
       D.shareList.forEach((sh, i) => {
         if (sh.device !== r.device) return;
-        const l = T.layers[sh.span];
-        const a0 = l.routed, b0 = l.routed + sh.cost;
+        const a0 = sh.start, b0 = sh.end;
         if (!vis(a0, b0)) return;
         const a = cx(a0), b = cx(b0);
         body += `<rect data-k="share" data-i="${i}" class="${cls}" x="${a}" y="${y + 2}" width="${Math.max(1, b - a)}" height="${h - 4}" rx="1.5"/>`;

@@ -5,16 +5,16 @@
 //! step due by its start is done, so it waits for its copies. It runs its fixed part, then its picks
 //! are drawn from the pick chances with a seeded random generator, or taken from a recording, and
 //! each picked expert runs where it lies at that moment. The devices run their experts at once, each its share one after another,
-//! and the layer ends when the slowest is done. An expert that lies only on the disk is read and run
-//! by the device the machine finds soonest for it.
+//! and the layer ends when the slowest is done. An expert that lies only on the disk is read first,
+//! for this run alone, and then run by the device the machine finds soonest for it.
 //!
 //! What it leaves out, or makes simpler:
 //!
 //! - Only decoding: one token a cycle. No prefill, no drafting, no conversation caches.
 //! - The copies a lane runs at once share its rate evenly; one copy alone gets all of it. Lanes do
 //!   not slow one another, though some share host memory or a bus in a real machine.
-//! - Reading an expert from the disk to run it is costed at the read lane's whole rate, and takes
-//!   neither a slot of that lane nor its bandwidth.
+//! - Reading a picked expert from the disk shares the lane's rate like a copy, but starts at once,
+//!   beside the copies in the lane's slots.
 //! - Each layer's fixed part takes the same time, and the devices do not slow one another.
 //! - An expert's cost is the same each time on a device, whatever the other picks.
 //! - Copies and drops take effect at once at their end; drops take no time.
@@ -27,7 +27,7 @@
 mod tests;
 
 use crate::executor::{Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Wait};
-use crate::machine::{Capacity, Machine};
+use crate::machine::{Capacity, Machine, Run};
 use crate::model::Model;
 use crate::plan::{Edge, Event, Moment, Plan};
 use crate::recording::Recording;
@@ -35,7 +35,7 @@ use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, LayerSpan, RunMark, Sample, Summary, Tally, TokenSpan,
     Trace, WaitSpan, Waits,
 };
-use crate::units::{Bytes, Cycle, ExpertId, LaneId, Layer, PoolId, Seconds, Time, Tokens};
+use crate::units::{Bytes, Cycle, ExpertId, LaneId, Layer, Places, PoolId, Seconds, Time, Tokens};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -148,7 +148,7 @@ enum Happening {
     Route(Cycle, Layer),
     /// A layer ends.
     End(Cycle, Layer),
-    /// The lane's soonest copy may have moved its bytes, unless the lane changed since.
+    /// The lane's soonest copy or read may have moved its bytes, unless the lane changed since.
     Tick(LaneId, u64),
     /// A copy is done.
     Done(Instance),
@@ -163,7 +163,7 @@ impl Happening {
     }
 }
 
-/// The copies a lane moves bytes for, sharing its rate.
+/// The copies and reads a lane moves bytes for, sharing its rate.
 #[derive(Clone, Debug)]
 struct Flows {
     rate: f64,
@@ -176,14 +176,32 @@ struct Flows {
 
 #[derive(Clone, Copy, Debug)]
 struct Flow {
-    instance: Instance,
+    what: Moving,
     left: f64,
     /// The jitter it takes after its bytes are moved.
     delay: Seconds,
 }
 
+/// What a lane moves the bytes of.
+#[derive(Clone, Copy, Debug)]
+enum Moving {
+    /// A step's copy.
+    Copy(Instance),
+    /// An expert that the layer being run picked, read from the disk.
+    Pick(Pick),
+}
+
+/// A picked expert, where it is to run and what that takes.
+#[derive(Clone, Copy, Debug)]
+struct Pick {
+    cycle: Cycle,
+    expert: ExpertId,
+    run: Run,
+    places: Places,
+}
+
 impl Flows {
-    /// Moves each copy's bytes on to `now`.
+    /// Moves the bytes of each on to `now`.
     fn progress(&mut self, now: Time) {
         if !self.active.is_empty() {
             let each = self.rate / self.active.len() as f64 * (now - self.since).0;
@@ -192,7 +210,7 @@ impl Flows {
         self.since = now;
     }
 
-    /// When the soonest copy will have moved its bytes, if any runs.
+    /// When the soonest will have moved its bytes, if any runs.
     fn soonest(&self) -> Option<Time> {
         let left = self.active.iter().map(|flow| flow.left);
         let least = left.min_by(f64::total_cmp)?;
@@ -222,8 +240,11 @@ struct Sim<'a> {
     waits: Waits,
     /// The experts the layer runs, and the pools they run from, between its routing and its end.
     running: Vec<(ExpertId, PoolId)>,
-    /// What each device has to run in the layer.
-    shares: Vec<Seconds>,
+    /// When each device is done with what it has to run in the layer so far.
+    free: Vec<Time>,
+    /// How many of the layer's picks are being read from the disk.
+    reading: u32,
+    picks_read: Tally,
     /// Scratch for the layer's picks and what they drew.
     keys: Vec<(f64, u32)>,
     token_start: Time,
@@ -278,7 +299,9 @@ impl<'a> Sim<'a> {
             waiting: vec![None; plan.entries.len()],
             waits: Waits::default(),
             running: Vec::new(),
-            shares: vec![Seconds(0.0); machine.devices.len()],
+            free: vec![Time(0.0); machine.devices.len()],
+            reading: 0,
+            picks_read: Tally::default(),
             keys: Vec::with_capacity(model.experts.0 as usize),
             token_start: Time(0.0),
             last_end: Time(0.0),
@@ -384,7 +407,10 @@ impl<'a> Sim<'a> {
             }
             None => self.draw(layer),
         }
-        self.shares.fill(Seconds(0.0));
+        self.free.fill(self.now);
+        if let Some(span) = self.layers.last_mut() {
+            span.routed = self.now;
+        }
         let picks = mem::take(&mut self.keys);
         for &(_, index) in &picks {
             let expert = ExpertId {
@@ -392,27 +418,69 @@ impl<'a> Sim<'a> {
                 index: crate::units::ExpertIndex(index),
             };
             let (run, places) = self.executor.run(expert)?;
-            self.shares[usize::from(run.device.0)] += run.cost;
             self.running.push((expert, run.from));
-            self.runs.push(RunMark {
+            let pick = Pick {
                 cycle,
-                layer,
                 expert,
-                device: run.device,
-                from: run.from,
-                cost: run.cost,
+                run,
                 places,
-            });
+            };
+            match run.read {
+                Some(lane) => {
+                    self.reading += 1;
+                    let bytes = self.model.bytes(expert);
+                    self.flow(lane, Moving::Pick(pick), bytes, Seconds(0.0));
+                }
+                None => self.start(pick),
+            }
         }
         self.keys = picks;
-        let slowest = self.shares.iter().map(|share| share.0);
-        let slowest = slowest.fold(0.0, f64::max);
-        if let Some(span) = self.layers.last_mut() {
-            span.routed = self.now;
-        }
-        let end = self.now + Seconds(slowest);
-        self.push(end, Happening::End(cycle, layer));
+        self.end_once_read(cycle, layer);
         Ok(())
+    }
+
+    /// Has the device of `pick` run it, after what it has to run so far.
+    fn start(&mut self, pick: Pick) {
+        let Pick {
+            cycle,
+            expert,
+            run,
+            places,
+        } = pick;
+        let free = &mut self.free[usize::from(run.device.0)];
+        let start = if self.now > *free { self.now } else { *free };
+        *free = start + run.cost;
+        self.runs.push(RunMark {
+            cycle,
+            layer: expert.layer,
+            expert,
+            device: run.device,
+            from: run.from,
+            start,
+            cost: run.cost,
+            places,
+        });
+    }
+
+    /// Plans the layer's end for when its slowest device is done, unless picks are still read.
+    fn end_once_read(&mut self, cycle: Cycle, layer: Layer) {
+        if self.reading == 0 {
+            let ends = self.free.iter().map(|free| free.0);
+            let end = Time(ends.fold(self.now.0, f64::max));
+            self.push(end, Happening::End(cycle, layer));
+        }
+    }
+
+    /// Has `lane` move `bytes` of `what`.
+    fn flow(&mut self, lane: LaneId, what: Moving, bytes: Bytes, delay: Seconds) {
+        let flows = &mut self.flows[usize::from(lane.0)];
+        flows.progress(self.now);
+        flows.active.push(Flow {
+            what,
+            left: bytes.0 as f64,
+            delay,
+        });
+        self.replan(lane);
     }
 
     /// Draws the experts a token picks in `layer` into `keys`, each at most once and each as
@@ -463,7 +531,17 @@ impl<'a> Sim<'a> {
         flows.active = active;
         self.replan(lane);
         for flow in moved {
-            self.push(now + flow.delay, Happening::Done(flow.instance));
+            match flow.what {
+                Moving::Copy(instance) => self.push(now + flow.delay, Happening::Done(instance)),
+                Moving::Pick(pick) => {
+                    self.reading -= 1;
+                    self.picks_read.count += 1;
+                    let routed = self.layers.last().map_or(now, |span| span.routed);
+                    self.picks_read.seconds += now - routed;
+                    self.start(pick);
+                    self.end_once_read(pick.cycle, pick.expert.layer);
+                }
+            }
         }
     }
 
@@ -495,14 +573,7 @@ impl<'a> Sim<'a> {
                 } else {
                     Seconds(0.0)
                 };
-                let flows = &mut self.flows[usize::from(copy.lane.0)];
-                flows.progress(now);
-                flows.active.push(Flow {
-                    instance: copy.instance,
-                    left: copy.bytes.0 as f64,
-                    delay,
-                });
-                self.replan(copy.lane);
+                self.flow(copy.lane, Moving::Copy(copy.instance), copy.bytes, delay);
                 self.copying.insert(copy.instance, self.copies.len());
                 self.copies.push(CopySpan {
                     instance: copy.instance,
@@ -621,6 +692,7 @@ impl<'a> Sim<'a> {
             steady_per_token: mean(&self.tokens[self.tokens.len() / 2..]),
             layers_waited: self.layers_waited,
             counts: self.executor.counts(),
+            picks_read: self.picks_read,
             waits: self.waits,
             copied,
             broken: self.broken.len() as u64,

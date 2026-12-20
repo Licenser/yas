@@ -111,6 +111,8 @@ pub struct RunMark {
     pub expert: ExpertId,
     pub device: DeviceId,
     pub from: PoolId,
+    /// When the device began to run it, after the runs before it and any read from the disk.
+    pub start: Time,
     pub cost: Seconds,
     /// In how many pools besides the disk it lay.
     pub places: Places,
@@ -165,6 +167,8 @@ pub struct Summary {
     /// What the executor counted; `two_places` is the open measurement of how often a picked
     /// expert lay in two places.
     pub counts: Counts,
+    /// The picked experts that were read from the disk to run, and how long their reads took.
+    pub picks_read: Tally,
     pub waits: Waits,
     /// The bytes each lane copied.
     pub copied: Vec<Bytes>,

@@ -188,7 +188,8 @@ fn report(name: &str, trace: &Trace) {
     let counts = summary.counts;
     println!(
         "{name}: {} entries; {:.2} ms a token ({:.2} ms steady); {} copies; layers waited {} times, \
-         {:.2} ms in all, for {} late steps; {} of {} picks lay in two places; {} broken limits",
+         {:.2} ms in all, for {} late steps; {} of {} picks lay in two places, {} were read from the \
+         disk; {} broken limits",
         trace.plan.entries.len(),
         summary.per_token.0 * 1e3,
         summary.steady_per_token.0 * 1e3,
@@ -198,6 +199,7 @@ fn report(name: &str, trace: &Trace) {
         counts.would_expire,
         counts.two_places,
         counts.runs,
+        summary.picks_read.count,
         summary.broken,
     );
 }

@@ -67,7 +67,9 @@ pub struct Run {
     pub device: DeviceId,
     /// The pool it is run from: the device's own, or the disk when it is read first.
     pub from: PoolId,
-    /// What running it takes, any read from the disk included.
+    /// The lane that reads it first, where only the disk holds it.
+    pub read: Option<LaneId>,
+    /// What running it takes, once it is read.
     pub cost: Seconds,
 }
 
@@ -160,8 +162,8 @@ impl Machine {
     }
 
     /// Where an expert of `bytes` that lies in the pools `holds` says runs: the device that runs it
-    /// soonest. An expert held by none of the devices' pools is read from the disk by the lane that
-    /// does so soonest, and run by that lane's device; the read is costed at the lane's whole rate.
+    /// soonest. An expert held by none of the devices' pools is read from the disk first, by the lane
+    /// whose device has it run soonest if that lane does nothing else.
     ///
     /// This is a gut default, kept in one place so that it is easy to change.
     pub fn fastest(&self, bytes: Bytes, holds: impl Fn(PoolId) -> bool) -> Option<Run> {
@@ -170,22 +172,28 @@ impl Machine {
         let held = held.map(|(id, device)| Run {
             device: id,
             from: device.pool,
+            read: None,
             cost: device.expert,
         });
         // Only what lies nowhere else is read from the disk.
         held.min_by(soonest).or_else(|| {
-            let reads = self.lanes.iter().filter(|lane| self.is_disk(lane.from));
-            let runs = reads.flat_map(|lane| {
+            let reads = self.lane_ids().filter(|(_, lane)| self.is_disk(lane.from));
+            let runs = reads.flat_map(|(read, lane)| {
                 let devices = self
                     .device_ids()
                     .filter(|(_, device)| device.pool == lane.to);
-                devices.map(|(id, device)| Run {
-                    device: id,
-                    from: lane.from,
-                    cost: bytes.at(lane.rate) + device.expert,
+                devices.map(move |(id, device)| {
+                    let run = Run {
+                        device: id,
+                        from: lane.from,
+                        read: Some(read),
+                        cost: device.expert,
+                    };
+                    (bytes.at(lane.rate) + device.expert, run)
                 })
             });
-            runs.min_by(soonest)
+            let first = runs.min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0));
+            first.map(|(_, run)| run)
         })
     }
 }

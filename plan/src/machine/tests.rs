@@ -59,10 +59,17 @@ fn an_expert_runs_where_it_lies_even_where_a_read_would_be_quicker() {
     });
     let bytes = Bytes::mib(8);
     let run = machine.fastest(bytes, |pool| pool == HOST || pool == DISK);
-    assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
+    assert_eq!(
+        run.map(|run| (run.device, run.read)),
+        Some((DeviceId(0), None))
+    );
     // Only what lies on the disk alone is read, and then by the quickest lane and device.
     let run = machine.fastest(bytes, |pool| pool == DISK).unwrap();
     assert_eq!((run.device, run.from), (DeviceId(1), DISK));
+    assert_eq!(
+        (run.read, run.cost),
+        (Some(LaneId(3)), machine.devices[1].expert)
+    );
 }
 
 #[test]
