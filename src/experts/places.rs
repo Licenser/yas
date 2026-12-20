@@ -5,6 +5,7 @@
 pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
+mod moves;
 #[cfg(test)]
 mod tests;
 pub mod unused;
@@ -24,8 +25,9 @@ use crate::experts::placement::{
     seats_within, tell_less,
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
+use crate::experts::places::moves::Returning;
 use crate::experts::profile::Profile;
-use crate::experts::routed::{Home, Routed, copy_layers};
+use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
     Copies, Early, Expert, ExpertBonus, ExpertId, Finished, Moe, Owner, Picked, PickedIn, Picks,
@@ -259,15 +261,6 @@ type Coldest = BTreeMap<Bytes, BinaryHeap<Reverse<(Heat, Owner)>>>;
 struct Blocked {
     card: usize,
     expert: Owner,
-}
-
-/// An expert on its way back to memory.
-#[derive(Debug)]
-struct Returning {
-    expert: Owner,
-    home: Home,
-    /// Reached once it is there.
-    copied: Copied,
 }
 
 #[derive(Debug)]
@@ -933,28 +926,6 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Puts the copies that are done in use, and makes the places of the experts back in memory
-    /// theirs.
-    fn arrive(&mut self) -> Result<(), GpuError> {
-        for c in 0..self.cards.len() {
-            for expert in self.cards[c].arrive()? {
-                self.list(expert);
-            }
-        }
-        for mut returning in mem::take(&mut self.returning) {
-            if !returning.copied.done()? {
-                self.returning.push(returning);
-                continue;
-            }
-            let (row, id) = returning.expert;
-            let layer = self.layers[row].as_mut().expect("a layer that joined");
-            layer.routed.settle(id, returning.home);
-            layer.backed[id.0] = Backed::Yes;
-            self.list((row, id));
-        }
-        Ok(())
-    }
-
     /// Lists the copies of `expert` on the cards that run it, by its heat; one on a card after the
     /// first that holds it makes way before any other, and needs no place in memory beside a lasting
     /// one.
@@ -1145,41 +1116,15 @@ impl<'a> State<'a> {
             }
             each.push(ids);
         }
-        let mut copies = Vec::new();
-        for (memory, ids) in streaming.memories(lent, filled).zip(each) {
-            let from: Vec<(&Routed, Vec<ExpertId>)> = (ids.iter())
-                .map(|(&row, ids)| {
-                    let layer = layers[row].as_ref().expect("a layer that joined");
-                    (&*layer.routed, ids.clone())
-                })
-                .collect();
-            let experts = ids
-                .iter()
-                .flat_map(|(&row, ids)| ids.iter().map(move |&id| (row, id)));
-            let bytes = Bytes(experts.map(|expert| Self::apart(layers, expert).0).sum());
-            let up = &self.cards[c].link.up;
-            let copy = || copy_layers(gpu, &from, memory);
-            let on_card = up.time(gpu, Lane::Copies, bytes, copy)?;
-            for (mut layer, (row, ids)) in on_card.into_iter().zip(ids) {
-                for id in ids {
-                    let copy = layer.take(id).expect("a copy of each expert named");
-                    copies.push(((row, id), copy));
-                }
-            }
-        }
+        self.fill((lent, filled), each)?;
+        let streaming = self.streaming.as_mut().expect("the memory filled");
         let all = streaming.sizes().len();
         if filling.hottest.is_empty() {
             streaming.filled = all;
         } else if filling.borrows() || streaming.filled < all {
             streaming.filling = Some(filling);
         }
-        self.cards[c].link.up.learn()?;
-        for (expert, copy) in &copies {
-            let before = self.card_with(*expert);
-            self.cards[c].lend(*expert, copy);
-            self.tell_move(*expert, before);
-        }
-        self.cards[c].expect(copies, true)
+        Ok(())
     }
 
     /// Whether copies that fill a memory are on their way, which later copies would wait behind.
@@ -1346,12 +1291,9 @@ impl<'a> State<'a> {
 
     /// Trades the place in memory of expert `from` for expert `back`, which `card` runs.
     fn trade(&mut self, card: usize, back: Owner, from: Owner) {
-        for (expert, backed) in [(back, Backed::Soon), (from, Backed::No)] {
-            let layer = self.layers[expert.0].as_mut();
-            layer.expect("a layer that joined").backed[expert.1.0] = backed;
-        }
-        self.list(from);
-        let home = self.layer(from.0).routed.leave(from.1);
+        let layer = self.layers[back.0].as_mut().expect("a layer that joined");
+        layer.backed[back.1.0] = Backed::Soon;
+        let home = self.free_home(from);
         self.trades.0.push(Trade {
             card,
             back,
@@ -1512,10 +1454,10 @@ impl<'a> State<'a> {
     /// Queues the trades up to the share `run` of `layers` layers of the pass, which hold up fewer
     /// of the GPUs' other copies spread over it than at once.
     fn queue_trades(&mut self, run: usize, layers: usize) -> Result<(), GpuError> {
-        let (trades, count) = &mut self.trades;
-        let left = *count - (*count * run).div_ceil(layers.max(1));
-        while trades.len() > left
-            && let Some(trade) = trades.pop()
+        let count = self.trades.1;
+        let left = count - (count * run).div_ceil(layers.max(1));
+        while self.trades.0.len() > left
+            && let Some(trade) = self.trades.0.pop()
         {
             let Trade {
                 card,
@@ -1523,21 +1465,7 @@ impl<'a> State<'a> {
                 from,
                 home,
             } = trade;
-            let at = card;
-            let card = &self.cards[at];
-            let copy = card.copies(back.0).get(back.1).expect("a copy in use");
-            let layer = self.layers[back.0].as_ref().expect("a layer that joined");
-            let (routed, needs) = (&layer.routed, layer.needs(back.1));
-            // SAFETY: no copy of `from` is on its way and the host runs it no more, as a card does;
-            // the copy of `back` stays until memory holds it.
-            let queue = || unsafe { routed.copy_home(card.gpu, copy, back.1, &home) };
-            (card.link.down).time_after_work(card.gpu, needs, queue)?;
-            self.returning.push(Returning {
-                expert: back,
-                home,
-                copied: Copied::queued(card.gpu)?,
-            });
-            self.cards[at].link.down.learn()?;
+            self.copy_back(card, back, home)?;
             probes::expert_back(back.0, back.1.0, from.0, from.1.0);
         }
         Ok(())
@@ -1555,7 +1483,6 @@ impl<'a> State<'a> {
         wanted.retain(|&expert| !self.cards[..=c].iter().any(|card| card.holds(expert)));
         wanted.sort_unstable_by_key(|&expert| Reverse((self.heats.of(expert), expert)));
         wanted.dedup();
-        let gpu = self.cards[c].gpu;
         let arriving = self.cards[c].arriving();
         let (mut copies, mut left, mut blocked) = (Vec::new(), Vec::new(), 0);
         for (tried, &expert) in wanted.iter().enumerate() {
@@ -1564,32 +1491,19 @@ impl<'a> State<'a> {
                 left.extend_from_slice(&wanted[tried..]);
                 break;
             }
-            let (row, id) = expert;
-            let routed = Arc::clone(&self.layer(row).routed);
-            let span = Slot::span(routed.sizes(id));
+            let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1));
             let coldest = self.take_coldest(c, Backed::Yes, span..);
             let colder = coldest.filter(|&(heat, _)| heat < self.heats.of(expert));
             if let Some((_, old)) = colder
                 && self.backed(expert) == Backed::Yes
             {
-                let matrices = routed.in_memory(id).expect("an expert in memory");
-                let before = [expert, old].map(|expert| self.card_with(expert));
-                if let Some(saves) = self.saves(expert, old).filter(|_| before[0].is_none()) {
+                if self.card_with(expert).is_none()
+                    && let Some(saves) = self.saves(expert, old)
+                {
                     self.worth.swapped(saves);
                 }
-                let slot = self.cards[c].replace(old, expert);
-                self.tell_move(expert, before[0]);
-                self.tell_move(old, before[1]);
-                // Its copy on a later card makes way for `old` in this same pass.
-                self.list(expert);
-                // SAFETY: the expert's place stays its own while its copy is on its way, and the pass
-                // queues no more work that reads `old` here.
-                let fill = || unsafe { slot.fill(gpu, &matrices) };
-                let needs = self.needs(expert);
-                let up = &mut self.cards[c].link.up;
-                let copy = up.time_after_work(gpu, needs, fill)?;
-                up.learn()?;
-                copies.push((expert, routed.copy(gpu, id, copy)));
+                let place = self.free_slot(c, old);
+                copies.push(self.copy_in(c, expert, place)?);
                 left.push(old);
                 continue;
             }

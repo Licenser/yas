@@ -960,6 +960,34 @@ fn an_expert_gets_the_place_chosen_for_it() {
     }
 }
 
+/// On each architecture, the place of an expert that left a card stays free until another is copied
+/// there, which the card runs once the copy is done.
+#[test]
+fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
+    let file = layer(67);
+    let [old, kept, new] = [0, 1, 2].map(|id| (0, ExpertId(id)));
+    for [gpu, _] in cards() {
+        let seat = |expert| match expert {
+            _ if expert == old => both(0),
+            _ if expert == kept => on(0),
+            _ => MEMORY,
+        };
+        let (places, layers) = laid_by(&[file], Some(gpu), seat);
+        let on_card = || on_first_card(&places, gpu).into_keys().collect::<Vec<_>>();
+        let place = places.state().free_slot(0, old);
+        assert_eq!(on_card(), [(0, 1)], "once one left");
+        let copy = places.state().copy_in(0, new, place).unwrap();
+        (places.state().cards[0].expect(vec![copy], false)).unwrap();
+        assert_eq!(on_card(), [(0, 1)], "while the next is on its way");
+        wait_for_copies(gpu);
+        places.state().arrive().unwrap();
+        assert_eq!(on_card(), [(0, 1), (0, 2)], "once it is there");
+        let bytes = layers[0].routed.file(new.1).map(|matrix| matrix.bytes());
+        let held = on_first_card(&places, gpu);
+        assert!(held[&(0, 2)] == bytes.concat(), "its own bytes");
+    }
+}
+
 /// The layers of as many networks as memory needs to read one's experts from disk, on `gpu`, or on the
 /// host without one, each expert where `seat` says.
 fn laid_by(

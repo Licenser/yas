@@ -22,12 +22,18 @@ pub(super) enum Backed {
     No,
 }
 
-/// A copy of an expert on a card.
+/// A place for an expert on a card.
 #[derive(Debug)]
-struct Kept {
+pub(super) struct Place {
     slot: Slot,
     /// Whether the slot is the card's for good, not lent to it between long passes.
     lasts: bool,
+}
+
+/// A copy of an expert on a card.
+#[derive(Debug)]
+struct Kept {
+    place: Place,
     /// Whether the copy is still on its way.
     arriving: bool,
 }
@@ -216,9 +222,9 @@ impl<'a> Card<'a> {
     pub(super) fn lanes(&self, lent: Bytes) -> CardLanes {
         let runs = [&self.passes.prices, &self.steps.prices];
         let kept = || self.kept.iter().flatten().flatten();
-        let places = Alike::of(kept().map(|kept| kept.slot.size()));
-        let slots = kept().filter(|kept| kept.lasts);
-        let room = Bytes(slots.map(|kept| kept.slot.size().0).sum());
+        let places = Alike::of(kept().map(|kept| kept.place.slot.size()));
+        let slots = kept().filter(|kept| kept.place.lasts);
+        let room = Bytes(slots.map(|kept| kept.place.slot.size().0).sum());
         let with = |table: &&Tabled| matches!(table, Tabled::With(_));
         let tables = (self.tables.iter().filter(with).count(), &self.updates);
         CardLanes::of(
@@ -307,7 +313,7 @@ impl<'a> Card<'a> {
 
     /// Whether `expert` runs here from a slot that is the card's for good.
     pub(super) fn runs_for_good(&self, (row, id): Owner) -> bool {
-        (self.kept[row][id.0].as_ref()).is_some_and(|kept| kept.lasts && !kept.arriving)
+        (self.kept[row][id.0].as_ref()).is_some_and(|kept| kept.place.lasts && !kept.arriving)
     }
 
     /// An expert that runs here from a slot that is the card's for good, if any does.
@@ -322,14 +328,13 @@ impl<'a> Card<'a> {
 
     /// The size of the slot that holds `expert`, if one does.
     pub(super) fn size_of(&self, (row, id): Owner) -> Option<Bytes> {
-        Some(self.kept[row][id.0].as_ref()?.slot.size())
+        Some(self.kept[row][id.0].as_ref()?.place.slot.size())
     }
 
     /// Holds `copy` of `expert` in `slot`, in use at once.
     pub(super) fn put(&mut self, (row, id): Owner, slot: Slot, copy: Expert<'a>) {
         self.kept[row][id.0] = Some(Kept {
-            slot,
-            lasts: true,
+            place: Place { slot, lasts: true },
             arriving: false,
         });
         self.layers[row].put(id, copy);
@@ -341,7 +346,7 @@ impl<'a> Card<'a> {
         let Some(kept) = &self.kept[expert.0][expert.1.0] else {
             return;
         };
-        let size = kept.slot.size();
+        let size = kept.place.slot.size();
         match backed {
             Backed::Yes => self.backed.list(size, heat, expert),
             Backed::No | Backed::Soon => self.alone.list(size, heat, expert),
@@ -361,7 +366,7 @@ impl<'a> Card<'a> {
         let kept = &self.kept;
         let listed = |(row, id): Owner, size: Bytes| {
             let here = kept[row][id.0].as_ref();
-            let here = here.is_some_and(|kept| !kept.arriving && kept.slot.size() == size);
+            let here = here.is_some_and(|kept| !kept.arriving && kept.place.slot.size() == size);
             (here && (now((row, id)) == Backed::Yes) == (backed == Backed::Yes))
                 .then(|| heat((row, id)))
         };
@@ -396,14 +401,21 @@ impl<'a> Card<'a> {
             .collect()
     }
 
-    /// Gives `expert` the slot of the copy of `old`, which it lets go of: its copy is on its way.
-    pub(super) fn replace(&mut self, old: Owner, expert: Owner) -> Slot {
-        self.layers[old.0].take(old.1);
-        self.tables[old.0].let_go(old.1);
-        let mut kept = (self.kept[old.0][old.1.0].take()).expect("a copy in use");
-        kept.arriving = true;
-        let slot = kept.slot.clone();
-        self.kept[expert.0][expert.1.0] = Some(kept);
+    /// Lets go of the copy of `expert` in use; gives its place.
+    pub(super) fn free(&mut self, (row, id): Owner) -> Place {
+        self.layers[row].take(id);
+        self.tables[row].let_go(id);
+        let kept = self.kept[row][id.0].take();
+        kept.expect("a copy in use").place
+    }
+
+    /// Gives `expert`, whose copy is on its way, the free `place`; gives its slot.
+    pub(super) fn hold(&mut self, (row, id): Owner, place: Place) -> Slot {
+        let slot = place.slot.clone();
+        self.kept[row][id.0] = Some(Kept {
+            place,
+            arriving: true,
+        });
         slot
     }
 
@@ -411,8 +423,10 @@ impl<'a> Card<'a> {
     pub(super) fn lend(&mut self, (row, id): Owner, copy: &Expert<'a>) {
         let matrices = copy.matrices_on(self.gpu).expect("a copy on the GPU");
         self.kept[row][id.0] = Some(Kept {
-            slot: Slot::of(matrices),
-            lasts: false,
+            place: Place {
+                slot: Slot::of(matrices),
+                lasts: false,
+            },
             arriving: true,
         });
     }
@@ -470,8 +484,10 @@ impl<'a> Card<'a> {
     pub(super) fn lent_in(&self, memory: &CopyMemory) -> impl Iterator<Item = Owner> {
         let layers = self.kept.iter().enumerate();
         layers.flat_map(move |(row, layer)| {
-            let lies =
-                |kept: &Option<Kept>| kept.as_ref().is_some_and(|kept| kept.slot.lies_in(memory));
+            let lies = |kept: &Option<Kept>| {
+                kept.as_ref()
+                    .is_some_and(|kept| kept.place.slot.lies_in(memory))
+            };
             let here = layer.iter().enumerate().filter(move |(_, kept)| lies(kept));
             here.map(move |(id, _)| (row, ExpertId(id)))
         })
@@ -479,7 +495,11 @@ impl<'a> Card<'a> {
 
     /// Lets go of the copies in `memories`, lent to the card; gives their experts.
     pub(super) fn leave(&mut self, memories: &[&CopyMemory]) -> Vec<Owner> {
-        let goes = |kept: &mut Kept| memories.iter().any(|memory| kept.slot.lies_in(memory));
+        let goes = |kept: &mut Kept| {
+            memories
+                .iter()
+                .any(|memory| kept.place.slot.lies_in(memory))
+        };
         let kept = &mut self.kept;
         let layers = self.layers.iter_mut().zip(&mut self.tables);
         let mut left = Vec::new();
