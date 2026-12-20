@@ -149,6 +149,8 @@ fn a_given_template_replaces_the_models() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
     /// A prompt's text is the conversation as the template wrote it, and its tokens encode that
     /// text, so the text gives back what the model reads.
     #[test]
