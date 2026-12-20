@@ -11,8 +11,8 @@ pub struct Model {
     pub layers: Layers,
     /// The experts of each layer.
     pub experts: Experts,
-    /// The bytes of each expert, all alike.
-    pub expert_bytes: Bytes,
+    /// The bytes of an expert of each layer.
+    pub expert_bytes: Vec<Bytes>,
     /// The experts each token picks in each layer.
     pub picks: Picks,
     /// How likely each expert is picked against the others of its layer, layer by layer: made up.
@@ -28,6 +28,8 @@ pub enum ModelError {
     Chance(Layer),
     #[error("layer {0:?} has fewer experts with a chance than a token picks")]
     TooFew(Layer),
+    #[error("{got} sizes of experts for {want} layers")]
+    Sizes { got: usize, want: usize },
     #[error("an expert has no bytes")]
     Empty,
 }
@@ -36,6 +38,11 @@ impl Model {
     /// How many experts the model has, all layers together.
     pub fn count(&self) -> usize {
         self.layers.0 as usize * self.experts.0 as usize
+    }
+
+    /// The bytes of `expert`.
+    pub fn bytes(&self, expert: ExpertId) -> Bytes {
+        self.expert_bytes[expert.layer.0 as usize]
     }
 
     /// The chances of the experts of `layer`.
@@ -77,7 +84,11 @@ impl Model {
             let (got, want) = (self.chances.len(), self.count());
             return Err(ModelError::Chances { got, want });
         }
-        if self.expert_bytes.0 == 0 {
+        let (got, want) = (self.expert_bytes.len(), self.layers.0 as usize);
+        if got != want {
+            return Err(ModelError::Sizes { got, want });
+        }
+        if self.expert_bytes.contains(&Bytes(0)) {
             return Err(ModelError::Empty);
         }
         for layer in self.layers.each() {

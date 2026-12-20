@@ -1,7 +1,7 @@
 use super::{SimError, Workload, play, simulate};
-use crate::executor::Wait;
+use crate::executor::{ExecutorError, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
-use crate::model::Model;
+use crate::model::{Model, ModelError};
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target};
 use crate::recording::Recording;
 use crate::trace::{Broken, Trace};
@@ -64,7 +64,7 @@ fn model(experts: u32, picks: u32) -> Model {
         name: "test".to_owned(),
         layers: Layers(2),
         experts: Experts(experts),
-        expert_bytes: MB,
+        expert_bytes: vec![MB; 2],
         picks: Picks(picks),
         chances: vec![Chance(1.0); 2 * experts as usize],
     }
@@ -113,6 +113,35 @@ fn a_copy_takes_its_bytes_over_the_rate() {
         panic!("one copy");
     };
     assert!(close(start, 0.0) && close(end, 1e-3));
+}
+
+#[test]
+fn a_copy_takes_the_bytes_of_its_layers_experts() {
+    let mut model = model(4, 1);
+    model.expert_bytes[1] = Bytes(2 * MB.0);
+    let read = |layer| Entry {
+        expert: ExpertId::new(layer, 0),
+        steps: vec![held(HOST, READ)],
+    };
+    let plan = Plan {
+        entries: vec![read(0), read(1)],
+    };
+    let trace = simulate(&machine(1), &model, &plan, &workload(1, 1)).unwrap();
+    let spans = spans(&trace);
+    assert!(close(spans[0].1 - spans[0].0, 1e-3) && close(spans[1].1 - spans[1].0, 2e-3));
+    assert_eq!(trace.summary.copied[READ.0 as usize], Bytes(3 * MB.0));
+}
+
+#[test]
+fn a_model_gives_every_layer_a_size() {
+    let mut model = model(4, 1);
+    model.expert_bytes.pop();
+    let refused = simulate(&machine(1), &model, &reads(1), &workload(1, 1));
+    let sizes = ModelError::Sizes { got: 1, want: 2 };
+    assert_eq!(
+        refused,
+        Err(SimError::Executor(ExecutorError::Model(sizes)))
+    );
 }
 
 #[test]
@@ -319,7 +348,7 @@ fn board(due: &[u32]) -> Trace {
     machine.layer_fixed = ms;
     let model = Model {
         layers: Layers(4),
-        expert_bytes,
+        expert_bytes: vec![expert_bytes; 4],
         chances: vec![Chance(1.0); 4 * due.len()],
         ..model(due.len() as u32, 0)
     };

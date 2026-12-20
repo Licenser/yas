@@ -2,10 +2,19 @@ use super::{Settings, Skew, example_plan, machines, model};
 use crate::machine::Capacity;
 use crate::plan::Target;
 use crate::sim::{Workload, simulate};
-use crate::units::{Cycle, Seconds, Tokens};
+use crate::units::{Bytes, Cycle, Seconds, Tokens};
 
 fn zipf() -> crate::model::Model {
     model(Skew::Zipf { exponent: 1.0 }, 3)
+}
+
+/// As [`zipf`], with experts of three sizes.
+fn sized() -> crate::model::Model {
+    let mut model = zipf();
+    for (bytes, mib) in model.expert_bytes.iter_mut().zip([8, 5, 11].iter().cycle()) {
+        *bytes = Bytes::mib(*mib);
+    }
+    model
 }
 
 #[test]
@@ -28,12 +37,16 @@ fn skewed_chances_are_shuffled_in_each_layer() {
 
 #[test]
 fn the_example_plans_fit_every_machine() {
-    let model = zipf();
     let settings = Settings::default();
-    let reserve = (settings.rotate * (settings.lookahead.0 + 1)) as usize;
-    for machine in machines() {
-        let plan = example_plan(&machine, &model, settings).unwrap();
-        assert_eq!(plan.check(&machine, &model), Ok(()), "{}", machine.name);
+    let reserve = u64::from(settings.rotate * (settings.lookahead.0 + 1));
+    let models = [zipf(), sized()];
+    for (model, machine) in models
+        .iter()
+        .flat_map(|m| machines().into_iter().map(move |k| (m, k)))
+    {
+        let largest = model.expert_bytes.iter().max().unwrap().0;
+        let plan = example_plan(&machine, model, settings).unwrap();
+        assert_eq!(plan.check(&machine, model), Ok(()), "{}", machine.name);
         let host = machine.devices[0].pool;
         // The experts each pool keeps, and the room it saves for those that take turns, fit it.
         for (id, pool) in machine.pool_ids() {
@@ -46,10 +59,12 @@ fn the_example_plans_fit_every_machine() {
                 let targets = entry.steps.iter().map(|action| action.target);
                 targets.clone().any(holds) && !targets.clone().any(drops)
             });
-            let saved = if id == host { 0 } else { reserve };
-            let fits = capacity.fits(model.expert_bytes) as usize;
+            let kept: u64 = kept.map(|entry| model.bytes(entry.expert).0).sum();
+            let saved = if id == host { 0 } else { reserve * largest };
             let what = format!("{} {}", machine.name, pool.name);
-            assert!(kept.count() + saved <= fits, "{what}");
+            assert!(kept + saved <= capacity.0, "{what}");
+            // Less than one more expert is left of the room.
+            assert!(kept + saved + largest > capacity.0, "{what}");
         }
     }
 }

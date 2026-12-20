@@ -8,7 +8,7 @@ fn model() -> Model {
         name: "test".to_owned(),
         layers: Layers(2),
         experts: Experts(4),
-        expert_bytes: Bytes::mib(1),
+        expert_bytes: vec![Bytes::mib(1); 2],
         picks: Picks(2),
         chances: vec![Chance(1.0); 8],
     }

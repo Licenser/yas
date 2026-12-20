@@ -25,11 +25,6 @@ impl Bytes {
     pub fn at(self, rate: Rate) -> Seconds {
         Seconds(self.0 as f64 / rate.0)
     }
-
-    /// How many whole `each` fit in these bytes.
-    pub fn fits(self, each: Bytes) -> u64 {
-        self.0.checked_div(each.0).unwrap_or(0)
-    }
 }
 
 impl Add for Bytes {

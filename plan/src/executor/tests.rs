@@ -68,7 +68,7 @@ fn model() -> Model {
         name: "test".to_owned(),
         layers: Layers(4),
         experts: Experts(8),
-        expert_bytes: Bytes::mib(1),
+        expert_bytes: vec![Bytes::mib(1); 4],
         picks: Picks(2),
         chances: vec![Chance(1.0); 32],
     }
@@ -235,6 +235,26 @@ fn an_entry_moves_on_once_its_copy_is_done() {
     let out = finish(&mut executor, &out);
     assert!(out.iter().all(|output| matches!(output, Output::Wait(_))));
     assert!(executor.holds(HOST, expert(0)) && executor.holds(CARD, expert(0)));
+}
+
+#[test]
+fn each_expert_takes_the_space_of_its_layers_experts() {
+    // The host has room for four experts of layer 0, or for one of layer 1 and one of layer 0.
+    let mut model = model();
+    model.expert_bytes[1] = Bytes::mib(3);
+    let read = |layer, index| Entry {
+        expert: ExpertId::new(layer, index),
+        steps: vec![held(HOST, READ, start(0))],
+    };
+    let plan = Plan {
+        entries: vec![read(1, 0), read(0, 0), read(0, 1)],
+    };
+    let machine = machine(4, 2, 3);
+    let cold = Holdings::cold(&machine, &model);
+    let mut executor = Executor::new(machine, &model, plan, cold).unwrap();
+    feed(&mut executor, event(0, start(0)));
+    assert_eq!(executor.used(HOST), Bytes::mib(4));
+    assert_eq!(executor.running(READ), 2);
 }
 
 #[test]

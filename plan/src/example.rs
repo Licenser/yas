@@ -47,7 +47,7 @@ pub fn model(skew: Skew, seed: u64) -> Model {
         name: "example-moe".to_owned(),
         layers,
         experts,
-        expert_bytes: Bytes::mib(8),
+        expert_bytes: vec![Bytes::mib(8); layers.0 as usize],
         picks: Picks(6),
         chances,
     }
@@ -248,17 +248,16 @@ pub fn example_plan(
     if lookahead == 0 || lookahead >= model.layers.0 {
         return Err(ExampleError::Lookahead);
     }
-    let bytes = model.expert_bytes;
-    let fits = |pool: PoolId| match machine.pool(pool).capacity {
-        Capacity::Bytes(capacity) => capacity.fits(bytes) as usize,
-        Capacity::Everything => usize::MAX,
+    let bytes = |pool: PoolId| match machine.pool(pool).capacity {
+        Capacity::Bytes(capacity) => capacity.0,
+        Capacity::Everything => u64::MAX,
     };
-    let mut host_room = fits(roles.host);
-    let reserve = (settings.rotate * (lookahead + 1)) as usize;
-    let mut card_room: Vec<usize> = roles.cards.iter().map(|(pool, _)| fits(*pool)).collect();
-    card_room
-        .iter_mut()
-        .for_each(|room| *room = room.saturating_sub(reserve));
+    let mut host_room = bytes(roles.host);
+    // The experts that take turns may be of the largest layers.
+    let largest = model.expert_bytes.iter().max().map_or(0, |bytes| bytes.0);
+    let reserve = u64::from(settings.rotate * (lookahead + 1)) * largest;
+    let rooms = roles.cards.iter().map(|(pool, _)| bytes(*pool));
+    let mut card_room: Vec<u64> = rooms.map(|room| room.saturating_sub(reserve)).collect();
 
     let mut hottest: Vec<ExpertId> = model.every().collect();
     hottest.sort_by(|a, b| model.heat(*b).total_cmp(&model.heat(*a)));
@@ -268,16 +267,17 @@ pub fn example_plan(
     let mut kept = Vec::new();
     let mut turn = 0;
     for &expert in &hottest {
-        if host_room == 0 || card_room.iter().all(|room| *room == 0) {
+        let bytes = model.bytes(expert).0;
+        if host_room < bytes || card_room.iter().all(|room| *room < bytes) {
             break;
         }
-        while card_room[turn % card_room.len()] == 0 {
+        while card_room[turn % card_room.len()] < bytes {
             turn += 1;
         }
         let card = turn % card_room.len();
-        card_room[card] -= 1;
+        card_room[card] -= bytes;
         turn += 1;
-        host_room -= 1;
+        host_room -= bytes;
         placed[expert.flat(model.experts)] = true;
         kept.push((expert, card));
     }
@@ -289,10 +289,14 @@ pub fn example_plan(
             let card = layer.0 as usize % roles.cards.len();
             let others = hottest.iter().filter(|expert| expert.layer == layer);
             let others = others.filter(|expert| !placed[expert.flat(model.experts)]);
-            let room = host_room.min(settings.rotate as usize);
-            let others: Vec<ExpertId> = others.take(room).copied().collect();
+            let others = others.take(settings.rotate as usize).copied();
+            let others: Vec<ExpertId> = others.collect();
             for expert in others {
-                host_room -= 1;
+                let bytes = model.bytes(expert).0;
+                if host_room < bytes {
+                    break;
+                }
+                host_room -= bytes;
                 placed[expert.flat(model.experts)] = true;
                 rotating.push((expert, card));
             }
@@ -302,11 +306,12 @@ pub fn example_plan(
     // The hottest of the rest stay in host memory.
     let mut hosted = Vec::new();
     for &expert in &hottest {
-        if host_room == 0 {
+        let bytes = model.bytes(expert).0;
+        if host_room < bytes {
             break;
         }
         if !placed[expert.flat(model.experts)] {
-            host_room -= 1;
+            host_room -= bytes;
             placed[expert.flat(model.experts)] = true;
             hosted.push(expert);
         }

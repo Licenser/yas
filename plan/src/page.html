@@ -894,10 +894,16 @@ function runsTable() {
   $("runs").innerHTML = s;
 }
 
+// The sizes of the layers' experts: one, or the least and the most.
+function fmtSizes(bytes) {
+  const [least, most] = [Math.min(...bytes), Math.max(...bytes)];
+  return least === most ? fmtB(least) : `${fmtB(least)} to ${fmtB(most)}`;
+}
+
 function machineTables() {
   const m = T.machine, md = T.model;
   const w = T.workload;
-  $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtB(md.expert_bytes)}, ${md.picks} picks a token. ` +
+  $("modelline").textContent = `${md.name}: ${md.layers} layers of ${md.experts} experts of ${fmtSizes(md.expert_bytes)}, ${md.picks} picks a token. ` +
     `${m.name}: ${fmtT(m.layer_fixed)} fixed part a layer.` + (w ? ` ${w.tokens} tokens, seed ${w.seed}, jitter ${w.jitter > 0 ? "up to " + fmtT(w.jitter) : "off"}.` : "");
   let s = '<table><thead><tr><th>Pool</th><th class="num">Capacity</th></tr></thead><tbody>';
   m.pools.forEach((p, i) => {

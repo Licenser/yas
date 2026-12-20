@@ -37,7 +37,8 @@ use thiserror::Error;
 pub struct Executor {
     plan: Plan,
     machine: Machine,
-    bytes: Bytes,
+    /// The bytes of an expert of each layer.
+    bytes: Vec<Bytes>,
     state: State,
     cursors: Vec<Cursor>,
     /// The latest event that happened, if any.
@@ -198,12 +199,6 @@ impl Holdings {
     pub fn set(&mut self, pool: PoolId, expert: ExpertId, held: bool) {
         self.held[usize::from(pool.0)][expert.flat(self.experts)] = held;
     }
-
-    /// How many experts `pool` holds.
-    pub fn count(&self, pool: PoolId) -> u64 {
-        let held = self.held[usize::from(pool.0)].iter().filter(|held| **held);
-        held.count() as u64
-    }
 }
 
 /// What lies where and what is busy.
@@ -270,7 +265,6 @@ impl Executor {
         if !shaped {
             return Err(ExecutorError::Holdings);
         }
-        let bytes = model.expert_bytes;
         let mut used = Vec::with_capacity(machine.pools.len());
         let mut capacity = Vec::with_capacity(machine.pools.len());
         for (id, pool) in machine.pool_ids() {
@@ -279,7 +273,8 @@ impl Executor {
                 Capacity::Everything => None,
             };
             let taken = if cap.is_some() {
-                Bytes(held.count(id) * bytes.0)
+                let experts = model.every().filter(|expert| held.holds(id, *expert));
+                Bytes(experts.map(|expert| model.bytes(expert).0).sum())
             } else {
                 Bytes(0)
             };
@@ -304,7 +299,7 @@ impl Executor {
         Ok(Self {
             plan,
             machine,
-            bytes,
+            bytes: model.expert_bytes.clone(),
             state,
             cursors,
             seen: None,
@@ -381,7 +376,9 @@ impl Executor {
             self.counts.two_places += 1;
         }
         let holds = |pool| self.state.held.holds(pool, expert);
-        let run = self.machine.fastest(self.bytes, holds);
+        let run = self
+            .machine
+            .fastest(self.bytes[expert.layer.0 as usize], holds);
         let run = run.ok_or(ExecutorError::NowhereToRun(expert))?;
         Ok((run, places))
     }
@@ -439,7 +436,7 @@ impl Executor {
             self.state.blocked.fill(false);
             let mut walk = Walk {
                 machine: &self.machine,
-                bytes: self.bytes,
+                bytes: &self.bytes,
                 seen,
                 state: &mut self.state,
                 counts: &mut self.counts,
@@ -459,7 +456,8 @@ impl Executor {
 /// One walk over the entries.
 struct Walk<'a> {
     machine: &'a Machine,
-    bytes: Bytes,
+    /// The bytes of an expert of each layer.
+    bytes: &'a [Bytes],
     seen: Event,
     state: &'a mut State,
     counts: &'a mut Counts,
@@ -472,6 +470,7 @@ impl Walk<'_> {
     fn advance(&mut self, rank: Rank, entry: &Entry, cursor: &mut Cursor) -> bool {
         let mut again = false;
         let expert = entry.expert;
+        let bytes = self.bytes[expert.layer.0 as usize];
         loop {
             let instance = Instance {
                 rank,
@@ -504,19 +503,19 @@ impl Walk<'_> {
                         return again;
                     }
                     let at = usize::from(pool.0);
-                    if !self.state.room(pool, self.bytes) {
+                    if !self.state.room(pool, bytes) {
                         self.state.blocked[at] = true;
                         let space = Some(Wait::Space { pool });
                         wait(instance, expert, cursor, space, self.out);
                         return again;
                     }
                     let Some(slot) = self.state.free_slot(lane) else {
-                        self.state.claimed[at] += self.bytes;
+                        self.state.claimed[at] += bytes;
                         let busy = Some(Wait::Lane { lane });
                         wait(instance, expert, cursor, busy, self.out);
                         return again;
                     };
-                    self.state.used[at] += self.bytes;
+                    self.state.used[at] += bytes;
                     self.state.busy[usize::from(lane.0)][slot.0 as usize] = true;
                     cursor.copying = Some((lane, slot));
                     wait(instance, expert, cursor, None, self.out);
@@ -528,7 +527,7 @@ impl Walk<'_> {
                         slot,
                         from,
                         to: pool,
-                        bytes: self.bytes,
+                        bytes,
                     }));
                     return again;
                 }
@@ -540,14 +539,14 @@ impl Walk<'_> {
                     }
                     let at = usize::from(pool.0);
                     self.state.held.set(pool, expert, false);
-                    self.state.used[at] -= self.bytes;
+                    self.state.used[at] -= bytes;
                     again |= self.state.blocked[at];
                     self.counts.drops += 1;
                     self.out.push(Output::Drop(Dropping {
                         instance,
                         expert,
                         pool,
-                        bytes: self.bytes,
+                        bytes,
                     }));
                     next(instance, entry, cursor, self.out);
                 }
