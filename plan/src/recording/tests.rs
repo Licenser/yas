@@ -11,6 +11,7 @@ fn model() -> Model {
         expert_bytes: vec![Bytes::mib(1); 2],
         picks: Picks(2),
         chances: vec![Chance(1.0); 8],
+        types: Vec::new(),
     }
 }
 

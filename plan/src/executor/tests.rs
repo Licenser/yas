@@ -1,9 +1,10 @@
 use super::{
-    Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Wait,
+    Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Updating,
+    Wait,
 };
 use crate::example;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
-use crate::model::Model;
+use crate::model::{LayerType, Model};
 use crate::plan::{
     Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition,
 };
@@ -11,6 +12,9 @@ use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount,
     PoolId, Rank, Rate, Rates, Seconds, Slot, Slots, Step,
 };
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::collections::HashSet;
 
 const DISK: PoolId = PoolId(0);
 const HOST: PoolId = PoolId(1);
@@ -94,6 +98,19 @@ fn model() -> Model {
         expert_bytes: vec![Bytes::mib(1); 4],
         picks: Picks(2),
         chances: vec![Chance(1.0); 32],
+        types: Vec::new(),
+    }
+}
+
+/// The looped layer of [`looped`].
+const LOOPED: Layer = Layer(3);
+
+/// The test model, its last layer looped.
+fn looped() -> Model {
+    let types = [LayerType::Once; 3].into_iter().chain([LayerType::Looped]);
+    Model {
+        types: types.collect(),
+        ..model()
     }
 }
 
@@ -587,7 +604,12 @@ fn of(layer: u32, index: u32, steps: Vec<Action>) -> Entry {
 
 /// An executor of `entries` whose host holds every expert named.
 fn hosted(entries: Vec<Entry>, card: u64) -> Executor {
-    let (model, machine) = (model(), machine(32, card, 1));
+    hosted_in(model(), entries, card)
+}
+
+/// As [`hosted`], of `model`.
+fn hosted_in(model: Model, entries: Vec<Entry>, card: u64) -> Executor {
+    let machine = machine(32, card, 1);
     let mut held = Holdings::cold(&machine, &model);
     for entry in &entries {
         held.put(HOST, entry.expert, ONE);
@@ -1337,4 +1359,204 @@ fn nothing_starts_in_a_place_that_is_too_small_or_taken_twice() {
     assert_eq!(starts(&model(), &[(0, 1), (1, 1)]), full);
     assert_eq!(starts(&large, &[(0, 3)]), Ok(()));
     assert_eq!(starts(&large, &[(0, 1)]), Err(ExecutorError::Holdings));
+}
+
+/// Where `item` starts.
+fn starts(item: Item) -> Moment {
+    Moment {
+        item,
+        edge: Edge::Start,
+    }
+}
+
+/// The run of the looped layer in `cycle`, once more.
+fn once_more(cycle: u32) -> Computing {
+    Computing {
+        cycle: Cycle(cycle),
+        item: Item::Layer(LOOPED),
+    }
+}
+
+/// A looped layer runs once more beside the item computed, but not while it runs already, and only once
+/// at a time.
+#[test]
+fn only_a_looped_layer_runs_once_more_and_never_twice_at_a_time() {
+    let mut once = hosted(Vec::new(), 8);
+    let refused = once.handle(Input::Again(LOOPED), &mut Vec::new());
+    assert_eq!(refused, Err(ExecutorError::NotLooped(LOOPED)));
+    let mut executor = hosted_in(looped(), Vec::new(), 8);
+    let refused = executor.handle(Input::Again(Layer(2)), &mut Vec::new());
+    assert_eq!(refused, Err(ExecutorError::NotLooped(Layer(2))));
+    reach(&mut executor, 0, start(3));
+    let refused = executor.handle(Input::Again(LOOPED), &mut Vec::new());
+    assert_eq!(refused, Err(ExecutorError::AgainOutOfTurn(LOOPED)));
+    go_on(&mut executor);
+    let out = feed(&mut executor, Input::Again(LOOPED));
+    assert_eq!(started(&out), Some(Item::Layer(LOOPED)));
+    let head = executor.computing().map(|computing| computing.item);
+    assert_eq!(head, Some(Item::Head));
+    let refused = executor.handle(Input::Again(LOOPED), &mut Vec::new());
+    assert_eq!(refused, Err(ExecutorError::AgainOutOfTurn(LOOPED)));
+    feed(&mut executor, Input::Computed(once_more(0)));
+    let done = executor.handle(Input::Computed(once_more(0)), &mut Vec::new());
+    assert_eq!(done, Err(ExecutorError::NotComputing(once_more(0))));
+}
+
+/// A looped layer runs once more on a row that names no expert that left, brought up to date first where
+/// it does.
+#[test]
+fn a_layer_runs_once_more_on_a_row_without_experts_that_left() {
+    let drop = Action {
+        expiry: Expiry::next(start(3)),
+        ..dropped(CARD, end(3))
+    };
+    let entries = vec![of(3, 0, vec![raised(3, start(0)), drop])];
+    let mut executor = hosted_in(looped(), entries, 8);
+    let out = reach(&mut executor, 0, start(0));
+    finish_all(&mut executor, out);
+    let out = reach(&mut executor, 0, end(3));
+    assert_eq!(drops(&out), [(0, CARD)]);
+    let out = feed(&mut executor, Input::Again(LOOPED));
+    assert_eq!((started(&out), updates(&out)), (None, vec![(1, 3, CARD)]));
+    let out = finish(&mut executor, &out);
+    assert_eq!(started(&out), Some(Item::Layer(LOOPED)));
+    assert_eq!(executor.run(ExpertId::new(3, 0)).unwrap().0.from, HOST);
+}
+
+/// What leaves the pools of a layer that runs once more waits until that run is done.
+#[test]
+fn a_layer_keeps_its_experts_while_it_runs_once_more() {
+    let drop = Action {
+        expiry: Expiry::next(start(3)),
+        ..dropped(CARD, starts(Item::Sampling))
+    };
+    let entries = vec![of(3, 0, vec![raised(3, start(0)), drop])];
+    let mut executor = hosted_in(looped(), entries, 8);
+    let out = reach(&mut executor, 0, start(0));
+    finish_all(&mut executor, out);
+    reach(&mut executor, 0, end(3));
+    let out = feed(&mut executor, Input::Again(LOOPED));
+    assert_eq!(started(&out), Some(Item::Layer(LOOPED)));
+    let out = go_on(&mut executor);
+    let sampling = executor.computing().map(|computing| computing.item);
+    assert_eq!((sampling, drops(&out)), (Some(Item::Sampling), vec![]));
+    assert_eq!(waiting(&executor), [(0, Some(Wait::Running))]);
+    let out = feed(&mut executor, Input::Computed(once_more(0)));
+    assert_eq!(drops(&out), [(0, CARD)]);
+}
+
+/// A card's row of the looped layer and what the card holds of it, as the outputs tell, in their order.
+#[derive(Default)]
+struct Card {
+    row: HashSet<u32>,
+    holds: HashSet<u32>,
+    copying: Vec<Copying>,
+    updating: Vec<(Updating, HashSet<u32>)>,
+    /// The run once more that was asked for and whether it started.
+    asked: Option<Option<Computing>>,
+    /// Whether the layer's own run of the cycle is on.
+    planned: bool,
+}
+
+impl Card {
+    /// Takes in `out`, which `executor` gave, and fails where a run of the looped layer could read a row
+    /// that names an expert the card does not hold, or two runs of it overlap.
+    fn take(&mut self, executor: &Executor, out: Vec<Output>, round: u32) {
+        for output in out {
+            let runs = self.planned || matches!(self.asked, Some(Some(_)));
+            match output {
+                Output::Copy(copy) => self.copying.push(copy),
+                Output::Drop(drop) if drop.pool == CARD => {
+                    assert!(!runs, "{round}: {drop:?} while the layer runs");
+                    self.holds.remove(&drop.expert.index.0);
+                }
+                Output::Update(row) if row.pool == CARD => {
+                    assert!(!runs, "{round}: {row:?} while the layer runs");
+                    self.updating.push((row, self.holds.clone()));
+                }
+                Output::Compute(computing) if computing.item == Item::Layer(LOOPED) => {
+                    assert!(
+                        self.row.is_subset(&self.holds),
+                        "{round}: {:?} of {:?}",
+                        self.row,
+                        self.holds
+                    );
+                    assert!(!runs, "{round}: two runs at a time");
+                    match self.asked {
+                        Some(None) => self.asked = Some(Some(computing)),
+                        _ => self.planned = true,
+                    }
+                }
+                _ => {}
+            }
+        }
+        let item = executor.computing().map(|computing| computing.item);
+        assert_eq!(item == Some(Item::Layer(LOOPED)), self.planned, "{round}");
+    }
+}
+
+/// Whatever the moves and whenever the looped layer runs once more, a run of it reads a row that names only
+/// experts the card holds from its start to its end, and no two runs of it overlap.
+#[test]
+fn every_run_of_a_looped_layer_reads_a_row_of_experts_that_are_there() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let (come, leave) = (
+        [start(0), start(1), start(2)],
+        [end(3), starts(Item::Head), starts(Item::Sampling)],
+    );
+    let mut ran = 0;
+    for round in 0..300 {
+        let mut entries = Vec::new();
+        for index in 0..8 {
+            let raise = raised(3, come[rng.random_range(0..3)]);
+            let drop = Action {
+                expiry: Expiry::next(start(3)),
+                ..dropped(CARD, leave[rng.random_range(0..3)])
+            };
+            match rng.random_range(0..3) {
+                0 => {}
+                1 => entries.push(of(3, index, vec![raise])),
+                _ => entries.push(of(3, index, vec![raise, drop])),
+            }
+        }
+        let mut executor = hosted_in(looped(), entries, 8);
+        let mut card = Card::default();
+        for _ in 0..200 {
+            let item = executor.computing().map(|computing| computing.item);
+            let out = match rng.random_range(0..5) {
+                0 if item.is_some() || executor.awaits().is_some() => {
+                    card.planned &= item != Some(Item::Layer(LOOPED));
+                    go_on(&mut executor)
+                }
+                1 if !card.copying.is_empty() => {
+                    let copy = card.copying.remove(0);
+                    if copy.to == CARD {
+                        card.holds.insert(copy.expert.index.0);
+                    }
+                    feed(&mut executor, Input::Copied(copy.instance))
+                }
+                2 if !card.updating.is_empty() => {
+                    let (row, names) = card.updating.remove(0);
+                    if row.layer == LOOPED {
+                        card.row = names;
+                    }
+                    feed(&mut executor, Input::Updated(row))
+                }
+                3 if card.asked.is_none() && item != Some(Item::Layer(LOOPED)) => {
+                    card.asked = Some(None);
+                    feed(&mut executor, Input::Again(LOOPED))
+                }
+                4 if matches!(card.asked, Some(Some(_))) => {
+                    let Some(Some(run)) = card.asked.take() else {
+                        unreachable!()
+                    };
+                    ran += 1;
+                    feed(&mut executor, Input::Computed(run))
+                }
+                _ => continue,
+            };
+            card.take(&executor, out, round);
+        }
+    }
+    assert!(ran > 1000, "{ran} runs once more");
 }

@@ -424,5 +424,6 @@ fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveErr
         expert_bytes: layers.iter().map(|layer| Bytes(layer.bytes)).collect(),
         picks: Picks(first.picks),
         chances,
+        types: Vec::new(),
     })
 }

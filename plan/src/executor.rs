@@ -38,6 +38,10 @@
 //!
 //! Every copy started runs to its end, and an event, an item's start or end, happens once every step due
 //! by it is done: a layer waits for its copies. The steps an event had to wait for are counted.
+//!
+//! A looped layer runs once more as often as it is asked to, beside the item computed. Such a run starts once
+//! its rows name no expert that left, and its experts leave no pool and its rows stay as they are until it
+//! ends.
 
 mod layout;
 #[cfg(test)]
@@ -46,7 +50,7 @@ mod tests;
 pub use layout::Holdings;
 
 use crate::machine::{Alike, Machine, MachineError, Run};
-use crate::model::{Model, ModelError};
+use crate::model::{LayerType, Model, ModelError};
 use crate::plan::{
     Action, Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked,
 };
@@ -66,6 +70,10 @@ pub struct Executor {
     machine: Machine,
     /// The bytes of an expert of each layer.
     bytes: Vec<Bytes>,
+    /// How each layer runs.
+    types: Vec<LayerType>,
+    /// The run of a looped layer once more that was asked for, if any.
+    again: Option<Again>,
     state: State,
     rows: Rows,
     /// The moves made once and where they are, until all are done and the rows have them.
@@ -91,6 +99,24 @@ struct Place {
     /// Whether the cycle's token is there.
     token: bool,
     computing: bool,
+}
+
+/// A run of a looped layer once more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Again {
+    layer: Layer,
+    /// The cycle it runs in, once it started.
+    runs: Option<Cycle>,
+}
+
+impl Again {
+    /// It, once it started.
+    fn computing(self) -> Option<Computing> {
+        Some(Computing {
+            cycle: self.runs?,
+            item: Item::Layer(self.layer),
+        })
+    }
 }
 
 /// An item of one cycle.
@@ -119,6 +145,9 @@ pub enum Input {
     Copied(Instance),
     /// A row the executor had brought up to date is so.
     Updated(Updating),
+    /// The looped layer is to run once more; the executor has it computed once it can be, and is told when
+    /// it is done.
+    Again(Layer),
 }
 
 /// The list an entry is in.
@@ -201,6 +230,8 @@ pub enum Wait {
     Space { pool: PoolId, place: Bytes },
     /// Every slot of its lane is busy.
     Lane { lane: LaneId },
+    /// Its layer runs once more.
+    Running,
 }
 
 /// A step not done by its expiry.
@@ -256,6 +287,10 @@ pub enum ExecutorError {
     UnknownRow(Updating),
     #[error("{0} lies nowhere a device can run it from")]
     NowhereToRun(ExpertId),
+    #[error("{0:?} runs once a cycle")]
+    NotLooped(Layer),
+    #[error("{0:?} runs or is to run already")]
+    AgainOutOfTurn(Layer),
 }
 
 /// The rows by which devices pick.
@@ -545,6 +580,12 @@ impl Executor {
             plan,
             machine,
             bytes: model.expert_bytes.clone(),
+            types: model
+                .layers
+                .each()
+                .map(|layer| model.layer_type(layer))
+                .collect(),
+            again: None,
             state,
             rows,
             place: Place::default(),
@@ -564,6 +605,13 @@ impl Executor {
                 self.place.token = true;
                 self.fall_due(Edge::Start, out);
             }
+            Input::Computed(computed)
+                if self.again.and_then(Again::computing) == Some(computed) =>
+            {
+                self.again = None;
+                self.leave(out);
+                self.walk(out);
+            }
             Input::Computed(computed) => {
                 if self.computing() != Some(computed) {
                     return Err(ExecutorError::NotComputing(computed));
@@ -580,6 +628,17 @@ impl Executor {
                 let row = self.rows.of(updated.pool, updated.layer);
                 let row = row.filter(|row| row.updating);
                 row.ok_or(ExecutorError::UnknownRow(updated))?.updating = false;
+            }
+            Input::Again(layer) => {
+                let looped = self.types.get(layer.0 as usize) == Some(&LayerType::Looped);
+                if !looped {
+                    return Err(ExecutorError::NotLooped(layer));
+                }
+                let runs = self.computing().map(|computing| computing.item);
+                if self.again.is_some() || runs == Some(Item::Layer(layer)) {
+                    return Err(ExecutorError::AgainOutOfTurn(layer));
+                }
+                self.again = Some(Again { layer, runs: None });
             }
         }
         self.go_on(out);
@@ -643,6 +702,7 @@ impl Executor {
     fn go_on(&mut self, out: &mut Vec<Output>) {
         loop {
             self.update(out);
+            self.run_again(out);
             self.settle();
             if self.next.is_some() && self.between() {
                 if !self.came_back() {
@@ -651,7 +711,9 @@ impl Executor {
                 self.take_over(out);
                 continue;
             }
-            let ready = |event: &Event| self.missing().is_none() && self.by_rows(*event);
+            let ready = |event: &Event| {
+                self.missing().is_none() && self.by_rows(*event) && !self.held_by_again(*event)
+            };
             let Some(event) = self.due.filter(ready) else {
                 return;
             };
@@ -725,6 +787,39 @@ impl Executor {
         }
     }
 
+    /// Whether `event` is the start of a layer that is to run once more first, or does.
+    fn held_by_again(&self, event: Event) -> bool {
+        (self.again).is_some_and(|again| event.moment == Moment::start(again.layer))
+    }
+
+    /// The looped layer that runs once more, if one does.
+    fn runs_again(&self) -> Option<Layer> {
+        let again = self.again.filter(|again| again.runs.is_some());
+        again.map(|again| again.layer)
+    }
+
+    /// Has the looped layer that was asked for run once more, once its rows name no expert that left.
+    fn run_again(&mut self, out: &mut Vec<Output>) {
+        let Some(Again { layer, runs: None }) = self.again else {
+            return;
+        };
+        let rows = self
+            .rows
+            .rows
+            .iter()
+            .filter_map(|rows| rows.get(layer.0 as usize));
+        if !rows.copied().all(|row| !row.updating && !row.wanted) {
+            return;
+        }
+        let cycle = self.seen.map_or(self.place.cycle, |seen| seen.cycle);
+        let again = Again {
+            layer,
+            runs: Some(cycle),
+        };
+        self.again = Some(again);
+        out.extend(again.computing().map(Output::Compute));
+    }
+
     /// The start of the next run of `layer`, of the one under way until it ends.
     fn next_run(&self, layer: Layer) -> Event {
         let ended = self.seen.is_some_and(|seen| {
@@ -743,10 +838,14 @@ impl Executor {
         for (pool, _) in self.machine.pool_ids() {
             for layer in (0..layers).map(Layer) {
                 let run = self.next_run(layer);
-                let running = self.seen == Some(run);
+                let running = self.seen == Some(run) || self.runs_again() == Some(layer);
                 let row = self.rows.of(pool, layer).copied();
                 let wanted = row.is_some_and(|row| !row.updating && row.wanted(run));
-                if !wanted || running || !self.moved(layer, run) {
+                // A run once more cannot wait for moves due by the next run.
+                let asked = self.again == Some(Again { layer, runs: None });
+                let left = row.is_some_and(|row| !row.updating && row.wanted);
+                let due = wanted && !running && self.moved(layer, run);
+                if !(due || asked && left) {
                     continue;
                 }
                 if let Some(row) = self.rows.of(pool, layer) {
@@ -969,7 +1068,9 @@ impl Executor {
         let Some(Event { moment, .. }) = self.seen else {
             return;
         };
-        let runs = |expert: ExpertId| moment == Moment::start(expert.layer);
+        let again = self.runs_again();
+        let runs =
+            |expert: ExpertId| moment == Moment::start(expert.layer) || again == Some(expert.layer);
         let leaving = mem::take(&mut self.state.leaving);
         for (instance, expert, pool) in leaving {
             if runs(expert) {
@@ -1004,6 +1105,7 @@ impl Executor {
                 machine: &self.machine,
                 bytes: &self.bytes,
                 seen,
+                again: self.runs_again(),
                 state: &mut self.state,
                 rows: &mut self.rows,
                 counts: &mut self.counts,
@@ -1032,6 +1134,8 @@ struct Walk<'a> {
     /// The bytes of an expert of each layer.
     bytes: &'a [Bytes],
     seen: Event,
+    /// The looped layer that runs once more, if one does.
+    again: Option<Layer>,
     state: &'a mut State,
     rows: &'a mut Rows,
     counts: &'a mut Counts,
@@ -1147,6 +1251,10 @@ impl Walk<'_> {
                         self.counts.done_at_once += 1;
                         next(instance, entry, cursor, &mut self.state.layout, self.out);
                         continue;
+                    }
+                    if self.again == Some(expert.layer) {
+                        wait(instance, expert, cursor, Some(Wait::Running), self.out);
+                        return again;
                     }
                     let [listed, awaited] = self.state.leave(pool, expert);
                     if listed {

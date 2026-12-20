@@ -87,6 +87,7 @@ fn model<const N: usize>(sizes: [u64; 2], chances: [f64; N]) -> Model {
         expert_bytes: sizes.map(mb).to_vec(),
         picks: Picks(1),
         chances: chances.map(Chance).to_vec(),
+        types: Vec::new(),
     }
 }
 

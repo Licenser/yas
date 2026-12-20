@@ -87,6 +87,7 @@ fn model(experts: u32, picks: u32) -> Model {
         expert_bytes: vec![MB; 2],
         picks: Picks(picks),
         chances: vec![Chance(1.0); 2 * experts as usize],
+        types: Vec::new(),
     }
 }
 

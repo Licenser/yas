@@ -220,6 +220,8 @@ pub struct Waits {
     pub source: Tally,
     pub space: Tally,
     pub lane: Tally,
+    #[serde(default)]
+    pub running: Tally,
 }
 
 /// How many waits, and how long they took together.
@@ -237,6 +239,7 @@ impl Waits {
             Wait::Source { .. } => &mut self.source,
             Wait::Space { .. } => &mut self.space,
             Wait::Lane { .. } => &mut self.lane,
+            Wait::Running => &mut self.running,
         };
         tally.count += 1;
         tally.seconds += took;

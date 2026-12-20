@@ -4,6 +4,9 @@ use crate::units::{Bytes, Chance, ExpertId, ExpertIndex, Experts, Layer, Layers,
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(test)]
+mod tests;
+
 /// The shape of a model's routed experts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Model {
@@ -17,6 +20,20 @@ pub struct Model {
     pub picks: Picks,
     /// How likely each expert is picked against the others of its layer, layer by layer: made up.
     pub chances: Vec<Chance>,
+    /// How each layer runs, by `Layer`; where none is listed, each once a cycle.
+    #[serde(default)]
+    pub types: Vec<LayerType>,
+}
+
+/// How a layer runs in a cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerType {
+    /// Once, at its item.
+    #[default]
+    Once,
+    /// At its item, and once more as often as it is asked to: a drafter's layer.
+    Looped,
 }
 
 /// What makes a model unusable.
@@ -30,6 +47,8 @@ pub enum ModelError {
     Sizes { got: usize, want: usize },
     #[error("an expert has no bytes")]
     Empty,
+    #[error("{got} layer types for {want} layers")]
+    Types { got: usize, want: usize },
 }
 
 /// How many layers a model has, and how many experts each.
@@ -100,7 +119,13 @@ impl Model {
         f64::from(self.picks.0) * own / total
     }
 
-    /// Fails unless every layer has a chance for each expert, of 0 at least.
+    /// How `layer` runs.
+    pub fn layer_type(&self, layer: Layer) -> LayerType {
+        let listed = self.types.get(layer.0 as usize);
+        listed.copied().unwrap_or_default()
+    }
+
+    /// Fails unless every layer has a chance for each expert, of 0 at least, and a type, unless none has.
     pub fn check(&self) -> Result<(), ModelError> {
         if self.chances.len() != self.count() {
             let (got, want) = (self.chances.len(), self.count());
@@ -112,6 +137,10 @@ impl Model {
         }
         if self.expert_bytes.contains(&Bytes(0)) {
             return Err(ModelError::Empty);
+        }
+        let got = self.types.len();
+        if got != 0 && got != want {
+            return Err(ModelError::Types { got, want });
         }
         for layer in self.layers.each() {
             let chances = self.chances(layer);
