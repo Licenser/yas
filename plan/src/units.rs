@@ -116,6 +116,11 @@ impl Seconds {
     pub const fn ms(ms: f64) -> Self {
         Self(ms / 1e3)
     }
+
+    /// The longer of the two.
+    pub fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
 }
 
 impl Add for Seconds {

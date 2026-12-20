@@ -1,0 +1,429 @@
+use super::Hottest;
+use crate::example::{Skew, machines, model as example_model};
+use crate::executor::Holdings;
+use crate::heat::Heats;
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
+use crate::model::Model;
+use crate::plan::{Entry, Plan, Target, Transition};
+use crate::sim::{Workload, simulate_by};
+use crate::trace::Trace;
+use crate::units::{
+    Bytes, Chance, ExpertId, Experts, LaneId, Layers, Picks, PlaceCount, PoolId, Rate, Rates,
+    Seconds, Slots, Tokens,
+};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::ops::Range;
+
+const DISK: PoolId = PoolId(0);
+const HOST: PoolId = PoolId(1);
+const CARD: PoolId = PoolId(2);
+const LATER: PoolId = PoolId(3);
+const READ: LaneId = LaneId(0);
+
+/// Places of so many megabytes, each with their count.
+fn places(sizes: &[(u64, u32)]) -> Vec<Alike> {
+    let alike = |&(mb, count): &(u64, u32)| Alike {
+        bytes: Bytes(mb * 1_000_000),
+        count: PlaceCount(count),
+    };
+    sizes.iter().map(alike).collect()
+}
+
+fn mb(mb: u64) -> Bytes {
+    Bytes(mb * 1_000_000)
+}
+
+/// A machine with `host` places and the places of each of `cards`. Each card has a lane up and one down,
+/// of `up` gigabytes a second, and a cycle takes 3 ms without its experts.
+fn machine(host: &[(u64, u32)], cards: &[&[(u64, u32)]], up: f64) -> Machine {
+    let pool = |name: String, capacity| Pool { name, capacity };
+    let lane = |name: String, from, to, gb| Lane {
+        name,
+        from,
+        to,
+        rates: Rates::flat(Rate::gb(gb)),
+        slots: Slots(1),
+        over: None,
+    };
+    let device = |name: String, pool, ms: f64| Device {
+        name,
+        pool,
+        rates: Rates::flat(Rate(1e6 / (ms / 1e3))),
+        times: 1,
+        row: None,
+    };
+    let mut pools = vec![
+        pool("disk".to_owned(), Capacity::Everything),
+        pool("host".to_owned(), Capacity::Places(places(host))),
+    ];
+    let mut lanes = vec![lane("read".to_owned(), DISK, HOST, 1.0)];
+    let mut devices = vec![device("cpu".to_owned(), HOST, 1.0)];
+    for (n, sizes) in (2u16..).zip(cards) {
+        pools.push(pool(format!("card{n}"), Capacity::Places(places(sizes))));
+        lanes.push(lane(format!("up{n}"), HOST, PoolId(n), up));
+        lanes.push(lane(format!("down{n}"), PoolId(n), HOST, up));
+        devices.push(device(format!("card{n}"), PoolId(n), 0.1));
+    }
+    Machine {
+        name: "test".to_owned(),
+        pools,
+        lanes,
+        devices,
+        begin: Seconds::ms(1.0),
+        layer_fixed: vec![Seconds::ms(1.0); 2],
+        head: Seconds(0.0),
+        sampling: Seconds(0.0),
+    }
+}
+
+/// A model of two layers, whose experts are of as many megabytes each as `sizes` says for the layer and of
+/// which a token picks one.
+fn model<const N: usize>(sizes: [u64; 2], chances: [f64; N]) -> Model {
+    Model {
+        name: "test".to_owned(),
+        layers: Layers(2),
+        experts: Experts(N as u32 / 2),
+        expert_bytes: sizes.map(mb).to_vec(),
+        picks: Picks(1),
+        chances: chances.map(Chance).to_vec(),
+    }
+}
+
+/// What lies where, by pool, layer, expert and the megabytes of its place.
+fn holdings(machine: &Machine, model: &Model, held: &[(PoolId, u32, u32, u64)]) -> Holdings {
+    let mut holdings = Holdings::cold(machine, model);
+    for &(pool, layer, index, place) in held {
+        holdings.put(pool, ExpertId::new(layer, index), mb(place));
+    }
+    holdings
+}
+
+/// An expert's layer and number, and its moves.
+type Told = (u32, u32, Vec<(PoolId, Option<u64>)>);
+
+/// What happens to each expert, in the plan's order: the pools it is dropped from and copied to, the
+/// latter with the megabytes of its place.
+fn told(moves: &[Entry]) -> Vec<Told> {
+    let step = |target: Target| {
+        let place = target.place_in(target.pool());
+        (target.pool(), place.map(|place| place.0 / 1_000_000))
+    };
+    let told = moves.iter().map(|entry| {
+        let steps = entry.steps.iter().map(|action| step(action.target));
+        let ExpertId { layer, index } = entry.expert;
+        (layer.0, index.0, steps.collect())
+    });
+    told.collect()
+}
+
+fn next(machine: &Machine, model: &Model, base: &Holdings) -> Option<(Transition, Plan)> {
+    let planner = Hottest::new(machine, model).unwrap();
+    let next = planner.next(base, &Heats::steady(model))?;
+    assert_eq!(next.1.check(machine, model), Ok(()));
+    assert_eq!(next.0.check(&next.1, machine, model), Ok(()));
+    Some(next)
+}
+
+/// The hottest expert off the card takes the place of the coldest there that memory holds too; one hotter
+/// than that one stays, and the next cycle changes nothing.
+#[test]
+fn a_hotter_expert_takes_the_coldest_place_on_the_card() {
+    let machine = machine(&[(1, 6)], &[&[(1, 2)]], 10.0);
+    let model = model([1, 1], [5.0, 4.0, 1.0, 1.0, 8.0, 1.0]);
+    let all = (0..2).flat_map(|layer| (0..3).map(move |index| (HOST, layer, index, 1)));
+    let mut held: Vec<_> = all.collect();
+    held.extend([(CARD, 0, 0, 1), (CARD, 0, 1, 1)]);
+    let mut base = holdings(&machine, &model, &held);
+    let (transition, plan) = next(&machine, &model, &base).unwrap();
+    assert!(plan.entries.is_empty());
+    let want = [(0, 1, vec![(CARD, None)]), (1, 1, vec![(CARD, Some(1))])];
+    assert_eq!(told(&transition.moves), want);
+    base.clear(CARD, ExpertId::new(0, 1));
+    base.put(CARD, ExpertId::new(1, 1), mb(1));
+    assert_eq!(next(&machine, &model, &base), None);
+}
+
+/// Where memory lacks the coldest on the card, that one is brought back first, for the place of a hotter
+/// one that the card holds too, and nothing leaves the card yet.
+#[test]
+fn an_expert_is_back_in_memory_before_it_leaves_the_card() {
+    let machine = machine(&[(1, 4)], &[&[(1, 3)]], 10.0);
+    let model = model([1, 1], [9.0, 0.6, 0.4, 1.0, 2.0, 1.0]);
+    let mut held = vec![(CARD, 0, 0, 1), (CARD, 0, 1, 1), (CARD, 0, 2, 1)];
+    held.extend([(HOST, 1, 0, 1), (HOST, 1, 1, 1), (HOST, 1, 2, 1)]);
+    held.push((HOST, 0, 0, 1));
+    let base = holdings(&machine, &model, &held);
+    let (transition, _) = next(&machine, &model, &base).unwrap();
+    let moves = told(&transition.moves);
+    assert!(moves.contains(&(0, 0, vec![(HOST, None)])), "{moves:?}");
+    assert!(moves.contains(&(0, 2, vec![(HOST, Some(1))])), "{moves:?}");
+    assert_eq!(moves.len(), 2);
+}
+
+/// An expert that goes to a card leaves memory once it is there, and its place goes on to the next in the
+/// same transition. Where its copy takes more than a cycle, it keeps the place.
+#[test]
+fn a_place_in_memory_goes_on_once_its_expert_is_on_the_card() {
+    let model = model([1, 1], [0.6, 0.15, 0.25, 0.1, 0.8, 0.1]);
+    let held = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)];
+    let held = held.map(|(layer, index)| (HOST, layer, index, 1));
+    let held = [&held[..], &[(CARD, 0, 1, 1), (CARD, 0, 2, 1)]].concat();
+    let [quick, slow] = [10.0, 0.1].map(|gb| machine(&[(1, 5)], &[&[(1, 2)]], gb));
+    let (leaves, comes) = (vec![(CARD, None)], (CARD, Some(1)));
+    let base = holdings(&quick, &model, &held);
+    let (transition, _) = next(&quick, &model, &base).unwrap();
+    let want = [
+        (0, 1, leaves.clone()),
+        (1, 1, vec![comes, (HOST, None)]),
+        (0, 2, vec![(HOST, Some(1))]),
+    ];
+    assert_eq!(told(&transition.moves), want);
+    let (transition, _) = next(&slow, &model, &base).unwrap();
+    let want = [(0, 1, leaves), (1, 1, vec![comes])];
+    assert_eq!(told(&transition.moves), want);
+}
+
+/// An expert goes only where it fits: a large one passes over a small place, however cold its expert, and
+/// a small one may take a large place.
+#[test]
+fn an_expert_takes_a_place_that_holds_it() {
+    let machine = machine(&[(1, 3), (2, 3)], &[&[(1, 1), (2, 1)]], 10.0);
+    let all = [(HOST, 0, 0, 1), (HOST, 0, 1, 1), (HOST, 0, 2, 1)];
+    let all = all
+        .into_iter()
+        .chain((0..3).map(|index| (HOST, 1, index, 2)));
+    let held: Vec<_> = all.chain([(CARD, 0, 0, 1), (CARD, 1, 0, 2)]).collect();
+    let large = model([1, 2], [1.0, 1.0, 1.0, 2.0, 8.0, 1.0]);
+    let base = holdings(&machine, &large, &held);
+    let (transition, _) = next(&machine, &large, &base).unwrap();
+    let want = [(1, 0, vec![(CARD, None)]), (1, 1, vec![(CARD, Some(2))])];
+    assert_eq!(told(&transition.moves)[..2], want);
+    let small = model([1, 2], [4.0, 8.0, 1.0, 1.0, 4.0, 4.0]);
+    let base = holdings(&machine, &small, &held);
+    let (transition, _) = next(&machine, &small, &base).unwrap();
+    let want = [(1, 0, vec![(CARD, None)]), (0, 1, vec![(CARD, Some(2))])];
+    assert_eq!(told(&transition.moves), want);
+}
+
+/// What leaves the first card goes on to the later one, over an expert that came from there.
+#[test]
+fn an_expert_that_leaves_a_card_goes_on_to_the_next() {
+    let machine = machine(&[(1, 6)], &[&[(1, 1)], &[(1, 1)]], 10.0);
+    let model = model([1, 1], [5.0, 8.0, 1.0, 1.0, 1.0, 1.0]);
+    let all = (0..2).flat_map(|layer| (0..3).map(move |index| (HOST, layer, index, 1)));
+    let held: Vec<_> = all.chain([(CARD, 0, 0, 1), (LATER, 0, 1, 1)]).collect();
+    let base = holdings(&machine, &model, &held);
+    let (transition, _) = next(&machine, &model, &base).unwrap();
+    let want = [
+        (0, 0, vec![(CARD, None), (LATER, Some(1))]),
+        (0, 1, vec![(LATER, None), (CARD, Some(1))]),
+    ];
+    assert_eq!(told(&transition.moves), want);
+}
+
+/// An expert that lies on the disk alone takes the place in memory of the coldest that no card holds,
+/// once it is hotter.
+#[test]
+fn a_hotter_expert_comes_from_the_disk() {
+    let machine = machine(&[(1, 3)], &[&[(1, 2)]], 10.0);
+    let model = model([1, 1], [9.0, 8.0, 4.0, 3.0, 2.0, 1.0]);
+    let held = [(CARD, 0, 0, 1), (CARD, 1, 0, 1), (HOST, 0, 1, 1)];
+    let held: Vec<_> = held
+        .into_iter()
+        .chain([(HOST, 1, 2, 1), (HOST, 1, 1, 1)])
+        .collect();
+    let base = holdings(&machine, &model, &held);
+    let (transition, _) = next(&machine, &model, &base).unwrap();
+    let moves = told(&transition.moves);
+    assert!(moves.contains(&(1, 2, vec![(HOST, None)])), "{moves:?}");
+    let reads = transition
+        .moves
+        .iter()
+        .filter(|entry| entry.expert == ExpertId::new(0, 2));
+    let reads: Vec<_> = reads
+        .flat_map(|entry| &entry.steps)
+        .map(|step| step.target)
+        .collect();
+    assert_eq!(
+        reads,
+        [Target::Held {
+            pool: HOST,
+            lane: READ,
+            place: mb(1)
+        }]
+    );
+}
+
+/// The copies of a transition are no more than their lane does in a cycle, but one where none is as quick,
+/// and then no layer waits for it before it can be done.
+#[test]
+fn a_transition_is_what_the_lanes_do_in_a_cycle() {
+    for (gb, want, cycles) in [(10.0, 3, 1), (0.7, 2, 1), (0.1, 1, 3)] {
+        let machine = machine(&[(1, 12)], &[&[(1, 3)]], gb);
+        let text = [1.0, 1.0, 1.0, 8.0, 7.0, 6.0];
+        let model = model([1, 1], std::array::from_fn::<_, 12, _>(|at| text[at % 6]));
+        let all = (0..2).flat_map(|layer| (0..6).map(move |index| (HOST, layer, index, 1)));
+        let held: Vec<_> = all.chain((0..3).map(|index| (CARD, 0, index, 1))).collect();
+        let base = holdings(&machine, &model, &held);
+        let (transition, _) = next(&machine, &model, &base).unwrap();
+        let steps = transition.moves.iter().flat_map(|entry| &entry.steps);
+        let copies = steps.filter(|step| matches!(step.target, Target::Held { .. }));
+        let due: Vec<u32> = copies.map(|step| step.expiry.cycles.0).collect();
+        assert_eq!(due.len(), want, "{gb}");
+        assert!(due.iter().all(|due| *due <= cycles), "{gb} {due:?}");
+        assert!(gb > 0.5 || due == [cycles], "{gb} {due:?}");
+    }
+}
+
+/// `machine` with its places in thirds of 5, 8 and 11 MiB.
+fn in_thirds(mut machine: Machine) -> Machine {
+    for pool in &mut machine.pools {
+        if let Capacity::Places(places) = &mut pool.capacity {
+            let alike = |mib| Alike {
+                bytes: Bytes::mib(mib),
+                count: PlaceCount(places[0].count.0 / 3),
+            };
+            *places = [5, 8, 11].map(alike).to_vec();
+        }
+    }
+    machine
+}
+
+/// The example model with as many megabytes an expert as `sizes` says in turn.
+fn sized(sizes: &[u64], seed: u64) -> Model {
+    let mut model = example_model(Skew::Zipf { exponent: 1.0 }, seed);
+    for (bytes, mib) in model.expert_bytes.iter_mut().zip(sizes.iter().cycle()) {
+        *bytes = Bytes::mib(*mib);
+    }
+    model
+}
+
+/// `tokens` tokens on `machine` that pick as `text` says, whose plans this planner makes, told at first that
+/// they pick as `told` says.
+fn planned(machine: &Machine, [told, text]: [&Model; 2], tokens: u32) -> Trace {
+    let planner = Hottest::new(machine, told).unwrap();
+    let first = planner.first(&Heats::steady(told));
+    let mut next = |_, base: &Holdings, heats: &Heats| planner.next(base, heats);
+    let workload = Workload {
+        tokens: Tokens(tokens),
+        seed: 5,
+        jitter: Seconds(0.0),
+    };
+    simulate_by(machine, text, first, &mut next, &workload, None).unwrap()
+}
+
+/// Whatever the sizes, the first layout has every expert in memory or on a card where they have the places
+/// for all of them, and those on a card are hotter than any other that would fit there in their stead.
+#[test]
+fn no_expert_stays_on_disk_that_there_is_a_place_for() {
+    let mut rng = StdRng::seed_from_u64(11);
+    for round in 0..200 {
+        let sizes = [1, 2, 3].map(|_| rng.random_range(1..=3u64));
+        let mut model = model([1, 1], [1.0; 6]);
+        model.layers = Layers(3);
+        model.expert_bytes = sizes.map(mb).to_vec();
+        model.chances = (0..9).map(|_| Chance(rng.random())).collect();
+        let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..4u32)));
+        let (host, cards) = (counts(), [counts(), counts()]);
+        let mut machine = machine(&host, &[&cards[0], &cards[1]], 10.0);
+        machine.layer_fixed = vec![Seconds::ms(1.0); 3];
+        let room = |least: u64| {
+            let all = host.iter().chain(&cards[0]).chain(&cards[1]);
+            all.filter(|(mb, _)| *mb >= least)
+                .map(|(_, count)| count)
+                .sum::<u32>()
+        };
+        let wanted = |least: u64| 3 * sizes.iter().filter(|mb| **mb >= least).count() as u32;
+        // So many experts of each size and above find no place, whoever gets one.
+        let left_out = (1..=3).map(|mb| wanted(mb).saturating_sub(room(mb))).max();
+        let planner = Hottest::new(&machine, &model).unwrap();
+        let (transition, plan) = planner.first(&Heats::steady(&model));
+        assert_eq!(transition.check(&plan, &machine, &model), Ok(()), "{round}");
+        let placed = transition.moves.len() as u32;
+        // An expert gets to a card by way of memory, which has to have a place that large.
+        let via = host
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(mb, _)| *mb)
+            .max();
+        if via == Some(3) {
+            assert_eq!(
+                Some(9 - placed),
+                left_out,
+                "{round} {sizes:?} {host:?} {cards:?}"
+            );
+        }
+    }
+}
+
+/// Whatever the sizes, the places and the speeds of the lanes, each plan made hangs together, no copy waits
+/// for ever and nothing breaks a limit.
+#[test]
+fn runs_on_any_machine_come_to_their_end() {
+    let mut rng = StdRng::seed_from_u64(7);
+    for round in 0..300 {
+        let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..4u32)));
+        let (host, cards) = (counts(), [counts(), counts()]);
+        let cards = [&cards[0][..], &cards[1][..]];
+        let many = rng.random_range(0..=2);
+        let machine = machine(&host, &cards[..many], rng.random_range(0.2..5.0));
+        let sizes = [0, 1].map(|_| rng.random_range(1..=3));
+        let mut text = || model(sizes, std::array::from_fn::<_, 12, _>(|_| rng.random()));
+        let (told, text) = (text(), text());
+        let trace = planned(&machine, [&told, &text], 40);
+        assert!(trace.broken.is_empty(), "{round}");
+        assert_eq!(trace.tokens.len(), 40, "{round}");
+    }
+}
+
+/// Over whole runs, of a text that picks other experts than the chances told of, nothing breaks a limit, no
+/// expert that there is a place for is read from the disk again, and no layer waits for a copy once the
+/// first layout is there.
+#[test]
+fn runs_keep_every_expert_at_hand_and_wait_for_nothing() {
+    let alike = machines().into_iter().map(|machine| (machine, &[8][..]));
+    let mixed = machines()
+        .into_iter()
+        .map(|machine| (in_thirds(machine), &[8, 5, 11][..]));
+    for (machine, sizes) in alike.chain(mixed) {
+        let name = &machine.name;
+        let [told, text] = [3, 4].map(|seed| sized(sizes, seed));
+        let trace = planned(&machine, [&told, &text], 60);
+        assert!(trace.broken.is_empty(), "{name}");
+        assert!(trace.plans.len() > 20, "{name}: {}", trace.plans.len());
+        let late = trace.expiries.iter().filter(|mark| mark.expiry.cycle.0 > 2);
+        assert_eq!(late.count(), 0, "{name} {sizes:?}");
+        let places = machine.pools.iter().flat_map(Pool::places);
+        let places: u32 = places.map(|alike| alike.count.0).sum();
+        if places as usize >= told.count() {
+            let begun = trace.tokens[2].start;
+            let reads = trace.copies.iter().filter(|copy| copy.lane == READ);
+            assert_eq!(reads.filter(|copy| copy.start > begun).count(), 0, "{name}");
+        }
+    }
+}
+
+/// The share of the picks in `cycles` that the first card ran.
+fn on_card(trace: &Trace, cycles: Range<u32>) -> f64 {
+    let runs = (trace.runs.iter()).filter(|run| cycles.contains(&run.cycle.0));
+    let (all, card) = runs.fold((0, 0), |(all, card), run| {
+        (all + 1, card + u32::from(run.from == CARD))
+    });
+    f64::from(card) / f64::from(all)
+}
+
+/// Where the text picks other experts than the chances told of, the card comes to run about as many of the
+/// picks as where they told of the text.
+#[test]
+fn the_card_follows_the_text() {
+    let machine = crate::example::one_card();
+    let [told, text] = [3, 4].map(|seed| sized(&[8], seed));
+    let trace = planned(&machine, [&told, &text], 120);
+    let (early, late) = (on_card(&trace, 2..12), on_card(&trace, 80..120));
+    let known = on_card(&planned(&machine, [&text, &text], 120), 80..120);
+    assert!(
+        early < 0.6 * known && late > 0.9 * known,
+        "{early} {late} {known}"
+    );
+}

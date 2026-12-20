@@ -1,0 +1,725 @@
+//! The planner: it keeps the hottest experts on the cards, the next ones in host memory and the rest on the
+//! disk, by moves made once.
+//!
+//! It goes by the rule of yas's own places. An expert hotter than the coldest on a card takes its place,
+//! as far as memory holds that one too, since nothing has to be copied back then; what leaves a card goes
+//! on to the next. So that the next hot ones find such a place, the coldest on each card are brought back
+//! to memory, for the places of experts that the cards hold too and that are hotter. Where there are
+//! none, the coldest that only memory holds makes way, if reading it again costs less than the hotter
+//! expert saves on the card. What only the disk holds takes the place in memory of something colder.
+//!
+//! A transition has no more copies than each lane does while a cycle runs its layers, going by the rates
+//! measured, and each is due by the first run of its layer at which it can be done. An expert leaves a pool
+//! at once, or after the copy that reads it from there, and whatever gets its place waits for that.
+
+#[cfg(test)]
+mod tests;
+
+use crate::executor::Holdings;
+use crate::heat::{Heat, Heats};
+use crate::machine::{Alike, Lane, Machine, MachineError};
+use crate::model::{Model, ModelError};
+use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
+use crate::roles::{Free, Roles};
+use crate::units::{Bytes, Cycles, DeviceId, ExpertId, LaneId, Layer, PoolId, Seconds};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use thiserror::Error;
+
+/// Why a machine cannot be planned for.
+#[derive(Debug, Error, PartialEq)]
+pub enum PlannerError {
+    #[error(transparent)]
+    Machine(#[from] MachineError),
+    #[error(transparent)]
+    Model(#[from] ModelError),
+}
+
+/// A card: its pool, the device that runs from it and the lanes between it and the host.
+#[derive(Clone, Copy, Debug)]
+struct Card {
+    pool: PoolId,
+    device: DeviceId,
+    up: LaneId,
+    down: Option<LaneId>,
+}
+
+/// Plans for a model on a machine that keep the hottest experts where they run the fastest.
+#[derive(Clone, Debug)]
+pub struct Hottest<'a> {
+    machine: &'a Machine,
+    model: &'a Model,
+    host: PoolId,
+    cpu: DeviceId,
+    read: LaneId,
+    /// The cards, the one for the hottest experts first.
+    cards: Vec<Card>,
+    /// What a cycle takes besides its experts, and when in it each layer starts.
+    cycle: Seconds,
+    starts: Vec<Seconds>,
+}
+
+impl<'a> Hottest<'a> {
+    /// One for `model` on `machine`.
+    pub fn new(machine: &'a Machine, model: &'a Model) -> Result<Self, PlannerError> {
+        machine.check()?;
+        model.check()?;
+        let roles = Roles::find(machine).expect("a disk read into a pool that a device runs from");
+        let Roles { host, read, cards } = roles;
+        let runs = |pool: PoolId| {
+            let mut devices = machine.device_ids();
+            let found = devices.find(|(_, device)| device.pool == pool);
+            found.expect("a device that runs from the pool").0
+        };
+        let down = |pool: PoolId| {
+            let mut lanes = machine.lane_ids();
+            let found = lanes.find(|(_, lane)| (lane.from, lane.to) == (pool, host));
+            found.map(|(id, _)| id)
+        };
+        let card = |(pool, up)| Card {
+            pool,
+            device: runs(pool),
+            up,
+            down: down(pool),
+        };
+        let (mut cycle, mut starts) = (Seconds(0.0), Vec::new());
+        for item in Item::cycle(model.layers) {
+            if matches!(item, Item::Layer(_)) {
+                starts.push(cycle);
+            }
+            cycle += machine.fixed(item);
+        }
+        Ok(Self {
+            machine,
+            model,
+            host,
+            cpu: runs(host),
+            read,
+            cards: cards.into_iter().map(card).collect(),
+            cycle,
+            starts,
+        })
+    }
+
+    /// The layout to begin with and the transition to it from a cold start: the hottest experts on the
+    /// cards, the first card first, as far as all that find no place there find one in memory; and beside
+    /// those in memory the coldest of each card.
+    pub fn first(&self, heats: &Heats) -> (Transition, Plan) {
+        let mut rest: Vec<ExpertId> = self.model.every().collect();
+        rest.sort_unstable_by_key(|&expert| Reverse((heats.of(expert), expert)));
+        let mut later: Vec<Alike> = Vec::new();
+        let pools = self.cards.iter().map(|card| card.pool).chain([self.host]);
+        for pool in pools.skip(1) {
+            later.extend(self.machine.pool(pool).places());
+        }
+        let mut on_cards = Vec::new();
+        for (n, card) in self.cards.iter().enumerate() {
+            let here = self.machine.pool(card.pool).places();
+            let via = |expert: ExpertId| self.passes(self.model.bytes(expert)).is_some();
+            let chosen = self.choose(rest.iter().copied().filter(|&one| via(one)), here, &later);
+            let next = self.cards.get(n + 1).map_or(self.host, |card| card.pool);
+            later.drain(..self.machine.pool(next).places().len());
+            // The largest first, so that whatever place one takes, the next ones fit the others.
+            let mut largest: Vec<ExpertId> = chosen.iter().copied().collect();
+            largest.sort_unstable_by_key(|&one| (Reverse(self.model.bytes(one)), one));
+            let mut free = Free::of(self.machine, card.pool);
+            let place = |one: ExpertId| Some((one, free.take(self.model.bytes(one), 1)?));
+            let places: HashMap<_, _> = largest.into_iter().filter_map(place).collect();
+            let its = rest
+                .iter()
+                .filter_map(|one| Some((*one, *places.get(one)?)));
+            on_cards.push(its.collect::<Vec<_>>());
+            rest.retain(|one| !places.contains_key(one));
+        }
+        let mut free = Free::of(self.machine, self.host);
+        let mut room = |one: ExpertId| free.take(self.model.bytes(one), 1);
+        let in_memory: Vec<_> = (rest.into_iter())
+            .filter_map(|one| Some((one, room(one)?)))
+            .collect();
+        // Each card's coldest in turn, until no place is left for any.
+        let mut coldest: Vec<_> = on_cards.iter().map(|card| card.iter().rev()).collect();
+        let mut twice = HashMap::new();
+        while !coldest.is_empty() {
+            coldest.retain_mut(|card| {
+                let next = card.next();
+                let found = next.and_then(|&(one, _)| Some((one, room(one)?)));
+                twice.extend(found);
+                next.is_some()
+            });
+        }
+        let start = |target: Target, expert: ExpertId| Action {
+            target,
+            gate: Moment::FIRST,
+            expiry: Expiry::next(Moment::start(expert.layer)),
+        };
+        let read = |expert: ExpertId, place: Bytes| {
+            let (pool, lane) = (self.host, self.read);
+            start(Target::Held { pool, lane, place }, expert)
+        };
+        let (mut passing, mut staying) = (Vec::new(), Vec::new());
+        for (card, experts) in self.cards.iter().zip(&on_cards) {
+            let (pool, lane) = (card.pool, card.up);
+            for &(expert, place) in experts {
+                if let Some(&kept) = twice.get(&expert) {
+                    let up = start(Target::Held { pool, lane, place }, expert);
+                    let steps = vec![read(expert, kept), up];
+                    staying.push(Entry { expert, steps });
+                } else if let Some(via) = self.passes(self.model.bytes(expert)) {
+                    let by = self.read;
+                    let brought = Target::Brought {
+                        pool,
+                        by,
+                        via,
+                        lane,
+                        place,
+                    };
+                    let steps = vec![start(brought, expert)];
+                    passing.push(Entry { expert, steps });
+                }
+            }
+        }
+        // Those that only pass through memory go before any that stay there.
+        let kept = in_memory.into_iter().map(|(expert, place)| Entry {
+            expert,
+            steps: vec![read(expert, place)],
+        });
+        let moves = passing.into_iter().chain(staying).chain(kept).collect();
+        (Transition { moves }, self.plan())
+    }
+
+    /// The next transition from where `base` has the experts, towards where they are to lie by how hot
+    /// they are by now; none where nothing is to move.
+    pub fn next(&self, base: &Holdings, heats: &Heats) -> Option<(Transition, Plan)> {
+        let mut draft = Draft::new(self, base, heats);
+        let mut blocked = Vec::new();
+        for card in 0..self.cards.len() {
+            draft.fill(card, &mut blocked);
+        }
+        draft.bring_back(&blocked);
+        let moves = draft.moves();
+        (!moves.is_empty()).then(|| (Transition { moves }, self.plan()))
+    }
+
+    /// The plan that moves nothing.
+    fn plan(&self) -> Plan {
+        Plan::new(self.model.layers, Vec::new())
+    }
+
+    /// The smallest of memory's places that an expert of `bytes` can pass through.
+    fn passes(&self, bytes: Bytes) -> Option<Bytes> {
+        let mut places = self.machine.pool(self.host).places().iter();
+        let holds = places.find(|alike| alike.bytes >= bytes && alike.count.0 > 0);
+        holds.map(|alike| alike.bytes)
+    }
+
+    /// The hottest experts of `order`, the hottest first, that the places `here` hold together while those
+    /// `later` hold all others, as far as they can.
+    fn choose(
+        &self,
+        order: impl Iterator<Item = ExpertId> + Clone,
+        here: &[Alike],
+        later: &[Alike],
+    ) -> HashSet<ExpertId> {
+        let mut sizes: Vec<Bytes> = self.model.expert_bytes.clone();
+        sizes.sort_unstable_by_key(|&bytes| Reverse(bytes));
+        sizes.dedup();
+        let room = |places: &[Alike], bytes: Bytes| -> u32 {
+            let hold = places.iter().filter(|alike| alike.bytes >= bytes);
+            hold.map(|alike| alike.count.0).sum()
+        };
+        let mut wanted = vec![0; sizes.len()];
+        for expert in order.clone() {
+            let own = self.model.bytes(expert);
+            let such = sizes.iter().zip(&mut wanted);
+            let such = such.filter(|(bytes, _)| **bytes <= own);
+            such.for_each(|(_, count)| *count += 1);
+        }
+        // Of experts of each size or larger: how many may be here, how many have to and how many are.
+        let mut tally: Vec<(Bytes, u32, u32, u32)> = (sizes.into_iter().zip(wanted))
+            .map(|(bytes, wanted)| {
+                let most = room(here, bytes);
+                let least = u32::saturating_sub(wanted, room(later, bytes)).min(most);
+                (bytes, most, least, 0)
+            })
+            .collect();
+        let mut fits = |expert: &ExpertId| {
+            let own = self.model.bytes(*expert);
+            let mut still = 0;
+            let fits = tally.iter().all(|&(bytes, most, least, count)| {
+                let count = count + u32::from(bytes <= own);
+                still = least.saturating_sub(count).max(still);
+                count + still <= most
+            });
+            if fits {
+                let such = tally.iter_mut().filter(|(bytes, ..)| *bytes <= own);
+                such.for_each(|(.., count)| *count += 1);
+            }
+            fits
+        };
+        order.filter(|expert| fits(expert)).collect()
+    }
+
+    /// How long a copy of `bytes` keeps `lane`, where that has copies in all its slots.
+    fn takes(&self, lane: LaneId, bytes: Bytes) -> Seconds {
+        let lane = self.machine.lane(lane);
+        bytes.at(lane.rates.at(u64::from(lane.slots.0)))
+    }
+
+    /// The most copies that `lane` does in a cycle, one at least.
+    fn most(&self, lane: LaneId) -> usize {
+        let smallest = self.model.expert_bytes.iter().min();
+        let each = self.takes(lane, *smallest.expect("a layer"));
+        ((self.cycle.0 / each.0) as usize).max(1)
+    }
+
+    /// When `layer` ends in a cycle.
+    fn end(&self, layer: Layer) -> Seconds {
+        self.starts[layer.0 as usize] + self.machine.fixed(Item::Layer(layer))
+    }
+
+    /// The first run of `layer` that starts once `after` has passed since the cycle began.
+    fn due(&self, layer: Layer, after: Seconds) -> Expiry {
+        let late = after.0 - self.starts[layer.0 as usize].0;
+        let cycles = if self.cycle.0 > 0.0 {
+            (late / self.cycle.0).ceil().max(0.0) as u32
+        } else {
+            1
+        };
+        Expiry {
+            cycles: Cycles(cycles),
+            moment: Moment::start(layer),
+        }
+    }
+}
+
+/// The `most` first of `all` by their order.
+fn first<T: Ord>(mut all: Vec<T>, most: usize) -> Vec<T> {
+    if most < all.len() {
+        all.select_nth_unstable(most);
+        all.truncate(most);
+    }
+    all.sort_unstable();
+    all
+}
+
+/// Experts by the size of their places in a pool, each size's next to take last.
+type BySize<T> = BTreeMap<Bytes, Vec<T>>;
+
+/// How hot the expert in a place on a card is; none where a card before holds it too, as it is the first
+/// to leave.
+type Stays = Option<Heat>;
+
+/// An expert hotter than one on a card, which memory has to hold before it can leave.
+struct Blocked {
+    card: usize,
+    expert: ExpertId,
+    over: ExpertId,
+}
+
+/// An expert that memory holds.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InMemory {
+    heat: Heat,
+    expert: ExpertId,
+}
+
+/// The places in memory that others may get.
+struct Room {
+    free: Free,
+    /// The experts that the card of that number holds too, the hottest last, which makes way first.
+    twice: BySize<(InMemory, usize)>,
+    /// Those that no card holds, the coldest last, which makes way first.
+    once: BySize<Reverse<InMemory>>,
+}
+
+/// When an expert leaves a pool.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    AtOnce,
+    /// Once a copy has read it, which is so long after the cycle's start and before its layer runs.
+    Before(Seconds),
+    /// As `Before`, but once its layer ran.
+    After(Seconds),
+}
+
+impl Leaves {
+    /// How long after the cycle's start that is.
+    fn at(self) -> Seconds {
+        match self {
+            Self::AtOnce => Seconds(0.0),
+            Self::Before(at) | Self::After(at) => at,
+        }
+    }
+}
+
+/// A transition in the making.
+struct Draft<'a, 'p> {
+    of: &'a Hottest<'p>,
+    heats: &'a Heats,
+    /// Where the experts lie once the moves so far are done.
+    after: Holdings,
+    moves: Vec<Entry>,
+    /// Where each expert's entry is among the moves.
+    entries: HashMap<ExpertId, usize>,
+    /// When each lane's queue is done with the copies so far, from the cycle's start on.
+    busy: Vec<Seconds>,
+    /// When the copies that read experts from a pool are done.
+    read: HashMap<(PoolId, ExpertId), Seconds>,
+    /// The experts whose places in memory stay theirs, as moves to come need them there.
+    keep: HashSet<ExpertId>,
+}
+
+impl<'a, 'p> Draft<'a, 'p> {
+    fn new(of: &'a Hottest<'p>, base: &Holdings, heats: &'a Heats) -> Self {
+        Self {
+            of,
+            heats,
+            after: base.clone(),
+            moves: Vec::new(),
+            entries: HashMap::new(),
+            busy: vec![Seconds(0.0); of.machine.lanes.len()],
+            read: HashMap::new(),
+            keep: HashSet::new(),
+        }
+    }
+
+    /// The first card that holds `expert`.
+    fn card(&self, expert: ExpertId) -> Option<usize> {
+        let mut cards = self.of.cards.iter();
+        cards.position(|card| self.after.holds(card.pool, expert))
+    }
+
+    fn in_memory(&self, expert: ExpertId) -> bool {
+        self.after.holds(self.of.host, expert)
+    }
+
+    /// The places of `pool` that hold no expert.
+    fn free(&self, pool: PoolId) -> Free {
+        let mut free = Free::of(self.of.machine, pool);
+        for expert in self.of.model.every() {
+            if let Some(place) = self.after.place(pool, expert) {
+                free.take(place, 1);
+            }
+        }
+        free
+    }
+
+    /// Whether the cycle leaves `lane` the time for a copy of `bytes`; it always does for the first.
+    fn time(&self, lane: LaneId, bytes: Bytes) -> bool {
+        let busy = self.busy[usize::from(self.of.machine.queue(lane).0)];
+        busy.0 == 0.0 || busy + self.of.takes(lane, bytes) <= self.of.cycle
+    }
+
+    /// The moves, those first whose copies are to be done first, as each lane goes by their order.
+    fn moves(mut self) -> Vec<Entry> {
+        let read = self
+            .read
+            .iter()
+            .map(|(&(_, expert), done)| (expert, done.0));
+        let read: HashMap<ExpertId, f64> = read.collect();
+        let done = |entry: &Entry| read.get(&entry.expert).copied().unwrap_or(0.0);
+        (self.moves).sort_by(|a, b| done(a).total_cmp(&done(b)));
+        self.moves
+    }
+
+    /// The steps of `expert` so far.
+    fn steps(&mut self, expert: ExpertId) -> &mut Vec<Action> {
+        let next = self.moves.len();
+        let at = *self.entries.entry(expert).or_insert(next);
+        if at == next {
+            let steps = Vec::new();
+            self.moves.push(Entry { expert, steps });
+        }
+        &mut self.moves[at].steps
+    }
+
+    /// When `expert` can have left `pool`: at once, unless a copy reads it from there; none where that is
+    /// done too late for this transition.
+    fn leaves(&self, pool: PoolId, expert: ExpertId) -> Option<Leaves> {
+        let Some(&read) = self.read.get(&(pool, expert)) else {
+            return Some(Leaves::AtOnce);
+        };
+        match self.of.due(expert.layer, read).cycles {
+            Cycles(0) => Some(Leaves::Before(read)),
+            Cycles(1) => Some(Leaves::After(read.max(self.of.end(expert.layer)))),
+            _ => None,
+        }
+    }
+
+    /// Has `expert` leave `pool` as `leaves` says.
+    fn leave(&mut self, pool: PoolId, expert: ExpertId, leaves: Leaves) {
+        self.after.clear(pool, expert);
+        let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
+        let (gate, expiry) = match leaves {
+            Leaves::AtOnce | Leaves::Before(_) => (Moment::FIRST, Expiry::within(starts)),
+            Leaves::After(_) => (ends, Expiry::next(starts)),
+        };
+        let steps = self.steps(expert);
+        let at = match leaves {
+            Leaves::AtOnce => 0,
+            Leaves::Before(_) | Leaves::After(_) => steps.len(),
+        };
+        let target = Target::Dropped { pool };
+        steps.insert(
+            at,
+            Action {
+                target,
+                gate,
+                expiry,
+            },
+        );
+    }
+
+    /// Has `lane` copy `expert` into a place of `place` bytes that is free from `free` on.
+    fn copy(&mut self, lane: LaneId, expert: ExpertId, place: Bytes, free: Seconds) {
+        let of = self.of;
+        let queue = of.machine.queue(lane);
+        let took = of.takes(lane, of.model.bytes(expert));
+        let busy = &mut self.busy[usize::from(queue.0)];
+        *busy = busy.max(free) + took;
+        let Lane {
+            from, to, slots, ..
+        } = of.machine.lane(lane);
+        // The copies beside it in the lane's slots may take the rate it would have had alone.
+        let done = *busy + Seconds(took.0 * f64::from(slots.0 - 1));
+        self.after.put(*to, expert, place);
+        self.read.insert((*from, expert), done);
+        let pool = *to;
+        let expiry = of.due(expert.layer, done);
+        self.steps(expert).push(Action {
+            target: Target::Held { pool, lane, place },
+            gate: Moment::FIRST,
+            expiry,
+        });
+    }
+
+    /// Gives the hottest experts that only memory or a later card holds the free places of card `c`, and
+    /// those of colder ones there that memory holds too. Adds the pairs to `blocked` whose colder one it
+    /// lacks.
+    fn fill(&mut self, c: usize, blocked: &mut Vec<Blocked>) {
+        let of = self.of;
+        let Card { pool, up, .. } = of.cards[c];
+        let before = |draft: &Self, expert| draft.card(expert).is_some_and(|card| card < c);
+        let wanted = (of.model.every()).filter(|&expert| {
+            self.in_memory(expert) && !self.after.holds(pool, expert) && !before(self, expert)
+        });
+        let wanted = wanted.map(|expert| Reverse((self.heats.of(expert), expert)));
+        let wanted = first(wanted.collect(), of.most(up));
+        if wanted.is_empty() {
+            return;
+        }
+        // One that a later card holds comes here from its place in memory.
+        let later = wanted.iter().map(|Reverse((_, expert))| *expert);
+        let later: Vec<_> = later.filter(|&one| self.card(one).is_some()).collect();
+        self.keep.extend(later);
+        // Those that may leave, by whether a place of theirs stays.
+        let mut kept: [BySize<(Stays, ExpertId)>; 2] = Default::default();
+        for expert in of.model.every() {
+            if let Some(place) = self.after.place(pool, expert) {
+                let moved = before(self, expert);
+                let stays = (!moved).then(|| self.heats.of(expert));
+                let alone = usize::from(!moved && !self.in_memory(expert));
+                (kept[alone].entry(place).or_default()).push((stays, expert));
+            }
+        }
+        for coldest in kept.iter_mut().flat_map(BTreeMap::values_mut) {
+            *coldest = first(std::mem::take(coldest), wanted.len());
+            coldest.reverse();
+        }
+        let coldest = |kept: &BySize<(Stays, ExpertId)>, bytes: Bytes, than: Heat| {
+            let next = kept.range(bytes..);
+            let next = next.filter_map(|(&place, alike)| Some((*alike.last()?, place)));
+            let next = next.min().filter(|((stays, _), _)| *stays < Some(than));
+            next.map(|((_, expert), place)| (expert, place))
+        };
+        let mut free = self.free(pool);
+        for Reverse((heat, expert)) in wanted {
+            let bytes = of.model.bytes(expert);
+            if !self.time(up, bytes) {
+                break;
+            }
+            if let Some(place) = free.take(bytes, 1) {
+                self.copy(up, expert, place, Seconds(0.0));
+            } else if let Some((over, place)) = coldest(&kept[0], bytes, heat) {
+                kept[0].get_mut(&place).and_then(Vec::pop);
+                self.leave(pool, over, Leaves::AtOnce);
+                self.copy(up, expert, place, Seconds(0.0));
+            } else if let Some((over, place)) = coldest(&kept[1], bytes, heat) {
+                kept[1].get_mut(&place).and_then(Vec::pop);
+                let card = c;
+                blocked.push(Blocked { card, expert, over });
+            }
+        }
+    }
+
+    /// Brings back to memory those that `blocked` ones wait for and the coldest of each size on each card,
+    /// and then the hottest that only the disk holds, as far as others there make way.
+    fn bring_back(&mut self, blocked: &[Blocked]) {
+        let of = self.of;
+        let coldest = self.coldest();
+        let disk = of.model.every();
+        let disk = disk.filter(|&one| !self.in_memory(one) && self.card(one).is_none());
+        let disk = disk.map(|expert| Reverse((self.heats.of(expert), expert)));
+        let disk = first(disk.collect(), of.most(of.read));
+        let alone = coldest.iter().copied();
+        let alone: Vec<_> = alone.filter(|&(_, one)| !self.in_memory(one)).collect();
+        if blocked.is_empty() && alone.is_empty() && disk.is_empty() {
+            return;
+        }
+        let mut room = self.room();
+        for &Blocked { card, expert, over } in blocked {
+            let colder = self.heats.of(over);
+            let saves = self.saves(card, expert, over);
+            let pays = |draft: &Self, one: InMemory| {
+                one.heat < colder && draft.again(one.expert).0 < saves.0
+            };
+            self.back(&mut room, card, over, |_, _| true, pays);
+        }
+        for (card, expert) in alone {
+            let heat = self.heats.of(expert);
+            let less = |one: InMemory, on: usize| on > card || one.heat > heat;
+            self.back(&mut room, card, expert, less, |_, _| false);
+        }
+        self.keep.extend(coldest.iter().map(|&(_, expert)| expert));
+        for Reverse((heat, expert)) in disk {
+            let colder = |_: &Self, one: InMemory| one.heat < heat;
+            self.bring(&mut room, of.read, expert, |_, _| true, colder);
+        }
+    }
+
+    /// The coldest experts on each card, of each size of its places as many as a cycle replaces, and the
+    /// card's number: each card's coldest first.
+    fn coldest(&self) -> Vec<(usize, ExpertId)> {
+        let cards = self.of.cards.iter().enumerate();
+        let coldest = cards.flat_map(|(c, card)| {
+            let mut sizes: BySize<InMemory> = BTreeMap::new();
+            for expert in self.of.model.every() {
+                // One that a card before holds too leaves without a place in memory.
+                let place = self.after.place(card.pool, expert);
+                if let Some(place) = place.filter(|_| self.card(expert) == Some(c)) {
+                    let heat = self.heats.of(expert);
+                    (sizes.entry(place).or_default()).push(InMemory { heat, expert });
+                }
+            }
+            let most = self.of.most(card.up);
+            let alike = sizes.into_values().flat_map(|alike| first(alike, most));
+            let mut alike: Vec<InMemory> = alike.collect();
+            alike.sort_unstable();
+            alike.into_iter().map(move |one| (c, one.expert))
+        });
+        coldest.collect()
+    }
+
+    /// The places in memory that others may get.
+    fn room(&self) -> Room {
+        let of = self.of;
+        let mut twice: BySize<(InMemory, usize)> = BTreeMap::new();
+        let mut once: BySize<Reverse<InMemory>> = BTreeMap::new();
+        for expert in of.model.every() {
+            if let Some(place) = self.after.place(of.host, expert) {
+                let heat = self.heats.of(expert);
+                let one = InMemory { heat, expert };
+                match self.card(expert) {
+                    Some(card) => twice.entry(place).or_default().push((one, card)),
+                    None => once.entry(place).or_default().push(Reverse(one)),
+                }
+            }
+        }
+        twice.values_mut().for_each(|alike| alike.sort_unstable());
+        once.values_mut().for_each(|alike| alike.sort_unstable());
+        let free = self.free(of.host);
+        Room { free, twice, once }
+    }
+
+    /// A place in memory of `bytes` that `lane` can fill in the cycle, and when it is free: an empty one, that
+    /// of the hottest expert on a card too that `gives` it, or that of the coldest other one that `goes`.
+    fn make_room(
+        &mut self,
+        room: &mut Room,
+        (lane, bytes): (LaneId, Bytes),
+        gives: impl Fn(InMemory, usize) -> bool,
+        goes: impl Fn(&Self, InMemory) -> bool,
+    ) -> Option<(Bytes, Seconds)> {
+        if let Some(place) = room.free.take(bytes, 1) {
+            return Some((place, Seconds(0.0)));
+        }
+        let (host, took) = (self.of.host, self.of.takes(lane, bytes));
+        let leaves = |one: InMemory| {
+            let soon = |leaves: &Leaves| match leaves {
+                Leaves::AtOnce => true,
+                leaves => leaves.at() + took <= self.of.cycle,
+            };
+            let kept = self.keep.contains(&one.expert);
+            let leaves = (!kept).then(|| self.leaves(host, one.expert)).flatten();
+            leaves.filter(soon)
+        };
+        let mut twice = room.twice.range_mut(bytes..);
+        let found = twice.find_map(|(&place, alike)| {
+            let fits = |&(one, card): &(InMemory, usize)| gives(one, card) && leaves(one).is_some();
+            let at = alike.iter().rposition(fits)?;
+            Some((place, alike.remove(at).0))
+        });
+        let found = found.or_else(|| {
+            let mut once = room.once.range_mut(bytes..);
+            once.find_map(|(&place, alike)| {
+                let fits = |&Reverse(one): &Reverse<InMemory>| leaves(one).is_some();
+                let at = alike.iter().rposition(fits)?;
+                let may = goes(self, alike[at].0);
+                may.then(|| (place, alike.remove(at).0))
+            })
+        });
+        let (place, one) = found?;
+        let when = leaves(one)?;
+        self.leave(host, one.expert, when);
+        Some((place, when.at()))
+    }
+
+    /// Has `lane` copy `expert` to memory, where a cycle leaves the time and [`Draft::make_room`] finds a
+    /// place.
+    fn bring(
+        &mut self,
+        room: &mut Room,
+        lane: LaneId,
+        expert: ExpertId,
+        gives: impl Fn(InMemory, usize) -> bool,
+        goes: impl Fn(&Self, InMemory) -> bool,
+    ) {
+        let bytes = self.of.model.bytes(expert);
+        if self.time(lane, bytes)
+            && let Some((place, free)) = self.make_room(room, (lane, bytes), gives, goes)
+        {
+            self.copy(lane, expert, place, free);
+        }
+    }
+
+    /// As [`Draft::bring`], for an expert on card `c` that memory may hold already.
+    fn back(
+        &mut self,
+        room: &mut Room,
+        c: usize,
+        expert: ExpertId,
+        gives: impl Fn(InMemory, usize) -> bool,
+        goes: impl Fn(&Self, InMemory) -> bool,
+    ) {
+        if let Some(down) = self.of.cards[c].down
+            && !self.in_memory(expert)
+        {
+            self.bring(room, down, expert, gives, goes);
+        }
+    }
+
+    /// What each token saves where card `c` runs `expert` and no longer `over`.
+    fn saves(&self, c: usize, expert: ExpertId, over: ExpertId) -> Seconds {
+        let (of, bytes) = (self.of, self.of.model.bytes(expert));
+        let takes = |device| of.machine.device(device).takes(bytes).0;
+        let more = self.heats.rate(expert) - self.heats.rate(over);
+        Seconds(more * (takes(of.cpu) - takes(of.cards[c].device)))
+    }
+
+    /// What each token loses where the disk alone holds `expert`.
+    fn again(&self, expert: ExpertId) -> Seconds {
+        let rates = &self.of.machine.lane(self.of.read).rates;
+        let read = self.of.model.bytes(expert).at(rates.at(1));
+        Seconds(self.heats.rate(expert) * read.0)
+    }
+}

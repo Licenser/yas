@@ -1,4 +1,4 @@
-//! Runs example plans through the simulator and writes each trace as JSON, with a page that shows
+//! Runs plans through the simulator and writes each trace as JSON, with a page that shows
 //! it; or writes the page for a trace recorded elsewhere.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -10,16 +10,19 @@ use std::thread;
 use std::time::Duration;
 use thiserror::Error;
 use yas_plan::example::{self, ExampleError, Settings, Skew};
+use yas_plan::executor::Holdings;
+use yas_plan::heat::Heats;
 use yas_plan::live::{self, Live, LiveError, Setup};
 use yas_plan::page::page;
+use yas_plan::planner::{Hottest, PlannerError};
 use yas_plan::recording::{Recording, RecordingError};
-use yas_plan::sim::{SimError, Workload, play, simulate};
+use yas_plan::sim::{SimError, Workload, simulate_by};
 use yas_plan::trace::Trace;
 use yas_plan::units::{Layers, Seconds, Tokens};
 
 #[derive(Parser)]
 #[command(
-    about = "Simulates example expert plans and writes pages that show their traces",
+    about = "Simulates plans for a model's experts and writes pages that show their traces",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -31,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Simulates example plans; what runs without a command.
+    /// Simulates plans; what runs without a command.
     Simulate(Simulate),
     /// Writes the page for a trace JSON file, or without one a page that waits for one.
     Page {
@@ -71,6 +74,9 @@ struct Simulate {
     /// The Zipf exponent of the example model, where its chances lean so.
     #[arg(long, default_value_t = 1.0)]
     exponent: f64,
+    /// What makes the plans.
+    #[arg(long, value_enum, default_value_t = Plans::Hottest)]
+    plans: Plans,
     /// The experts of each layer the example plan rotates onto a card.
     #[arg(long, default_value_t = 2)]
     rotate: u32,
@@ -93,6 +99,14 @@ enum Example {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Plans {
+    /// The planner that keeps the hottest experts on the cards, asked before every token.
+    Hottest,
+    /// One example plan, which rotates experts in every cycle.
+    Example,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Lean {
     Even,
     Zipf,
@@ -106,6 +120,8 @@ enum ViewError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Example(#[from] ExampleError),
+    #[error(transparent)]
+    Planner(#[from] PlannerError),
     #[error(transparent)]
     Recording(#[from] RecordingError),
     #[error(transparent)]
@@ -167,7 +183,6 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     mkdir(&args.out)?;
     for setup in setups {
         let Setup { machine, model } = &setup;
-        let (transition, plan) = example::example_plan(machine, model, settings)?;
         let recording = picks.as_deref().map(|picks| Recording::parse(picks, model));
         let recording = recording.transpose()?;
         let all = recording.as_ref().map_or(Tokens(32), Recording::tokens);
@@ -176,10 +191,17 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
             seed: args.seed,
             jitter: Seconds::ms(args.jitter_ms),
         };
-        let trace = match &recording {
-            Some(recording) => play(machine, model, &transition, &plan, &workload, recording)?,
-            None => simulate(machine, model, &transition, &plan, &workload)?,
+        let hottest = Hottest::new(machine, model)?;
+        let first = match args.plans {
+            Plans::Hottest => hottest.first(&Heats::steady(model)),
+            Plans::Example => example::example_plan(machine, model, settings)?,
         };
+        let mut next = |_, base: &Holdings, heats: &Heats| match args.plans {
+            Plans::Hottest => hottest.next(base, heats),
+            Plans::Example => None,
+        };
+        let recording = recording.as_ref();
+        let trace = simulate_by(machine, model, first, &mut next, &workload, recording)?;
         let name = &machine.name;
         write(
             &args.out.join(format!("{name}.setup.json")),

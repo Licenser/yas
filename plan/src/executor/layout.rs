@@ -133,6 +133,11 @@ impl Holdings {
         self.set(pool, expert, Some(kind));
     }
 
+    /// Has `expert` lie in no place of `pool`.
+    pub fn clear(&mut self, pool: PoolId, expert: ExpertId) {
+        self.set(pool, expert, None);
+    }
+
     /// Has `expert` lie in a place of `kind` in `pool`, or in none.
     fn set(&mut self, pool: PoolId, expert: ExpertId, kind: Option<Kind>) {
         self.held[expert.flat(self.shape.experts)].put(pool, kind);

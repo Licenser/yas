@@ -1,7 +1,5 @@
 //! Made-up machines, a made-up model and an example plan builder, so that there is something to
-//! run. None of this is the planner: the planner is to be a pure function from a machine to a
-//! plan, and is not designed yet. The machines are invented and differ on purpose, so that nothing
-//! gets fitted to one box.
+//! run. The machines are invented and differ on purpose, so that nothing gets fitted to one box.
 
 #[cfg(test)]
 mod tests;
