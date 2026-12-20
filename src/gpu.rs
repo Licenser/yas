@@ -117,7 +117,7 @@ const TILE_ROWS: usize = 64;
 const TILE_TOKENS: u32 = 128;
 
 /// Columns the tiled kernels take a step, in 16-byte loads of the matrix and the tokens.
-const TILE_COLS: usize = 32;
+pub(crate) const TILE_COLS: usize = 32;
 
 /// Bytes a matrix's start aligns to for the tiled kernels' loads.
 const TILE_ALIGN: usize = 16;

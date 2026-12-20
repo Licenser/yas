@@ -1,7 +1,10 @@
 //! A low-rank change to a matrix of weights, which adds to the matrix's products.
 
+#[cfg(test)]
+mod tests;
+
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Function, Gpu, GpuError, Slice, Tokens};
+use crate::gpu::{Buffer, Function, Gpu, GpuError, Slice, TILE_COLS, Tokens};
 use crate::matrix::{Matrix, Region};
 use crate::rows;
 use crate::weights::Weights;
@@ -42,11 +45,7 @@ impl<'a> LowRank<'a> {
                 .collect()
         };
         let (down, up) = (bytes(down), bytes(up));
-        let matrix = |cols: usize, rows: usize, bytes| {
-            let dims = [cols, rows].map(|n| u64::try_from(n).expect("dimensions fit in u64"));
-            Matrix::new(GgmlType::F32, &dims, bytes).expect("rows of f32")
-        };
-        let mut region = Region::new(&[matrix(cols, rank, &down), matrix(rank, rows, &up)])?;
+        let mut region = Region::new(&[floats(cols, rank, &down), floats(rank, rows, &up)])?;
         let (first, second) = region.bytes_mut().split_at_mut(down.len());
         first.copy_from_slice(&down);
         second.copy_from_slice(&up);
@@ -64,12 +63,21 @@ impl<'a> LowRank<'a> {
         (self.up.rows(), self.down.cols())
     }
 
-    /// Copies it from memory to `gpu`.
+    /// Copies it from memory to `gpu`, its rank filled up with zeros to what the tiled kernels take.
     pub(super) fn place(&mut self, gpu: &'a Gpu) -> Result<(), GpuError> {
-        for weights in [&mut self.down, &mut self.up] {
-            if let Some(matrix) = weights.in_memory() {
-                *weights = Weights::Gpu(gpu, gpu.matrix(&matrix)?);
+        if let Some((down, up)) = self.down.in_memory().zip(self.up.in_memory()) {
+            let (rows, cols, rank) = (up.rows(), down.cols(), down.rows());
+            let wide = rank.next_multiple_of(TILE_COLS);
+            let mut filled_down = down.bytes().to_vec();
+            filled_down.resize(wide * cols * size_of::<f32>(), 0);
+            let mut filled_up = vec![0; rows * wide * size_of::<f32>()];
+            let filled_rows = filled_up.chunks_exact_mut(wide * size_of::<f32>());
+            for (filled, row) in filled_rows.zip(up.bytes().chunks_exact(rank * size_of::<f32>())) {
+                filled[..row.len()].copy_from_slice(row);
             }
+            let down = gpu.matrix(&floats(cols, wide, &filled_down))?;
+            let up = gpu.matrix(&floats(wide, rows, &filled_up))?;
+            (self.down, self.up) = (Weights::Gpu(gpu, down), Weights::Gpu(gpu, up));
         }
         self.add = Some(gpu.function(gpu.backend().rows().add)?);
         Ok(())
@@ -117,4 +125,10 @@ impl<'a> LowRank<'a> {
         let add = self.add.as_ref().expect("a change on the GPU");
         rows::add(gpu, add, out, products)
     }
+}
+
+/// The f32 matrix of `rows` rows of `cols` values that `bytes` holds.
+fn floats(cols: usize, rows: usize, bytes: &[u8]) -> Matrix<'_> {
+    let dims = [cols, rows].map(|n| u64::try_from(n).expect("dimensions fit in u64"));
+    Matrix::new(GgmlType::F32, &dims, bytes).expect("rows of f32")
 }
