@@ -235,7 +235,7 @@ fn the_moves_that_yas_tells_of_are_made() {
             let waited = told["waits"].as_array().unwrap().iter();
             waits = waited.map(|waited| waited["steps"].as_u64().unwrap()).sum();
             let state = places.state();
-            if !state.planned.as_ref().unwrap().executor.settled() {
+            if !state.planned.as_ref().unwrap().ledger.executor().settled() {
                 continue;
             }
             for one in told["once"].as_array().unwrap() {

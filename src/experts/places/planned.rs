@@ -2,6 +2,7 @@
 //! the places make the moves.
 
 mod beside;
+mod ledger;
 pub(super) mod shown;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use crate::gpu::{Bytes, GpuError, Ordinal};
 use crate::probes;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
+use ledger::{Ledger, Order};
 use shown::{Log, Planning};
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -26,10 +28,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 use std::{io, mem, thread};
-use yas_plan::executor::{
-    Copying, Dropping, Executor, ExecutorError, Input, Instance, Output, Updating,
-};
-use yas_plan::live::{DISK, HOST, card_of, machine_of, pool_of};
+use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
+use yas_plan::live::{HOST, card_of, machine_of};
 use yas_plan::machine::Alike;
 use yas_plan::plan::{Action, Item, Plan, Transition};
 use yas_plan::units::{self, Experts, PoolId};
@@ -73,22 +73,18 @@ struct Landed<'a> {
 /// The plan that steps go by, and how far they are.
 #[derive(Debug)]
 pub(super) struct Planned<'a> {
-    /// The rows of the layers a step runs, and those that have experts.
+    /// The rows of the layers a step runs.
     range: Range<usize>,
-    rows: Vec<usize>,
     /// How many experts each layer has.
     experts: Experts,
     sizes: Sizes,
     /// The places of memory and of each card that the plan has.
     memory: Vec<Alike>,
     cards: Vec<Vec<Alike>>,
-    executor: Executor,
+    ledger: Ledger,
     coming: Vec<(Instance, Coming<'a>)>,
-    /// Copies that start once the layer of their expert, which lies in lent memory too, ran.
-    late: Vec<Copying>,
     landed: Vec<Landed<'a>>,
     planner: Beside,
-    out: Vec<Output>,
     log: Log,
     /// Whether copies in use changed besides the plan, so that the cards' tables may be out of date.
     changed: bool,
@@ -264,17 +260,14 @@ impl<'a> State<'a> {
         self.vacant.slots.resize_with(self.cards.len(), Vec::new);
         Ok(Planned {
             range,
-            rows,
             experts: model.experts,
             sizes,
             memory,
             cards,
-            executor: executor?,
+            ledger: Ledger::new(rows, executor?),
             coming: Vec::new(),
-            late: Vec::new(),
             landed: Vec::new(),
             planner: Beside::start(model, twice)?,
-            out: Vec::new(),
             log: Log::default(),
             changed: true,
         })
@@ -318,17 +311,18 @@ impl<'a> Planned<'a> {
     /// Whether the next step may go on by it: one through the layers of `rows`, after one that came to its
     /// end.
     fn goes_on(&self, rows: &Range<usize>) -> bool {
-        let at_end = match self.executor.computing() {
+        let executor = self.ledger.executor();
+        let at_end = match executor.computing() {
             Some(computing) => computing.item == Item::Sampling,
-            None => self.executor.awaits().is_some(),
+            None => executor.awaits().is_some(),
         };
         self.range == *rows && at_end
     }
 
     /// Whether the experts of the layer of row `row` stay where they are.
     pub(super) fn still(&self, row: usize) -> bool {
-        self.layer(row)
-            .is_none_or(|layer| self.executor.still(layer))
+        let layer = self.ledger.layer(row);
+        layer.is_none_or(|layer| self.ledger.executor().still(layer))
     }
 
     /// Notes that experts left lent memory.
@@ -343,13 +337,12 @@ impl<'a> Planned<'a> {
 
     /// Begins a step, by the next plan where the planner has one.
     pub(super) fn begin(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
-        if let Some(sampled) = self.executor.computing() {
+        if let Some(sampled) = self.ledger.executor().computing() {
             self.tell(state, Input::Computed(sampled))?;
         }
         if let Some((transition, plan)) = self.planner.answer() {
-            let mut out = mem::take(&mut self.out);
             let once = transition.clone();
-            match self.executor.swap(transition, plan, &mut out) {
+            match self.ledger.swap(transition, plan) {
                 Ok(()) => {
                     tracing::debug!("a plan moves {} experts", once.moves.len());
                     self.log.plans.0 += 1;
@@ -357,10 +350,9 @@ impl<'a> Planned<'a> {
                 }
                 Err(err) => tracing::error!("a plan is not taken: {err}"),
             }
-            self.out = out;
-            self.act(state)?;
+            self.carry_out(state)?;
         }
-        if let Some(cycle) = self.executor.awaits() {
+        if let Some(cycle) = self.ledger.executor().awaits() {
             self.tell(state, Input::Token(cycle))?;
         }
         self.log.steps.0 += 1;
@@ -373,7 +365,7 @@ impl<'a> Planned<'a> {
         state: &mut State<'a>,
         row: Option<usize>,
     ) -> Result<(), GpuError> {
-        match row.map(|row| self.layer(row)) {
+        match row.map(|row| self.ledger.layer(row)) {
             Some(Some(layer)) => self.go_to(state, Item::Layer(layer))?,
             Some(None) => {}
             None => self.go_to(state, Item::Head)?,
@@ -384,13 +376,14 @@ impl<'a> Planned<'a> {
     /// Ends a step's work on the cards, and has the planner plan the next moves once the last are done.
     pub(super) fn end(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         self.go_to(state, Item::Sampling)?;
-        if self.executor.settled() {
-            let executor = &self.executor;
+        let (ledger, executor) = (&self.ledger, self.ledger.executor());
+        if executor.settled() {
+            let rows = ledger.rows();
             self.planner.ask(|| Ask {
-                told: state.told(&self.rows, self.memory.clone(), self.cards.clone()),
+                told: state.told(rows, self.memory.clone(), self.cards.clone()),
                 sampling: state.sampled(),
                 held: executor.base().clone(),
-                heats: state.heats.told(&self.rows, self.experts),
+                heats: state.heats.told(rows, self.experts),
             });
         }
         Ok(())
@@ -401,10 +394,11 @@ impl<'a> Planned<'a> {
         state.ran();
         loop {
             let arrived = self.poll(state)?;
-            if let Some(done) = self.executor.computing() {
+            let executor = self.ledger.executor();
+            if let Some(done) = executor.computing() {
                 self.tell(state, Input::Computed(done))?;
-            } else if let Some(cycle) = self.executor.awaits() {
-                if !self.executor.settled() {
+            } else if let Some(cycle) = executor.awaits() {
+                if !executor.settled() {
                     self.tell(state, Input::Token(cycle))?;
                 } else if self.coming.is_empty() {
                     break;
@@ -454,41 +448,20 @@ impl<'a> Planned<'a> {
         state.vacate();
     }
 
-    /// The plan's layer of row `row`, if its experts are planned.
-    fn layer(&self, row: usize) -> Option<units::Layer> {
-        let at = self.rows.binary_search(&row).ok()?;
-        Some(units::Layer(u32::try_from(at).expect("layers fit in u32")))
-    }
-
-    /// The row and number of the plan's `expert`.
-    fn owner(&self, expert: units::ExpertId) -> Owner {
-        let units::ExpertId { layer, index } = expert;
-        (self.rows[layer.0 as usize], ExpertId(index.0 as usize))
-    }
-
-    /// Whether the layer of `expert` runs now, so that its experts stay where they are.
-    fn runs(&self, expert: Owner) -> bool {
-        let running = self.executor.computing().map(|running| running.item);
-        let layer = self.layer(expert.0);
-        layer.is_some_and(|layer| running == Some(Item::Layer(layer)))
-    }
-
     /// Goes on to `item` of the step, the ones before it done, and waits for the moves due by its start.
     fn go_to(&mut self, state: &mut State<'a>, item: Item) -> Result<(), GpuError> {
         state.ran();
         let mut wait = None;
         loop {
-            match self.executor.computing() {
+            match self.ledger.executor().computing() {
                 Some(computing) if computing.item == item => break,
                 Some(done) => self.tell(state, Input::Computed(done))?,
                 None => {
-                    assert!(
-                        !(self.coming.is_empty() && self.late.is_empty()),
-                        "{item:?} waits for a move that never comes"
-                    );
+                    let moving = self.ledger.moving();
+                    assert!(moving, "{item:?} waits for a move that never comes");
                     if wait.is_none() {
                         let missing = self.missing();
-                        let expert = missing.map(|(expert, _)| self.owner(expert));
+                        let expert = missing.map(|(expert, _)| self.ledger.owner(expert));
                         probes::move_wait_start(expert);
                         wait = Some((Instant::now(), missing));
                     }
@@ -507,14 +480,16 @@ impl<'a> Planned<'a> {
 
     /// The first move that the step waits for.
     fn missing(&self) -> Option<(units::ExpertId, Action)> {
-        let missing = self.executor.missing()?;
-        let action = self.executor.action(missing.instance)?;
+        let executor = self.ledger.executor();
+        let missing = executor.missing()?;
+        let action = executor.action(missing.instance)?;
         Some((missing.expert, *action))
     }
 
     /// What the page shows of the plan and of the steps so far, with the experts on `cards`.
     pub(super) fn told(&self, cards: &[Ordinal]) -> Planning {
-        self.log.told(self.executor.plan(), &self.rows, cards)
+        let plan = self.ledger.executor().plan();
+        self.log.told(plan, self.ledger.rows(), cards)
     }
 
     /// Takes in the copies and reads that are there by now; gives whether one was.
@@ -522,37 +497,29 @@ impl<'a> Planned<'a> {
         let captures = state.cards.iter().any(|card| card.gpu.is_capturing());
         debug_assert!(!captures, "copies go on queues that a capture leaves out");
         let mut any = false;
-        for copying in mem::take(&mut self.late) {
-            self.copy(state, copying)?;
-        }
+        self.ledger.retry_late();
+        self.carry_out(state)?;
         let mut at = 0;
-        while let Some((_, coming)) = self.coming.get(at) {
-            let runs = self.runs(coming.expert());
-            if runs || !self.coming[at].1.done()? {
+        while let Some((_, coming)) = self.coming.get_mut(at) {
+            if self.ledger.runs(coming.expert()) || !coming.done()? {
                 at += 1;
                 continue;
             }
             let (instance, coming) = self.coming.remove(at);
-            self.land(state, coming);
-            self.tell(state, Input::Copied(instance))?;
+            self.take_in(state, coming);
+            self.ledger.arrived(instance);
+            self.carry_out(state)?;
             any = true;
         }
         Ok(any)
     }
 
     /// Takes in what came.
-    fn land(&mut self, state: &mut State<'a>, coming: Coming<'a>) {
+    fn take_in(&mut self, state: &mut State<'a>, coming: Coming<'a>) {
         match coming {
             Coming::Up {
                 card, expert, copy, ..
-            } => {
-                let landed = Landed { card, expert, copy };
-                if self.executor.machine().row(pool_of(card)).is_some() {
-                    self.landed.push(landed);
-                } else {
-                    landed.put(state);
-                }
-            }
+            } => self.landed.push(Landed { card, expert, copy }),
             Coming::Down(returning) => state.take_back(returning),
             Coming::Read {
                 expert, home, took, ..
@@ -566,70 +533,87 @@ impl<'a> Planned<'a> {
         }
     }
 
-    /// Tells the executor of `input`, and does what it asks for then.
+    /// Tells the executor of `input`, and carries out what comes of it.
     fn tell(&mut self, state: &mut State<'a>, input: Input) -> Result<(), GpuError> {
-        let told = self.executor.handle(input, &mut self.out);
-        told.expect("a step's events in their order");
-        self.act(state)
+        self.ledger.tell(input);
+        self.carry_out(state)
     }
 
-    /// Does what the executor asked for.
-    fn act(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
-        let mut at = 0;
-        while let Some(&output) = self.out.get(at) {
-            at += 1;
-            match output {
-                Output::Copy(copying) => self.copy(state, copying)?,
-                Output::Drop(dropping) => self.drop(state, dropping),
-                Output::Update(updating) => {
-                    self.update(state, updating)?;
-                    let told = (self.executor).handle(Input::Updated(updating), &mut self.out);
-                    told.expect("a table that was to be updated");
-                }
-                Output::Compute(_)
-                | Output::Wait(_)
-                | Output::WouldExpire(_)
-                | Output::Swapped(_) => {}
-            }
+    /// Carries out the ledger's orders.
+    fn carry_out(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
+        loop {
+            let lent = |card: usize, expert| state.cards[card].holds(expert);
+            let Some(order) = self.ledger.next(lent) else {
+                return Ok(());
+            };
+            self.order(state, order)?;
         }
-        self.out.clear();
-        Ok(())
     }
 
-    /// Starts the copy or the read `copying`.
-    fn copy(&mut self, state: &mut State<'a>, copying: Copying) -> Result<(), GpuError> {
-        let expert = self.owner(copying.expert);
-        let coming = if let Some(card) = card_of(copying.to) {
-            // Its copy in memory lent to the card makes way.
-            if state.cards[card].holds(expert) {
-                if self.runs(expert) {
-                    self.late.push(copying);
-                    return Ok(());
-                }
-                drop(state.free_slot(card, expert));
-                if self.executor.machine().row(copying.to).is_some() {
-                    state.cards[card].ready(expert.0)?;
-                }
-            }
-            let place = self.slot(state, card, copying.place);
-            let (expert, copy) = state.copy_in(card, expert, place)?;
-            let copied = Copied::queued(state.cards[card].gpu)?;
-            Coming::Up {
+    /// Carries out `order`.
+    fn order(&mut self, state: &mut State<'a>, order: Order) -> Result<(), GpuError> {
+        match order {
+            Order::FreeLent { card, expert } => drop(state.free_slot(card, expert)),
+            Order::Up {
+                instance,
                 card,
                 expert,
-                copy: Box::new(copy),
-                copied,
+                size,
+            } => {
+                let place = self.slot(state, card, size);
+                let (expert, copy) = state.copy_in(card, expert, place)?;
+                let copied = Copied::queued(state.cards[card].gpu)?;
+                let copy = Box::new(copy);
+                let coming = Coming::Up {
+                    card,
+                    expert,
+                    copy,
+                    copied,
+                };
+                self.coming.push((instance, coming));
             }
-        } else {
-            let home = self.home(state, copying.place);
-            if let Some(card) = card_of(copying.from) {
-                Coming::Down(state.send_back(card, expert, home)?)
-            } else {
-                debug_assert_eq!(copying.from, DISK, "a read");
-                Self::read(state, expert, home)?
+            Order::Down {
+                instance,
+                card,
+                expert,
+                size,
+            } => {
+                let home = self.home(state, size);
+                let coming = Coming::Down(state.send_back(card, expert, home)?);
+                self.coming.push((instance, coming));
             }
-        };
-        self.coming.push((copying.instance, coming));
+            Order::Read {
+                instance,
+                expert,
+                size,
+            } => {
+                let home = self.home(state, size);
+                let coming = Self::read(state, expert, home)?;
+                self.coming.push((instance, coming));
+            }
+            Order::Put { card, expert } => {
+                let at = (self.landed.iter())
+                    .position(|landed| (landed.card, landed.expert) == (card, expert));
+                self.landed
+                    .swap_remove(at.expect("a copy that came"))
+                    .put(state);
+            }
+            Order::Free {
+                card: Some(card),
+                expert,
+            } => {
+                self.landed
+                    .retain(|landed| (landed.card, landed.expert) != (card, expert));
+                let place = state.free_slot(card, expert);
+                debug_assert!(place.lasts(), "a slot that the plan has");
+                state.vacant.slots[card].push(place);
+            }
+            Order::Free { card: None, expert } => {
+                let home = state.free_home(expert);
+                state.vacant.homes.push(home);
+            }
+            Order::Table { card, row } => state.cards[card].ready(row)?,
+        }
         Ok(())
     }
 
@@ -662,39 +646,11 @@ impl<'a> Planned<'a> {
 
     /// Takes a vacant place in memory that the plan knows as one of `size`.
     fn home(&self, state: &mut State<'a>, size: units::Bytes) -> Home {
-        let routed = Arc::clone(&state.layer(self.rows[0]).routed);
+        let routed = Arc::clone(&state.layer(self.ledger.rows()[0]).routed);
         let homes = &mut state.vacant.homes;
         let alike = |home: &Home| self.sizes.in_memory(routed.at(home).size()) == Some(size);
         let at = homes.iter().position(alike);
         homes.swap_remove(at.expect("a vacant place of the size planned"))
-    }
-
-    /// Has an expert leave the place that `dropping` names, which is vacant from then on.
-    fn drop(&mut self, state: &mut State<'a>, dropping: Dropping) {
-        let expert = self.owner(dropping.expert);
-        if let Some(card) = card_of(dropping.pool) {
-            self.landed
-                .retain(|landed| (landed.card, landed.expert) != (card, expert));
-            let place = state.free_slot(card, expert);
-            debug_assert!(place.lasts(), "a slot that the plan has");
-            state.vacant.slots[card].push(place);
-        } else {
-            let home = state.free_home(expert);
-            state.vacant.homes.push(home);
-        }
-    }
-
-    /// Puts the copies that came for a layer in use and brings its table up to date.
-    fn update(&mut self, state: &mut State<'a>, updating: Updating) -> Result<(), GpuError> {
-        let Some(card) = card_of(updating.pool) else {
-            return Ok(());
-        };
-        let row = self.rows[updating.layer.0 as usize];
-        let its = |landed: &mut Landed| (landed.card, landed.expert.0) == (card, row);
-        for landed in self.landed.extract_if(.., its) {
-            landed.put(state);
-        }
-        state.cards[card].ready(row)
     }
 }
 
