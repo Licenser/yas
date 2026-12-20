@@ -12,7 +12,7 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::experts::limits::{LENT_AHEAD, STEP_TOKENS};
-use crate::experts::placement::{Cut, plan_weights};
+use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
@@ -458,8 +458,12 @@ impl<'a> Model<'a> {
         loader.check_loras()?;
         let engrams = blocks.iter().filter_map(|block| block.engram.as_ref());
         let looked_up = engrams.map(Engram::width).max().unwrap_or(0);
-        let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));
         // The weights every token needs take their GPU memory before the experts measure theirs.
+        if let Some(gpu) = gpu {
+            let routers = blocks.iter_mut().map(|block| block.moe.router_mut());
+            place_routers(gguf, gpu, routers, Cut::Rows)?;
+        }
+        let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));
         let dense = plan_weights(&mut plan, gpu, dense, Cut::Rows)?;
         let pass = (pass.0 as usize).max(1);
         let runs = gpu.map(|gpu| {

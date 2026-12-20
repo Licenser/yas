@@ -329,6 +329,24 @@ impl<'a> Matrix<'a> {
         self.bytes
     }
 
+    /// The matrix's rows in BF16, where it holds f32 values that are all values of BF16 too.
+    #[must_use]
+    pub fn in_bf16(&self) -> Option<Vec<u8>> {
+        if self.kind() != WeightType::F32 {
+            return None;
+        }
+        let mut halves = Vec::with_capacity(self.rows() * self.cols());
+        for row in self.bytes.chunks_exact(self.layout.row_bytes) {
+            let (values, _) = row.as_chunks::<4>();
+            // BF16 is the upper half of an f32.
+            if values.iter().fold(0, |low, [a, b, ..]| low | a | b) != 0 {
+                return None;
+            }
+            halves.extend(values.iter().map(|&[.., c, d]| [c, d]));
+        }
+        Some(halves.into_flattened())
+    }
+
     /// Decodes row `row` into `out`.
     ///
     /// # Panics

@@ -111,6 +111,26 @@ fn dims(rows: usize, cols: usize) -> [u64; 2] {
 }
 
 proptest! {
+    /// An f32 matrix is the same in BF16 where each of its values is one of BF16, and has no BF16 form
+    /// once one value lies between two of them.
+    #[test]
+    fn f32_matrices_have_a_bf16_form_where_every_value_does(
+        (cols, halves) in (1..70_usize, 1..6_usize)
+            .prop_flat_map(|(cols, rows)| (Just(cols), vec(any::<u16>(), rows * cols))),
+        between in proptest::option::of((any::<prop::sample::Index>(), 1..=u16::MAX)),
+    ) {
+        let mut words: Vec<u32> = halves.iter().map(|&half| u32::from(half) << 16).collect();
+        if let Some((at, low)) = between {
+            words[at.index(halves.len())] |= u32::from(low);
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let dims = [cols, halves.len() / cols].map(|n| u64::try_from(n).unwrap());
+        let matrix = Matrix::new(GgmlType::F32, &dims, &bytes).unwrap();
+        let want = between.is_none()
+            .then(|| halves.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>());
+        prop_assert_eq!(matrix.in_bf16(), want);
+    }
+
     /// Each output is its row's dot product with its token, to within f32 rounding.
     #[test]
     fn apply_multiplies_each_token_by_each_row((kind, rows, cols, bytes, x) in product()) {

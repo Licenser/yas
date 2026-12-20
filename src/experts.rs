@@ -977,6 +977,11 @@ impl<'a> Moe<'a> {
         }
     }
 
+    /// The matrix that scores the experts.
+    pub(crate) fn router_mut(&mut self) -> &mut Weights<'a> {
+        &mut self.router.project
+    }
+
     /// The matrices every token is multiplied with, the router's and any shared expert's.
     pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
         let shared = self.shared.iter_mut().flat_map(Expert::weights_mut);

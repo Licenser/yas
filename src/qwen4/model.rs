@@ -8,7 +8,7 @@ use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
 use crate::experts::limits::LENT_AHEAD;
-use crate::experts::placement::{Cut, plan_weights};
+use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
@@ -684,6 +684,10 @@ impl<'a> Model<'a> {
         let looked_up = self.ple.key.cols();
         let mut plan = Plan::new(gguf);
         // The weights every token needs take their memory before the experts measure theirs.
+        let next = self.next.iter_mut().map(|next| &mut next.layer);
+        let routers =
+            (self.layers.iter_mut().chain(next)).map(|layer| layer.moe.routed.router_mut());
+        place_routers(gguf, gpu, routers, Cut::Columns)?;
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafts, pass).room();
         let pass = places.longest_pass(gpu, memory::passes(&config), room, plan.in_memory())?;

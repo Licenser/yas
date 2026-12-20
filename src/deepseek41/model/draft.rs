@@ -17,7 +17,7 @@ use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
-use crate::experts::placement::{Cut, plan_weights};
+use crate::experts::placement::{Cut, place_routers, plan_weights};
 #[cfg(test)]
 use crate::experts::places;
 use crate::experts::places::{Held, Places};
@@ -501,6 +501,10 @@ impl<'a> Drafter<'a> {
             Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),
             Kind::DFly2 => Around::DFly2(Box::new(loader.fly()?)),
         };
+        if let Some(card) = card {
+            let routers = stages.iter_mut().map(|stage| stage.moe.router_mut());
+            place_routers(gguf, card, routers, Cut::Rows)?;
+        }
         let mut plan = Plan::new(gguf);
         let (dense, rows) = around.weights_mut();
         let dense = (dense.into_iter()).chain(stages.iter_mut().flat_map(Block::weights_mut));

@@ -1,12 +1,20 @@
 use super::{
-    Buffers, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, longest_pass,
-    making_way, seats, seats_within,
+    Buffers, Cut, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, longest_pass,
+    making_way, place_routers, seats, seats_within,
 };
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
-use crate::gpu::{Bytes, Slot};
+use crate::gguf::{GgmlType, fixture};
+use crate::gpu::{Bytes, Slot, each_architecture};
+use crate::matrix::Matrix;
+use crate::quant::WeightType;
+use crate::weights::Weights;
+use half::bf16;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// The bytes of an expert of three matrices of `size` MiB each.
 fn mib(size: usize) -> [Bytes; 3] {
@@ -305,5 +313,54 @@ proptest! {
         };
         prop_assert!(holds(tokens));
         prop_assert!(tokens == most || !holds(tokens + 1));
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// An f32 router goes onto the GPU in BF16 where that has all its values, and as it is beside one:
+    /// either gives the floats of its f32 rows, however many tokens it scores and whichever way its
+    /// products are cut, and neither is read from the files again.
+    #[test]
+    fn routers_score_in_bf16_as_in_f32(
+        gpu in select(each_architecture().iter().collect::<Vec<_>>()),
+        (rows, cols) in (1_usize..600, prop_oneof![1_usize..300, select(vec![512_usize, 2048])]),
+        tokens in prop_oneof![4 => 1_usize..10, 3 => 10_usize..80, 1 => 1024_usize..1032],
+        cut in select(vec![Cut::Rows, Cut::Columns]),
+        seed in any::<u64>(),
+    ) {
+        let rng = &mut StdRng::seed_from_u64(seed);
+        let mut values = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(-1.0..1.0)).collect()
+        };
+        let x = gpu.upload(&values(tokens * cols)).unwrap();
+        let halved: Vec<f32> = (values(rows * cols).into_iter())
+            .map(|value| bf16::from_f32(value).to_f32())
+            .collect();
+        let mut between = halved.clone();
+        *between.last_mut().unwrap() = 1.0 + f32::EPSILON;
+        let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+        let files = [("halved", &halved), ("between", &between)].map(|(name, values)| {
+            let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+            fixture::spec(name, GgmlType::F32, &dims, bytes)
+        });
+        let gguf = fixture::model(&[], &files);
+        let stored = ["halved", "between"].map(|name| {
+            Matrix::new(GgmlType::F32, &dims, gguf.tensor(name).unwrap().bytes).unwrap()
+        });
+        let mut routers = stored.map(Weights::Mapped);
+        place_routers(&gguf, gpu, &mut routers, cut).unwrap();
+        prop_assert_eq!(gguf.read_in_place(), Bytes(0));
+        for ((router, stored), kind) in (routers.iter().zip(stored)).zip([WeightType::BF16, WeightType::F32]) {
+            prop_assert_eq!(router.matrix_on(gpu).unwrap().kind(), kind);
+            let whole = Weights::Gpu(gpu, cut.of(gpu.matrix(&stored).unwrap()));
+            let [got, want] = [router, &whole].map(|weights| -> Vec<u32> {
+                let out = gpu.download(&weights.apply_on_gpu(gpu, &x).unwrap()).unwrap();
+                out.iter().map(|value| value.to_bits()).collect()
+            });
+            prop_assert_eq!(got, want);
+        }
     }
 }

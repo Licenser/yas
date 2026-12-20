@@ -6,7 +6,6 @@ pub mod plan;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, Resident};
@@ -41,8 +40,7 @@ pub struct Changed<'a> {
 /// # Errors
 ///
 /// As [`plan::Plan::read`].
-#[cfg(test)]
-pub fn read_in<'w, 'a: 'w>(
+pub(crate) fn read_in<'w, 'a: 'w>(
     gguf: &'a Gguf,
     weights: impl Iterator<Item = &'w mut Weights<'a>>,
 ) -> Result<(), plan::ReadError> {
