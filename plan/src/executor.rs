@@ -26,6 +26,11 @@
 //! at once. A walk that drops from a pool an earlier copy waits for is walked again, so that space
 //! freed later in plan order is handed out at once rather than at the next event.
 //!
+//! A device may pick a layer's experts by a row, its list of those in its pool, and run only those the
+//! row has. A layer's row is brought up to date once the last move of its experts is done that is due
+//! before the layer runs, and the layer waits for it. What arrives for a later run gets into the row
+//! once the layer ran; an expert that left has to be out of it before the layer runs.
+//!
 //! Every copy started runs to its end, and an event, an item's start or end, happens once every step due
 //! by it is done: a layer waits for its copies. The steps an event had to wait for are counted.
 
@@ -36,7 +41,7 @@ use crate::machine::{Capacity, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
 use crate::plan::{Edge, Entry, Event, Item, Moment, Plan, PlanError, Target};
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Places, PoolId, Rank, Slot, Step,
+    Bytes, Cycle, Cycles, ExpertId, Experts, LaneId, Layer, Places, PoolId, Rank, Slot, Step,
 };
 use serde::{Deserialize, Serialize};
 use std::mem;
@@ -50,6 +55,7 @@ pub struct Executor {
     /// The bytes of an expert of each layer.
     bytes: Vec<Bytes>,
     state: State,
+    rows: Rows,
     cursors: Vec<Cursor>,
     place: Place,
     /// The latest event that happened, if any.
@@ -77,6 +83,14 @@ pub struct Computing {
     pub item: Item,
 }
 
+/// A layer's row for a pool, as it is to be for the layer's run in a cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Updating {
+    pub cycle: Cycle,
+    pub layer: Layer,
+    pub pool: PoolId,
+}
+
 /// What the executor is told.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input {
@@ -86,6 +100,8 @@ pub enum Input {
     Computed(Computing),
     /// A copy the executor started is done.
     Copied(Instance),
+    /// A row the executor had brought up to date is so.
+    Updated(Updating),
 }
 
 /// One step of one entry in one cycle.
@@ -105,6 +121,8 @@ pub enum Output {
     Copy(Copying),
     /// The expert is dropped from the pool: free its space now.
     Drop(Dropping),
+    /// Bring this row up to date with what its pool holds now, and tell the executor once it is.
+    Update(Updating),
     /// What a step waits for changed; `None` once it waits no more.
     Wait(Waiting),
     /// A step was not done when an event was due, which waits for it.
@@ -171,6 +189,8 @@ pub struct Counts {
     /// Steps whose target already held.
     pub done_at_once: u64,
     pub would_expire: u64,
+    /// Rows brought up to date.
+    pub rows: u64,
     /// Picked experts run.
     pub runs: u64,
     /// Picked experts that lay in two or more pools besides the disk.
@@ -196,6 +216,8 @@ pub enum ExecutorError {
     NotComputing(Computing),
     #[error("no copy of {0:?} is running")]
     UnknownCopy(Instance),
+    #[error("{0:?} is not being brought up to date")]
+    UnknownRow(Updating),
     #[error("{0} lies nowhere a device can run it from")]
     NowhereToRun(ExpertId),
 }
@@ -228,6 +250,102 @@ impl Holdings {
     /// Makes `pool` hold `expert`, or not.
     pub fn set(&mut self, pool: PoolId, expert: ExpertId, held: bool) {
         self.held[usize::from(pool.0)][expert.flat(self.experts)] = held;
+    }
+
+    /// Makes `pool` hold those experts of `layer` that it holds in `other`.
+    fn copy_layer(&mut self, pool: PoolId, layer: Layer, other: &Self) {
+        let first = ExpertId::new(layer.0, 0).flat(self.experts);
+        let its = first..first + self.experts.0 as usize;
+        let pool = usize::from(pool.0);
+        self.held[pool][its.clone()].copy_from_slice(&other.held[pool][its]);
+    }
+}
+
+/// The rows by which devices pick.
+#[derive(Clone, Debug)]
+struct Rows {
+    /// What each row has, by pool, as of its latest update.
+    listed: Holdings,
+    /// The rows of each pool that has some, by layer; none for other pools.
+    rows: Vec<Vec<Row>>,
+    /// The ranks of each layer's experts, by layer.
+    ranks: Vec<Vec<Rank>>,
+}
+
+/// How a layer's row for a pool stands.
+#[derive(Clone, Copy, Debug, Default)]
+struct Row {
+    /// Whether it has to change before the layer runs, whatever is due.
+    wanted: bool,
+    /// When the first is due of the experts that arrived and that it lacks.
+    due: Option<Event>,
+    updating: bool,
+}
+
+impl Row {
+    /// Whether it has to change before the layer's `run`.
+    fn wanted(self, run: Event) -> bool {
+        self.wanted || self.due.is_some_and(|due| due <= run)
+    }
+}
+
+impl Rows {
+    /// Those for `plan` on `machine`, which have what `held` holds.
+    fn new(machine: &Machine, model: &Model, plan: &Plan, held: &Holdings) -> Self {
+        let layers = model.layers.0 as usize;
+        let rows = machine.pool_ids().map(|(id, _)| {
+            let rows = machine.row(id).map(|_| vec![Row::default(); layers]);
+            rows.unwrap_or_default()
+        });
+        let mut ranks = vec![Vec::new(); layers];
+        for (rank, entry) in plan.ranked() {
+            ranks[entry.expert.layer.0 as usize].push(rank);
+        }
+        Self {
+            listed: held.clone(),
+            rows: rows.collect(),
+            ranks,
+        }
+    }
+
+    fn of(&mut self, pool: PoolId, layer: Layer) -> Option<&mut Row> {
+        self.rows[usize::from(pool.0)].get_mut(layer.0 as usize)
+    }
+
+    /// Takes in that `pool` holds `expert`, as the plan has it `due`.
+    fn arrived(&mut self, pool: PoolId, expert: ExpertId, due: Event) {
+        if self.listed.holds(pool, expert) {
+            return;
+        }
+        if let Some(row) = self.of(pool, expert.layer) {
+            row.due = Some(row.due.map_or(due, |other| other.min(due)));
+        }
+    }
+
+    /// Takes in that `expert` left `pool`.
+    fn left(&mut self, pool: PoolId, expert: ExpertId) {
+        let listed = self.listed.holds(pool, expert);
+        if let Some(row) = self.of(pool, expert.layer) {
+            row.wanted |= listed;
+        }
+    }
+
+    /// Takes in that `layer` ran: its next run is to have all that arrived since the row changed.
+    fn ran(&mut self, layer: Layer) {
+        for rows in &mut self.rows {
+            if let Some(row) = rows.get_mut(layer.0 as usize) {
+                row.wanted |= row.due.take().is_some();
+            }
+        }
+    }
+
+    /// Whether `layer` can go on to `run` by its rows.
+    fn ready(&self, layer: Layer, run: Event) -> bool {
+        let mut rows = self
+            .rows
+            .iter()
+            .filter_map(|rows| rows.get(layer.0 as usize));
+        rows.all(|row| !row.updating && !row.wanted(run))
     }
 }
 
@@ -328,6 +446,7 @@ impl Executor {
         let slots = |lane: &crate::machine::Lane| vec![false; lane.slots.0 as usize];
         let busy = machine.lanes.iter().map(slots).collect();
         let pools = machine.pools.len();
+        let rows = Rows::new(&machine, model, &plan, &held);
         let state = State {
             held,
             used,
@@ -343,6 +462,7 @@ impl Executor {
             machine,
             bytes: model.expert_bytes.clone(),
             state,
+            rows,
             cursors,
             place: Place::default(),
             seen: None,
@@ -373,14 +493,71 @@ impl Executor {
                 self.leave(out);
                 self.walk(out);
             }
+            Input::Updated(updated) => {
+                let row = self.rows.of(updated.pool, updated.layer);
+                let row = row.filter(|row| row.updating);
+                row.ok_or(ExecutorError::UnknownRow(updated))?.updating = false;
+            }
         }
+        self.update(out);
         while let Some(event) = self.due
             && self.missing().is_none()
+            && self.by_rows(event)
         {
             self.due = None;
             self.happen(event, out);
+            self.update(out);
         }
         Ok(())
+    }
+
+    /// Whether the rows are ready for `event`.
+    fn by_rows(&self, event: Event) -> bool {
+        match event.moment {
+            Moment {
+                item: Item::Layer(layer),
+                edge: Edge::Start,
+            } => self.rows.ready(layer, event),
+            _ => true,
+        }
+    }
+
+    /// The start of the next run of `layer`, of the one under way until it ends.
+    fn next_run(&self, layer: Layer) -> Event {
+        let ended = self.seen.is_some_and(|seen| {
+            seen.cycle == self.place.cycle && seen.moment >= Moment::end(layer)
+        });
+        Event {
+            cycle: self.place.cycle + Cycles(u32::from(ended)),
+            moment: Moment::start(layer),
+        }
+    }
+
+    /// Has each row brought up to date that has to change before its layer runs, once no move of the
+    /// layer's experts is due before that any more.
+    fn update(&mut self, out: &mut Vec<Output>) {
+        let layers = self.bytes.len() as u32;
+        for (pool, _) in self.machine.pool_ids() {
+            for layer in (0..layers).map(Layer) {
+                let run = self.next_run(layer);
+                let running = self.seen == Some(run);
+                let row = self.rows.of(pool, layer).copied();
+                let wanted = row.is_some_and(|row| !row.updating && row.wanted(run));
+                if !wanted || running || !self.moved(layer, run) {
+                    continue;
+                }
+                if let Some(row) = self.rows.of(pool, layer) {
+                    *row = Row {
+                        updating: true,
+                        ..Row::default()
+                    };
+                }
+                self.rows.listed.copy_layer(pool, layer, &self.state.held);
+                self.counts.rows += 1;
+                let cycle = run.cycle;
+                out.push(Output::Update(Updating { cycle, layer, pool }));
+            }
+        }
     }
 
     /// The item being computed, if any.
@@ -411,6 +588,13 @@ impl Executor {
             self.place.computing = true;
             out.extend(self.computing().map(Output::Compute));
         }
+        if let Moment {
+            item: Item::Layer(layer),
+            edge: Edge::End,
+        } = event.moment
+        {
+            self.rows.ran(layer);
+        }
         self.leave(out);
         self.walk(out);
         if event.moment.edge == Edge::End {
@@ -432,20 +616,30 @@ impl Executor {
         self.undone(self.due?).next()
     }
 
+    /// Whether no move of the experts of `layer` is due by `run` any more.
+    fn moved(&self, layer: Layer, run: Event) -> bool {
+        let mut ranks = self.rows.ranks[layer.0 as usize].iter();
+        ranks.all(|rank| self.undone_of(*rank, run).next().is_none())
+    }
+
     /// The steps due by `event` that are not done, in plan order.
     fn undone(&self, event: Event) -> impl Iterator<Item = Expired> {
-        let entries = self.plan.ranked().zip(&self.cursors);
-        let steps = entries.flat_map(move |((rank, entry), cursor)| {
-            let cycles = (cursor.cycle.0..=event.cycle.0).map(Cycle);
-            cycles.flat_map(move |cycle| {
-                let ahead = cycle > cursor.cycle;
-                let done = if ahead { 0 } else { cursor.step.0 as usize };
-                let steps = (0u32..).map(Step).zip(&entry.steps).skip(done);
-                steps.map(move |(step, action)| Expired {
-                    instance: Instance { rank, cycle, step },
-                    expert: entry.expert,
-                    expiry: Event::expiry(cycle, action.expiry),
-                })
+        let ranks = self.plan.ranked().map(|(rank, _)| rank);
+        ranks.flat_map(move |rank| self.undone_of(rank, event))
+    }
+
+    /// The steps of the entry of `rank` due by `event` that are not done.
+    fn undone_of(&self, rank: Rank, event: Event) -> impl Iterator<Item = Expired> {
+        let (entry, cursor) = (self.plan.entry(rank), &self.cursors[rank.0 as usize]);
+        let cycles = (cursor.cycle.0..=event.cycle.0).map(Cycle);
+        let steps = cycles.flat_map(move |cycle| {
+            let ahead = cycle > cursor.cycle;
+            let done = if ahead { 0 } else { cursor.step.0 as usize };
+            let steps = (0u32..).map(Step).zip(&entry.steps).skip(done);
+            steps.map(move |(step, action)| Expired {
+                instance: Instance { rank, cycle, step },
+                expert: entry.expert,
+                expiry: Event::expiry(cycle, action.expiry),
             })
         });
         steps.filter(move |step| step.expiry <= event)
@@ -461,7 +655,9 @@ impl Executor {
         if places.0 >= 2 {
             self.counts.two_places += 1;
         }
-        let holds = |pool| self.state.held.holds(pool, expert);
+        let by_row = |pool| self.machine.row(pool).is_some();
+        let listed = |pool| !by_row(pool) || self.rows.listed.holds(pool, expert);
+        let holds = |pool| self.state.held.holds(pool, expert) && listed(pool);
         let run = self
             .machine
             .fastest(self.bytes[expert.layer.0 as usize], holds);
@@ -517,6 +713,9 @@ impl Executor {
         if let Some(way) = cursor.on_the_way.take() {
             self.state.leaving.push((instance, entry.expert, way));
         }
+        let expiry = entry.steps[instance.step.0 as usize].expiry;
+        let due = Event::expiry(instance.cycle, expiry);
+        self.rows.arrived(pool, entry.expert, due);
         next(instance, entry, cursor, out);
         Ok(())
     }
@@ -535,6 +734,7 @@ impl Executor {
             }
             let bytes = self.bytes[expert.layer.0 as usize];
             self.state.held.set(pool, expert, false);
+            self.rows.left(pool, expert);
             self.state.used[usize::from(pool.0)] -= bytes;
             self.counts.drops += 1;
             out.push(Output::Drop(Dropping {
@@ -559,6 +759,7 @@ impl Executor {
                 bytes: &self.bytes,
                 seen,
                 state: &mut self.state,
+                rows: &mut self.rows,
                 counts: &mut self.counts,
                 out,
             };
@@ -580,6 +781,7 @@ struct Walk<'a> {
     bytes: &'a [Bytes],
     seen: Event,
     state: &'a mut State,
+    rows: &'a mut Rows,
     counts: &'a mut Counts,
     out: &'a mut Vec<Output>,
 }
@@ -615,6 +817,8 @@ impl Walk<'_> {
                         // A copy that a plan asks for stays, though it was only on the way before.
                         let stays = |&(_, other, at): &(_, _, _)| (other, at) != (expert, pool);
                         self.state.leaving.retain(stays);
+                        let due = Event::expiry(cursor.cycle, action.expiry);
+                        self.rows.arrived(pool, expert, due);
                         self.counts.done_at_once += 1;
                         next(instance, entry, cursor, self.out);
                         continue;
@@ -681,6 +885,7 @@ impl Walk<'_> {
                     }
                     let at = usize::from(pool.0);
                     self.state.held.set(pool, expert, false);
+                    self.rows.left(pool, expert);
                     self.state.used[at] -= bytes;
                     again |= self.state.blocked[at];
                     self.counts.drops += 1;

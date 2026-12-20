@@ -40,6 +40,7 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
         pool,
         rates: Rates::flat(Rate(Bytes::mib(1).0 as f64 / Seconds::ms(ms).0)),
         times: 1,
+        row: (pool != HOST).then_some(Seconds::ms(0.1)),
     };
     Machine {
         name: "test".to_owned(),
@@ -213,11 +214,25 @@ fn reach(executor: &mut Executor, cycle: u32, moment: Moment) -> Vec<Output> {
     }
 }
 
-/// Tells `executor` that every copy in `out` is done, and returns what that brought.
+/// The rows that `out` has brought up to date: their cycles, layers and pools.
+fn updates(out: &[Output]) -> Vec<(u32, u32, PoolId)> {
+    let update = |output: &Output| match output {
+        Output::Update(row) => Some((row.cycle.0, row.layer.0, row.pool)),
+        _ => None,
+    };
+    out.iter().filter_map(update).collect()
+}
+
+/// Tells `executor` that every copy and row in `out` is done, and returns what that brought.
 fn finish(executor: &mut Executor, out: &[Output]) -> Vec<Output> {
     let mut brought = Vec::new();
-    for copy in copies(out) {
-        brought.extend(feed(executor, Input::Copied(copy.instance)));
+    for output in out {
+        let done = match output {
+            Output::Copy(copy) => Input::Copied(copy.instance),
+            Output::Update(row) => Input::Updated(*row),
+            _ => continue,
+        };
+        brought.extend(feed(executor, done));
     }
     brought
 }
@@ -383,7 +398,7 @@ fn cycle(executor: &mut Executor) -> Vec<Output> {
     let mut all = Vec::new();
     loop {
         let mut out = go_on(executor);
-        while !copies(&out).is_empty() {
+        while !(copies(&out).is_empty() && updates(&out).is_empty()) {
             let brought = finish(executor, &out);
             all.append(&mut out);
             out = brought;
@@ -527,6 +542,125 @@ fn the_items_go_round_with_the_tokens() {
         }
         assert_eq!(out, []);
     }
+}
+
+/// An action that copies an expert of `layer` from the host to the card after `gate`, due by the layer's
+/// start.
+fn raised(layer: u32, gate: Moment) -> Action {
+    Action {
+        expiry: Expiry::within(start(layer)),
+        ..held(CARD, UP, gate)
+    }
+}
+
+/// The entry of the expert `index` of `layer`.
+fn of(layer: u32, index: u32, steps: Vec<Action>) -> Entry {
+    Entry {
+        expert: ExpertId::new(layer, index),
+        steps,
+    }
+}
+
+/// An executor of `entries` whose host holds every expert named.
+fn hosted(entries: Vec<Entry>, card: u64) -> Executor {
+    let (model, machine) = (model(), machine(32, card, 1));
+    let mut held = Holdings::cold(&machine, &model);
+    for entry in &entries {
+        held.set(HOST, entry.expert, true);
+    }
+    let plan = Plan::new(model.layers, entries);
+    Executor::new(machine, &model, plan, held).unwrap()
+}
+
+/// A layer's row is brought up to date once, when the last of the moves due before the layer runs is
+/// done, however many there are, and the layer waits for it.
+#[test]
+fn a_row_is_brought_up_to_date_after_the_layers_last_move() {
+    let moves = [(0, start(0)), (1, start(0)), (2, end(0)), (3, start(1))];
+    let entries = moves.map(|(index, gate)| of(2, index, vec![raised(2, gate)]));
+    let mut executor = hosted(entries.to_vec(), 8);
+    // The lane takes one copy after another.
+    let mut out = reach(&mut executor, 0, start(0));
+    let mut running = copies(&out);
+    out = reach(&mut executor, 0, start(2));
+    assert_eq!((started(&out), updates(&out)), (None, vec![]));
+    for left in (0..4).rev() {
+        out = feed(&mut executor, Input::Copied(running[0].instance));
+        assert_eq!(updates(&out).len(), usize::from(left == 0));
+        assert_eq!(started(&out), None);
+        running = copies(&out);
+    }
+    assert_eq!(updates(&out), [(0, 2, CARD)]);
+    out = finish(&mut executor, &out);
+    assert_eq!(started(&out), Some(Item::Layer(Layer(2))));
+    let on_card = |index| {
+        executor
+            .clone()
+            .run(ExpertId::new(2, index))
+            .unwrap()
+            .0
+            .from
+            == CARD
+    };
+    assert!((0..4).all(on_card));
+}
+
+/// An expert that arrives for a later run neither holds its layer up nor runs on the card before the
+/// row has it, which is once the layer ran.
+#[test]
+fn an_expert_runs_on_the_card_once_the_row_has_it() {
+    let copy = Action {
+        expiry: Expiry::next(start(2)),
+        ..held(CARD, UP, start(0))
+    };
+    let expert = ExpertId::new(2, 0);
+    let mut executor = hosted(vec![of(2, 0, vec![copy])], 8);
+    let out = reach(&mut executor, 0, start(0));
+    let out = finish(&mut executor, &out);
+    assert!(executor.holds(CARD, expert) && updates(&out).is_empty());
+    let out = reach(&mut executor, 0, start(2));
+    assert_eq!(started(&out), Some(Item::Layer(Layer(2))));
+    assert_eq!(executor.run(expert).unwrap().0.from, HOST);
+    let out = reach(&mut executor, 0, end(2));
+    assert_eq!(updates(&out), [(1, 2, CARD)]);
+    finish(&mut executor, &out);
+    assert_eq!(executor.run(expert).unwrap().0.from, CARD);
+}
+
+/// Experts that take turns on the card change the row once a cycle, though one leaves and one comes; a
+/// cycle in which none moves changes none.
+#[test]
+fn a_row_is_brought_up_to_date_once_a_cycle_at_most() {
+    let turns = |index| of(2, index, vec![raised(2, start(1)), dropped(CARD, end(2))]);
+    let stays = of(1, 0, vec![raised(1, start(0))]);
+    let mut executor = hosted(vec![turns(0), turns(1), stays], 8);
+    assert_eq!(updates(&cycle(&mut executor)), [(0, 1, CARD), (0, 2, CARD)]);
+    for later in 1..4 {
+        assert_eq!(updates(&cycle(&mut executor)), [(later, 2, CARD)]);
+    }
+}
+
+/// A row that still names an expert that left is brought up to date before its layer runs, though no
+/// move is due by then.
+#[test]
+fn no_layer_runs_on_a_row_that_names_an_expert_that_left() {
+    let drop = Action {
+        expiry: Expiry::next(end(2)),
+        ..dropped(CARD, end(0))
+    };
+    let mut executor = hosted(vec![of(2, 0, vec![raised(2, start(0)), drop])], 8);
+    cycle(&mut executor);
+    assert!(!executor.holds(CARD, ExpertId::new(2, 0)));
+    // The expert comes again in each cycle, and leaves before its layer runs.
+    let mut out = cycle(&mut executor);
+    out.retain(|output| matches!(output, Output::Update(_) | Output::Compute(_)));
+    let layer = |output: &Output| matches!(output, Output::Compute(now) if now.item == Item::Layer(Layer(2)));
+    let runs = out.iter().position(layer).unwrap();
+    let row = out
+        .iter()
+        .rposition(|output| matches!(output, Output::Update(_)));
+    assert!(row.is_none_or(|row| row < runs), "{out:?}");
+    assert_ne!(executor.run(ExpertId::new(2, 0)).unwrap().0.from, CARD);
 }
 
 /// What the end of the last item lets go ahead does not wait for the next token.

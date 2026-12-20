@@ -1,7 +1,7 @@
 //! What a run did, in the form the page reads: the simulator writes it now, and the engine is to
 //! record the same later.
 
-use crate::executor::{Counts, Instance, Wait};
+use crate::executor::{Counts, Instance, Updating, Wait};
 use crate::machine::Machine;
 use crate::model::Model;
 use crate::plan::{Event, Item, Plan};
@@ -13,7 +13,7 @@ use crate::units::{
 use serde::{Deserialize, Serialize};
 
 /// The version of the format, raised when a change would confuse an older page.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 /// Everything one run did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +31,8 @@ pub struct Trace {
     pub items: Vec<ItemSpan>,
     pub copies: Vec<CopySpan>,
     pub drops: Vec<DropMark>,
+    /// The rows brought up to date.
+    pub updates: Vec<UpdateSpan>,
     /// Waits for a source, space or a lane. Waits for gates are only tallied in the summary, as
     /// nearly every step waits for its gate.
     pub waits: Vec<WaitSpan>,
@@ -83,6 +85,14 @@ pub struct DropMark {
     pub expert: ExpertId,
     pub pool: PoolId,
     pub at: Time,
+}
+
+/// A row brought up to date, from start to end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSpan {
+    pub row: Updating,
+    pub start: Time,
+    pub end: Time,
 }
 
 /// A wait of one step, for one thing.
@@ -165,8 +175,10 @@ pub struct Summary {
     pub steady_per_token: Seconds,
     /// What a token of that half spent its time on.
     pub parts: Parts,
-    /// How many items waited for steps due by their start, and how long.
+    /// How many items waited for steps due by their start or for a row, and how long.
     pub waited: Tally,
+    /// How many rows were brought up to date, and what that took.
+    pub rows: Tally,
     /// What the executor counted; `two_places` is the open measurement of how often a picked
     /// expert lay in two places.
     pub counts: Counts,
@@ -186,7 +198,7 @@ pub struct Parts {
     pub layers: Seconds,
     pub head: Seconds,
     pub sampling: Seconds,
-    /// The items' waits for steps due by their start.
+    /// The items' waits for steps due by their start and for rows.
     pub waited: Seconds,
 }
 

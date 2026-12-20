@@ -50,8 +50,11 @@ struct Simulate {
     #[arg(long)]
     setup: Option<PathBuf>,
     /// The URL of a running yas, to run the machine and the model as it tells of them now.
-    #[arg(long, conflicts_with = "setup")]
+    #[arg(long, conflicts_with = "setup", requires = "row_us")]
     yas: Option<String>,
+    /// What bringing a layer's row of a card up to date takes on the machine of `--yas`, in microseconds.
+    #[arg(long)]
+    row_us: Option<f64>,
     /// A file of picks that `tools/trace/picks.bt` recorded from the model of `--setup` or `--yas`, to
     /// play back instead of drawing them.
     #[arg(long)]
@@ -144,7 +147,7 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     };
     let setups = match (&args.setup, &args.yas) {
         (Some(path), _) => vec![serde_json::from_str(&read(path)?)?],
-        (None, Some(url)) => vec![told(url)?],
+        (None, Some(url)) => vec![told(url, Seconds(args.row_us.unwrap_or_default() * 1e-6))?],
         (None, None) => {
             let model = example::model(skew, args.seed);
             let machine = |example: &Example| match example {
@@ -197,8 +200,8 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     Ok(())
 }
 
-/// The setup that the yas at `url` tells of now.
-fn told(url: &str) -> Result<Setup, ViewError> {
+/// The setup that the yas at `url` tells of now, whose cards' rows take `row` to bring up to date.
+fn told(url: &str, row: Seconds) -> Result<Setup, ViewError> {
     let get = |path: &str| {
         let url = format!("{}{path}", url.trim_end_matches('/'));
         let body = ureq::get(&url).call();
@@ -216,7 +219,7 @@ fn told(url: &str) -> Result<Setup, ViewError> {
     let Live {
         setup,
         oldest: (name, age),
-    } = live::setup(&stats, &experts)?;
+    } = live::setup(&stats, &experts, row)?;
     println!("the oldest value is of {name}, timed {:.0} s ago", age.0);
     Ok(setup)
 }
@@ -227,7 +230,7 @@ fn report(name: &str, trace: &Trace) {
     let (counts, parts) = (summary.counts, summary.parts);
     println!(
         "{name}: {} entries; {:.2} ms a token ({:.2} ms steady: begin {:.2}, layers {:.2}, head {:.2}, \
-         sampling {:.2}, waits {:.2}); {} copies; items waited {} times, {:.2} ms in all, for {} late \
+         sampling {:.2}, waits {:.2}); {} copies; {} rows brought up to date; items waited {} times, {:.2} ms in all, for {} late \
          steps; {} of {} picks lay in two places, {} were read from the disk; {} broken limits",
         trace.plan.entries.len(),
         summary.per_token.0 * 1e3,
@@ -238,6 +241,7 @@ fn report(name: &str, trace: &Trace) {
         parts.sampling.0 * 1e3,
         parts.waited.0 * 1e3,
         counts.copies,
+        summary.rows.count,
         summary.waited.count,
         summary.waited.seconds.0 * 1e3,
         counts.would_expire,

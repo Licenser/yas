@@ -4,6 +4,8 @@ use crate::sim::{Workload, simulate};
 use crate::units::{Bytes, LaneId, Seconds, Slots, Tokens};
 use serde_json::{Value, json};
 
+const ROW: Seconds = Seconds(5e-5);
+
 /// What a yas with a card tells of a model of two layers of four experts, of which a token picks two.
 fn stats() -> Value {
     let speed = |by: &str, from: u64, gb: f64, age: f64| json!({by: from, "bytes_per_second": gb * 1e9, "age_seconds": age});
@@ -55,7 +57,7 @@ fn experts() -> Value {
 }
 
 fn made(stats: &Value, experts: &Value) -> Result<super::Live, LiveError> {
-    setup(&stats.to_string(), &experts.to_string())
+    setup(&stats.to_string(), &experts.to_string(), ROW)
 }
 
 /// The machine has the rooms, speeds and times told, and the model the sizes and picks, so that it runs.
@@ -71,6 +73,10 @@ fn a_setup_is_what_yas_told() {
     assert_eq!(machine.layer_fixed, [Seconds::ms(0.25), Seconds::ms(0.35)]);
     let around = [machine.begin, machine.head, machine.sampling];
     assert_eq!(around, [0.5, 1.0, 0.05].map(Seconds::ms));
+    assert_eq!(
+        [0, 1].map(|device: usize| machine.devices[device].row),
+        [None, Some(ROW)]
+    );
     let rate = |lane: usize, copies| machine.lanes[lane].rates.at(copies).0 / 1e9;
     let rates = [rate(0, 1), rate(0, 2), rate(0, 8), rate(1, 1), rate(2, 1)];
     assert_eq!(rates, [1.5, 1.5, 3.0, 20.0, 18.0]);

@@ -384,6 +384,7 @@ function tiles() {
     ["Items waited", fmtT(s.waited.seconds), `${fmtN(s.waited.count)} in the whole run`, s.waited.count > 0],
     ["Would expire", fmtN(c.would_expire), "late steps an item waited for", c.would_expire > 0],
     ["Lay in two places", fmtN(c.two_places), `${pct(c.two_places, c.runs)} of ${fmtN(c.runs)} picks`],
+    ["Rows", fmtN(s.rows.count), `brought up to date in ${fmtT(s.rows.seconds)}`],
     ["Copies", fmtN(c.copies), `${fmtB(copied)} moved; ${fmtN(c.drops)} drops`],
     ["Done at once", fmtN(c.done_at_once), "steps whose target held"],
     ["Waits for space", fmtN(w.space.count), fmtT(w.space.seconds) + " in all"],
@@ -438,6 +439,7 @@ function layoutRows() {
   add({ kind: "axis", h: 20, label: "" });
   add({ kind: "tokens", h: 16, label: "tokens" });
   add({ kind: "items", h: 18, label: "items (wait | fixed | experts)" });
+  m.devices.forEach((d) => { if (d.row != null) add({ kind: "rows", pool: d.pool, h: 10, label: `${d.name} rows` }); });
   m.devices.forEach((d, i) => add({ kind: "device", device: i, h: 14, label: `${d.name} runs` }));
   add({ kind: "gap", h: 8, label: "" });
   m.lanes.forEach((l, i) => {
@@ -523,6 +525,11 @@ function timeline() {
         body += `<rect data-k="item" data-i="${i}" class="fixed" x="${a}" y="${y}" width="${Math.max(0.5, b - a)}" height="${h}"/>`;
         if (isLayer(l.item)) body += `<rect data-k="item" data-i="${i}" class="experts" x="${b}" y="${y}" width="${Math.max(0.5, c - b)}" height="${h}"/>`;
         if (c - a > 18) body += `<text class="ink" x="${(a + c) / 2}" y="${y + h - 5}" text-anchor="middle">${isLayer(l.item) ? l.item.layer : l.item[0]}</text>`;
+      });
+    } else if (r.kind === "rows") {
+      T.updates.forEach((u, i) => {
+        if (u.row.pool !== r.pool || !vis(u.start, u.end)) return;
+        body += `<rect data-k="update" data-i="${i}" class="pc${D.slot[r.pool]}" x="${cx(u.start)}" y="${y}" width="${Math.max(1, cx(u.end) - cx(u.start))}" height="${h}"/>`;
       });
     } else if (r.kind === "device") {
       const cls = `pc${D.slot[m.devices[r.device].pool]}`;
@@ -662,6 +669,11 @@ function timelineHover(ev, svg, W, PW) {
       const parts = isLayer(l.item) ? [`fixed part ${fmtT(l.routed - l.start)}, experts ${fmtT(l.end - l.routed)}`] : [];
       return showTip(ev, `${itemTitle(l.item)} of token ${l.cycle}: ${fmtT(l.end - l.start)}`, [
         ...parts, `${fmtAt(l.start)} to ${fmtAt(l.end)}`]);
+    }
+    if (k === "update") {
+      const u = T.updates[i];
+      return showTip(ev, `row of layer ${u.row.layer} for ${m.pools[u.row.pool].name} brought up to date`, [
+        `for its run in token ${u.row.cycle}, ${fmtT(u.end - u.start)}`, `${fmtAt(u.start)} to ${fmtAt(u.end)}`]);
     }
     if (k === "token") {
       const tk = T.tokens[i];
@@ -939,9 +951,9 @@ function machineTables() {
   m.lanes.forEach((l, i) => {
     s += `<tr><td>${esc(l.name)}</td><td>${esc(m.pools[l.from].name)} → ${esc(m.pools[l.to].name)}</td><td class="num">${esc(fmtRates(l.rates, (n) => `${n} at once`))}</td><td class="num">${l.over == null ? l.slots : esc(`of ${m.lanes[l.over].name}`)}</td><td class="num">${esc(fmtB((T.summary.copied || [])[i] || 0))}</td></tr>`;
   });
-  s += '</tbody></table><br><table><thead><tr><th>Device</th><th>Runs from</th><th class="num">Experts of a layer</th></tr></thead><tbody>';
+  s += '</tbody></table><br><table><thead><tr><th>Device</th><th>Runs from</th><th class="num">Experts of a layer</th><th class="num">A row</th></tr></thead><tbody>';
   m.devices.forEach((d) => {
-    s += `<tr><td>${esc(d.name)}</td><td>${esc(m.pools[d.pool].name)}</td><td class="num">${esc(fmtRates(d.rates, fmtB))}${d.times > 1 ? `, over each ${d.times} times` : ""}</td></tr>`;
+    s += `<tr><td>${esc(d.name)}</td><td>${esc(m.pools[d.pool].name)}</td><td class="num">${esc(fmtRates(d.rates, fmtB))}${d.times > 1 ? `, over each ${d.times} times` : ""}</td><td class="num">${d.row == null ? "–" : fmtT(d.row)}</td></tr>`;
   });
   s += "</tbody></table>";
   $("machine").innerHTML = s;
@@ -982,7 +994,7 @@ function brokenTable() {
 // ---- loading -------------------------------------------------------------------------------
 
 function show(trace) {
-  for (const key of ["machine", "model", "plan", "tokens", "items", "copies", "drops", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
+  for (const key of ["machine", "model", "plan", "tokens", "items", "copies", "drops", "updates", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
     if (!(key in trace)) throw new Error(`the trace has no "${key}"`);
   }
   T = trace;

@@ -22,6 +22,7 @@
 //!   disk for the layer runs apart.
 //! - A layer's fixed part takes the same time for each token, and the devices do not slow one another.
 //! - Copies and drops take effect at once at their end; drops take no time.
+//! - Bringing a row up to date takes the time its device tells, beside all else, other rows among it.
 //! - Jitter, where asked for, adds a random delay of up to its length to each copy after its bytes
 //!   are moved, which holds the lane's slot but not its rate. It is off by default.
 //! - The run starts cold: the disk holds every expert and the other pools none.
@@ -31,7 +32,7 @@
 mod tests;
 
 use crate::executor::{
-    Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Wait,
+    Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, Output, Updating, Wait,
 };
 use crate::machine::{Capacity, Machine, Run};
 use crate::model::Model;
@@ -39,7 +40,7 @@ use crate::plan::{Item, Plan};
 use crate::recording::Recording;
 use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, RunMark, Sample, Summary, Tally,
-    TokenSpan, Trace, WaitSpan, Waits,
+    TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
 };
 use crate::units::{
     Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rates, Seconds, Time, Tokens,
@@ -126,7 +127,7 @@ fn run(
 #[derive(Clone, Copy, Debug)]
 struct Due {
     at: Time,
-    /// What goes first among things due at once: copies, then the items.
+    /// What goes first among things due at once: copies and rows, then the items.
     class: u8,
     seq: u64,
     what: Happening,
@@ -164,12 +165,14 @@ enum Happening {
     Tick(LaneId, u64),
     /// A copy is done.
     Done(Instance),
+    /// A row is up to date.
+    Updated(Updating),
 }
 
 impl Happening {
     fn class(self) -> u8 {
         match self {
-            Self::Tick(..) | Self::Done(_) => 0,
+            Self::Tick(..) | Self::Done(_) | Self::Updated(_) => 0,
             Self::Route(..) | Self::End(_) => 1,
         }
     }
@@ -272,6 +275,7 @@ struct Sim<'a> {
     items: Vec<ItemSpan>,
     copies: Vec<CopySpan>,
     drops: Vec<DropMark>,
+    updates: Vec<UpdateSpan>,
     spans: Vec<WaitSpan>,
     expiries: Vec<ExpiryMark>,
     runs: Vec<RunMark>,
@@ -327,6 +331,7 @@ impl<'a> Sim<'a> {
             items: Vec::new(),
             copies: Vec::new(),
             drops: Vec::new(),
+            updates: Vec::new(),
             spans: Vec::new(),
             expiries: Vec::new(),
             runs: Vec::new(),
@@ -359,6 +364,7 @@ impl<'a> Sim<'a> {
                 Happening::End(computed) => self.end(computed)?,
                 Happening::Tick(lane, version) => self.tick(lane, version),
                 Happening::Done(instance) => self.done(instance)?,
+                Happening::Updated(row) => self.feed(Input::Updated(row))?,
             }
         }
         // Nothing runs any more, so what is still missing stays so.
@@ -633,6 +639,12 @@ impl<'a> Sim<'a> {
                     at: now,
                 });
             }
+            Output::Update(row) => {
+                let took = self.machine.row(row.pool).unwrap_or_default();
+                let (start, end) = (now, now + took);
+                self.updates.push(UpdateSpan { row, start, end });
+                self.push(end, Happening::Updated(row));
+            }
             Output::Wait(waiting) => {
                 let rank = waiting.instance.rank.0 as usize;
                 if let Some((wait, since, instance)) = self.waiting[rank].take() {
@@ -745,6 +757,10 @@ impl<'a> Sim<'a> {
             steady_per_token: mean(&self.tokens[self.tokens.len() / 2..]),
             parts: self.parts(),
             waited: self.waited,
+            rows: Tally {
+                count: self.updates.len() as u64,
+                seconds: Seconds(self.updates.iter().map(|row| (row.end - row.start).0).sum()),
+            },
             counts: self.executor.counts(),
             picks_read: self.picks_read,
             waits: self.waits,
@@ -762,6 +778,7 @@ impl<'a> Sim<'a> {
             items: self.items,
             copies: self.copies,
             drops: self.drops,
+            updates: self.updates,
             waits: self.spans,
             expiries: self.expiries,
             runs: self.runs,

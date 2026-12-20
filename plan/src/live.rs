@@ -193,9 +193,11 @@ fn sized(speeds: &[Sized]) -> impl Iterator<Item = (u64, Speed)> {
 /// The setup of what yas told: `stats` as `/api/stats` gives it and `experts` as
 /// `/api/experts?heat=steps` does.
 ///
+/// Bringing a card's row up to date takes `row`, which yas does not tell.
+///
 /// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
 /// to or from a card goes at the speed of copies of the model's mean expert.
-pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
+pub fn setup(stats: &str, experts: &str, row: Seconds) -> Result<Live, LiveError> {
     let Stats { lanes, sampling } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
     let picked: Picked = serde_json::from_str(experts)?;
@@ -229,6 +231,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
         pool: host,
         rates: ages.rates("experts run by the host in steps", sized(&told.host.steps))?,
         times: told.host.times_over,
+        row: None,
     }];
     let mean = model.expert_bytes.iter().map(|bytes| bytes.0).sum::<u64>();
     let mean = mean / model.expert_bytes.len() as u64;
@@ -260,6 +263,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
                 sized(&card.steps),
             )?,
             times: card.times_over,
+            row: Some(row),
         });
     }
     let layer_fixed = told.experts.iter().map(|layer| {

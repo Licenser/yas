@@ -70,6 +70,9 @@ pub struct Device {
     pub rates: Rates,
     /// How many times it goes over an expert's bytes to run it for one token.
     pub times: u32,
+    /// What bringing a layer's row up to date takes, its list of the experts in the pool, where the
+    /// device picks by one.
+    pub row: Option<Seconds>,
 }
 
 impl Device {
@@ -116,6 +119,12 @@ pub enum MachineError {
 }
 
 impl Machine {
+    /// What bringing a layer's row for `pool` up to date takes, where a device picks from there by one.
+    pub fn row(&self, pool: PoolId) -> Option<Seconds> {
+        let device = self.devices.iter().find(|device| device.pool == pool)?;
+        device.row
+    }
+
     /// What `item` takes, a layer besides its experts.
     pub fn fixed(&self, item: Item) -> Seconds {
         match item {

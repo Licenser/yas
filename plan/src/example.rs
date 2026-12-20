@@ -184,13 +184,14 @@ fn lane(name: &str, from: u16, to: u16, rate: Rate, slots: u32) -> Lane {
     }
 }
 
-/// A device that runs an expert of the example model in `expert`.
+/// A device that runs an expert of the example model in `expert`, and picks by rows where it is a card.
 fn device(name: &str, pool: u16, expert: Seconds) -> Device {
     Device {
         name: name.to_owned(),
         pool: PoolId(pool),
         rates: Rates::flat(Rate(EXPERT.0 as f64 / expert.0)),
         times: 1,
+        row: (name != "cpu").then_some(Seconds::ms(0.05)),
     }
 }
 

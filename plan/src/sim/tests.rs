@@ -46,6 +46,7 @@ fn machine(reads: u32) -> Machine {
         pool,
         rates: each_in(Seconds::ms(ms)),
         times: 1,
+        row: None,
     };
     Machine {
         name: "test".to_owned(),
@@ -490,6 +491,45 @@ fn the_occupancy_follows_copies_and_drops() {
     assert_eq!(used, vec![1, 2, 3]);
     assert!(close(host[1].at.0, 1e-3) && close(host[2].at.0, 2e-3));
     assert_eq!(trace.summary.copied[READ.0 as usize], Bytes(3 * MB.0));
+}
+
+/// A layer whose row changes waits until it has, and runs the expert that arrived on the card.
+#[test]
+fn a_layer_waits_until_its_row_has_its_experts() {
+    let mut machine = machine(1);
+    machine.devices[1].row = Some(Seconds::ms(5.0));
+    let recording = "answer 1\npass 1 1\n0 0 1\n1 0 1\npass 1 2\n0 0 1\n1 0 1\n";
+    let recording = Recording::parse(recording, &model(1, 1)).unwrap();
+    let expert = ExpertId::new(1, 0);
+    let action = Action {
+        target: Target::Brought {
+            pool: CARD,
+            by: READ,
+            lane: UP,
+        },
+        expiry: Expiry::within(Moment::start(Layer(1))),
+        ..held(CARD, UP)
+    };
+    let steps = vec![action];
+    let plan = plan(vec![Entry { expert, steps }]);
+    let trace = play(&machine, &model(1, 1), &plan, &workload(2, 1), &recording).unwrap();
+    let ran = layers(&trace);
+    let arrived = trace
+        .copies
+        .iter()
+        .map(|copy| copy.end.0)
+        .fold(0.0, f64::max);
+    let [row] = trace.updates[..] else {
+        panic!("{:?}", trace.updates);
+    };
+    assert!(close(row.start.0, arrived) && close(row.end.0, arrived + 5e-3));
+    assert_eq!(ran[1].start, row.end);
+    assert_eq!(
+        (trace.summary.rows.count, trace.summary.rows.seconds),
+        (1, row.end - row.start)
+    );
+    let of_it = trace.runs.iter().filter(|run| run.expert == expert);
+    assert!(of_it.map(|run| run.from).eq([CARD, CARD]));
 }
 
 /// The layers of the board's test case in the order they run, from the start of layer 2.

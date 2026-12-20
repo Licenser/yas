@@ -94,6 +94,7 @@ fn of_devices_as_quick_the_first_runs_it() {
         pool: CARD,
         rates: quick,
         times: 1,
+        row: None,
     });
     let run = machine.fastest(Bytes::mib(8), |pool| pool != DISK);
     assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));
