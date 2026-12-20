@@ -5,7 +5,6 @@ use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::unused::Unused;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, GpuError, own_of_each_architecture, several_of_each_architecture};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
@@ -15,7 +14,7 @@ use crate::pass::length::SLACK;
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::config::{ARCHITECTURE, Config};
 use crate::qwen4::draft::NextToken;
-use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, tiny};
+use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, apart, tiny};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
@@ -800,73 +799,20 @@ fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
     });
 }
 
-/// Whether the model multiplies with the matrix `name`, other than as a routed expert's.
-fn multiplied(name: &str) -> bool {
-    let others = [
-        "token_embd",
-        "_exps.",
-        "norm",
-        "conv1d",
-        "ffn_gate_inp_shexp",
-    ];
-    name.ends_with(".weight") && !others.iter().any(|other| name.contains(other))
-}
-
-/// Whether `name` is a projection of the attention layers.
-fn attends(name: &str) -> bool {
-    let parts = ["attn_q.", "attn_k.", "attn_v.", "attn_output."];
-    parts.iter().any(|part| name.contains(part))
-}
-
-/// A model, whether a LoRA changes the tensor of a name in it, and how far its logits may lie apart from
-/// those of the model with the LoRA merged in.
-type Adapted = (Gguf, fn(&str) -> bool, f32);
-
-/// The logits after each token of a text that the model in `gguf`, changed by `loras`, gives on `gpu`,
-/// and the tokens it drafts after them.
-fn answers(gpu: &Gpu, gguf: &Gguf, loras: Option<&Loras>) -> (Vec<f32>, Vec<TokenId>) {
-    let config = Config::from_metadata(gguf.metadata()).unwrap();
-    let places = Places::new([gpu], Settings::default()).unwrap();
-    let model = Model::load_among(gguf, loras, config, true, places).unwrap();
-    let (tokens, mut sequence) = (text(34), model.sequence());
-    let logits = read(&model, &mut sequence, &tokens, &[1, 8, 25]);
-    let (drafts, _) = (model.draft(&mut sequence, tokens[3], FEW - 1, WHOLE)).unwrap();
-    (logits, drafts.iter().map(|draft| draft.token).collect())
-}
-
-/// A model with a LoRA gives the logits and the drafts of the model with the LoRA merged into its
-/// matrices, in passes of any length, whichever matrices the LoRA changes and however they are stored.
+/// A LoRA that changes a tensor other than as a matrix to multiply with is refused by its name.
 #[test]
-fn a_model_with_a_lora_is_the_model_with_it_merged_in() {
-    let floats = tiny(FLOATS, VOCAB);
-    let cases: [Adapted; 3] = [
-        (apart(&floats, true), multiplied, HALVES),
-        (floats, multiplied, HALVES),
-        // The merged matrices are in f32, so only here do the two round their products apart.
-        (tiny(LEVELS, VOCAB), attends, STEPS),
-    ];
-    for (case, (gguf, takes, rounding)) in cases.iter().enumerate() {
-        let (lora, merged) = adapted(gguf, 1, takes);
+fn a_lora_the_model_cannot_take_on_is_refused_by_the_tensor() {
+    let gguf = tiny(LEVELS, VOCAB);
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let own = own_of_each_architecture().next().unwrap();
+    let gpu: &Gpu = &own;
+    for name in ["token_embd.weight", "blk.0.ffn_up_exps.weight"] {
+        let (lora, _) = adapted(&gguf, 1, |tensor| tensor == name);
         let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
-        for gpu in own_of_each_architecture() {
-            let what = format!("case {case} on {:?}", gpu.architecture());
-            let (want, drafts) = answers(&gpu, &merged, None);
-            let (got, drafted) = answers(&gpu, gguf, Some(&loras));
-            assert_close(&got, &want, *rounding, &what);
-            if *rounding == HALVES {
-                assert_eq!(drafted, drafts, "{what}");
-            }
-            let (plain, _) = answers(&gpu, gguf, None);
-            let most = |of: &[f32]| {
-                of.iter()
-                    .zip(&want)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0, f32::max)
-            };
-            assert!(
-                most(&plain) > 5.0 * most(&got),
-                "{what}: the LoRA changes the logits"
-            );
-        }
+        let places = Places::new([gpu], Settings::default()).unwrap();
+        let model = Model::load_among(&gguf, Some(&loras), config.clone(), false, places);
+        let error = model.map(drop).unwrap_err().to_string();
+        let fault = format!("changes {name}, which yas cannot change");
+        assert!(error.contains(&fault), "{error}, not {fault}");
     }
 }
