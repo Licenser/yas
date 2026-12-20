@@ -2,8 +2,9 @@
 //! cycle, and over it the few that move.
 
 use crate::machine::Machine;
-use crate::model::Model;
-use crate::units::{ExpertId, Experts, Layer, PoolId};
+use crate::model::{Model, Shape};
+use crate::plan::{Entry, Target};
+use crate::units::{ExpertId, Layer, PoolId};
 use std::ops::{Index, IndexMut};
 
 /// A set of pools.
@@ -38,7 +39,7 @@ impl Pools {
 /// Which pools hold which experts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Holdings {
-    experts: Experts,
+    shape: Shape,
     /// The pools that hold each expert, by `ExpertId::flat`.
     held: Vec<Pools>,
 }
@@ -50,7 +51,7 @@ impl Holdings {
         let disks = machine.pool_ids().map(|(id, _)| id);
         let disks = Pools::of(disks.filter(|id| machine.is_disk(*id)));
         Self {
-            experts: model.experts,
+            shape: model.shape(),
             held: vec![disks; model.count()],
         }
     }
@@ -62,19 +63,32 @@ impl Holdings {
 
     /// Makes `pool` hold `expert`, or not.
     pub fn set(&mut self, pool: PoolId, expert: ExpertId, held: bool) {
-        self.held[expert.flat(self.experts)].set(pool, held);
+        self.held[expert.flat(self.shape.experts)].set(pool, held);
     }
 
     /// Whether these are of `model`, and of `machine`'s pools alone.
     pub(super) fn fit(&self, machine: &Machine, model: &Model) -> bool {
         let pools = Pools::of(machine.pool_ids().map(|(id, _)| id));
-        self.experts == model.experts
-            && self.held.len() == model.count()
-            && self.held.iter().all(|held| held.and(pools) == *held)
+        self.shape == model.shape() && self.held.iter().all(|held| held.and(pools) == *held)
+    }
+
+    /// The shape of the model whose experts these tell of.
+    pub(super) fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// Whether the steps of `entry` leave its expert where they found it.
+    pub(super) fn comes_back(&self, entry: &Entry) -> bool {
+        let mut held = self.of(entry.expert);
+        for step in &entry.steps {
+            let dropped = matches!(step.target, Target::Dropped { .. });
+            held.set(step.target.pool(), !dropped);
+        }
+        held == self.of(entry.expert)
     }
 
     fn of(&self, expert: ExpertId) -> Pools {
-        self.held[expert.flat(self.experts)]
+        self.held[expert.flat(self.shape.experts)]
     }
 }
 
@@ -107,28 +121,33 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// All experts as in `base`, of which those of `once` move now and those of `planned` in every cycle;
-    /// the `rows` have what their pools hold.
-    pub(super) fn new(
-        base: Holdings,
-        once: impl Iterator<Item = ExpertId>,
-        planned: impl Iterator<Item = ExpertId>,
-        rows: Pools,
-    ) -> Self {
-        let each = |expert, planned| Moving {
-            expert,
-            planned,
-            held: base.of(expert),
-            listed: base.of(expert),
+    /// All experts as in `base`, none of which moves; the `rows` have what their pools hold.
+    pub(super) fn new(base: Holdings, rows: Pools) -> Self {
+        let moving = Vec::new();
+        Self { base, moving, rows }
+    }
+
+    /// Has the experts of `once` move now and those of `planned` in every cycle, and no others, from where
+    /// the base has them.
+    pub(super) fn track(&mut self, once: &[Entry], planned: &[Entry]) {
+        let each = |entry: &Entry, planned| {
+            let (expert, held) = (entry.expert, self.base.of(entry.expert));
+            // The row of one that moved before may still lack its latest move.
+            let listed = self.find(expert).map_or(held, |spot| self[spot].listed);
+            Moving {
+                expert,
+                planned,
+                held,
+                listed,
+            }
         };
-        let planned = planned.map(|expert| each(expert, true));
-        let mut moving: Vec<_> = planned
-            .chain(once.map(|expert| each(expert, false)))
-            .collect();
+        let planned = planned.iter().map(|entry| each(entry, true));
+        let once = once.iter().map(|entry| each(entry, false));
+        let mut moving: Vec<_> = planned.chain(once).collect();
         // The sort is stable, so that of two the planned one stays.
         moving.sort_by_key(|moving| moving.expert);
         moving.dedup_by_key(|moving| moving.expert);
-        Self { base, moving, rows }
+        self.moving = moving;
     }
 
     /// Where `expert` is among those that move.

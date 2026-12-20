@@ -40,8 +40,8 @@ use crate::model::Model;
 use crate::plan::{Item, Plan, Transition};
 use crate::recording::Recording;
 use crate::trace::{
-    Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, RunMark, Sample, Summary, Tally,
-    TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
+    Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, Planned, RunMark, Sample, Summary,
+    Tally, TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
 };
 use crate::units::{
     Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rank, Rates, Seconds, Time,
@@ -78,6 +78,10 @@ pub enum SimError {
     Layers { got: usize, want: usize },
 }
 
+/// Makes the next plan before a cycle, with its transition, from where the experts lie before every cycle
+/// of the plan so far; none where that goes on.
+pub type Planner<'p> = dyn FnMut(Cycle, &Holdings) -> Option<(Transition, Plan)> + 'p;
+
 /// The bytes left below which a copy counts as moved, against rounding.
 const MOVED: f64 = 1.0;
 
@@ -90,7 +94,9 @@ pub fn simulate(
     plan: &Plan,
     workload: &Workload,
 ) -> Result<Trace, SimError> {
-    run(machine, model, transition, plan, workload, None)
+    let first = (transition.clone(), plan.clone());
+    let mut goes_on = |_, _: &Holdings| None;
+    simulate_by(machine, model, first, &mut goes_on, workload, None)
 }
 
 /// As [`simulate`], but the tokens pick what those of `recording`, one of `model`, picked.
@@ -102,29 +108,40 @@ pub fn play(
     workload: &Workload,
     recording: &Recording,
 ) -> Result<Trace, SimError> {
-    let (got, want) = (recording.tokens(), workload.tokens);
-    if got < want {
-        return Err(SimError::Recorded { got, want });
-    }
-    run(machine, model, transition, plan, workload, Some(recording))
+    let first = (transition.clone(), plan.clone());
+    let mut goes_on = |_, _: &Holdings| None;
+    simulate_by(
+        machine,
+        model,
+        first,
+        &mut goes_on,
+        workload,
+        Some(recording),
+    )
 }
 
-fn run(
+/// As [`play`] with a recording and as [`simulate`] without, but `planner` may change the plan before
+/// every cycle after the `first`, as long as the change before is done. Planning takes no time here.
+pub fn simulate_by(
     machine: &Machine,
     model: &Model,
-    transition: &Transition,
-    plan: &Plan,
+    first: (Transition, Plan),
+    planner: &mut Planner<'_>,
     workload: &Workload,
     recording: Option<&Recording>,
 ) -> Result<Trace, SimError> {
+    let want = workload.tokens;
+    if let Some(got) = recording.map(Recording::tokens).filter(|got| *got < want) {
+        return Err(SimError::Recorded { got, want });
+    }
     let (got, want) = (machine.layer_fixed.len(), model.layers.0 as usize);
     if got != want {
         return Err(SimError::Layers { got, want });
     }
     let held = Holdings::cold(machine, model);
-    let (once, round) = (transition.clone(), plan.clone());
-    let executor = Executor::new(machine.clone(), model, once, round, held)?;
-    let mut sim = Sim::new(machine, model, transition, plan, workload, executor);
+    let (transition, plan) = first.clone();
+    let executor = Executor::new(machine.clone(), model, transition, plan, held)?;
+    let mut sim = Sim::new(machine, model, first, planner, workload, executor);
     sim.recording = recording;
     sim.run()?;
     Ok(sim.finish())
@@ -246,11 +263,12 @@ impl Flows {
     }
 }
 
-struct Sim<'a> {
+struct Sim<'a, 'p> {
     machine: &'a Machine,
     model: &'a Model,
-    transition: &'a Transition,
-    plan: &'a Plan,
+    planner: &'a mut Planner<'p>,
+    /// The plans so far, the one to take over next last.
+    plans: Vec<Planned>,
     workload: &'a Workload,
     /// The picks to play back; drawn where none.
     recording: Option<&'a Recording>,
@@ -291,12 +309,12 @@ struct Sim<'a> {
     broken: Vec<Broken>,
 }
 
-impl<'a> Sim<'a> {
+impl<'a, 'p> Sim<'a, 'p> {
     fn new(
         machine: &'a Machine,
         model: &'a Model,
-        transition: &'a Transition,
-        plan: &'a Plan,
+        (transition, plan): (Transition, Plan),
+        planner: &'a mut Planner<'p>,
         workload: &'a Workload,
         executor: Executor,
     ) -> Self {
@@ -313,11 +331,16 @@ impl<'a> Sim<'a> {
                 used,
             }]
         });
+        let first = Planned {
+            from: Cycle(0),
+            transition,
+            plan,
+        };
         Self {
             machine,
             model,
-            transition,
-            plan,
+            planner,
+            plans: vec![first],
             workload,
             recording: None,
             rng: StdRng::seed_from_u64(workload.seed),
@@ -386,8 +409,32 @@ impl<'a> Sim<'a> {
 
     /// Tells the executor of `input` and carries out what it asks for.
     fn feed(&mut self, input: Input) -> Result<(), SimError> {
+        self.ask(|executor, out| executor.handle(input, out))
+    }
+
+    /// Has the planner change the plan before `cycle`, where it may and wants to.
+    fn change_plan(&mut self, cycle: Cycle) -> Result<(), SimError> {
+        if !self.executor.settled() {
+            return Ok(());
+        }
+        let Some((transition, plan)) = (self.planner)(cycle, self.executor.base()) else {
+            return Ok(());
+        };
+        self.plans.push(Planned {
+            from: cycle,
+            transition: transition.clone(),
+            plan: plan.clone(),
+        });
+        self.ask(|executor, out| executor.swap(transition, plan, out))
+    }
+
+    /// Has the executor do `what`, and carries out what it asks for.
+    fn ask(
+        &mut self,
+        what: impl FnOnce(&mut Executor, &mut Vec<Output>) -> Result<(), ExecutorError>,
+    ) -> Result<(), SimError> {
         let mut out = mem::take(&mut self.out);
-        self.executor.handle(input, &mut out)?;
+        what(&mut self.executor, &mut out)?;
         for output in out.drain(..) {
             self.carry(output);
         }
@@ -561,6 +608,7 @@ impl<'a> Sim<'a> {
         self.feed(Input::Computed(computed))?;
         let next = cycle + Cycles(1);
         if next.0 < self.workload.tokens.0 {
+            self.change_plan(next)?;
             self.feed(Input::Token(next))?;
         }
         Ok(())
@@ -676,6 +724,11 @@ impl<'a> Sim<'a> {
                 expiry: expired.expiry,
                 at: now,
             }),
+            Output::Swapped(cycle) => {
+                if let Some(last) = self.plans.last_mut() {
+                    last.from = cycle;
+                }
+            }
         }
     }
 
@@ -782,8 +835,7 @@ impl<'a> Sim<'a> {
             source: "simulator".to_owned(),
             machine: self.machine.clone(),
             model: self.model.clone(),
-            transition: self.transition.clone(),
-            plan: self.plan.clone(),
+            plans: self.plans,
             workload: Some(*self.workload),
             tokens: self.tokens,
             items: self.items,

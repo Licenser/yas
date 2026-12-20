@@ -11,6 +11,9 @@
 //! transition is done with its last step; once all are and the rows have them, the transition is let go,
 //! and only the plan's experts are still tracked: the others lie where the base has them.
 //!
+//! A next plan, with its transition, takes over between two cycles: before the first event of one, once
+//! every copy of the cycles before is done, so that all experts lie where the base has them.
+//!
 //! On every event and every finished copy the executor walks the entries, the transition's and then the
 //! plan's, each in the planner's order, and moves each on as far as it goes:
 //!
@@ -66,6 +69,8 @@ pub struct Executor {
     transition: Option<(Transition, Progress)>,
     /// Where the plan's entries are.
     progress: Progress,
+    /// The plan that takes over before the next cycle, if any.
+    next: Option<(Transition, Plan)>,
     place: Place,
     /// The latest event that happened, if any.
     seen: Option<Event>,
@@ -145,6 +150,8 @@ pub enum Output {
     Wait(Waiting),
     /// A step was not done when an event was due, which waits for it.
     WouldExpire(Expired),
+    /// From this cycle on the plan is the one given last.
+    Swapped(Cycle),
 }
 
 /// A copy to start.
@@ -226,6 +233,10 @@ pub enum ExecutorError {
     Plan(#[from] PlanError),
     #[error("the transition: {0}")]
     Transition(PlanError),
+    #[error("the transition or the swap before is not done yet")]
+    Swapping,
+    #[error("entry {0:?} of the plan does not bring its expert back to where each cycle starts")]
+    Astray(Rank),
     #[error("the experts held at first do not fit pool {0:?}")]
     Overfull(PoolId),
     #[error("the holdings are not of this machine and model")]
@@ -386,15 +397,19 @@ struct Progress {
 }
 
 impl Progress {
-    /// `entries` of a model of `layers` layers before their first step, their experts among those that
-    /// move in `layout`.
-    fn new(entries: &[Entry], layers: Layers, layout: &Layout) -> Self {
+    /// `entries` of a model of `layers` layers before their first step in `cycle`, their experts among
+    /// those that move in `layout`.
+    fn new(entries: &[Entry], layers: Layers, layout: &Layout, cycle: Cycle) -> Self {
         let mut ranks = vec![Vec::new(); layers.0 as usize];
         for (rank, entry) in ranked(entries) {
             ranks[entry.expert.layer.0 as usize].push(rank);
         }
+        let first = Cursor {
+            cycle,
+            ..Cursor::default()
+        };
         let mut progress = Self {
-            cursors: vec![Cursor::default(); entries.len()],
+            cursors: vec![first; entries.len()],
             ranks,
         };
         progress.find(entries, layout);
@@ -488,11 +503,11 @@ impl Executor {
         let rows = Rows::new(&machine, model);
         let by_row = machine.pool_ids().map(|(id, _)| id);
         let by_row = Pools::of(by_row.filter(|id| machine.row(*id).is_some()));
-        let experts = |entries: &[Entry]| entries.iter().map(|entry| entry.expert).collect();
-        let [once, planned]: [Vec<_>; 2] = [experts(&transition.moves), experts(&plan.entries)];
-        let layout = Layout::new(held, once.into_iter(), planned.into_iter(), by_row);
-        let once = Progress::new(&transition.moves, model.layers, &layout);
-        let progress = Progress::new(&plan.entries, model.layers, &layout);
+        let mut layout = Layout::new(held, by_row);
+        layout.track(&transition.moves, &plan.entries);
+        let first = Cycle::default();
+        let once = Progress::new(&transition.moves, model.layers, &layout, first);
+        let progress = Progress::new(&plan.entries, model.layers, &layout, first);
         let state = State {
             layout,
             used,
@@ -505,6 +520,7 @@ impl Executor {
         Ok(Self {
             transition: Some((transition, once)),
             progress,
+            next: None,
             plan,
             machine,
             bytes: model.expert_bytes.clone(),
@@ -545,17 +561,97 @@ impl Executor {
                 row.ok_or(ExecutorError::UnknownRow(updated))?.updating = false;
             }
         }
-        self.update(out);
-        while let Some(event) = self.due
-            && self.missing().is_none()
-            && self.by_rows(event)
-        {
+        self.go_on(out);
+        Ok(())
+    }
+
+    /// Has `plan` take over before the next cycle, by `transition` from where the base has the experts;
+    /// refused while the one before still does.
+    pub fn swap(
+        &mut self,
+        transition: Transition,
+        plan: Plan,
+        out: &mut Vec<Output>,
+    ) -> Result<(), ExecutorError> {
+        if !self.settled() {
+            return Err(ExecutorError::Swapping);
+        }
+        let base = self.base();
+        plan.check_for(&self.machine, base.shape())?;
+        let checked = transition.check_for(&plan, &self.machine, base.shape());
+        checked.map_err(ExecutorError::Transition)?;
+        let astray = ranked(&self.plan.entries).find(|(_, entry)| !base.comes_back(entry));
+        if let Some((rank, _)) = astray {
+            return Err(ExecutorError::Astray(rank));
+        }
+        self.next = Some((transition, plan));
+        self.go_on(out);
+        Ok(())
+    }
+
+    /// Whether the transition is done and no plan is to take over, so that the next may be given.
+    pub fn settled(&self) -> bool {
+        self.transition.is_none() && self.next.is_none()
+    }
+
+    /// Has happen whatever waits for nothing more.
+    fn go_on(&mut self, out: &mut Vec<Output>) {
+        loop {
+            self.update(out);
+            self.settle();
+            if self.next.is_some() && self.between() {
+                if !self.came_back() {
+                    return;
+                }
+                self.take_over(out);
+                continue;
+            }
+            let ready = |event: &Event| self.missing().is_none() && self.by_rows(*event);
+            let Some(event) = self.due.filter(ready) else {
+                return;
+            };
             self.due = None;
             self.happen(event, out);
-            self.update(out);
         }
-        self.settle();
-        Ok(())
+    }
+
+    /// Whether no event of the cycle happened yet.
+    fn between(&self) -> bool {
+        self.seen.is_none_or(|seen| seen.cycle < self.place.cycle)
+    }
+
+    /// Whether every step of the cycles before is done, so that the experts lie where the base has them.
+    fn came_back(&self) -> bool {
+        let fresh = |cursor: &Cursor| {
+            let Cursor { cycle, step, .. } = *cursor;
+            (cycle, step) == (self.place.cycle, Step(0)) && cursor.copying.is_none()
+        };
+        self.state.leaving.is_empty() && self.progress.cursors.iter().all(fresh)
+    }
+
+    /// Goes over to the next plan.
+    fn take_over(&mut self, out: &mut Vec<Output>) {
+        let Some((transition, plan)) = self.next.take() else {
+            return;
+        };
+        let cycle = self.place.cycle;
+        for ((rank, entry), cursor) in ranked(&self.plan.entries).zip(&mut self.progress.cursors) {
+            let instance = Instance {
+                list: List::Plan,
+                rank,
+                cycle,
+                step: cursor.step,
+            };
+            wait(instance, entry.expert, cursor, None, out);
+        }
+        let layers = Layers(self.bytes.len() as u32);
+        let layout = &mut self.state.layout;
+        layout.track(&transition.moves, &plan.entries);
+        let once = Progress::new(&transition.moves, layers, layout, cycle);
+        self.progress = Progress::new(&plan.entries, layers, layout, cycle);
+        self.transition = Some((transition, once));
+        self.plan = plan;
+        out.push(Output::Swapped(cycle));
     }
 
     /// Lets go of the transition, and of the experts that it alone moved, once all of its moves are done

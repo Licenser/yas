@@ -78,7 +78,7 @@ impl Recording {
                         picks.resize(picks.len() + layers, Vec::new());
                     }
                 }
-                Line::Pick(expert) if !model.has(expert) => {
+                Line::Pick(expert) if !model.shape().has(expert) => {
                     return Err(RecordingError::Unknown(expert));
                 }
                 Line::Pick(expert) if single => {

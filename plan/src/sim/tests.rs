@@ -1,14 +1,14 @@
-use super::{SimError, Workload};
+use super::{SimError, Workload, simulate_by};
 use crate::example::{self, Settings, Skew, example_plan};
-use crate::executor::{ExecutorError, Wait};
+use crate::executor::{ExecutorError, Holdings, Wait};
 use crate::machine::{Capacity, Device, Lane, Machine, Pool};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::recording::Recording;
 use crate::trace::{ItemSpan, Parts, Trace};
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate, Rates,
-    Seconds, Slots, Tokens,
+    Bytes, Chance, Cycle, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PoolId, Rate,
+    Rates, Seconds, Slots, Tokens,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -696,4 +696,56 @@ fn a_plan_that_leaves_an_item_waiting_for_ever_fails() {
         panic!("{stuck:?}");
     };
     assert_eq!(step.expert, ExpertId::new(0, 4));
+}
+
+/// The planner is asked before every cycle once the change before is done, and the cycles from then on go
+/// by what it gave: here the host, full of four experts, gets another for the first of them.
+#[test]
+fn the_planner_changes_the_plan_between_tokens() {
+    let (machine, model) = (machine(1), model(8, 0));
+    let first = Transition {
+        moves: reads(4).entries,
+    };
+    let gone = Action {
+        target: Target::Dropped { pool: HOST },
+        gate: Moment::FIRST,
+        expiry: Expiry::within(Moment::start(Layer(0))),
+    };
+    let comes = Entry {
+        expert: ExpertId::new(0, 4),
+        steps: vec![held(HOST, READ)],
+    };
+    let goes = Entry {
+        expert: ExpertId::new(0, 0),
+        steps: vec![gone],
+    };
+    let mut asked = Vec::new();
+    let mut planner = |cycle: Cycle, base: &Holdings| {
+        let held: Vec<_> = (model.experts_of(Layer(0)))
+            .filter(|expert| base.holds(HOST, *expert))
+            .map(|expert| expert.index.0)
+            .collect();
+        asked.push((cycle.0, held.clone()));
+        let moves = vec![goes.clone(), comes.clone()];
+        (held[0] == 0).then(|| (Transition { moves }, plan(Vec::new())))
+    };
+    let first = (first, plan(Vec::new()));
+    let trace = simulate_by(
+        &machine,
+        &model,
+        first,
+        &mut planner,
+        &workload(40, 1),
+        None,
+    )
+    .unwrap();
+    assert!(trace.broken.is_empty() && trace.tokens.len() == 40);
+    let froms: Vec<u32> = trace.plans.iter().map(|planned| planned.from.0).collect();
+    assert_eq!(froms, [0, asked[0].0]);
+    assert_eq!(asked[0].1, [0, 1, 2, 3]);
+    // While the new expert is on its way the planner is not asked.
+    assert!(asked[1].0 > asked[0].0 + 1);
+    assert!(asked[1..].iter().all(|(_, held)| held == &[1, 2, 3, 4]));
+    let last = trace.copies.last().unwrap();
+    assert_eq!((last.expert.index.0, last.instance.cycle.0), (4, froms[1]));
 }

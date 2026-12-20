@@ -13,7 +13,7 @@ use crate::units::{
 use serde::{Deserialize, Serialize};
 
 /// The version of the format, raised when a change would confuse an older page.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 /// Everything one run did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,9 +23,8 @@ pub struct Trace {
     pub source: String,
     pub machine: Machine,
     pub model: Model,
-    /// The moves made once, from where the run began to where the plan starts from.
-    pub transition: Transition,
-    pub plan: Plan,
+    /// The plans that it ran by, in order, the first from the first cycle on.
+    pub plans: Vec<Planned>,
     /// What the simulator was asked to run; none where the engine recorded it.
     pub workload: Option<Workload>,
     pub tokens: Vec<TokenSpan>,
@@ -44,6 +43,15 @@ pub struct Trace {
     pub occupancy: Vec<Vec<Sample>>,
     pub broken: Vec<Broken>,
     pub summary: Summary,
+}
+
+/// A plan, and the moves made once that lead to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Planned {
+    /// The cycle it took over before.
+    pub from: Cycle,
+    pub transition: Transition,
+    pub plan: Plan,
 }
 
 /// When a token ran, from the end of the one before.

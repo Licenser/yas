@@ -209,6 +209,18 @@ fn started(out: &[Output]) -> Option<Item> {
     })
 }
 
+/// Tells `executor` that every copy and row in `out` is done, and what that brings as well; returns all.
+fn finish_all(executor: &mut Executor, mut out: Vec<Output>) -> Vec<Output> {
+    let mut all = Vec::new();
+    while !(copies(&out).is_empty() && updates(&out).is_empty()) {
+        let brought = finish(executor, &out);
+        all.append(&mut out);
+        out = brought;
+    }
+    all.append(&mut out);
+    all
+}
+
 /// Goes on by an item: tells `executor` that the one computed is done, or that the next cycle's token is
 /// there; gives what that brought.
 fn go_on(executor: &mut Executor) -> Vec<Output> {
@@ -413,13 +425,8 @@ fn a_lane_runs_no_more_copies_than_its_slots() {
 fn cycle(executor: &mut Executor) -> Vec<Output> {
     let mut all = Vec::new();
     loop {
-        let mut out = go_on(executor);
-        while !(copies(&out).is_empty() && updates(&out).is_empty()) {
-            let brought = finish(executor, &out);
-            all.append(&mut out);
-            out = brought;
-        }
-        all.append(&mut out);
+        let out = go_on(executor);
+        all.extend(finish_all(executor, out));
         if executor.computing().is_none() {
             return all;
         }
@@ -998,10 +1005,8 @@ fn the_base_is_where_every_cycle_starts_from() {
         [HOST, CARD].map(|pool| (base.holds(pool, expert), executor.holds(pool, expert)))
     };
     assert_eq!(lies(&executor, once), [(true, true), (false, false)]);
-    let mut out = reach(&mut executor, 0, start(0));
-    while !out.is_empty() {
-        out = finish(&mut executor, &out);
-    }
+    let out = reach(&mut executor, 0, start(0));
+    finish_all(&mut executor, out);
     assert_eq!(lies(&executor, once), [(true, true), (true, true)]);
     assert_eq!(lies(&executor, turns), [(true, true), (false, true)]);
     reach(&mut executor, 0, end(1));
@@ -1016,10 +1021,8 @@ fn only_the_plans_experts_stay_tracked() {
     let tracked = |executor: &Executor| executor.state.layout.count();
     let once = ExpertId::new(2, 0);
     let from = |executor: &mut Executor| executor.run(once).unwrap().0.from;
-    let mut out = reach(&mut executor, 0, start(0));
-    while !out.is_empty() {
-        out = finish(&mut executor, &out);
-    }
+    let out = reach(&mut executor, 0, start(0));
+    finish_all(&mut executor, out);
     assert!(executor.holds(CARD, once));
     assert_eq!((tracked(&executor), from(&mut executor)), (2, HOST));
     assert!(executor.transition().is_some());
@@ -1060,4 +1063,129 @@ fn every_cycle_comes_back_to_the_base() {
             assert!(lies.all(back), "{} {lookahead}", machine.name);
         }
     }
+}
+
+/// A plan whose one expert, of layer 1, comes to the card for that layer and leaves again.
+fn turns(index: u32) -> Plan {
+    let steps = vec![raised(1, start(0)), dropped(CARD, end(1))];
+    Plan::new(model().layers, vec![of(1, index, steps)])
+}
+
+/// The transition to it where only the disk has that expert.
+fn read_first(index: u32) -> Transition {
+    let read = Action {
+        expiry: Expiry::within(start(0)),
+        ..held(HOST, READ, Moment::FIRST)
+    };
+    Transition {
+        moves: vec![of(1, index, vec![read])],
+    }
+}
+
+/// An executor of the first of [`turns`], whose expert the host has.
+fn turning() -> Executor {
+    let (machine, model) = (machine(8, 8, 1), model());
+    let mut first = Holdings::cold(&machine, &model);
+    first.set(HOST, ExpertId::new(1, 0), true);
+    let mut executor =
+        Executor::new(machine, &model, Transition::default(), turns(0), first).unwrap();
+    cycle(&mut executor);
+    executor
+}
+
+fn swap(executor: &mut Executor, transition: Transition, plan: Plan) -> Vec<Output> {
+    let mut out = Vec::new();
+    executor.swap(transition, plan, &mut out).unwrap();
+    out
+}
+
+fn swapped(out: &[Output]) -> Option<Cycle> {
+    out.iter().find_map(|output| match output {
+        Output::Swapped(cycle) => Some(*cycle),
+        _ => None,
+    })
+}
+
+/// A plan given within a cycle takes over before the next, and the base then has what its transition did.
+#[test]
+fn a_plan_takes_over_before_the_next_cycle() {
+    let mut executor = turning();
+    let copy = reach(&mut executor, 1, start(0));
+    assert_eq!(swapped(&swap(&mut executor, read_first(1), turns(1))), None);
+    assert_eq!(executor.plan(), &turns(0));
+    finish_all(&mut executor, copy);
+    assert_eq!(swapped(&cycle(&mut executor)), Some(Cycle(2)));
+    assert_eq!((executor.plan(), executor.settled()), (&turns(1), false));
+    let out = cycle(&mut executor);
+    assert_eq!(copied(&out), [(1, HOST), (1, CARD)]);
+    assert_eq!(drops(&out), [(1, CARD)]);
+    assert!(executor.settled() && executor.base().holds(HOST, ExpertId::new(1, 1)));
+    assert!(executor.base().holds(HOST, ExpertId::new(1, 0)));
+    assert_eq!(copied(&cycle(&mut executor)), [(1, CARD)]);
+}
+
+/// The last copies of a cycle may be for the next: the plan after it waits for them, and so does the
+/// cycle.
+#[test]
+fn a_swap_waits_for_the_copies_before_it() {
+    let early = Action {
+        expiry: Expiry::next(start(1)),
+        ..held(CARD, UP, end(2))
+    };
+    let around = of(1, 0, vec![dropped(CARD, end(1)), early]);
+    let (machine, model) = (machine(8, 8, 1), model());
+    let mut first = Holdings::cold(&machine, &model);
+    for pool in [HOST, CARD] {
+        first.set(pool, around.expert, true);
+    }
+    let plan = Plan::new(model.layers, vec![around]);
+    let nothing = Transition::default();
+    let mut executor = Executor::new(machine, &model, nothing.clone(), plan, first).unwrap();
+    let mut copy = reach(&mut executor, 0, end(2));
+    assert_eq!(copied(&copy), [(0, CARD)]);
+    let none = Plan::new(model.layers, Vec::new());
+    assert!(swap(&mut executor, nothing, none.clone()).is_empty());
+    while executor.computing().is_some() {
+        copy.extend(go_on(&mut executor));
+    }
+    assert_eq!(started(&go_on(&mut executor)), None);
+    let out = finish(&mut executor, &copy);
+    assert_eq!(
+        (swapped(&out), started(&out)),
+        (Some(Cycle(1)), Some(Item::Begin))
+    );
+    assert!(executor.plan() == &none && executor.holds(CARD, ExpertId::new(1, 0)));
+}
+
+/// Between two answers no token comes, and the next plan takes over all the same.
+#[test]
+fn a_plan_takes_over_at_once_between_cycles() {
+    let mut executor = turning();
+    let out = swap(&mut executor, read_first(1), turns(1));
+    assert_eq!(swapped(&out), Some(Cycle(1)));
+    let next = executor.swap(Transition::default(), turns(0), &mut Vec::new());
+    assert_eq!(next, Err(ExecutorError::Swapping));
+}
+
+#[test]
+fn a_plan_that_does_not_come_back_has_no_next() {
+    let stays = of(1, 0, vec![raised(1, start(0))]);
+    let mut executor = hosted(vec![stays], 8);
+    cycle(&mut executor);
+    let next = executor.swap(Transition::default(), turns(0), &mut Vec::new());
+    assert_eq!(next, Err(ExecutorError::Astray(Rank(0))));
+}
+
+/// The row of an expert that left after its layer is brought up to date only before that runs again: also
+/// where the next plan knows nothing of it.
+#[test]
+fn a_row_outlasts_the_plan_it_changed_by() {
+    let mut executor = turning();
+    let none = Plan::new(model().layers, Vec::new());
+    let out = swap(&mut executor, Transition::default(), none);
+    let mut out = finish_all(&mut executor, out);
+    out.extend(cycle(&mut executor));
+    assert_eq!(updates(&out), [(1, 1, CARD)]);
+    assert_eq!(executor.run(ExpertId::new(1, 0)).unwrap().0.from, HOST);
+    assert!(updates(&cycle(&mut executor)).is_empty());
 }

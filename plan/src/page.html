@@ -180,6 +180,7 @@ td.num, th.num { text-align: right; }
   <section class="card">
     <h2>The plan at a glance</h2>
     <p class="sub">One row per entry, in plan order (rank 0 on top), across one cycle. Each copy is a solid mark at its gate and a faint bar to its expiry, coloured by the pool it fills; drops are grey marks at their gates. A bar that reaches the right edge expires in the next cycle. The experts moved once, before the plan goes round, have no row.</p>
+    <div class="controls"><select id="which" aria-label="The plan shown"></select></div>
     <div class="legend" id="glancelegend"></div>
     <div id="glance"></div>
   </section>
@@ -264,7 +265,12 @@ const itemTitle = (item) => (isLayer(item) ? `layer ${item.layer}` : item);
 const entryName = (i) => `${i.list === "transition" ? "move" : "rank"} ${i.rank}`;
 const stepName = (i) => `${entryName(i)}, step ${i.step}, cycle ${i.cycle}`;
 const stepKey = (i) => `${i.list}:${i.rank}:${i.cycle}:${i.step}`;
-const actionOf = (i) => (i.list === "transition" ? T.transition.moves : T.plan.entries)[i.rank].steps[i.step];
+// The plan that a cycle ran by, as an index.
+const planOf = (cycle) => T.plans.reduce((at, p, i) => (p.from <= cycle ? i : at), 0);
+const actionOf = (i) => {
+  const { transition, plan } = T.plans[planOf(i.cycle)];
+  return (i.list === "transition" ? transition.moves : plan.entries)[i.rank].steps[i.step];
+};
 const momentName = (m) => `${m.edge} ${itemName(m.item)}`;
 const momentKey = (m) => `${m.edge}-${itemName(m.item)}`;
 const momentIndex = (m) => 2 * D.itemAt.get(itemName(m.item)) + (m.edge === "end" ? 1 : 0);
@@ -282,6 +288,7 @@ function lastAtOrBefore(arr, t, key) {
 
 let T = null; // the trace
 let D = null; // derived
+let P = null; // the plan shown apart from the runs
 let view = { t0: 0, t1: 1 };
 
 function derive(trace) {
@@ -344,7 +351,7 @@ function derive(trace) {
   const copies = trace.copies.slice().sort((a, b) => a.start - b.start);
   const drops = trace.drops.slice().sort((a, b) => a.at - b.at);
   const maxCopy = copies.reduce((a, c) => Math.max(a, c.end - c.start), 0);
-  const itemAt = new Map(trace.plan.items.map((item, i) => [itemName(item), i]));
+  const itemAt = new Map(trace.plans[0].plan.items.map((item, i) => [itemName(item), i]));
   return { isDisk, slot, memory, capacity, laneName, targetName, end, shareList, waitSeries, late, copies, drops, maxCopy, itemAt };
 }
 
@@ -425,6 +432,12 @@ function tokenChart() {
   });
   s += `<line class="axis" x1="${L}" x2="${W - 8}" y1="${y(0)}" y2="${y(0)}"/>`;
   const every = Math.max(1, Math.ceil(toks.length / Math.floor((W - L) / 36)));
+  T.plans.slice(1).forEach((p, n) => {
+    const i = toks.findIndex((t) => t.cycle === p.from);
+    if (i < 0) return;
+    const x = L + i * bw;
+    s += `<line class="axis" x1="${x}" x2="${x}" y1="${top - 6}" y2="${y(0)}"/><text x="${x + 3}" y="${top + 4}">plan ${n + 2}</text>`;
+  });
   toks.forEach((t, i) => {
     if (i % every === 0) s += `<text x="${L + (i + 0.5) * bw}" y="${H - 6}" text-anchor="middle">${t.cycle}</text>`;
   });
@@ -769,7 +782,7 @@ function wireTimeline() {
     const el = ev.target.closest && ev.target.closest("[data-k]");
     if (!el) return hideTip();
     const tk = T.tokens[+el.dataset.i];
-    showTip(ev, fmtT(tk.end - tk.start), [`token ${tk.cycle}`, `${fmtAt(tk.start)} to ${fmtAt(tk.end)}`]);
+    showTip(ev, fmtT(tk.end - tk.start), [`token ${tk.cycle}, by plan ${planOf(tk.cycle) + 1}`, `${fmtAt(tk.start)} to ${fmtAt(tk.end)}`]);
   });
   $("tokens").addEventListener("pointerleave", hideTip);
   $("tokens").addEventListener("click", (ev) => {
@@ -780,10 +793,19 @@ function wireTimeline() {
 
 // ---- the plan at a glance -----------------------------------------------------------------
 
+function showPlan(at) {
+  P = T.plans[at].plan;
+  $("which").value = at;
+  $("filter").value = "";
+  entryText = [];
+  glance();
+  perLayer();
+  entriesTable();
+}
+
 function glance() {
   const host = $("glance");
-  const entries = T.plan.entries;
-  const items = T.plan.items;
+  const { entries, items } = P;
   const W = Math.max(500, host.clientWidth || 900);
   const rowH = Math.max(1, Math.min(6, 640 / Math.max(1, entries.length)));
   const top = 22, L = 70;
@@ -846,7 +868,7 @@ function actionChip(a, click) {
 function perLayer() {
   const m = T.machine;
   const groups = new Map();
-  T.plan.entries.forEach((e) => e.steps.forEach((a) => {
+  P.entries.forEach((e) => e.steps.forEach((a) => {
     const key = momentKey(a.gate);
     const { kind, pool, by, lane } = a.target;
     const via = kind === "brought" ? `${m.lanes[by].name} and ${m.lanes[lane].name}` : kind === "held" && m.lanes[lane].name;
@@ -863,7 +885,7 @@ function perLayer() {
       `<span class="chip click" data-f="gate:${esc(momentKey(m2))}"><i class="bg${cls}"></i>${n} × ${esc(what)}</span>`).join("");
   };
   let s = "<table><thead><tr><th>Item</th><th>When it starts</th><th>When it ends</th></tr></thead><tbody>";
-  for (const item of T.plan.items) {
+  for (const item of P.items) {
     s += `<tr><td>${esc(itemTitle(item))}</td><td>${cell({ item, edge: "start" })}</td><td>${cell({ item, edge: "end" })}</td></tr>`;
   }
   s += "</tbody></table>";
@@ -880,8 +902,8 @@ function perLayer() {
 let entryText = [];
 function entriesTable() {
   const m = T.machine;
-  if (entryText.length !== T.plan.entries.length) {
-    entryText = T.plan.entries.map((e) => [
+  if (entryText.length !== P.entries.length) {
+    entryText = P.entries.map((e) => [
       expertName(e.expert),
       ...e.steps.map((a) => `gate:${momentKey(a.gate)} ${momentName(a.gate)} ${D.targetName(a.target)} ${expiryName(a.expiry)}`),
     ].join(" ").toLowerCase());
@@ -889,7 +911,7 @@ function entriesTable() {
   const q = $("filter").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const rowsOut = [];
   let shown = 0;
-  T.plan.entries.forEach((e, r) => {
+  P.entries.forEach((e, r) => {
     if (q.length && !q.every((w) => entryText[r].includes(w))) return;
     shown += 1;
     if (rowsOut.length < 600) {
@@ -897,7 +919,7 @@ function entriesTable() {
     }
   });
   $("entries").innerHTML = `<table><thead><tr><th class="num">Rank</th><th>Expert</th><th>Steps</th></tr></thead><tbody>${rowsOut.join("")}</tbody></table>`;
-  $("shown").textContent = `${fmtN(shown)} of ${fmtN(T.plan.entries.length)} entries${shown > 600 ? ", the first 600 listed" : ""}`;
+  $("shown").textContent = `${fmtN(shown)} of ${fmtN(P.entries.length)} entries${shown > 600 ? ", the first 600 listed" : ""}`;
   void m;
 }
 
@@ -999,13 +1021,12 @@ function brokenTable() {
 // ---- loading -------------------------------------------------------------------------------
 
 function show(trace) {
-  for (const key of ["machine", "model", "transition", "plan", "tokens", "items", "copies", "drops", "updates", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
+  for (const key of ["machine", "model", "plans", "tokens", "items", "copies", "drops", "updates", "waits", "expiries", "runs", "occupancy", "broken", "summary"]) {
     if (!(key in trace)) throw new Error(`the trace has no "${key}"`);
   }
   T = trace;
   D = derive(trace);
-  entryText = [];
-  $("what").textContent = `${trace.source} · ${trace.machine.name} · ${trace.model.name} · ${fmtN(trace.transition.moves.length)} experts moved once, ${fmtN(trace.plan.entries.length)} in every cycle`;
+  $("what").textContent = `${trace.source} · ${trace.machine.name} · ${trace.model.name} · ${trace.plans.length} plan${trace.plans.length === 1 ? "" : "s"}`;
   $("empty").hidden = true;
   $("main").hidden = false;
   tiles();
@@ -1013,10 +1034,9 @@ function show(trace) {
   legend();
   view = { t0: 0, t1: Math.max(D.end, 1e-6) };
   timeline();
-  glance();
-  perLayer();
-  $("filter").value = "";
-  entriesTable();
+  $("which").innerHTML = trace.plans.map((p, i) =>
+    `<option value="${i}">plan ${i + 1}, from token ${p.from}: ${fmtN(p.transition.moves.length)} experts moved once, ${fmtN(p.plan.entries.length)} in every cycle</option>`).join("");
+  showPlan(trace.plans.length - 1);
   runsTable();
   machineTables();
   expiriesTable();
@@ -1050,6 +1070,7 @@ window.addEventListener("drop", (ev) => {
   if (f) f.text().then((t) => load(t, f.name));
 });
 $("filter").addEventListener("input", entriesTable);
+$("which").addEventListener("change", (ev) => showPlan(+ev.target.value));
 let resizeTimer = 0;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);

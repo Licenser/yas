@@ -34,10 +34,29 @@ pub enum ModelError {
     Empty,
 }
 
+/// How many layers a model has, and how many experts each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub layers: Layers,
+    pub experts: Experts,
+}
+
+impl Shape {
+    /// How many experts there are, all layers together.
+    pub fn count(self) -> usize {
+        self.layers.0 as usize * self.experts.0 as usize
+    }
+
+    /// Whether `expert` is one of them.
+    pub fn has(self, expert: ExpertId) -> bool {
+        expert.layer.0 < self.layers.0 && expert.index.0 < self.experts.0
+    }
+}
+
 impl Model {
     /// How many experts the model has, all layers together.
     pub fn count(&self) -> usize {
-        self.layers.0 as usize * self.experts.0 as usize
+        self.shape().count()
     }
 
     /// The bytes of `expert`.
@@ -65,9 +84,11 @@ impl Model {
         self.layers.each().flat_map(|layer| self.experts_of(layer))
     }
 
-    /// Whether `expert` is one of the model's.
-    pub fn has(&self, expert: ExpertId) -> bool {
-        expert.layer.0 < self.layers.0 && expert.index.0 < self.experts.0
+    pub fn shape(&self) -> Shape {
+        Shape {
+            layers: self.layers,
+            experts: self.experts,
+        }
     }
 
     /// About how often a token picks `expert`: its share of its layer's chances, times the picks.
