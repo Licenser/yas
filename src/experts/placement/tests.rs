@@ -1,4 +1,7 @@
-use super::{LAYERS, PASSES, Room, Seat, locked_per_table_byte, making_way, seats, seats_within};
+use super::{
+    Buffers, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, making_way, seats,
+    seats_within,
+};
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
@@ -219,5 +222,52 @@ fn experts_of_each_size_on_a_card_are_in_memory_too() {
         assert_eq!(places(&seats, 1), [0, 0, 0, 0, 0, 0, 0, 1]);
         let both: Vec<usize> = (0..8).filter(|&i| seats[i].memory).collect();
         assert_eq!(both, held, "{ram} MiB");
+    }
+}
+
+/// Layers by the MiB of each matrix of their experts and how many these are, with all experts in some
+/// order of heat.
+fn layers() -> impl Strategy<Value = (Vec<usize>, Vec<Owner>)> {
+    vec((1_usize..5, 1_usize..12), 1..6).prop_flat_map(|layers| {
+        let (sizes, counts): (Vec<usize>, Vec<usize>) = layers.into_iter().unzip();
+        let of = |(row, count)| (0..count).map(move |id| (row, ExpertId(id)));
+        let all: Vec<Owner> = counts.into_iter().enumerate().flat_map(of).collect();
+        (Just(sizes), Just(all).prop_shuffle())
+    })
+}
+
+proptest! {
+    /// Beside the memory for copies, which takes no more than whole layers would, the card leaves off
+    /// no more of any layer than that memory holds; with experts of one size it leaves off just that.
+    #[test]
+    fn copies_have_room_for_what_the_card_leaves_off(
+        (sizes, order) in layers(),
+        room in 0_usize..400,
+    ) {
+        let expert = |(row, _): Owner| mib(sizes[row]);
+        let bytes = |&expert: &Owner| (expert.0, Bytes(3 * Bytes::mib(sizes[expert.0]).0));
+        let seat = |copies: Bytes| {
+            let bytes = Bytes(Bytes::mib(room).0.saturating_sub(copies.0));
+            let rooms = [Room { bytes, lent: Bytes(0) }];
+            seats(&order, expert, &rooms, Bytes(0), Bytes(0))
+        };
+        let off = |seats: &Vec<Seat>| {
+            let off = order.iter().zip(seats).filter(|(_, seat)| seat.card.is_none());
+            Buffers::of(off.map(|(expert, _)| bytes(expert)))
+        };
+        let whole = Buffers::of(order.iter().map(bytes));
+        let (seated, buffers) = beside_copies(whole, seat, off);
+        prop_assert_eq!(&seated, &seat(buffers.size()));
+        prop_assert!(buffers.size() <= whole.size());
+        for row in 0..sizes.len() {
+            let here = order.iter().zip(&seated).filter(|(of, _)| of.0 == row);
+            let off = here.filter(|(_, seat)| seat.card.is_none());
+            let off: Vec<usize> = off.map(|(expert, _)| bytes(expert).1.0).collect();
+            prop_assert!(off.iter().sum::<usize>() <= buffers.ahead.0 + buffers.routed.0);
+            prop_assert!(off.iter().all(|&expert| expert <= buffers.ahead.0));
+        }
+        if sizes.iter().all(|&size| size == sizes[0]) {
+            prop_assert_eq!(buffers, off(&seated));
+        }
     }
 }

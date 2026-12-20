@@ -13,9 +13,11 @@ use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{Costs, PerToken, Prices, Told, Worth};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
-    AHEAD_SHARE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
+    LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
-use crate::experts::placement::{Room, Seat, making_way, seats_within, tell_less};
+use crate::experts::placement::{
+    Buffers, Room, Seat, beside_copies, making_way, seats_within, tell_less,
+};
 use crate::experts::places::disk::{Disk, Fetch, gives};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
@@ -357,31 +359,39 @@ impl<'a> Places<'a> {
             frees.iter().enumerate().map(room).collect()
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
-        let seat = |copied: usize| {
+        let seat = |copied: Bytes| {
             let free = host::lockable();
             let left = |of: Bytes| Bytes(of.0.saturating_sub(plan.in_memory().0));
             let (free, most) = (free.map(left), self.most.map(left));
-            let rooms = rooms(copied);
+            let rooms = rooms(copied.0);
             let bytes = order
                 .iter()
                 .map(|&expert| Bytes(sizes(expert).iter().map(|b| b.0).sum()));
             let ram = making_way(bytes, &rooms, (free, most), self.ram);
             seats_within(&order, sizes, &rooms, plan.in_memory(), ram, self.most)
         };
-        let (mut seated, mut ram) = seat(0);
+        let (mut seated, mut ram) = seat(Bytes(0));
         // Long passes copy experts over that no GPU holds, into memory of their own.
-        let mut buffers = [Bytes(0); 2];
+        let mut buffers = Buffers::default();
         if let Some((runs, blocks)) = runs {
             state.lock_between(&seated, runs, blocks)?;
-            if blocks.pass >= PREFETCH_TOKENS && seated.iter().any(|seat| seat.card.is_none()) {
-                buffers = state.buffers();
+            let copies = blocks.pass >= PREFETCH_TOKENS;
+            if copies && seated.iter().any(|seat| seat.card.is_none()) {
+                let apart = |&(row, id): &Owner| (row, state.layer(row).routed.apart(id));
+                let off = |(seated, _): &(Vec<Seat>, Bytes)| {
+                    let off = (order.iter().zip(seated)).filter(|(_, seat)| seat.card.is_none());
+                    Buffers::of(off.map(|(expert, _)| apart(expert)))
+                };
+                let whole = Buffers::of(order.iter().map(apart));
+                ((seated, ram), buffers) = beside_copies(whole, seat, off);
+            } else {
+                (seated, ram) = seat(Bytes(0));
             }
-            (seated, ram) = seat(2 * buffers[0].0 + buffers[1].0);
         }
         tell_less(&seated, ram, self.ram);
         let here = |seat: &Seat| runs.is_some_and(|(runs, _)| seat.card == Some(runs));
         if let Some((card, Blocks { gpu, .. })) = runs.filter(|_| !seated.iter().all(here)) {
-            let [ahead, routed] = buffers.map(|bytes| bytes.0);
+            let [ahead, routed] = [buffers.ahead.0, buffers.routed.0];
             state.streaming = Some(Streaming {
                 card,
                 ahead: [CopyMemory::new(gpu, ahead)?, CopyMemory::new(gpu, ahead)?],
@@ -626,18 +636,6 @@ impl<'a> State<'a> {
             }
         }
         Ok(())
-    }
-
-    /// The bytes a long pass copies a layer's experts into: those copied ahead of it, and those its
-    /// routes pick of the rest.
-    fn buffers(&self) -> [Bytes; 2] {
-        let layers = self.layers.iter().flatten().map(|layer| {
-            let spans = (0..layer.routed.count()).map(|id| layer.routed.apart(ExpertId(id)).0);
-            (spans.clone().sum::<usize>(), spans.max().unwrap_or(0))
-        });
-        let (largest, expert) = layers.fold((0, 0), |(a, b), (c, d)| (a.max(c), b.max(d)));
-        let part = |share: super::limits::Share| share.of(largest);
-        [part(AHEAD_SHARE) + expert, part(AHEAD_SHARE.rest())].map(Bytes)
     }
 
     /// Takes the GPU memory of the experts of `order`, each in its place of `seats`, and plans their

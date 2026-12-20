@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::experts::Owner;
-use crate::experts::limits::MOST_ARRIVING;
+use crate::experts::limits::{AHEAD_SHARE, MOST_ARRIVING};
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
@@ -130,6 +130,63 @@ pub(super) fn making_way(
         let anyway = wanted.min(few).min(Bytes(limit.0 / 2));
         room.min(beside(limit)).max(anyway)
     })
+}
+
+/// The memory of a card that long passes copy experts into.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Buffers {
+    /// For those copied ahead of their layer, for each of two layers in turn.
+    pub(super) ahead: Bytes,
+    /// For those that a layer's routes pick of the rest.
+    pub(super) routed: Bytes,
+}
+
+impl Buffers {
+    /// Those for any one layer's experts among `off`, each the row of its layer and its bytes.
+    pub(super) fn of(off: impl IntoIterator<Item = (usize, Bytes)>) -> Self {
+        let mut layers: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut expert = 0;
+        for (row, bytes) in off {
+            *layers.entry(row).or_default() += bytes.0;
+            expert = expert.max(bytes.0);
+        }
+        let most = layers.into_values().max().unwrap_or(0);
+        Self {
+            ahead: Bytes(AHEAD_SHARE.of(most) + expert),
+            routed: Bytes(AHEAD_SHARE.rest().of(most)),
+        }
+    }
+
+    /// The bytes they take in all.
+    pub(super) fn size(self) -> Bytes {
+        Bytes(2 * self.ahead.0 + self.routed.0)
+    }
+
+    /// Whether they have room for what `others` are for.
+    fn hold(self, others: Self) -> bool {
+        others.ahead <= self.ahead && others.routed <= self.routed
+    }
+}
+
+/// What `seat` gives beside the memory for copies of the experts it leaves `off` the cards, and that
+/// memory: `whole` layers' at first, then less for as long as it has room for those.
+pub(super) fn beside_copies<S>(
+    whole: Buffers,
+    seat: impl Fn(Bytes) -> S,
+    off: impl Fn(&S) -> Buffers,
+) -> (S, Buffers) {
+    let mut last = (seat(whole.size()), whole);
+    loop {
+        let less = off(&last.0);
+        if less == last.1 {
+            return last;
+        }
+        let next = seat(less.size());
+        if !less.hold(off(&next)) {
+            return last;
+        }
+        last = (next, less);
+    }
 }
 
 /// Says so where `seats` got only the bytes `given` of the `most` that were set, and more would have

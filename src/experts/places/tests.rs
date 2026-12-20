@@ -11,7 +11,7 @@ use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu, GpuError, Slot, several_of_each_architecture};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
 use crate::timings::count;
@@ -548,6 +548,39 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
             let size = streaming.ahead[0].size();
             let next = streaming.next.unwrap().min(size);
             assert_eq!(next, if link > host { Bytes(0) } else { size });
+        }
+    }
+}
+
+/// On each architecture, long passes take memory for copies of the layer that has the most off the
+/// card, and none for a larger one that lies there whole; both layers give the host's outputs.
+#[test]
+fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
+    let mut rng = StdRng::seed_from_u64(70);
+    let alike = |seed, kind| drawn_alike(8, seed, DIM, kind);
+    let files = [(71, GgmlType::IQ1_M), (72, GgmlType::Q8_0)].map(|(seed, kind)| alike(seed, kind));
+    let x = tokens(LONG, &mut rng);
+    let [small, large] = files.map(|file| layer_in(file, 2, 0.0).routed.apart(ExpertId(0)));
+    assert!(large > small);
+    // Of equally hot experts the last layer's come first.
+    let settings = Settings {
+        card: Bytes(8 * span(files[1]).0 + room(files[0], 2).0),
+        ram: Some(Bytes(0)),
+        ..Settings::default()
+    };
+    for [card, _] in cards() {
+        let (places, layers) = together(&files, &[card], settings, LONG);
+        {
+            let state = places.state();
+            let streaming = state.streaming.as_ref().unwrap();
+            let [first, second] = streaming.ahead.each_ref().map(CopyMemory::size);
+            assert_eq!([first, second], [Bytes(4 * small.0); 2]);
+            assert_eq!(streaming.routed.size(), Bytes(3 * small.0));
+        }
+        for (row, (file, layer)) in files.into_iter().zip(&layers).enumerate() {
+            let moe = layer_in(file, 2, 0.0);
+            let host = Laid::new(file, moe, [], Settings::default(), |_| MEMORY);
+            assert_near(&run(&places, row, layer, &x), &host.run(&x), "a long pass");
         }
     }
 }
