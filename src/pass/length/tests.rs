@@ -70,20 +70,34 @@ proptest! {
         prop_assert_eq!(lengths.longest(0, left), most);
     }
 
-    /// Every pass too short to copy experts ahead fits beside the memory lent to kept copies, while
-    /// the sequence holds no more tokens than that counts on.
+    /// Every pass fits beside the memory it leaves the experts, and so does each shorter one while the
+    /// sequence holds no more tokens than that counts on.
     #[test]
-    fn short_passes_fit_beside_the_memory_lent(
+    fn passes_fit_beside_the_memory_they_leave_the_experts(
         costs in costs(),
         most in 1_usize..20_000,
         held in 0_usize..40_000,
-        tokens in 1_usize..PREFETCH_TOKENS,
+        tokens in 1_usize..20_000,
+        shorter in 0_usize..20_000,
         more in 0_usize..10_000,
     ) {
         let lengths = lengths(most, costs);
-        let lent = lengths.unused(held + tokens + more).0;
-        let needs = lengths.needs(tokens, held + tokens).0;
-        prop_assert!(lent == 0 || needs + lent <= lengths.room().0);
+        let left = lengths.unused(tokens, held + tokens + more).0;
+        let pass = tokens.saturating_sub(shorter).max(1);
+        let needs = lengths.needs(pass, held + pass).0;
+        prop_assert!(left == 0 || needs + left <= lengths.room().0);
+    }
+
+    /// Passes too short to copy experts ahead leave the experts as much as each other, so that the
+    /// loan stays as it is from one to the next.
+    #[test]
+    fn short_passes_leave_the_experts_alike(
+        costs in costs(),
+        held in 0_usize..40_000,
+        tokens in 1_usize..PREFETCH_TOKENS,
+    ) {
+        let lengths = lengths(20_000, costs);
+        prop_assert_eq!(lengths.unused(tokens, held), lengths.unused(1, held));
     }
 
     /// A sequence holds what its passes reach: below that each length takes a pass of a token, at

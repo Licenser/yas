@@ -1,7 +1,7 @@
 use super::{Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
 use crate::deepseek41::config::{ARCHITECTURE, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
-use crate::experts::limits::PREFETCH_TOKENS;
+use crate::experts::limits::{LENT_AHEAD, PREFETCH_TOKENS};
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
@@ -11,6 +11,7 @@ use crate::gpu::{
 };
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
+use crate::pass::length::SLACK;
 use crate::pass::reach::reaches;
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::{btree_set, vec};
@@ -825,10 +826,9 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
     }
 }
 
-/// Between long passes, the room they leave unused holds copies of every expert off the GPU that
-/// the memory of long passes' copies lacks room for; a long pass after them takes the room back
-/// and gives the logits it gave before, but for the order of its sums: it copies ahead what the
-/// short passes picked most.
+/// Between long passes, the memory they copy experts into and the room left unused hold copies of
+/// experts off the GPU; a long pass after them leaves those in the room it does not need, copies the
+/// others again, and gives the logits it gave before, but for the order of its sums.
 #[test]
 fn the_room_of_long_passes_holds_copies_between_them() {
     for gpu in own_of_each_architecture() {
@@ -839,7 +839,10 @@ fn the_room_of_long_passes_holds_copies_between_them() {
             ..Settings::default()
         };
         let gpus = std::slice::from_ref(&gpu);
-        let model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
+        let mut model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
+        let half = expert_bytes(&model.config) * every / 2;
+        let unused = model.lengths().unwrap().unused(1, LENT_AHEAD).0;
+        model.on_gpu.as_mut().unwrap().room.0 -= unused - half + SLACK.0;
         let reference = Reference::open("model.gguf");
         let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
         let long: Vec<TokenId> = (tokens.iter().copied().cycle())
@@ -852,10 +855,10 @@ fn the_room_of_long_passes_holds_copies_between_them() {
             let got = logits(&model, &tokens, &chunks);
             assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
         }
-        assert_eq!(counts(&model, 2), [every, 0]);
+        assert!(counts(&model, 2)[0] > every / 2, "copies in both");
         let after = logits(&model, &long, &[long.len()]);
         assert_close(&after, &before, 4e-6, "a long pass after short ones");
-        assert_eq!(counts(&model, 2), [0, every]);
+        assert_eq!(counts(&model, 2), [every / 2; 2]);
     }
 }
 

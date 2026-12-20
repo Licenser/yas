@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::experts::limits::PREFETCH_TOKENS;
-use crate::experts::places::Places;
+use crate::experts::places::{Beside, Places};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::sequence::{Parts, Sequence};
 use crate::tokens::Position;
@@ -75,10 +75,10 @@ where
         self.needs(tokens, held + tokens) <= self.room
     }
 
-    /// The bytes that passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused while a sequence
-    /// holds up to `tokens`.
-    pub fn unused(&self, tokens: usize) -> Bytes {
-        let needs = self.needs(PREFETCH_TOKENS - 1, tokens);
+    /// The bytes that a pass of `tokens` tokens leaves unused while a sequence holds up to `held`; one
+    /// of fewer than [`PREFETCH_TOKENS`] counts as the longest of those.
+    pub fn unused(&self, tokens: usize, held: usize) -> Bytes {
+        let needs = self.needs(counted(tokens), held);
         Bytes(self.room.0.saturating_sub(needs.0))
     }
 
@@ -130,8 +130,8 @@ where
         largest(most, |tokens| tokens == 0 || self.fits(tokens - 1, 1))
     }
 
-    /// What the sequences on `gpu` leave free of the room beside a pass of fewer than
-    /// [`PREFETCH_TOKENS`] tokens, while `sequence` grows to `beside` tokens.
+    /// What the sequences on `gpu` leave of the room for experts, `beside` a pass of `sequence` and
+    /// what it grows to.
     ///
     /// # Errors
     ///
@@ -140,16 +140,16 @@ where
         &self,
         gpu: &Gpu,
         sequence: &mut Sequence<S>,
-        beside: usize,
+        Beside { pass, held, lent }: Beside,
     ) -> Result<Bytes, GpuError> {
-        let reads = sequence.next()..Position::after(beside);
-        let needs = sequence.needs(&reads, self.pass_bytes(PREFETCH_TOKENS - 1), true);
-        let free = Bytes(gpu.available()?.0.saturating_sub(needs.0));
-        Ok(free.min(self.unused(beside)))
+        let reads = sequence.next()..Position::after(held);
+        let needs = sequence.needs(&reads, self.pass_bytes(counted(pass)), true);
+        let free = Bytes((gpu.available()?.0 + lent.0).saturating_sub(needs.0));
+        Ok(free.min(self.unused(pass, held)))
     }
 
     /// The memory `gpu` lacks for `sequence` to read the positions `reads`, its next pass one of
-    /// `next` tokens, once `places` gave back what they were lent.
+    /// `next` tokens, once `places` gave back what it needs of their loan.
     ///
     /// # Errors
     ///
@@ -163,12 +163,19 @@ where
     ) -> Result<Bytes, GpuError> {
         let again = reads.start.0 as usize + next < reads.end.0 as usize;
         let needs = sequence.needs(reads, self.pass_bytes(next), again);
-        if gpu.lacks(needs)? == Bytes(0) {
-            return Ok(Bytes(0));
+        loop {
+            let lacks = gpu.lacks(needs)?;
+            if lacks == Bytes(0) || !places.give_back(lacks)? {
+                return Ok(lacks);
+            }
         }
-        places.make_room(0, usize::MAX)?;
-        gpu.lacks(needs)
     }
+}
+
+/// The tokens that the memory of a pass of `tokens` is counted for: short passes take turns too
+/// quickly for the experts' loan to follow each.
+fn counted(tokens: usize) -> usize {
+    tokens.max(PREFETCH_TOKENS - 1)
 }
 
 /// The largest count up to `most` that `fits`, which holds up to some count and fails after it.

@@ -1,11 +1,12 @@
-use super::{Blocks, Lending, Places, Prices, Settings};
+use super::{Beside, Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::costs::Rate;
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
 };
-use crate::experts::heat::Heat;
+use crate::experts::heat::{Heat, Weight};
+use crate::experts::limits::LENT_AHEAD;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
@@ -201,14 +202,20 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
     }
 }
 
-/// Runs a short pass of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it.
-fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
+/// Starts a pass of `tokens` tokens of `laid` on `gpu` beside a conversation that leaves the experts
+/// `unused` bytes of it, and ends it.
+fn pass_beside(laid: &Laid, gpu: &Gpu, tokens: usize, unused: Bytes) {
     let lending = Lending {
         holds: 0,
         unused: &mut |_| Ok(unused),
     };
-    let held = laid.places.pass(Some(gpu), 0..1, 2, Some(lending));
+    let held = laid.places.pass(Some(gpu), 0..1, tokens, Some(lending));
     held.unwrap().end().unwrap();
+}
+
+/// Runs a short pass of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it.
+fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
+    pass_beside(laid, gpu, 2, unused);
 }
 
 /// How many experts of `laid` lie on the first card.
@@ -245,7 +252,7 @@ fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
             wait_for_copies(cards[0]);
             assert_near(&laid.run(&short), &short_out, "a step from the copies");
             let order = heats(&laid);
-            laid.places.make_room(0, usize::MAX).unwrap();
+            pass_beside(&laid, cards[0], LONG, Bytes(0));
             assert_eq!(on_first(&laid), 2, "the slots' experts stay");
             assert_eq!(heats(&laid), order, "the heats stay");
             assert_near(&laid.run(&short), &short_out, "a step without them");
@@ -261,15 +268,117 @@ fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
     }
 }
 
+/// The experts of `laid` on the first card.
+fn there(laid: &Laid) -> BTreeSet<usize> {
+    let places = laid.places.places().swap_remove(0);
+    let there = places.iter().enumerate();
+    there
+        .filter(|(_, place)| **place == PlaceId(0))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// A long pass takes back as much of the memory lent to experts as it needs: the copies in the rest
+/// run on, with the host's outputs, and those in what it takes go, the ones picked least of late first.
+#[test]
+fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
+    let mut rng = StdRng::seed_from_u64(59);
+    let file = layer(60);
+    let host = Laid::new(
+        file,
+        layer_in(file, 2, 0.0),
+        [],
+        Settings::default(),
+        |_| MEMORY,
+    );
+    let long = tokens(LONG, &mut rng);
+    let want = host.run(&long);
+    let two = Bytes(2 * span(file).0);
+    for cards in cards() {
+        for first_is_hotter in [true, false] {
+            let laid = loaded(file, [cards[0]], 2, None);
+            let lent = |unused: Bytes| {
+                lend(&laid, cards[0], unused);
+                wait_for_copies(cards[0]);
+                pass_beside(&laid, cards[0], LONG, unused);
+                there(&laid)
+            };
+            let slots = there(&laid);
+            let first = lent(two);
+            assert_eq!(first.len(), 4, "the slots' experts and those of the loan");
+            let both = lent(Bytes(2 * two.0));
+            assert_eq!(both.len(), 6, "more of the loan beside the first of it");
+            assert!(both.is_superset(&first));
+            let second: BTreeSet<usize> = &(&both - &first) | &slots;
+            let stay = if first_is_hotter { &first } else { &second };
+            for &id in stay {
+                let heats = &mut laid.places.state().heats;
+                heats.picked((0, ExpertId(id)), Picks(100), Weight::of(1));
+            }
+            pass_beside(&laid, cards[0], LONG, two);
+            assert_eq!(&there(&laid), stay, "the hottest stay");
+            let lending = Lending {
+                holds: 0,
+                unused: &mut |_| Ok(two),
+            };
+            let gpu = cards[0];
+            let mut held = (laid.places.pass(Some(gpu), 0..1, LONG, Some(lending))).unwrap();
+            let mut out = vec![0.0; long.len()];
+            held.apply(&laid.moe, &long, &mut out).unwrap();
+            held.end().unwrap();
+            assert_near(&out, &want, "a long pass beside a part of the loan");
+            assert_none_lost(&laid);
+        }
+    }
+}
+
+/// What a pass leaves unused counts the memory lent already, so a conversation that outgrows what it
+/// was lent beside has the experts give back the difference and no more.
+#[test]
+fn a_conversation_that_grows_takes_back_the_difference() {
+    let file = layer(61);
+    let two = Bytes(2 * span(file).0);
+    for [gpu, _] in cards() {
+        let laid = loaded(file, [gpu], 2, None);
+        for unused in [two, Bytes(2 * two.0)] {
+            lend(&laid, gpu, unused);
+            pass_beside(&laid, gpu, LONG, unused);
+        }
+        let lent = Cell::new(None);
+        let grows = |holds: usize, unused: Bytes| {
+            let lending = Lending {
+                holds,
+                unused: &mut |beside: Beside| {
+                    lent.set(Some(beside.lent));
+                    Ok(unused)
+                },
+            };
+            let held = laid.places.pass(Some(gpu), 0..1, 40, Some(lending));
+            held.unwrap().end().unwrap();
+            (lent.take(), on_first(&laid))
+        };
+        assert_eq!(grows(LENT_AHEAD, two), (Some(Bytes(2 * two.0)), 4));
+        assert_eq!(
+            grows(LENT_AHEAD, Bytes(0)),
+            (None, 4),
+            "room beside the loan"
+        );
+        assert_eq!(grows(1 << 30, Bytes(0)), (Some(two), 2));
+    }
+}
+
 /// A sequence whose next pass fits the memory left on a card leaves the experts what they were lent,
-/// and one whose pass does not gets all of it back.
+/// and one whose pass does not gets back what it lacks, as far as the loan goes.
 #[test]
 fn a_sequence_that_lacks_memory_gets_back_what_experts_were_lent() {
     let file = layer(56);
+    let two = Bytes(2 * span(file).0);
     for [gpu, _] in cards() {
         let laid = loaded(file, [gpu], 2, None);
-        lend(&laid, gpu, Bytes(usize::MAX));
-        assert_eq!(on_first(&laid), EXPERTS);
+        for unused in [two, Bytes(2 * two.0)] {
+            lend(&laid, gpu, unused);
+            pass_beside(&laid, gpu, LONG, unused);
+        }
         let lacks = |pass: Bytes| {
             let lengths = Lengths::new(1, 1, |_| pass, |_| Bytes(0));
             let (mut sequence, reads) = (only((), |(), _, _| Ok(())), Position(0)..Position(1));
@@ -277,9 +386,12 @@ fn a_sequence_that_lacks_memory_gets_back_what_experts_were_lent() {
             lacks.unwrap() > Bytes(0)
         };
         assert!(!lacks(Bytes(0)));
-        assert_eq!(on_first(&laid), EXPERTS, "copies beside a pass that fits");
+        assert_eq!(on_first(&laid), 6, "copies beside a pass that fits");
+        assert!(laid.places.give_back(Bytes(1)).unwrap());
+        assert_eq!(on_first(&laid), 4, "a part of the loan covers it");
         assert!(lacks(Bytes(1 << 50)));
         assert_eq!(on_first(&laid), 2, "the slots' experts stay");
+        assert!(!laid.places.give_back(Bytes(1)).unwrap(), "nothing is lent");
     }
 }
 

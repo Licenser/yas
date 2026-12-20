@@ -79,6 +79,26 @@ proptest! {
     }
 }
 
+proptest! {
+    /// Experts are as hot together as one that got the picks of all of them, however long ago each
+    /// pick was; those never picked add nothing.
+    #[test]
+    fn experts_are_as_hot_together_as_one_with_all_their_picks(
+        picks in vec((0_usize..3, 1_usize..2000), 0..20),
+    ) {
+        let (mut apart, mut one) = (cold(4), cold(4));
+        for (expert, tokens) in picks {
+            run(&mut one, tokens, 1);
+            apart.pass(tokens, 2);
+            apart.picked((1, ExpertId(expert)), Picks(1), Weight::of(tokens));
+        }
+        let together = apart.of_all((0..4).map(|id| (1, ExpertId(id)))).0;
+        let want = one.of((0, ExpertId(0))).0;
+        let same = together.total_cmp(&want).is_eq() || (together - want).abs() < 1e-9;
+        prop_assert!(same, "{together}, {want}");
+    }
+}
+
 #[test]
 fn the_hottest_come_first_and_of_equals_the_last_layers() {
     let mut heats = cold(2);

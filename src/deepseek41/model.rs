@@ -468,7 +468,7 @@ impl<'a> Model<'a> {
                 dim: config.dim,
                 looked_up,
                 room: lengths.room(),
-                unused: lengths.unused(LENT_AHEAD),
+                unused: lengths.unused(1, LENT_AHEAD),
             }
         });
         let placing = places.place(gguf, &mut plan, runs)?;

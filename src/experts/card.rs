@@ -4,7 +4,7 @@ use crate::experts::costs::{Link, Runs};
 use crate::experts::heat::Heat;
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Marker, Slot};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
 use crate::rows::RowKernels;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -357,14 +357,26 @@ impl<'a> Card<'a> {
         self.arriving.iter().any(|arriving| arriving.fills)
     }
 
-    /// Lets go of the copies in memory lent to the card; gives their experts.
-    pub(super) fn leave(&mut self) -> Vec<Owner> {
+    /// The experts whose copies lie in `memory`, lent to the card.
+    pub(super) fn lent_in(&self, memory: &CopyMemory) -> impl Iterator<Item = Owner> {
+        let layers = self.kept.iter().enumerate();
+        layers.flat_map(move |(row, layer)| {
+            let lies =
+                |kept: &Option<Kept>| kept.as_ref().is_some_and(|kept| kept.slot.lies_in(memory));
+            let here = layer.iter().enumerate().filter(move |(_, kept)| lies(kept));
+            here.map(move |(id, _)| (row, ExpertId(id)))
+        })
+    }
+
+    /// Lets go of the copies in `memories`, lent to the card; gives their experts.
+    pub(super) fn leave(&mut self, memories: &[&CopyMemory]) -> Vec<Owner> {
+        let goes = |kept: &mut Kept| memories.iter().any(|memory| kept.slot.lies_in(memory));
         let kept = &mut self.kept;
         let layers = self.layers.iter_mut().zip(&mut self.tables);
         let mut left = Vec::new();
         for (row, (layer, (copies, table))) in kept.iter_mut().zip(layers).enumerate() {
             for (id, kept) in layer.iter_mut().enumerate() {
-                if kept.take_if(|kept| !kept.lasts).is_none() {
+                if kept.take_if(goes).is_none() {
                     continue;
                 }
                 left.push((row, ExpertId(id)));

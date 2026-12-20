@@ -55,6 +55,12 @@ impl Slot {
         Bytes(self.at.len())
     }
 
+    /// Whether it is a part of `memory`.
+    #[must_use]
+    pub fn lies_in(&self, memory: &CopyMemory) -> bool {
+        (memory.0.as_ref()).is_some_and(|memory| Arc::ptr_eq(memory, &self.memory))
+    }
+
     /// `matrices` in it as they will be once their bytes are written there.
     ///
     /// # Errors

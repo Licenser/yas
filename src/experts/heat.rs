@@ -102,6 +102,14 @@ impl Heats {
         (self.of(expert).0 - self.tokens / HALVED_OVER).exp2() / spread(f64::INFINITY)
     }
 
+    /// How hot `experts` are together: as hot as one that got all their picks.
+    pub(super) fn of_all(&self, experts: impl Iterator<Item = Owner>) -> Heat {
+        let heats: Vec<f64> = experts.map(|expert| self.of(expert).0).collect();
+        let hottest = heats.iter().copied().fold(Heat::NONE.0, f64::max);
+        let weights: f64 = heats.iter().map(|heat| (heat - hottest).exp2()).sum();
+        Heat(hottest + weights.max(1.0).log2())
+    }
+
     /// Notes that a pass of `tokens` tokens runs through `layers` of the layers.
     pub(super) fn pass(&mut self, tokens: usize, layers: usize) {
         self.tokens += float(tokens * layers) / float(self.layers.max(1));

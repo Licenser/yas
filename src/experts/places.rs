@@ -13,7 +13,7 @@ use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{Costs, PerToken, Prices, Told, Worth};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
-    AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
+    AHEAD_SHARE, LENT_AHEAD, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
 use crate::experts::placement::{Room, Seat, making_way, seats_within, tell_less};
 use crate::experts::places::disk::{Disk, Fetch, gives};
@@ -90,9 +90,20 @@ pub struct Blocks<'a> {
 pub struct Lending<'f> {
     /// The tokens the running sequence holds.
     pub holds: usize,
-    /// The bytes passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused while the sequence holds
-    /// as many tokens as it is given; experts that lie elsewhere borrow what they need of them.
-    pub unused: &'f mut dyn FnMut(usize) -> Result<Bytes, GpuError>,
+    /// The bytes of that memory that experts may hold beside a pass, those lent to them already among
+    /// them.
+    pub unused: &'f mut dyn FnMut(Beside) -> Result<Bytes, GpuError>,
+}
+
+/// What takes memory beside the experts' loan of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Beside {
+    /// The tokens of the pass.
+    pub pass: usize,
+    /// The most tokens its sequence holds while the loan stays.
+    pub held: usize,
+    /// The bytes lent already.
+    pub lent: Bytes,
 }
 
 /// Every network's routed experts and where each of them lies.
@@ -132,17 +143,24 @@ struct Streaming {
     /// The bytes to copy ahead of the next layer, once one told.
     next: Option<Bytes>,
     routed: CopyMemory,
-    lent: Option<Lent>,
+    loan: Loan,
     /// Whether the copies between long passes are there or on their way.
     filled: bool,
 }
 
-/// Memory of a conversation lent to experts.
-#[derive(Debug)]
-struct Lent {
-    memory: CopyMemory,
+/// Memory of a conversation lent to experts, in pieces that go back one by one.
+#[derive(Debug, Default)]
+struct Loan {
+    pieces: Vec<CopyMemory>,
     /// The most tokens a sequence holds beside it.
     beside: usize,
+}
+
+impl Loan {
+    /// The bytes lent.
+    fn size(&self) -> Bytes {
+        Bytes(self.pieces.iter().map(|piece| piece.size().0).sum())
+    }
 }
 
 /// A copy on a GPU to go back to memory, to the place there of another expert, whose copy stays.
@@ -371,7 +389,7 @@ impl<'a> Places<'a> {
                 ahead: [CopyMemory::new(gpu, ahead)?, CopyMemory::new(gpu, ahead)?],
                 next: None,
                 routed: CopyMemory::new(gpu, routed)?,
-                lent: None,
+                loan: Loan::default(),
                 filled: false,
             });
         }
@@ -436,16 +454,15 @@ impl<'a> Places<'a> {
         gpu: Option<&Gpu>,
         rows: Range<usize>,
         tokens: usize,
-        lending: Option<Lending>,
+        mut lending: Option<Lending>,
     ) -> Result<Held<'p, 'a>, GpuError> {
         let few = tokens <= STEP_TOKENS;
         let mut state = self.state();
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.arrive()?;
-        let holds = lending.as_ref().map_or(0, |lending| lending.holds + tokens);
-        state.make_room(tokens, holds)?;
-        if let Some(mut lending) = lending.filter(|_| few) {
-            state.fill(&mut lending)?;
+        state.make_room(tokens, lending.as_mut())?;
+        if let Some(lending) = lending.as_mut().filter(|_| few) {
+            state.fill(tokens, lending)?;
         }
         let settled = state.settled(here);
         state.heats.pass(tokens, rows.len());
@@ -468,14 +485,14 @@ impl<'a> Places<'a> {
         })
     }
 
-    /// Takes back the memory lent to experts that a pass of `pass` tokens needs, or a sequence that
-    /// holds `to` after it.
+    /// Has experts give at least `bytes` of the memory lent to them back, or all of it where that is
+    /// less, the coldest first; gives whether anything was lent.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot give it back.
-    pub fn make_room(&self, pass: usize, to: usize) -> Result<(), GpuError> {
-        self.state().make_room(pass, to)
+    /// [`GpuError::Driver`] when the GPU cannot take it back.
+    pub fn give_back(&self, bytes: Bytes) -> Result<bool, GpuError> {
+        self.state().give_back(bytes)
     }
 
     /// The GPU that is the first place, when one is.
@@ -774,49 +791,112 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Lets go of the copies in the memory of long passes, and gives the GPU the memory lent to them
-    /// back.
-    fn let_go(&mut self) -> Result<(), GpuError> {
+    /// Lets go of the copies in the memory that long passes copy experts into.
+    fn clear(&mut self) {
         let Some(streaming) = &mut self.streaming else {
+            return;
+        };
+        if !mem::take(&mut streaming.filled) {
+            return;
+        }
+        let ([first, second], routed) = (&streaming.ahead, &streaming.routed);
+        let c = streaming.card;
+        let left = self.cards[c].leave(&[first, second, routed]);
+        self.tell_left(c, &left);
+    }
+
+    /// Gives the GPU at least `bytes` of the memory lent to experts back, all of it where that is
+    /// less, the pieces with the coldest first; gives whether anything was lent.
+    fn give_back(&mut self, bytes: Bytes) -> Result<bool, GpuError> {
+        let Some(streaming) = &mut self.streaming else {
+            return Ok(false);
+        };
+        let (c, pieces) = (streaming.card, &mut streaming.loan.pieces);
+        if bytes == Bytes(0) || pieces.is_empty() {
+            return Ok(false);
+        }
+        let (card, heats) = (&mut self.cards[c], &self.heats);
+        pieces.sort_by_cached_key(|piece| Reverse(heats.of_all(card.lent_in(piece))));
+        let (mut back, mut lacking) = (Vec::new(), bytes.0);
+        while lacking > 0
+            && let Some(piece) = pieces.pop()
+        {
+            lacking = lacking.saturating_sub(piece.size().0);
+            back.push(piece);
+        }
+        let left = card.leave(&back.iter().collect::<Vec<_>>());
+        drop(back);
+        card.gpu.take_back()?;
+        self.tell_left(c, &left);
+        Ok(true)
+    }
+
+    /// Tells where the experts lie that `left` card `c`.
+    fn tell_left(&mut self, c: usize, left: &[Owner]) {
+        for &expert in left {
+            let before = self.card_with(expert).map_or(c, |card| card.min(c));
+            self.tell_move(expert, Some(before));
+        }
+        self.vacated = true;
+    }
+
+    /// Takes back what a pass of `tokens` tokens needs of the memory that holds copies between long
+    /// passes: one that copies experts ahead, the memory for those, and of the loan what `lending`
+    /// leaves the experts no more, all of it where that is unknown.
+    fn make_room(&mut self, tokens: usize, lending: Option<&mut Lending>) -> Result<(), GpuError> {
+        let long = tokens >= PREFETCH_TOKENS;
+        if long {
+            self.clear();
+        }
+        let streaming = self.streaming.as_ref();
+        let Some(loan) = streaming.map(|streaming| &streaming.loan) else {
             return Ok(());
         };
-        let (c, lent) = (streaming.card, streaming.lent.take());
-        if mem::take(&mut streaming.filled) {
-            for expert in self.cards[c].leave() {
-                let before = self.card_with(expert).map_or(c, |card| card.min(c));
-                self.tell_move(expert, Some(before));
-            }
-            self.vacated = true;
+        if loan.pieces.is_empty() {
+            return Ok(());
         }
-        match lent {
-            Some(lent) => {
-                drop(lent);
-                self.cards[c].gpu.take_back()
+        match lending {
+            Some(lending) if long || loan.beside < lending.holds + tokens => {
+                self.settle_loan(tokens, lending).map(|_| ())
             }
-            None => Ok(()),
+            None if long => self.give_back(Bytes(usize::MAX)).map(|_| ()),
+            _ => Ok(()),
         }
     }
 
-    /// Lets go of the copies in the memory of long passes where a pass of `pass` tokens copies experts
-    /// ahead, or a sequence that holds `to` after it needs the memory lent to them.
-    fn make_room(&mut self, pass: usize, to: usize) -> Result<(), GpuError> {
-        let lent = (self.streaming.as_ref()).and_then(|streaming| streaming.lent.as_ref());
-        if pass >= PREFETCH_TOKENS || lent.is_some_and(|lent| lent.beside < to) {
-            return self.let_go();
-        }
-        Ok(())
+    /// Has the experts give back what of the loan `lending` leaves them no more beside a pass of
+    /// `tokens` tokens; gives how much more it leaves them.
+    fn settle_loan(&mut self, tokens: usize, lending: &mut Lending) -> Result<Bytes, GpuError> {
+        let ahead = if tokens < PREFETCH_TOKENS {
+            LENT_AHEAD
+        } else {
+            tokens
+        };
+        let held = lending.holds + ahead;
+        let Some(streaming) = &mut self.streaming else {
+            return Ok(Bytes(0));
+        };
+        streaming.loan.beside = held;
+        let lent = streaming.loan.size();
+        let beside = Beside {
+            pass: tokens,
+            held,
+            lent,
+        };
+        let unused = (lending.unused)(beside)?;
+        self.give_back(Bytes(lent.0.saturating_sub(unused.0)))?;
+        Ok(Bytes(unused.0.saturating_sub(lent.0)))
     }
 
-    /// Fills the memory of long passes, and what the sequence leaves unused by `lending`, with copies
-    /// of the hottest experts that no card before or this one holds, unless they are there.
-    fn fill(&mut self, lending: &mut Lending) -> Result<(), GpuError> {
-        let Some(streaming) = self
-            .streaming
-            .as_mut()
-            .filter(|streaming| !streaming.filled)
-        else {
+    /// Fills the memory of long passes, and what more a pass of `tokens` tokens leaves the experts by
+    /// `lending`, with copies of the hottest that no card before or this one holds, unless they are
+    /// there.
+    fn fill(&mut self, tokens: usize, lending: &mut Lending) -> Result<(), GpuError> {
+        if (self.streaming.as_ref()).is_none_or(|streaming| streaming.filled) {
             return Ok(());
-        };
+        }
+        let more = self.settle_loan(tokens, lending)?;
+        let streaming = self.streaming.as_mut().expect("the memory to fill");
         streaming.filled = true;
         let c = streaming.card;
         let gpu = self.cards[c].gpu;
@@ -830,22 +910,26 @@ impl<'a> State<'a> {
         let hottest = self.heats.hottest().into_iter();
         let coming: Vec<Owner> = hottest.filter(coming).collect();
         let spans = coming.iter().map(|&(row, id)| routed(row).apart(id).0);
-        let beside = lending.holds + LENT_AHEAD;
-        let bytes = match streaming.lent {
-            Some(_) => Bytes(0),
-            None => (lending.unused)(beside)?.min(Bytes(spans.sum())),
-        };
-        if bytes.0 > 0 {
-            match CopyMemory::lent(gpu, bytes) {
-                Ok(memory) => streaming.lent = Some(Lent { memory, beside }),
-                Err(err) => tracing::warn!("cannot lend the experts memory: {err}"),
+        let (all, largest) = spans.fold((0, 0), |(all, most), span| (all + span, most.max(span)));
+        let pieces = &mut streaming.loan.pieces;
+        let lent = pieces.len();
+        let mut more = more.0.min(all);
+        while more > 0 {
+            let piece = Bytes(more.min(LENT_PIECE.0.max(largest)));
+            match CopyMemory::lent(gpu, piece) {
+                Ok(memory) => {
+                    more -= memory.size().0;
+                    pieces.push(memory);
+                }
+                Err(err) => {
+                    tracing::warn!("cannot lend the experts memory: {err}");
+                    break;
+                }
             }
         }
+        // The hottest go where they stay the longest.
         let [first, second] = &mut streaming.ahead;
-        let lent = streaming.lent.as_mut().map(|lent| &mut lent.memory);
-        let memories = [first, second, &mut streaming.routed]
-            .into_iter()
-            .chain(lent);
+        let memories = (pieces[lent..].iter_mut()).chain([first, second, &mut streaming.routed]);
         let mut hottest = coming.into_iter().peekable();
         let mut copies = Vec::new();
         for memory in memories {

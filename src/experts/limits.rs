@@ -39,6 +39,9 @@ pub(crate) const HALVED_OVER: f64 = 32.0;
 /// Tokens a sequence may add before its keys take the memory lent to kept copies back.
 pub(crate) const LENT_AHEAD: usize = 8192;
 
+/// The most memory lent to kept copies that goes back at once, but for an expert larger than that.
+pub(crate) const LENT_PIECE: Bytes = Bytes::mib(256);
+
 /// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
 pub(crate) const SPARE: Bytes = Bytes::gib(2);
 
