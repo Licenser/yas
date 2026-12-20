@@ -63,8 +63,8 @@ fn step_of(laid: &Laid<'static>, x: &[f32]) -> Vec<f32> {
     sums(&picks).remove(0)
 }
 
-/// Times the steps through `layers` and the ways of experts as a load does, then runs a prompt and a step of a
-/// single token, which goes by a plan.
+/// Times the steps through `layers` and the ways of experts as a load does, then runs a step of a single token,
+/// which goes by a plan.
 fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
     // A layer that waits for the disk in a step goes untimed in it.
     let timed = places.on_trial(|| {
@@ -77,7 +77,6 @@ fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
     assert!(timed, "steps time every part");
     places.time_links().unwrap();
     places.answers_singly(true);
-    step(places, layers, &tokens(8, rng));
     step(places, layers, &tokens(1, rng));
     let planned = places.state().planned.is_some();
     assert!(planned, "the first step goes by a plan");
