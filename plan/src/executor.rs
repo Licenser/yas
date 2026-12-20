@@ -12,6 +12,9 @@
 //! - A drop happens once its gate is open; it only frees space, as weights never change.
 //! - A copy starts once its gate is open, its source holds the expert, its destination's allocator
 //!   gives it space, and its lane has a free slot.
+//! - An expert brought to a pool by way of another takes space in both before its first copy starts,
+//!   so that the second never waits for space. The copy on the way leaves once the second is done, or
+//!   once the expert's own layer ends where that runs then.
 //!
 //! Each pool has an allocator that hands out space in plan order: a copy that waits for space
 //! blocks every later copy into the same pool, and a copy that has space but waits for its lane
@@ -27,9 +30,10 @@ mod tests;
 
 use crate::machine::{Capacity, Machine, MachineError, Run};
 use crate::model::{Model, ModelError};
-use crate::plan::{Entry, Event, Plan, PlanError, Target};
+use crate::plan::{Entry, Event, Moment, Plan, PlanError, Target};
 use crate::units::{Bytes, Cycle, ExpertId, Experts, LaneId, Places, PoolId, Rank, Slot, Step};
 use serde::{Deserialize, Serialize};
+use std::mem;
 use thiserror::Error;
 
 /// Runs a plan by the events it is told of.
@@ -215,6 +219,8 @@ struct State {
     claimed: Vec<Bytes>,
     /// Whether a copy earlier in the walk waits for space in each pool.
     blocked: Vec<bool>,
+    /// The copies on the way to where their experts are by now, which leave.
+    leaving: Vec<(Instance, ExpertId, PoolId)>,
 }
 
 impl State {
@@ -228,6 +234,13 @@ impl State {
             return true;
         };
         self.used[at] + self.claimed[at] + bytes <= capacity
+    }
+
+    /// Keeps `bytes` in each of `pools` from the copies later in the walk.
+    fn claim(&mut self, pools: &[PoolId], bytes: Bytes) {
+        for pool in pools {
+            self.claimed[usize::from(pool.0)] += bytes;
+        }
     }
 
     /// A slot of `lane`, one with a queue of its own, that runs no copy.
@@ -245,6 +258,8 @@ struct Cursor {
     step: Step,
     /// The slot its step's copy runs in, while it runs.
     copying: Option<(LaneId, Slot)>,
+    /// The pool its step brought the expert to, on the way to the step's own.
+    on_the_way: Option<PoolId>,
     wait: Option<Wait>,
 }
 
@@ -294,6 +309,7 @@ impl Executor {
             busy,
             claimed: vec![Bytes(0); pools],
             blocked: vec![false; pools],
+            leaving: Vec::new(),
         };
         let cursors = vec![Cursor::default(); plan.entries.len()];
         Ok(Self {
@@ -327,6 +343,7 @@ impl Executor {
             }
             Input::Copied(instance) => {
                 self.copied(instance, out)?;
+                self.leave(out);
                 self.walk(out);
             }
         }
@@ -336,6 +353,7 @@ impl Executor {
             self.due = None;
             self.seen = Some(event);
             out.push(Output::Happens(event));
+            self.leave(out);
             self.walk(out);
         }
         Ok(())
@@ -424,8 +442,40 @@ impl Executor {
         self.state.held.set(pool, entry.expert, true);
         let queue = self.machine.queue(lane);
         self.state.busy[usize::from(queue.0)][slot.0 as usize] = false;
+        if pool != entry.steps[instance.step.0 as usize].target.pool() {
+            (cursor.copying, cursor.on_the_way) = (None, Some(pool));
+            return Ok(());
+        }
+        if let Some(way) = cursor.on_the_way.take() {
+            self.state.leaving.push((instance, entry.expert, way));
+        }
         next(instance, entry, cursor, out);
         Ok(())
+    }
+
+    /// Drops the copies that were only on the way, but for those of the layer that runs.
+    fn leave(&mut self, out: &mut Vec<Output>) {
+        let Some(Event { moment, .. }) = self.seen else {
+            return;
+        };
+        let runs = |expert: ExpertId| moment == Moment::start(expert.layer);
+        let leaving = mem::take(&mut self.state.leaving);
+        for (instance, expert, pool) in leaving {
+            if runs(expert) {
+                self.state.leaving.push((instance, expert, pool));
+                continue;
+            }
+            let bytes = self.bytes[expert.layer.0 as usize];
+            self.state.held.set(pool, expert, false);
+            self.state.used[usize::from(pool.0)] -= bytes;
+            self.counts.drops += 1;
+            out.push(Output::Drop(Dropping {
+                instance,
+                expert,
+                pool,
+                bytes,
+            }));
+        }
     }
 
     /// Moves every entry on as far as it goes, in plan order.
@@ -492,33 +542,54 @@ impl Walk<'_> {
                 return again;
             }
             match action.target {
-                Target::Held { pool, lane } => {
+                Target::Held { pool, lane } | Target::Brought { pool, lane, .. } => {
                     if self.state.held.holds(pool, expert) {
+                        // A copy that a plan asks for stays, though it was only on the way before.
+                        let stays = |&(_, other, at): &(_, _, _)| (other, at) != (expert, pool);
+                        self.state.leaving.retain(stays);
                         self.counts.done_at_once += 1;
                         next(instance, entry, cursor, self.out);
                         continue;
                     }
+                    let source = self.machine.lane(lane).from;
+                    let by = match action.target {
+                        Target::Brought { by, .. } => Some(by),
+                        _ => None,
+                    };
+                    let by = by.filter(|_| !self.state.held.holds(source, expert));
+                    let lane = by.unwrap_or(lane);
                     let from = self.machine.lane(lane).from;
                     if !self.state.held.holds(from, expert) {
                         let source = Some(Wait::Source { pool: from });
                         wait(instance, expert, cursor, source, self.out);
                         return again;
                     }
-                    let at = usize::from(pool.0);
-                    if !self.state.room(pool, bytes) {
-                        self.state.blocked[at] = true;
-                        let space = Some(Wait::Space { pool });
-                        wait(instance, expert, cursor, space, self.out);
-                        return again;
+                    let both = [pool, source];
+                    let needs = match (by, cursor.on_the_way) {
+                        (Some(_), _) => &both[..],
+                        // The first copy took the space for the second.
+                        (None, Some(_)) => &[],
+                        (None, None) => &both[..1],
+                    };
+                    for (i, &full) in needs.iter().enumerate() {
+                        if !self.state.room(full, bytes) {
+                            self.state.claim(&needs[..i], bytes);
+                            self.state.blocked[usize::from(full.0)] = true;
+                            let space = Some(Wait::Space { pool: full });
+                            wait(instance, expert, cursor, space, self.out);
+                            return again;
+                        }
                     }
                     let queue = self.machine.queue(lane);
                     let Some(slot) = self.state.free_slot(queue) else {
-                        self.state.claimed[at] += bytes;
+                        self.state.claim(needs, bytes);
                         let busy = Some(Wait::Lane { lane });
                         wait(instance, expert, cursor, busy, self.out);
                         return again;
                     };
-                    self.state.used[at] += bytes;
+                    for pool in needs {
+                        self.state.used[usize::from(pool.0)] += bytes;
+                    }
                     self.state.busy[usize::from(queue.0)][slot.0 as usize] = true;
                     cursor.copying = Some((lane, slot));
                     wait(instance, expert, cursor, None, self.out);
@@ -529,7 +600,7 @@ impl Walk<'_> {
                         lane,
                         slot,
                         from,
-                        to: pool,
+                        to: self.machine.lane(lane).to,
                         bytes,
                     }));
                     return again;

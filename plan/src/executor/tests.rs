@@ -589,3 +589,97 @@ fn a_gate_opens_at_its_own_event() {
     let out = feed(&mut executor, event(0, end(2)));
     assert_eq!(copies(&out)[0].instance.cycle, Cycle(0));
 }
+
+/// An action that brings an expert to the card by way of the host from the cycle's start on.
+fn brought() -> Action {
+    let target = Target::Brought {
+        pool: CARD,
+        by: READ,
+        lane: UP,
+    };
+    Action {
+        target,
+        ..held(CARD, UP, start(0))
+    }
+}
+
+/// The plan that brings the first `count` experts to the card.
+fn bringing(count: u32) -> Vec<Entry> {
+    let entries = (0..count).map(|index| entry(index, vec![brought()]));
+    entries.collect()
+}
+
+#[test]
+fn an_expert_brought_by_way_of_the_host_leaves_it_again() {
+    let mut executor = executor(machine(1, 2, 2), bringing(2), &[]);
+    let out = feed(&mut executor, event(0, start(0)));
+    assert_eq!(copied(&out), [(0, HOST)]);
+    let space = Some(Wait::Space { pool: HOST });
+    assert_eq!(waits(&out), [(1, space)]);
+    let out = finish(&mut executor, &out);
+    assert_eq!(copied(&out), [(0, CARD)]);
+    // Layer 0 runs, which may run the expert from the host until it ends.
+    let out = finish(&mut executor, &out);
+    assert!(drops(&out).is_empty() && copied(&out).is_empty());
+    let out = feed(&mut executor, event(0, end(0)));
+    assert_eq!(
+        (drops(&out), copied(&out)),
+        (vec![(0, HOST)], vec![(1, HOST)])
+    );
+    let out = finish(&mut executor, &out);
+    let out = finish(&mut executor, &out);
+    assert_eq!(drops(&out), [(1, HOST)]);
+    assert_eq!(
+        (executor.used(HOST), executor.used(CARD)),
+        (Bytes(0), Bytes::mib(2))
+    );
+}
+
+#[test]
+fn an_expert_sets_out_only_once_it_has_room_where_it_goes() {
+    let mut executor = executor(machine(4, 1, 2), bringing(2), &[]);
+    let out = feed(&mut executor, event(0, start(0)));
+    assert_eq!(copied(&out), [(0, HOST)]);
+    assert_eq!(waits(&out), [(1, Some(Wait::Space { pool: CARD }))]);
+    assert_eq!(executor.used(HOST), Bytes::mib(1));
+}
+
+#[test]
+fn an_expert_the_host_held_before_goes_straight_to_the_card_and_stays_there() {
+    let mut executor = executor(machine(4, 1, 2), bringing(1), &[(HOST, 0)]);
+    let out = feed(&mut executor, event(0, start(0)));
+    assert_eq!(copied(&out), [(0, CARD)]);
+    finish(&mut executor, &out);
+    let out = feed(&mut executor, event(0, end(0)));
+    assert!(drops(&out).is_empty() && executor.holds(HOST, expert(0)));
+}
+
+/// However little room the host has, every expert the card has room for arrives, in one cycle, and the
+/// host is empty again; the next cycle finds them there.
+#[test]
+fn every_expert_brought_arrives_in_any_room() {
+    for (host, card, reads) in (1..4).flat_map(|h| (1..5).map(move |c| (h, c, 1 + c as u32 % 3))) {
+        let count = card as u32;
+        let mut executor = executor(machine(host, card, reads), bringing(count), &[]);
+        let mut running = feed(&mut executor, event(0, start(0)));
+        running.extend(feed(&mut executor, event(0, end(0))));
+        while !copies(&running).is_empty() {
+            running = finish(&mut executor, &running);
+            assert!(executor.used(HOST) <= Bytes::mib(host));
+            assert!(executor.used(CARD) <= Bytes::mib(card));
+        }
+        let what = format!("{host} {card} {reads}");
+        assert!(
+            (0..count).all(|index| executor.holds(CARD, expert(index))),
+            "{what}"
+        );
+        assert_eq!(executor.used(HOST), Bytes(0), "{what}");
+        let copied = u64::from(2 * count);
+        assert_eq!(executor.counts().copies, copied, "{what}");
+        for moment in (1..4).flat_map(|layer| [start(layer), end(layer)]) {
+            feed(&mut executor, event(0, moment));
+        }
+        feed(&mut executor, event(1, start(0)));
+        assert_eq!(executor.counts().copies, copied, "{what}");
+    }
+}

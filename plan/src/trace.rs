@@ -13,7 +13,7 @@ use crate::units::{
 use serde::{Deserialize, Serialize};
 
 /// The version of the format, raised when a change would confuse an older page.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 /// Everything one run did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -288,7 +288,9 @@ function derive(trace) {
   const laneName = (l) => `${m.lanes[l].name} (${m.pools[m.lanes[l].from].name}→${m.pools[m.lanes[l].to].name})`;
   const targetName = (t) => (t.kind === "held"
     ? `held in ${m.pools[t.pool].name} via ${m.lanes[t.lane].name}`
-    : `dropped from ${m.pools[t.pool].name}`);
+    : t.kind === "brought"
+      ? `held in ${m.pools[t.pool].name} via ${m.lanes[t.by].name} and ${m.lanes[t.lane].name}, no copy left on the way`
+      : `dropped from ${m.pools[t.pool].name}`);
   const end = Math.max(
     maxOf(trace.tokens, (t) => t.end, 0),
     maxOf(trace.copies, (c) => c.end, 0),
@@ -811,7 +813,7 @@ function glance() {
 // ---- steps per layer and entries -----------------------------------------------------------
 
 function actionChip(a, click) {
-  const cls = a.target.kind === "held" ? D.slot[a.target.pool] : 0;
+  const cls = a.target.kind === "dropped" ? 0 : D.slot[a.target.pool];
   return `<span class="chip${click ? " click" : ""}"${click ? ` data-f="${esc(click)}"` : ""}><i class="bg${cls}"></i>${esc(momentName(a.gate))} → ${esc(D.targetName(a.target))} ⇥ ${esc(expiryName(a.expiry))}</span>`;
 }
 
@@ -820,8 +822,10 @@ function perLayer() {
   const groups = new Map();
   T.plan.entries.forEach((e) => e.steps.forEach((a) => {
     const key = momentKey(a.gate);
-    const what = a.target.kind === "held" ? `copy → ${m.pools[a.target.pool].name} via ${m.lanes[a.target.lane].name}` : `drop from ${m.pools[a.target.pool].name}`;
-    const cls = a.target.kind === "held" ? D.slot[a.target.pool] : 0;
+    const { kind, pool, by, lane } = a.target;
+    const via = kind === "brought" ? `${m.lanes[by].name} and ${m.lanes[lane].name}` : kind === "held" && m.lanes[lane].name;
+    const what = kind === "dropped" ? `drop from ${m.pools[pool].name}` : `copy → ${m.pools[pool].name} via ${via}`;
+    const cls = kind === "dropped" ? 0 : D.slot[pool];
     if (!groups.has(key)) groups.set(key, new Map());
     const g = groups.get(key);
     g.set(what, { n: (g.get(what)?.n || 0) + 1, cls });

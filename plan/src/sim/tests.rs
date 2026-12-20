@@ -444,6 +444,41 @@ fn a_drop_from_where_an_expert_runs_breaks_a_limit() {
     assert_eq!(trace.summary.broken, 1);
 }
 
+/// As [`a_drop_from_where_an_expert_runs_breaks_a_limit`], but the host's copy was only on the way, so it
+/// leaves when the layer that runs it ends.
+#[test]
+fn a_copy_on_the_way_stays_while_its_expert_runs_there() {
+    let mut machine = machine(1);
+    machine.lanes[READ.0 as usize].rates = Rates::flat(Rate::gb(10.0));
+    machine.lanes[UP.0 as usize].rates = Rates::flat(Rate::gb(0.1));
+    machine.devices[0].rates = each_in(Seconds::ms(20.0));
+    let model = Model {
+        experts: Experts(1),
+        picks: Picks(1),
+        chances: vec![Chance(1.0); 2],
+        ..model(1, 1)
+    };
+    let mut action = held(CARD, UP);
+    action.target = Target::Brought {
+        pool: CARD,
+        by: READ,
+        lane: UP,
+    };
+    let expert = ExpertId::new(0, 0);
+    let steps = vec![action];
+    let plan = Plan {
+        entries: vec![Entry { expert, steps }],
+    };
+    let trace = simulate(&machine, &model, &plan, &workload(1, 1)).unwrap();
+    assert!(trace.broken.is_empty());
+    let drops: Vec<_> = trace
+        .drops
+        .iter()
+        .map(|drop| (drop.pool, drop.at))
+        .collect();
+    assert_eq!(drops, [(HOST, trace.layers[0].end)]);
+}
+
 #[test]
 fn the_occupancy_follows_copies_and_drops() {
     let trace = simulate(&machine(1), &model(4, 0), &reads(3), &workload(2, 1)).unwrap();

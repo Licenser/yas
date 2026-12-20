@@ -242,10 +242,10 @@ impl Roles {
 /// An example plan, only to have something to run: it keeps the hottest experts on the cards and
 /// in host memory, and rotates a few experts of each layer onto a card for their layer.
 ///
-/// Every expert it moves is read into host memory, and an expert kept on a card keeps its copy in
-/// host memory too: as actions are targets, dropping that copy would read the expert from the disk
-/// again in every cycle. Its order is the cards' experts, hottest first, then the rotating ones by
-/// layer, then the others kept in host memory, hottest first.
+/// An expert kept on a card gets there by way of host memory and leaves no copy there, as nothing takes
+/// its place; one that rotates keeps its copy there, from which it comes back in every cycle. Its
+/// order is the cards' experts, hottest first, then the rotating ones by layer, then the others kept
+/// in host memory, hottest first.
 pub fn example_plan(
     machine: &Machine,
     model: &Model,
@@ -271,12 +271,12 @@ pub fn example_plan(
     hottest.sort_by(|a, b| model.heat(*b).total_cmp(&model.heat(*a)));
     let mut placed = vec![false; model.count()];
 
-    // The hottest go onto the cards in turn, while the host has room for their copies too.
+    // The hottest go onto the cards in turn.
     let mut kept = Vec::new();
     let mut turn = 0;
     for &expert in &hottest {
         let bytes = model.bytes(expert).0;
-        if host_room < bytes || card_room.iter().all(|room| *room < bytes) {
+        if card_room.iter().all(|room| *room < bytes) {
             break;
         }
         while card_room[turn % card_room.len()] < bytes {
@@ -285,7 +285,6 @@ pub fn example_plan(
         let card = turn % card_room.len();
         card_room[card] -= bytes;
         turn += 1;
-        host_room -= bytes;
         placed[expert.flat(model.experts)] = true;
         kept.push((expert, card));
     }
@@ -340,7 +339,9 @@ pub fn example_plan(
     };
     let mut entries = Vec::with_capacity(kept.len() + rotating.len() + hosted.len());
     for (expert, card) in kept {
-        let steps = vec![stable(read, expert), stable(up(card), expert)];
+        let (pool, lane) = roles.cards[card];
+        let by = roles.read;
+        let steps = vec![stable(Target::Brought { pool, by, lane }, expert)];
         entries.push(Entry { expert, steps });
     }
     for (expert, card) in rotating {

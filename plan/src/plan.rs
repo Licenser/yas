@@ -46,6 +46,13 @@ pub struct Action {
 pub enum Target {
     /// The expert is held in `pool`, copied over `lane` where it is not; the lane copies into it.
     Held { pool: PoolId, lane: LaneId },
+    /// As `Held`, where `by` copies the expert to what the lane copies from if that lacks it; the copy
+    /// there leaves again once `pool` holds the expert.
+    Brought {
+        pool: PoolId,
+        by: LaneId,
+        lane: LaneId,
+    },
     /// The expert is not held in `pool`, which frees its space there.
     Dropped { pool: PoolId },
 }
@@ -54,7 +61,7 @@ impl Target {
     /// The pool the target is about.
     pub fn pool(self) -> PoolId {
         match self {
-            Self::Held { pool, .. } | Self::Dropped { pool } => pool,
+            Self::Held { pool, .. } | Self::Brought { pool, .. } | Self::Dropped { pool } => pool,
         }
     }
 }
@@ -218,6 +225,15 @@ fn check_action(
                 return Err(PlanError::Missing);
             }
             if machine.lane(lane).to != pool {
+                return Err(PlanError::LaneElsewhere);
+            }
+        }
+        Target::Brought { pool, by, lane } => {
+            if usize::from(by.0.max(lane.0)) >= machine.lanes.len() {
+                return Err(PlanError::Missing);
+            }
+            let (by, lane) = (machine.lane(by), machine.lane(lane));
+            if lane.to != pool || by.to != lane.from {
                 return Err(PlanError::LaneElsewhere);
             }
         }

@@ -53,7 +53,8 @@ fn the_example_plans_fit_every_machine() {
             let Capacity::Bytes(capacity) = pool.capacity else {
                 continue;
             };
-            let holds = |target| matches!(target, Target::Held { pool, .. } if pool == id);
+            let holds =
+                |target: Target| target != Target::Dropped { pool: id } && target.pool() == id;
             let drops = |target| target == Target::Dropped { pool: id };
             let kept = plan.entries.iter().filter(|entry| {
                 let targets = entry.steps.iter().map(|action| action.target);
@@ -69,15 +70,25 @@ fn the_example_plans_fit_every_machine() {
     }
 }
 
+/// Once every move is made, an expert kept on a card lies there alone, and one that rotates in host
+/// memory for good.
 #[test]
-fn experts_kept_on_a_card_keep_their_host_copy() {
+fn only_rotating_experts_lie_in_two_places() {
     let model = zipf();
     for machine in machines() {
         let plan = example_plan(&machine, &model, Settings::default()).unwrap();
         let host = machine.devices[0].pool;
         for entry in &plan.entries {
-            let mut targets = entry.steps.iter().map(|action| action.target);
-            assert!(!targets.any(|target| target == Target::Dropped { pool: host }));
+            let targets = entry.steps.iter().map(|action| action.target);
+            let targets: Vec<Target> = targets.collect();
+            let rotates = targets
+                .iter()
+                .any(|target| matches!(target, Target::Dropped { .. }));
+            let held =
+                |target: &Target| matches!(target, Target::Held { pool, .. } if *pool == host);
+            let alone = matches!(targets[..], [Target::Brought { .. }]);
+            assert_eq!(targets.iter().any(held), !alone, "{}", machine.name);
+            assert!(!(rotates && alone), "{}", machine.name);
         }
     }
 }

@@ -52,6 +52,21 @@ fn an_entry_names_an_expert_of_the_model_once_and_has_steps() {
 }
 
 #[test]
+fn an_expert_is_brought_to_where_the_next_lane_starts() {
+    let brought = |by, lane| {
+        let mut action = read(Moment::FIRST, AT_ONCE);
+        let pool = CARD;
+        action.target = Target::Brought { pool, by, lane };
+        check(first(vec![action]))
+    };
+    assert_eq!(brought(READ, UP), Ok(()));
+    let elsewhere = PlanError::LaneElsewhere(Rank(0), Step(0));
+    assert_eq!(brought(UP, UP), Err(elsewhere));
+    let missing = PlanError::Missing(Rank(0), Step(0));
+    assert_eq!(brought(LaneId(99), UP), Err(missing));
+}
+
+#[test]
 fn a_copy_goes_over_a_lane_into_its_pool() {
     let mut action = read(Moment::FIRST, AT_ONCE);
     action.target = Target::Held {
