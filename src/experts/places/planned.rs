@@ -383,7 +383,7 @@ impl<'a> Planned<'a> {
                 told: state.told(rows, self.memory.clone(), self.cards.clone()),
                 sampling: state.sampled(),
                 held: executor.base().clone(),
-                heats: state.heats.told(rows, self.experts),
+                heats: state.step_heats.heats().told(rows, self.experts),
             });
         }
         Ok(())

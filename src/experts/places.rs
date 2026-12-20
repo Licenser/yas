@@ -18,7 +18,7 @@ use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{
     Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
 };
-use crate::experts::heat::{Heat, Heats, Weight};
+use crate::experts::heat::{Heat, Heats, Steps, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
@@ -279,6 +279,8 @@ struct State<'a> {
     /// The layers by their rows in a profile.
     layers: Vec<Option<Layer<'a>>>,
     heats: Heats,
+    /// How hot the experts are in steps of a few tokens, which a planner plans by.
+    step_heats: Steps,
     /// What the host takes for the experts it runs in passes of many tokens.
     host: Prices,
     /// What it takes for those it runs in steps.
@@ -360,6 +362,7 @@ impl<'a> Places<'a> {
                 cards: cards.collect::<Result<_, _>>()?,
                 layers: Vec::new(),
                 heats: Heats::default(),
+                step_heats: Steps::default(),
                 host: Prices::default(),
                 steps: Prices::default(),
                 besides: Besides::default(),
@@ -404,6 +407,7 @@ impl<'a> Places<'a> {
         };
         let mut state = self.state();
         state.heats.join(row, (0..experts).map(heat).collect());
+        state.step_heats.join(row, (0..experts).map(heat).collect());
         for card in &mut state.cards {
             card.join(row, experts);
         }
@@ -635,6 +639,9 @@ impl<'a> Places<'a> {
         if state.moves != Moves::Nothing {
             state.make_room(tokens, lending)?;
             state.heats.pass(tokens, rows.len());
+            if few {
+                state.step_heats.pass(tokens, rows.len());
+            }
         }
         let settled = state.settled(here);
         if by_plan && !settled && state.planned.is_none() && state.go_by_plan(&rows)? {
@@ -1728,10 +1735,17 @@ impl<'a> State<'a> {
         let filling = self.filling();
         let by_plan = self.moves_by_plan(tokens);
         let weight = Weight::of(tokens);
-        for Picked { expert, tokens } in picked {
-            probes::expert_picked(row, expert.0, tokens.0);
+        for Picked {
+            expert,
+            tokens: picks,
+        } in picked
+        {
+            probes::expert_picked(row, expert.0, picks.0);
             let expert = (row, expert);
-            self.heats.picked(expert, tokens, weight);
+            self.heats.picked(expert, picks, weight);
+            if tokens <= STEP_TOKENS {
+                self.step_heats.picked(expert);
+            }
             let first = self.cards.first();
             let wants = !filling && !by_plan;
             if wants && first.is_some_and(|card| !card.holds(expert)) {

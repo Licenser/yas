@@ -6,7 +6,7 @@ mod tests;
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Owner, Picks};
 use std::cmp::{Ordering, Reverse};
-use yas_plan::units::Experts;
+use yas_plan::units::{Experts, StepTokens};
 
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
 /// weighed before the first token, so heats noted at different times compare.
@@ -139,5 +139,56 @@ impl Heats {
             .collect();
         all.sort_by_key(|&expert| Reverse(self.of(expert)));
         all
+    }
+}
+
+/// How hot each expert is in steps, a step that picks it counting once however many of its tokens do, and
+/// how many tokens steps ran of late.
+#[derive(Debug, Default)]
+pub(super) struct Steps {
+    heats: Heats,
+    /// The steps and their tokens of late, each step by its share of the layers, halved over as many steps
+    /// as a pick's weight.
+    run: f64,
+    tokens: f64,
+}
+
+impl Steps {
+    /// Takes in the layer of row `row`, whose experts are as hot as `heats`.
+    pub(super) fn join(&mut self, row: usize, heats: Vec<Heat>) {
+        self.heats.join(row, heats);
+    }
+
+    /// Notes that a step of `tokens` tokens runs through `layers` of the layers.
+    pub(super) fn pass(&mut self, tokens: usize, layers: usize) {
+        let share = float(layers) / float(self.heats.layers.max(1));
+        let kept = (-share / HALVED_OVER).exp2();
+        self.run = self.run * kept + share;
+        self.tokens = self.tokens * kept + float(tokens) * share;
+        self.heats.pass(1, layers);
+    }
+
+    /// Notes that the running step picked `expert`.
+    pub(super) fn picked(&mut self, expert: Owner) {
+        self.heats.picked(expert, Picks(1), Weight::of(1));
+    }
+
+    /// How hot the experts are, a step as a token.
+    pub(super) fn heats(&self) -> &Heats {
+        &self.heats
+    }
+
+    /// The tokens of a step of late, to the nearest whole one.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a mean of steps of `usize` tokens each, one at least"
+    )]
+    pub(super) fn tokens(&self) -> StepTokens {
+        if self.run <= 0.0 {
+            return StepTokens::ONE;
+        }
+        let mean = (self.tokens / self.run).round().max(1.0);
+        StepTokens(mean.min(f64::from(u32::MAX)) as u32)
     }
 }

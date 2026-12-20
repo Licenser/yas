@@ -8,6 +8,7 @@ use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::Model;
 use crate::units::{
     Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
+    StepTokens,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -109,6 +110,13 @@ pub struct Told {
     #[serde(default)]
     pub heads: Vec<PassTime>,
     pub experts: Vec<LayerExperts>,
+    /// The tokens a step runs, whose times a machine takes; one where yas tells none.
+    #[serde(default = "one_token")]
+    pub step: StepTokens,
+}
+
+fn one_token() -> StepTokens {
+    StepTokens::ONE
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -328,25 +336,34 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
             row,
         });
     }
+    let StepTokens(tokens) = told.step;
+    let (step, steps) = if tokens == 1 {
+        ("a token".to_owned(), String::new())
+    } else {
+        (
+            format!("a step of {tokens} tokens"),
+            format!(" in steps of {tokens} tokens"),
+        )
+    };
     let layer_fixed = told.experts.iter().map(|layer| {
-        let name = format!("what layer {} takes besides its experts", layer.row);
-        let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, 1));
+        let name = format!("what layer {} takes besides its experts{steps}", layer.row);
+        let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, tokens));
         ages.time(&name, time.map(|time| time.took))
     });
     let layer_fixed = layer_fixed.collect::<Result<_, LiveError>>()?;
-    let alone = |times: &[PassTime]| {
+    let of_step = |times: &[PassTime]| {
         times
             .iter()
-            .find(|time| time.tokens == 1)
+            .find(|time| time.tokens == tokens)
             .map(|time| time.took)
     };
     let begin = ages.time(
-        "what a token takes before its first layer",
-        alone(&told.begins),
+        &format!("what {step} takes before its first layer"),
+        of_step(&told.begins),
     )?;
     let head = ages.time(
-        "what a token takes after its last layer",
-        alone(&told.heads),
+        &format!("what {step} takes after its last layer"),
+        of_step(&told.heads),
     )?;
     let sampling = ages.time("what sampling a token takes", sampling)?;
     Ok(Machine {

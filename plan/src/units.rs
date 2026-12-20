@@ -216,6 +216,15 @@ pub struct Picks(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Tokens(pub u32);
 
+/// How many tokens a step runs through the layers together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StepTokens(pub u32);
+
+impl StepTokens {
+    /// That of a step of a single token, the fewest a step runs.
+    pub const ONE: Self = Self(1);
+}
+
 /// One run of the plan, once for each token, counted from the first.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

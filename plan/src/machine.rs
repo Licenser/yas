@@ -24,7 +24,7 @@ pub struct Machine {
     pub lanes: Vec<Lane>,
     /// The cards and the CPU, by `DeviceId`.
     pub devices: Vec<Device>,
-    /// What a token takes before its first layer.
+    /// What a step takes before its first layer.
     pub begin: Seconds,
     /// What each layer takes besides its routed experts, by `Layer`: attention, norms, the router.
     pub layer_fixed: Vec<Seconds>,

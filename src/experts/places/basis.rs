@@ -255,7 +255,7 @@ impl State<'_> {
             vacant: vacant.collect(),
         };
         let told = self.told(&rows, Vec::new(), vec![Vec::new(); self.cards.len()]);
-        Basis::of(facts, told, self.sampled(), &self.heats)
+        Basis::of(facts, told, self.sampled(), self.step_heats.heats())
     }
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
@@ -328,6 +328,7 @@ impl State<'_> {
             layers: self.besides.layers().into_iter().map(Into::into).collect(),
             heads: self.besides.heads().into_iter().map(Into::into).collect(),
             experts: experts.collect(),
+            step: self.step_heats.tokens(),
         }
     }
 

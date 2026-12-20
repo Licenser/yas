@@ -1,7 +1,8 @@
-use super::{Heat, Heats, Weight};
+use super::{Heat, Heats, Steps, Weight};
 use crate::experts::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use yas_plan::units::StepTokens;
 
 /// Heats of two layers of `experts` experts, none picked yet.
 fn cold(experts: usize) -> Heats {
@@ -106,4 +107,65 @@ fn the_hottest_come_first_and_of_equals_the_last_layers() {
     heats.picked((0, ExpertId(0)), Picks(1), Weight::of(1));
     let order = [(0, 0), (1, 1), (1, 0), (0, 1)].map(|(row, id)| (row, ExpertId(id)));
     assert_eq!(heats.hottest(), order);
+}
+
+/// Steps of two layers of `experts` experts, none picked yet.
+fn cold_steps(experts: usize) -> Steps {
+    let mut steps = Steps::default();
+    for row in 0..2 {
+        steps.join(row, vec![Heat::NONE; experts]);
+    }
+    steps
+}
+
+proptest! {
+    /// Steps of one token heat experts as tokens do, so that answers without drafts are planned as before.
+    #[test]
+    fn steps_of_a_token_heat_experts_as_tokens_do(picks in vec(proptest::option::of(0_usize..3), 1..300)) {
+        let (mut tokens, mut steps) = (cold(3), cold_steps(3));
+        for pick in picks {
+            tokens.pass(1, 2);
+            steps.pass(1, 2);
+            if let Some(id) = pick {
+                tokens.picked((0, ExpertId(id)), Picks(1), Weight::of(1));
+                steps.picked((0, ExpertId(id)));
+            }
+        }
+        for id in (0..3).map(ExpertId) {
+            let [token, step] = [tokens.rate((0, id)), steps.heats().rate((0, id))];
+            prop_assert!((token - step).abs() < 1e-9, "{token} a token, {step} a step");
+        }
+    }
+
+    /// An expert that every step picks has a rate of one a step, however many tokens each step runs.
+    #[test]
+    fn an_expert_every_step_picks_has_a_rate_of_one(tokens in vec(1_usize..9, 400..500)) {
+        let mut steps = cold_steps(2);
+        for tokens in tokens {
+            steps.pass(tokens, 2);
+            steps.picked((0, ExpertId(0)));
+        }
+        let rate = steps.heats().rate((0, ExpertId(0)));
+        prop_assert!((rate - 1.0).abs() < 1e-3, "{rate}");
+    }
+}
+
+/// Steps run as many tokens as those of late, each step by its share of the layers; one before the first.
+#[test]
+fn steps_run_the_tokens_of_those_of_late() {
+    let mut steps = Steps::default();
+    for row in 0..4 {
+        steps.join(row, vec![Heat::NONE; 2]);
+    }
+    assert_eq!(steps.tokens(), StepTokens(1));
+    for _ in 0..200 {
+        steps.pass(1, 4);
+    }
+    assert_eq!(steps.tokens(), StepTokens(1));
+    for _ in 0..200 {
+        steps.pass(5, 3);
+        // A drafter's pass of a token through the layer left weighs a third as much.
+        steps.pass(1, 1);
+    }
+    assert_eq!(steps.tokens(), StepTokens(4));
 }

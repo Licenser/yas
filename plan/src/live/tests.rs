@@ -145,6 +145,32 @@ fn a_layer_that_no_answer_picked_from_is_cold() {
     Executor::new(machine.clone(), model, transition, plan, held).unwrap();
 }
 
+/// A machine takes the times of passes of as many tokens as yas told that steps run, and names those it
+/// lacks.
+#[test]
+fn a_machine_takes_the_times_of_steps_of_the_tokens_told() {
+    let mut stats = stats();
+    stats["lanes"]["step"] = json!(2);
+    let lacks = made(&stats, &experts());
+    let missing = "what layer 1 takes besides its experts in steps of 2 tokens";
+    assert!(
+        matches!(&lacks, Err(LiveError::Unmeasured(name)) if name == missing),
+        "{lacks:?}"
+    );
+    let layers = stats["lanes"]["layers"].as_array_mut().unwrap();
+    layers.push(json!({"row": 1, "tokens": 2, "milliseconds": 0.7, "age_seconds": 2.0}));
+    let machine = made(&stats, &experts()).unwrap().setup.machine;
+    assert_eq!(machine.layer_fixed, [Seconds::ms(0.5), Seconds::ms(0.7)]);
+    assert_eq!([machine.begin, machine.head], [0.625, 1.5].map(Seconds::ms));
+    stats["lanes"]["begins"] = json!([]);
+    let lacks = made(&stats, &experts());
+    let missing = "what a step of 2 tokens takes before its first layer";
+    assert!(
+        matches!(&lacks, Err(LiveError::Unmeasured(name)) if name == missing),
+        "{lacks:?}"
+    );
+}
+
 /// A value that yas has yet to measure is named.
 #[test]
 fn what_is_not_measured_is_named() {
