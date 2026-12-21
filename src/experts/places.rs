@@ -1171,6 +1171,14 @@ impl<'a> State<'a> {
         if let Some(filling) = &mut streaming.filling {
             filling.more = 0;
         }
+        if streaming.loan.pieces.is_empty() {
+            return Ok(false);
+        }
+        // A plan's places include those lent.
+        self.end_plan()?;
+        let Some(streaming) = &mut self.streaming else {
+            return Ok(false);
+        };
         let (c, pieces) = (streaming.card, &mut streaming.loan.pieces);
         if pieces.is_empty() {
             return Ok(false);

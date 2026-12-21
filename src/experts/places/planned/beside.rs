@@ -1,6 +1,7 @@
 //! The planner on a thread of its own, beside the steps.
 
 use crate::threads;
+use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
@@ -10,7 +11,7 @@ use yas_plan::live::{Told, Took, machine_of};
 use yas_plan::model::Model;
 use yas_plan::plan::{Plan, Transition};
 use yas_plan::planner::Hottest;
-use yas_plan::units::Bytes;
+use yas_plan::units::{Bytes, ExpertId};
 
 /// What a planner goes by.
 #[derive(Debug)]
@@ -20,6 +21,8 @@ pub(super) struct Ask {
     /// Where the experts lie once every move so far is done.
     pub(super) held: Holdings,
     pub(super) heats: Heats,
+    /// The experts that cards run from memory lent to them.
+    pub(super) lent: HashSet<ExpertId>,
 }
 
 /// What it gives: the moves to make and the plan after them, or none where no expert is to move.
@@ -96,7 +99,7 @@ fn planned(model: &Model, twice: Option<Bytes>, ask: &Ask) -> Answer {
         }
     };
     match Hottest::new(&machine, model) {
-        Ok(planner) => planner.within(twice).next(&ask.held, &ask.heats),
+        Ok(planner) => (planner.within(twice).lent(ask.lent.clone())).next(&ask.held, &ask.heats),
         Err(err) => {
             tracing::warn!("no plan: {err}");
             None

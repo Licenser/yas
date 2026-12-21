@@ -148,9 +148,9 @@ fn a_planner_gets_the_places_and_the_heats_as_they_are() {
     );
 }
 
-/// Memory lent to experts is no place of the basis: the experts copied there lie in memory.
+/// The memory lent to a card holds experts in places of the card's, and memory holds them too.
 #[test]
-fn experts_in_lent_memory_lie_in_memory() {
+fn experts_in_lent_memory_lie_on_the_card_and_in_memory() {
     let file = layer(1110);
     for cards in one_card() {
         let laid = loaded(file, cards.into_iter().take(1), 2, None);
@@ -166,7 +166,10 @@ fn experts_in_lent_memory_lie_in_memory() {
             .collect();
         assert_ne!(lent, []);
         assert!(lent.iter().all(|&one| state.home(one).is_some()));
-        assert_eq!((before.len(), slots(&state)), (2, before));
+        assert_eq!(before.len(), 2);
+        let mut both = [before, lent].concat();
+        both.sort_unstable();
+        assert_eq!(slots(&state), both);
     }
 }
 

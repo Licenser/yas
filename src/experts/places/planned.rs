@@ -22,6 +22,7 @@ use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
 use shown::{Log, Planning};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -125,6 +126,26 @@ impl<'a> State<'a> {
     /// Whether a pass through the layers of `rows` runs looped ones alone, as a pass that makes drafts does.
     pub(super) fn looped_alone(&self, rows: &Range<usize>) -> bool {
         !rows.is_empty() && rows.clone().all(|row| self.looped(row))
+    }
+
+    /// Whether a card runs `expert` from memory lent to it.
+    fn runs_lent(&self, expert: Owner) -> bool {
+        (self.cards.iter()).any(|card| card.runs(expert) && !card.runs_for_good(expert))
+    }
+
+    /// The experts of the layers of `rows`, by their place among them, that cards run from memory lent to them.
+    fn lent(&self, rows: &[usize]) -> HashSet<units::ExpertId> {
+        let mut lent = HashSet::new();
+        for (layer, &row) in rows.iter().enumerate() {
+            for id in (0..self.layer(row).routed.count()).map(ExpertId) {
+                if self.runs_lent((row, id)) {
+                    let (layer, index) = (u32::try_from(layer), u32::try_from(id.0));
+                    let (layer, index) = (layer.expect("a layer"), index.expect("an expert"));
+                    lent.insert(units::ExpertId::new(layer, index));
+                }
+            }
+        }
+        lent
     }
 
     /// Whether the layer of row `row` is one that steps run once more as often as they ask.
@@ -232,7 +253,8 @@ impl<'a> State<'a> {
     }
 
     /// The experts of the layers of `rows` in places of memory of `most` bytes or more: those that memory alone
-    /// holds, then those that a card holds too, each the coldest first.
+    /// holds, then those that a card holds too for good, and last those that a card runs from lent memory, as the
+    /// loan may end; each the coldest first.
     fn coldest_in_memory(&self, rows: &[usize], most: Bytes) -> Vec<Owner> {
         let experts = rows.iter().flat_map(|&row| {
             let ids = (0..self.layer(row).routed.count()).map(ExpertId);
@@ -247,7 +269,7 @@ impl<'a> State<'a> {
             .collect();
         held.sort_by_cached_key(|&expert| {
             let carded = self.cards.iter().any(|card| card.holds(expert));
-            (carded, self.heats.of(expert))
+            (self.runs_lent(expert), carded, self.heats.of(expert))
         });
         held
     }
@@ -260,6 +282,8 @@ impl<'a> State<'a> {
 
     /// Gives the places that a plan left to whoever moves the experts next.
     fn vacate(&mut self) {
+        // Memory lent to the cards may be given back once the plan is over.
+        (self.vacant.slots.iter_mut()).for_each(|slots| slots.retain(Place::lasts));
         if let Some(streaming) = &mut self.streaming {
             // The loan is measured anew, as a plan lends no more.
             streaming.loan.beside = None;
@@ -434,6 +458,7 @@ impl<'a> Planned<'a> {
                 sampling: state.sampled(),
                 held: executor.base().clone(),
                 heats: state.step_heats.told(rows, self.experts),
+                lent: state.lent(rows),
             });
         }
         Ok(())
@@ -653,7 +678,6 @@ impl<'a> Planned<'a> {
                 self.landed
                     .retain(|landed| (landed.card, landed.expert) != (card, expert));
                 let place = state.free_slot(card, expert);
-                debug_assert!(place.lasts(), "a slot that the plan has");
                 state.vacant.slots[card].push(place);
             }
             Order::Free { card: None, expert } => {

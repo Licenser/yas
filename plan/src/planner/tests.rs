@@ -278,6 +278,50 @@ fn the_coldest_make_way_within_what_memory_may_hold_twice() {
     assert!(!moves(Some(Bytes(0))).contains(&way));
 }
 
+/// Memory keeps the experts that cards run from memory lent to them: the next coldest that only memory holds
+/// makes way in their stead, and none where no other is left.
+#[test]
+fn memory_keeps_the_experts_that_lent_memory_runs() {
+    let machine = machine(&[(1, 3)], &[&[(1, 2)]], 10.0);
+    let model = model([1, 1], [9.0, 0.3, 0.0, 8.0, 0.0, 0.1]);
+    let held = [(CARD, 0, 0, 1), (CARD, 0, 1, 1), (HOST, 1, 0, 1)];
+    let held = [&held[..], &[(HOST, 1, 1, 1), (HOST, 1, 2, 1)]].concat();
+    let base = holdings(&machine, &model, &held);
+    let heats = Heats::steady(&model);
+    let leave = |lent: &[u32]| {
+        let lent = lent.iter().map(|&index| ExpertId::new(1, index)).collect();
+        let planner = Hottest::new(&machine, &model).unwrap().lent(lent);
+        let next = planner.next(&base, &heats);
+        let moves = next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves));
+        let leave = moves
+            .into_iter()
+            .filter(|(.., steps)| steps.contains(&(HOST, None)));
+        leave
+            .map(|(layer, index, _)| (layer, index))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(leave(&[]), [(1, 1)]);
+    assert_eq!(leave(&[1]), [(1, 2)]);
+    assert_eq!(leave(&[1, 2]), []);
+}
+
+/// Where cards run experts from lent memory, an expert copied to a card keeps its place in memory for the
+/// transition, as the place it goes to may be lent.
+#[test]
+fn memory_keeps_an_expert_copied_up_beside_lent_memory() {
+    let machine = machine(&[(1, 5)], &[&[(1, 2)]], 10.0);
+    let model = model([1, 1], [0.6, 0.15, 0.25, 0.1, 0.8, 0.1]);
+    let held = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)];
+    let held = held.map(|(layer, index)| (HOST, layer, index, 1));
+    let held = [&held[..], &[(CARD, 0, 1, 1), (CARD, 0, 2, 1)]].concat();
+    let base = holdings(&machine, &model, &held);
+    let planner = Hottest::new(&machine, &model).unwrap();
+    let planner = planner.lent([ExpertId::new(0, 1)].into());
+    let (transition, _) = planner.next(&base, &Heats::steady(&model)).unwrap();
+    let moves = told(&transition.moves);
+    assert!(moves.contains(&(1, 1, vec![(CARD, Some(1))])), "{moves:?}");
+}
+
 /// The copies of a transition are no more than their lane does in a cycle, but one where none is as quick,
 /// and then no layer waits for it before it can be done.
 #[test]

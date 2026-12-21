@@ -1,4 +1,5 @@
 use super::beside::Beside;
+use crate::experts::card::Place;
 use crate::experts::fixture::{
     DISK, Laid, MEMORY, both, drawn_alike, on, step, step_from, wait_for_copies,
 };
@@ -414,6 +415,25 @@ fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
             assert!(part.places.state().planned.is_some());
             assert!(!part.places.fills());
         }
+    }
+}
+
+/// A loan to a card ends the plan, whose places include it, before it ends, and no slot of it stays vacant.
+#[test]
+fn a_loan_ends_after_the_plan() {
+    let mut rng = StdRng::seed_from_u64(83);
+    let file = layer(84);
+    for cards in one_card() {
+        let part = loaded(file, cards.into_iter().take(1), 2, None);
+        plan(&part.places, slice::from_ref(&part.moe), &mut rng);
+        part.places.state().end_plan().unwrap();
+        lend(&part, cards[0], Bytes(2 * span(file).0));
+        step_of(&part, &tokens(1, &mut rng));
+        assert!(part.places.state().planned.is_some());
+        assert!(part.places.give_back(Bytes(usize::MAX)).unwrap());
+        let state = part.places.state();
+        assert!(state.planned.is_none());
+        assert!(state.vacant.slots.iter().flatten().all(Place::lasts));
     }
 }
 

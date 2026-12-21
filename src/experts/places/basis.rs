@@ -282,10 +282,10 @@ impl State<'_> {
         })
     }
 
-    /// The bytes of the slot of card `c` for good that runs `expert`, if one does.
+    /// The bytes of the slot of card `c` that runs `expert`, if one does, lent to it or its own.
     fn slot(&self, c: usize, expert: Owner) -> Option<Bytes> {
         let card = &self.cards[c];
-        card.size_of(expert).filter(|_| card.runs_for_good(expert))
+        card.size_of(expert).filter(|_| card.runs(expert))
     }
 
     /// The bytes of the place in memory that holds `expert`, if one does.

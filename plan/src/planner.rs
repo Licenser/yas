@@ -59,6 +59,8 @@ pub struct Hottest<'a> {
     starts: Vec<Seconds>,
     /// The most bytes of memory for experts that a card holds too, as far as others would leave for them.
     twice: Option<Bytes>,
+    /// The experts that cards run from memory lent to them beside their places, which memory keeps.
+    lent: HashSet<ExpertId>,
 }
 
 impl<'a> Hottest<'a> {
@@ -101,6 +103,7 @@ impl<'a> Hottest<'a> {
             cycle,
             starts,
             twice: None,
+            lent: HashSet::new(),
         })
     }
 
@@ -108,6 +111,12 @@ impl<'a> Hottest<'a> {
     /// bytes there.
     pub fn within(self, twice: Option<Bytes>) -> Self {
         Self { twice, ..self }
+    }
+
+    /// The same, but that cards run the experts `lent` from memory lent to them, which memory keeps, as the
+    /// loan may end.
+    pub fn lent(self, lent: HashSet<ExpertId>) -> Self {
+        Self { lent, ..self }
     }
 
     /// The layout to begin with and the transition to it from a cold start: the hottest experts on the
@@ -559,16 +568,25 @@ impl<'a, 'p> Draft<'a, 'p> {
                 break;
             }
             if let Some(place) = free.take(bytes, 1) {
-                self.copy(up, expert, place, Seconds(0.0));
+                self.up(up, expert, place);
             } else if let Some((over, place)) = coldest(&kept[0], bytes, heat) {
                 kept[0].get_mut(&place).and_then(Vec::pop);
                 self.leave(pool, over, Leaves::AtOnce);
-                self.copy(up, expert, place, Seconds(0.0));
+                self.up(up, expert, place);
             } else if let Some((over, place)) = coldest(&kept[1], bytes, heat) {
                 kept[1].get_mut(&place).and_then(Vec::pop);
                 let card = c;
                 blocked.push(Blocked { card, expert, over });
             }
+        }
+    }
+
+    /// Has `lane` copy `expert` from memory to a card's place of `place` bytes. Where cards run experts from lent
+    /// memory, the place may be lent, so memory keeps the expert until the next transition tells.
+    fn up(&mut self, lane: LaneId, expert: ExpertId, place: Bytes) {
+        self.copy(lane, expert, place, Seconds(0.0));
+        if !self.of.lent.is_empty() {
+            self.keep.insert(expert);
         }
     }
 
@@ -636,7 +654,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         let of = self.of;
         let mut twice: BySize<(InMemory, usize)> = BTreeMap::new();
         let mut once: BySize<Reverse<InMemory>> = BTreeMap::new();
-        for expert in of.model.every() {
+        for expert in of.model.every().filter(|expert| !of.lent.contains(expert)) {
             if let Some(place) = self.after.place(of.host, expert) {
                 let heat = self.heats.of(expert);
                 let one = InMemory { heat, expert };
