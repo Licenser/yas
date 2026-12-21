@@ -111,7 +111,7 @@ impl Followed {
         clippy::cast_precision_loss,
         reason = "tokens of requests, far below 2^52"
     )]
-    fn answered(&self) -> f64 {
+    pub(super) fn answered(&self) -> f64 {
         self.answered as f64 / self.requests.max(1) as f64
     }
 
@@ -131,24 +131,6 @@ impl Followed {
     )]
     pub(super) fn long_read(&self) -> f64 {
         self.long_read as f64 / self.long.max(1) as f64
-    }
-
-    /// The share of work that `takes` long which was done before the next request, on average over the requests,
-    /// each gap taken at the least of its doubling; all of it before any request came.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "counts of requests, far below 2^52"
-    )]
-    pub(super) fn done(&self, takes: Duration) -> f64 {
-        if self.requests == 0 || takes.is_zero() {
-            return 1.0;
-        }
-        let doublings = self.gaps.iter().enumerate();
-        let done = doublings.map(|(doubling, &gaps)| {
-            let least = Duration::from_millis(if doubling == 0 { 0 } else { 1 << doubling });
-            gaps as f64 * (least.as_secs_f64() / takes.as_secs_f64()).min(1.0)
-        });
-        done.sum::<f64>() / self.requests as f64
     }
 
     /// The span within which half the requests came, to the doubling: none before any came.

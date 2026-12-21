@@ -1031,8 +1031,9 @@ pub fn serve(
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
-    let mut following = Following::new(Instant::now(), TokenCount::of(PREFETCH_TOKENS));
-    let mut readying = Readying::default();
+    let long_reads = TokenCount::of(PREFETCH_TOKENS);
+    let mut following = Following::new(Instant::now(), long_reads);
+    let mut readying = Readying::new(long_reads);
     loop {
         let works: &mut [&mut dyn Work<Desk>] = &mut [
             &mut Scores,
@@ -1078,6 +1079,12 @@ pub fn serve(
             "after {after} the next request came in {gap:?}, read {} and answered {} tokens; after it so far {so_far}",
             read.0,
             sampled.0
+        );
+        let took = |span: &Span| (span.tokens, span.time());
+        let pace = &answered.pace;
+        readying.took(
+            pace.prefill.as_ref().map(took),
+            pace.decode.as_ref().map(took),
         );
         readying.ended(
             ended,

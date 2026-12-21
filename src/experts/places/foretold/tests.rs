@@ -1,11 +1,10 @@
-use super::{Map, Past, Read, Scoring};
+use super::{Map, Read, Scoring};
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::gpu::Bytes;
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
-use std::time::Duration;
 
 /// Each expert's size and whether the cards hold it for good, by row.
 type Layers = Vec<Vec<(Bytes, bool)>>;
@@ -128,7 +127,7 @@ proptest! {
             steps += 1;
         }
         prop_assert!(steps <= ladder.len() + 1, "{} steps", steps);
-        let (_, held) = scoring.scored(&mut Past::default());
+        let (_, held) = scoring.scored();
         prop_assert_eq!(held, each);
     }
 
@@ -159,46 +158,6 @@ proptest! {
             whole.picked(expert, Picks(picks));
         }
         prop_assert_eq!(parts.shares(), whole.shares());
-    }
-}
-
-proptest! {
-    /// A placement adds at most the bytes of the places the cards hold for good, and none where it ranks the experts
-    /// held first.
-    #[test]
-    fn a_placement_adds_at_most_the_places_held(layers in layers(), rates in vec(0_u8..4, 1..30)) {
-        let read = read(&layers);
-        let held = layers.iter().flatten().filter(|(_, held)| *held).map(|(size, _)| size.0).sum();
-        let rate = rate(&layers, &rates);
-        prop_assert!(read.adds(&rate).0 <= held);
-        let first = |(row, id): Owner| rate((row, id)) + if layers[row][id.0].1 { f64::from(u8::MAX) } else { 0.0 };
-        prop_assert_eq!(read.adds(first), Bytes(0));
-    }
-
-    /// From reads that took a set time for each token and for each pick missed, the least squares give back the
-    /// latter once the reads missed unlike shares of their picks, and nothing while all missed alike.
-    #[test]
-    fn a_missed_pick_takes_what_the_reads_tell(
-        per_token in 1e-5..1e-4_f64,
-        per_miss in 1e-6..1e-5_f64,
-        reads in vec((1_000_u32..10_000, prop::sample::select(vec![20_u32, 50, 80])), 2..8),
-    ) {
-        let mut past = Past::default();
-        for &(tokens, missed) in &reads {
-            let (picks, missed) = (tokens * 100, tokens * missed);
-            let took = Duration::from_secs_f64(f64::from(tokens) * per_token + f64::from(missed) * per_miss);
-            let (tokens, picks, held) = (u64::from(tokens), u64::from(picks), u64::from(picks - missed));
-            past.add(tokens, picks, held, held, took);
-        }
-        let alike = reads.iter().all(|&(_, missed)| missed == reads[0].1);
-        match past.missed() {
-            None => prop_assert!(alike),
-            Some(missed) => {
-                prop_assert!(!alike);
-                let off = (missed.as_secs_f64() - per_miss).abs() / per_miss;
-                prop_assert!(off < 1e-3, "{:?} for {}", missed, per_miss);
-            }
-        }
     }
 }
 

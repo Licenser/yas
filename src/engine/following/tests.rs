@@ -61,26 +61,6 @@ proptest! {
         }
     }
 
-    /// The work done before the next request is at most what the gaps allow, less the longer the work takes, and
-    /// never less where every gap is longer.
-    #[test]
-    fn the_work_done_in_the_gaps_grows_with_them(requests in requests(), takes in 1_u64..100_000, more in 1_u64..100_000) {
-        let longer: Vec<Request> = requests.iter().map(|&(gap, read, answered, ended)| (gap + more, read, answered, ended)).collect();
-        let (following, later) = (served(Instant::now(), &requests), served(Instant::now(), &longer));
-        let ms = Duration::from_millis;
-        for way in After::ALL {
-            let followed = following.after(way);
-            let done = followed.done(ms(takes));
-            let gaps: Vec<u64> = after(&requests, way).iter().map(|&(gap, _, _, _)| gap).collect();
-            let allowed = gaps.iter().map(|&gap| (ms(gap).as_secs_f64() / ms(takes).as_secs_f64()).min(1.0));
-            let allowed = allowed.sum::<f64>() / f64::from(u32::try_from(gaps.len().max(1)).unwrap_or(u32::MAX));
-            prop_assert!((0.0..=1.0).contains(&done), "{}", done);
-            prop_assert!(gaps.is_empty() || done <= allowed + f64::EPSILON, "{} done of {} allowed", done, allowed);
-            prop_assert!(followed.done(ms(takes + more)) <= done);
-            prop_assert!(later.after(way).done(ms(takes)) >= done);
-        }
-    }
-
     /// At least half the requests after an ending came within the span given for them, and fewer than half within
     /// half of it, where that is more than the first doubling.
     #[test]
