@@ -148,7 +148,7 @@ fn a_live_machine_links_ram_to_each_card_and_the_disk_and_each_device_to_its_mem
 
 /// Valid machines of two to six pools, each reached from the disk by its lanes, and one to four
 /// devices.
-fn machines() -> impl Strategy<Value = Machine> {
+pub(super) fn machines() -> impl Strategy<Value = Machine> {
     let sized = (2_u16..7).prop_flat_map(|pools| {
         let reach = (1..pools).map(move |to| (0..to).prop_map(move |from| (from, to)));
         let more = vec((0..pools, 1..pools), 0..6);

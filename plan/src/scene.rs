@@ -1,8 +1,12 @@
 //! A view of GLADOS's work: the machine's pools and devices, the links between them and how busy each
 //! was over some steps, laid out on a grid for a page to draw.
 
+mod drawing;
 #[cfg(test)]
 mod tests;
+mod words;
+
+pub use drawing::{Frame, LETTERING, Label, Lettering, Look, Point};
 
 use crate::flow::{DeviceWork, Flows, Moves, Now, Shown};
 use crate::machine::Machine;
@@ -121,6 +125,12 @@ pub struct Component {
     pub saturation: Option<Saturation>,
     pub shade: Shade,
     pub source: Source,
+    pub look: Look,
+    /// Where its picture is drawn.
+    pub picture: Frame,
+    pub label: Label,
+    /// What its hover panel says.
+    pub hover: Vec<String>,
 }
 
 /// What moved a second of the steps' time.
@@ -181,6 +191,12 @@ pub struct Link {
     pub saturation: Option<Saturation>,
     pub shade: Shade,
     pub what: Linked,
+    /// The curve it is drawn along, from its start through two control points to its end.
+    pub curve: [Point; 4],
+    /// A queue's name and figures.
+    pub label: Option<Label>,
+    /// What its hover panel says.
+    pub hover: Vec<String>,
 }
 
 /// A machine's components and links, and how busy each was over some steps.
@@ -199,6 +215,9 @@ pub struct Scene {
     /// The queues by the `LaneId` of their own lane, then the devices' runs by `DeviceId`.
     pub links: Vec<Link>,
     pub shades: [&'static str; SHADES.len()],
+    /// The width and height of the drawing.
+    pub size: Point,
+    pub lettering: Lettering,
 }
 
 /// The scene of what `flows` came to on `machine`, where things stand as `now` says.
@@ -245,6 +264,10 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
             saturation,
             shade: Shade::of(saturation),
             source,
+            look: Look::default(),
+            picture: Frame::default(),
+            label: Label::default(),
+            hover: Vec::new(),
         }
     });
 
@@ -278,6 +301,10 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
             } else {
                 Source::Modelled
             },
+            look: Look::default(),
+            picture: Frame::default(),
+            label: Label::default(),
+            hover: Vec::new(),
         }
     });
     let components = pools.chain(devices).collect();
@@ -320,6 +347,9 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
                 running: running.unwrap_or_default(),
                 ways,
             },
+            curve: [Point::default(); 4],
+            label: None,
+            hover: Vec::new(),
         }
     });
     let runs = machine.device_ids().map(|(id, its)| {
@@ -330,6 +360,9 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
             saturation,
             shade: Shade::of(saturation),
             what: Linked::Runs,
+            curve: [Point::default(); 4],
+            label: None,
+            hover: Vec::new(),
         }
     });
     let mut links: Vec<Link> = queues.chain(runs).collect();
@@ -339,7 +372,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
         links[at].track = before as u32;
     }
 
-    Scene {
+    let mut scene = Scene {
         steps: flows.steps,
         steps_per_second: per(flows.steps.0 as f64, time).map(PerSecond),
         waited: per(flows.waited.0, time).map(Share),
@@ -348,7 +381,11 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
         components,
         links,
         shades: SHADES,
-    }
+        size: Point::default(),
+        lettering: LETTERING,
+    };
+    drawing::draw(machine, &mut scene);
+    scene
 }
 
 /// So much a second of `time`, where any passed.
