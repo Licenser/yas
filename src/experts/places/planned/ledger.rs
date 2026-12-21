@@ -162,9 +162,15 @@ impl Ledger {
 
     /// Whether the layer of `expert` runs now, so that its experts stay where they are.
     pub(super) fn runs(&self, expert: Owner) -> bool {
-        let running = self.executor.computing().map(|running| running.item);
+        let running = [self.executor.computing(), self.executor.again()];
         let layer = self.layer(expert.0);
-        layer.is_some_and(|layer| running == Some(Item::Layer(layer)))
+        let runs = |layer| {
+            running
+                .iter()
+                .flatten()
+                .any(|run| run.item == Item::Layer(layer))
+        };
+        layer.is_some_and(runs)
     }
 
     /// Whether moves are on their way or wait to start.

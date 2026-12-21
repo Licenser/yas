@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
-use crate::model::Model;
+use crate::model::{LayerType, Model};
 use crate::units::{
     Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
     StepTokens,
@@ -175,6 +175,8 @@ pub struct LayerExperts {
     pub experts: u32,
     pub bytes: u64,
     pub picks: u32,
+    #[serde(default)]
+    pub layer_type: LayerType,
 }
 
 /// What `/api/experts` says of them: each layer's in each place, with their shares of its picks.
@@ -348,7 +350,11 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
     let layer_fixed = told.experts.iter().map(|layer| {
         let name = format!("what layer {} takes besides its experts{steps}", layer.row);
         let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, tokens));
-        ages.time(&name, time.map(|time| time.took))
+        match (time, layer.layer_type) {
+            // Steps that pass a looped layer by run it only once more, beside their items.
+            (None, LayerType::Looped) => Ok(Seconds(0.0)),
+            (time, _) => ages.time(&name, time.map(|time| time.took)),
+        }
     });
     let layer_fixed = layer_fixed.collect::<Result<_, LiveError>>()?;
     let of_step = |times: &[PassTime]| {
@@ -424,6 +430,6 @@ fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveErr
         expert_bytes: layers.iter().map(|layer| Bytes(layer.bytes)).collect(),
         picks: Picks(first.picks),
         chances,
-        types: Vec::new(),
+        types: layers.iter().map(|layer| layer.layer_type).collect(),
     })
 }

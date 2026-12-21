@@ -1,4 +1,6 @@
-use crate::experts::fixture::{DISK, Laid, MEMORY, both, drawn_alike, on, step, wait_for_copies};
+use crate::experts::fixture::{
+    DISK, Laid, MEMORY, both, drawn_alike, on, step, step_from, wait_for_copies,
+};
 use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
 use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
@@ -20,6 +22,14 @@ const ROUNDING: f64 = 0.05;
 /// Layers whose experts lie in `cards`, in memory and on disk, every other of larger experts, and the same
 /// layers with every expert on the first card.
 fn laid(cards: &[&'static Gpu]) -> [(Arc<Places<'static>>, Vec<Moe<'static>>); 2] {
+    laid_with(cards, 0)
+}
+
+/// As [`laid`], the last `looped` layers of the first a drafter's, which steps run once more.
+fn laid_with(
+    cards: &[&'static Gpu],
+    looped: usize,
+) -> [(Arc<Places<'static>>, Vec<Moe<'static>>); 2] {
     let kinds = [GgmlType::IQ1_M, GgmlType::IQ4_NL].into_iter().cycle();
     let file = |(seed, kind)| drawn_alike(EXPERTS, seed, DIM, kind);
     let files: Vec<&Gguf> = (1200..).zip(kinds.take(LAYERS)).map(file).collect();
@@ -35,7 +45,7 @@ fn laid(cards: &[&'static Gpu]) -> [(Arc<Places<'static>>, Vec<Moe<'static>>); 2
         7 => DISK,
         _ => MEMORY,
     };
-    let part = laid_in(&files, cards.iter().copied(), settings, seat);
+    let part = laid_in(&files, cards.iter().copied(), settings, seat, looped);
     let whole = laid_by(&files, cards[..1].iter().copied(), |_| on(0));
     [part, whole].map(|(places, mut layers)| {
         // Steps give what the routed experts do, with a table or without.
@@ -154,6 +164,38 @@ fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
             places.state().end_plan().unwrap();
             assert_eq!(count(&places.state()), there);
             assert!(!places.state().moving());
+        }
+    }
+}
+
+/// Passes through a looped layer alone run beside the plan, after steps through it or through the layers before
+/// it, and give what they give with every expert on the card; the plan goes on through them.
+#[test]
+fn passes_through_a_looped_layer_alone_run_beside_the_plan() {
+    let mut rng = StdRng::seed_from_u64(77);
+    let last = LAYERS - 1;
+    for [gpu, _] in one_card() {
+        for runs in [LAYERS, last] {
+            let [(places, layers), (all, whole)] = laid_with(&[gpu], 1);
+            plan(&places, &layers, &mut rng);
+            let steps = || {
+                let state = places.state();
+                state.planned.as_ref().map(|planned| planned.log.steps.0)
+            };
+            let first = steps().unwrap();
+            for at in 1..=10 {
+                let x = tokens(1, &mut rng);
+                let what = format!("step {at} through {runs} layers");
+                let got = step(&places, &layers[..runs], &x);
+                let want = step(&all, &whole[..runs], &x);
+                for (got, want) in sums(&got).iter().zip(sums(&want)) {
+                    assert_within(ROUNDING, got, &want, &what);
+                }
+                let got = step_from(&places, last, &layers[last..], &x);
+                let want = step_from(&all, last, &whole[last..], &x);
+                assert_within(ROUNDING, &sums(&got)[0], &sums(&want)[0], &what);
+                assert_eq!(steps(), Some(first + at), "{what}");
+            }
         }
     }
 }

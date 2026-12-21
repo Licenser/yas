@@ -2,6 +2,7 @@ use super::{Heat, Heats, Steps, Weight};
 use crate::experts::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use yas_plan::model::LayerType;
 use yas_plan::units::StepTokens;
 
 /// Heats of two layers of `experts` experts, none picked yet.
@@ -109,13 +110,17 @@ fn the_hottest_come_first_and_of_equals_the_last_layers() {
     assert_eq!(heats.hottest(), order);
 }
 
-/// Steps of two layers of `experts` experts, none picked yet.
-fn cold_steps(experts: usize) -> Steps {
+/// Steps of two layers of `experts` experts, none picked yet, the second of `second` type.
+fn steps_of(experts: usize, second: LayerType) -> Steps {
     let mut steps = Steps::default();
-    for row in 0..2 {
-        steps.join(row, vec![Heat::NONE; experts]);
-    }
+    steps.join(0, vec![Heat::NONE; experts], LayerType::Once);
+    steps.join(1, vec![Heat::NONE; experts], second);
     steps
+}
+
+/// Steps of two layers of `experts` experts that run once a step, none picked yet.
+fn cold_steps(experts: usize) -> Steps {
+    steps_of(experts, LayerType::Once)
 }
 
 proptest! {
@@ -125,7 +130,7 @@ proptest! {
         let (mut tokens, mut steps) = (cold(3), cold_steps(3));
         for pick in picks {
             tokens.pass(1, 2);
-            steps.pass(1, 2);
+            steps.pass(1, 0..2);
             if let Some(id) = pick {
                 tokens.picked((0, ExpertId(id)), Picks(1), Weight::of(1));
                 steps.picked((0, ExpertId(id)));
@@ -142,7 +147,7 @@ proptest! {
     fn an_expert_every_step_picks_has_a_rate_of_one(tokens in vec(1_usize..9, 400..500)) {
         let mut steps = cold_steps(2);
         for tokens in tokens {
-            steps.pass(tokens, 2);
+            steps.pass(tokens, 0..2);
             steps.picked((0, ExpertId(0)));
         }
         let rate = steps.heats().rate((0, ExpertId(0)));
@@ -151,21 +156,59 @@ proptest! {
 }
 
 /// Steps run as many tokens as those of late, each step by its share of the layers; one before the first.
+/// Passes through looped layers alone are no steps.
 #[test]
 fn steps_run_the_tokens_of_those_of_late() {
     let mut steps = Steps::default();
     for row in 0..4 {
-        steps.join(row, vec![Heat::NONE; 2]);
+        steps.join(row, vec![Heat::NONE; 2], LayerType::Once);
+    }
+    steps.join(4, vec![Heat::NONE; 2], LayerType::Looped);
+    assert_eq!(steps.tokens(), StepTokens(1));
+    for _ in 0..200 {
+        steps.pass(1, 0..4);
+        steps.pass(8, 4..5);
     }
     assert_eq!(steps.tokens(), StepTokens(1));
     for _ in 0..200 {
-        steps.pass(1, 4);
-    }
-    assert_eq!(steps.tokens(), StepTokens(1));
-    for _ in 0..200 {
-        steps.pass(5, 3);
-        // A drafter's pass of a token through the layer left weighs a third as much.
-        steps.pass(1, 1);
+        steps.pass(5, 0..3);
+        // A pass of a token through the layer left weighs a third as much.
+        steps.pass(1, 3..4);
     }
     assert_eq!(steps.tokens(), StepTokens(4));
+}
+
+proptest! {
+    /// An expert that every run of a looped layer picks gets as many picks a step as the layer runs in the
+    /// steps that run it, the step's own run among them or not, and keeps that rate through steps that run
+    /// only the other layers, so that a drafter that rests stays as hot as it was.
+    #[test]
+    fn a_looped_layer_ages_only_with_the_steps_it_runs_in(
+        runs in 1_u32..4,
+        within in any::<bool>(),
+        rest in 1_usize..200,
+    ) {
+        let mut steps = steps_of(2, LayerType::Looped);
+        let [once, looped] = [(0, ExpertId(0)), (1, ExpertId(0))];
+        for _ in 0..600 {
+            steps.pass(1, if within { 0..2 } else { 0..1 });
+            steps.picked(once);
+            for run in 0..runs {
+                if run > 0 || !within {
+                    steps.pass(1, 1..2);
+                }
+                steps.picked(looped);
+            }
+        }
+        let rate = |steps: &Steps, expert| steps.heats().rate(expert);
+        let drafted = rate(&steps, looped);
+        prop_assert!((drafted - f64::from(runs)).abs() < 1e-3, "{drafted}");
+        prop_assert!((rate(&steps, once) - 1.0).abs() < 1e-3);
+        for _ in 0..rest {
+            steps.pass(1, 0..1);
+            steps.picked(once);
+        }
+        prop_assert!((rate(&steps, looped) - drafted).abs() < 1e-9);
+        prop_assert!((rate(&steps, once) - 1.0).abs() < 1e-3);
+    }
 }

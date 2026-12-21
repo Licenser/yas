@@ -181,10 +181,21 @@ pub(super) fn wait_for_copies(gpu: &Gpu) {
 /// as a model runs a step: each layer's outputs of the picks, a row each in their order, or their sums where
 /// the card has none of its experts.
 pub(super) fn step<'a>(places: &Places<'a>, layers: &[Moe<'a>], x: &[f32]) -> Vec<Vec<f32>> {
+    step_from(places, 0, layers, x)
+}
+
+/// As [`step`], through `layers` of the rows from `first` on.
+pub(super) fn step_from<'a>(
+    places: &Places<'a>,
+    first: usize,
+    layers: &[Moe<'a>],
+    x: &[f32],
+) -> Vec<Vec<f32>> {
     let gpu = places.first().unwrap();
     let kernels = RowKernels::new(gpu).unwrap();
     let tokens = x.len() / layers[0].width();
-    let mut held = (places.pass(Some(gpu), 0..layers.len(), tokens, None)).unwrap();
+    let rows = first..first + layers.len();
+    let mut held = (places.pass(Some(gpu), rows, tokens, None)).unwrap();
     held.ready(layers).unwrap();
     let x = gpu.upload(x).unwrap();
     let outs = layers.iter().map(|moe| {

@@ -255,7 +255,7 @@ impl State<'_> {
             vacant: vacant.collect(),
         };
         let told = self.told(&rows, Vec::new(), vec![Vec::new(); self.cards.len()]);
-        Basis::of(facts, told, self.sampled(), self.step_heats.heats())
+        Basis::of(facts, told, self.sampled(), &self.step_heats.heats())
     }
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
@@ -318,6 +318,7 @@ impl State<'_> {
                 experts: counted(layer.routed.count()),
                 bytes: sized(layer.needs(ExpertId(0))).0,
                 picks: counted(layer.used),
+                layer_type: layer.runs,
             }
         });
         let cards = self.cards.iter().zip(cards);

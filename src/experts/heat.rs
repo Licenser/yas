@@ -6,6 +6,8 @@ mod tests;
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Owner, Picks};
 use std::cmp::{Ordering, Reverse};
+use std::ops::Range;
+use yas_plan::model::LayerType;
 use yas_plan::units::{Experts, StepTokens};
 
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
@@ -117,10 +119,15 @@ impl Heats {
     }
 
     /// Notes `picks` of `expert` by tokens of the running pass, each of `weight`.
-    pub(super) fn picked(&mut self, (row, id): Owner, picks: Picks, weight: Weight) {
-        let halvings = self.tokens / HALVED_OVER;
+    pub(super) fn picked(&mut self, expert: Owner, picks: Picks, weight: Weight) {
+        self.add(expert, f64::from(picks.0) * weight.0, self.tokens);
+    }
+
+    /// Adds `weight` to the heat of `expert` after `tokens` tokens.
+    fn add(&mut self, (row, id): Owner, weight: f64, tokens: f64) {
+        let halvings = tokens / HALVED_OVER;
         let heat = &mut self.experts[row][id.0];
-        let now = (heat.0 - halvings).exp2() + f64::from(picks.0) * weight.0;
+        let now = (heat.0 - halvings).exp2() + weight;
         *heat = Heat(now.log2() + halvings);
     }
 
@@ -142,40 +149,109 @@ impl Heats {
     }
 }
 
-/// How hot each expert is in steps, a step that picks it counting once however many of its tokens do, and
-/// how many tokens steps ran of late.
+/// How hot each expert is in the steps its layer runs in, a step that picks it counting once however many of
+/// its tokens do, and how many tokens steps ran of late.
 #[derive(Debug, Default)]
 pub(super) struct Steps {
+    /// Each expert's heat against its layer's clock.
     heats: Heats,
-    /// The steps and their tokens of late, each step by its share of the layers, halved over as many steps
-    /// as a pick's weight.
+    clocks: Vec<Clock>,
+    /// The layers that run once a step.
+    once: usize,
+    /// The steps and their tokens of late, each step by its share of the layers that run once, halved over as
+    /// many steps as a pick's weight.
     run: f64,
     tokens: f64,
 }
 
+/// The steps a layer ran in, a looped one counting once until the next step begins.
+#[derive(Clone, Copy, Debug, Default)]
+struct Clock {
+    steps: f64,
+    joined: bool,
+    looped: bool,
+    /// Whether the looped layer ran since the step began.
+    counted: bool,
+}
+
 impl Steps {
-    /// Takes in the layer of row `row`, whose experts are as hot as `heats`.
-    pub(super) fn join(&mut self, row: usize, heats: Vec<Heat>) {
+    /// Takes in the layer of row `row`, whose experts are as hot as `heats`, which steps run as `runs` says.
+    pub(super) fn join(&mut self, row: usize, heats: Vec<Heat>, runs: LayerType) {
         self.heats.join(row, heats);
+        if self.clocks.len() <= row {
+            self.clocks.resize(row + 1, Clock::default());
+        }
+        let looped = runs == LayerType::Looped;
+        self.clocks[row] = Clock {
+            joined: true,
+            looped,
+            ..Clock::default()
+        };
+        self.once = self
+            .clocks
+            .iter()
+            .filter(|clock| clock.joined && !clock.looped)
+            .count();
     }
 
-    /// Notes that a step of `tokens` tokens runs through `layers` of the layers.
-    pub(super) fn pass(&mut self, tokens: usize, layers: usize) {
-        let share = float(layers) / float(self.heats.layers.max(1));
-        let kept = (-share / HALVED_OVER).exp2();
-        self.run = self.run * kept + share;
-        self.tokens = self.tokens * kept + float(tokens) * share;
-        self.heats.pass(1, layers);
+    /// Notes that a pass of `tokens` tokens runs through the layers of `rows`: a step where it runs any that
+    /// run once a step.
+    pub(super) fn pass(&mut self, tokens: usize, rows: Range<usize>) {
+        let clocks = self.clocks.get(rows.clone()).unwrap_or_default();
+        let once = clocks
+            .iter()
+            .filter(|clock| clock.joined && !clock.looped)
+            .count();
+        if once > 0 {
+            for clock in &mut self.clocks {
+                clock.counted = false;
+            }
+            let share = float(once) / float(self.once.max(1));
+            let kept = (-share / HALVED_OVER).exp2();
+            self.run = self.run * kept + share;
+            self.tokens = self.tokens * kept + float(tokens) * share;
+        }
+        let clocks = self.clocks.get_mut(rows).unwrap_or_default();
+        for clock in clocks
+            .iter_mut()
+            .filter(|clock| clock.joined && !clock.counted)
+        {
+            clock.steps += 1.0;
+            clock.counted = clock.looped;
+        }
     }
 
     /// Notes that the running step picked `expert`.
     pub(super) fn picked(&mut self, expert: Owner) {
-        self.heats.picked(expert, Picks(1), Weight::of(1));
+        let steps = self.clocks[expert.0].steps;
+        self.heats.add(expert, Weight::of(1).0, steps);
     }
 
-    /// How hot the experts are, a step as a token.
-    pub(super) fn heats(&self) -> &Heats {
-        &self.heats
+    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them, against one clock.
+    pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
+        let heats = rows.iter().flat_map(|&row| {
+            let halvings = self.clocks[row].steps / HALVED_OVER;
+            let heats = self.heats.experts[row].iter();
+            heats.map(move |heat| yas_plan::heat::Heat::of(heat.0 - halvings))
+        });
+        yas_plan::heat::Heats::noted(0.0, experts, heats.collect())
+    }
+
+    /// How hot the experts are, a step as a token, against one clock.
+    pub(super) fn heats(&self) -> Heats {
+        let clocks = self.clocks.iter().map(|clock| clock.steps / HALVED_OVER);
+        let rows = self
+            .heats
+            .experts
+            .iter()
+            .zip(clocks.chain(std::iter::repeat(0.0)));
+        let at_once = rows
+            .map(|(heats, halvings)| heats.iter().map(|heat| Heat(heat.0 - halvings)).collect());
+        Heats {
+            tokens: 0.0,
+            layers: self.heats.layers,
+            experts: at_once.collect(),
+        }
     }
 
     /// The tokens of a step of late, to the nearest whole one.

@@ -55,6 +55,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, mem, ptr};
+use yas_plan::model::LayerType;
 
 /// What the experts' places start from.
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +141,8 @@ struct Layer<'a> {
     used: usize,
     /// Whether memory holds each expert.
     backed: Vec<Backed>,
+    /// How steps run it.
+    runs: LayerType,
 }
 
 impl Layer<'_> {
@@ -397,6 +400,20 @@ impl<'a> Places<'a> {
     ///
     /// When a token goes to more experts than fit in `u32`.
     pub fn join(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>) {
+        self.join_as(gguf, row, moe, LayerType::Once);
+    }
+
+    /// As [`Places::join`], a layer that a step runs once more as often as it asks: a drafter's.
+    ///
+    /// # Panics
+    ///
+    /// When a token goes to more experts than fit in `u32`.
+    pub fn join_looped(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>) {
+        self.join_as(gguf, row, moe, LayerType::Looped);
+    }
+
+    /// Takes in `moe` as a layer that steps run as `runs` says.
+    fn join_as(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>, runs: LayerType) {
         moe.row = row;
         moe.bonus = self.bonus;
         let experts = moe.routed.count();
@@ -407,7 +424,7 @@ impl<'a> Places<'a> {
         };
         let mut state = self.state();
         state.heats.join(row, (0..experts).map(heat).collect());
-        state.step_heats.join(row, (0..experts).map(heat).collect());
+        (state.step_heats).join(row, (0..experts).map(heat).collect(), runs);
         for card in &mut state.cards {
             card.join(row, experts);
         }
@@ -419,6 +436,7 @@ impl<'a> Places<'a> {
             gguf,
             used: moe.router.used(),
             backed: vec![Backed::No; experts],
+            runs,
         });
     }
 
@@ -622,10 +640,17 @@ impl<'a> Places<'a> {
         let mut state = self.state();
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
-        let by_plan = state.moves_by_plan(tokens);
-        if by_plan && state.goes_on(&rows) {
-            state.by_plan(ByPlan::begin)?;
+        let way = if state.beside_plan(&rows) {
+            Way::Beside
+        } else if state.moves_by_plan(tokens) {
+            Way::Plan
         } else {
+            Way::Picks
+        };
+        let by_plan = way != Way::Picks;
+        if way == Way::Plan && state.goes_on(&rows) {
+            state.by_plan(ByPlan::begin)?;
+        } else if way != Way::Beside {
             state.end_plan()?;
         }
         let mut turn = (gpu.filter(|_| few))
@@ -640,7 +665,7 @@ impl<'a> Places<'a> {
             state.make_room(tokens, lending)?;
             state.heats.pass(tokens, rows.len());
             if few {
-                state.step_heats.pass(tokens, rows.len());
+                state.step_heats.pass(tokens, rows.clone());
             }
         }
         let settled = state.settled(here);
@@ -658,6 +683,7 @@ impl<'a> Places<'a> {
             rows,
             tokens,
             settled,
+            way,
             trades,
             ahead: Vec::new(),
             next: None,
@@ -1727,13 +1753,12 @@ impl<'a> State<'a> {
     }
 
     /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
-    /// wants those it lacks, unless copies fill a memory or plans alone move experts. A trial teaches nothing.
-    fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>) {
+    /// wants those it lacks, unless copies fill a memory or the pass goes `by_plan`. A trial teaches nothing.
+    fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>, by_plan: bool) {
         if self.moves == Moves::Nothing {
             return;
         }
         let filling = self.filling();
-        let by_plan = self.moves_by_plan(tokens);
         let weight = Weight::of(tokens);
         for Picked {
             expert,
@@ -1755,6 +1780,17 @@ impl<'a> State<'a> {
     }
 }
 
+/// How a pass moves experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// By what its layers pick.
+    Picks,
+    /// By a plan, a step of which it is.
+    Plan,
+    /// Not at all: it runs looped layers alone, beside a plan.
+    Beside,
+}
+
 /// A pass's hold on every expert's place.
 pub struct Held<'p, 'a> {
     state: MutexGuard<'p, State<'a>>,
@@ -1765,6 +1801,7 @@ pub struct Held<'p, 'a> {
     tokens: usize,
     /// Whether its card runs every expert there is, so that none moves.
     settled: bool,
+    way: Way,
     /// Whether the pass is still to choose its trades.
     trades: bool,
     /// Copies of layers' experts queued ahead of them, by the layers' rows, and their bytes.
@@ -2130,8 +2167,14 @@ impl<'a> Held<'_, 'a> {
         if self.under_way().is_some() {
             self.timed()?;
         }
-        let row = moe.map(|moe| moe.row);
-        (self.state).by_plan(|planned, state| planned.enter(state, row))?;
+        let (row, way) = (moe.map(|moe| moe.row), self.way);
+        (self.state).by_plan(|planned, state| {
+            if way == Way::Beside {
+                planned.again(state, row)
+            } else {
+                planned.enter(state, row)
+            }
+        })?;
         let to = row.map_or(Part::Head, Part::Layer);
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.times(to)) {
             let gpu = self.state.cards[self.here].gpu;
@@ -2168,9 +2211,9 @@ impl<'a> Held<'_, 'a> {
                 state.list(expert);
             }
         }
-        if state.moves_by_plan(self.tokens) {
+        if self.way != Way::Picks {
             if let Some((row, tokens, picked)) = self.picked.take() {
-                state.learn(row, tokens, picked);
+                state.learn(row, tokens, picked, true);
             }
             // A layer whole on the card ends within its capture, which takes in no copies.
             if state.cards[self.here].gpu.is_capturing() {
@@ -2188,7 +2231,7 @@ impl<'a> Held<'_, 'a> {
             let run = row + 1 - self.rows.start;
             state.queue_trades(run, self.rows.len())?;
         }
-        state.learn(row, tokens, picked);
+        state.learn(row, tokens, picked, false);
         Ok(())
     }
 
@@ -2207,7 +2250,8 @@ impl<'a> Held<'_, 'a> {
                 let routed = &self.state.layer(row).routed;
                 routed.count_picks(*expert, *tokens, PickedIn::Steps);
             }
-            self.state.learn(row, tokens, picked);
+            self.state
+                .learn(row, tokens, picked, self.way != Way::Picks);
         }
         Ok(())
     }
@@ -2225,8 +2269,13 @@ impl<'a> Held<'_, 'a> {
         }
         self.keep_up()?;
         self.catch_up()?;
-        if self.state.moves_by_plan(self.tokens) {
-            self.state.by_plan(ByPlan::end)?;
+        if self.way != Way::Picks {
+            if self.way == Way::Beside {
+                self.state
+                    .by_plan(|planned, state| planned.again(state, None))?;
+            } else {
+                self.state.by_plan(ByPlan::end)?;
+            }
             return self.report();
         }
         let retries = mem::take(&mut self.state.retries);

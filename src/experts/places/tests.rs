@@ -1005,21 +1005,26 @@ pub(super) fn laid_by(
     cards: impl IntoIterator<Item = &'static Gpu>,
     seat: impl Fn(Owner) -> Seat,
 ) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
-    laid_in(files, cards, Settings::default(), seat)
+    laid_in(files, cards, Settings::default(), seat, 0)
 }
 
-/// As [`laid_by`], with `settings`.
+/// As [`laid_by`], with `settings`, the last `looped` layers a drafter's, which steps run once more.
 pub(super) fn laid_in(
     files: &[&'static Gguf],
     cards: impl IntoIterator<Item = &'static Gpu>,
     settings: Settings,
     seat: impl Fn(Owner) -> Seat,
+    looped: usize,
 ) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
     let places = Places::new(cards, settings).unwrap();
     let gpu = places.first();
     let join = |(row, file): (usize, &&'static Gguf)| {
         let mut layer = layer_in(file, 2, 0.0);
-        places.join(file, row, &mut layer);
+        if row + looped < files.len() {
+            places.join(file, row, &mut layer);
+        } else {
+            places.join_looped(file, row, &mut layer);
+        }
         read_dense(&mut layer, gpu);
         layer
     };

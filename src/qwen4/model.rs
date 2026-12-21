@@ -671,9 +671,11 @@ impl<'a> Model<'a> {
     /// them beside room for a context, the others onto the GPU.
     fn place(&mut self, gguf: &'a Gguf) -> Result<(), LoadError> {
         let (gpu, places) = (self.gpu, Arc::clone(&self.places));
-        let next = self.next.iter_mut().map(|next| &mut next.layer);
-        for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
+        for (row, layer) in self.layers.iter_mut().enumerate() {
             places.join(gguf, row, &mut layer.moe.routed);
+        }
+        if let Some(next) = &mut self.next {
+            places.join_looped(gguf, self.layers.len(), &mut next.layer.moe.routed);
         }
         let (config, drafts) = (self.config.clone(), self.next.is_some());
         let looked_up = self.ple.key.cols();

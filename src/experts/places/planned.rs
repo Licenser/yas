@@ -31,6 +31,7 @@ use std::{io, mem, thread};
 use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
 use yas_plan::live::{HOST, card_of, machine_of};
 use yas_plan::machine::Alike;
+use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Item, Plan, Transition};
 use yas_plan::units::{self, Experts, PoolId};
 
@@ -109,15 +110,38 @@ impl<'a> State<'a> {
     /// Whether a step through the layers of `rows` goes on by the plan of the one before.
     pub(super) fn goes_on(&self, rows: &Range<usize>) -> bool {
         let planned = self.planned.as_ref();
-        planned.is_some_and(|planned| planned.goes_on(rows))
+        planned.is_some_and(|planned| planned.goes_on(&self.with_looped(rows.clone())))
+    }
+
+    /// Whether a pass through the layers of `rows` runs beside the plan: they are looped ones of it alone.
+    pub(super) fn beside_plan(&self, rows: &Range<usize>) -> bool {
+        let within = |planned: &Planned| {
+            let range = &planned.range;
+            !rows.is_empty() && range.start <= rows.start && rows.end <= range.end
+        };
+        self.planned.as_deref().is_some_and(within) && rows.clone().all(|row| self.looped(row))
+    }
+
+    /// Whether the layer of row `row` is one that steps run once more as often as they ask.
+    fn looped(&self, row: usize) -> bool {
+        let layer = self.layers.get(row).and_then(Option::as_ref);
+        layer.is_some_and(|layer| layer.runs == LayerType::Looped)
+    }
+
+    /// `rows` and the rows of the looped layers right after them, which steps through `rows` run once more.
+    fn with_looped(&self, rows: Range<usize>) -> Range<usize> {
+        let joined = self.layers.len().max(rows.end);
+        let end = (rows.end..joined).find(|&row| !self.looped(row));
+        rows.start..end.unwrap_or(joined)
     }
 
     /// Has the steps through the layers of `rows` go by a plan from now on, once all is timed that a planner
     /// goes by; gives whether they do.
     pub(super) fn go_by_plan(&mut self, rows: &Range<usize>) -> Result<bool, GpuError> {
-        if self.unplanned {
+        if self.unplanned || rows.clone().all(|row| self.looped(row)) {
             return Ok(false);
         }
+        let rows = &self.with_looped(rows.clone());
         if self.disk.as_ref().is_some_and(Disk::reads_ahead) {
             tracing::trace!("no plan yet: experts are read ahead of a layer");
             return Ok(false);
@@ -359,6 +383,29 @@ impl<'a> Planned<'a> {
         self.go_to(state, Item::Begin)
     }
 
+    /// Runs the looped layer of row `row` once more beside the item computed, once the run before ended; with
+    /// none, ends that run.
+    pub(super) fn again(
+        &mut self,
+        state: &mut State<'a>,
+        row: Option<usize>,
+    ) -> Result<(), GpuError> {
+        state.ran();
+        if let Some(run) = self.ledger.executor().again() {
+            self.tell(state, Input::Computed(run))?;
+        }
+        let Some(layer) = row.and_then(|row| self.ledger.layer(row)) else {
+            return self.poll(state).map(drop);
+        };
+        self.tell(state, Input::Again(layer))?;
+        while self.ledger.executor().again().is_none() {
+            if !self.poll(state)? {
+                thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+
     /// Goes on to the layer of row `row`, or past the last, once the moves are done that are due by then.
     pub(super) fn enter(
         &mut self,
@@ -383,7 +430,7 @@ impl<'a> Planned<'a> {
                 told: state.told(rows, self.memory.clone(), self.cards.clone()),
                 sampling: state.sampled(),
                 held: executor.base().clone(),
-                heats: state.step_heats.heats().told(rows, self.experts),
+                heats: state.step_heats.told(rows, self.experts),
             });
         }
         Ok(())

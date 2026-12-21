@@ -2,6 +2,7 @@ use super::{LiveError, setup};
 use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
+use crate::model::LayerType;
 use crate::planner::Hottest;
 use crate::sim::{Workload, simulate};
 use crate::units::{Bytes, ExpertId, LaneId, Layer, Seconds, Slots, Tokens};
@@ -165,6 +166,29 @@ fn a_machine_takes_the_times_of_steps_of_the_tokens_told() {
     stats["lanes"]["begins"] = json!([]);
     let lacks = made(&stats, &experts());
     let missing = "what a step of 2 tokens takes before its first layer";
+    assert!(
+        matches!(&lacks, Err(LiveError::Unmeasured(name)) if name == missing),
+        "{lacks:?}"
+    );
+}
+
+/// A model's layers are of the types told; a looped one that no step runs at its item takes no time there,
+/// as a layer of the other type has to.
+#[test]
+fn a_looped_layer_takes_no_time_where_steps_do_not_run_it() {
+    let mut stats = stats();
+    stats["lanes"]["experts"][1]["layer_type"] = json!("looped");
+    stats["lanes"]["layers"] =
+        json!([{"row": 0, "tokens": 1, "milliseconds": 0.25, "age_seconds": 2.0}]);
+    let live = made(&stats, &experts()).unwrap();
+    assert_eq!(live.setup.model.types, [LayerType::Once, LayerType::Looped]);
+    assert_eq!(
+        live.setup.machine.layer_fixed,
+        [Seconds::ms(0.25), Seconds(0.0)]
+    );
+    stats["lanes"]["experts"][1]["layer_type"] = json!("once");
+    let missing = "what layer 1 takes besides its experts";
+    let lacks = made(&stats, &experts());
     assert!(
         matches!(&lacks, Err(LiveError::Unmeasured(name)) if name == missing),
         "{lacks:?}"

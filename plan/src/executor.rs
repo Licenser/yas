@@ -674,6 +674,11 @@ impl Executor {
         self.transition.is_none() && self.next.is_none()
     }
 
+    /// The run of a looped layer once more that is under way, if one is.
+    pub fn again(&self) -> Option<Computing> {
+        self.again.and_then(Again::computing)
+    }
+
     /// The cycle whose token is the next to come, while it is not there.
     pub fn awaits(&self) -> Option<Cycle> {
         (!self.place.token).then_some(self.place.cycle)

@@ -482,7 +482,7 @@ impl<'a> Drafter<'a> {
             .collect::<Result<Vec<_>, LoadError>>()?;
         let row = backbone.layers.len();
         for stage in &mut stages {
-            places.join(gguf, row + stage.layer, &mut stage.moe);
+            places.join_looped(gguf, row + stage.layer, &mut stage.moe);
         }
         let mut around = match settings.kind {
             Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),
