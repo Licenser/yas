@@ -161,6 +161,11 @@ impl<'a> Routed<'a> {
         space.expect("a place in memory")
     }
 
+    /// Has expert `id` lie in `home`, where its bytes lie, and gives the place it lay in before.
+    pub(super) fn rehome(&self, id: ExpertId, Home(home): Home) -> Home {
+        Home(self.homes[id.0].swap(home, Ordering::AcqRel))
+    }
+
     /// Gives up expert `id`'s place in memory, which holds the expert no longer.
     pub(super) fn leave(&self, id: ExpertId) -> Home {
         Home(self.homes[id.0].swap(NOWHERE, Ordering::AcqRel))

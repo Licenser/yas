@@ -8,6 +8,7 @@ pub(super) mod disk;
 mod fixture;
 mod moves;
 mod planned;
+mod pool;
 #[cfg(test)]
 mod tests;
 pub mod unused;

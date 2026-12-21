@@ -110,8 +110,13 @@ impl<'a> State<'a> {
     /// Has memory hold `expert` in `home`, where its bytes lie.
     pub(super) fn house_one(&mut self, expert: Owner, home: Home) {
         let (row, id) = expert;
+        let pool = self.disk.as_mut().and_then(|disk| disk.pool.as_mut());
         let layer = self.layers[row].as_mut().expect("a layer that joined");
-        layer.routed.settle(id, home);
+        match pool.filter(|pool| pool.holds(expert)) {
+            // A step read it into the executor's places meanwhile, which take back theirs.
+            Some(pool) => pool.rehomed(expert, layer.routed.rehome(id, home)),
+            None => layer.routed.settle(id, home),
+        }
         layer.backed[id.0] = Backed::Yes;
         self.list(expert);
     }

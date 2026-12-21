@@ -56,6 +56,18 @@ impl Beside {
         })
     }
 
+    /// One that never plans.
+    #[cfg(test)]
+    pub(super) fn idle() -> Self {
+        let (asks, _) = channel();
+        let (_, answers) = channel();
+        Self {
+            asks,
+            answers,
+            asked: false,
+        }
+    }
+
     /// Has it plan by `ask`, unless it still plans.
     pub(super) fn ask(&mut self, ask: impl FnOnce() -> Ask) {
         if !self.asked {

@@ -1,7 +1,9 @@
+use super::beside::Beside;
 use crate::experts::fixture::{
     DISK, Laid, MEMORY, both, drawn_alike, on, step, step_from, wait_for_copies,
 };
 use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
+use crate::experts::places::pool::Pool;
 use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
 };
@@ -98,7 +100,7 @@ fn count(state: &State) -> (usize, Vec<usize>) {
         .experts()
         .filter(|&(row, id)| state.layer(row).routed.space(id).is_some());
     let disk = state.disk.iter();
-    let free = disk.map(|disk| disk.free.len() + disk.aside.as_ref().map_or(0, Vec::len));
+    let free = disk.map(|disk| disk.free.len() + disk.pool.as_ref().map_or(0, Pool::vacant));
     let homes = homes.count() + free.sum::<usize>() + state.vacant.homes.len();
     let slots = state.cards.iter().enumerate().map(|(c, card)| {
         let held = state.experts().filter(|&expert| card.runs_for_good(expert));
@@ -283,6 +285,67 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
     }
 }
 
+/// A step reads the expert it picks from disk alone into the executor's own places, which the plan counts as
+/// disk, so its experts lie as it says; the next step finds it there and reads nothing.
+#[test]
+fn misses_go_to_places_of_the_executor_that_the_plan_counts_as_disk() {
+    let mut rng = StdRng::seed_from_u64(82);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        // The first plan moves nothing, and no other comes.
+        places.state().planned.as_mut().unwrap().planner = Beside::idle();
+        let lies = |state: &State, expert: Owner| {
+            state.layer(expert.0).routed.space(expert.1).is_some()
+                || state.cards.iter().any(|card| card.holds(expert))
+        };
+        // A token that picks one expert from disk alone, whose place no other read takes.
+        let (x, read) = iter::repeat_with(|| tokens(1, &mut rng))
+            .find_map(|x| {
+                let state = places.state();
+                let picks = picked(&layers, &x).into_iter();
+                match picks.filter(|&one| !lies(&state, one)).collect::<Vec<_>>()[..] {
+                    [read] => Some((x, read)),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        let seen = || {
+            let state = places.state();
+            let held = state
+                .planned
+                .as_ref()
+                .unwrap()
+                .ledger
+                .executor()
+                .base()
+                .clone();
+            let disk = state.disk.as_ref().unwrap();
+            let pool = disk.pool.as_ref().unwrap();
+            (held, disk.waited, pool.places(), pool.holds(read))
+        };
+        let (held, waited, pool, _) = seen();
+        step(&places, &layers, &x);
+        let (after, read_once, kept, holds) = seen();
+        assert!(holds, "{read:?} in the pool");
+        assert!(read_once > waited, "a layer reads {read:?}");
+        assert_eq!(
+            (&after, kept),
+            (&held, pool),
+            "the plan's experts after a miss"
+        );
+        step(&places, &layers, &x);
+        let (after, waits, kept, holds) = seen();
+        assert!(holds, "{read:?} in the pool");
+        assert_eq!(waits, read_once, "a step reads {read:?} again");
+        assert_eq!(
+            (&after, kept),
+            (&held, pool),
+            "the plan's experts after a hit"
+        );
+    }
+}
+
 /// Steps of an answer without drafts leave the experts on the cards where they are while no plan can be made
 /// yet, and move them once the answer has drafts.
 #[test]
@@ -389,12 +452,11 @@ fn a_read_beside_the_steps_tells_what_it_took() {
         let mut state = places.state();
         state.end_plan().unwrap();
         let (row, id) = (0, ExpertId(7));
-        let needs = state.layer(row).needs(id);
         let routed = Arc::clone(&state.layer(row).routed);
-        let disk = state.disk.as_mut().unwrap();
-        let mut free = disk.free.iter();
-        let at = free.position(|home| routed.at(home).size() >= needs);
-        let home = disk.free.swap_remove(at.unwrap());
+        let mut held = (0..EXPERTS)
+            .map(ExpertId)
+            .filter(|&one| routed.space(one).is_some());
+        let home = state.free_home((row, held.next().unwrap()));
         let disk = state.disk.as_ref().unwrap();
         let read = disk.read_beside(state.layer(row), id, &home, Arc::default());
         let (experts, took) = read.unwrap().recv().unwrap().unwrap().unwrap();

@@ -291,7 +291,8 @@ impl State<'_> {
     /// The bytes of the place in memory that holds `expert`, if one does.
     fn home(&self, (row, id): Owner) -> Option<Bytes> {
         let space = self.layer(row).routed.space(id);
-        let held = space.filter(|_| self.backed((row, id)) == Backed::Yes);
+        let held =
+            space.filter(|_| self.backed((row, id)) == Backed::Yes && !self.pooled((row, id)));
         held.map(Space::size)
     }
 
