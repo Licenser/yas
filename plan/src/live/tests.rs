@@ -1,4 +1,4 @@
-use super::{HOST, LiveError, Setup, pool_of, setup};
+use super::{HOST, LiveError, Setup, Told, Took, machine_of, names, pool_of, setup};
 use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
@@ -385,4 +385,34 @@ fn a_setup_has_the_times_of_the_drafting_told() {
     };
     let left = told.without(experts);
     assert_eq!([left.first, left.further], [2.0, 0.0].map(Seconds::ms));
+}
+
+/// The view of GLADOS names each card's memory, link and device by the GPU's ordinal, in place order.
+#[test]
+fn names_tell_the_gpu_of_each_card() {
+    let mut stats = stats();
+    let card = |ordinal: u32| {
+        let mut card = stats["lanes"]["cards"][0].clone();
+        card["ordinal"] = json!(ordinal);
+        card
+    };
+    stats["lanes"]["cards"] = json!([card(3), card(1)]);
+    let told: Told = serde_json::from_value(stats["lanes"].clone()).unwrap();
+    let sampling = Took {
+        milliseconds: 0.05,
+        age_seconds: 4.0,
+    };
+    let machine = machine_of(&told, Some(sampling)).unwrap();
+    let names = names(&machine, &told);
+    assert_eq!(names.pools, ["Disk", "RAM", "VRAM · GPU 3", "VRAM · GPU 1"]);
+    assert_eq!(names.devices, ["CPU", "GPU 3", "GPU 1"]);
+    let lanes: Vec<_> = machine
+        .lanes
+        .iter()
+        .map(|lane| lane.name.as_str())
+        .collect();
+    assert_eq!(lanes, ["read", "up3", "down3", "up1", "down1"]);
+    let pcie = ["PCIe · GPU 3", "PCIe · GPU 1"];
+    let want = ["Read", pcie[0], pcie[0], pcie[1], pcie[1]];
+    assert_eq!(names.lanes, want);
 }

@@ -10,11 +10,13 @@ use crate::units::{
     Bytes, DeviceId, ExpertId, LaneId, MoveCount, PlaceCount, PoolId, Rates, RunCount, Seconds,
     StepCount,
 };
+use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::AddAssign;
 
 /// What had an expert move.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum By {
     /// A plan's move.
     Plan,
@@ -211,7 +213,7 @@ fn add_each<T: Default>(ours: &mut Vec<T>, theirs: &[T], add: impl Fn(&mut T, &T
 }
 
 /// A move to show.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Shown {
     /// The expert, by the model's row of its layer.
     pub expert: ExpertId,

@@ -7,6 +7,7 @@ mod tests;
 use crate::executor::Holdings;
 use crate::machine::{Adds, Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
 use crate::model::{LayerType, Model, ModelError, Own};
+use crate::scene::Names;
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates,
     Seconds, Slots, StepTokens,
@@ -328,6 +329,42 @@ pub fn setup_of(
         },
         oldest: (name, Seconds(age)),
     })
+}
+
+/// What a view of GLADOS calls the pools, lanes and devices of `machine`, made of what yas `told`.
+pub fn names(machine: &Machine, told: &Told) -> Names {
+    let gpu = |pool: PoolId| {
+        let card = card_of(pool).and_then(|card| told.cards.get(card));
+        card.map(|card| card.ordinal)
+    };
+    let pools = machine.pool_ids().map(|(id, pool)| match (id, gpu(id)) {
+        (DISK, _) => "Disk".to_owned(),
+        (HOST, _) => "RAM".to_owned(),
+        (_, Some(n)) => format!("VRAM · GPU {n}"),
+        (_, None) => pool.name.clone(),
+    });
+    let lanes =
+        machine
+            .lanes
+            .iter()
+            .map(|lane| match (lane.from, gpu(lane.from).or(gpu(lane.to))) {
+                (_, Some(n)) => format!("PCIe · GPU {n}"),
+                (DISK, None) => "Read".to_owned(),
+                (_, None) => lane.name.clone(),
+            });
+    let devices = machine
+        .devices
+        .iter()
+        .map(|device| match (device.pool, gpu(device.pool)) {
+            (HOST, _) => "CPU".to_owned(),
+            (_, Some(n)) => format!("GPU {n}"),
+            (_, None) => device.name.clone(),
+        });
+    Names {
+        pools: pools.collect(),
+        lanes: lanes.collect(),
+        devices: devices.collect(),
+    }
 }
 
 /// The machine of what yas `told`, as [`setup_of`] gives it.

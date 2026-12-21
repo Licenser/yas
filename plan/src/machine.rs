@@ -6,7 +6,7 @@ mod tests;
 
 use crate::plan::Item;
 use crate::units::{
-    Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rates, Seconds, Slots, StepTokens, Tokens,
+    Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rate, Rates, Seconds, Slots, StepTokens, Tokens,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -135,6 +135,16 @@ pub struct Lane {
     pub slots: Slots,
     /// The lane whose slots its copies take, where both go over one queue.
     pub over: Option<LaneId>,
+}
+
+impl Lane {
+    /// The most it copies a second, with as many of its slots busy as go the fastest together.
+    pub fn most(&self) -> Rate {
+        // Rates go by doublings, so the first count of each doubling stands for all of it.
+        let doublings = 0..=self.slots.0.max(1).ilog2();
+        let rates = doublings.map(|doubling| self.rates.at(1 << doubling).0);
+        Rate(rates.fold(0.0, f64::max))
+    }
 }
 
 /// What runs experts: a card or the CPU.

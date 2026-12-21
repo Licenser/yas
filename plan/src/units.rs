@@ -349,3 +349,16 @@ pub struct MoveCount(pub u64);
 /// How many times a device ran an item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RunCount(pub u64);
+
+/// How busy something was: the share of a span its work took, or of its places taken; above 1 where
+/// the work outran the rate it is modelled at.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Saturation(pub f64);
+
+/// So many of something a second.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct PerSecond(pub f64);
+
+/// A part of a whole, from none at 0 to all of it at 1.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Share(pub f64);

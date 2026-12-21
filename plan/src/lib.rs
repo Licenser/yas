@@ -8,6 +8,7 @@
 //! - [`sim`]: feeds the executor events from a modelled machine and records a [`trace`].
 //! - [`heat`]: the picks each expert got of late, for a planner to go by.
 //! - [`flow`]: what moves and the devices' runs came to over steps, for a view of GLADOS's work.
+//! - [`scene`]: that view: the machine's parts, the links between them and how busy each was.
 //! - [`recording`]: picks and drafts recorded from a model that ran, to play back in the simulator.
 //! - `program`: a step as text, with what came of it.
 //! - [`page`]: the HTML page that shows a trace.
@@ -35,6 +36,7 @@ pub mod planner;
 pub mod program;
 pub mod recording;
 mod roles;
+pub mod scene;
 pub mod sim;
 pub mod trace;
 pub mod units;
