@@ -1,4 +1,4 @@
-use super::Hottest;
+use super::{Hottest, Near};
 use crate::example::{Skew, machines, model as example_model};
 use crate::executor::Holdings;
 use crate::heat::Heats;
@@ -8,8 +8,8 @@ use crate::plan::{Entry, Plan, Target, Transition};
 use crate::sim::{Workload, simulate_by};
 use crate::trace::Trace;
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layers, Picks, PlaceCount, PoolId, Rate, Rates,
-    Seconds, Slots, Tokens,
+    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
+    Rates, Seconds, Slots, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -320,6 +320,143 @@ fn memory_keeps_an_expert_copied_up_beside_lent_memory() {
     let (transition, _) = planner.next(&base, &Heats::steady(&model)).unwrap();
     let moves = told(&transition.moves);
     assert!(moves.contains(&(1, 1, vec![(CARD, Some(1))])), "{moves:?}");
+}
+
+/// A layer next to another takes no free place that the other's read needs for an expert only the disk holds,
+/// and the coldest of a layer further away makes way instead.
+#[test]
+fn a_near_layer_takes_no_place_that_a_read_needs() {
+    let mut machine = machine(&[(1, 4), (2, 3)], &[], 10.0);
+    machine.layer_fixed = vec![Seconds::ms(1.0); 3];
+    let mut model = model([1, 1], [1.0, 1.0, 0.2, 1.0, 5.0, 0.1, 1.0, 1.0, 0.1]);
+    (model.layers, model.experts) = (Layers(3), Experts(3));
+    model.expert_bytes.push(mb(2));
+    let held = [
+        (0, 0, 1),
+        (0, 1, 1),
+        (0, 2, 1),
+        (1, 0, 1),
+        (2, 0, 2),
+        (2, 1, 2),
+    ];
+    let held = held.map(|(layer, index, place)| (HOST, layer, index, place));
+    let base = holdings(&machine, &model, &held);
+    let heats = Heats::steady(&model);
+    let moves = |planner: Hottest| told(&planner.next(&base, &heats).unwrap().0.moves);
+    let planner = || Hottest::new(&machine, &model).unwrap();
+    assert_eq!(moves(planner()), [(1, 1, vec![(HOST, Some(2))])]);
+    let moves = moves(planner().near(Near::new(0..3, 1)));
+    assert!(moves.contains(&(1, 1, vec![(HOST, Some(1))])), "{moves:?}");
+    assert!(moves.contains(&(0, 2, vec![(HOST, None)])), "{moves:?}");
+    assert_eq!(moves.len(), 2, "{moves:?}");
+}
+
+/// An expert back from a card takes the place of a colder one of its layer only where a read then finds that
+/// one a place: here that of an expert of another layer, which a read may take.
+#[test]
+fn an_expert_back_from_a_card_leaves_none_of_its_layer_without_a_place() {
+    let model = model([2, 1], [2.0, 8.0, 0.5, 1.0, 1.0, 1.0]);
+    let moves = |host: &[(u64, u32)], other: u64| {
+        let machine = machine(host, &[&[(2, 1)]], 10.0);
+        let held = [
+            (CARD, 0, 0, 2),
+            (HOST, 0, 1, 2),
+            (HOST, 0, 2, 2),
+            (HOST, 1, 0, 1),
+        ];
+        let held = [&held[..], &[(HOST, 1, 1, 1), (HOST, 1, 2, other)]].concat();
+        let base = holdings(&machine, &model, &held);
+        let next = next(&machine, &model, &base);
+        next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves))
+    };
+    let (way, back) = ((0, 2, vec![(HOST, None)]), (0, 0, vec![(HOST, Some(2))]));
+    let moves_over_large = moves(&[(1, 2), (2, 3)], 2);
+    assert!(moves_over_large.contains(&way), "{moves_over_large:?}");
+    assert!(moves_over_large.contains(&back), "{moves_over_large:?}");
+    assert_eq!(moves(&[(1, 3), (2, 2)], 1), []);
+}
+
+/// Whatever the places, sizes, layout, heats, rows and reach, a transition leaves each layer as many places
+/// for a prompt's read of its experts that only the disk holds as it has of them, or no fewer than before.
+#[test]
+fn a_read_finds_each_layer_its_places_after_a_transition() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut changed = 0;
+    for round in 0..400 {
+        let layers = rng.random_range(2..=4u32);
+        let model = Model {
+            name: "test".to_owned(),
+            layers: Layers(layers),
+            experts: Experts(4),
+            expert_bytes: (0..layers).map(|_| mb(rng.random_range(1..=3))).collect(),
+            picks: Picks(1),
+            chances: (0..4 * layers).map(|_| Chance(rng.random())).collect(),
+            types: Vec::new(),
+        };
+        let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..6u32)));
+        let (host, card) = (counts(), counts());
+        let mut machine = machine(&host, &[&card], rng.random_range(0.2..5.0));
+        machine.layer_fixed = vec![Seconds::ms(1.0); layers as usize];
+        let mut left = [host, card];
+        let mut base = Holdings::cold(&machine, &model);
+        for expert in model.every() {
+            let bytes = model.bytes(expert);
+            let wants = rng.random_range(0..4);
+            for (n, pool) in [(1, HOST), (2, CARD)] {
+                let fits = left[n - 1]
+                    .iter_mut()
+                    .find(|(mb_, count)| mb(*mb_) >= bytes && *count > 0);
+                if let Some((place, count)) = fits.filter(|_| wants & n != 0) {
+                    *count -= 1;
+                    base.put(pool, expert, mb(*place));
+                }
+            }
+        }
+        let mut rows = vec![0usize];
+        for _ in 1..layers {
+            rows.push(rows[rows.len() - 1] + rng.random_range(1..=2));
+        }
+        let reach = rng.random_range(0..=2);
+        let planner = Hottest::new(&machine, &model).unwrap();
+        let planner = planner.near(Near::new(rows.iter().copied(), reach));
+        let Some((transition, plan)) = planner.next(&base, &Heats::steady(&model)) else {
+            continue;
+        };
+        assert_eq!(transition.check(&plan, &machine, &model), Ok(()), "{round}");
+        let mut after = base.clone();
+        for entry in &transition.moves {
+            for step in &entry.steps {
+                let (pool, place) = (step.target.pool(), step.target.place_in(step.target.pool()));
+                match place {
+                    Some(place) => after.put(pool, entry.expert, place),
+                    None => after.clear(pool, entry.expert),
+                }
+            }
+        }
+        let short = |held: &Holdings, layer: u32| {
+            let bytes = model.expert_bytes[layer as usize];
+            let alone = model.experts_of(Layer(layer)).filter(|&expert| {
+                held.place(HOST, expert).is_none() && held.place(CARD, expert).is_none()
+            });
+            let fitting = host.iter().filter(|(mb_, _)| mb(*mb_) >= bytes);
+            let fitting: i64 = fitting.map(|(_, count)| i64::from(*count)).sum();
+            let near = (0..layers)
+                .filter(|&other| rows[layer as usize].abs_diff(rows[other as usize]) <= reach);
+            let near = near.flat_map(|other| model.experts_of(Layer(other)));
+            let taken =
+                near.filter(|&expert| held.place(HOST, expert).is_some_and(|place| place >= bytes));
+            alone.count() as i64 - (fitting - taken.count() as i64)
+        };
+        for layer in 0..layers {
+            let (before, now) = (short(&base, layer), short(&after, layer));
+            assert!(
+                now <= before.max(0),
+                "{round}: layer {layer} {before} -> {now}"
+            );
+        }
+        changed += usize::from(after != base);
+    }
+    assert!(changed > 100, "{changed}");
 }
 
 /// The copies of a transition are no more than their lane does in a cycle, but one where none is as quick,

@@ -10,7 +10,7 @@ use yas_plan::heat::Heats;
 use yas_plan::live::{Told, Took, machine_of};
 use yas_plan::model::Model;
 use yas_plan::plan::{Plan, Transition};
-use yas_plan::planner::Hottest;
+use yas_plan::planner::{Hottest, Near};
 use yas_plan::units::{Bytes, ExpertId};
 
 /// What a planner goes by.
@@ -99,7 +99,14 @@ fn planned(model: &Model, twice: Option<Bytes>, ask: &Ask) -> Answer {
         }
     };
     match Hottest::new(&machine, model) {
-        Ok(planner) => (planner.within(twice).lent(ask.lent.clone())).next(&ask.held, &ask.heats),
+        Ok(planner) => {
+            let near = Near::new(
+                ask.told.experts.iter().map(|layer| layer.row),
+                ask.told.near,
+            );
+            let planner = planner.within(twice).lent(ask.lent.clone()).near(near);
+            planner.next(&ask.held, &ask.heats)
+        }
         Err(err) => {
             tracing::warn!("no plan: {err}");
             None
