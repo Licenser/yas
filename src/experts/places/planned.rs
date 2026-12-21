@@ -32,7 +32,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 use std::{io, mem, thread};
 use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
-use yas_plan::live::{HOST, card_of, machine_of};
+use yas_plan::live::{HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
 use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Item, Plan, Transition};
@@ -183,8 +183,9 @@ impl<'a> State<'a> {
         (self.cards.iter()).any(|card| card.runs(expert) && !card.runs_for_good(expert))
     }
 
-    /// The experts of the layers of `rows`, by their place among them, that cards run from memory lent to them.
-    fn lent(&self, rows: &[usize]) -> HashSet<units::ExpertId> {
+    /// The experts of the layers of `rows`, by their place among them, that cards run from memory lent to them, and
+    /// those that the moves to come of `executor` copy to the card that memory is lent to, as they may land in it.
+    fn lent(&self, rows: &[usize], executor: &Executor) -> HashSet<units::ExpertId> {
         let mut lent = HashSet::new();
         for (layer, &row) in rows.iter().enumerate() {
             for id in (0..self.layer(row).routed.count()).map(ExpertId) {
@@ -194,6 +195,9 @@ impl<'a> State<'a> {
                     lent.insert(units::ExpertId::new(layer, index));
                 }
             }
+        }
+        if let Some(streaming) = &self.streaming {
+            lent.extend(executor.copies_to(pool_of(streaming.card)));
         }
         lent
     }
@@ -530,7 +534,7 @@ impl<'a> Planned<'a> {
             sampling: state.sampled(),
             held: executor.ahead(),
             heats: state.step_heats.told(rows, self.experts),
-            lent: state.lent(rows),
+            lent: state.lent(rows, executor),
         });
         Ok(())
     }

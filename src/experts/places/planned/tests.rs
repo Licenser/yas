@@ -20,7 +20,7 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yas_plan::heat::Heats;
-use yas_plan::live::{Told, setup_of};
+use yas_plan::live::{Told, pool_of, setup_of};
 use yas_plan::planner::Hottest;
 use yas_plan::units::Chance;
 use yas_plan::units::StepTokens;
@@ -457,6 +457,53 @@ fn memory_lent_to_experts_may_go_while_steps_go_by_a_plan() {
             assert!(part.places.state().planned.is_some());
             assert!(!part.places.fills());
         }
+    }
+}
+
+/// While moves handed over are still to come, the planner is asked with those they copy to the card that memory is
+/// lent to among the lent, as they may land in it.
+#[test]
+fn the_copies_to_come_to_the_card_with_lent_memory_count_as_lent() {
+    let mut rng = StdRng::seed_from_u64(86);
+    let file = layer(84);
+    for cards in one_card() {
+        let part = loaded(file, cards.into_iter().take(1), 2, None);
+        plan(&part.places, slice::from_ref(&part.moe), &mut rng);
+        let (listening, asks, answers) = Beside::listening();
+        part.places.state().planned.as_mut().unwrap().planner = listening;
+        step_of(&part, &tokens(1, &mut rng));
+        let ask = asks.try_recv().expect("a step's end asks");
+        // Heats other than those the experts lie by, so that the planner moves some.
+        let count = ask.told.experts.iter().map(|layer| layer.experts as usize);
+        let chances = (0..count.sum()).map(|_| Chance(rng.random())).collect();
+        let setup = setup_of(&ask.told, ask.sampling, chances).unwrap().setup;
+        let planner = Hottest::new(&setup.machine, &setup.model).unwrap();
+        let next = planner
+            .lent(ask.lent.clone())
+            .next(&ask.held, &Heats::steady(&setup.model));
+        answers
+            .send(Some(next.expect("moves towards other heats")))
+            .unwrap();
+        step_of(&part, &tokens(1, &mut rng));
+        let ahead = asks.try_recv().expect("the next step's end asks again");
+        let state = part.places.state();
+        let executor = state.planned.as_ref().unwrap().ledger.executor();
+        let card = pool_of(
+            state
+                .streaming
+                .as_ref()
+                .expect("memory lent to a card")
+                .card,
+        );
+        let comes = setup.model.every().filter(|&expert| {
+            ahead.held.holds(card, expert) && !executor.base().holds(card, expert)
+        });
+        let comes: Vec<_> = comes.collect();
+        assert!(!comes.is_empty(), "the moves copy some to the card");
+        assert!(
+            comes.iter().all(|expert| ahead.lent.contains(expert)),
+            "{comes:?}"
+        );
     }
 }
 
