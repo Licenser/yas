@@ -8,6 +8,7 @@ use crate::openai::{
     ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Model, ModelId, ModelList,
     Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
 };
+use crate::stats::glados::Glados;
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
@@ -29,7 +30,7 @@ use std::mem;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -64,6 +65,7 @@ pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
         .route("/api/markdown", post(markdown))
         .route("/api/stats", get(stats))
         .route("/api/experts", get(experts))
+        .route("/api/glados", get(glados))
         .route("/api/loading", get(loading))
         .with_state(Arc::new(api));
     match key {
@@ -235,6 +237,22 @@ async fn experts(
 ) -> Result<Json<Experts>, ApiError> {
     let Query(Asked { heat }) = asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
     Ok(Json(api.engine()?.experts(heat)))
+}
+
+/// How often a page that watches GLADOS's work asks.
+#[derive(Deserialize)]
+struct Watching {
+    every_ms: u64,
+}
+
+/// GLADOS's work since the page last asked; the engine records it while pages ask.
+async fn glados(
+    State(api): State<Arc<Api>>,
+    asked: Result<Query<Watching>, QueryRejection>,
+) -> Result<Json<Glados>, ApiError> {
+    let Query(Watching { every_ms }) =
+        asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
+    Ok(Json(api.engine()?.glados(Duration::from_millis(every_ms))))
 }
 
 /// A markdown text to translate.

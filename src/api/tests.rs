@@ -168,6 +168,12 @@ fn experts(query: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
 
+/// A request for GLADOS's work, with `query` after the path.
+fn glados(query: &str) -> Request<Body> {
+    let path = format!("/api/glados{query}");
+    Request::get(path).body(Body::empty()).unwrap()
+}
+
 async fn call(app: Router, request: Request<Body>) -> (StatusCode, String) {
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
@@ -703,6 +709,31 @@ async fn experts_without_a_model_are_unavailable() {
     let (status, error) = call(router(None, None), experts("")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
+}
+
+/// An ask for GLADOS's work turns the engine's watch on; before GLADOS has a machine it shows no scene.
+#[tokio::test]
+async fn an_ask_for_glados_turns_the_watch_on() {
+    let (engine, _jobs) = handle(1000, 1);
+    let watch = Arc::clone(engine.watch());
+    let app = router(Some(loaded(engine)), None);
+    assert!(!watch.watched());
+    let (status, body) = call(app, glados("?every_ms=1000")).await;
+    assert_eq!(
+        (status, json_of(&body)),
+        (StatusCode::OK, json!({"scene": null}))
+    );
+    assert!(watch.watched());
+}
+
+/// An ask that tells no period is a bad request, and one without a model is unavailable.
+#[tokio::test]
+async fn glados_needs_the_period_and_a_model() {
+    let (engine, _jobs) = handle(1000, 1);
+    let (status, _) = call(router(Some(loaded(engine)), None), glados("")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(router(None, None), glados("?every_ms=1000")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

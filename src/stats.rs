@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 pub(crate) mod fixture;
+pub mod glados;
 pub(crate) mod scale;
 #[cfg(test)]
 mod tests;

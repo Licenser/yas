@@ -34,6 +34,7 @@ use crate::prompt::form::{Answer, Form};
 use crate::prompt::{PromptError, Prompter};
 use crate::sampler::Recommended;
 use crate::sequence::MARKS;
+use crate::stats::glados::{Glados, Watch};
 use crate::stats::{Board, ConversationCount, Conversations, Experts, Heat, Stats};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -49,7 +50,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unused::Unused;
 
@@ -165,6 +166,7 @@ pub struct Engine {
     recommended: Recommended,
     jobs: Entry<Job>,
     board: Arc<Board>,
+    watch: Arc<Watch>,
 }
 
 impl Engine {
@@ -185,6 +187,7 @@ impl Engine {
             recommended,
             jobs,
             board: Arc::new(Board::new()),
+            watch: Arc::default(),
         };
         (engine, queue)
     }
@@ -210,6 +213,18 @@ impl Engine {
     #[must_use]
     pub fn board(&self) -> &Arc<Board> {
         &self.board
+    }
+
+    /// Whether a page watches GLADOS's work, and what the engine tells it.
+    #[must_use]
+    pub fn watch(&self) -> &Arc<Watch> {
+        &self.watch
+    }
+
+    /// GLADOS's work since the page that asks now, and again every `every`, last asked.
+    #[must_use]
+    pub fn glados(&self, every: Duration) -> Glados {
+        self.watch.asked(Instant::now(), every)
     }
 
     /// What the engine has counted and measured, the GPUs' memory as of the last answer once it has
