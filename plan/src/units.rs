@@ -293,6 +293,10 @@ pub struct PlaceCount(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Places(pub u32);
 
+/// How likely a drafter says that a draft and all before it hit, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Belief(pub f64);
+
 /// How likely an expert is to be picked, against the others of its layer: a weight, not a share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Chance(pub f64);

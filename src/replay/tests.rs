@@ -1,4 +1,4 @@
-use super::{Hash, Logits, Replay, from_bytes, greedy, replay, to_bytes};
+use super::{Hash, Logits, Replay, draft_everywhere, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
 use crate::model::fixture::{BEGIN, END, drafts_of, ids, on_each, thinker};
 use crate::model::{Drafting, Model};
@@ -120,4 +120,18 @@ proptest! {
         let ragged = &bytes[..bytes.len().saturating_sub(cut)];
         prop_assert_eq!(from_bytes(ragged).is_none(), !tokens.is_empty());
     }
+}
+
+/// Every token of the answer begins a step that drafts, and none of the drafts is kept, as each is taken
+/// back.
+#[test]
+fn drafting_everywhere_begins_a_step_with_every_token() {
+    on_each(|tiny| {
+        let (model, prompt) = (&tiny.model, prompt(&[2, 3, 4, 5, 6]));
+        let answer = greedy(model, &prompt.tokens, TokenCount(6));
+        let drafts = drafts_of(model, tiny.drafter.as_ref(), true);
+        let drafts = draft_everywhere(model, drafts.as_ref(), &prompt, &FORM, &answer).unwrap();
+        assert_eq!((drafts.steps, drafts.kept), (answer.len(), 0));
+        assert_eq!(drafts.read, answer.len());
+    });
 }

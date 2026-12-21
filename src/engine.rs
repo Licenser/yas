@@ -29,6 +29,7 @@ use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
 };
 use crate::payoff::Phase;
+use crate::probes;
 use crate::prompt::form::{Answer, Form};
 use crate::prompt::{PromptError, Prompter};
 use crate::sequence::MARKS;
@@ -552,10 +553,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
         }
         self.read.extend_from_slice(tokens);
         // A token past the prompt's end is one the sampler picked.
-        if let (Some(drafting), [token]) = (&mut self.drafts, tokens)
+        if let [token] = tokens
             && held >= marks.end.0 as usize
         {
-            return drafting.next(model, &mut self.sequence, *token, phase);
+            probes::token_next(*token, phase == Phase::Thinking);
+            if let Some(drafting) = &mut self.drafts {
+                return drafting.next(model, &mut self.sequence, *token, phase);
+            }
         }
         let mut from = 0;
         if Position::after(held) < marks.end {

@@ -78,7 +78,6 @@ pub enum Chooser {
     /// Learns with every clone, so what one conversation teaches serves the others.
     Tuned(Rc<RefCell<Tuners>>),
     /// Drafts as far at every step.
-    #[cfg(test)]
     Always(Plan),
 }
 
@@ -93,7 +92,6 @@ impl Chooser {
     pub fn plan(&mut self, phase: Phase) -> Option<Plan> {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
-            #[cfg(test)]
             Self::Always(plan) => Some(*plan),
         }
     }
@@ -102,7 +100,6 @@ impl Chooser {
     pub fn push(&mut self, phase: Phase, step: Step) {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).push(step),
-            #[cfg(test)]
             Self::Always(_) => {}
         }
     }

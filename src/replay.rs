@@ -9,6 +9,7 @@ use crate::engine::Conversation;
 use crate::gpu::{Gpu, GpuError};
 use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
+use crate::probes;
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
 use crate::tokens::{TokenCount, TokenId};
@@ -165,6 +166,38 @@ pub fn replay(
         drafts,
         hashes,
     })
+}
+
+/// Reads `prompt` as [`replay`] does, then has every token of `answer` begin a step, whose drafts are read
+/// and then taken back: a tracer sees what drafting from each token would give.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot do the work.
+///
+/// # Panics
+///
+/// As [`Model::forward`].
+pub fn draft_everywhere(
+    model: &Model,
+    drafting: Option<&Drafting>,
+    prompt: &Prompt,
+    form: &Form,
+    answer: &[TokenId],
+) -> Result<DraftCounts, GpuError> {
+    let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
+    let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    let mut stage = form.start(&prompt.tokens);
+    probes::answer_start(TokenCount::of(prompt.tokens.len()));
+    conversation.feed(&prompt.tokens, stage.phase(), model, &marks)?;
+    let mut drafts = DraftCounts::default();
+    for &token in answer {
+        stage = form.after(stage, token);
+        conversation.feed(&[token], stage.phase(), model, &marks)?;
+        drafts = conversation.settle(model, DraftCounts::default())?;
+    }
+    probes::answer_done();
+    Ok(drafts)
 }
 
 /// The token of the highest logit.

@@ -3,7 +3,7 @@ use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Holdings, Wait};
 use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
-use crate::model::{Model, ModelError};
+use crate::model::{LayerType, Model, ModelError};
 use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::recording::Recording;
 use crate::trace::{ItemSpan, Parts, Trace};
@@ -119,6 +119,22 @@ fn simulate(
     workload: &Workload,
 ) -> Result<Trace, SimError> {
     super::simulate(machine, model, &Transition::default(), plan, workload)
+}
+
+/// A recording of an answer by `model` without drafts, whose tokens picked in each layer what `tokens` say.
+fn recorded(tokens: &[Vec<Vec<u32>>], model: &Model) -> Recording {
+    let mut text = "answer 1\n".to_owned();
+    for (token, layers) in tokens.iter().enumerate() {
+        text += &format!("token {token} 0\npass 1 {token}\n");
+        for (layer, experts) in layers.iter().enumerate() {
+            text += &format!("layer {layer} 1\n");
+            let picks = experts
+                .iter()
+                .map(|expert| format!("{layer} {expert} 1 1\n"));
+            text.extend(picks);
+        }
+    }
+    Recording::parse(&text, model).unwrap()
 }
 
 /// As [`simulate`], with the picks of `recording`.
@@ -249,8 +265,7 @@ fn a_devices_experts_go_at_the_rate_of_their_bytes_together() {
     let takes = |experts: u64| machine.devices[0].takes(Bytes(MB.0 * experts)).0;
     assert!(close(takes(1), 2e-3) && close(takes(3), 1.5e-3));
     let model = model(3, 3);
-    let recording = "answer 1\npass 1 1\n0 0 1\n0 1 1\n0 2 1\n1 0 1\n1 1 1\n1 2 1\n";
-    let recording = Recording::parse(recording, &model).unwrap();
+    let recording = recorded(&[vec![vec![0, 1, 2]; 2]], &model);
     let wait = Expiry::within(Moment::start(Layer(1)));
     let read = |index| Entry {
         expert: ExpertId::new(1, index),
@@ -394,9 +409,8 @@ fn picks_are_distinct_and_follow_the_chances() {
 #[test]
 fn recorded_picks_are_played_back() {
     let model = model(4, 2);
-    let text =
-        "answer 1\npass 1 1\n0 3 1\n0 1 1\n1 0 1\n1 2 1\npass 1 2\n0 0 1\n0 2 1\n1 1 1\n1 3 1\n";
-    let recording = Recording::parse(text, &model).unwrap();
+    let tokens = [[vec![3, 1], vec![0, 2]], [vec![0, 2], vec![1, 3]]];
+    let recording = recorded(&tokens.map(Vec::from), &model);
     let run = |tokens| {
         let workload = workload(tokens, 1);
         play(&machine(1), &model, &reads(1), &workload, &recording)
@@ -422,10 +436,27 @@ fn recorded_picks_are_played_back() {
     assert_eq!(run(3), Err(short));
 }
 
+/// A drafted answer is played a token a cycle, each with its own picks: neither the drafts that missed nor
+/// the drafter's layers pick anything.
+#[test]
+fn a_drafted_answer_is_played_as_without_drafts() {
+    let model = Model {
+        types: vec![LayerType::Once, LayerType::Looped],
+        ..model(4, 1)
+    };
+    let text = "answer 1\ntoken 5 0\ndraft\nlayer 1 1\n1 0 1 1\ndrafted\nguess 6 900000\nguess 7 900000\n\
+                pass 3 1\nlayer 0 3\n0 1 1 2\n0 2 1 1\n0 3 1 4\ntoken 6 0\ndone\n";
+    let recording = Recording::parse(text, &model).unwrap();
+    let trace = play(&machine(1), &model, &reads(1), &workload(2, 1), &recording).unwrap();
+    let told = |run: &crate::trace::RunMark| (run.cycle.0, run.layer.0, run.expert.index.0);
+    let ran: Vec<_> = trace.runs.iter().map(told).collect();
+    assert_eq!(ran, [(0, 0, 2), (1, 0, 1)]);
+}
+
 #[test]
 fn a_pick_read_from_the_disk_shares_the_lane_with_the_copies() {
     let model = model(3, 1);
-    let recording = Recording::parse("answer 1\npass 1 1\n0 1 1\n1 2 1\n", &model).unwrap();
+    let recording = recorded(&[vec![vec![1], vec![2]]], &model);
     let plan = plan(vec![Entry {
         expert: ExpertId::new(1, 0),
         steps: vec![held(HOST, READ)],
@@ -554,8 +585,7 @@ fn the_occupancy_follows_copies_and_drops() {
 fn a_layer_waits_until_its_row_has_its_experts() {
     let mut machine = machine(1);
     machine.devices[1].row = Some(Seconds::ms(5.0));
-    let recording = "answer 1\npass 1 1\n0 0 1\n1 0 1\npass 1 2\n0 0 1\n1 0 1\n";
-    let recording = Recording::parse(recording, &model(1, 1)).unwrap();
+    let recording = recorded(&vec![vec![vec![0]; 2]; 2], &model(1, 1));
     let expert = ExpertId::new(1, 0);
     let action = Action {
         target: Target::Brought {
@@ -784,9 +814,10 @@ fn the_planner_changes_the_plan_between_tokens() {
 #[test]
 fn the_planner_is_told_how_hot_the_picks_made_the_experts() {
     let (machine, model) = (machine(1), model(4, 1));
-    let picks = (0..50).map(|token| format!("pass 1 {token}\n0 2 1\n1 {} 1\n", token % 2));
-    let recording = Recording::parse(&format!("answer 1\n{}", picks.collect::<String>()), &model);
-    let recording = recording.unwrap();
+    let picks: Vec<_> = (0..50)
+        .map(|token| vec![vec![2], vec![token % 2]])
+        .collect();
+    let recording = recorded(&picks, &model);
     let (always, never) = (ExpertId::new(0, 2), ExpertId::new(0, 3));
     let mut told = Vec::new();
     let mut planner = |cycle: Cycle, _: &Holdings, heats: &Heats| {

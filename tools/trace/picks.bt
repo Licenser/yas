@@ -1,19 +1,45 @@
 #!/usr/bin/env bpftrace
-// Which experts each layer picked, pass by pass, for the simulator to play back: a line for each
-// answer, for each pass and for each expert a layer of it picked, with how many of its tokens did. It
-// needs a yas built with `--features probes`:
+// What each token of answers picked, and what was drafted after it, for the simulator to play back:
+// a line for each answer, for each token it goes on with, for each draft made, for each pass, for
+// each run of a layer and for each expert it picked, with how many of the run's tokens did and which.
+// It needs a yas built with `--features probes`:
 //   sudo bpftrace -q -p "$(pidof yas)" tools/trace/picks.bt > picks.txt
+// `decode-bench --record` drafts from every token of an answer; attach to it while it loads.
 
 usdt:*:yas:answer_start {
     printf("answer %d\n", arg0);
+}
+
+usdt:*:yas:token_next {
+    printf("token %d %d\n", arg0, arg1);
+}
+
+usdt:*:yas:draft_start {
+    printf("draft\n");
+}
+
+usdt:*:yas:draft_done {
+    printf("drafted\n");
+}
+
+usdt:*:yas:draft_made {
+    printf("guess %d %d\n", arg0, arg1);
 }
 
 usdt:*:yas:forward_start {
     printf("pass %d %d\n", arg0, arg1);
 }
 
+usdt:*:yas:layer_picked {
+    printf("layer %d %d\n", arg0, arg1);
+}
+
 usdt:*:yas:expert_picked {
-    printf("%d %d %d\n", arg0, arg1, arg2);
+    printf("%d %d %d %lu\n", arg0, arg1, arg2, arg3);
+}
+
+usdt:*:yas:step_done {
+    printf("step %lu %lu\n", arg0, arg1);
 }
 
 usdt:*:yas:answer_done {

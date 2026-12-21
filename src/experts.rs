@@ -85,6 +85,19 @@ impl PickedIn {
 pub struct Picked {
     pub expert: ExpertId,
     pub tokens: Picks,
+    pub first: FirstTokens,
+}
+
+/// Some of a pass's first 64 tokens, a bit each, the first token's the lowest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FirstTokens(pub u64);
+
+impl FirstTokens {
+    /// Those of `tokens`, which are in order.
+    pub(crate) fn of(tokens: impl Iterator<Item = usize>) -> Self {
+        let first = tokens.take_while(|token| *token < 64);
+        Self(first.fold(0, |all, token| all | 1 << token))
+    }
 }
 
 /// How many of a token's highest picks a bonus leaves as routed.
@@ -1920,6 +1933,7 @@ fn picked_of(groups: &[&[Pick]]) -> Vec<Picked> {
     let picked = |group: &&[Pick]| Picked {
         expert: group[0].0,
         tokens: Picks(u32::try_from(group.len()).unwrap_or(u32::MAX)),
+        first: FirstTokens::of(group.iter().map(|pick| pick.1)),
     };
     groups.iter().map(picked).collect()
 }

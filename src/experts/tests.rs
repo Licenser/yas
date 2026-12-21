@@ -4,8 +4,8 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, PickedIn, Picking, Picks,
-    Router, Routes, Spread, Steps, picks, sqrt_softplus, together_on,
+    Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picked, PickedIn,
+    Picking, Picks, Router, Routes, Spread, Steps, picked_of, picks, sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -18,11 +18,12 @@ use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
-use proptest::collection::vec;
+use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use proptest::sample::subsequence;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::BTreeSet;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{LazyLock, OnceLock};
@@ -1003,6 +1004,31 @@ proptest! {
         prop_assert_eq!(layer.places.picked(), [shares(&all)]);
         for pass in [PickedIn::Steps, PickedIn::Passes] {
             prop_assert_eq!(layer.places.picked_in(pass), [shares(&apart[pass as usize])]);
+        }
+    }
+}
+
+proptest! {
+    /// Each picked expert tells which of a pass's first 64 tokens picked it, and how many did in all.
+    #[test]
+    fn picked_experts_tell_which_tokens_picked_them(
+        routes in vec(btree_set(0..8_usize, 1..4), 1..80),
+    ) {
+        let choices: Vec<Vec<Choice>> = (routes.iter())
+            .map(|experts| {
+                let choice = |expert: &usize| Choice { expert: ExpertId(*expert), weight: 1.0 };
+                experts.iter().map(choice).collect()
+            })
+            .collect();
+        let picks = picks(&choices, 8);
+        let groups: Vec<_> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        for Picked { expert, tokens, first } in picked_of(&groups) {
+            let picked = |route: &BTreeSet<usize>| route.contains(&expert.0);
+            let count = routes.iter().filter(|route| picked(route)).count();
+            prop_assert_eq!(tokens.0 as usize, count);
+            for (token, route) in routes.iter().enumerate().take(64) {
+                prop_assert_eq!(first.0 >> token & 1 == 1, picked(route));
+            }
         }
     }
 }

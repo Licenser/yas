@@ -37,8 +37,8 @@ use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
-    Copies, Early, Expert, ExpertBonus, ExpertId, Finished, Moe, Owner, Picked, PickedIn, Picks,
-    PlaceId, Spread,
+    Copies, Early, Expert, ExpertBonus, ExpertId, Finished, FirstTokens, Moe, Owner, Picked,
+    PickedIn, Picks, PlaceId, Spread,
 };
 use crate::gguf::Gguf;
 use crate::gpu::{
@@ -2076,14 +2076,16 @@ impl<'a> State<'a> {
         if self.moves == Moves::Nothing {
             return;
         }
+        probes::layer_picked(row, tokens);
         let filling = self.filling();
         let weight = Weight::of(tokens);
         for Picked {
             expert,
             tokens: picks,
+            first,
         } in picked
         {
-            probes::expert_picked(row, expert.0, picks.0);
+            probes::expert_picked(row, expert.0, picks.0, first.0);
             let expert = (row, expert);
             self.heats.picked(expert, picks, weight);
             if self.is_step(tokens) {
@@ -2566,15 +2568,20 @@ impl<'a> Held<'_, 'a> {
     /// Counts the picks of the layers that were still on their way, and learns from them.
     fn catch_up(&mut self) -> Result<(), GpuError> {
         for (row, tokens, ids) in mem::take(&mut self.later) {
-            let mut ids = ids.values()?;
+            let ids = ids.values()?;
+            let each = (ids.len() / tokens.max(1)).max(1);
+            let mut ids: Vec<(u32, usize)> = (ids.iter().enumerate())
+                .map(|(at, id)| (*id, at / each))
+                .collect();
             ids.sort_unstable();
-            let picked: Vec<Picked> = (ids.chunk_by(|a, b| a == b))
+            let picked: Vec<Picked> = (ids.chunk_by(|a, b| a.0 == b.0))
                 .map(|same| Picked {
-                    expert: ExpertId(same[0] as usize),
+                    expert: ExpertId(same[0].0 as usize),
                     tokens: Picks(u32::try_from(same.len()).expect("picks fit in u32")),
+                    first: FirstTokens::of(same.iter().map(|pick| pick.1)),
                 })
                 .collect();
-            for Picked { expert, tokens } in &picked {
+            for Picked { expert, tokens, .. } in &picked {
                 let routed = &self.state.layer(row).routed;
                 routed.count_picks(*expert, *tokens, PickedIn::Steps);
             }

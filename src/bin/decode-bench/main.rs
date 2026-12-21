@@ -18,10 +18,12 @@ use yas::gpu::{Gpu, GpuError};
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model::{Drafting, Model};
 use yas::openai::{Content, Message, Thinking};
-use yas::payoff::{Chooser, Phase};
+use yas::payoff::{Chooser, Phase, Plan};
 use yas::progress::LoadProgress;
 use yas::prompt::{Prompt, PromptError, Prompter, PrompterError};
-use yas::replay::{Hash, Logits, Replay, Step, from_bytes, greedy, replay, to_bytes};
+use yas::replay::{
+    Hash, Logits, Replay, Step, draft_everywhere, from_bytes, greedy, replay, to_bytes,
+};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::{TokenCount, TokenId};
@@ -54,6 +56,10 @@ struct Cli {
     /// before the timed ones: two builds that print the same compute the same.
     #[arg(long)]
     hash: bool,
+    /// Decodes the answer once, drafting from every token as far as the drafter goes, for
+    /// `tools/trace/picks.bt` to record what each choice of drafts would have met.
+    #[arg(long, conflicts_with = "ab")]
+    record: bool,
     /// Times versions A and B of the code in turn, after comparing their logits.
     #[arg(long)]
     ab: bool,
@@ -145,13 +151,23 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     if cli.ab {
         return bench.compare();
     }
+    let chooser = if cli.record {
+        Chooser::Always(Plan::Count(usize::MAX))
+    } else {
+        Chooser::default()
+    };
+    let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
+    if cli.record {
+        let form = prompter.form();
+        let drafts = draft_everywhere(&model, drafting.as_ref(), &prompt, form, &answer)?;
+        println!(
+            "recorded {} tokens and {} drafts",
+            answer.len(),
+            drafts.drafted
+        );
+        return Ok(());
+    }
     bench.time("", None, cli.hash)?;
-    let drafting = Drafting::of(
-        &model,
-        drafter.as_ref(),
-        Chooser::default(),
-        holding.context,
-    );
     if drafting.is_some() {
         bench.time(" with drafts", drafting.as_ref(), cli.hash)?;
     }

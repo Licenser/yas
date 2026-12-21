@@ -296,6 +296,9 @@ impl<D: Drafts> Drafting<D> {
                 (self.drafter).draft(model, sequence, token, most, plan, &mut self.memory)?;
             probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
             if let Some(made) = made {
+                for (token, chance) in made.tokens.iter().zip(&made.chances) {
+                    probes::draft_made(*token, *chance);
+                }
                 fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
                 (chances, further) = (Some(made.chances), made.further);
             }
@@ -303,10 +306,12 @@ impl<D: Drafts> Drafting<D> {
         let pass = self.drafter.pass(model, sequence, &fed)?;
         self.counts.read += usize::from(fed.len() > 1);
         self.counts.drafted += fed.len() - 1;
+        let time = began.elapsed();
+        probes::step_done(time, further);
         self.ahead = Some(Ahead {
             phase,
             chances,
-            time: began.elapsed(),
+            time,
             further,
             at,
             fed,

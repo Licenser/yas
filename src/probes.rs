@@ -176,6 +176,28 @@ pub fn draft_done(drafts: usize) {
     probe!(yas, draft_done, drafts);
 }
 
+/// `token` was drafted, with `chance` that it and the drafts before it hit, told in millionths.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn draft_made(token: TokenId, chance: f32) {
+    probe!(yas, draft_made, token.0, (chance * 1e6).round() as u32);
+}
+
+/// An answer goes on with `token`, of its reasoning where `thinking`: a draft read before, or the first
+/// token of a step.
+#[inline(always)]
+pub fn token_next(token: TokenId, thinking: bool) {
+    probe!(yas, token_next, token.0, usize::from(thinking));
+}
+
+/// A step that may draft gave the logits of all it read after `took`, of which making the drafts after
+/// the first took `further`.
+#[inline(always)]
+pub fn step_done(took: Duration, further: Duration) {
+    let nanos = |took: Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    probe!(yas, step_done, nanos(took), nanos(further));
+}
+
 /// A sequence marks where it stands, to go back to.
 #[inline(always)]
 pub fn mark_start(position: Position) {
@@ -297,11 +319,17 @@ pub fn move_wait_done() {
     probe!(yas, move_wait_done);
 }
 
-/// `tokens` tokens of a pass picked expert `expert` of layer `layer`; a pass tells all of its picks
-/// before it is done.
+/// The picks of `tokens` tokens in layer `layer` follow, from one run of it.
 #[inline(always)]
-pub fn expert_picked(layer: usize, expert: usize, tokens: u32) {
-    probe!(yas, expert_picked, layer, expert, tokens);
+pub fn layer_picked(layer: usize, tokens: usize) {
+    probe!(yas, layer_picked, layer, tokens);
+}
+
+/// `tokens` tokens of a pass picked expert `expert` of layer `layer`, of the first 64 those whose bits
+/// are set in `first`; a pass tells all of its picks before it is done.
+#[inline(always)]
+pub fn expert_picked(layer: usize, expert: usize, tokens: u32, first: u64) {
+    probe!(yas, expert_picked, layer, expert, tokens, first);
 }
 
 /// Why an expert a pass missed gets no place on the GPU.
