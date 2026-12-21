@@ -29,6 +29,7 @@ use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::probes;
 use crate::sequence::{self, MARKS, Parts, STEP, Walk};
+use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
@@ -516,6 +517,24 @@ impl<'a> Model<'a> {
             lookback: Lookback::default(),
         };
         Sequence::new(held, self.context())
+    }
+
+    /// Lends the experts what a step of a new conversation leaves of the memory of the GPU that runs the
+    /// blocks, filled with copies of the hottest; gives how many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn fill_unused(&self) -> Result<ExpertCount, GpuError> {
+        let Some((gpu, lengths)) = self.gpu().zip(self.lengths()) else {
+            return Ok(ExpertCount(0));
+        };
+        let mut sequence = self.sequence();
+        let lending = Lending {
+            room: None,
+            unused: &mut |beside| lengths.free_beside(gpu, &mut sequence, beside),
+        };
+        self.places.fill_unused(lending)
     }
 
     /// The most tokens a sequence holds, prompt and answer together: the model's context, or as many

@@ -34,6 +34,7 @@ use crate::qwen4::memory::{self, KEPT};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
+use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -821,6 +822,21 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn context(&self) -> TokenCount {
         TokenCount::of(self.lengths().context(self.config.context))
+    }
+
+    /// Lends the experts what a step of a new conversation leaves of the GPU's memory, filled with copies of the
+    /// hottest; gives how many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn fill_unused(&self) -> Result<ExpertCount, GpuError> {
+        let (lengths, mut sequence) = (self.lengths(), self.sequence());
+        let lending = Lending {
+            room: None,
+            unused: &mut |beside| lengths.free_beside(self.gpu, &mut sequence, beside),
+        };
+        self.places.fill_unused(lending)
     }
 
     /// How long its passes are.

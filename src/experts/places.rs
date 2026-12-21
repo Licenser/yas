@@ -859,6 +859,16 @@ impl<'a> Places<'a> {
         self.state().give_back(bytes)
     }
 
+    /// Lends the experts what `lending` leaves unused beside a step, and fills that and the memory of long passes
+    /// with copies of the hottest that no card holds, all there once it returns; gives how many lie there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn fill_unused(&self, lending: Lending) -> Result<ExpertCount, GpuError> {
+        self.state().fill_unused(lending)
+    }
+
     /// The GPU that is the first place, when one is.
     #[must_use]
     pub fn first(&self) -> Option<&'a Gpu> {
@@ -1391,6 +1401,45 @@ impl<'a> State<'a> {
             }
         }
         Ok(())
+    }
+
+    /// [`Places::fill_unused`].
+    fn fill_unused(&mut self, Lending { unused, .. }: Lending) -> Result<ExpertCount, GpuError> {
+        // A plan's places include those lent.
+        self.end_plan()?;
+        let Some(lent) = self
+            .streaming
+            .as_ref()
+            .map(|streaming| streaming.loan.size())
+        else {
+            return Ok(ExpertCount(0));
+        };
+        let pass = self.most_step.0 as usize;
+        let unused = unused(Beside { pass, lent })?;
+        self.give_back(Bytes(lent.0.saturating_sub(unused.0)))?;
+        self.plan_copies(Bytes(unused.0.saturating_sub(lent.0)));
+        loop {
+            self.fill_next()?;
+            for card in &self.cards {
+                card.gpu.mark_copies()?.wait()?;
+            }
+            self.arrive()?;
+            let to_come = |streaming: &Streaming| streaming.filling.is_some();
+            if !self.streaming.as_ref().is_some_and(to_come) {
+                return Ok(self.in_streaming());
+            }
+        }
+    }
+
+    /// How many copies lie in the memory lent to experts and in that of long passes.
+    fn in_streaming(&self) -> ExpertCount {
+        let Some(streaming) = &self.streaming else {
+            return ExpertCount(0);
+        };
+        let card = &self.cards[streaming.card];
+        let [first, second] = &streaming.ahead;
+        let memories = (streaming.loan.pieces.iter()).chain([first, second, &streaming.routed]);
+        ExpertCount(memories.map(|memory| card.lent_in(memory).count()).sum())
     }
 
     /// Whether a plan's copies fill the memory lent to experts in a pass of `tokens` tokens, as it moves them.

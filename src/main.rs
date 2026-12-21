@@ -278,6 +278,17 @@ impl Loading {
         if let Err(err) = engine::trial::run(&model, first) {
             tracing::warn!("cannot time the model before its first answer: {err}");
         }
+        let filling = Instant::now();
+        match model.fill_unused() {
+            Ok(count) => {
+                let took = filling.elapsed().as_millis();
+                tracing::info!(
+                    "filled the cards' unused memory with {} experts in {took} ms",
+                    count.0
+                );
+            }
+            Err(err) => tracing::warn!("cannot fill the cards' unused memory with experts: {err}"),
+        }
         let _ = loaded.send(Ok(holding.context));
         let teller = Teller::new(self.board, &cards.0);
         engine::serve(

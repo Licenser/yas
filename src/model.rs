@@ -11,6 +11,7 @@ use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
 use crate::qwen4;
+use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
 pub use drafting::{Drafting, SavedDrafting};
 use std::ops::Range;
@@ -115,6 +116,19 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => model.context(),
             Self::Qwen4(model) => model.context(),
+        }
+    }
+
+    /// Lends the experts what a step of a new conversation leaves of the GPU's memory, filled with copies of the
+    /// hottest; gives how many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn fill_unused(&self) -> Result<ExpertCount, GpuError> {
+        match self {
+            Self::DeepSeek(model) => model.fill_unused(),
+            Self::Qwen4(model) => model.fill_unused(),
         }
     }
 

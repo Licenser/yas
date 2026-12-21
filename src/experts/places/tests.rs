@@ -428,6 +428,58 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
     }
 }
 
+/// Filling what a conversation leaves unused does at once, before any pass, what short passes beside it do one after
+/// another: copies of the same hottest experts that steps run from, none still to come.
+#[test]
+fn unused_memory_fills_at_once_as_short_passes_fill_it() {
+    let mut rng = StdRng::seed_from_u64(70);
+    let file = layer(71);
+    let host = Laid::new(
+        file,
+        layer_in(file, 2, 0.0),
+        [],
+        Settings::default(),
+        |_| MEMORY,
+    );
+    let short = tokens(2, &mut rng);
+    let want = host.run(&short);
+    let picks: Vec<u32> = (0..EXPERTS).map(|_| rng.random_range(1..1000)).collect();
+    let picked = |laid: &Laid| {
+        let heats = &mut laid.places.state().heats;
+        for (id, &count) in picks.iter().enumerate() {
+            heats.picked((0, ExpertId(id)), Picks(count), Weight::of(1));
+        }
+    };
+    let two = Bytes(2 * span(file).0);
+    for cards in one_card() {
+        for unused in [two, Bytes(usize::MAX)] {
+            let by_passes = loaded(file, [cards[0]], 2, None);
+            picked(&by_passes);
+            lend(&by_passes, cards[0], unused);
+            wait_for_copies(cards[0]);
+            let at_once = loaded(file, [cards[0]], 2, None);
+            picked(&at_once);
+            let lending = Lending {
+                room: None,
+                unused: &mut |_| Ok(unused),
+            };
+            at_once.places.fill_unused(lending).unwrap();
+            assert!(!at_once.places.fills(), "no copies still to come");
+            assert!(
+                there(&at_once).len() > 2,
+                "copies beside the slots' experts"
+            );
+            assert_eq!(
+                there(&at_once),
+                there(&by_passes),
+                "the experts short passes copy"
+            );
+            assert_near(&at_once.run(&short), &want, "a step from the copies");
+            assert_none_lost(&at_once);
+        }
+    }
+}
+
 /// Short passes after a long one bring the copies back, the hottest first and so many a pass at least,
 /// and give the host's outputs meanwhile; a long pass or one that takes the loan back stops those
 /// still to come.
