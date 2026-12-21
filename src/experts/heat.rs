@@ -365,4 +365,32 @@ impl ReadHeats {
     pub(super) fn rate(&self, (row, id): Owner, weight: TokenCount) -> f64 {
         self.picks[row][id.0] + f64::from(weight.0) * self.prior[row][id.0]
     }
+
+    /// Those of the layers of `rows`, of `experts` experts each, the prior weighing `weight` tokens, as a planner
+    /// takes them: each layer's as picks of a token, of which a token of row `row` makes `picks(row)`.
+    pub(super) fn told(
+        &self,
+        rows: &[usize],
+        experts: Experts,
+        weight: TokenCount,
+        picks: impl Fn(usize) -> usize,
+    ) -> yas_plan::heat::Heats {
+        let rates = rows.iter().flat_map(|&row| {
+            let rates: Vec<f64> = (0..self.picks[row].len())
+                .map(|id| self.rate((row, ExpertId(id)), weight))
+                .collect();
+            let all: f64 = rates.iter().sum();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "picks of a token, far below 2^52"
+            )]
+            let each = if all > 0.0 {
+                picks(row) as f64 / all
+            } else {
+                0.0
+            };
+            rates.into_iter().map(move |rate| rate * each)
+        });
+        yas_plan::heat::Heats::at_rates(experts, rates)
+    }
 }

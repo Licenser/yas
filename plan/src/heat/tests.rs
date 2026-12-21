@@ -51,3 +51,17 @@ fn a_later_pick_weighs_more() {
         heats.token();
     }
 }
+
+/// An expert picked as often of every token as its rate says keeps that rate, one never picked none.
+#[test]
+fn heats_at_rates_tell_the_rates() {
+    let model = model(Skew::Zipf { exponent: 1.0 }, 3);
+    let rates = |expert: ExpertId| f64::from(expert.flat(model.experts) as u32 % 7) / 3.0;
+    let heats = Heats::at_rates(model.experts, model.every().map(rates));
+    for expert in model.every() {
+        assert!(
+            (heats.rate(expert) - rates(expert)).abs() < 1e-9,
+            "{expert:?}"
+        );
+    }
+}

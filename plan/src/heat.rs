@@ -69,7 +69,7 @@ pub struct Heats {
 impl Heats {
     /// Those of `model` after many tokens that picked as its chances say.
     pub fn steady(model: &Model) -> Self {
-        let heats = model.layers.each().flat_map(|layer| {
+        let rates = model.layers.each().flat_map(|layer| {
             let chances = model.chances(layer);
             let all: f64 = chances.iter().map(|chance| chance.0).sum();
             let each = if all > 0.0 {
@@ -77,12 +77,18 @@ impl Heats {
             } else {
                 0.0
             };
-            chances.iter().map(move |own| Heat::steady(own.0 * each))
+            chances.iter().map(move |own| own.0 * each)
         });
+        Self::at_rates(model.experts, rates)
+    }
+
+    /// Those of layers of `experts` experts each after many tokens, each expert picked as often of every token as
+    /// `rates` tells, by `ExpertId::flat`.
+    pub fn at_rates(experts: Experts, rates: impl IntoIterator<Item = f64>) -> Self {
         Self {
             tokens: 0.0,
-            experts: model.experts,
-            heats: heats.collect(),
+            experts,
+            heats: rates.into_iter().map(Heat::steady).collect(),
         }
     }
 

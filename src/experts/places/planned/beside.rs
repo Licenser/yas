@@ -91,6 +91,11 @@ impl Beside {
         }
     }
 
+    /// Whether it plans by an ask it has not answered yet.
+    pub(super) fn planning(&self) -> bool {
+        self.asked
+    }
+
     /// What it planned, once it has.
     pub(super) fn answer(&mut self) -> Answer {
         if !self.asked {

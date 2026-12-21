@@ -220,6 +220,14 @@ impl Following {
         followed
     }
 
+    /// Whether a long read may follow an answer that ended as `after`: one followed such an answer, or, where none
+    /// did yet, any answer.
+    pub(super) fn long_may_follow(&self, after: After) -> bool {
+        let followed = &self.by[after.at()];
+        let any = || self.by.iter().any(|followed| followed.long > 0);
+        followed.long > 0 || (followed.requests == 0 && any())
+    }
+
     /// What followed answers that ended as `after`.
     pub(super) fn after(&self, after: After) -> &Followed {
         &self.by[after.at()]

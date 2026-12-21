@@ -1079,7 +1079,11 @@ pub fn serve(
             read.0,
             sampled.0
         );
-        readying.ended(ended, following.after(ended));
+        readying.ended(
+            ended,
+            following.after(ended),
+            following.long_may_follow(ended),
+        );
         if let Some(log) = &log {
             log.record(Call {
                 at,

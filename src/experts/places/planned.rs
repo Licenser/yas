@@ -19,6 +19,7 @@ use crate::experts::routed::Home;
 use crate::experts::{Expert, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError, Marker, Ordinal, Slot};
 use crate::probes;
+use crate::tokens::TokenCount;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
@@ -137,9 +138,19 @@ pub(super) struct Planned<'a> {
     coming: Vec<(Instance, Coming<'a>)>,
     landed: Vec<Landed<'a>>,
     planner: Beside,
+    /// The heats it places the experts by.
+    by: HeatsOf,
     log: Log,
     /// Whether copies in use changed besides the plan, so that the cards' tables may be out of date.
     changed: bool,
+}
+
+/// The heats a plan places the experts by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeatsOf {
+    Steps,
+    /// Those of reads, the prior weighing as many tokens.
+    Reads(TokenCount),
 }
 
 /// Why steps cannot go by a plan.
@@ -376,6 +387,7 @@ impl<'a> State<'a> {
             coming: Vec::new(),
             landed: Vec::new(),
             planner: Beside::start(model, twice)?,
+            by: HeatsOf::Steps,
             log: Log::default(),
             changed: true,
         })
@@ -405,6 +417,52 @@ impl<'a> State<'a> {
             self.vacate()?;
         }
         Ok(())
+    }
+
+    /// Readies the places the cards hold for good for a read, between answers: ends the plan of steps, gives the
+    /// memory lent to experts back, and has a plan move the hottest experts by the read heats there; gives whether
+    /// one does.
+    pub(super) fn ready(&mut self) -> Result<bool, GpuError> {
+        let Some(range) = self.planned.as_ref().map(|planned| planned.range.clone()) else {
+            return Ok(false);
+        };
+        self.end_plan()?;
+        self.clear();
+        self.give_back(Bytes(usize::MAX))?;
+        if !self.go_by_plan(&range)? {
+            return Ok(false);
+        }
+        let weight = self.read_heats.weight();
+        if let Some(planned) = &mut self.planned {
+            planned.by = HeatsOf::Reads(weight);
+        }
+        Ok(true)
+    }
+
+    /// Goes on readying the places for a read; gives whether moves are left.
+    pub(super) fn ready_slice(&mut self) -> Result<bool, GpuError> {
+        let mut more = false;
+        if self.readies() {
+            self.by_plan(|planned, state| {
+                more = planned.ready_slice(state)?;
+                Ok(())
+            })?;
+        }
+        Ok(more)
+    }
+
+    /// Ends readying the places for a read, the experts left where they are by then.
+    pub(super) fn stop_readying(&mut self) {
+        if self.readies()
+            && let Some(planned) = self.planned.take()
+        {
+            planned.give_up(self);
+        }
+    }
+
+    /// Whether a plan readies the places for a read.
+    fn readies(&self) -> bool {
+        (self.planned.as_ref()).is_some_and(|planned| planned.by != HeatsOf::Steps)
     }
 
     /// Takes in what came of the plan's moves; gives whether more are on their way.
@@ -513,30 +571,72 @@ impl<'a> Planned<'a> {
     pub(super) fn end(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         self.go_to(state, Item::Sampling)?;
         self.queue_later(state)?;
-        if self.ledger.executor().settled()
-            && let Some((transition, plan)) = self.planner.answer()
-        {
-            let once = transition.clone();
-            match self.ledger.swap(transition, plan) {
-                Ok(()) => {
-                    tracing::debug!("a plan moves {} experts", once.moves.len());
-                    self.log.plans.0 += 1;
-                    self.log.once = once;
+        self.replan(state).map(drop)
+    }
+
+    /// Takes the planner's next moves once the last are done, and has it plan the ones after them meanwhile, from
+    /// where those leave the experts; gives whether it found none to make.
+    fn replan(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
+        let mut rest = false;
+        if self.ledger.executor().settled() {
+            let planning = self.planner.planning();
+            match self.planner.answer() {
+                Some((transition, plan)) => {
+                    let once = transition.clone();
+                    match self.ledger.swap(transition, plan) {
+                        Ok(()) => {
+                            tracing::debug!("a plan moves {} experts", once.moves.len());
+                            self.log.plans.0 += 1;
+                            self.log.once = once;
+                        }
+                        Err(err) => tracing::error!("a plan is not taken: {err}"),
+                    }
+                    self.carry_out(state)?;
                 }
-                Err(err) => tracing::error!("a plan is not taken: {err}"),
+                None => rest = planning && !self.planner.planning(),
             }
-            self.carry_out(state)?;
         }
         let (ledger, executor) = (&self.ledger, self.ledger.executor());
         let rows = ledger.rows();
+        let heats = match self.by {
+            HeatsOf::Steps => state.step_heats.told(rows, self.experts),
+            HeatsOf::Reads(weight) => {
+                let picks = |row| state.layer(row).used;
+                state.read_heats.told(rows, self.experts, weight, picks)
+            }
+        };
         self.planner.ask(|| Ask {
             told: state.told(rows, self.memory.clone(), self.cards.clone()),
             sampling: state.sampled(),
             held: executor.ahead(),
-            heats: state.step_heats.told(rows, self.experts),
+            heats,
             lent: state.lent(rows, executor),
         });
-        Ok(())
+        Ok(rest)
+    }
+
+    /// Goes on with the moves where no steps run, as if they did: the planner's next ones at each step's end once the
+    /// last are done; gives whether any are left.
+    fn ready_slice(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
+        self.poll(state)?;
+        let executor = self.ledger.executor();
+        match (executor.computing(), executor.awaits()) {
+            (Some(sampling), _) if sampling.item == Item::Sampling => {
+                self.queue_later(state)?;
+                if self.replan(state)? {
+                    return Ok(false);
+                }
+                // The next moves start from the end of a step, so the steps wait for the planner.
+                if self.ledger.executor().settled() && self.planner.planning() {
+                    return Ok(true);
+                }
+                self.tell(state, Input::Computed(sampling))?;
+            }
+            (Some(done), _) => self.tell(state, Input::Computed(done))?,
+            (None, Some(cycle)) => self.tell(state, Input::Token(cycle))?,
+            (None, None) => thread::yield_now(),
+        }
+        Ok(true)
     }
 
     /// Makes the moves that are left, as if steps went on.

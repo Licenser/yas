@@ -1,5 +1,5 @@
-//! Whether readying the cards for a read after an answer is worth it: what the read would save, against what a
-//! short request in its place would cost.
+//! Readies the cards for a read after an answer, and weighs whether it is worth it: what the read would save,
+//! against what a short request in its place would cost.
 
 #[cfg(test)]
 mod tests;
@@ -11,35 +11,83 @@ use crate::experts::places::ForReads;
 use std::fmt;
 use std::time::Duration;
 
-/// The answer that ended last and what followed such answers, weighed once between answers.
+/// Readying the cards for a read between answers, every other time a long read may follow, so that reads after
+/// both tell what it saves.
 #[derive(Debug, Default)]
-pub(super) struct Readying(Option<(After, Followed)>);
+pub(super) struct Readying {
+    /// The answer that ended last, what followed such answers, and whether a long read may follow it; until weighed.
+    ended: Option<(After, Followed, bool)>,
+    /// Whether the places are being readied.
+    under_way: bool,
+    /// Whether the cards were readied the last time a long read might follow.
+    took: bool,
+}
 
 impl Readying {
-    /// Notes that an answer ended as `after`, such answers having been `followed` as they were.
-    pub(super) fn ended(&mut self, after: After, followed: &Followed) {
-        self.0 = Some((after, followed.clone()));
+    /// Notes that an answer ended as `after`, such answers having been `followed` as they were, and whether a `long`
+    /// read may follow it.
+    pub(super) fn ended(&mut self, after: After, followed: &Followed, long: bool) {
+        self.ended = Some((after, followed.clone(), long));
+    }
+
+    /// Whether to ready the cards after an answer that a `long` read may follow: every other time one may.
+    fn readies(&mut self, long: bool) -> bool {
+        if long {
+            self.took = !self.took;
+        }
+        long && self.took
     }
 }
 
 impl Work<Desk<'_, '_, '_, '_>> for Readying {
-    /// Weighs readying the cards for a read and tells the outcome.
+    /// Weighs readying the cards for a read and tells the outcome, readies them where it is their turn, and goes on
+    /// with their moves.
     fn slice(&mut self, desk: &mut Desk) -> bool {
-        let Some((after, followed)) = self.0.take() else {
+        let places = desk.model.places();
+        if self.under_way {
+            self.under_way = places.ready_slice().unwrap_or_else(|err| {
+                tracing::warn!("the cards stay as they are for a read: {err}");
+                false
+            });
+            if !self.under_way {
+                tracing::info!("the cards are ready for a read");
+            }
+            return true;
+        }
+        let Some((after, followed, long)) = self.ended.take() else {
             return false;
         };
-        let reads = desk.model.places().for_reads();
-        if let Some(odds) = reads.and_then(|reads| Odds::of(&followed, reads)) {
+        if let Some(odds) = places
+            .for_reads()
+            .and_then(|reads| Odds::of(&followed, reads))
+        {
             tracing::info!("after {after}, {odds}");
         } else {
             tracing::debug!("after {after}, no reads yet tell what readying for one saves");
         }
+        if self.readies(long) {
+            self.under_way = places.ready().unwrap_or_else(|err| {
+                tracing::warn!("the cards stay as they are for a read: {err}");
+                false
+            });
+            let readied = if self.under_way {
+                "readied"
+            } else {
+                "left, as no plan readies them,"
+            };
+            tracing::info!("after {after}, the cards are {readied} for a read");
+        } else if long {
+            tracing::info!(
+                "after {after}, the cards stay as they are, as every other time a long read may follow"
+            );
+        }
         true
     }
 
-    /// The next answer puts the weighing out of date.
+    /// The next answer puts the weighing out of date, and its first pass ends readying.
     fn give_way(&mut self) {
-        self.0 = None;
+        self.ended = None;
+        self.under_way = false;
     }
 }
 

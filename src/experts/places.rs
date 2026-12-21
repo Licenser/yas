@@ -457,6 +457,26 @@ impl<'a> Places<'a> {
         self.state().for_reads()
     }
 
+    /// Readies the places the cards hold for good for a read, between answers: the memory lent to experts goes back,
+    /// and the hottest experts by the read heats move there a slice at a time; the next pass ends it. Gives whether
+    /// it began.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot give memory back or copy an expert.
+    pub fn ready(&self) -> Result<bool, GpuError> {
+        self.state().ready()
+    }
+
+    /// Goes on readying the places for a read; gives whether moves are left.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot copy an expert.
+    pub fn ready_slice(&self) -> Result<bool, GpuError> {
+        self.state().ready_slice()
+    }
+
     fn state(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -713,6 +733,7 @@ impl<'a> Places<'a> {
         lending: Option<Lending>,
     ) -> Result<Held<'p, 'a>, GpuError> {
         let mut state = self.state();
+        state.stop_readying();
         let step = state.is_step(tokens);
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;

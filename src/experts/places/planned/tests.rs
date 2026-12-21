@@ -114,6 +114,32 @@ fn count(state: &State) -> (usize, Vec<usize>) {
     (homes, slots.collect())
 }
 
+/// The read heats of the experts the cards hold for good, and the most that the experts of each size held could
+/// have.
+fn held_by_reads(state: &State) -> (f64, f64) {
+    let weight = state.read_heats.weight();
+    let mut sizes: Vec<(Bytes, Vec<f64>, usize)> = Vec::new();
+    let mut held = 0.0;
+    for expert in state.experts() {
+        let (size, rate) = (state.needs(expert), state.read_heats.rate(expert, weight));
+        let at = sizes.iter().position(|(of, ..)| *of == size);
+        let at = at.unwrap_or_else(|| {
+            sizes.push((size, Vec::new(), 0));
+            sizes.len() - 1
+        });
+        sizes[at].1.push(rate);
+        if state.cards.iter().any(|card| card.runs_for_good(expert)) {
+            sizes[at].2 += 1;
+            held += rate;
+        }
+    }
+    let most = sizes.into_iter().map(|(_, mut rates, held)| {
+        rates.sort_by(|a, b| b.total_cmp(a));
+        rates[..held].iter().sum::<f64>()
+    });
+    (held, most.sum())
+}
+
 /// Every expert that a step of the token `x` picks.
 fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
     let picks = layers.iter().enumerate().flat_map(|(row, moe)| {
@@ -122,6 +148,43 @@ fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
         picks.collect::<Vec<_>>()
     });
     picks.collect()
+}
+
+/// Readying for a read brings the hottest experts by the read heats to the places the cards hold for good, and runs
+/// none from lent memory; a pass ends it wherever it stands, and no place is lost.
+#[test]
+fn readying_brings_the_reads_hottest_to_the_places_held_for_good() {
+    let mut rng = StdRng::seed_from_u64(73);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        // A read of a few tokens, whose picks the read heats keep, then a step by a plan.
+        step(&places, &layers, &tokens(3, &mut rng));
+        step(&places, &layers, &tokens(1, &mut rng));
+        let there = count(&places.state());
+        assert!(places.ready().unwrap(), "a plan readies the places");
+        places.ready_slice().unwrap();
+        step(&places, &layers, &tokens(1, &mut rng));
+        assert!(!places.state().readies(), "a pass ends readying");
+        assert_eq!(count(&places.state()), there);
+        let (before, _) = held_by_reads(&places.state());
+        assert!(places.ready().unwrap(), "a plan readies the places");
+        for at in 0.. {
+            assert!(at < 1_000_000, "readying comes to an end");
+            if !places.ready_slice().unwrap() {
+                break;
+            }
+        }
+        let state = places.state();
+        let (held, most) = held_by_reads(&state);
+        assert!(
+            before < most,
+            "the steps' places hold fewer of the read's picks"
+        );
+        assert!((held - most).abs() <= most * 1e-9, "{held} of {most}");
+        assert!(!state.experts().any(|expert| state.runs_lent(expert)));
+        assert_eq!(count(&state), there);
+    }
 }
 
 /// Steps by a plan give what steps give with every expert on the card while its copies, reads and table updates

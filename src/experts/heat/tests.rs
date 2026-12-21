@@ -299,6 +299,36 @@ proptest! {
         }
     }
 
+    /// A planner is told the read heats of a layer as picks of a token that add up to those a token makes, in the
+    /// order of the read heats.
+    #[test]
+    fn the_read_heats_are_told_as_a_tokens_picks(
+        prior in prior(),
+        weight in 0_u32..1 << 20,
+        picked in vec((any::<Index>(), 1_u32..64), 0..8),
+        picks in 1_usize..9,
+    ) {
+        let mut heats = read_heats(&prior);
+        for (at, many) in &picked {
+            heats.picked((0, ExpertId(at.index(prior.len()))), Picks(*many));
+        }
+        let experts = Experts(u32::try_from(prior.len()).unwrap_or(u32::MAX));
+        let told = heats.told(&[0], experts, TokenCount(weight), |_| picks);
+        let ids = || (0..prior.len()).map(|id| yas_plan::units::ExpertId::new(0, u32::try_from(id).unwrap_or(u32::MAX)));
+        let all: f64 = ids().map(|id| told.rate(id)).sum();
+        let rated = |id: usize| heats.rate((0, ExpertId(id)), TokenCount(weight));
+        if (0..prior.len()).any(|id| rated(id) > 0.0) {
+            prop_assert!((all - f64::from(u32::try_from(picks).unwrap_or(u32::MAX))).abs() < 1e-6, "{}", all);
+        }
+        for (one, a) in ids().enumerate() {
+            for (other, b) in ids().enumerate() {
+                if rated(one) > rated(other) {
+                    prop_assert!(told.rate(a) > told.rate(b));
+                }
+            }
+        }
+    }
+
     /// A read raises the experts it picked and leaves the others as they were.
     #[test]
     fn a_read_raises_exactly_the_experts_it_picked(

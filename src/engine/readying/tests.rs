@@ -1,4 +1,4 @@
-use super::Odds;
+use super::{Odds, Readying};
 use proptest::prelude::*;
 use std::time::Duration;
 
@@ -54,4 +54,19 @@ fn readying_that_loses_picks_is_not_worth_it() {
     };
     assert_eq!(odds.saves(), Duration::ZERO);
     assert!(!odds.worth());
+}
+
+proptest! {
+    /// Of the answers that a long read may follow, every other one readies the cards, the first among them; no other
+    /// answer does.
+    #[test]
+    fn every_other_answer_a_long_read_may_follow_readies_the_cards(long in prop::collection::vec(any::<bool>(), 0..32)) {
+        let mut readying = Readying::default();
+        let mut may = 0;
+        for long in long {
+            let readies = readying.readies(long);
+            prop_assert_eq!(readies, long && may % 2 == 0);
+            may += usize::from(long);
+        }
+    }
 }
