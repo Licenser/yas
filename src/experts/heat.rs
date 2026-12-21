@@ -5,6 +5,7 @@ mod tests;
 
 use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
+use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
 use yas_plan::model::LayerType;
@@ -302,5 +303,66 @@ impl Steps {
         }
         let mean = (self.tokens / self.run).round().max(1.0);
         StepTokens(mean.min(f64::from(u32::MAX)) as u32)
+    }
+}
+
+/// How hot each expert is in reads, the passes that are no steps: all their picks, and a prior from the profile that
+/// counts as the picks of some tokens.
+#[derive(Debug, Default)]
+pub(super) struct ReadHeats {
+    /// Each expert's picks of a token by the profile, by row.
+    prior: Vec<Vec<f64>>,
+    /// Each expert's picks in reads, by row.
+    picks: Vec<Vec<f64>>,
+    /// The picks of all reads so far that the read heats would have held with each weight of the ladder.
+    held: Vec<u64>,
+}
+
+impl ReadHeats {
+    /// The prior's weights it learns among, the lightest first: each doubling of tokens that a count holds.
+    pub(super) fn ladder() -> impl Iterator<Item = TokenCount> {
+        (0..u32::BITS).map(|doubling| TokenCount(1 << doubling))
+    }
+
+    /// Takes in the layer of row `row`, whose experts the profile expects a token to pick `prior` times.
+    pub(super) fn join(&mut self, row: usize, prior: Vec<f64>) {
+        if self.prior.len() <= row {
+            self.prior.resize_with(row + 1, Vec::new);
+            self.picks.resize_with(row + 1, Vec::new);
+        }
+        self.picks[row] = vec![0.0; prior.len()];
+        self.prior[row] = prior;
+    }
+
+    /// Notes `picks` of `expert` by a read.
+    pub(super) fn picked(&mut self, (row, id): Owner, picks: Picks) {
+        self.picks[row][id.0] += f64::from(picks.0);
+    }
+
+    /// The prior's weight with which the read heats held the most picks of all reads so far, the heaviest of equals.
+    pub(super) fn weight(&self) -> TokenCount {
+        let held = self.held.iter().copied().chain(std::iter::repeat(0));
+        let ladder = Self::ladder().zip(held);
+        let best = ladder.fold((TokenCount(1), 0), |best, (weight, held)| {
+            if held >= best.1 { (weight, held) } else { best }
+        });
+        best.0
+    }
+
+    /// Adds what the read heats held of a read with each weight of the ladder, `held` the lightest's first.
+    pub(super) fn learn(&mut self, held: &[u64]) {
+        if self.held.len() < held.len() {
+            self.held.resize(held.len(), 0);
+        }
+        self.held
+            .iter_mut()
+            .zip(held)
+            .for_each(|(all, held)| *all += held);
+    }
+
+    /// How hot `expert` is with the prior weighing `weight`: its picks in reads and those the prior expects of as
+    /// many tokens.
+    pub(super) fn rate(&self, (row, id): Owner, weight: TokenCount) -> f64 {
+        self.picks[row][id.0] + f64::from(weight.0) * self.prior[row][id.0]
     }
 }

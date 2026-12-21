@@ -1,6 +1,7 @@
 use super::{Map, Read};
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::gpu::Bytes;
+use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -94,6 +95,33 @@ proptest! {
                 prop_assert!(share <= shares.best, "{} has {} of {}", map, share, shares.best);
             }
         }
+    }
+
+    /// With each weight of the prior, a read holds the picks of the hottest by the read heats as they were before it.
+    #[test]
+    fn each_weight_holds_what_the_read_heats_before_the_read_place(
+        layers in layers(),
+        priors in vec(0.001_f64..1.0, 1..30),
+        earlier in vec(0_u32..64, 1..30),
+        picked in vec((any::<Index>(), 1_u32..64), 1..40),
+    ) {
+        let every = every(&layers);
+        let at = |expert| every.iter().position(|&one| one == expert).unwrap_or(0);
+        #[expect(clippy::cast_precision_loss, reason = "a few experts")]
+        let prior = |expert| priors[at(expert) % priors.len()] + at(expert) as f64 * 1e-9;
+        let before = |expert, weight: TokenCount| {
+            f64::from(earlier[at(expert) % earlier.len()]) + f64::from(weight.0) * prior(expert)
+        };
+        let picks = picks(&layers, &picked);
+        let mut read = read(&layers);
+        for &(expert, picks) in &picks {
+            read.picked(expert, picks);
+        }
+        let of_read = |expert| picks.iter().filter(|(one, _)| *one == expert).map(|(_, picks)| f64::from(picks.0)).sum::<f64>();
+        let ladder: Vec<TokenCount> = (0..u32::BITS).map(|doubling| TokenCount(1 << doubling)).collect();
+        let held = read.held_by_weight(&ladder, |expert, weight| before(expert, weight) + of_read(expert));
+        let each: Vec<u64> = ladder.iter().map(|&weight| read.held(&read.hottest(|expert| before(expert, weight)))).collect();
+        prop_assert_eq!(held, each);
     }
 
     /// Picks told over several passes in any order score as when told at once.

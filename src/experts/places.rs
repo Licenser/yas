@@ -20,7 +20,7 @@ use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
     Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
 };
-use crate::experts::heat::{self, Heat, Heats, Steps, Weight};
+use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
@@ -296,6 +296,8 @@ struct State<'a> {
     heats: Heats,
     /// How hot the experts are in steps of a few tokens, which a planner plans by.
     step_heats: Steps,
+    /// How hot the experts are in reads, the passes that are no steps.
+    read_heats: ReadHeats,
     /// The read under way: passes that are no steps since the last step.
     read: Option<Read>,
     /// The most tokens of a pass that is a step: a step's token and its drafts.
@@ -395,6 +397,7 @@ impl<'a> Places<'a> {
                 layers: Vec::new(),
                 heats: Heats::default(),
                 step_heats: Steps::default(),
+                read_heats: ReadHeats::default(),
                 read: None,
                 most_step: StepTokens::ONE,
                 host: Prices::default(),
@@ -458,6 +461,14 @@ impl<'a> Places<'a> {
         state.heats.join(row, (0..experts).map(heat).collect());
         let halved_over = heat::halved_over(experts, moe.router.used());
         (state.step_heats).join(row, (0..experts).map(heat).collect(), runs, halved_over);
+        let prior = |id| {
+            (self.profile.as_ref()).map_or(0.0, |profile| {
+                profile.share(row, ExpertId(id)) * f64::from(used)
+            })
+        };
+        state
+            .read_heats
+            .join(row, (0..experts).map(prior).collect());
         for card in &mut state.cards {
             card.join(row, experts);
         }
@@ -945,12 +956,26 @@ impl<'a> State<'a> {
             .collect()
     }
 
-    /// Tells how each map placed the read that a step ends, or begins a read at a pass that is no step.
+    /// Tells how each map placed the read that a step ends and learns the read heats' prior from it, or begins a read
+    /// at a pass that is no step.
     fn score_read(&mut self, step: bool) {
         if step {
-            if let Some(shares) = self.read.take().and_then(|read| read.shares()) {
-                tracing::info!("{shares}");
+            let Some(read) = self.read.take() else {
+                return;
+            };
+            let Some(mut shares) = read.shares() else {
+                return;
+            };
+            let in_use = self.read_heats.weight();
+            let ladder: Vec<TokenCount> = ReadHeats::ladder().collect();
+            let heats = &self.read_heats;
+            let held = read.held_by_weight(&ladder, |expert, weight| heats.rate(expert, weight));
+            if let Some(at) = ladder.iter().position(|&weight| weight == in_use) {
+                shares.add(Map::Reads(in_use), read.share_of(held[at]));
             }
+            self.read_heats.learn(&held);
+            let weight = self.read_heats.weight().0;
+            tracing::info!("{shares}; the reads' prior weighs {weight} tokens from now on");
         } else if self.read.is_none() && !self.cards.is_empty() {
             self.read = Some(self.reading());
         }
@@ -1961,8 +1986,11 @@ impl<'a> State<'a> {
             self.heats.picked(expert, picks, weight);
             if self.is_step(tokens) {
                 self.step_heats.picked(expert);
-            } else if let Some(read) = &mut self.read {
-                read.picked(expert, picks);
+            } else {
+                self.read_heats.picked(expert, picks);
+                if let Some(read) = &mut self.read {
+                    read.picked(expert, picks);
+                }
             }
             let first = self.cards.first();
             let wants = !filling && !by_plan;

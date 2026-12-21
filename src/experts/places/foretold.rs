@@ -5,6 +5,7 @@ mod tests;
 
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::gpu::Bytes;
+use crate::tokens::TokenCount;
 use std::fmt;
 
 /// A map of the experts that reads are scored on.
@@ -16,15 +17,18 @@ pub(super) enum Map {
     Steps,
     /// The hottest in passes of any length.
     Passes,
+    /// The hottest in reads, the profile's prior weighing as many tokens.
+    Reads(TokenCount),
 }
 
 impl fmt::Display for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Held => "held",
-            Self::Steps => "steps' heats",
-            Self::Passes => "all passes' heats",
-        })
+        match self {
+            Self::Held => f.write_str("held"),
+            Self::Steps => f.write_str("steps' heats"),
+            Self::Passes => f.write_str("all passes' heats"),
+            Self::Reads(weight) => write!(f, "reads' heats with a prior of {} tokens", weight.0),
+        }
     }
 }
 
@@ -89,35 +93,78 @@ impl Read {
 
     /// The share of its picks that each map had in the places, the read's own hottest too; none if it picked none.
     pub(super) fn shares(&self) -> Option<Shares> {
-        let all: u64 = self.picks.iter().flatten().sum();
-        if all == 0 {
+        if self.all() == 0 {
             return None;
         }
-        let picks = |(row, id): Owner| self.picks[row][id.0];
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "picks of a read, far below 2^52"
-        )]
-        let share = |placed: &[Vec<bool>]| {
-            let rows = placed.iter().enumerate();
-            let ids = rows.flat_map(|(row, ids)| ids.iter().enumerate().map(move |id| (row, id)));
-            let ran = ids.filter(|(_, (_, placed))| **placed);
-            let ran: u64 = ran.map(|(row, (id, _))| picks((row, ExpertId(id)))).sum();
-            Share(ran as f64 / all as f64)
-        };
         #[expect(
             clippy::cast_precision_loss,
             reason = "picks of one expert in a read, far below 2^52"
         )]
-        let best = share(&self.hottest(|expert| picks(expert) as f64));
+        let best = self.hottest(|(row, id)| self.picks[row][id.0] as f64);
         let layers = self.sizes.iter().filter(|row| !row.is_empty()).count();
         Some(Shares {
             tokens: self.passed / layers.max(1),
-            best,
+            best: self.share_of(self.held(&best)),
             maps: (self.maps.iter())
-                .map(|(map, placed)| (*map, share(placed)))
+                .map(|(map, placed)| (*map, self.share_of(self.held(placed))))
                 .collect(),
         })
+    }
+
+    /// The read's picks that the places would have held, filled by the read heats as they were at its start with each
+    /// of `ladder`'s weights, the lightest first; `heats` tells them now, the read's own picks among them.
+    pub(super) fn held_by_weight(
+        &self,
+        ladder: &[TokenCount],
+        heats: impl Fn(Owner, TokenCount) -> f64,
+    ) -> Vec<u64> {
+        let heats = &heats;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "picks of one expert in a read, far below 2^52"
+        )]
+        let before = |weight| {
+            move |(row, id): Owner| heats((row, id), weight) - self.picks[row][id.0] as f64
+        };
+        let Some(&heaviest) = ladder.last() else {
+            return Vec::new();
+        };
+        let profile = self.hottest(before(heaviest));
+        let mut held = Vec::with_capacity(ladder.len());
+        for &weight in ladder {
+            let placed = self.hottest(before(weight));
+            // A heavier prior only raises the experts the profile ranks higher, so it places these too.
+            if placed == profile {
+                held.resize(ladder.len(), self.held(&profile));
+                break;
+            }
+            held.push(self.held(&placed));
+        }
+        held
+    }
+
+    /// The share `held` is of the read's picks.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "picks of a read, far below 2^52"
+    )]
+    pub(super) fn share_of(&self, held: u64) -> Share {
+        Share(held as f64 / self.all().max(1) as f64)
+    }
+
+    /// The read's picks.
+    fn all(&self) -> u64 {
+        self.picks.iter().flatten().sum()
+    }
+
+    /// The read's picks of the experts `placed`.
+    fn held(&self, placed: &[Vec<bool>]) -> u64 {
+        let rows = placed.iter().zip(&self.picks);
+        let experts = rows.flat_map(|(placed, picks)| placed.iter().zip(picks));
+        experts
+            .filter(|(placed, _)| **placed)
+            .map(|(_, picks)| picks)
+            .sum()
     }
 
     /// The hottest experts by `rate` that the places of each size hold, by row.
@@ -169,6 +216,13 @@ pub(super) struct Shares {
     /// That of the read's own hottest, which no map beats.
     best: Share,
     maps: Vec<(Map, Share)>,
+}
+
+impl Shares {
+    /// Adds the share `map` had.
+    pub(super) fn add(&mut self, map: Map, share: Share) {
+        self.maps.push((map, share));
+    }
 }
 
 impl fmt::Display for Shares {

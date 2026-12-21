@@ -1,8 +1,10 @@
-use super::{Heat, Heats, Steps, Weight, halved_over};
+use super::{Heat, Heats, ReadHeats, Steps, Weight, halved_over};
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Picks};
+use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::Index;
 use yas_plan::model::LayerType;
 use yas_plan::units::{Experts, StepTokens};
 
@@ -270,4 +272,73 @@ proptest! {
 fn a_layers_half_life_holds_one_pick_of_an_average_expert() {
     assert!((halved_over(384, 6) - 64.0).abs() < 1e-9);
     assert!((halved_over(64, 8) - 8.0).abs() < 1e-9);
+}
+
+/// Read heats of one layer whose experts the profile expects a token to pick `prior` times.
+fn read_heats(prior: &[f64]) -> ReadHeats {
+    let mut heats = ReadHeats::default();
+    heats.join(0, prior.to_vec());
+    heats
+}
+
+/// Up to twelve experts' picks of a token by a profile, few values so that some tie.
+fn prior() -> impl Strategy<Value = Vec<f64>> {
+    vec((0_u8..4).prop_map(|picks| f64::from(picks) / 8.0), 1..12)
+}
+
+proptest! {
+    /// Before any read, the read heats order the experts as the profile does, whatever the prior weighs.
+    #[test]
+    fn without_reads_the_read_heats_order_the_experts_as_the_profile(prior in prior(), weight in 1_u32..1 << 20) {
+        let heats = read_heats(&prior);
+        let rate = |id: usize| heats.rate((0, ExpertId(id)), TokenCount(weight));
+        for one in 0..prior.len() {
+            for other in 0..prior.len() {
+                prop_assert_eq!(prior[one].total_cmp(&prior[other]), rate(one).total_cmp(&rate(other)));
+            }
+        }
+    }
+
+    /// A read raises the experts it picked and leaves the others as they were.
+    #[test]
+    fn a_read_raises_exactly_the_experts_it_picked(
+        prior in prior(),
+        weight in 1_u32..1 << 20,
+        picked in vec((any::<Index>(), 1_u32..64), 0..8),
+    ) {
+        let mut heats = read_heats(&prior);
+        let rate = |heats: &ReadHeats, id: usize| heats.rate((0, ExpertId(id)), TokenCount(weight));
+        let before: Vec<f64> = (0..prior.len()).map(|id| rate(&heats, id)).collect();
+        let picked: Vec<usize> = picked.iter().map(|(at, picks)| {
+            let id = at.index(prior.len());
+            heats.picked((0, ExpertId(id)), Picks(*picks));
+            id
+        }).collect();
+        for (id, before) in before.into_iter().enumerate() {
+            let after = rate(&heats, id);
+            if picked.contains(&id) {
+                prop_assert!(after > before, "{} of {}", after, before);
+            } else {
+                prop_assert_eq!(after.to_bits(), before.to_bits());
+            }
+        }
+    }
+
+    /// The prior weighs what held the most picks over all reads, the heaviest of those that held as many; before any
+    /// read, the heaviest.
+    #[test]
+    fn the_prior_weighs_what_held_the_most_over_all_reads(
+        reads in vec(vec(0_u64..4, u32::BITS as usize), 0..4),
+    ) {
+        let mut heats = read_heats(&[1.0]);
+        for held in &reads {
+            heats.learn(held);
+        }
+        let ladder: Vec<TokenCount> = ReadHeats::ladder().collect();
+        let all = |at: usize| reads.iter().map(|held| held[at]).sum::<u64>();
+        let most = (0..ladder.len()).map(all).max().unwrap_or(0);
+        let at = ladder.iter().position(|&weight| weight == heats.weight()).unwrap_or(0);
+        prop_assert_eq!(all(at), most);
+        prop_assert!((at + 1..ladder.len()).all(|heavier| all(heavier) < most));
+    }
 }
