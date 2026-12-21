@@ -3,13 +3,13 @@
 
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Link};
-use crate::experts::heat::Heats;
+use crate::experts::heat::ReadHeats;
 use crate::experts::limits::AHEAD_SHARE;
 use crate::experts::routed::{Coming, Routed};
 use crate::experts::{Copies, ExpertId};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker};
 use crate::probes;
-use std::cmp::Reverse;
+use crate::tokens::TokenCount;
 use std::collections::VecDeque;
 use std::hint;
 use std::sync::Arc;
@@ -43,39 +43,52 @@ pub(super) struct Ahead<'a> {
     queued: Vec<Copying>,
 }
 
-/// The hottest experts of a layer that memory holds and no card runs, to copy ahead of it.
+/// The hottest experts of a layer by the read heats that memory holds and no card runs, to copy ahead of it in a read.
 pub(super) struct Hottest<'s, 'a> {
     pub(super) layer: Next<'a>,
     pub(super) cards: &'s [Card<'a>],
-    pub(super) heats: &'s Heats,
+    pub(super) reads: &'s ReadHeats,
+    /// The tokens the read heats' prior weighs.
+    pub(super) weight: TokenCount,
     /// The bytes they may take, or a share of the experts where that is unknown.
     pub(super) most: Option<Bytes>,
 }
 
 impl<'a> Hottest<'_, 'a> {
+    /// Those to copy into memory of `size`, the hottest first, as many as `most` allows.
+    pub(super) fn chosen(&self, size: Bytes) -> Vec<ExpertId> {
+        let Next { row, routed } = &self.layer;
+        let off = |&id: &ExpertId| {
+            routed.space(id).is_some() && !self.cards.iter().any(|card| card.runs((*row, id)))
+        };
+        let rate = |id: ExpertId| self.reads.rate((*row, id), self.weight);
+        let mut rated: Vec<(f64, ExpertId)> = (0..routed.count())
+            .map(ExpertId)
+            .filter(off)
+            .map(|id| (rate(id), id))
+            .collect();
+        rated.sort_by(|(one, _), (other, _)| other.total_cmp(one));
+        let mut ids: Vec<ExpertId> = rated.into_iter().map(|(_, id)| id).collect();
+        if self.most.is_none() {
+            ids.truncate(AHEAD_SHARE.of(ids.len()));
+        }
+        let most = self.most.map_or(size, |most| most.min(size));
+        let ends = ids.iter().scan(0, |end, &id| {
+            *end += routed.apart(id).0;
+            Some(*end)
+        });
+        ids.truncate(ends.take_while(|&end| end <= most.0).count());
+        ids
+    }
+
     /// The copies of those that `most` allows, laid out in `memory` of `gpu`.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub(super) fn laid(self, gpu: &Gpu, memory: &mut CopyMemory) -> Result<Ahead<'a>, GpuError> {
+        let ids = self.chosen(memory.size());
         let Next { row, routed } = &self.layer;
-        let off = |&id: &ExpertId| {
-            routed.space(id).is_some() && !self.cards.iter().any(|card| card.runs((*row, id)))
-        };
-        let mut ids: Vec<ExpertId> = (0..routed.count()).map(ExpertId).filter(off).collect();
-        ids.sort_by_key(|&id| Reverse(self.heats.of((*row, id))));
-        if self.most.is_none() {
-            ids.truncate(AHEAD_SHARE.of(ids.len()));
-        }
-        let most = self
-            .most
-            .map_or(memory.size(), |most| most.min(memory.size()));
-        let ends = ids.iter().scan(0, |end, &id| {
-            *end += routed.apart(id).0;
-            Some(*end)
-        });
-        ids.truncate(ends.take_while(|&end| end <= most.0).count());
         let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
         probes::copied_ahead(*row, bytes);
         let coming = Coming::laid(gpu, &[(&**routed, ids)], memory)?;

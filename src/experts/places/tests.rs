@@ -7,7 +7,7 @@ use crate::experts::fixture::{
     wait_for_copies,
 };
 use crate::experts::heat::{Heat, Weight};
-use crate::experts::limits::{AT_ONCE, LENT_PIECE};
+use crate::experts::limits::{AHEAD_SHARE, AT_ONCE, LENT_PIECE};
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
@@ -17,7 +17,7 @@ use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
 use crate::stats::ExpertCount;
 use crate::timings::count;
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -767,7 +767,8 @@ fn copies_ahead_go_over_until_a_wait_ends() {
                 hottest: Some(Hottest {
                     layer: laid.moe.next(),
                     cards: &state.cards,
-                    heats: &state.heats,
+                    reads: &state.read_heats,
+                    weight: state.read_heats.weight(),
                     most: None,
                 }),
                 ahead: None,
@@ -783,6 +784,60 @@ fn copies_ahead_go_over_until_a_wait_ends() {
             held.apply(&laid.moe, &x, &mut out).unwrap();
             held.end().unwrap();
             assert_near(&out, &want, "after a wait");
+        }
+    }
+}
+
+/// The copies ahead of a layer are, of its experts that memory holds and no card runs, the hottest by the read heats
+/// first, as many as the bytes allowed hold, or a share of them where none are told.
+#[test]
+fn copies_ahead_are_the_hottest_by_the_read_heats() {
+    let mut rng = StdRng::seed_from_u64(68);
+    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    for [card, _] in one_card() {
+        let laid = loaded(file, [card], 2, None);
+        let mut state = laid.places.state();
+        let next = laid.moe.next();
+        let (row, routed) = (next.row, Arc::clone(&next.routed));
+        for id in (0..routed.count()).map(ExpertId) {
+            state
+                .read_heats
+                .picked((row, id), Picks(rng.random_range(0..100)));
+        }
+        let weight = TokenCount(rng.random_range(1..64));
+        let rate = |id: ExpertId| state.read_heats.rate((row, id), weight);
+        let off: Vec<ExpertId> = (0..routed.count())
+            .map(ExpertId)
+            .filter(|&id| {
+                routed.space(id).is_some() && !state.cards.iter().any(|card| card.runs((row, id)))
+            })
+            .collect();
+        let apart = routed.apart(off[0]);
+        assert!(
+            off.iter().all(|&id| routed.apart(id) == apart),
+            "experts alike in size"
+        );
+        for most in [None, Some(Bytes(apart.0 * rng.random_range(0..=off.len())))] {
+            let size = Bytes(apart.0 * rng.random_range(0..=off.len()));
+            let hottest = Hottest {
+                layer: laid.moe.next(),
+                cards: &state.cards,
+                reads: &state.read_heats,
+                weight,
+                most,
+            };
+            let chosen = hottest.chosen(size);
+            assert!(chosen.iter().all(|id| off.contains(id)));
+            assert!(chosen.windows(2).all(|two| rate(two[0]) >= rate(two[1])));
+            let coldest = chosen.last().map_or(f64::INFINITY, |&id| rate(id));
+            assert!(
+                off.iter()
+                    .filter(|id| !chosen.contains(id))
+                    .all(|&id| rate(id) <= coldest)
+            );
+            let share = most.map_or(AHEAD_SHARE.of(off.len()), |_| off.len());
+            let fit = most.map_or(size, |most| most.min(size)).0 / apart.0;
+            assert_eq!(chosen.len(), share.min(fit), "{most:?} in {size:?}");
         }
     }
 }

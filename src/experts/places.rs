@@ -2236,7 +2236,7 @@ impl<'a> Held<'_, 'a> {
         let State {
             cards,
             streaming,
-            heats,
+            read_heats,
             ..
         } = &mut *self.state;
         let here = |streaming: &&mut Streaming| streaming.card == self.here;
@@ -2252,7 +2252,8 @@ impl<'a> Held<'_, 'a> {
             let hottest = Hottest {
                 layer: moe.next(),
                 cards,
-                heats,
+                reads: read_heats,
+                weight: read_heats.weight(),
                 most: streaming.next,
             };
             hottest.laid(gpu, memory)?
@@ -2314,6 +2315,7 @@ impl<'a> Held<'_, 'a> {
             cards,
             streaming,
             heats,
+            read_heats,
             host,
             steps,
             worth,
@@ -2323,6 +2325,7 @@ impl<'a> Held<'_, 'a> {
             ..
         } = &mut *self.state;
         let heats = &*heats;
+        let (read_heats, weight) = (&*read_heats, read_heats.weight());
         let (memories, routed) = (streaming.as_mut())
             .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS)
             .map(|streaming| {
@@ -2365,7 +2368,8 @@ impl<'a> Held<'_, 'a> {
                 hottest: Some(Hottest {
                     layer,
                     cards,
-                    heats,
+                    reads: read_heats,
+                    weight,
                     most: *most,
                 }),
                 ahead: None,
