@@ -113,6 +113,9 @@ pub struct Told {
     /// The tokens a step runs, whose times a machine takes; one where yas tells none.
     #[serde(default = "one_token")]
     pub step: StepTokens,
+    /// The rows on each side of a layer's own whose experts stay in memory while a read brings that layer's.
+    #[serde(default)]
+    pub near: usize,
 }
 
 fn one_token() -> StepTokens {

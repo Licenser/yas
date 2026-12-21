@@ -32,6 +32,10 @@ pub(super) const PIECE: usize = 1 << 20;
 /// The experts read at once ahead of a layer, as many as keep a fast disk busy.
 pub(super) const READERS: usize = 8;
 
+/// The rows on each side of a layer's own whose experts stay in memory while a read brings that layer's, as
+/// copies of them may be on their way to a card.
+pub(super) const NEAR: usize = 1;
+
 /// The files that experts are read from, and what their reading waits for.
 #[derive(Debug)]
 pub(super) struct Disk<'a> {
@@ -495,7 +499,7 @@ impl<'a> Fetch<'_, 'a> {
     fn leaving(&self, row: usize) -> (Leaving, Leaving) {
         let (mut leaving, mut twice) = (Leaving::new(), Leaving::new());
         for (other, layer) in self.layers.iter().enumerate() {
-            let Some(layer) = layer.as_ref().filter(|_| other.abs_diff(row) > 1) else {
+            let Some(layer) = layer.as_ref().filter(|_| other.abs_diff(row) > NEAR) else {
                 continue;
             };
             for id in (0..layer.routed.count()).map(ExpertId) {

@@ -3,7 +3,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use super::disk::{Disk, READERS};
+use super::disk::{Disk, NEAR, READERS};
 use super::{Places, State, Streaming};
 use crate::experts::card::{Backed, Place};
 use crate::experts::costs::told::{self, counted, sized};
@@ -331,6 +331,7 @@ impl State<'_> {
             heads: self.besides.heads().into_iter().map(Into::into).collect(),
             experts: experts.collect(),
             step: self.step_heats.tokens(),
+            near: NEAR,
         }
     }
 
