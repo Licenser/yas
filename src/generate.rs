@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
@@ -32,6 +33,8 @@ pub struct Answered {
     /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
     pub drafted: TokenCount,
     pub drafts_kept: TokenCount,
+    /// What making drafts took of late, where the model made a few.
+    pub drafting: Option<DraftTook>,
 }
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
@@ -110,6 +113,7 @@ pub fn answer(
         finish,
         drafted: TokenCount(0),
         drafts_kept: TokenCount(0),
+        drafting: None,
     }
 }
 

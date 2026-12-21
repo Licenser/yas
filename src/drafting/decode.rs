@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::DraftCounts;
+use super::{DraftCounts, DraftTimes, DraftTook};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::probes;
@@ -115,6 +115,7 @@ pub struct Drafting<D: Drafts> {
     pub(crate) memory: Sequence<D::Kept>,
     ahead: Option<Ahead<D::Pass>>,
     counts: DraftCounts,
+    times: DraftTimes,
 }
 
 /// A step's pass: the tokens it read past those the sampler has picked.
@@ -142,6 +143,7 @@ pub struct SavedDrafting<D: Drafts> {
     context: TokenCount,
     memory: Saved<<D::Kept as Parts>::Notes>,
     counts: DraftCounts,
+    times: DraftTimes,
 }
 
 impl<D: Drafts> SavedDrafting<D> {
@@ -162,6 +164,7 @@ impl<D: Drafts> SavedDrafting<D> {
         Ok(Drafting {
             memory,
             counts: self.counts,
+            times: self.times,
             ..Drafting::new(self.drafter, self.chooser, self.context)
         })
     }
@@ -178,6 +181,7 @@ impl<D: Drafts> Drafting<D> {
             drafter,
             ahead: None,
             counts: DraftCounts::default(),
+            times: DraftTimes::default(),
         }
     }
 
@@ -223,6 +227,7 @@ impl<D: Drafts> Drafting<D> {
             context: self.context,
             memory: self.memory.save(self.drafter.gpu())?,
             counts: self.counts,
+            times: self.times.clone(),
         })
     }
 
@@ -235,6 +240,12 @@ impl<D: Drafts> Drafting<D> {
     #[must_use]
     pub const fn counts(&self) -> DraftCounts {
         self.counts
+    }
+
+    /// What making its drafts took of late, once there were a few.
+    #[must_use]
+    pub fn took(&self) -> Option<DraftTook> {
+        self.times.took()
     }
 
     /// Feeds `tokens` of a prompt to `sequence` in `model` and gives the logits after the last.
@@ -292,10 +303,12 @@ impl<D: Drafts> Drafting<D> {
         let (mut chances, mut further) = (None, Duration::ZERO);
         if let Some(plan) = plan {
             probes::draft_start(at);
+            let drafting = Instant::now();
             let made =
                 (self.drafter).draft(model, sequence, token, most, plan, &mut self.memory)?;
             probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
             if let Some(made) = made {
+                (self.times).push(made.tokens.len(), drafting.elapsed(), made.further);
                 for (token, chance) in made.tokens.iter().zip(&made.chances) {
                     probes::draft_made(*token, *chance);
                 }

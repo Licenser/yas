@@ -1149,5 +1149,6 @@ fn answer<'d, 'a>(
         .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
+    answered.drafting = conversation.drafts.as_ref().and_then(Drafting::took);
     answered
 }

@@ -7,6 +7,7 @@ pub(crate) mod scale;
 #[cfg(test)]
 mod tests;
 
+use crate::drafting::DraftTook;
 use crate::experts::places::Places;
 use crate::experts::{ExpertId, Lanes, PickedIn, PlaceId, Planning};
 use crate::generate::{Answered, Span};
@@ -124,7 +125,7 @@ pub struct Stretch {
 }
 
 /// What the board takes of an answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measured {
     /// The prompt's tokens.
     pub prompt: TokenCount,
@@ -141,6 +142,8 @@ pub struct Measured {
     pub drafts_kept: TokenCount,
     /// What sampling a token took, from its logits until the model went on, where there were a few.
     pub sampling: Option<Duration>,
+    /// What making drafts took of late, where the model made a few.
+    pub drafting: Option<DraftTook>,
 }
 
 impl From<&Answered> for Measured {
@@ -158,6 +161,7 @@ impl From<&Answered> for Measured {
             drafted: answered.drafted,
             drafts_kept: answered.drafts_kept,
             sampling: (answered.pace.sampling.typical()).map(Duration::from_secs_f64),
+            drafting: answered.drafting,
         }
     }
 }
@@ -522,6 +526,8 @@ pub struct Stats {
     recent: Vec<Sample>,
     /// What sampling a token took of late.
     sampling: Option<Took>,
+    /// What making drafts took of late.
+    drafting: Option<DraftTook>,
     gpus: Vec<GpuMemory>,
     host: Option<HostMemory>,
     /// The memory the kept conversations held when the GPUs' was told.
@@ -605,6 +611,7 @@ struct State {
     /// The latest answers, oldest first.
     recent: VecDeque<Sample>,
     sampling: Option<Took>,
+    drafting: Option<DraftTook>,
     gpus: Told<Vec<GpuMemory>>,
     conversations: Conversations,
     disk_reads: Vec<ReadSpeed>,
@@ -695,6 +702,12 @@ impl Board {
                 timed: Instant::now(),
             });
         }
+        // A conversation gone on with without drafts tells its older times again.
+        let before = state.drafting.map(|told| told.first.timed);
+        let later = answer
+            .drafting
+            .filter(|told| Some(told.first.timed) > before);
+        state.drafting = later.or(state.drafting);
         state.gpus.changed = true;
         state.placement.changed = true;
         state.lanes.changed = true;
@@ -791,6 +804,7 @@ impl Board {
             ),
             recent: state.recent.iter().cloned().collect(),
             sampling: state.sampling,
+            drafting: state.drafting,
             gpus,
             host,
             conversations: state.conversations,

@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
+use crate::machine::{Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
 use crate::model::{LayerType, Model, ModelError, Own};
 use crate::units::{
     Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
@@ -66,6 +66,15 @@ pub struct Live {
 struct Stats {
     lanes: Option<Told>,
     sampling: Option<Took>,
+    #[serde(default)]
+    drafting: Option<Drafting>,
+}
+
+/// What making a step's drafts took of late: until the first, and each one after it.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Drafting {
+    first: Took,
+    further: Took,
 }
 
 /// What work took of late, and how long ago it was last timed.
@@ -232,10 +241,19 @@ fn sized(speeds: &[Sized]) -> impl Iterator<Item = (u64, Speed)> {
 /// The setup of what yas told: `stats` as `/api/stats` gives it and `experts` as
 /// `/api/experts?heat=steps` does.
 pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
-    let Stats { lanes, sampling } = serde_json::from_str(stats)?;
+    let Stats {
+        lanes,
+        sampling,
+        drafting,
+    } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
     let chances = chances(&told.experts, &serde_json::from_str(experts)?)?;
-    setup_of(&told, sampling, chances)
+    let mut live = setup_of(&told, sampling, chances)?;
+    live.setup.machine.drafter = drafting.map(|Drafting { first, further }| Drafter {
+        first: Seconds::ms(first.milliseconds),
+        further: Seconds::ms(further.milliseconds),
+    });
+    Ok(live)
 }
 
 /// The setup of what yas `told`, where sampling a token takes `sampling` and the experts are picked as

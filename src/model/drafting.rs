@@ -2,7 +2,7 @@
 
 use super::{Model, Sequence};
 use crate::deepseek41::model::draft::Drafter;
-use crate::drafting::{self, DraftCounts};
+use crate::drafting::{self, DraftCounts, DraftTook};
 use crate::gpu::{Bytes, GpuError};
 use crate::payoff::{Chooser, Phase};
 use crate::qwen4::draft::NextToken;
@@ -75,6 +75,12 @@ impl Drafting<'_, '_> {
     #[must_use]
     pub const fn counts(&self) -> DraftCounts {
         of!(self, drafting => drafting.counts())
+    }
+
+    /// As [`drafting::Drafting::took`].
+    #[must_use]
+    pub fn took(&self) -> Option<DraftTook> {
+        of!(self, drafting => drafting.took())
     }
 
     /// As [`drafting::Drafting::mark`].

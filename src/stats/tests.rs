@@ -2,8 +2,10 @@ use super::fixture::placement;
 use super::scale::NAMES;
 use super::{
     Board, BytesPerSecond, ConversationCount, Conversations, GpuMemory, Heat, Measured,
-    PartsPerMillion, Placement, RECENT, Speed, Stretch, Telling, UnixMillis, Wanted, field,
+    Milliseconds, PartsPerMillion, Placement, RECENT, Speed, Stretch, Telling, Took, UnixMillis,
+    Wanted, field,
 };
+use crate::drafting::DraftTook;
 use crate::experts::{ExpertId, Lanes, PlaceId, Planning};
 use crate::gpu::{Bytes, Ordinal};
 use crate::openai::FinishReason;
@@ -35,6 +37,7 @@ fn answer() -> Measured {
         drafted: TokenCount(5),
         drafts_kept: TokenCount(3),
         sampling: Some(Duration::from_millis(2)),
+        drafting: None,
     }
 }
 
@@ -89,6 +92,7 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
             "finish": "stop",
         }],
         "sampling": {"milliseconds": 2.0},
+        "drafting": null,
         "gpus": [],
         "conversations": {
             "on_gpu": 0,
@@ -117,6 +121,38 @@ fn the_time_to_sample_a_token_is_the_latest_known() {
             ..answer()
         });
         assert_eq!(said(&board)["sampling"], json!({"milliseconds": told}));
+    }
+}
+
+/// What drafting takes is that timed last, whichever answer tells it last.
+#[test]
+fn the_time_to_draft_is_the_latest_timed() {
+    let board = Board::new();
+    let now = Instant::now();
+    let drafting = |ms: f64, after: u64| {
+        let took = |ms| Took {
+            milliseconds: Milliseconds(ms),
+            timed: now + Duration::from_secs(after),
+        };
+        Some(DraftTook {
+            first: took(ms),
+            further: took(ms / 4.0),
+        })
+    };
+    let answers = [
+        (drafting(4.0, 1), 4.0),
+        (drafting(8.0, 0), 4.0),
+        (None, 4.0),
+        (drafting(2.0, 2), 2.0),
+    ];
+    for (drafting, told) in answers {
+        board.record(Measured {
+            drafting,
+            ..answer()
+        });
+        let said = &said(&board)["drafting"];
+        assert_eq!(said["first"]["milliseconds"], json!(told));
+        assert_eq!(said["further"]["milliseconds"], json!(told / 4.0));
     }
 }
 

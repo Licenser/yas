@@ -321,3 +321,18 @@ fn layers_may_have_experts_of_their_own_number() {
     assert_eq!(transition.check(&plan, &live.setup.machine, model), Ok(()));
     assert!(transition.moves.iter().all(|entry| model.has(entry.expert)));
 }
+
+/// A yas that drafted tells what its drafter takes.
+#[test]
+fn a_machine_has_the_times_of_the_drafter_told() {
+    let mut stats = stats();
+    let drafter = |stats: &Value| made(stats, &experts()).unwrap().setup.machine.drafter;
+    assert_eq!(drafter(&stats), None);
+    let took = |ms: f64| json!({"milliseconds": ms, "age_seconds": 1.0});
+    stats["drafting"] = json!({"first": took(2.5), "further": took(0.5)});
+    let told = drafter(&stats).unwrap();
+    assert_eq!(
+        [1, 3].map(|drafts| told.takes(Tokens(drafts))),
+        [2.5, 3.5].map(Seconds::ms)
+    );
+}
