@@ -41,6 +41,11 @@ impl Place {
     pub(super) fn lasts(&self) -> bool {
         self.lasts
     }
+
+    /// A place in `slot` of memory lent to the card.
+    pub(super) fn lent(slot: Slot) -> Self {
+        Self { slot, lasts: false }
+    }
 }
 
 /// A copy of an expert on a card.

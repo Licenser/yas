@@ -15,7 +15,7 @@ pub mod unused;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Part, Turn};
-use crate::experts::card::{Backed, Card, Copied};
+use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
     Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
 };
@@ -1183,18 +1183,20 @@ impl<'a> State<'a> {
         if streaming.loan.pieces.is_empty() {
             return Ok(false);
         }
-        // A plan's places include those lent.
+        let had = streaming.loan.size();
+        // A plan's places include those lent, and its end gives back the pieces that hold no expert.
         self.end_plan()?;
         let Some(streaming) = &mut self.streaming else {
-            return Ok(false);
+            return Ok(true);
         };
+        let mut lacking = bytes.0.saturating_sub(had.0 - streaming.loan.size().0);
         let (c, pieces) = (streaming.card, &mut streaming.loan.pieces);
-        if pieces.is_empty() {
-            return Ok(false);
+        if pieces.is_empty() || lacking == 0 {
+            return Ok(true);
         }
         let (card, heats) = (&mut self.cards[c], &self.heats);
         pieces.sort_by_cached_key(|piece| Reverse(heats.of_all(card.lent_in(piece))));
-        let (mut back, mut lacking) = (Vec::new(), bytes.0);
+        let mut back = Vec::new();
         while lacking > 0
             && let Some(piece) = pieces.pop()
         {
@@ -1206,6 +1208,26 @@ impl<'a> State<'a> {
         card.gpu.take_back()?;
         self.tell_left(c, &left);
         Ok(true)
+    }
+
+    /// Gives the GPU back the pieces of memory lent to experts that hold none, and has copies fill the memories of
+    /// long passes from the one after the last that holds some.
+    pub(super) fn give_back_empty(&mut self) -> Result<(), GpuError> {
+        let Some(streaming) = &mut self.streaming else {
+            return Ok(());
+        };
+        let card = &self.cards[streaming.card];
+        let holds = |memory: &CopyMemory| card.lent_in(memory).next().is_some();
+        let [first, second] = &streaming.ahead;
+        let long = [first, second, &streaming.routed];
+        let filled = long.iter().rposition(|memory| holds(memory));
+        streaming.filled = filled.map_or(0, |last| last + 1);
+        let pieces = streaming.loan.pieces.len();
+        streaming.loan.pieces.retain(|piece| holds(piece));
+        if streaming.loan.pieces.len() < pieces {
+            card.gpu.take_back()?;
+        }
+        Ok(())
     }
 
     /// Tells where the experts lie that `left` card `c`.
@@ -1240,7 +1262,11 @@ impl<'a> State<'a> {
         };
         let few = tokens <= STEP_TOKENS;
         if !long && lending.room.is_some() && loan.beside == lending.room {
-            return if few { self.fill_next() } else { Ok(()) };
+            return if few && !self.plan_fills(tokens) {
+                self.fill_next()
+            } else {
+                Ok(())
+            };
         }
         loan.beside = lending.room.filter(|_| few);
         let lent = loan.size();
@@ -1248,9 +1274,16 @@ impl<'a> State<'a> {
         self.give_back(Bytes(lent.0.saturating_sub(unused.0)))?;
         if few && self.planned.is_none() {
             self.plan_copies(Bytes(unused.0.saturating_sub(lent.0)));
-            self.fill_next()?;
+            if !self.plan_fills(tokens) {
+                self.fill_next()?;
+            }
         }
         Ok(())
+    }
+
+    /// Whether a plan's copies fill the memory lent to experts in a pass of `tokens` tokens, as it moves them.
+    fn plan_fills(&self, tokens: usize) -> bool {
+        self.moves_by_plan(tokens) && !self.unplanned
     }
 
     /// Has copies of the hottest experts that no card before or this one holds come into `more` bytes
@@ -1283,6 +1316,12 @@ impl<'a> State<'a> {
     fn may_come(layers: &[Option<Layer>], cards: &[Card], (row, id): Owner) -> bool {
         let backed = layers[row].as_ref().map(|layer| layer.backed[id.0]);
         backed == Some(Backed::Yes) && !cards.iter().any(|card| card.holds((row, id)))
+    }
+
+    /// The bytes a slot of a card takes for an expert of `layers`.
+    fn span(layers: &[Option<Layer>], (row, id): Owner) -> Bytes {
+        let layer = layers[row].as_ref().expect("a layer that joined");
+        Slot::span(layer.routed.sizes(id))
     }
 
     /// The bytes the copy of an expert of `layers` takes of a memory.
@@ -1344,6 +1383,49 @@ impl<'a> State<'a> {
         Ok(())
     }
 
+    /// Lends the experts at once what copies are still to fill, and leaves it empty as places of the card for a
+    /// plan: each memory cut as the copies would fill it, what is lent first, then the memories of long passes.
+    pub(super) fn leave_empty(&mut self) {
+        let Some(streaming) = &mut self.streaming else {
+            return;
+        };
+        let Some(mut filling) = streaming.filling.take() else {
+            return;
+        };
+        let c = streaming.card;
+        let gpu = self.cards[c].gpu;
+        let (layers, cards) = (&self.layers, &self.cards[..=c]);
+        let all = streaming.sizes().len();
+        let mut empty = Vec::new();
+        while !filling.hottest.is_empty() {
+            let memory = if filling.lend(&mut streaming.loan, gpu).is_some() {
+                streaming.loan.pieces.last().expect("the piece lent")
+            } else if streaming.filled < all {
+                streaming.filled += 1;
+                let [first, second] = &streaming.ahead;
+                [first, second, &streaming.routed][streaming.filled - 1]
+            } else {
+                break;
+            };
+            let (mut room, mut sizes) = (memory.size().0, Vec::new());
+            while let Some(&expert) = filling.hottest.front() {
+                if Self::may_come(layers, cards, expert) {
+                    let span = Self::span(layers, expert);
+                    if span.0 > room {
+                        break;
+                    }
+                    room -= span.0;
+                    sizes.push(span);
+                }
+                filling.hottest.pop_front();
+            }
+            empty.extend(memory.slots(sizes).into_iter().map(Place::lent));
+        }
+        streaming.filled = all;
+        self.vacant.slots.resize_with(self.cards.len(), Vec::new);
+        self.vacant.slots[c].extend(empty);
+    }
+
     /// Whether copies that fill a memory are on their way, which later copies would wait behind.
     fn filling(&self) -> bool {
         self.cards.iter().any(Card::filling)
@@ -1370,6 +1452,7 @@ impl<'a> State<'a> {
     }
 
     /// Whether copies fill a memory, or are to.
+    #[cfg(test)]
     fn fills(&self) -> bool {
         let filling = |streaming: &Streaming| streaming.filling.is_some();
         self.filling() || self.streaming.as_ref().is_some_and(filling)

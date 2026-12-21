@@ -231,6 +231,7 @@ impl<'a> State<'a> {
         self.come_to_rest()?;
         if self.moving() {
             tracing::trace!("no plan yet: experts are on their way");
+            self.vacate()?;
             return Ok(false);
         }
         match self.planned(rows.clone(), joined) {
@@ -241,28 +242,25 @@ impl<'a> State<'a> {
             Err(err) => {
                 tracing::warn!("answers without drafts move no experts between places: {err}");
                 self.unplanned = true;
-                self.vacate();
+                self.vacate()?;
             }
         }
         Ok(self.planned.is_some())
     }
 
-    /// Waits until every copy of experts is there, and those that are to fill memory lent to them as well.
+    /// Waits until every copy of experts is there, and leaves what copies are still to fill of memory lent to them
+    /// empty, as places of the card for a plan.
     fn come_to_rest(&mut self) -> Result<(), GpuError> {
         self.queue_trades(1, 1)?;
-        loop {
-            for card in &self.cards {
-                card.gpu.mark_copies()?.wait()?;
-            }
-            if let Some(disk) = &mut self.disk {
-                drop(disk.queued.take());
-            }
-            self.arrive()?;
-            if !self.fills() {
-                return Ok(());
-            }
-            self.fill_next()?;
+        for card in &self.cards {
+            card.gpu.mark_copies()?.wait()?;
         }
+        if let Some(disk) = &mut self.disk {
+            drop(disk.queued.take());
+        }
+        self.arrive()?;
+        self.leave_empty();
+        Ok(())
     }
 
     /// Hands the executor its own places in memory for the experts that a step picks from disk alone, as many
@@ -330,8 +328,9 @@ impl<'a> State<'a> {
         pool.is_some_and(|pool| pool.holds(expert))
     }
 
-    /// Gives the places that a plan left to whoever moves the experts next.
-    fn vacate(&mut self) {
+    /// Gives the places that a plan left to whoever moves the experts next, and the GPU the memory lent to experts
+    /// that holds none.
+    fn vacate(&mut self) -> Result<(), GpuError> {
         // Memory lent to the cards may be given back once the plan is over.
         (self.vacant.slots.iter_mut()).for_each(|slots| slots.retain(Place::lasts));
         if let Some(streaming) = &mut self.streaming {
@@ -343,6 +342,7 @@ impl<'a> State<'a> {
             disk.free
                 .extend(disk.pool.take().into_iter().flat_map(Pool::end));
         }
+        self.give_back_empty()
     }
 
     /// The plan that moves nothing yet, for steps through `range`, whose layers of `rows` have experts.
@@ -398,7 +398,7 @@ impl<'a> State<'a> {
     pub(super) fn end_plan(&mut self) -> Result<(), GpuError> {
         self.by_plan(Planned::finish)?;
         if self.planned.take().is_some() {
-            self.vacate();
+            self.vacate()?;
         }
         Ok(())
     }
@@ -601,7 +601,9 @@ impl<'a> Planned<'a> {
         for landed in mem::take(&mut self.landed) {
             landed.put(state);
         }
-        state.vacate();
+        if let Err(err) = state.vacate() {
+            tracing::warn!("memory lent to experts that holds none stays lent: {err}");
+        }
     }
 
     /// Goes on to `item` of the step, the ones before it done, and waits for the moves due by its start.

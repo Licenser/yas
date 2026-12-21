@@ -8,10 +8,11 @@ use crate::experts::places::pool::Pool;
 use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
 };
-use crate::experts::places::{Places, Settings, State};
+use crate::experts::places::{Lending, Places, Settings, State};
 use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Bytes, Gpu, Tokens};
+use crate::rows::RowKernels;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::iter;
@@ -437,10 +438,44 @@ fn a_loan_ends_after_the_plan() {
     }
 }
 
-/// The first step of an answer fills the memory lent to experts, however many steps that takes by itself, and
-/// goes by a plan.
+/// Runs the token `x` through the one layer of `laid` in a step beside a conversation that leaves `unused` bytes of
+/// the card's memory.
+fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
+    let gpu = laid.places.first().unwrap();
+    let kernels = RowKernels::new(gpu).unwrap();
+    let lending = Lending {
+        room: None,
+        unused: &mut |_| Ok(unused),
+    };
+    let mut held = (laid.places.pass(Some(gpu), 0..1, 1, Some(lending))).unwrap();
+    let moe = &laid.moe;
+    held.ready(slice::from_ref(moe)).unwrap();
+    let x = gpu.upload(x).unwrap();
+    held.enter(Some(moe)).unwrap();
+    if held.picks_here(moe, 1) {
+        let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
+        held.finish_picks(moe, picking.unwrap(), 1).unwrap();
+    } else {
+        let early = held.start(moe, Tokens::Floats(&x)).unwrap();
+        held.finish(moe, Tokens::Floats(&x), early).unwrap();
+    }
+    held.enter(None).unwrap();
+    held.end().unwrap();
+}
+
+/// How many experts lie in the memory lent to the card of `state` that steps run beside long passes.
+fn in_lent(state: &State) -> usize {
+    let streaming = state.streaming.as_ref().unwrap();
+    let card = &state.cards[streaming.card];
+    let pieces = streaming.loan.pieces.iter();
+    pieces.map(|piece| card.lent_in(piece).count()).sum()
+}
+
+/// The first step of an answer goes by a plan at once: the memory still to be filled is lent to the experts and
+/// left empty, as places of the card that the plan's copies fill while steps go on.
 #[test]
-fn the_first_step_goes_by_a_plan_though_lent_memory_is_to_be_filled() {
+fn the_first_step_goes_by_a_plan_with_lent_memory_empty() {
     let mut rng = StdRng::seed_from_u64(79);
     let file = layer(80);
     for [gpu, _] in one_card() {
@@ -449,16 +484,52 @@ fn the_first_step_goes_by_a_plan_though_lent_memory_is_to_be_filled() {
         {
             let mut state = laid.places.state();
             state.end_plan().unwrap();
-            let streaming = state.streaming.as_mut().unwrap();
-            streaming.at_once = 1;
             state.give_back(Bytes(usize::MAX)).unwrap();
-            state.plan_copies(Bytes(3 * span(file).0));
-            assert!(state.fills());
         }
-        step_of(&laid, &tokens(1, &mut rng));
-        let state = laid.places.state();
-        assert!(state.planned.is_some() && !state.fills());
-        assert!(state.streaming.as_ref().unwrap().between() >= span(file));
+        let unused = Bytes(3 * span(file).0);
+        step_beside(&laid, &tokens(1, &mut rng), unused);
+        {
+            let state = laid.places.state();
+            assert!(state.planned.is_some() && !state.fills());
+            let streaming = state.streaming.as_ref().unwrap();
+            assert!(streaming.loan.size() >= unused, "the loan in full");
+            assert_eq!(in_lent(&state), 0, "lent memory holds what the plan brings");
+            let empty = state.vacant.slots[0].iter().filter(|place| !place.lasts());
+            assert!(
+                empty.count() >= 3,
+                "an empty place for each expert lent memory holds"
+            );
+        }
+        for at in 0.. {
+            assert!(at < 2000, "the plan brings experts into lent memory");
+            step_beside(&laid, &tokens(1, &mut rng), unused);
+            if in_lent(&laid.places.state()) > 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// A plan's end gives the GPU back the memory lent to experts that holds none of them, and leaves no place of
+/// it vacant.
+#[test]
+fn a_plans_end_gives_back_lent_memory_that_holds_no_expert() {
+    let mut rng = StdRng::seed_from_u64(85);
+    let file = layer(86);
+    for [gpu, _] in one_card() {
+        let laid = loaded(file, [gpu], 2, None);
+        plan(&laid.places, slice::from_ref(&laid.moe), &mut rng);
+        {
+            let mut state = laid.places.state();
+            state.end_plan().unwrap();
+            state.give_back(Bytes(usize::MAX)).unwrap();
+        }
+        step_beside(&laid, &tokens(1, &mut rng), Bytes(3 * span(file).0));
+        let mut state = laid.places.state();
+        assert!(state.streaming.as_ref().unwrap().loan.size() > Bytes(0));
+        state.end_plan().unwrap();
+        assert_eq!(state.streaming.as_ref().unwrap().loan.size(), Bytes(0));
+        assert!(state.vacant.slots.iter().flatten().all(Place::lasts));
     }
 }
 
