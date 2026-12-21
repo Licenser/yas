@@ -72,16 +72,24 @@ pub(super) struct Followed {
     /// The tokens those requests read and answered.
     read: u64,
     answered: u64,
+    /// Those of them that read long, and the tokens they read.
+    long: u64,
+    long_read: u64,
     /// How many of them came after a gap of each doubling of milliseconds, by the doubling.
     gaps: Vec<u64>,
 }
 
 impl Followed {
-    /// Notes a request that came `gap` after the answer, read `read` tokens and answered `answered`.
-    fn add(&mut self, gap: Duration, read: TokenCount, answered: TokenCount) {
+    /// Notes a request that came `gap` after the answer, read `read` tokens, a long read if `long`, and answered
+    /// `answered`.
+    fn add(&mut self, gap: Duration, read: TokenCount, long: bool, answered: TokenCount) {
         self.requests += 1;
         self.read += u64::from(read.0);
         self.answered += u64::from(answered.0);
+        if long {
+            self.long += 1;
+            self.long_read += u64::from(read.0);
+        }
         if self.gaps.is_empty() {
             self.gaps = vec![0; DOUBLINGS];
         }
@@ -105,6 +113,42 @@ impl Followed {
     )]
     fn answered(&self) -> f64 {
         self.answered as f64 / self.requests.max(1) as f64
+    }
+
+    /// The share of the requests that read long.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "counts of requests, far below 2^52"
+    )]
+    pub(super) fn long(&self) -> f64 {
+        self.long as f64 / self.requests.max(1) as f64
+    }
+
+    /// The tokens a long read read on average.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tokens of requests, far below 2^52"
+    )]
+    pub(super) fn long_read(&self) -> f64 {
+        self.long_read as f64 / self.long.max(1) as f64
+    }
+
+    /// The share of work that `takes` long which was done before the next request, on average over the requests,
+    /// each gap taken at the least of its doubling; all of it before any request came.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "counts of requests, far below 2^52"
+    )]
+    pub(super) fn done(&self, takes: Duration) -> f64 {
+        if self.requests == 0 || takes.is_zero() {
+            return 1.0;
+        }
+        let doublings = self.gaps.iter().enumerate();
+        let done = doublings.map(|(doubling, &gaps)| {
+            let least = Duration::from_millis(if doubling == 0 { 0 } else { 1 << doubling });
+            gaps as f64 * (least.as_secs_f64() / takes.as_secs_f64()).min(1.0)
+        });
+        done.sum::<f64>() / self.requests as f64
     }
 
     /// The span within which half the requests came, to the doubling: none before any came.
@@ -140,14 +184,17 @@ pub(super) struct Following {
     /// By the order of [`After::ALL`].
     by: Vec<Followed>,
     last: (After, Instant),
+    /// The fewest tokens of a long read.
+    long: TokenCount,
 }
 
 impl Following {
-    /// One for a model loaded at `at`.
-    pub(super) fn new(at: Instant) -> Self {
+    /// One for a model loaded at `at`, reads of `long` tokens or more being long.
+    pub(super) fn new(at: Instant, long: TokenCount) -> Self {
         Self {
             by: vec![Followed::default(); After::ALL.len()],
             last: (After::Load, at),
+            long,
         }
     }
 
@@ -169,12 +216,11 @@ impl Following {
     ) -> &Followed {
         self.last = (ended, at);
         let followed = &mut self.by[after.at()];
-        followed.add(gap, read, answered);
+        followed.add(gap, read, read >= self.long, answered);
         followed
     }
 
     /// What followed answers that ended as `after`.
-    #[cfg(test)]
     pub(super) fn after(&self, after: After) -> &Followed {
         &self.by[after.at()]
     }

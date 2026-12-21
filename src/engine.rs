@@ -6,6 +6,7 @@ mod following;
 mod learned;
 mod products;
 mod queue;
+mod readying;
 mod scores;
 mod teller;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
 use crate::drafting::{Breaker, DraftCounts, Due};
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
@@ -38,6 +40,7 @@ use between::{Work, next};
 use following::{After, Following};
 use products::Products;
 use queue::{Entry, queue};
+use readying::Readying;
 use scores::Scores;
 use std::mem;
 use std::num::NonZeroUsize;
@@ -1028,10 +1031,12 @@ pub fn serve(
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
-    let mut following = Following::new(Instant::now());
+    let mut following = Following::new(Instant::now(), TokenCount::of(PREFETCH_TOKENS));
+    let mut readying = Readying::default();
     loop {
         let works: &mut [&mut dyn Work<Desk>] = &mut [
             &mut Scores,
+            &mut readying,
             &mut learned,
             &mut teller,
             &mut Copying,
@@ -1074,6 +1079,7 @@ pub fn serve(
             read.0,
             sampled.0
         );
+        readying.ended(ended, following.after(ended));
         if let Some(log) = &log {
             log.record(Call {
                 at,

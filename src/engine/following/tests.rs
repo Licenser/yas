@@ -4,6 +4,9 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 
+/// The fewest tokens of a long read.
+const LONG: TokenCount = TokenCount(1_024);
+
 /// A request: the gap before it in milliseconds, the tokens it read and answered, and how its answer ended.
 type Request = (u64, u32, u32, After);
 
@@ -15,7 +18,7 @@ fn requests() -> impl Strategy<Value = Vec<Request>> {
 
 /// What follows the answers of `requests`, served in turn from a load at `start`, each answer taking no time.
 fn served(start: Instant, requests: &[Request]) -> Following {
-    let mut following = Following::new(start);
+    let mut following = Following::new(start, LONG);
     let mut at = start;
     for &(gap, read, answered, ended) in requests {
         at += Duration::from_millis(gap);
@@ -51,6 +54,30 @@ proptest! {
             if !its.is_empty() {
                 prop_assert!(least <= followed.read() && followed.read() <= most, "{} of {}..{}", followed.read(), least, most);
             }
+            let long: Vec<u32> = its.iter().map(|&(_, read, _, _)| read).filter(|&read| read >= LONG.0).collect();
+            prop_assert_eq!(followed.long, long.len() as u64);
+            let sum: u64 = long.iter().copied().map(u64::from).sum();
+            prop_assert_eq!(followed.long_read, sum);
+        }
+    }
+
+    /// The work done before the next request is at most what the gaps allow, less the longer the work takes, and
+    /// never less where every gap is longer.
+    #[test]
+    fn the_work_done_in_the_gaps_grows_with_them(requests in requests(), takes in 1_u64..100_000, more in 1_u64..100_000) {
+        let longer: Vec<Request> = requests.iter().map(|&(gap, read, answered, ended)| (gap + more, read, answered, ended)).collect();
+        let (following, later) = (served(Instant::now(), &requests), served(Instant::now(), &longer));
+        let ms = Duration::from_millis;
+        for way in After::ALL {
+            let followed = following.after(way);
+            let done = followed.done(ms(takes));
+            let gaps: Vec<u64> = after(&requests, way).iter().map(|&(gap, _, _, _)| gap).collect();
+            let allowed = gaps.iter().map(|&gap| (ms(gap).as_secs_f64() / ms(takes).as_secs_f64()).min(1.0));
+            let allowed = allowed.sum::<f64>() / f64::from(u32::try_from(gaps.len().max(1)).unwrap_or(u32::MAX));
+            prop_assert!((0.0..=1.0).contains(&done), "{}", done);
+            prop_assert!(gaps.is_empty() || done <= allowed + f64::EPSILON, "{} done of {} allowed", done, allowed);
+            prop_assert!(followed.done(ms(takes + more)) <= done);
+            prop_assert!(later.after(way).done(ms(takes)) >= done);
         }
     }
 
@@ -79,7 +106,7 @@ proptest! {
 #[test]
 fn a_request_follows_the_answer_before_it() {
     let start = Instant::now();
-    let mut following = Following::new(start);
+    let mut following = Following::new(start, LONG);
     let first = following.began(start + Duration::from_millis(5));
     assert_eq!(first, (After::Load, Duration::from_millis(5)));
     let end = start + Duration::from_secs(2);

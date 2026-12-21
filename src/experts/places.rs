@@ -29,7 +29,7 @@ use crate::experts::placement::{
     seats_within, tell_less,
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
-use crate::experts::places::foretold::{Map, Read, Scoring};
+use crate::experts::places::foretold::{Map, Past, Read, Scoring};
 use crate::experts::places::moves::Returning;
 pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
@@ -282,6 +282,21 @@ struct Blocked {
     expert: Owner,
 }
 
+/// What reads so far tell of readying the cards for the next, and what readying them now moves.
+#[derive(Clone, Copy, Debug)]
+pub struct ForReads {
+    /// What a pick a read missed took, once the reads tell it.
+    pub missed: Option<Duration>,
+    /// The picks of a token, the layers together.
+    pub picks: f64,
+    /// The share of a read's picks that the read heats placed more than the cards held for good.
+    pub gained: f64,
+    /// What the links take to bring the experts the read heats place that the cards lack for good.
+    pub moves: Duration,
+    /// What the link takes to bring the memory lent to experts back.
+    pub lent: Duration,
+}
+
 #[derive(Debug)]
 struct State<'a> {
     cards: Vec<Card<'a>>,
@@ -302,6 +317,8 @@ struct State<'a> {
     read: Option<Read>,
     /// The read that ended last, scored a slice at a time between answers.
     scoring: Option<Scoring>,
+    /// What the reads scored so far came to.
+    past: Past,
     /// The most tokens of a pass that is a step: a step's token and its drafts.
     most_step: StepTokens,
     /// What the host takes for the experts it runs in passes of many tokens.
@@ -402,6 +419,7 @@ impl<'a> Places<'a> {
                 read_heats: ReadHeats::default(),
                 read: None,
                 scoring: None,
+                past: Past::default(),
                 most_step: StepTokens::ONE,
                 host: Prices::default(),
                 steps: Prices::default(),
@@ -431,6 +449,12 @@ impl<'a> Places<'a> {
     /// Scores a slice of the read that ended last, for between answers; gives whether there was one.
     pub fn score_slice(&self) -> bool {
         self.state().score_slice()
+    }
+
+    /// What reads so far tell of readying the cards for the next, and what readying them now moves; none until the
+    /// reads tell a pick's share and each link its rate.
+    pub fn for_reads(&self) -> Option<ForReads> {
+        self.state().for_reads()
     }
 
     fn state(&self) -> MutexGuard<'_, State<'a>> {
@@ -989,7 +1013,8 @@ impl<'a> State<'a> {
         if scoring.step(|expert, weight| heats.rate(expert, weight)) {
             return true;
         }
-        let (shares, held) = self.scoring.take().map(Scoring::scored).unzip();
+        let past = &mut self.past;
+        let (shares, held) = self.scoring.take().map(|done| done.scored(past)).unzip();
         self.read_heats.learn(&held.unwrap_or_default());
         if let Some(shares) = shares.flatten() {
             let weight = self.read_heats.weight().0;
@@ -1003,15 +1028,48 @@ impl<'a> State<'a> {
         while self.score_slice() {}
     }
 
-    /// A read that finds the places as they are.
-    fn reading(&self) -> Read {
+    /// What reads so far tell of readying the cards for the next, and what readying them now moves; none until the
+    /// reads tell a pick's share and each link its rate.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "bytes of experts, far below 2^52"
+    )]
+    fn for_reads(&self) -> Option<ForReads> {
+        let speed = |card: &Card| Some(card.link.rate.typical()?.recip());
+        let speed: f64 = self.cards.iter().map(speed).sum::<Option<f64>>()?;
+        let weight = self.read_heats.weight();
+        let heats = &self.read_heats;
+        let adds = self.held_now().adds(|expert| heats.rate(expert, weight));
+        let lent = match &self.streaming {
+            Some(streaming) => {
+                let rate = self.cards[streaming.card].link.rate.typical()?;
+                streaming.loan.size().0 as f64 * rate
+            }
+            None => 0.0,
+        };
+        Some(ForReads {
+            missed: self.past.missed(),
+            picks: self.past.per_token()?,
+            gained: self.past.gained()?,
+            moves: Duration::try_from_secs_f64(adds.0 as f64 / speed).ok()?,
+            lent: Duration::try_from_secs_f64(lent).ok()?,
+        })
+    }
+
+    /// A read of the places as they are, which no map scores yet.
+    fn held_now(&self) -> Read {
         let ids = |layer: &Layer<'a>| (0..layer.routed.count()).map(ExpertId);
         let sizes = self.by_row(|_, layer| ids(layer).map(|id| layer.needs(id)).collect());
         let held = self.by_row(|row, layer| {
             let held = |id| self.cards.iter().any(|card| card.runs_for_good((row, id)));
             ids(layer).map(held).collect()
         });
-        let mut read = Read::new(sizes, held);
+        Read::new(sizes, held)
+    }
+
+    /// A read that finds the places as they are.
+    fn reading(&self) -> Read {
+        let mut read = self.held_now();
         let steps = self.step_heats.heats();
         read.map(Map::Steps, |expert| steps.rate(expert));
         read.map(Map::Passes, |expert| self.heats.rate(expert));
