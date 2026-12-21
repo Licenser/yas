@@ -36,6 +36,9 @@ pub(crate) const READY: usize = MOST_ARRIVING;
 /// Passes of a few tokens over which the weight of an expert's picks halves.
 pub(crate) const HALVED_OVER: f64 = yas_plan::heat::HALVED_OVER;
 
+/// Picks that an expert of average heat gets in the steps over which the weight of its picks in steps halves.
+pub(crate) const PICKS_HALVED: f64 = 1.0;
+
 /// Tokens of the conversation that the experts' places count on a loan beside.
 pub(crate) const LENT_AHEAD: usize = 8192;
 

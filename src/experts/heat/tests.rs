@@ -1,9 +1,10 @@
-use super::{Heat, Heats, Steps, Weight};
+use super::{Heat, Heats, Steps, Weight, halved_over};
+use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use yas_plan::model::LayerType;
-use yas_plan::units::StepTokens;
+use yas_plan::units::{Experts, StepTokens};
 
 /// Heats of two layers of `experts` experts, none picked yet.
 fn cold(experts: usize) -> Heats {
@@ -110,11 +111,12 @@ fn the_hottest_come_first_and_of_equals_the_last_layers() {
     assert_eq!(heats.hottest(), order);
 }
 
-/// Steps of two layers of `experts` experts, none picked yet, the second of `second` type.
+/// Steps of two layers of `experts` experts, none picked yet, the second of `second` type, whose picks halve
+/// over as many steps as tokens' picks do.
 fn steps_of(experts: usize, second: LayerType) -> Steps {
     let mut steps = Steps::default();
-    steps.join(0, vec![Heat::NONE; experts], LayerType::Once);
-    steps.join(1, vec![Heat::NONE; experts], second);
+    steps.join(0, vec![Heat::NONE; experts], LayerType::Once, HALVED_OVER);
+    steps.join(1, vec![Heat::NONE; experts], second, HALVED_OVER);
     steps
 }
 
@@ -161,9 +163,9 @@ proptest! {
 fn steps_run_the_tokens_of_those_of_late() {
     let mut steps = Steps::default();
     for row in 0..4 {
-        steps.join(row, vec![Heat::NONE; 2], LayerType::Once);
+        steps.join(row, vec![Heat::NONE; 2], LayerType::Once, HALVED_OVER);
     }
-    steps.join(4, vec![Heat::NONE; 2], LayerType::Looped);
+    steps.join(4, vec![Heat::NONE; 2], LayerType::Looped, HALVED_OVER);
     assert_eq!(steps.tokens(), StepTokens(1));
     for _ in 0..200 {
         steps.pass(1, 0..4);
@@ -211,4 +213,61 @@ proptest! {
         prop_assert!((rate(&steps, looped) - drafted).abs() < 1e-9);
         prop_assert!((rate(&steps, once) - 1.0).abs() < 1e-3);
     }
+}
+
+proptest! {
+    /// An expert that every step picks has a rate of one a step whatever its layer's half-life, as a profile's
+    /// rate is; once as many steps as the half-life pass without it, half of that.
+    #[test]
+    fn a_step_rate_halves_over_its_layers_half_life(halved in 4_u32..96, picks in 1_u32..4) {
+        let mut steps = Steps::default();
+        let steady = Heat::steady(f64::from(picks));
+        steps.join(0, vec![Heat::NONE, steady], LayerType::Once, f64::from(halved));
+        let [text, profile] = [(0, ExpertId(0)), (0, ExpertId(1))];
+        prop_assert!((steps.heats().rate(profile) - f64::from(picks)).abs() < 1e-9);
+        for _ in 0..halved * 24 {
+            steps.pass(1, 0..1);
+            for _ in 0..picks {
+                steps.picked(text);
+            }
+        }
+        let rate = steps.heats().rate(text);
+        prop_assert!((rate - f64::from(picks)).abs() < 1e-3, "{rate}");
+        for _ in 0..halved {
+            steps.pass(1, 0..1);
+        }
+        let rate = steps.heats().rate(text);
+        prop_assert!((rate - f64::from(picks) / 2.0).abs() < 1e-3, "{rate}");
+    }
+
+    /// Layers whose picks halve over different steps tell their experts' heats as rates, so that a planner
+    /// ranks experts of both by how often steps pick them.
+    #[test]
+    fn layers_of_different_half_lives_tell_rates(short in 4_u32..32, long in 32_u32..96) {
+        let mut steps = Steps::default();
+        steps.join(0, vec![Heat::NONE; 2], LayerType::Once, f64::from(short));
+        steps.join(1, vec![Heat::NONE; 2], LayerType::Once, f64::from(long));
+        for step in 0..long * 24 {
+            steps.pass(1, 0..2);
+            steps.picked((0, ExpertId(0)));
+            if step % 2 == 0 {
+                steps.picked((1, ExpertId(0)));
+            }
+            if step % 3 == 0 {
+                steps.picked((0, ExpertId(1)));
+            }
+        }
+        let told = steps.told(&[0, 1], Experts(2));
+        let of = |layer, index| told.of(yas_plan::units::ExpertId::new(layer, index));
+        prop_assert!(of(0, 0) > of(1, 0));
+        prop_assert!(of(1, 0) > of(0, 1));
+        prop_assert!(of(0, 1) > of(1, 1));
+    }
+}
+
+/// A layer's picks halve over the steps in which an expert of average heat gets one pick.
+#[test]
+fn a_layers_half_life_holds_one_pick_of_an_average_expert() {
+    assert!((halved_over(384, 6) - 64.0).abs() < 1e-9);
+    assert!((halved_over(64, 8) - 8.0).abs() < 1e-9);
 }

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::experts::limits::HALVED_OVER;
+use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
 use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
@@ -44,13 +44,20 @@ impl Heat {
 
     /// That of an expert that got `picks` of every token before the first.
     pub(super) fn steady(picks: f64) -> Self {
-        Self((picks * spread(f64::INFINITY)).log2()).max(Self::NONE)
+        Self((picks * spread(f64::INFINITY, HALVED_OVER)).log2()).max(Self::NONE)
     }
 }
 
-/// The weight of a pick of each of `tokens` tokens in turn, the last of them weighing one.
-fn spread(tokens: f64) -> f64 {
-    (1.0 - (-tokens / HALVED_OVER).exp2()) / (1.0 - (-1.0 / HALVED_OVER).exp2())
+/// The weight of a pick of each of `tokens` tokens in turn, the last of them weighing one, where a pick's
+/// weight halves over `halved_over` tokens.
+fn spread(tokens: f64, halved_over: f64) -> f64 {
+    (1.0 - (-tokens / halved_over).exp2()) / (1.0 - (-1.0 / halved_over).exp2())
+}
+
+/// The steps over which the weight of a pick halves in a layer of `experts` experts, of which a token picks
+/// `picks`: those in which an expert of average heat gets [`PICKS_HALVED`] picks.
+pub(super) fn halved_over(experts: usize, picks: usize) -> f64 {
+    PICKS_HALVED * float(experts) / float(picks.max(1))
 }
 
 /// What a pick by one of the tokens of a pass weighs.
@@ -62,7 +69,7 @@ impl Weight {
     /// over them.
     pub(super) fn of(tokens: usize) -> Self {
         let tokens = float(tokens.max(1));
-        Self(spread(tokens) / tokens)
+        Self(spread(tokens, HALVED_OVER) / tokens)
     }
 }
 
@@ -102,7 +109,7 @@ impl Heats {
 
     /// The picks that `expert` got of each token of late.
     pub(super) fn rate(&self, expert: Owner) -> f64 {
-        (self.of(expert).0 - self.tokens / HALVED_OVER).exp2() / spread(f64::INFINITY)
+        (self.of(expert).0 - self.tokens / HALVED_OVER).exp2() / spread(f64::INFINITY, HALVED_OVER)
     }
 
     /// How hot `experts` are together: as hot as one that got all their picks.
@@ -120,12 +127,15 @@ impl Heats {
 
     /// Notes `picks` of `expert` by tokens of the running pass, each of `weight`.
     pub(super) fn picked(&mut self, expert: Owner, picks: Picks, weight: Weight) {
-        self.add(expert, f64::from(picks.0) * weight.0, self.tokens);
+        self.add(
+            expert,
+            f64::from(picks.0) * weight.0,
+            self.tokens / HALVED_OVER,
+        );
     }
 
-    /// Adds `weight` to the heat of `expert` after `tokens` tokens.
-    fn add(&mut self, (row, id): Owner, weight: f64, tokens: f64) {
-        let halvings = tokens / HALVED_OVER;
+    /// Adds `weight` to the heat of `expert` once the weight of its picks halved `halvings` times.
+    fn add(&mut self, (row, id): Owner, weight: f64, halvings: f64) {
         let heat = &mut self.experts[row][id.0];
         let now = (heat.0 - halvings).exp2() + weight;
         *heat = Heat(now.log2() + halvings);
@@ -168,21 +178,46 @@ pub(super) struct Steps {
 #[derive(Clone, Copy, Debug, Default)]
 struct Clock {
     steps: f64,
+    /// The steps over which the weight of a pick of the layer's halves.
+    halved_over: f64,
     joined: bool,
     looped: bool,
     /// Whether the looped layer ran since the step began.
     counted: bool,
 }
 
+impl Clock {
+    /// How far its heats are ahead of the rates they tell on the tokens' clock: its halvings so far, and how much
+    /// more steady picks weigh on it.
+    fn ahead(self) -> f64 {
+        if !self.joined {
+            return 0.0;
+        }
+        self.steps / self.halved_over + shift(self.halved_over)
+    }
+}
+
+/// How much more, as a logarithm to base 2, steady picks weigh where a pick's weight halves over `halved_over`
+/// steps than over [`HALVED_OVER`] tokens.
+fn shift(halved_over: f64) -> f64 {
+    (spread(f64::INFINITY, halved_over) / spread(f64::INFINITY, HALVED_OVER)).log2()
+}
+
 impl Steps {
-    /// Takes in the layer of row `row`, whose experts are as hot as `heats`, which steps run as `runs` says.
-    pub(super) fn join(&mut self, row: usize, heats: Vec<Heat>, runs: LayerType) {
-        self.heats.join(row, heats);
+    /// Takes in the layer of row `row`, whose experts are as hot as `heats` on the tokens' clock, which steps run
+    /// as `runs` says, and whose picks weigh half after `halved_over` of its steps.
+    pub(super) fn join(&mut self, row: usize, heats: Vec<Heat>, runs: LayerType, halved_over: f64) {
+        let shift = shift(halved_over);
+        self.heats.join(
+            row,
+            heats.into_iter().map(|heat| Heat(heat.0 + shift)).collect(),
+        );
         if self.clocks.len() <= row {
             self.clocks.resize(row + 1, Clock::default());
         }
         let looped = runs == LayerType::Looped;
         self.clocks[row] = Clock {
+            halved_over,
             joined: true,
             looped,
             ..Clock::default()
@@ -223,23 +258,24 @@ impl Steps {
 
     /// Notes that the running step picked `expert`.
     pub(super) fn picked(&mut self, expert: Owner) {
-        let steps = self.clocks[expert.0].steps;
-        self.heats.add(expert, Weight::of(1).0, steps);
+        let clock = self.clocks[expert.0];
+        self.heats.add(expert, 1.0, clock.steps / clock.halved_over);
     }
 
-    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them, against one clock.
+    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them, as rates on the tokens'
+    /// clock, so that layers whose picks halve over different steps compare.
     pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
         let heats = rows.iter().flat_map(|&row| {
-            let halvings = self.clocks[row].steps / HALVED_OVER;
+            let ahead = self.clocks[row].ahead();
             let heats = self.heats.experts[row].iter();
-            heats.map(move |heat| yas_plan::heat::Heat::of(heat.0 - halvings))
+            heats.map(move |heat| yas_plan::heat::Heat::of(heat.0 - ahead))
         });
         yas_plan::heat::Heats::noted(0.0, experts, heats.collect())
     }
 
-    /// How hot the experts are, a step as a token, against one clock.
+    /// How hot the experts are, a step as a token, as rates on the tokens' clock.
     pub(super) fn heats(&self) -> Heats {
-        let clocks = self.clocks.iter().map(|clock| clock.steps / HALVED_OVER);
+        let clocks = self.clocks.iter().map(|clock| clock.ahead());
         let rows = self
             .heats
             .experts

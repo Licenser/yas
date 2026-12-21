@@ -19,7 +19,7 @@ use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{
     Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
 };
-use crate::experts::heat::{Heat, Heats, Steps, Weight};
+use crate::experts::heat::{self, Heat, Heats, Steps, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
@@ -443,7 +443,8 @@ impl<'a> Places<'a> {
         };
         let mut state = self.state();
         state.heats.join(row, (0..experts).map(heat).collect());
-        (state.step_heats).join(row, (0..experts).map(heat).collect(), runs);
+        let halved_over = heat::halved_over(experts, moe.router.used());
+        (state.step_heats).join(row, (0..experts).map(heat).collect(), runs, halved_over);
         for card in &mut state.cards {
             card.join(row, experts);
         }
