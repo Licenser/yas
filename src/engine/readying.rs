@@ -23,7 +23,7 @@ pub(super) struct Readying {
     under_way: bool,
     /// Whether the cards were readied after the last answer.
     readied: bool,
-    /// Whether the last answer that a long read might follow readied the cards, while requests tell too little.
+    /// Whether readying began after the last answer that a long read might follow, while requests tell too little.
     turn: bool,
     outcomes: Outcomes,
     /// The fewest tokens of a long read.
@@ -68,13 +68,15 @@ impl Readying {
         self.readied = false;
     }
 
-    /// Whether to ready the cards after an answer that a `long` read may follow while requests tell too little: every
-    /// other time one may.
-    fn alternates(&mut self, long: bool) -> bool {
-        if long {
-            self.turn = !self.turn;
-        }
-        long && self.turn
+    /// Whether to ready the cards after an answer that a `long` read may follow while requests tell too little: where
+    /// the last such answer left them as they were.
+    fn alternates(&self, long: bool) -> bool {
+        long && !self.turn
+    }
+
+    /// Notes whether readying `began` after an answer that a long read may follow while requests tell too little.
+    fn alternated(&mut self, began: bool) {
+        self.turn = began;
     }
 }
 
@@ -96,7 +98,8 @@ impl Work<Desk<'_, '_, '_, '_>> for Readying {
         let Some((after, followed, long)) = self.ended.take() else {
             return false;
         };
-        let readies = if let Some(odds) = Odds::of(&followed, &self.outcomes) {
+        let odds = Odds::of(&followed, &self.outcomes);
+        let readies = if let Some(odds) = odds {
             let drawn = long && odds.drawn(&mut self.rng);
             let choice = match (long, drawn == odds.worth()) {
                 (false, _) => "",
@@ -126,6 +129,9 @@ impl Work<Desk<'_, '_, '_, '_>> for Readying {
                 "left, as no plan readies them,"
             };
             tracing::info!("after {after}, the cards are {state} for a read");
+        }
+        if odds.is_none() && long {
+            self.alternated(self.readied);
         }
         true
     }

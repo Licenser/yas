@@ -126,15 +126,19 @@ proptest! {
         prop_assert_eq!(against(sure(0.0)), 0);
     }
 
-    /// While requests tell too little, of the answers that a long read may follow every other one readies the cards,
-    /// the first among them; no other answer does.
+    /// While requests tell too little, readying is tried after an answer that a long read may follow where the last
+    /// such answer left the cards as they were, the first among them; after no other answer.
     #[test]
-    fn every_other_answer_a_long_read_may_follow_readies_the_cards(long in vec(any::<bool>(), 0..32)) {
+    fn readying_is_tried_where_the_last_time_left_the_cards_as_they_were(answers in vec((any::<bool>(), any::<bool>()), 0..32)) {
         let mut readying = Readying::new(LONG);
-        let mut may = 0;
-        for long in long {
-            prop_assert_eq!(readying.alternates(long), long && may % 2 == 0);
-            may += usize::from(long);
+        let mut began = false;
+        for (long, begins) in answers {
+            let tried = readying.alternates(long);
+            prop_assert_eq!(tried, long && !began);
+            if long {
+                began = tried && begins;
+                readying.alternated(began);
+            }
         }
     }
 }
