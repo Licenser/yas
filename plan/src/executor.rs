@@ -1029,10 +1029,31 @@ impl Executor {
     /// Where each expert lies before the first layer of every cycle once the transition that runs, or the one
     /// that takes over next, is done: what the plan after that starts from.
     pub fn ahead(&self) -> Holdings {
-        let next = self.next.as_ref().map(|(transition, _)| transition);
-        let transition = next.or(self.transition());
         let base = self.base();
-        transition.map_or_else(|| base.clone(), |transition| base.after(&transition.moves))
+        let coming = self.coming();
+        coming.map_or_else(|| base.clone(), |transition| base.after(&transition.moves))
+    }
+
+    /// The experts that the transition that runs, or the one that takes over next, copies into `pool`.
+    pub fn copies_to(&self, pool: PoolId) -> impl Iterator<Item = ExpertId> + '_ {
+        let moves = self
+            .coming()
+            .into_iter()
+            .flat_map(|transition| &transition.moves);
+        let into = move |entry: &&Entry| {
+            let into = |step: &Action| match step.target {
+                Target::Held { pool: to, .. } | Target::Brought { pool: to, .. } => to == pool,
+                Target::Dropped { .. } => false,
+            };
+            entry.steps.iter().any(into)
+        };
+        moves.filter(into).map(|entry| entry.expert)
+    }
+
+    /// The transition that runs, or the one that takes over next.
+    fn coming(&self) -> Option<&Transition> {
+        let next = self.next.as_ref().map(|(transition, _)| transition);
+        next.or(self.transition())
     }
 
     /// The bytes of the places in `pool` that hold an expert or have one copied into them.

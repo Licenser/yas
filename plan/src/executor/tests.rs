@@ -1255,6 +1255,54 @@ fn the_base_ends_where_ahead_said() {
     }
 }
 
+/// Whatever the planner moves, from the swap until the transition is let go every expert that `ahead` puts in a
+/// pool the base lacks it in is named among the copies into that pool, and none is once it is let go.
+#[test]
+fn the_copies_to_come_name_what_ahead_puts_in_each_pool() {
+    for machine in example::machines() {
+        let model = example::model(Skew::Zipf { exponent: 1.0 }, 3);
+        let planner = Hottest::new(&machine, &model).unwrap();
+        let (transition, plan) = planner.first(&Heats::steady(&model));
+        let cold = Holdings::cold(&machine, &model);
+        let mut executor = Executor::new(machine.clone(), &model, transition, plan, cold).unwrap();
+        let pools: Vec<PoolId> = machine.pool_ids().map(|(pool, _)| pool).collect();
+        let mut named = 0;
+        for seed in 4..12 {
+            while !executor.settled() {
+                let ahead = executor.ahead();
+                for &pool in &pools {
+                    let copies: HashSet<ExpertId> = executor.copies_to(pool).collect();
+                    let comes = model.every().filter(|&expert| {
+                        ahead.holds(pool, expert) && !executor.base().holds(pool, expert)
+                    });
+                    for expert in comes {
+                        assert!(
+                            copies.contains(&expert),
+                            "{} {seed} {expert:?}",
+                            machine.name
+                        );
+                    }
+                    named += copies.len();
+                }
+                cycle(&mut executor);
+            }
+            for &pool in &pools {
+                assert_eq!(
+                    executor.copies_to(pool).count(),
+                    0,
+                    "{} {seed}",
+                    machine.name
+                );
+            }
+            let heats = Heats::steady(&example::model(Skew::Zipf { exponent: 1.0 }, seed));
+            if let Some((transition, plan)) = planner.next(executor.base(), &heats) {
+                swap(&mut executor, transition, plan);
+            }
+        }
+        assert!(named > 0, "{}", machine.name);
+    }
+}
+
 #[test]
 fn a_plan_that_does_not_come_back_has_no_next() {
     let stays = of(1, 0, vec![raised(1, start(0))]);
