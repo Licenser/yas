@@ -5,7 +5,9 @@
 mod tests;
 
 use crate::plan::Item;
-use crate::units::{Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rates, Seconds, Slots};
+use crate::units::{
+    Bytes, DeviceId, LaneId, PlaceCount, PoolId, Rates, Seconds, Slots, StepTokens, Tokens,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,6 +34,40 @@ pub struct Machine {
     pub head: Seconds,
     /// What follows the head until the next step begins: sampling, and drafts where they are made.
     pub sampling: Seconds,
+    /// What steps take by their tokens, the fewest first; where none is listed, every step the same.
+    #[serde(default)]
+    pub sizes: Vec<StepTimes>,
+    /// What drafting takes, where something drafts.
+    #[serde(default)]
+    pub drafter: Option<Drafter>,
+}
+
+/// What steps of so many tokens take besides their experts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepTimes {
+    pub tokens: StepTokens,
+    pub begin: Seconds,
+    pub layer_fixed: Vec<Seconds>,
+    pub head: Seconds,
+}
+
+/// What a drafter takes besides its experts.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drafter {
+    /// Until the first draft is made.
+    pub first: Seconds,
+    /// For each draft after it.
+    pub further: Seconds,
+}
+
+impl Drafter {
+    /// What making `drafts` drafts takes.
+    pub fn takes(&self, drafts: Tokens) -> Seconds {
+        match drafts.0 {
+            0 => Seconds(0.0),
+            drafts => self.first + Seconds(self.further.0 * f64::from(drafts - 1)),
+        }
+    }
 }
 
 /// A memory that holds experts.
@@ -100,8 +136,17 @@ pub struct Device {
 impl Device {
     /// How long running experts of `bytes` in all takes for one token of a layer.
     pub fn takes(&self, bytes: Bytes) -> Seconds {
-        let over = Bytes(bytes.0 * u64::from(self.times));
-        over.at(self.rates.at(over.0))
+        self.goes(self.over(bytes, Tokens(1)))
+    }
+
+    /// The bytes it goes over to run an expert of `bytes` for `tokens` tokens: once more for each after the first.
+    pub fn over(&self, bytes: Bytes, tokens: Tokens) -> Bytes {
+        Bytes(bytes.0 * (u64::from(self.times) + u64::from(tokens.0.saturating_sub(1))))
+    }
+
+    /// How long it takes to go over `bytes` of experts.
+    pub fn goes(&self, bytes: Bytes) -> Seconds {
+        bytes.at(self.rates.at(bytes.0))
     }
 }
 
@@ -144,6 +189,8 @@ pub enum MachineError {
     DeviceIdle(DeviceId),
     #[error("no lane copies from the disk into a pool a device runs from")]
     NoRead,
+    #[error("the times of steps must go by their tokens, the fewest first, and tell every layer")]
+    Sizes,
 }
 
 impl Machine {
@@ -159,6 +206,20 @@ impl Machine {
             Item::Begin => self.begin,
             Item::Layer(layer) => self.layer_fixed[layer.0 as usize],
             Item::Head => self.head,
+            Item::Sampling => self.sampling,
+        }
+    }
+
+    /// As [`Machine::fixed`], in a step of `tokens`; one of a size not told takes as long as the next larger.
+    pub fn fixed_in(&self, item: Item, tokens: StepTokens) -> Seconds {
+        let told = self.sizes.iter().find(|times| times.tokens >= tokens);
+        let Some(times) = told.or(self.sizes.last()) else {
+            return self.fixed(item);
+        };
+        match item {
+            Item::Begin => times.begin,
+            Item::Layer(layer) => times.layer_fixed[layer.0 as usize],
+            Item::Head => times.head,
             Item::Sampling => self.sampling,
         }
     }
@@ -243,6 +304,11 @@ impl Machine {
             if device.times == 0 || !device.rates.work() {
                 return Err(MachineError::DeviceIdle(id));
             }
+        }
+        let layers = |times: &StepTimes| times.layer_fixed.len() == self.layer_fixed.len();
+        let rising = self.sizes.is_sorted_by(|a, b| a.tokens < b.tokens);
+        if !rising || !self.sizes.iter().all(layers) {
+            return Err(MachineError::Sizes);
         }
         let read = |lane: &Lane| {
             self.is_disk(lane.from) && self.devices.iter().any(|device| device.pool == lane.to)

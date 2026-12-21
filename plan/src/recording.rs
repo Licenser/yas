@@ -315,7 +315,7 @@ impl Recording {
         for (number, line) in lines.skip_while(|(_, line)| !line.starts_with("answer ")) {
             let line = Line::of(line).ok_or(RecordingError::Line(number))?;
             if let Line::Pick { expert, .. } = line
-                && !model.shape().has(expert)
+                && !model.has(expert)
             {
                 return Err(RecordingError::Unknown(expert));
             }
@@ -338,7 +338,7 @@ impl Recording {
         if self.tokens.is_empty() {
             return Err(RecordingError::Empty);
         }
-        let (each, layers) = (model.picks.0 as usize, model.layers.each());
+        let layers = model.layers.each();
         let once =
             |layer: &Layer| model.layer_type(*layer) == LayerType::Once && self.tells(*layer);
         let told: Vec<Layer> = layers.filter(once).collect();
@@ -349,7 +349,7 @@ impl Recording {
             }
             for &layer in &told {
                 let got = self.picks(cycle, layer).len();
-                if got != each {
+                if got != model.own(layer).picks.0 as usize {
                     let token = cycle;
                     return Err(RecordingError::Picks { token, layer, got });
                 }
@@ -394,6 +394,11 @@ impl Recording {
         (row == 0).then(|| &self.steps[step])
     }
 
+    /// How many drafts the pass of `step` read.
+    pub fn read(&self, step: &Step) -> usize {
+        step.read(self.layers) - 1
+    }
+
     /// The experts that each token of `step`'s pass picked in `layer`, drafts that missed too.
     pub fn picks_of<'a>(
         &self,
@@ -406,6 +411,20 @@ impl Recording {
 }
 
 impl Step {
+    /// The runs of the drafter's layers that making its first `drafts` drafts took: a layer that ran more than
+    /// once ran once a draft.
+    pub fn runs_for(&self, drafts: usize) -> impl Iterator<Item = &Run> {
+        let ran = |at: usize| {
+            let before = self.runs[..at].iter();
+            before
+                .filter(|run| run.layer == self.runs[at].layer)
+                .count()
+        };
+        (0..self.runs.len())
+            .filter(move |&at| ran(at) < drafts)
+            .map(|at| &self.runs[at])
+    }
+
     /// How many tokens its pass read, each of `layers` layers.
     fn read(&self, layers: usize) -> usize {
         self.picks.len() / layers

@@ -18,6 +18,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use yas_plan::model::LayerType;
 
 /// The latest times of work alike, in seconds for each byte gone over.
 pub(super) type Rate = timings::Rate<3, 15>;
@@ -734,6 +735,8 @@ pub struct LayerExperts {
     pub(super) bytes: Bytes,
     /// How many of them each token picks.
     pub(super) picks: ExpertCount,
+    /// How steps run it.
+    pub(super) layer_type: LayerType,
 }
 
 /// How fast the ways experts go between places and the places' runs of them went of late, as yas

@@ -3,9 +3,10 @@ use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
 use crate::model::LayerType;
+use crate::plan::Item;
 use crate::planner::Hottest;
 use crate::sim::{Workload, simulate};
-use crate::units::{Bytes, ExpertId, LaneId, Layer, Seconds, Slots, Tokens};
+use crate::units::{Bytes, ExpertId, LaneId, Layer, Seconds, Slots, StepTokens, Tokens};
 use serde_json::{Value, json};
 
 /// What a yas with a card tells of a model of two layers of four experts, of which a token picks two.
@@ -120,6 +121,7 @@ fn a_setup_is_what_yas_told() {
     let (transition, plan) = example_plan(machine, model, settings).unwrap();
     let workload = Workload {
         tokens: Tokens(3),
+        drafts: Tokens(0),
         seed: 1,
         jitter: Seconds(0.0),
     };
@@ -269,4 +271,53 @@ fn every_expert_must_be_told_of() {
         ),
         "{made:?}"
     );
+}
+
+/// The times of steps go by their tokens; a size of which a part is not measured is left out, and a step of a
+/// size not told takes as long as the next larger, or the largest.
+#[test]
+fn a_machine_has_the_times_of_each_size_of_step() {
+    let mut stats = stats();
+    let times = |stats: &Value| made(stats, &experts()).unwrap().setup.machine;
+    let sizes = |machine: &crate::machine::Machine| -> Vec<u32> {
+        machine.sizes.iter().map(|times| times.tokens.0).collect()
+    };
+    assert_eq!(sizes(&times(&stats)), [1]);
+    let layers = stats["lanes"]["layers"].as_array_mut().unwrap();
+    layers.push(json!({"row": 1, "tokens": 2, "milliseconds": 0.7, "age_seconds": 2.0}));
+    let machine = times(&stats);
+    assert_eq!(machine.check(), Ok(()));
+    assert_eq!(sizes(&machine), [1, 2]);
+    let layer = |tokens| machine.fixed_in(Item::Layer(Layer(1)), StepTokens(tokens));
+    assert_eq!([1, 2, 5].map(layer), [0.35, 0.7, 0.7].map(Seconds::ms));
+}
+
+/// Layers may differ in their experts and picks: a layer with fewer has no chance for those it lacks, and none
+/// of them is one of its experts.
+#[test]
+fn layers_may_have_experts_of_their_own_number() {
+    let (mut stats, mut experts) = (stats(), experts());
+    stats["lanes"]["experts"][1]["experts"] = json!(3);
+    stats["lanes"]["experts"][1]["picks"] = json!(1);
+    experts["layers"][1] =
+        json!([{"experts": [0, 2, 1], "shares_ppm": [5, 3, 2], "steps": [], "share_ppm": 0}]);
+    let live = made(&stats, &experts).unwrap();
+    let model = &live.setup.model;
+    assert_eq!(model.check(), Ok(()));
+    assert_eq!(
+        [0, 1].map(|layer| model.experts_of(Layer(layer)).count()),
+        [4, 3]
+    );
+    assert!(!model.has(ExpertId::new(1, 3)));
+    let picks = |layer| -> f64 {
+        model
+            .experts_of(Layer(layer))
+            .map(|expert| model.heat(expert))
+            .sum()
+    };
+    assert!((picks(0) - 2.0).abs() < 1e-9 && (picks(1) - 1.0).abs() < 1e-9);
+    let planner = Hottest::new(&live.setup.machine, model).unwrap();
+    let (transition, plan) = planner.first(&Heats::steady(model));
+    assert_eq!(transition.check(&plan, &live.setup.machine, model), Ok(()));
+    assert!(transition.moves.iter().all(|entry| model.has(entry.expert)));
 }

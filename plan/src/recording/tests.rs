@@ -1,4 +1,4 @@
-use super::{Draft, Recording, RecordingError, Run, Took};
+use super::{Draft, Recording, RecordingError, Run, Step, Took};
 use crate::model::{LayerType, Model};
 use crate::units::{
     Belief, Bytes, Chance, Cycle, ExpertId, ExpertIndex, Experts, Layer, Layers, Picks, Seconds,
@@ -15,6 +15,7 @@ fn model() -> Model {
         picks: Picks(2),
         chances: vec![Chance(1.0); 8],
         types: Vec::new(),
+        own: Vec::new(),
     }
 }
 
@@ -99,6 +100,7 @@ fn drafting() -> Model {
         expert_bytes: vec![Bytes::mib(1); 3],
         chances: vec![Chance(1.0); 12],
         types: vec![LayerType::Once, LayerType::Once, LayerType::Looped],
+        own: Vec::new(),
         ..model()
     }
 }
@@ -247,4 +249,20 @@ fn a_layer_may_tell_no_picks_at_all() {
     let recording = Recording::parse(&untold.join("\n"), &model()).unwrap();
     assert!(recording.tells(Layer(0)) && !recording.tells(Layer(1)));
     assert_eq!(recording.picks(Cycle(0), Layer(1)), []);
+}
+
+/// Making fewer drafts takes the runs of the drafter's layers for those alone.
+#[test]
+fn fewer_drafts_take_fewer_runs() {
+    let run = |layer| Run {
+        layer: Layer(layer),
+        tokens: Tokens(1),
+        picks: Vec::new(),
+    };
+    let step = Step {
+        runs: [1, 2, 1, 2, 1, 2].map(run).to_vec(),
+        ..Step::default()
+    };
+    let runs = |drafts| -> Vec<u32> { step.runs_for(drafts).map(|run| run.layer.0).collect() };
+    assert_eq!([0, 1, 2].map(runs), [vec![], vec![1, 2], vec![1, 2, 1, 2]]);
 }

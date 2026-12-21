@@ -2,14 +2,14 @@ use super::{SimError, Workload, simulate_by};
 use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Holdings, Wait};
 use crate::heat::Heats;
-use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
 use crate::model::{LayerType, Model, ModelError};
 use crate::plan::{Action, Edge, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::recording::Recording;
 use crate::trace::{ItemSpan, Parts, Trace};
 use crate::units::{
     Bytes, Chance, Cycle, ExpertId, Experts, LaneId, Layer, Layers, Measured, Picks, PlaceCount,
-    PoolId, Rate, Rates, Seconds, Slots, Tokens,
+    PoolId, Rate, Rates, Seconds, Slots, StepTokens, Tokens,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -74,6 +74,8 @@ fn machine(reads: u32) -> Machine {
         layer_fixed: vec![Seconds::ms(0.2); 2],
         head: Seconds(0.0),
         sampling: Seconds(0.0),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 
@@ -88,6 +90,7 @@ fn model(experts: u32, picks: u32) -> Model {
         picks: Picks(picks),
         chances: vec![Chance(1.0); 2 * experts as usize],
         types: Vec::new(),
+        own: Vec::new(),
     }
 }
 
@@ -166,6 +169,7 @@ fn reads(experts: u32) -> Plan {
 fn workload(tokens: u32, seed: u64) -> Workload {
     Workload {
         tokens: Tokens(tokens),
+        drafts: Tokens(0),
         seed,
         jitter: Seconds(0.0),
     }
@@ -732,9 +736,10 @@ fn a_tokens_parts_add_up_to_its_time() {
             layers,
             head,
             sampling,
+            drafting,
             waited,
         } = summary.parts;
-        let sum = begin.0 + layers.0 + head.0 + sampling.0 + waited.0;
+        let sum = begin.0 + layers.0 + head.0 + sampling.0 + drafting.0 + waited.0;
         assert!(close(sum, summary.steady_per_token.0), "{summary:?}");
         let told = [machine.begin, machine.head, machine.sampling];
         let took = [begin, head, sampling];
@@ -841,4 +846,141 @@ fn the_planner_is_told_how_hot_the_picks_made_the_experts() {
         assert!((always - (1.0 - 0.75 * left)).abs() < 1e-9, "{cycle:?}");
         assert!((never - 0.25 * left).abs() < 1e-9, "{cycle:?}");
     }
+}
+
+/// An answer of three tokens: two drafts after the first, of which the first hit, and a step without drafts
+/// for the last. The drafter is layer 1.
+const DRAFTED: &str = "answer 1\ntoken 5 0\ndraft\nlayer 1 1\n1 0 1 1\nguess 6 900000\nlayer 1 1\n1 0 1 1\nguess 7 900000\ndrafted\n\
+                       pass 3 1\nlayer 0 3\n0 2 3 7\ntoken 6 0\ntoken 8 0\npass 1 3\nlayer 0 1\n0 1 1 1\ndone\n";
+
+/// The machine and the model of [`DRAFTED`], where a drafter takes 2 ms for its first draft and 1 ms for each other.
+fn drafting() -> (Machine, Model) {
+    let sizes = [(1, 0.2), (3, 0.5)].map(|(tokens, ms)| StepTimes {
+        tokens: StepTokens(tokens),
+        begin: Seconds(0.0),
+        layer_fixed: vec![Seconds::ms(ms), Seconds(0.0)],
+        head: Seconds(0.0),
+    });
+    let drafter = Drafter {
+        first: Seconds::ms(2.0),
+        further: Seconds::ms(1.0),
+    };
+    let machine = Machine {
+        sizes: sizes.to_vec(),
+        drafter: Some(drafter),
+        ..machine(1)
+    };
+    let model = Model {
+        types: vec![LayerType::Once, LayerType::Looped],
+        ..model(4, 1)
+    };
+    (machine, model)
+}
+
+/// A step takes what its drafts, its fixed parts for so many tokens and its experts take, each expert read
+/// once and run for every token that picked it, and the next step goes on after the last draft that hit.
+#[test]
+fn a_step_reads_drafts_and_goes_on_after_those_that_hit() {
+    let (machine, model) = drafting();
+    let recording = Recording::parse(DRAFTED, &model).unwrap();
+    let run = |drafts| {
+        let workload = Workload {
+            drafts: Tokens(drafts),
+            ..workload(3, 1)
+        };
+        play(&machine, &model, &plan(Vec::new()), &workload, &recording).unwrap()
+    };
+    let trace = run(2);
+    let steps: Vec<_> = trace
+        .tokens
+        .iter()
+        .map(|step| (step.kept.0, step.drafts.0))
+        .collect();
+    assert_eq!(steps, [(2, 2), (1, 0)]);
+    // Drafting: 3 ms, and twice a read and a run of 1 ms each.
+    let took = trace
+        .tokens
+        .iter()
+        .map(|step| (step.end - step.start).0 * 1e3);
+    let want = [7.0 + 0.5 + 1.0 + 3.0, 0.2 + 1.0 + 1.0];
+    assert!(
+        took.zip(want).all(|(took, want)| close(took, want)),
+        "{:?}",
+        trace.tokens
+    );
+    let summary = &trace.summary;
+    assert_eq!((summary.tokens, summary.steps), (Tokens(3), 2));
+    assert_eq!((summary.drafts_read, summary.drafts_kept), (2, 1));
+    assert!(close(summary.per_token.0 * 1e3, 13.7 / 3.0));
+    // One draft fewer takes its own time away and the third token's run.
+    let one = run(1).tokens[0].end.0 * 1e3;
+    assert!(close(one, (2.0 + 2.0) + 0.5 + 1.0 + 2.0), "{one}");
+    let none = run(0);
+    assert_eq!((none.tokens.len(), none.summary.drafts_read), (3, 0));
+}
+
+/// What a step with drafts spent its time on adds up to it, the drafting apart from the waits.
+#[test]
+fn drafting_is_a_part_of_its_own() {
+    let (machine, model) = drafting();
+    let recording = Recording::parse(DRAFTED, &model).unwrap();
+    let workload = Workload {
+        drafts: Tokens(2),
+        ..workload(2, 1)
+    };
+    let trace = play(&machine, &model, &plan(Vec::new()), &workload, &recording).unwrap();
+    let parts = trace.summary.parts;
+    // Only one draft is left to read before the second token, the last wanted.
+    assert!(close(parts.drafting.0 * 1e3, 4.0 / 2.0), "{parts:?}");
+    assert!(close(parts.waited.0, 0.0), "{parts:?}");
+}
+
+/// Drafts need a recording that tells which hit, and a machine that tells what making them takes.
+#[test]
+fn drafts_without_a_recording_or_a_drafter_are_refused() {
+    let (machine, model) = drafting();
+    let workload = Workload {
+        drafts: Tokens(1),
+        ..workload(2, 1)
+    };
+    let drawn = simulate(&machine, &model, &plan(Vec::new()), &workload);
+    assert_eq!(drawn, Err(SimError::Unrecorded));
+    let recording = Recording::parse(DRAFTED, &model).unwrap();
+    let untold = Machine {
+        drafter: None,
+        ..machine
+    };
+    let played = play(&untold, &model, &plan(Vec::new()), &workload, &recording);
+    assert_eq!(played, Err(SimError::Drafter));
+}
+
+/// A drafter's experts stay as hot over the steps that leave it out.
+#[test]
+fn a_drafter_left_out_does_not_cool() {
+    let (machine, model) = drafting();
+    let recording = Recording::parse(DRAFTED, &model).unwrap();
+    let mut rates = Vec::new();
+    let mut planner = |_: Cycle, _: &Holdings, heats: &Heats| {
+        rates.push([ExpertId::new(1, 0), ExpertId::new(0, 0)].map(|expert| heats.rate(expert)));
+        None
+    };
+    let first = (Transition::default(), plan(Vec::new()));
+    simulate_by(
+        &machine,
+        &model,
+        first,
+        &mut planner,
+        &workload(3, 1),
+        Some(&recording),
+    )
+    .unwrap();
+    let steady = model.heat(ExpertId::new(1, 0));
+    assert!(
+        rates.iter().all(|[drafter, _]| close(*drafter, steady)),
+        "{rates:?}"
+    );
+    assert!(
+        rates.iter().all(|[_, unpicked]| *unpicked < steady),
+        "{rates:?}"
+    );
 }

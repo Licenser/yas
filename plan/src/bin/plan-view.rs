@@ -18,7 +18,7 @@ use yas_plan::planner::{Hottest, PlannerError};
 use yas_plan::recording::{Recording, RecordingError};
 use yas_plan::sim::{SimError, Workload, simulate_by};
 use yas_plan::trace::Trace;
-use yas_plan::units::{Layers, Seconds, Tokens};
+use yas_plan::units::{Layers, Seconds, StepTokens, Tokens};
 
 #[derive(Parser)]
 #[command(
@@ -62,6 +62,9 @@ struct Simulate {
     /// The tokens to decode; unless given, all that were recorded, or 32.
     #[arg(long)]
     tokens: Option<u32>,
+    /// The most drafts each step reads, of those that `--picks` has.
+    #[arg(long, default_value_t = 0, requires = "picks")]
+    drafts: u32,
     /// Seeds the picks, the jitter and the made-up chances.
     #[arg(long, default_value_t = 7)]
     seed: u64,
@@ -188,10 +191,11 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
         let all = recording.as_ref().map_or(Tokens(32), Recording::tokens);
         let workload = Workload {
             tokens: args.tokens.map_or(all, Tokens),
+            drafts: Tokens(args.drafts),
             seed: args.seed,
             jitter: Seconds::ms(args.jitter_ms),
         };
-        let hottest = Hottest::new(machine, model)?;
+        let hottest = Hottest::new(machine, model)?.for_steps_of(StepTokens(args.drafts + 1));
         let first = match args.plans {
             Plans::Hottest => hottest.first(&Heats::steady(model)),
             Plans::Example => example::example_plan(machine, model, settings)?,
@@ -253,7 +257,7 @@ fn report(name: &str, trace: &Trace) {
         .map(|planned| planned.transition.moves.len());
     println!(
         "{name}: plans: {}, moves made once: {}, experts moved in every cycle at last: {}; {:.2} ms a token ({:.2} ms steady: begin {:.2}, layers {:.2}, head {:.2}, \
-         sampling {:.2}, waits {:.2}); {} copies; {} rows brought up to date; items waited {} times, {:.2} ms in all, for {} late \
+         sampling {:.2}, drafting {:.2}, waits {:.2}); {} steps, {} of {} drafts kept; {} copies; {} rows brought up to date; items waited {} times, {:.2} ms in all, for {} late \
          steps; {} of {} picks lay in two places, {} were read from the disk; {} broken limits",
         trace.plans.len(),
         moves.sum::<usize>(),
@@ -264,7 +268,11 @@ fn report(name: &str, trace: &Trace) {
         parts.layers.0 * 1e3,
         parts.head.0 * 1e3,
         parts.sampling.0 * 1e3,
+        parts.drafting.0 * 1e3,
         parts.waited.0 * 1e3,
+        summary.steps,
+        summary.drafts_kept,
+        summary.drafts_read,
         counts.copies,
         summary.rows.count,
         summary.waited.count,

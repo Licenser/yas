@@ -128,6 +128,7 @@ fn the_plan_has_only_the_experts_that_rotate() {
 fn every_cycle_ends_with_the_experts_where_it_began() {
     let model = zipf();
     let workload = Workload {
+        drafts: Tokens(0),
         tokens: Tokens(6),
         seed: 5,
         jitter: Seconds(0.0),

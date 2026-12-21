@@ -54,12 +54,25 @@ pub struct Planned {
     pub plan: Plan,
 }
 
-/// When a token ran, from the end of the one before.
+/// When a step ran, from the end of the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenSpan {
     pub cycle: Cycle,
     pub start: Time,
     pub end: Time,
+    /// The tokens it took the answer on by.
+    #[serde(default = "one")]
+    pub kept: Tokens,
+    /// The drafts it read, and what making them took at its start.
+    #[serde(default)]
+    pub drafts: Tokens,
+    #[serde(default)]
+    pub drafting: Seconds,
+}
+
+/// What a step without drafts keeps.
+fn one() -> Tokens {
+    Tokens(1)
 }
 
 /// When an item of a token was computed.
@@ -177,6 +190,13 @@ pub enum Broken {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub tokens: Tokens,
+    /// The steps that gave them, and the drafts read and kept.
+    #[serde(default)]
+    pub steps: u64,
+    #[serde(default)]
+    pub drafts_read: u64,
+    #[serde(default)]
+    pub drafts_kept: u64,
     /// From the first token's start to the last token's end.
     pub seconds: Seconds,
     /// The mean time of a token.
@@ -209,6 +229,8 @@ pub struct Parts {
     pub layers: Seconds,
     pub head: Seconds,
     pub sampling: Seconds,
+    #[serde(default)]
+    pub drafting: Seconds,
     /// The items' waits for steps due by their start and for rows.
     pub waited: Seconds,
 }

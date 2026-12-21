@@ -951,6 +951,7 @@ impl<'a> Places<'a> {
                 experts: ExpertCount(layer.routed.count()),
                 bytes: sizes.max()?,
                 picks: ExpertCount(layer.used),
+                layer_type: layer.runs,
             })
         });
         // Every layer's experts lie in the same places.

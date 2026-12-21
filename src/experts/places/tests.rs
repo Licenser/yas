@@ -1326,7 +1326,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
     let (places, _) = laid_by(&files, None, half_on_disk);
     let lanes = |places: &Places| serde_json::to_value(places.lanes()).unwrap();
     let each = places.state().layer(0).needs(ExpertId(0));
-    let experts = |row| json!({"row": row, "experts": EXPERTS, "bytes": each, "picks": 2});
+    let experts = |row| json!({"row": row, "experts": EXPERTS, "bytes": each, "picks": 2, "layer_type": "once"});
     let untimed = json!({
         "cards": [],
         "host": {

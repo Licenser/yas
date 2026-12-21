@@ -88,6 +88,8 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
         layer_fixed: vec![Seconds::ms(0.1); 4],
         head: Seconds(0.0),
         sampling: Seconds(0.0),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 
@@ -101,6 +103,7 @@ fn model() -> Model {
         picks: Picks(2),
         chances: vec![Chance(1.0); 32],
         types: Vec::new(),
+        own: Vec::new(),
     }
 }
 
@@ -112,6 +115,7 @@ fn looped() -> Model {
     let types = [LayerType::Once; 3].into_iter().chain([LayerType::Looped]);
     Model {
         types: types.collect(),
+        own: Vec::new(),
         ..model()
     }
 }

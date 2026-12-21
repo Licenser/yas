@@ -23,7 +23,7 @@ use crate::machine::{Alike, Lane, Machine, MachineError};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
-use crate::units::{Bytes, Cycles, DeviceId, ExpertId, LaneId, Layer, PoolId, Seconds};
+use crate::units::{Bytes, Cycles, DeviceId, ExpertId, LaneId, Layer, PoolId, Seconds, StepTokens};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -59,6 +59,8 @@ pub struct Hottest<'a> {
     /// What a cycle takes besides its experts, and when in it each layer starts.
     cycle: Seconds,
     starts: Vec<Seconds>,
+    /// The tokens of the steps it plans for, where not those that the machine's own times are of.
+    tokens: Option<StepTokens>,
     /// The most bytes of memory for experts that a card holds too, as far as others would leave for them.
     twice: Option<Bytes>,
     /// The experts that cards run from memory lent to them beside their places, which memory keeps.
@@ -114,13 +116,7 @@ impl<'a> Hottest<'a> {
             up,
             down: down(pool),
         };
-        let (mut cycle, mut starts) = (Seconds(0.0), Vec::new());
-        for item in Item::cycle(model.layers) {
-            if matches!(item, Item::Layer(_)) {
-                starts.push(cycle);
-            }
-            cycle += machine.fixed(item);
-        }
+        let (cycle, starts) = clock(model, |item| machine.fixed(item));
         Ok(Self {
             machine,
             model,
@@ -130,10 +126,22 @@ impl<'a> Hottest<'a> {
             cards: cards.into_iter().map(card).collect(),
             cycle,
             starts,
+            tokens: None,
             twice: None,
             lent: HashSet::new(),
             near: Near::new(0..model.layers.0 as usize, 0),
         })
+    }
+
+    /// The same for steps of `tokens`, which leave the copies another time.
+    pub fn for_steps_of(self, tokens: StepTokens) -> Self {
+        let (cycle, starts) = clock(self.model, |item| self.machine.fixed_in(item, tokens));
+        Self {
+            cycle,
+            starts,
+            tokens: Some(tokens),
+            ..self
+        }
     }
 
     /// The same, but that no expert leaves memory for one that a card holds too while those take `twice`
@@ -334,7 +342,12 @@ impl<'a> Hottest<'a> {
 
     /// When `layer` ends in a cycle.
     fn end(&self, layer: Layer) -> Seconds {
-        self.starts[layer.0 as usize] + self.machine.fixed(Item::Layer(layer))
+        let item = Item::Layer(layer);
+        let fixed = match self.tokens {
+            Some(tokens) => self.machine.fixed_in(item, tokens),
+            None => self.machine.fixed(item),
+        };
+        self.starts[layer.0 as usize] + fixed
     }
 
     /// The first run of `layer` that starts once `after` has passed since the cycle began.
@@ -350,6 +363,18 @@ impl<'a> Hottest<'a> {
             moment: Moment::start(layer),
         }
     }
+}
+
+/// What a cycle of `model` takes where its items take what `fixed` tells, and when in it each layer starts.
+fn clock(model: &Model, fixed: impl Fn(Item) -> Seconds) -> (Seconds, Vec<Seconds>) {
+    let (mut cycle, mut starts) = (Seconds(0.0), Vec::new());
+    for item in Item::cycle(model.layers) {
+        if matches!(item, Item::Layer(_)) {
+            starts.push(cycle);
+        }
+        cycle += fixed(item);
+    }
+    (cycle, starts)
 }
 
 /// The `most` first of `all` by their order.

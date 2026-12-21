@@ -55,6 +55,7 @@ pub fn model(skew: Skew, seed: u64) -> Model {
         picks: Picks(6),
         chances,
         types: Vec::new(),
+        own: Vec::new(),
     }
 }
 
@@ -96,6 +97,8 @@ pub fn one_card() -> Machine {
         layer_fixed: vec![Seconds::ms(0.25); LAYERS],
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 
@@ -128,6 +131,8 @@ pub fn two_cards() -> Machine {
         layer_fixed: vec![Seconds::ms(0.3); LAYERS],
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 
@@ -156,6 +161,8 @@ pub fn slow_disk() -> Machine {
         layer_fixed: vec![Seconds::ms(0.3); LAYERS],
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 

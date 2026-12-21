@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::model::Model;
-use crate::units::{ExpertId, Experts};
+use crate::units::{ExpertId, Experts, Layer};
 use std::cmp::Ordering;
 
 /// Tokens over which the weight of a pick halves.
@@ -73,7 +73,7 @@ impl Heats {
             let chances = model.chances(layer);
             let all: f64 = chances.iter().map(|chance| chance.0).sum();
             let each = if all > 0.0 {
-                f64::from(model.picks.0) / all
+                f64::from(model.own(layer).picks.0) / all
             } else {
                 0.0
             };
@@ -114,6 +114,17 @@ impl Heats {
     /// Notes that another token runs through the layers.
     pub fn token(&mut self) {
         self.tokens += 1.0;
+    }
+
+    /// Notes that the running token leaves `layer` out, whose experts stay as hot as they are.
+    pub fn rests(&mut self, layer: Layer) {
+        let each = self.experts.0 as usize;
+        let its = self
+            .heats
+            .iter_mut()
+            .skip(layer.0 as usize * each)
+            .take(each);
+        its.for_each(|Heat(heat)| *heat += 1.0 / HALVED_OVER);
     }
 
     /// Notes that the running token picked `expert`.

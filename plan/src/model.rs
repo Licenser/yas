@@ -12,17 +12,28 @@ mod tests;
 pub struct Model {
     pub name: String,
     pub layers: Layers,
-    /// The experts of each layer.
+    /// The experts of the layer with the most.
     pub experts: Experts,
     /// The bytes of an expert of each layer.
     pub expert_bytes: Vec<Bytes>,
-    /// The experts each token picks in each layer.
+    /// The experts each token picks in the layer where it picks the most.
     pub picks: Picks,
     /// How likely each expert is picked against the others of its layer, layer by layer: made up.
     pub chances: Vec<Chance>,
     /// How each layer runs, by `Layer`; where none is listed, each once a cycle.
     #[serde(default)]
     pub types: Vec<LayerType>,
+    /// The experts and picks of each layer, by `Layer`; where none is listed, `experts` and `picks` each. An
+    /// expert that a layer lacks has no chance.
+    #[serde(default)]
+    pub own: Vec<Own>,
+}
+
+/// The experts of one layer, and how many of them each token picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Own {
+    pub experts: Experts,
+    pub picks: Picks,
 }
 
 /// How a layer runs in a cycle.
@@ -49,6 +60,10 @@ pub enum ModelError {
     Empty,
     #[error("{got} layer types for {want} layers")]
     Types { got: usize, want: usize },
+    #[error("{got} layers' own experts for {want} layers")]
+    Own { got: usize, want: usize },
+    #[error("layer {0:?} has more experts than any may, or a chance for one it lacks")]
+    Lacks(Layer),
 }
 
 /// How many layers a model has, and how many experts each.
@@ -71,7 +86,7 @@ impl Shape {
 }
 
 impl Model {
-    /// How many experts the model has, all layers together.
+    /// How many experts the model has room for, all layers together.
     pub fn count(&self) -> usize {
         self.shape().count()
     }
@@ -88,9 +103,23 @@ impl Model {
         &self.chances[first..first + each]
     }
 
+    /// How many experts `layer` has, and how many each token picks there.
+    pub fn own(&self, layer: Layer) -> Own {
+        let own = self.own.get(layer.0 as usize).copied();
+        own.unwrap_or(Own {
+            experts: self.experts,
+            picks: self.picks,
+        })
+    }
+
+    /// Whether `expert` is one of the model's.
+    pub fn has(&self, expert: ExpertId) -> bool {
+        self.shape().has(expert) && expert.index.0 < self.own(expert.layer).experts.0
+    }
+
     /// The experts of `layer`.
     pub fn experts_of(&self, layer: Layer) -> impl Iterator<Item = ExpertId> {
-        (0..self.experts.0).map(move |index| ExpertId {
+        (0..self.own(layer).experts.0).map(move |index| ExpertId {
             layer,
             index: ExpertIndex(index),
         })
@@ -116,7 +145,7 @@ impl Model {
         if total == 0.0 {
             return 0.0;
         }
-        f64::from(self.picks.0) * own / total
+        f64::from(self.own(expert.layer).picks.0) * own / total
     }
 
     /// How `layer` runs.
@@ -142,8 +171,16 @@ impl Model {
         if got != 0 && got != want {
             return Err(ModelError::Types { got, want });
         }
+        let got = self.own.len();
+        if got != 0 && got != want {
+            return Err(ModelError::Own { got, want });
+        }
         for layer in self.layers.each() {
             let chances = self.chances(layer);
+            let lacks = chances.iter().skip(self.own(layer).experts.0 as usize);
+            if self.own(layer).experts > self.experts || lacks.into_iter().any(|own| own.0 != 0.0) {
+                return Err(ModelError::Lacks(layer));
+            }
             let fair = |chance: &Chance| chance.0.is_finite() && chance.0 >= 0.0;
             if !chances.iter().all(fair) {
                 return Err(ModelError::Chance(layer));

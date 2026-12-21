@@ -13,14 +13,17 @@
 //!
 //! What it leaves out, or makes simpler:
 //!
-//! - Only decoding: one token a cycle. No prefill, no drafting, no conversation caches.
+//! - Only decoding: no prefill, no conversation caches.
+//! - Drafts are played from a recording alone. They are made between two cycles, while copies go on; the
+//!   cycle then reads them with its token, and the next goes on after the last that hit. The drafter's experts
+//!   run where they lie as drafting starts.
 //! - The copies a lane runs at once share evenly the rate measured for so many of them. Lanes do not
 //!   slow one another, though some share host memory or a bus in a real machine.
 //! - Reading a picked expert from the disk shares the lane's rate like a copy, but starts at once,
 //!   beside the copies in the lane's slots.
 //! - The experts a device has at hand as a layer is routed run as one piece of work; one read from the
 //!   disk for the layer runs apart.
-//! - A layer's fixed part takes the same time for each token, and the devices do not slow one another.
+//! - A layer's fixed part takes the same time in each step of as many tokens, and the devices do not slow one another.
 //! - Copies and drops take effect at once at their end; drops take no time.
 //! - Bringing a row up to date takes the time its device tells, beside all else, other rows among it.
 //! - Jitter, where asked for, adds a random delay of up to its length to each copy after its bytes
@@ -37,16 +40,16 @@ use crate::executor::{
 };
 use crate::heat::Heats;
 use crate::machine::{Machine, Run};
-use crate::model::Model;
+use crate::model::{LayerType, Model};
 use crate::plan::{Item, Plan, Transition};
-use crate::recording::Recording;
+use crate::recording::{self, Recording};
 use crate::trace::{
     Broken, CopySpan, DropMark, ExpiryMark, ItemSpan, Parts, Planned, RunMark, Sample, Summary,
     Tally, TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
 };
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Places, PoolId, Rank, Rates, Seconds, Time,
-    Tokens,
+    Bytes, Cycle, Cycles, ExpertId, ExpertIndex, LaneId, Layer, Places, PoolId, Rank, Rates,
+    Seconds, StepTokens, Time, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -60,6 +63,9 @@ use thiserror::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workload {
     pub tokens: Tokens,
+    /// The most drafts each step reads, of those that a recording has.
+    #[serde(default)]
+    pub drafts: Tokens,
     /// Seeds the picks and the jitter.
     pub seed: u64,
     /// The most random delay added to each copy; none where zero.
@@ -77,6 +83,10 @@ pub enum SimError {
     Recorded { got: Tokens, want: Tokens },
     #[error("fixed times for {got} layers of a model of {want}")]
     Layers { got: usize, want: usize },
+    #[error("drafts can be played from a recording alone")]
+    Unrecorded,
+    #[error("the machine tells no times of a drafter")]
+    Drafter,
 }
 
 /// Makes the next plan before a cycle, with its transition, from where the experts lie before every cycle
@@ -140,6 +150,10 @@ pub fn simulate_by(
     if got != want {
         return Err(SimError::Layers { got, want });
     }
+    if workload.drafts > Tokens(0) {
+        recording.ok_or(SimError::Unrecorded)?;
+        machine.drafter.ok_or(SimError::Drafter)?;
+    }
     let held = Holdings::cold(machine, model);
     let (transition, plan) = first.clone();
     let executor = Executor::new(machine.clone(), model, transition, plan, held)?;
@@ -183,6 +197,8 @@ impl Ord for Due {
 
 #[derive(Clone, Copy, Debug)]
 enum Happening {
+    /// The drafts that the cycle reads are made.
+    Drafted(Cycle),
     /// A layer's fixed part is done and its experts are picked.
     Route(Cycle, Layer),
     /// An item is done.
@@ -199,7 +215,7 @@ impl Happening {
     fn class(self) -> u8 {
         match self {
             Self::Tick(..) | Self::Done(_) | Self::Updated(_) => 0,
-            Self::Route(..) | Self::End(_) => 1,
+            Self::Drafted(_) | Self::Route(..) | Self::End(_) => 1,
         }
     }
 }
@@ -237,8 +253,34 @@ enum Moving {
 struct Pick {
     cycle: Cycle,
     expert: ExpertId,
+    /// How many of the step's tokens picked it.
+    tokens: Tokens,
     run: Run,
     places: Places,
+}
+
+/// What the running cycle computes of the answer.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reads {
+    /// The answer's token it begins with.
+    token: Cycle,
+    drafts: Tokens,
+    /// The drafts of them that hit.
+    hits: Tokens,
+    /// What making them took.
+    drafting: Seconds,
+}
+
+impl Reads {
+    /// The tokens that the step reads.
+    fn size(self) -> StepTokens {
+        StepTokens(self.drafts.0 + 1)
+    }
+
+    /// How far it takes the answer.
+    fn kept(self) -> Tokens {
+        Tokens(self.hits.0 + 1)
+    }
 }
 
 impl Flows {
@@ -274,6 +316,7 @@ struct Sim<'a, 'p> {
     workload: &'a Workload,
     /// The picks to play back; drawn where none.
     recording: Option<&'a Recording>,
+    reads: Reads,
     heats: Heats,
     executor: Executor,
     rng: StdRng,
@@ -294,7 +337,7 @@ struct Sim<'a, 'p> {
     /// How many of the layer's picks are being read from the disk.
     reading: u32,
     picks_read: Tally,
-    /// Scratch for the layer's picks and what they drew.
+    /// Scratch for what the layer's picks drew.
     keys: Vec<(f64, u32)>,
     token_start: Time,
     /// When the latest item ended.
@@ -346,6 +389,7 @@ impl<'a, 'p> Sim<'a, 'p> {
             plans: vec![first],
             workload,
             recording: None,
+            reads: Reads::default(),
             heats: Heats::steady(model),
             rng: StdRng::seed_from_u64(workload.seed),
             queue: BinaryHeap::new(),
@@ -392,11 +436,15 @@ impl<'a, 'p> Sim<'a, 'p> {
 
     fn run(&mut self) -> Result<(), SimError> {
         if self.workload.tokens.0 > 0 {
-            self.token(Cycle(0))?;
+            self.step(Cycle(0), Cycle(0))?;
         }
         while let Some(Reverse(due)) = self.queue.pop() {
             self.now = due.at;
             match due.what {
+                Happening::Drafted(cycle) => {
+                    self.last_end = self.now;
+                    self.feed(Input::Token(cycle))?;
+                }
                 Happening::Route(cycle, layer) => self.route(cycle, layer)?,
                 Happening::End(computed) => self.end(computed)?,
                 Happening::Tick(lane, version) => self.tick(lane, version),
@@ -411,10 +459,68 @@ impl<'a, 'p> Sim<'a, 'p> {
         }
     }
 
-    /// Has the token of `cycle` there to compute.
-    fn token(&mut self, cycle: Cycle) -> Result<(), SimError> {
+    /// Has `cycle` compute the answer from `token` on, once the drafts it reads with that are made.
+    fn step(&mut self, cycle: Cycle, token: Cycle) -> Result<(), SimError> {
         self.heats.token();
-        self.feed(Input::Token(cycle))
+        self.reads = Reads {
+            token,
+            ..Reads::default()
+        };
+        let Some(recording) = self.recording else {
+            return self.feed(Input::Token(cycle));
+        };
+        let recorded = recording.step(token);
+        let left = self.workload.tokens.0 - token.0 - 1;
+        let most = self.workload.drafts.0.min(left) as usize;
+        let drafts = recorded.map_or(0, |step| most.min(recording.read(step)));
+        let runs = recorded.into_iter().flat_map(|step| step.runs_for(drafts));
+        let runs: Vec<&recording::Run> = runs.collect();
+        for layer in self.model.layers.each() {
+            let ran = runs.iter().any(|run| run.layer == layer);
+            if self.model.layer_type(layer) == LayerType::Looped && !ran {
+                self.heats.rests(layer);
+            }
+        }
+        let (Some(step), Some(drafter), 1..) = (recorded, self.machine.drafter, drafts) else {
+            return self.feed(Input::Token(cycle));
+        };
+        let hits = step.drafts.iter().take(drafts).filter(|draft| draft.hit);
+        self.reads.hits = Tokens(hits.count() as u32);
+        self.reads.drafts = Tokens(drafts as u32);
+        let mut took = drafter.takes(self.reads.drafts);
+        for run in runs {
+            took += self.drafts(run)?;
+        }
+        self.reads.drafting = took;
+        self.push(self.now + took, Happening::Drafted(cycle));
+        Ok(())
+    }
+
+    /// What the experts take that a drafter's `run` picked, where they lie now.
+    fn drafts(&mut self, run: &recording::Run) -> Result<Seconds, SimError> {
+        let bytes = self.model.expert_bytes[run.layer.0 as usize];
+        let mut over = vec![Bytes(0); self.machine.devices.len()];
+        let mut read = Seconds(0.0);
+        for &(index, tokens) in &run.picks {
+            let expert = ExpertId {
+                layer: run.layer,
+                index,
+            };
+            self.heats.picked(expert);
+            let (found, _) = self.executor.run(expert)?;
+            if let Some(lane) = found.read {
+                let took = bytes.at(self.machine.lane(lane).rates.at(1));
+                self.picks_read.count += 1;
+                self.picks_read.seconds += took;
+                read += took;
+            }
+            let device = self.machine.device(found.device);
+            over[usize::from(found.device.0)] += device.over(bytes, tokens);
+        }
+        let ran = self.machine.devices.iter().zip(over);
+        let ran = ran.filter(|(_, over)| over.0 > 0);
+        let ran = ran.map(|(device, over)| device.goes(over).0);
+        Ok(read + Seconds(ran.fold(0.0, f64::max)))
     }
 
     /// Tells the executor of `input` and carries out what it asks for.
@@ -472,37 +578,26 @@ impl<'a, 'p> Sim<'a, 'p> {
             Item::Layer(layer) => Happening::Route(cycle, layer),
             Item::Begin | Item::Head | Item::Sampling => Happening::End(computing),
         };
-        self.push(self.now + self.machine.fixed(item), next);
+        let took = self.machine.fixed_in(item, self.reads.size());
+        self.push(self.now + took, next);
     }
 
     fn route(&mut self, cycle: Cycle, layer: Layer) -> Result<(), SimError> {
-        match self.recording {
-            Some(recording) => {
-                let picks = recording.picks(cycle, layer).iter();
-                self.keys.clear();
-                self.keys.extend(picks.map(|index| (0.0, index.0)));
-            }
-            None => self.draw(layer),
-        }
+        let picks = self.picks(layer);
         self.free.fill(self.now);
         if let Some(span) = self.items.last_mut() {
             span.routed = self.now;
         }
-        for &(_, index) in &self.keys {
-            self.heats.picked(ExpertId::new(layer.0, index));
-        }
-        let picks = mem::take(&mut self.keys);
         let (mut ready, mut together) = (Vec::new(), vec![Bytes(0); self.free.len()]);
-        for &(_, index) in &picks {
-            let expert = ExpertId {
-                layer,
-                index: crate::units::ExpertIndex(index),
-            };
+        for (index, tokens) in picks {
+            let expert = ExpertId { layer, index };
+            self.heats.picked(expert);
             let (run, places) = self.executor.run(expert)?;
             self.running.push((expert, run.from));
             let pick = Pick {
                 cycle,
                 expert,
+                tokens,
                 run,
                 places,
             };
@@ -513,7 +608,9 @@ impl<'a, 'p> Sim<'a, 'p> {
                     self.flow(lane, Moving::Pick(pick), bytes, Seconds(0.0));
                 }
                 None => {
-                    together[usize::from(run.device.0)] += self.model.bytes(expert);
+                    let device = self.machine.device(run.device);
+                    let over = device.over(self.model.bytes(expert), tokens);
+                    together[usize::from(run.device.0)] += over;
                     ready.push(pick);
                 }
             }
@@ -522,27 +619,50 @@ impl<'a, 'p> Sim<'a, 'p> {
             let bytes = together[usize::from(pick.run.device.0)];
             self.start(pick, Some(bytes));
         }
-        self.keys = picks;
         self.end_once_read(cycle, layer);
         Ok(())
     }
 
+    /// The experts that the tokens of the running cycle pick in `layer`, and how many of them pick each.
+    fn picks(&mut self, layer: Layer) -> Vec<(ExpertIndex, Tokens)> {
+        let Some(recording) = self.recording else {
+            self.draw(layer);
+            let drawn = self.keys.iter();
+            return drawn
+                .map(|&(_, index)| (ExpertIndex(index), Tokens(1)))
+                .collect();
+        };
+        let Reads { token, drafts, .. } = self.reads;
+        let step = recording.step(token).filter(|_| drafts > Tokens(0));
+        let Some(step) = step else {
+            let picks = recording.picks(token, layer).iter();
+            return picks.map(|&index| (index, Tokens(1))).collect();
+        };
+        let mut picks: Vec<(ExpertIndex, Tokens)> = Vec::new();
+        let each = recording.picks_of(step, layer).take(drafts.0 as usize + 1);
+        for &index in each.flatten() {
+            match picks.iter_mut().find(|(picked, _)| *picked == index) {
+                Some((_, tokens)) => tokens.0 += 1,
+                None => picks.push((index, Tokens(1))),
+            }
+        }
+        picks
+    }
+
     /// Has the device of `pick` run it, after what it has to run so far: alone, or for its share of
-    /// what experts of `together` bytes in all take.
+    /// what going over `together` bytes in all takes.
     fn start(&mut self, pick: Pick, together: Option<Bytes>) {
         let Pick {
             cycle,
             expert,
+            tokens,
             run,
             places,
         } = pick;
-        let (own, all) = (self.model.bytes(expert), together.unwrap_or(Bytes(0)));
-        let cost = if all > own {
-            let share = own.0 as f64 / all.0 as f64;
-            Seconds(self.machine.device(run.device).takes(all).0 * share)
-        } else {
-            run.cost
-        };
+        let device = self.machine.device(run.device);
+        let own = device.over(self.model.bytes(expert), tokens);
+        let all = together.unwrap_or(own);
+        let cost = Seconds(device.goes(all).0 * (own.0 as f64 / all.0 as f64));
         let free = &mut self.free[usize::from(run.device.0)];
         let start = if self.now > *free { self.now } else { *free };
         *free = start + cost;
@@ -598,8 +718,8 @@ impl<'a, 'p> Sim<'a, 'p> {
         self.keys.truncate(picks);
     }
 
-    /// Takes in that the item being computed is done; the next token is there with the one that samples
-    /// it, while the run wants more.
+    /// Takes in that the item being computed is done; the next step begins with the one that samples its
+    /// token, while the run wants more.
     fn end(&mut self, computed: Computing) -> Result<(), SimError> {
         let Computing { cycle, item } = computed;
         self.running.clear();
@@ -617,13 +737,17 @@ impl<'a, 'p> Sim<'a, 'p> {
             cycle,
             start: self.token_start,
             end: self.now,
+            kept: self.reads.kept(),
+            drafts: self.reads.drafts,
+            drafting: self.reads.drafting,
         });
         self.token_start = self.now;
         self.feed(Input::Computed(computed))?;
         let next = cycle + Cycles(1);
-        if next.0 < self.workload.tokens.0 {
+        let token = self.reads.token + Cycles(self.reads.kept().0);
+        if token.0 < self.workload.tokens.0 {
             self.change_plan(next)?;
-            self.token(next)?;
+            self.step(next, token)?;
         }
         Ok(())
     }
@@ -801,7 +925,8 @@ impl<'a, 'p> Sim<'a, 'p> {
         let Some(first) = half.first() else {
             return Parts::default();
         };
-        let each = |took: Seconds| Seconds(took.0 / half.len() as f64);
+        let tokens = f64::from(kept(half).0);
+        let each = |took: Seconds| Seconds(took.0 / tokens);
         let (mut parts, mut before) = (Parts::default(), first.start);
         for span in self.items.iter().filter(|span| span.cycle >= first.cycle) {
             let part = match span.item {
@@ -814,6 +939,9 @@ impl<'a, 'p> Sim<'a, 'p> {
             parts.waited += each(span.start - before);
             before = span.end;
         }
+        // Drafts are made before a step's first item.
+        parts.drafting = each(Seconds(half.iter().map(|step| step.drafting.0).sum()));
+        parts.waited = Seconds((parts.waited.0 - parts.drafting.0).max(0.0));
         parts
     }
 
@@ -826,7 +954,14 @@ impl<'a, 'p> Sim<'a, 'p> {
             copied[usize::from(copy.lane.0)] += copy.bytes;
         }
         let summary = Summary {
-            tokens: Tokens(self.tokens.len() as u32),
+            tokens: kept(&self.tokens),
+            steps: self.tokens.len() as u64,
+            drafts_read: self
+                .tokens
+                .iter()
+                .map(|step| u64::from(step.drafts.0))
+                .sum(),
+            drafts_kept: u64::from(kept(&self.tokens).0) - self.tokens.len() as u64,
             seconds: self.last_end - Time(0.0),
             per_token: mean(&self.tokens),
             steady_per_token: mean(&self.tokens[self.tokens.len() / 2..]),
@@ -864,11 +999,16 @@ impl<'a, 'p> Sim<'a, 'p> {
     }
 }
 
-/// The mean time of `tokens`; zero for none.
-fn mean(tokens: &[TokenSpan]) -> Seconds {
-    if tokens.is_empty() {
+/// The tokens that `steps` kept.
+fn kept(steps: &[TokenSpan]) -> Tokens {
+    Tokens(steps.iter().map(|step| step.kept.0).sum())
+}
+
+/// The mean time of a token of `steps`; zero for none.
+fn mean(steps: &[TokenSpan]) -> Seconds {
+    if steps.is_empty() {
         return Seconds(0.0);
     }
-    let total: f64 = tokens.iter().map(|token| (token.end - token.start).0).sum();
-    Seconds(total / tokens.len() as f64)
+    let total: f64 = steps.iter().map(|step| (step.end - step.start).0).sum();
+    Seconds(total / f64::from(kept(steps).0))
 }

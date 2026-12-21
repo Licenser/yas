@@ -213,7 +213,7 @@ impl fmt::Display for ExpertId {
 pub struct Picks(pub u32);
 
 /// How many tokens a run decodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Tokens(pub u32);
 
 /// How many tokens a step runs through the layers together.

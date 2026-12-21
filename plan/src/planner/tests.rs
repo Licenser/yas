@@ -2,14 +2,14 @@ use super::{Hottest, Near};
 use crate::example::{Skew, machines, model as example_model};
 use crate::executor::Holdings;
 use crate::heat::Heats;
-use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
 use crate::model::Model;
 use crate::plan::{Entry, Plan, Target, Transition};
 use crate::sim::{Workload, simulate_by};
 use crate::trace::Trace;
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
-    Rates, Seconds, Slots, Tokens,
+    Rates, Seconds, Slots, StepTokens, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -74,6 +74,8 @@ fn machine(host: &[(u64, u32)], cards: &[&[(u64, u32)]], up: f64) -> Machine {
         layer_fixed: vec![Seconds::ms(1.0); 2],
         head: Seconds(0.0),
         sampling: Seconds(0.0),
+        sizes: Vec::new(),
+        drafter: None,
     }
 }
 
@@ -88,6 +90,7 @@ fn model<const N: usize>(sizes: [u64; 2], chances: [f64; N]) -> Model {
         picks: Picks(1),
         chances: chances.map(Chance).to_vec(),
         types: Vec::new(),
+        own: Vec::new(),
     }
 }
 
@@ -392,6 +395,7 @@ fn a_read_finds_each_layer_its_places_after_a_transition() {
             picks: Picks(1),
             chances: (0..4 * layers).map(|_| Chance(rng.random())).collect(),
             types: Vec::new(),
+            own: Vec::new(),
         };
         let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..6u32)));
         let (host, card) = (counts(), counts());
@@ -511,6 +515,7 @@ fn planned(machine: &Machine, [told, text]: [&Model; 2], tokens: u32) -> Trace {
     let mut next = |_, base: &Holdings, heats: &Heats| planner.next(base, heats);
     let workload = Workload {
         tokens: Tokens(tokens),
+        drafts: Tokens(0),
         seed: 5,
         jitter: Seconds(0.0),
     };
@@ -629,5 +634,36 @@ fn the_card_follows_the_text() {
     assert!(
         early < 0.6 * known && late > 0.9 * known,
         "{early} {late} {known}"
+    );
+}
+
+/// A step of more tokens takes longer, so a transition for it has the lanes copy more.
+#[test]
+fn a_longer_step_has_more_copies() {
+    let model = model([1, 1], [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1]);
+    let mut machine = machine(&[(1, 8)], &[&[(1, 8)]], 0.5);
+    let sizes = [(1, 1.0), (4, 4.0)].map(|(tokens, ms)| StepTimes {
+        tokens: StepTokens(tokens),
+        begin: Seconds(0.0),
+        layer_fixed: vec![Seconds::ms(ms); 2],
+        head: Seconds(0.0),
+    });
+    machine.sizes = sizes.to_vec();
+    let mut base = Holdings::cold(&machine, &model);
+    model
+        .every()
+        .for_each(|expert| base.put(HOST, expert, mb(1)));
+    let copies = |tokens| {
+        let planner = Hottest::new(&machine, &model)
+            .unwrap()
+            .for_steps_of(StepTokens(tokens));
+        let next = planner.next(&base, &Heats::steady(&model));
+        next.map_or(0, |(transition, _)| transition.moves.len())
+    };
+    assert!(
+        copies(1) >= 1 && copies(4) > copies(1),
+        "{} {}",
+        copies(1),
+        copies(4)
     );
 }

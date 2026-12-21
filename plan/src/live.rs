@@ -4,8 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
-use crate::model::{LayerType, Model};
+use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
+use crate::model::{LayerType, Model, ModelError, Own};
 use crate::units::{
     Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
     StepTokens,
@@ -24,22 +24,14 @@ pub struct Setup {
 #[derive(Debug, Error)]
 pub enum LiveError {
     #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
     /// A value yas has yet to measure, as by answers that do what it is of.
     #[error("yas has not measured {0} yet")]
     Unmeasured(String),
     #[error("layer {row} is told of {got} experts' picks and holds {want} experts")]
     Experts { row: usize, got: usize, want: usize },
-    #[error(
-        "layer {row} has {got} experts and {got_picks} picks a token, the first {want} and {want_picks}"
-    )]
-    Uneven {
-        row: usize,
-        got: u32,
-        got_picks: u32,
-        want: u32,
-        want_picks: u32,
-    },
 }
 
 /// The pools of a setup: the disk, the host's memory and each card's after them.
@@ -247,7 +239,7 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
 }
 
 /// The setup of what yas `told`, where sampling a token takes `sampling` and the experts are picked as
-/// `chances` say, layer by layer.
+/// `chances` say, layer by layer, as many for each layer as the one with the most experts has.
 ///
 /// Its pools are the disk, the host's memory and each card's, as far as they hold experts now. A copy
 /// to or from a card goes at the speed of copies of the model's mean expert.
@@ -258,6 +250,7 @@ pub fn setup_of(
 ) -> Result<Live, LiveError> {
     let mut ages = Ages(None);
     let model = model(&told.experts, chances)?;
+    model.check()?;
     let machine = machine(told, sampling, &mut ages)?;
     let (name, age) = ages.0.expect("a speed at least");
     Ok(Live {
@@ -384,11 +377,45 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         layer_fixed,
         head,
         sampling,
+        sizes: sizes(told),
+        drafter: None,
     })
 }
 
-/// Each expert's chance by its share of the picks told, layer by layer.
+/// What steps took by their tokens, of each size whose every part was timed.
+fn sizes(told: &Told) -> Vec<StepTimes> {
+    let mut sizes: Vec<u32> = told.begins.iter().map(|begin| begin.tokens).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let of = |times: &[PassTime], tokens: u32| {
+        let time = times.iter().find(|time| time.tokens == tokens)?;
+        Some(Seconds::ms(time.took.milliseconds))
+    };
+    let layer = |layer: &LayerExperts, tokens: u32| {
+        let mut times = told.layers.iter();
+        let time = times.find(|time| (time.row, time.tokens) == (layer.row, tokens));
+        match (time, layer.layer_type) {
+            (Some(time), _) => Some(Seconds::ms(time.took.milliseconds)),
+            (None, LayerType::Looped) => Some(Seconds(0.0)),
+            (None, LayerType::Once) => None,
+        }
+    };
+    let times = |tokens: u32| {
+        let layers = told.experts.iter().map(|each| layer(each, tokens));
+        Some(StepTimes {
+            tokens: StepTokens(tokens),
+            begin: of(&told.begins, tokens)?,
+            layer_fixed: layers.collect::<Option<_>>()?,
+            head: of(&told.heads, tokens)?,
+        })
+    };
+    sizes.into_iter().filter_map(times).collect()
+}
+
+/// Each expert's chance by its share of the picks told, layer by layer, none for those a layer has less than another.
 fn chances(layers: &[LayerExperts], picked: &Picked) -> Result<Vec<Chance>, LiveError> {
+    let most = layers.iter().map(|layer| layer.experts).max();
+    let most = most.unwrap_or(0) as usize;
     let mut chances = Vec::new();
     for layer in layers {
         let (row, want) = (layer.row, layer.experts as usize);
@@ -405,34 +432,38 @@ fn chances(layers: &[LayerExperts], picked: &Picked) -> Result<Vec<Chance>, Live
             return Err(LiveError::Experts { row, got, want });
         }
         chances.extend(told);
+        chances.resize(chances.len() + most - want, Chance(0.0));
     }
     Ok(chances)
 }
 
-/// The model of `layers`, whose experts are as likely as `chances` say.
+/// The model of `layers`, whose experts are as likely as `chances` say, each layer's as many as the most.
 fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveError> {
-    let Some(first) = layers.first() else {
+    let own = |layer: &LayerExperts| Own {
+        experts: Experts(layer.experts),
+        picks: Picks(layer.picks),
+    };
+    let own: Vec<Own> = layers.iter().map(own).collect();
+    let most = own.iter().fold(own.first().copied(), |most, own| {
+        most.map(|most| Own {
+            experts: most.experts.max(own.experts),
+            picks: most.picks.max(own.picks),
+        })
+    });
+    let Some(Own { experts, picks }) = most else {
         return Err(LiveError::Unmeasured(NO_EXPERTS.to_owned()));
     };
-    for layer in layers {
-        let row = layer.row;
-        if (layer.experts, layer.picks) != (first.experts, first.picks) {
-            return Err(LiveError::Uneven {
-                row,
-                got: layer.experts,
-                got_picks: layer.picks,
-                want: first.experts,
-                want_picks: first.picks,
-            });
-        }
-    }
+    let even = own
+        .iter()
+        .all(|own| (own.experts, own.picks) == (experts, picks));
     Ok(Model {
         name: "yas".to_owned(),
         layers: Layers(layers.len() as u32),
-        experts: Experts(first.experts),
+        experts,
         expert_bytes: layers.iter().map(|layer| Bytes(layer.bytes)).collect(),
-        picks: Picks(first.picks),
+        picks,
         chances,
         types: layers.iter().map(|layer| layer.layer_type).collect(),
+        own: if even { Vec::new() } else { own },
     })
 }
