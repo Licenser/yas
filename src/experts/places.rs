@@ -6,6 +6,7 @@ pub mod basis;
 pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
+mod foretold;
 mod moves;
 mod planned;
 mod pool;
@@ -28,6 +29,7 @@ use crate::experts::placement::{
     seats_within, tell_less,
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
+use crate::experts::places::foretold::{Map, Read};
 use crate::experts::places::moves::Returning;
 pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
@@ -294,6 +296,8 @@ struct State<'a> {
     heats: Heats,
     /// How hot the experts are in steps of a few tokens, which a planner plans by.
     step_heats: Steps,
+    /// The read under way: passes that are no steps since the last step.
+    read: Option<Read>,
     /// The most tokens of a pass that is a step: a step's token and its drafts.
     most_step: StepTokens,
     /// What the host takes for the experts it runs in passes of many tokens.
@@ -391,6 +395,7 @@ impl<'a> Places<'a> {
                 layers: Vec::new(),
                 heats: Heats::default(),
                 step_heats: Steps::default(),
+                read: None,
                 most_step: StepTokens::ONE,
                 host: Prices::default(),
                 steps: Prices::default(),
@@ -694,10 +699,13 @@ impl<'a> Places<'a> {
         }
         state.arrive()?;
         if state.moves != Moves::Nothing {
+            state.score_read(step);
             state.make_room(tokens, lending)?;
             state.heats.pass(tokens, rows.len());
             if step {
                 state.step_heats.pass(tokens, rows.clone());
+            } else if let Some(read) = &mut state.read {
+                read.pass(tokens, rows.len());
             }
         }
         let settled = state.settled(here);
@@ -935,6 +943,32 @@ impl<'a> State<'a> {
         (self.layers.iter().enumerate())
             .map(|(row, layer)| layer.as_ref().map_or_else(Vec::new, |layer| of(row, layer)))
             .collect()
+    }
+
+    /// Tells how each map placed the read that a step ends, or begins a read at a pass that is no step.
+    fn score_read(&mut self, step: bool) {
+        if step {
+            if let Some(shares) = self.read.take().and_then(|read| read.shares()) {
+                tracing::info!("{shares}");
+            }
+        } else if self.read.is_none() && !self.cards.is_empty() {
+            self.read = Some(self.reading());
+        }
+    }
+
+    /// A read that finds the places as they are.
+    fn reading(&self) -> Read {
+        let ids = |layer: &Layer<'a>| (0..layer.routed.count()).map(ExpertId);
+        let sizes = self.by_row(|_, layer| ids(layer).map(|id| layer.needs(id)).collect());
+        let held = self.by_row(|row, layer| {
+            let held = |id| self.cards.iter().any(|card| card.runs_for_good((row, id)));
+            ids(layer).map(held).collect()
+        });
+        let mut read = Read::new(sizes, held);
+        let steps = self.step_heats.heats();
+        read.map(Map::Steps, |expert| steps.rate(expert));
+        read.map(Map::Passes, |expert| self.heats.rate(expert));
+        read
     }
 
     /// Every expert, by rows.
@@ -1927,6 +1961,8 @@ impl<'a> State<'a> {
             self.heats.picked(expert, picks, weight);
             if self.is_step(tokens) {
                 self.step_heats.picked(expert);
+            } else if let Some(read) = &mut self.read {
+                read.picked(expert, picks);
             }
             let first = self.cards.first();
             let wants = !filling && !by_plan;
