@@ -2,6 +2,7 @@
 
 mod ahead;
 mod between;
+mod following;
 mod learned;
 mod products;
 mod queue;
@@ -33,6 +34,7 @@ use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use ahead::{Copying, Resting};
 use between::{Work, next};
+use following::{After, Following};
 use products::Products;
 use queue::{Entry, queue};
 use std::mem;
@@ -1024,6 +1026,7 @@ pub fn serve(
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
+    let mut following = Following::new(Instant::now());
     loop {
         let works: &mut [&mut dyn Work<Desk>] = &mut [
             &mut learned,
@@ -1035,6 +1038,7 @@ pub fn serve(
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };
+        let began = following.began(Instant::now());
         let Desk { model, idle } = &mut desk;
         let (at, prompt, length) = (
             SystemTime::now(),
@@ -1055,6 +1059,18 @@ pub fn serve(
         if let Some(learned) = &mut learned {
             learned.answered();
         }
+        let read = TokenCount(answered.prompt.0.saturating_sub(answered.pace.kept.0));
+        let sampled = answered
+            .finish
+            .map_or(TokenCount(0), |(_, sampled)| sampled);
+        let ended = After::of(answered.finish.map(|(reason, _)| reason));
+        let (after, gap) = began;
+        let so_far = following.ended(began, read, sampled, ended, Instant::now());
+        tracing::debug!(
+            "after {after} the next request came in {gap:?}, read {} and answered {} tokens; after it so far {so_far}",
+            read.0,
+            sampled.0
+        );
         if let Some(log) = &log {
             log.record(Call {
                 at,
