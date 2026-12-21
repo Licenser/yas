@@ -10,6 +10,7 @@ use crate::gpu::{Bytes, GpuError, Lane, Slot};
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
+use yas_plan::live::{down_of, up_of};
 
 /// An expert on its way back to memory.
 #[derive(Debug)]
@@ -39,10 +40,9 @@ impl<'a> State<'a> {
         place: Place,
     ) -> Result<(Owner, Expert<'a>), GpuError> {
         let slot = self.hold_in(c, expert, place);
-        Ok((
-            expert,
-            self.queue_in(c, expert, &slot, After::WorkWhenTimed)?,
-        ))
+        let copy = self.queue_in(c, expert, &slot, After::WorkWhenTimed)?;
+        self.count_picked(expert, up_of(c));
+        Ok((expert, copy))
     }
 
     /// Has card `c` hold `expert` in `place`, its copy on the way from now on; gives the slot to queue it into.
@@ -95,6 +95,7 @@ impl<'a> State<'a> {
         home: Home,
     ) -> Result<(), GpuError> {
         let returning = self.send_back(c, expert, home, After::WorkWhenTimed)?;
+        self.count_picked(expert, down_of(c));
         self.returning.push(returning);
         Ok(())
     }

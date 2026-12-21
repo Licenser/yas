@@ -2143,6 +2143,7 @@ impl<'a> State<'a> {
                 worth: &mut self.worth,
                 reads: &mut self.reads,
                 next: None,
+                counts: self.watched.counts(),
             }),
             ..Spread::default()
         }
@@ -2387,6 +2388,7 @@ impl<'a> Held<'_, 'a> {
             cards,
             streaming,
             read_heats,
+            watched,
             ..
         } = &mut *self.state;
         let here = |streaming: &&mut Streaming| streaming.card == self.here;
@@ -2410,8 +2412,9 @@ impl<'a> Held<'_, 'a> {
         };
         ahead.rest(gpu, memory)?;
         ahead.tell(&mut cards[self.here].link)?;
-        let bytes = ahead.bytes();
-        self.ahead.push((row, ahead.copies(gpu, memory), bytes));
+        let (bytes, copies) = (ahead.bytes(), ahead.copies(gpu, memory));
+        watched.count_ahead(self.here, row, &moe.routed, &copies);
+        self.ahead.push((row, copies, bytes));
         Ok(())
     }
 
@@ -2476,6 +2479,7 @@ impl<'a> Held<'_, 'a> {
             reads,
             layers,
             disk,
+            watched,
             ..
         } = &mut *self.state;
         let heats = &*heats;
@@ -2491,6 +2495,7 @@ impl<'a> Held<'_, 'a> {
             .unzip();
         let card = &cards[self.here];
         let copies = tokens > 1 && !self.settled && card.gpu.tracks();
+        let mut over = Vec::new();
         let spread = Spread {
             cards,
             here: self.here,
@@ -2498,6 +2503,7 @@ impl<'a> Held<'_, 'a> {
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
             routed,
             costs: copies.then(|| Costs::of(&card.link, host)),
+            watched: watched.counting().then_some(&mut over),
             disk: disk.as_mut().map(|disk| Fetch {
                 disk,
                 layers,
@@ -2506,6 +2512,7 @@ impl<'a> Held<'_, 'a> {
                 worth,
                 reads,
                 next: next.as_ref().map(|next| next.row),
+                counts: watched.counts(),
             }),
         };
         let own = ahead.as_ref().map(|&(.., own)| own);
@@ -2545,14 +2552,21 @@ impl<'a> Held<'_, 'a> {
             prices.push(bytes, took);
         }
         self.ran(row, None, &picked, timed.host);
+        self.summed()?;
+        #[cfg(feature = "glados-program")]
+        self.tell_picked(row, &picked);
+        (self.state.watched).count_copies(self.here, row, &moe.routed, over);
+        self.picked = Some((row, tokens, picked));
+        Ok(out)
+    }
+
+    /// Notes in a timed read's layer that the outputs of its experts are summed.
+    fn summed(&mut self) -> Result<(), GpuError> {
         if let Some(layer) = self.long.take() {
             let reached = self.state.cards[self.here].gpu.reached()?;
             self.long = Some(layer.summed(reached));
         }
-        #[cfg(feature = "glados-program")]
-        self.tell_picked(row, &picked);
-        self.picked = Some((row, tokens, picked));
-        Ok(out)
+        Ok(())
     }
 
     /// Tells the step's program which place ran each of the experts `picked` in the layer of row `row`.
@@ -2562,8 +2576,8 @@ impl<'a> Held<'_, 'a> {
         program::picked(row, picked.iter().map(|picked| picked.expert), runs);
     }
 
-    /// Notes what ran the experts of the layer of row `row`, where that is to be timed: the host as `host`
-    /// says, and each card the `picked` ones it holds, the pass's `here` bytes where told.
+    /// Notes what ran the experts of the layer of row `row`, for a page that watches and where that is to be
+    /// timed: the host as `host` says, and each card the `picked` ones it holds, the pass's `here` bytes where told.
     fn ran(
         &mut self,
         row: usize,
@@ -2576,10 +2590,10 @@ impl<'a> Held<'_, 'a> {
         {
             step.on_host.0 += bytes.0;
         }
-        let its = |turn: &&mut Turn| turn.times(Part::Layer(row));
-        let Some(turn) = self.turn.as_mut().filter(its) else {
+        let timed = (self.turn.as_ref()).is_some_and(|turn| turn.times(Part::Layer(row)));
+        if !timed && !self.state.watched.counting() {
             return;
-        };
+        }
         let state = &*self.state;
         let over = gone_over::by_card(
             picked,
@@ -2589,9 +2603,17 @@ impl<'a> Held<'_, 'a> {
             |c, id| state.cards[c].runs((row, id)),
             |id| state.needs((row, id)),
         );
+        self.state.watched.count_ran(&over, host);
+        let Some(turn) = self.turn.as_mut().filter(|_| timed) else {
+            return;
+        };
         let ran = Ran {
             host: host.map_or(Duration::ZERO, |(_, took)| took),
-            cards: over.into_iter().enumerate().filter(|(_, bytes)| bytes.0 > 0).collect(),
+            cards: over
+                .into_iter()
+                .enumerate()
+                .filter(|(_, bytes)| bytes.0 > 0)
+                .collect(),
         };
         turn.ran(row, ran);
     }
@@ -2611,6 +2633,7 @@ impl<'a> Held<'_, 'a> {
         if let Some(card) = self.state.cards.get(self.here) {
             program::queued(card.gpu);
         }
+        self.count_entered(row);
         (self.state).by_plan(|planned, state| {
             if way == Way::Beside {
                 planned.again(state, row)
@@ -2756,7 +2779,7 @@ impl<'a> Held<'_, 'a> {
             } else {
                 self.state.by_plan(ByPlan::end)?;
             }
-            self.state.tell_watch(step);
+            self.tell_watch(step);
             return self.report();
         }
         let retries = mem::take(&mut self.state.retries);
@@ -2780,7 +2803,7 @@ impl<'a> Held<'_, 'a> {
         if let Some((disk, card)) = disk.as_mut().zip(card) {
             disk.queued = Some(Copied::queued(card.gpu)?);
         }
-        self.state.tell_watch(step);
+        self.tell_watch(step);
         self.report()
     }
 

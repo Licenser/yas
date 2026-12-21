@@ -9,8 +9,8 @@ use crate::machine::{Adds, Alike, Capacity, Device, Drafter, Lane, Machine, Pool
 use crate::model::{LayerType, Model, ModelError, Own};
 use crate::scene::Names;
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates,
-    Seconds, Slots, StepTokens,
+    Bytes, Chance, DeviceId, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate,
+    Rates, Seconds, Slots, StepTokens,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
@@ -91,6 +91,39 @@ pub fn pool_of(card: usize) -> PoolId {
 /// Which place among the cards has `pool`, if one does.
 pub fn card_of(pool: PoolId) -> Option<usize> {
     usize::from(pool.0).checked_sub(usize::from(HOST.0) + 1)
+}
+
+/// The lane of the reads from disk; each card's copies to it and back come after it.
+pub const READ: LaneId = LaneId(0);
+
+/// The lane of the copies to the card of place `card`.
+///
+/// # Panics
+///
+/// When a machine cannot have so many.
+pub fn up_of(card: usize) -> LaneId {
+    LaneId(u16::try_from(1 + 2 * card).expect("a lane for the card"))
+}
+
+/// The lane of the copies back from the card of place `card`.
+///
+/// # Panics
+///
+/// When a machine cannot have so many.
+pub fn down_of(card: usize) -> LaneId {
+    LaneId(u16::try_from(2 + 2 * card).expect("a lane for the card"))
+}
+
+/// The host's device; each card's comes after it.
+pub const CPU: DeviceId = DeviceId(0);
+
+/// The device of the card of place `card`.
+///
+/// # Panics
+///
+/// When a machine cannot have so many.
+pub fn device_of(card: usize) -> DeviceId {
+    DeviceId(u16::try_from(1 + card).expect("a device for the card"))
 }
 
 /// A setup, and what to know of the values it is of.
@@ -430,7 +463,7 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         let n = card.ordinal;
         let its = pool_of(place);
         pools.push(pool(&format!("card{n}"), &card.places));
-        let up = LaneId(lanes.len() as u16);
+        let up = up_of(place);
         let ways = [
             ("up", "to", host, its, &card.from_host, None),
             ("down", "from", its, host, &card.to_host, Some(up)),

@@ -1,4 +1,4 @@
-use super::Watched;
+use super::{Span, Watched};
 use crate::stats::glados::Watch;
 use serde_json::Value;
 use std::sync::Arc;
@@ -71,4 +71,29 @@ fn watched_passes_tell_their_time_and_counts_and_steps_count_once() {
     );
     let ram = &scene["components"][usize::from(HOST.0)]["what"];
     assert!(ram["drops"].as_f64().is_some_and(|per| per > 0.0), "{ram}");
+}
+
+/// Polls between answers count from where the last pass a page watched ended, each from where the one before
+/// it ended while moves are on their way; once none is, the next counts from its own start. Unwatched, they
+/// count nothing.
+#[test]
+fn polls_between_answers_go_on_from_the_last_end_while_moves_are_on_their_way() {
+    let (mut watched, watch) = watched();
+    watched.between();
+    assert!(watched.counts().is_none());
+    watch.asked(Instant::now(), EVERY);
+    watched.begin();
+    watched.end(true, || None);
+    for moving in [true, false] {
+        let Span::Ended(ended) = watched.span else {
+            panic!("a watched pass or poll ends: {:?}", watched.span);
+        };
+        watched.between();
+        assert_eq!(watched.span, Span::Since(ended));
+        watched.end(false, || None);
+        watched.polled(moving);
+    }
+    assert_eq!(watched.span, Span::Quiet);
+    watched.between();
+    assert!(watched.counts().is_some());
 }

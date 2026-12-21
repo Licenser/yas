@@ -17,15 +17,17 @@ use crate::rows::RowKernels;
 use crate::stats::glados::Watch;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use serde_json::Value;
 use std::iter;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use yas_plan::heat::Heats;
-use yas_plan::live::{Told, pool_of, setup_of};
+use yas_plan::live::{CPU, READ, Told, device_of, pool_of, setup_of, up_of};
 use yas_plan::planner::Hottest;
-use yas_plan::units::Chance;
+use yas_plan::scene::Names;
 use yas_plan::units::StepTokens;
+use yas_plan::units::{Chance, DeviceId, LaneId};
 
 /// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
 const ROUNDING: f64 = 0.05;
@@ -506,6 +508,67 @@ fn a_watched_plan_shows_its_machine_steps_and_places() {
             "{card}"
         );
     }
+}
+
+/// While a page watches, steps by their picks show what each device ran and the moves their picks had made: the
+/// reads from disk of the experts that lie there alone, and the copies to the card; a longer pass shows the
+/// copies it makes for its own layers.
+#[test]
+fn watched_steps_by_their_picks_show_the_devices_work_and_their_moves() {
+    let mut rng = StdRng::seed_from_u64(73);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        let watch = Arc::new(Watch::default());
+        let machine = yas_plan::example::one_card();
+        let names = Names::of(&machine);
+        watch.machine(Arc::new(machine), names);
+        places.watch(Arc::clone(&watch));
+        let start = Instant::now();
+        let every = Duration::from_secs(1);
+        watch.asked(start, every);
+        let steps = 20;
+        for _ in 0..steps {
+            step(&places, &layers, &tokens(1, &mut rng));
+        }
+        let shown = serde_json::to_value(watch.asked(start + every, every)).unwrap();
+        let scene = &shown["scene"];
+        assert_eq!(scene["steps"], steps);
+        let components = scene["components"].as_array().unwrap();
+        let device = |device: DeviceId| {
+            let its = |part: &&Value| part["what"]["device"] == device.0;
+            components.iter().find(its).expect("a device")
+        };
+        for id in [CPU, device_of(0)] {
+            let device = device(id);
+            let busy = device["saturation"].as_f64();
+            assert!(busy.is_some_and(|busy| busy > 0.0), "{device}");
+        }
+        for lane in [READ, up_of(0)] {
+            let way = way_of(scene, lane);
+            assert!(shows_picks(way), "{way}");
+        }
+        // A trial makes none of the old rules' copies, so those of a longer pass are for its own layers.
+        places.on_trial(|| step(&places, &layers, &tokens(64, &mut rng)));
+        let shown = serde_json::to_value(watch.asked(start + 2 * every, every)).unwrap();
+        let way = way_of(&shown["scene"], up_of(0));
+        assert!(shows_picks(way), "{way}");
+    }
+}
+
+/// The way of `scene` over `lane`.
+fn way_of(scene: &Value, lane: LaneId) -> &Value {
+    let links = scene["links"].as_array().expect("links");
+    let mut ways =
+        (links.iter()).flat_map(|link| link["what"]["ways"].as_array().into_iter().flatten());
+    ways.find(|way| way["lane"] == lane.0)
+        .expect("a way over the lane")
+}
+
+/// Whether `way` shows moves that picks had made.
+fn shows_picks(way: &Value) -> bool {
+    let bytes = way["picks"]["bytes"].as_f64();
+    let recent = way["recent"].as_array();
+    bytes.is_some_and(|bytes| bytes > 0.0) && recent.is_some_and(|recent| !recent.is_empty())
 }
 
 /// A step's end hands the planner's next moves over once the last are done, and asks at once for the ones after

@@ -3,6 +3,7 @@
 
 use super::Layer;
 use super::pool::{Pool, Taken};
+use super::watched::shown;
 use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{AtOnce, PerToken, Rate, Worth};
 use crate::experts::heat::{Heat, Heats};
@@ -27,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, ptr};
+use yas_plan::flow::{By, Flows};
+use yas_plan::live::READ;
 
 /// The most bytes a read takes, so that the crew shares an expert's.
 pub(super) const PIECE: usize = 1 << 20;
@@ -280,6 +283,8 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
     pub(super) reads: &'p mut AtOnce,
     /// The row of the next layer of a long pass, which picks nearly all of its experts.
     pub(super) next: Option<usize>,
+    /// Where the pass counts what it comes to, while a page watches.
+    pub(super) counts: Option<&'p mut Flows>,
 }
 
 impl<'a> Fetch<'_, 'a> {
@@ -340,7 +345,10 @@ impl<'a> Fetch<'_, 'a> {
         let needs = coming.iter().map(|one| self.layer(row).needs(one.id).0);
         let (bytes, reads) = (Bytes(needs.sum()), Instant::now());
         let mut read = match homes {
-            Some(()) => self.read(row, &coming),
+            Some(()) => {
+                self.count_reads(coming.iter().map(|one| (row, one.id)));
+                self.read(row, &coming)
+            }
             None => Err(io::Error::other("memory has no place for an expert")),
         };
         if read.is_ok() && started.is_empty() {
@@ -351,6 +359,9 @@ impl<'a> Fetch<'_, 'a> {
         }
         for (of, reading, picked) in started {
             let done = reading.read.recv().expect("a thread that reads");
+            if done.is_ok() {
+                self.count_reads([(of, reading.expert.id)]);
+            }
             self.land(of, reading.expert, done.is_ok());
             if picked {
                 read = read.and(done.map(drop));
@@ -407,6 +418,7 @@ impl<'a> Fetch<'_, 'a> {
         }
         self.disk.waited += 1;
         let read = if coming.len() == missing.len() {
+            self.count_reads(missing.iter().map(|&id| (row, id)));
             self.read(row, &coming)
         } else {
             Err(io::Error::other("memory has no place for an expert"))
@@ -437,6 +449,17 @@ impl<'a> Fetch<'_, 'a> {
 
     fn layer(&self, row: usize) -> &Layer<'a> {
         self.layers[row].as_ref().expect("a layer that joined")
+    }
+
+    /// Counts the reads of the experts of `read` for the passes' picks.
+    fn count_reads(&mut self, read: impl IntoIterator<Item = Owner>) {
+        let Some(counts) = self.counts.as_deref_mut() else {
+            return;
+        };
+        for (row, id) in read {
+            let layer = self.layers[row].as_ref().expect("a layer that joined");
+            counts.arrived(shown((row, id), READ, By::Picks, layer.needs(id)));
+        }
     }
 
     /// Whether `expert` lies on disk alone.

@@ -1,4 +1,7 @@
-use super::{HOST, LiveError, Setup, Told, Took, machine_of, names, pool_of, setup};
+use super::{
+    CPU, DISK, HOST, LiveError, READ, Setup, Told, Took, device_of, down_of, machine_of, names,
+    pool_of, setup, up_of,
+};
 use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
@@ -415,4 +418,29 @@ fn names_tell_the_gpu_of_each_card() {
     let pcie = ["PCIe · GPU 3", "PCIe · GPU 1"];
     let want = ["Read", pcie[0], pcie[0], pcie[1], pcie[1]];
     assert_eq!(names.lanes, want);
+}
+
+/// The engine counts a card's moves and runs by its place alone: the lanes and the device it names are that
+/// card's, and the read and the host's device are the disk's way into memory and the host.
+#[test]
+fn each_place_names_the_lanes_and_device_of_its_card() {
+    let mut stats = stats();
+    let card = stats["lanes"]["cards"][0].clone();
+    stats["lanes"]["cards"] = json!([card.clone(), card]);
+    let told: Told = serde_json::from_value(stats["lanes"].clone()).unwrap();
+    let sampling = Took {
+        milliseconds: 0.05,
+        age_seconds: 4.0,
+    };
+    let machine = machine_of(&told, Some(sampling)).unwrap();
+    let read = machine.lane(READ);
+    assert_eq!((read.from, read.to), (DISK, HOST));
+    assert_eq!(machine.device(CPU).pool, HOST);
+    for place in 0..2 {
+        let (up, down) = (machine.lane(up_of(place)), machine.lane(down_of(place)));
+        assert_eq!((up.from, up.to), (HOST, pool_of(place)));
+        assert_eq!((down.from, down.to), (pool_of(place), HOST));
+        assert_eq!(down.over, Some(up_of(place)));
+        assert_eq!(machine.device(device_of(place)).pool, pool_of(place));
+    }
 }

@@ -1,23 +1,40 @@
-//! What the passes through the layers come to while a page watches GLADOS's work, told to its watch at
-//! each pass's end.
+//! What the passes through the layers and the polls between answers come to while a page watches GLADOS's
+//! work, told to its watch as each ends.
 
 #[cfg(test)]
 mod tests;
 
-use super::{Places, State};
+use super::{Held, Places, State};
+use crate::experts::costs::told::sized;
+use crate::experts::routed::Routed;
+use crate::experts::{Copies, ExpertId, Owner};
+use crate::gpu::{Bytes, GpuError};
 use crate::stats::glados::Watch;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fmt, mem};
-use yas_plan::flow::{Flows, Now};
-use yas_plan::units::{MoveCount, Seconds};
+use yas_plan::flow::{By, Flows, Now, Shown};
+use yas_plan::live::{CPU, device_of, up_of};
+use yas_plan::plan::Item;
+use yas_plan::units::{self, DeviceId, LaneId, MoveCount, Seconds};
+
+/// Where the watch's time stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Span {
+    /// Counts nothing: the pass under way began unwatched, or the polls between answers ended.
+    #[default]
+    Quiet,
+    /// Counts what comes to pass since then, in a pass or in polls between answers.
+    Since(Instant),
+    /// A pass or poll a page watched ended then.
+    Ended(Instant),
+}
 
 /// The watch, and what the pass under way comes to where a page watched as it began.
 #[derive(Default)]
 pub(super) struct Watched {
     watch: Option<Arc<Watch>>,
-    /// When the pass under way began, where a page watched then.
-    began: Option<Instant>,
+    span: Span,
     /// What the pass under way waited for moves.
     waited: Duration,
     /// What the passes came to since the watch last took it.
@@ -27,7 +44,7 @@ pub(super) struct Watched {
 impl fmt::Debug for Watched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Watched")
-            .field("began", &self.began)
+            .field("span", &self.span)
             .field("flows", &self.flows)
             .finish_non_exhaustive()
     }
@@ -39,38 +56,131 @@ impl Watched {
         self.watch.clone()
     }
 
+    /// Whether a page watches now.
+    fn watched(&self) -> bool {
+        self.watch.as_deref().is_some_and(Watch::watched)
+    }
+
     /// Begins a pass, which counts what it comes to where a page watches.
     pub(super) fn begin(&mut self) {
-        let watched = self.watch.as_deref().is_some_and(Watch::watched);
-        self.began = watched.then(Instant::now);
+        self.span = if self.watched() {
+            Span::Since(Instant::now())
+        } else {
+            Span::Quiet
+        };
+    }
+
+    /// Begins a poll between answers, which counts what it comes to from where the last pass or poll a page
+    /// watched ended, where a page watches.
+    fn between(&mut self) {
+        self.span = match self.span {
+            _ if !self.watched() => Span::Quiet,
+            Span::Ended(at) => Span::Since(at),
+            Span::Quiet | Span::Since(_) => Span::Since(Instant::now()),
+        };
+    }
+
+    /// Ends the polls between answers once `moving` tells that no move is on its way: the next counts from its
+    /// own start.
+    fn polled(&mut self, moving: bool) {
+        if !moving {
+            self.span = Span::Quiet;
+        }
+    }
+
+    /// Whether the pass under way counts what it comes to.
+    pub(super) fn counting(&self) -> bool {
+        matches!(self.span, Span::Since(_))
     }
 
     /// Where the pass under way counts what it comes to, while a page watches.
     pub(super) fn counts(&mut self) -> Option<&mut Flows> {
-        self.began.is_some().then_some(&mut self.flows)
+        self.counting().then_some(&mut self.flows)
     }
 
     /// Counts that the pass under way waited `took` for moves.
     pub(super) fn waited(&mut self, took: Duration) {
-        if self.began.is_some() {
+        if self.counting() {
             self.waited += took;
+        }
+    }
+
+    /// Counts what the experts of a layer ran: each card's that went over `over`, by place, and the host's
+    /// that went over the bytes of `host` and took its time.
+    pub(super) fn count_ran(&mut self, over: &[Bytes], host: Option<(Bytes, Duration)>) {
+        let Some(counts) = self.counts() else {
+            return;
+        };
+        let cards = over.iter().enumerate().filter(|(_, bytes)| bytes.0 > 0);
+        for (card, &bytes) in cards {
+            counts.ran(device_of(card), sized(bytes), None);
+        }
+        if let Some((bytes, took)) = host {
+            counts.ran(CPU, sized(bytes), Some(Seconds(took.as_secs_f64())));
+        }
+    }
+
+    /// Counts the copies `copies` of the experts of `routed`, the layer of row `row`, ahead of it to card
+    /// `card`.
+    pub(super) fn count_ahead(
+        &mut self,
+        card: usize,
+        row: usize,
+        routed: &Routed,
+        copies: &Copies,
+    ) {
+        if self.counting() {
+            let ids = (0..routed.count()).map(ExpertId);
+            let ids = ids.filter(|&id| copies.get(id).is_some());
+            self.count_copies(card, row, routed, ids);
+        }
+    }
+
+    /// Counts the copies of the experts `ids` of `routed`, the layer of row `row`, to card `card` for the
+    /// passes' picks.
+    pub(super) fn count_copies(
+        &mut self,
+        card: usize,
+        row: usize,
+        routed: &Routed,
+        ids: impl IntoIterator<Item = ExpertId>,
+    ) {
+        let Some(counts) = self.counts() else {
+            return;
+        };
+        for id in ids {
+            counts.arrived(shown((row, id), up_of(card), By::Picks, routed.apart(id)));
         }
     }
 
     /// Ends the pass under way, a step where `step`, and tells the watch what it came to and where things
     /// stand as `now` says, where a page watched as it began.
     fn end(&mut self, step: bool, now: impl FnOnce() -> Option<Now>) {
-        let (Some(began), Some(watch)) = (self.began.take(), &self.watch) else {
+        let (Span::Since(began), Some(watch)) = (self.span, &self.watch) else {
             return;
         };
-        let time = Seconds(began.elapsed().as_secs_f64());
+        let at = Instant::now();
+        let time = Seconds(at.saturating_duration_since(began).as_secs_f64());
         let waited = Seconds(mem::take(&mut self.waited).as_secs_f64());
         if step {
             self.flows.stepped(time, waited);
         } else {
             self.flows.passed(time, waited);
         }
-        watch.publish(&mut self.flows, now, Instant::now());
+        watch.publish(&mut self.flows, now, at);
+        self.span = Span::Ended(at);
+    }
+}
+
+/// The move of `bytes` of `expert` over `lane` that `by` had made.
+pub(super) fn shown(expert: Owner, lane: LaneId, by: By, bytes: Bytes) -> Shown {
+    let (row, ExpertId(index)) = expert;
+    let (row, index) = (u32::try_from(row), u32::try_from(index));
+    Shown {
+        expert: units::ExpertId::new(row.expect("a row"), index.expect("an expert")),
+        lane,
+        by,
+        bytes: sized(bytes),
     }
 }
 
@@ -93,5 +203,63 @@ impl State<'_> {
         } = self;
         let reading = || MoveCount(disk.as_ref().map_or(0, |disk| disk.reading() as u64));
         watched.end(step, || Some(planned.as_ref()?.now(reading())));
+    }
+
+    /// Takes in what came of the plan's moves between answers, as [`State::moves_on_plan`]; where a page
+    /// watches, counts it as a pass that goes on from where the last ended for as long as moves are on their way.
+    pub(super) fn moves_between(&mut self) -> Result<bool, GpuError> {
+        self.watched.between();
+        let moving = self.moves_on_plan()?;
+        self.tell_watch(false);
+        self.watched.polled(moving);
+        Ok(moving)
+    }
+
+    /// Counts the copy of `expert` over `lane` that the picks had made.
+    pub(super) fn count_picked(&mut self, expert: Owner, lane: LaneId) {
+        if self.watched.counting() {
+            let bytes = self.needs(expert);
+            (self.watched.flows).arrived(shown(expert, lane, By::Picks, bytes));
+        }
+    }
+}
+
+impl Held<'_, '_> {
+    /// The device that runs the pass besides its experts: its card, or the host where it has none.
+    fn device(&self) -> DeviceId {
+        if self.here < self.state.cards.len() {
+            device_of(self.here)
+        } else {
+            CPU
+        }
+    }
+
+    /// Counts the run of the layer of row `row` besides its experts, where the pass goes on to one.
+    pub(super) fn count_entered(&mut self, row: Option<usize>) {
+        let Some(row) = row.filter(|_| self.state.watched.counting()) else {
+            return;
+        };
+        let device = self.device();
+        let state = &mut *self.state;
+        let layer = state.layers[..row].iter().flatten().count();
+        let layer = units::Layer(u32::try_from(layer).expect("layers fit in u32"));
+        state.watched.flows.computed(device, Item::Layer(layer));
+    }
+
+    /// Ends the pass, a step where `step`: counts its items besides the layers, where a page watches, and
+    /// tells the watch.
+    pub(super) fn tell_watch(&mut self, step: bool) {
+        if self.state.watched.counting() {
+            let (device, whole) = (self.device(), !self.state.looped_alone(&self.rows));
+            let flows = &mut self.state.watched.flows;
+            if whole {
+                flows.computed(device, Item::Begin);
+                flows.computed(device, Item::Head);
+            }
+            if step {
+                flows.computed(CPU, Item::Sampling);
+            }
+        }
+        self.state.tell_watch(step);
     }
 }

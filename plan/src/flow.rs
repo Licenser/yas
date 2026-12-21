@@ -21,7 +21,7 @@ use std::ops::AddAssign;
 pub enum By {
     /// A plan's move.
     Plan,
-    /// A pick: the read of an expert a step missed, or a prompt's copy or read for its layers' picks.
+    /// The picks: the read of an expert a pass missed, or a copy or read made for the passes' picks.
     Picks,
 }
 

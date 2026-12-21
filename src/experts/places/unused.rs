@@ -74,7 +74,7 @@ impl Unused {
         }
         let mut state = places.state();
         // The moves of a plan under way would take part of the links' time.
-        if state.moves_on_plan()? {
+        if state.moves_between()? {
             thread::yield_now();
             return Ok(true);
         }

@@ -202,9 +202,18 @@ pub(crate) struct Spread<'p, 'a> {
     costs: Option<Costs<'p>>,
     /// What brings those on disk into memory, where some lie there.
     disk: Option<Fetch<'p, 'a>>,
+    /// Takes the experts copied for the layer alone, where a page watches.
+    watched: Option<&'p mut Vec<ExpertId>>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
+    /// Shows a page that watches the experts `over`, copied for the layer alone.
+    fn show(&mut self, over: &[ExpertId]) {
+        if let Some(watched) = &mut self.watched {
+            watched.extend_from_slice(over);
+        }
+    }
+
     /// Has memory hold the picked experts of `groups` that no card runs.
     fn bring(&mut self, groups: &[&[Pick]]) -> Result<(), GpuError> {
         let ids = groups.iter().map(|group| group[0].0);
@@ -1146,6 +1155,7 @@ impl<'a> Moe<'a> {
             None => Some(OnHost::queued(kernels, x, self.width(), &elsewhere)?),
         };
         let bytes = over.iter().map(|&id| self.routed.apart(id).0).sum();
+        spread.show(&over);
         let queue = || {
             let layers = [(&*self.routed, over)];
             let coming = memory.map(|memory| copy_layers(gpu, &layers, memory));
