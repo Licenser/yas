@@ -169,6 +169,16 @@ impl Holdings {
         self.moved(entry) == self.of(entry.expert)
     }
 
+    /// These once the steps of `entries` are done.
+    pub(super) fn after(&self, entries: &[Entry]) -> Self {
+        let mut after = self.clone();
+        for entry in entries {
+            let moved = after.moved(entry);
+            after.held[entry.expert.flat(self.shape.experts)] = moved;
+        }
+        after
+    }
+
     /// The places of the expert of `entry` once its steps are done.
     fn moved(&self, entry: &Entry) -> Lies {
         let mut held = self.of(entry.expert);

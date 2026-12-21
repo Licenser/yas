@@ -2,12 +2,14 @@ use super::{
     Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Updating,
     Wait, undone,
 };
-use crate::example;
+use crate::example::{self, Skew};
+use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::{LayerType, Model};
 use crate::plan::{
     Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition, ranked,
 };
+use crate::planner::Hottest;
 use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount,
     PoolId, Rank, Rate, Rates, Seconds, Slot, Slots, Step,
@@ -1223,6 +1225,34 @@ fn a_plan_takes_over_at_once_between_cycles() {
     assert_eq!(swapped(&out), Some(Cycle(1)));
     let next = executor.swap(Transition::default(), turns(0), &mut Vec::new());
     assert_eq!(next, Err(ExecutorError::Swapping));
+}
+
+/// Whatever the planner moves, from the first layout on and towards other heats in turn, `ahead` names one
+/// place for each expert from the swap until the transition is let go, and the base then has them there.
+#[test]
+fn the_base_ends_where_ahead_said() {
+    for machine in example::machines() {
+        let model = example::model(Skew::Zipf { exponent: 1.0 }, 3);
+        let planner = Hottest::new(&machine, &model).unwrap();
+        let (transition, plan) = planner.first(&Heats::steady(&model));
+        let cold = Holdings::cold(&machine, &model);
+        let mut executor = Executor::new(machine.clone(), &model, transition, plan, cold).unwrap();
+        let mut swaps = 0;
+        for seed in 4..12 {
+            let ahead = executor.ahead();
+            while !executor.settled() {
+                cycle(&mut executor);
+                assert_eq!(executor.ahead(), ahead, "{} {seed}", machine.name);
+            }
+            assert_eq!(executor.base(), &ahead, "{} {seed}", machine.name);
+            let heats = Heats::steady(&example::model(Skew::Zipf { exponent: 1.0 }, seed));
+            if let Some((transition, plan)) = planner.next(executor.base(), &heats) {
+                swap(&mut executor, transition, plan);
+                swaps += 1;
+            }
+        }
+        assert!(swaps > 0, "{}", machine.name);
+    }
 }
 
 #[test]

@@ -1026,6 +1026,15 @@ impl Executor {
         &self.state.layout.base
     }
 
+    /// Where each expert lies before the first layer of every cycle once the transition that runs, or the one
+    /// that takes over next, is done: what the plan after that starts from.
+    pub fn ahead(&self) -> Holdings {
+        let next = self.next.as_ref().map(|(transition, _)| transition);
+        let transition = next.or(self.transition());
+        let base = self.base();
+        transition.map_or_else(|| base.clone(), |transition| base.after(&transition.moves))
+    }
+
     /// The bytes of the places in `pool` that hold an expert or have one copied into them.
     pub fn used(&self, pool: PoolId) -> Bytes {
         let bytes = |(places, taken): (Alike, PlaceCount)| places.bytes.0 * u64::from(taken.0);
