@@ -119,7 +119,12 @@ impl<'a> State<'a> {
             let range = &planned.range;
             !rows.is_empty() && range.start <= rows.start && rows.end <= range.end
         };
-        self.planned.as_deref().is_some_and(within) && rows.clone().all(|row| self.looped(row))
+        self.planned.as_deref().is_some_and(within) && self.looped_alone(rows)
+    }
+
+    /// Whether a pass through the layers of `rows` runs looped ones alone, as a pass that makes drafts does.
+    pub(super) fn looped_alone(&self, rows: &Range<usize>) -> bool {
+        !rows.is_empty() && rows.clone().all(|row| self.looped(row))
     }
 
     /// Whether the layer of row `row` is one that steps run once more as often as they ask.

@@ -30,7 +30,7 @@ pub struct Machine {
     pub layer_fixed: Vec<Seconds>,
     /// What the scores take after the last layer.
     pub head: Seconds,
-    /// What sampling the next token takes.
+    /// What follows the head until the next step begins: sampling, and drafts where they are made.
     pub sampling: Seconds,
 }
 

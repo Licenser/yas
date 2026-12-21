@@ -11,8 +11,8 @@ use crate::sampler::{Sampler, Settings};
 use crate::tokens::TokenId;
 use std::time::Instant;
 
-/// The most steps of a trial of each size: what they leave untimed, as layers that wait for the disk in each,
-/// the answers' steps time.
+/// The most steps of a trial of each size, all in one sequence: what they leave untimed, as layers that wait
+/// for the disk in each, the answers' steps time.
 const MOST: usize = 8;
 
 /// Times what the steps of `model` of every size up to [`STEP_TOKENS`] and the ways of its experts take, by a
@@ -29,16 +29,20 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
     }
     let context = model.context().0 as usize;
     let steps = places.on_trial(|| -> Result<usize, GpuError> {
-        let mut sampler = Sampler::new(Settings::default(), &[first]);
-        let (mut token, mut steps) = (first, 0);
+        let (mut sequence, mut sampler) = (
+            model.sequence(),
+            Sampler::new(Settings::default(), &[first]),
+        );
+        let (mut token, mut steps, mut fed) = (first, 0, 0);
         for tokens in 1..=STEP_TOKENS {
-            let mut sequence = model.sequence();
-            for _ in (1..=MOST).take_while(|step| step * tokens <= context) {
+            for _ in 0..MOST {
+                if fed + tokens > context {
+                    break;
+                }
                 let mut logits = model.forward(&vec![token; tokens], &mut sequence)?;
-                let gave = Instant::now();
+                places.logits_given(Some(Instant::now()));
                 token = sampler.sample(&mut logits);
-                places.sampled(gave.elapsed());
-                steps += 1;
+                (steps, fed) = (steps + 1, fed + tokens);
                 if places.steps_are_timed() {
                     break;
                 }

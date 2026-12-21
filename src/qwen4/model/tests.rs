@@ -19,7 +19,7 @@ use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
 use serde_json::{Value, json};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::Instant;
 use std::{iter, slice};
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
@@ -200,7 +200,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let timed = places.on_trial(|| {
                 tokens.chunks(1).any(|token| {
                     part.forward_each(token, &mut sequence).unwrap();
-                    places.sampled(Duration::from_micros(50));
+                    places.logits_given(Some(Instant::now()));
                     places.steps_are_timed()
                 })
             });
@@ -213,7 +213,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
                 let [by_plan, with_all] = &mut sequences;
                 let got = part.forward_each(token, by_plan).unwrap().remove(0);
                 let want = whole.forward_each(token, with_all).unwrap().remove(0);
-                places.sampled(Duration::from_micros(50));
+                places.logits_given(Some(Instant::now()));
                 planned += usize::from(places.by_plan());
                 let length = |values: &mut dyn Iterator<Item = f32>| {
                     values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()

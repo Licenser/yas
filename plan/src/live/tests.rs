@@ -224,7 +224,7 @@ fn what_is_not_measured_is_named() {
     unsampled["sampling"] = Value::Null;
     let made_of = made(&unsampled, &experts());
     assert!(
-        matches!(&made_of, Err(LiveError::Unmeasured(name)) if name == "what sampling a token takes"),
+        matches!(&made_of, Err(LiveError::Unmeasured(name)) if name == "what follows a step's head"),
         "{made_of:?}"
     );
     let mut unchanged = stats();

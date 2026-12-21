@@ -1098,9 +1098,7 @@ fn answer<'d, 'a>(
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
-        if let Some(gave) = gave {
-            model.places().sampled(gave.elapsed());
-        }
+        model.places().logits_given(gave);
         let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
             let held = conversation.read.len();
             let reads = Position::after(held)..Position::after(held + tokens.len());

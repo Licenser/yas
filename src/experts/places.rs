@@ -290,8 +290,9 @@ struct State<'a> {
     steps: Prices,
     /// What steps take besides their experts.
     besides: Besides,
-    /// What sampling a token takes, in seconds.
+    /// What a step takes from its logits to the next step's start, in seconds: sampling, and drafts where made.
     sampling: Rate,
+    after_head: AfterHead,
     /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
     worth: Worth,
     ram: Option<Bytes>,
@@ -316,6 +317,18 @@ struct State<'a> {
     unplanned: bool,
     /// The places that a plan has free.
     vacant: Vacant,
+}
+
+/// Where the time after a step's head has come to.
+#[derive(Clone, Copy, Debug, Default)]
+enum AfterHead {
+    /// A pass through once-run layers is under way, or the logits after it are of no step.
+    #[default]
+    Passing,
+    /// A step's last pass ended, and its logits are on their way.
+    Stepped,
+    /// The step's logits went to the sampler at this instant.
+    Since(Instant),
 }
 
 /// What moves experts between places in steps.
@@ -370,6 +383,7 @@ impl<'a> Places<'a> {
                 steps: Prices::default(),
                 besides: Besides::default(),
                 sampling: Rate::default(),
+                after_head: AfterHead::default(),
                 worth: Worth::default(),
                 ram: settings.ram,
                 reads: AtOnce::default(),
@@ -640,6 +654,10 @@ impl<'a> Places<'a> {
         let mut state = self.state();
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
+        let looped_alone = state.looped_alone(&rows);
+        if !looped_alone {
+            state.passes_once_run(few);
+        }
         let way = if state.beside_plan(&rows) {
             Way::Beside
         } else if state.moves_by_plan(tokens) {
@@ -653,7 +671,7 @@ impl<'a> Places<'a> {
         } else if way != Way::Beside {
             state.end_plan()?;
         }
-        let mut turn = (gpu.filter(|_| few))
+        let mut turn = (gpu.filter(|_| few && !looped_alone))
             .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
         if let Some((gpu, turn)) = &mut turn
             && turn.times(Part::Begin)
@@ -720,8 +738,8 @@ impl<'a> Places<'a> {
         }
     }
 
-    /// Whether the steps so far have timed all that they can: their parts, the sampling, and the runs of
-    /// experts by the host and by each card.
+    /// Whether the steps so far have timed all that they can: their parts, what follows their heads, and the
+    /// runs of experts by the host and by each card.
     #[must_use]
     pub fn steps_are_timed(&self) -> bool {
         let state = self.state();
@@ -737,9 +755,15 @@ impl<'a> Places<'a> {
         self.state().settled(0)
     }
 
-    /// Learns that sampling a token by its scores took `took`.
-    pub fn sampled(&self, took: Duration) {
-        self.state().sampling.push(took.as_secs_f64());
+    /// Notes when the sampler got the logits of the last pass, none at an answer's start: from the first after a
+    /// step to the next step's start is what follows the step's head.
+    pub fn logits_given(&self, at: Option<Instant>) {
+        let mut state = self.state();
+        state.after_head = match (state.after_head, at) {
+            (AfterHead::Stepped, Some(at)) => AfterHead::Since(at),
+            (after, Some(_)) => after,
+            (_, None) => AfterHead::Passing,
+        };
     }
 
     /// Has experts give at least `bytes` of the memory lent to them back, or all of it where that is
@@ -1293,6 +1317,15 @@ impl<'a> State<'a> {
     /// without drafts.
     fn moves_by_plan(&self, tokens: usize) -> bool {
         self.moves == Moves::Plans && tokens == 1 && !self.cards.is_empty()
+    }
+
+    /// Notes that a pass through once-run layers begins: of a step, it ends what followed the last step's head.
+    fn passes_once_run(&mut self, step: bool) {
+        if let AfterHead::Since(gave) = mem::take(&mut self.after_head)
+            && step
+        {
+            self.sampling.push(gave.elapsed().as_secs_f64());
+        }
     }
 
     /// Whether copies fill a memory, or are to.
@@ -2264,6 +2297,9 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn end(mut self) -> Result<(), GpuError> {
+        if self.tokens <= STEP_TOKENS && !self.state.looped_alone(&self.rows) {
+            self.state.after_head = AfterHead::Stepped;
+        }
         if self.under_way() == Some(Part::Head) {
             self.timed()?;
         }

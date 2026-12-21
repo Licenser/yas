@@ -371,7 +371,7 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         &format!("what {step} takes after its last layer"),
         of_step(&told.heads),
     )?;
-    let sampling = ages.time("what sampling a token takes", sampling)?;
+    let sampling = ages.time("what follows a step's head", sampling)?;
     Ok(Machine {
         name: "yas".to_owned(),
         pools,

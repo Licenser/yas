@@ -14,7 +14,8 @@ use rand::rngs::StdRng;
 use std::iter;
 use std::slice;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use yas_plan::live::Told;
 
 /// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
 const ROUNDING: f64 = 0.05;
@@ -78,7 +79,7 @@ fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
     let timed = places.on_trial(|| {
         (0..100).any(|_| {
             step(places, layers, &tokens(1, rng));
-            places.sampled(Duration::from_micros(60));
+            places.logits_given(Some(Instant::now()));
             places.steps_are_timed()
         })
     });
@@ -197,6 +198,60 @@ fn passes_through_a_looped_layer_alone_run_beside_the_plan() {
                 assert_eq!(steps(), Some(first + at), "{what}");
             }
         }
+    }
+}
+
+/// What a step takes after its head runs from its logits to the next step's start, through the logits of kept
+/// drafts and the passes that make drafts; an answer's first logits start it anew.
+#[test]
+fn the_time_after_a_head_runs_until_the_next_step_begins() {
+    let mut rng = StdRng::seed_from_u64(79);
+    let (gap, last) = (Duration::from_millis(40), LAYERS - 1);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid_with(&[gpu], 1);
+        let x = tokens(1, &mut rng);
+        for _ in 0..4 {
+            step(&places, &layers[..last], &x);
+            places.logits_given(Instant::now().checked_sub(gap));
+            // The logits of a kept draft, then a pass that makes the next drafts.
+            places.logits_given(Some(Instant::now()));
+            step_from(&places, last, &layers[last..], &x);
+        }
+        let took = places.state().sampled().unwrap();
+        assert!(took.milliseconds >= 40.0, "{took:?}");
+        let pushed = places.state().sampling.last();
+        places.logits_given(None);
+        step(&places, &layers[..last], &x);
+        assert_eq!(places.state().sampling.last(), pushed);
+    }
+}
+
+/// Passes that make drafts time no part of their own, so that steps of as many tokens keep times of their own.
+#[test]
+fn passes_that_make_drafts_time_nothing() {
+    let mut rng = StdRng::seed_from_u64(80);
+    let last = LAYERS - 1;
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid_with(&[gpu], 1);
+        places.on_trial(|| {
+            for _ in 0..6 {
+                step(&places, &layers[..last], &tokens(2, &mut rng));
+                step_from(&places, last, &layers[last..], &tokens(1, &mut rng));
+            }
+        });
+        let told = serde_json::to_value(places.lanes()).unwrap();
+        let told: Told = serde_json::from_value(told).unwrap();
+        assert!(!told.begins.is_empty() && !told.heads.is_empty());
+        let passes = told.begins.iter().chain(&told.heads);
+        assert!(passes.map(|time| time.tokens).all(|tokens| tokens == 2));
+        let layers = told.layers.iter().map(|time| (time.row, time.tokens));
+        assert!(
+            layers
+                .clone()
+                .all(|(row, tokens)| row < last && tokens == 2),
+            "{:?}",
+            layers.collect::<Vec<_>>()
+        );
     }
 }
 

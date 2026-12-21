@@ -333,7 +333,7 @@ impl State<'_> {
         }
     }
 
-    /// What sampling a token took of late.
+    /// What followed the heads of steps of late until the next began.
     pub(super) fn sampled(&self) -> Option<Took> {
         self.sampling.took().map(Into::into)
     }
