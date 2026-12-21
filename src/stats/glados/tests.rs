@@ -1,23 +1,11 @@
-use super::{Glados, Watch};
+use super::Watch;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use yas_plan::example::one_card;
-use yas_plan::flow::{By, Flows, Now, Shown};
-use yas_plan::scene::{Linked, Names};
+use yas_plan::flow::{By, Flows, Now, Recent, Shown};
 use yas_plan::units::{Bytes, ExpertId, LaneId, MoveCount, Seconds};
 
 const EVERY: Duration = Duration::from_secs(1);
-
-/// A watch that knows GLADOS's machine.
-fn watch() -> Watch {
-    let watch = Watch::default();
-    let machine = one_card();
-    let names = Names::of(&machine);
-    watch.machine(Arc::new(machine), names);
-    watch
-}
 
 /// Counts of `steps` steps of a millisecond each.
 fn stepped(steps: u64) -> Flows {
@@ -34,9 +22,9 @@ fn now() -> Now {
     }
 }
 
-/// The steps a cut shows.
-fn steps(glados: &Glados) -> u64 {
-    glados.scene.as_ref().unwrap().steps.0
+/// The steps in the cut a page that asks at `at` is shown.
+fn steps(watch: &Watch, at: Instant) -> u64 {
+    watch.cut(at, EVERY).flows.steps.0
 }
 
 fn later(at: Instant, ms: u64) -> Instant {
@@ -47,10 +35,10 @@ fn later(at: Instant, ms: u64) -> Instant {
 /// period before a second ask.
 #[test]
 fn an_ask_turns_the_watch_on_for_twice_the_gap_between_asks() {
-    let watch = watch();
+    let watch = Watch::default();
     let start = Instant::now();
     assert!(!watch.watched());
-    watch.asked(start, EVERY);
+    watch.cut(start, EVERY);
     assert!(watch.watched());
     watch.publish(&mut stepped(1), || Some(now()), later(start, 1_900));
     assert!(watch.watched());
@@ -58,60 +46,50 @@ fn an_ask_turns_the_watch_on_for_twice_the_gap_between_asks() {
     assert!(!watch.watched());
 
     let first = later(start, 3_000);
-    watch.asked(first, EVERY);
+    watch.cut(first, EVERY);
     let second = later(first, 1_900);
-    watch.asked(second, EVERY);
+    watch.cut(second, EVERY);
     watch.publish(&mut stepped(1), || Some(now()), later(second, 3_700));
     assert!(watch.watched());
     watch.publish(&mut stepped(1), || Some(now()), later(second, 3_900));
     assert!(!watch.watched());
 }
 
-/// What is published while no page watches never reaches a page, nor what a lapsed watch held.
+/// What is published while no page watches is in no cut, nor what a lapsed watch held.
 #[test]
 fn counts_no_page_watched_are_never_shown() {
-    let watch = watch();
+    let watch = Watch::default();
     let start = Instant::now();
     let mut flows = stepped(2);
     watch.publish(&mut flows, || Some(now()), start);
     assert_eq!(flows, Flows::default());
     assert!(!watch.watched());
-    assert_eq!(steps(&watch.asked(later(start, 10), EVERY)), 0);
+    assert_eq!(steps(&watch, later(start, 10)), 0);
 
     watch.publish(&mut stepped(3), || Some(now()), later(start, 500));
-    assert_eq!(steps(&watch.asked(later(start, 10_000), EVERY)), 0);
+    assert_eq!(steps(&watch, later(start, 10_000)), 0);
 }
 
 /// Asks within half a gap of a cut share it; a later ask cuts what came since.
 #[test]
 fn asks_within_half_a_gap_share_a_cut() {
-    let watch = watch();
+    let watch = Watch::default();
     let start = Instant::now();
-    watch.asked(start, EVERY);
+    watch.cut(start, EVERY);
     watch.publish(&mut stepped(2), || Some(now()), later(start, 100));
-    let cut = watch.asked(later(start, 1_000), EVERY);
-    assert_eq!(steps(&cut), 2);
+    let cut = watch.cut(later(start, 1_000), EVERY);
+    assert_eq!(cut.flows.steps.0, 2);
     watch.publish(&mut stepped(1), || Some(now()), later(start, 1_100));
-    assert_eq!(watch.asked(later(start, 1_300), EVERY), cut);
-    assert_eq!(steps(&watch.asked(later(start, 2_000), EVERY)), 1);
+    assert_eq!(watch.cut(later(start, 1_300), EVERY), cut);
+    assert_eq!(steps(&watch, later(start, 2_000)), 1);
 }
 
-/// The moves over each lane that a cut shows.
-fn shown(glados: &Glados) -> Vec<Vec<Shown>> {
-    let links = &glados.scene.as_ref().unwrap().links;
-    let ways = links.iter().flat_map(|link| match &link.what {
-        Linked::Queue { ways, .. } => ways.as_slice(),
-        Linked::Runs => &[],
-    });
-    ways.map(|way| way.recent.clone()).collect()
-}
-
-/// A cut shows the moves made since the cut before, and none over a lane that made none since.
+/// A cut holds the latest moves made since the cut before, and none over a lane that made none since.
 #[test]
-fn a_cut_shows_only_the_moves_within_it() {
-    let watch = watch();
+fn a_cut_holds_only_the_moves_within_it() {
+    let watch = Watch::default();
     let start = Instant::now();
-    watch.asked(start, EVERY);
+    watch.cut(start, EVERY);
     let mut moved = stepped(1);
     let read = Shown {
         expert: ExpertId::new(0, 3),
@@ -121,35 +99,27 @@ fn a_cut_shows_only_the_moves_within_it() {
     };
     moved.arrived(read);
     watch.publish(&mut moved, || Some(now()), later(start, 100));
-    let ways = shown(&watch.asked(later(start, 1_000), EVERY));
-    assert!(ways.iter().flatten().eq([&read]), "{ways:?}");
+    let mut latest = Recent::default();
+    latest.push(read);
+    assert_eq!(watch.cut(later(start, 1_000), EVERY).flows.recent, latest);
 
     watch.publish(&mut stepped(1), || Some(now()), later(start, 1_100));
-    let ways = shown(&watch.asked(later(start, 2_000), EVERY));
-    assert!(ways.iter().all(Vec::is_empty), "{ways:?}");
-}
-
-/// A watch that knows no machine yet shows no scene, though it records.
-#[test]
-fn without_a_machine_there_is_no_scene() {
-    let watch = Watch::default();
-    let glados = watch.asked(Instant::now(), EVERY);
-    assert_eq!(glados.scene, None);
-    assert!(watch.watched());
+    let cut = watch.cut(later(start, 2_000), EVERY);
+    assert_eq!(cut.flows.recent, Recent::default());
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// However publishes, asks and publishes that find the watch held come, each cut shows what was
+    /// However publishes, asks and publishes that find the watch held come, each cut holds what was
     /// published since the cut before, and the cuts add up to all that was counted.
     #[test]
     fn cuts_take_what_was_published_since_and_add_up(
         events in vec((0_u64..4, any::<bool>(), any::<bool>()), 1..40),
     ) {
-        let watch = watch();
+        let watch = Watch::default();
         let mut asked = Instant::now();
-        watch.asked(asked, EVERY);
+        watch.cut(asked, EVERY);
         let (mut flows, mut since, mut published, mut shown) = (Flows::default(), 0, 0, 0);
         for (after, &(more, held, ask)) in (1_u64..).zip(&events) {
             flows += &stepped(more);
@@ -169,14 +139,14 @@ proptest! {
             }
             if ask {
                 asked += EVERY;
-                let cut = steps(&watch.asked(asked, EVERY));
+                let cut = steps(&watch, asked);
                 prop_assert_eq!(cut, since);
                 shown += cut;
                 since = 0;
             }
         }
         watch.publish(&mut flows, || Some(now()), later(asked, 100));
-        let last = steps(&watch.asked(asked + EVERY, EVERY));
+        let last = steps(&watch, asked + EVERY);
         prop_assert_eq!(shown + last, published);
     }
 }

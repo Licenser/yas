@@ -36,15 +36,28 @@ impl Asked {
     }
 }
 
+/// What moved and ran between two cuts, and where things stood at the second.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cut {
+    at: Instant,
+    pub(crate) flows: Flows,
+    pub(crate) now: Option<Now>,
+    /// What a page is shown of it, drawn at its first ask.
+    shown: Option<Glados>,
+}
+
+/// GLADOS's machine, and what the view calls its parts.
+type Known = (Arc<Machine>, Names);
+
 #[derive(Default)]
 struct Shared {
     asked: Option<Asked>,
-    machine: Option<(Arc<Machine>, Names)>,
+    machine: Option<Known>,
     /// What moved and ran since the last cut.
     total: Flows,
     now: Option<Now>,
-    /// The last cut, and when it was made.
-    cut: Option<(Instant, Glados)>,
+    /// The last cut.
+    cut: Option<Cut>,
 }
 
 impl Shared {
@@ -107,9 +120,15 @@ impl Watch {
         }
     }
 
-    /// What a page that asks at `at`, and again every `every`, is shown: the last cut if made within
-    /// half a gap, else a cut of all added since. The engine records from now on.
-    pub fn asked(&self, at: Instant, every: Duration) -> Glados {
+    /// Has the cut ready that a page asking at `at`, and again every `every`, is shown: the last if made
+    /// within half a gap, else one of all added since; gives what `with` makes of it and of GLADOS's machine.
+    /// The engine records from now on.
+    fn ready<T>(
+        &self,
+        at: Instant,
+        every: Duration,
+        with: impl FnOnce(&mut Cut, Option<&Known>) -> T,
+    ) -> T {
         let mut shared = self.shared();
         let before = shared.asked.filter(|asked| !asked.lapsed(at));
         if before.is_none() {
@@ -119,22 +138,44 @@ impl Watch {
         let gap = since.map_or(every, |since| since.max(every));
         shared.asked = Some(Asked { at, gap });
         self.watched.store(true, Ordering::Relaxed);
-        if let Some((cut, glados)) = &shared.cut
-            && at.saturating_duration_since(*cut) < gap / 2
-        {
-            return glados.clone();
-        }
-        let flows = mem::take(&mut shared.total);
-        let quiet = Now {
-            taken: Vec::new(),
-            running: Vec::new(),
-            reading: MoveCount(0),
-        };
-        let now = shared.now.as_ref().unwrap_or(&quiet);
-        let shown =
-            (shared.machine.as_ref()).map(|(machine, names)| scene(machine, names, &flows, now));
-        let glados = Glados { scene: shown };
-        shared.cut = Some((at, glados.clone()));
-        glados
+        let Shared {
+            machine,
+            total,
+            now,
+            cut,
+            ..
+        } = &mut *shared;
+        cut.take_if(|cut| at.saturating_duration_since(cut.at) >= gap / 2);
+        let cut = cut.get_or_insert_with(|| Cut {
+            at,
+            flows: mem::take(total),
+            now: now.clone(),
+            shown: None,
+        });
+        with(cut, machine.as_ref())
+    }
+
+    /// The cut a page asking at `at`, and again every `every`, is shown, as [`Watch::ready`] has it.
+    #[cfg(test)]
+    pub(crate) fn cut(&self, at: Instant, every: Duration) -> Cut {
+        self.ready(at, every, |cut, _| cut.clone())
+    }
+
+    /// What a page that asks at `at`, and again every `every`, is shown: the scene of the cut that
+    /// [`Watch::ready`] has, drawn once for every page that shares it.
+    pub fn asked(&self, at: Instant, every: Duration) -> Glados {
+        self.ready(at, every, |cut, machine| {
+            let draw = || {
+                let quiet = Now {
+                    taken: Vec::new(),
+                    running: Vec::new(),
+                    reading: MoveCount(0),
+                };
+                let now = cut.now.as_ref().unwrap_or(&quiet);
+                let drawn = machine.map(|(machine, names)| scene(machine, names, &cut.flows, now));
+                Glados { scene: drawn }
+            };
+            cut.shown.get_or_insert_with(draw).clone()
+        })
     }
 }

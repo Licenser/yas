@@ -17,20 +17,23 @@ use crate::rows::RowKernels;
 use crate::stats::glados::Watch;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use serde_json::Value;
 use std::iter;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use yas_plan::flow::{By, Doublings, Flows};
 use yas_plan::heat::Heats;
 use yas_plan::live::{CPU, READ, Told, device_of, pool_of, setup_of, up_of};
+use yas_plan::plan::Item;
 use yas_plan::planner::Hottest;
-use yas_plan::scene::Names;
 use yas_plan::units::StepTokens;
-use yas_plan::units::{Chance, DeviceId, LaneId};
+use yas_plan::units::{Chance, DeviceId, LaneId, Layer, RunCount};
 
 /// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
 const ROUNDING: f64 = 0.05;
+
+/// The period of a page that asks once an hour, whose watch stays on through slow steps.
+const HOURLY: Duration = Duration::from_secs(3600);
 
 /// Layers whose experts lie in `cards`, in memory and on disk, every other of larger experts, and the same
 /// layers with every expert on the first card.
@@ -480,10 +483,10 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
     }
 }
 
-/// While a page watches, steps by a plan show it GLADOS's machine, each step, and the places the plan holds on the
-/// card.
+/// While a page watches, steps by a plan tell the watch GLADOS's machine, each step, and the places the plan holds
+/// on the card.
 #[test]
-fn a_watched_plan_shows_its_machine_steps_and_places() {
+fn a_watched_plan_tells_its_machine_steps_and_places() {
     let mut rng = StdRng::seed_from_u64(72);
     for [gpu, _] in one_card() {
         let [(places, layers), _] = laid(&[gpu]);
@@ -491,84 +494,63 @@ fn a_watched_plan_shows_its_machine_steps_and_places() {
         places.watch(Arc::clone(&watch));
         plan(&places, &layers, &mut rng);
         let start = Instant::now();
-        let every = Duration::from_secs(1);
-        watch.asked(start, every);
+        watch.cut(start, HOURLY);
         let mut steps = 0;
         while steps == 0 || !watch.knows_machine() {
             assert!(steps < 2000, "the planner shows its machine");
             step(&places, &layers, &tokens(1, &mut rng));
             steps += 1;
         }
-        let shown = serde_json::to_value(watch.asked(start + every, every)).unwrap();
-        let scene = &shown["scene"];
-        assert_eq!(scene["steps"], steps);
-        let card = &scene["components"][usize::from(pool_of(0).0)]["what"];
-        assert!(
-            card["taken"].as_u64().is_some_and(|taken| taken > 0),
-            "{card}"
-        );
+        let cut = watch.cut(start + HOURLY, HOURLY);
+        assert_eq!(cut.flows.steps.0, steps);
+        let now = cut.now.expect("where the plan stands");
+        let card = &now.taken[usize::from(pool_of(0).0)];
+        assert!(card.iter().any(|&(_, taken)| taken.0 > 0), "{card:?}");
     }
 }
 
-/// While a page watches, steps by their picks show what each device ran and the moves their picks had made: the
-/// reads from disk of the experts that lie there alone, and the copies to the card; a longer pass shows the
+/// While a page watches, steps by their picks record what each device ran and the moves their picks had made:
+/// the reads from disk of the experts that lie there alone, and the copies to the card; a longer pass records the
 /// copies it makes for its own layers.
 #[test]
-fn watched_steps_by_their_picks_show_the_devices_work_and_their_moves() {
+fn watched_steps_by_their_picks_record_the_devices_work_and_their_moves() {
     let mut rng = StdRng::seed_from_u64(73);
     for [gpu, _] in one_card() {
         let [(places, layers), _] = laid(&[gpu]);
         let watch = Arc::new(Watch::default());
-        let machine = yas_plan::example::one_card();
-        let names = Names::of(&machine);
-        watch.machine(Arc::new(machine), names);
         places.watch(Arc::clone(&watch));
         let start = Instant::now();
-        let every = Duration::from_secs(1);
-        watch.asked(start, every);
+        watch.cut(start, HOURLY);
         let steps = 20;
         for _ in 0..steps {
             step(&places, &layers, &tokens(1, &mut rng));
         }
-        let shown = serde_json::to_value(watch.asked(start + every, every)).unwrap();
-        let scene = &shown["scene"];
-        assert_eq!(scene["steps"], steps);
-        let components = scene["components"].as_array().unwrap();
-        let device = |device: DeviceId| {
-            let its = |part: &&Value| part["what"]["device"] == device.0;
-            components.iter().find(its).expect("a device")
-        };
-        for id in [CPU, device_of(0)] {
-            let device = device(id);
-            let busy = device["saturation"].as_f64();
-            assert!(busy.is_some_and(|busy| busy > 0.0), "{device}");
+        let flows = watch.cut(start + HOURLY, HOURLY).flows;
+        assert_eq!(flows.steps.0, steps);
+        let work = |device: DeviceId| &flows.devices[usize::from(device.0)];
+        let (host, card) = (work(CPU), work(device_of(0)));
+        assert!(host.timed.is_some_and(|took| took.0 > 0.0), "{host:?}");
+        assert_eq!(host.items.get(&Item::Sampling), Some(&RunCount(steps)));
+        assert_ne!(card.over, Doublings::default());
+        let rows = (0..LAYERS).map(|row| Item::Layer(Layer(u32::try_from(row).unwrap())));
+        for item in [Item::Begin, Item::Head].into_iter().chain(rows) {
+            assert_eq!(card.items.get(&item), Some(&RunCount(steps)), "{item:?}");
         }
         for lane in [READ, up_of(0)] {
-            let way = way_of(scene, lane);
-            assert!(shows_picks(way), "{way}");
+            assert!(picked_over(&flows, lane), "{lane:?}: {flows:?}");
         }
         // A trial makes none of the old rules' copies, so those of a longer pass are for its own layers.
         places.on_trial(|| step(&places, &layers, &tokens(64, &mut rng)));
-        let shown = serde_json::to_value(watch.asked(start + 2 * every, every)).unwrap();
-        let way = way_of(&shown["scene"], up_of(0));
-        assert!(shows_picks(way), "{way}");
+        let flows = watch.cut(start + 2 * HOURLY, HOURLY).flows;
+        assert!(picked_over(&flows, up_of(0)), "{flows:?}");
     }
 }
 
-/// The way of `scene` over `lane`.
-fn way_of(scene: &Value, lane: LaneId) -> &Value {
-    let links = scene["links"].as_array().expect("links");
-    let mut ways =
-        (links.iter()).flat_map(|link| link["what"]["ways"].as_array().into_iter().flatten());
-    ways.find(|way| way["lane"] == lane.0)
-        .expect("a way over the lane")
-}
-
-/// Whether `way` shows moves that picks had made.
-fn shows_picks(way: &Value) -> bool {
-    let bytes = way["picks"]["bytes"].as_f64();
-    let recent = way["recent"].as_array();
-    bytes.is_some_and(|bytes| bytes > 0.0) && recent.is_some_and(|recent| !recent.is_empty())
+/// Whether `flows` hold moves over `lane` that picks had made, among them the latest shown.
+fn picked_over(flows: &Flows, lane: LaneId) -> bool {
+    let picks = flows.lanes.get(usize::from(lane.0)).map(|flow| flow.picks);
+    let mut latest = flows.recent.of(lane).filter(|shown| shown.by == By::Picks);
+    picks.is_some_and(|picks| picks.count.0 > 0 && picks.bytes.0 > 0) && latest.next().is_some()
 }
 
 /// A step's end hands the planner's next moves over once the last are done, and asks at once for the ones after
