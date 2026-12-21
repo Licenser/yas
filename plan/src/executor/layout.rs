@@ -166,6 +166,11 @@ impl Holdings {
 
     /// Whether the steps of `entry` leave its expert where they found it.
     pub(super) fn comes_back(&self, entry: &Entry) -> bool {
+        self.moved(entry) == self.of(entry.expert)
+    }
+
+    /// The places of the expert of `entry` once its steps are done.
+    fn moved(&self, entry: &Entry) -> Lies {
         let mut held = self.of(entry.expert);
         for step in &entry.steps {
             match step.target {
@@ -176,7 +181,7 @@ impl Holdings {
                 }
             }
         }
-        held == self.of(entry.expert)
+        held
     }
 
     fn of(&self, expert: ExpertId) -> Lies {
