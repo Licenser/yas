@@ -1,10 +1,9 @@
 use crate::deepseek41::fixture::Reference;
+use crate::deepseek41::model::Model;
 use crate::deepseek41::model::draft::{DraftMemory, Drafter, Drafting};
 use crate::deepseek41::model::tests::one_card;
-use crate::deepseek41::model::{Model, Sequence};
-use crate::drafting::{DraftCounts, Verify};
 use crate::gpu::Gpu;
-use crate::payoff::{Phase, Plan, Rule};
+use crate::payoff::{Chooser, Phase, Plan};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -54,11 +53,10 @@ fn best(logits: &[f32]) -> TokenId {
     TokenId(u32::try_from(best).unwrap())
 }
 
-fn verify() -> impl Strategy<Value = Verify> {
+fn plan() -> impl Strategy<Value = Plan> {
     prop_oneof![
-        (0..=6_usize).prop_map(Verify::Fixed),
-        (0.0..1.0_f32).prop_map(Verify::Sure),
-        (0.0..6.0_f32, 0.0..1.0_f32).prop_map(|(least, sure)| Verify::Gated { least, sure }),
+        (0..=6_usize).prop_map(Plan::Count),
+        (0.0..1.0_f32).prop_map(|read| Plan::Chances { read, make: 0.0 }),
     ]
 }
 
@@ -75,14 +73,14 @@ fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
     let vocab = u32::try_from(model.vocab()).unwrap();
     proptest!(ProptestConfig::with_cases(8), |(
         flies in any::<bool>(),
-        verify in verify(),
+        plan in plan(),
         prompt in 1..8_usize,
         choices in vec((any::<bool>(), 0..vocab), 1..8),
         after in 0..vocab,
     )| {
         let (mut plain, mut sequence) = (model.sequence(), model.sequence());
         let drafter = if flies { &fly } else { &spark };
-        let mut drafting = Drafting::new(drafter, verify, CONTEXT);
+        let mut drafting = Drafting::new(drafter, Chooser::Always(plan), CONTEXT);
         let want = model.forward(&tokens[..prompt], &mut plain);
         let got = drafting.read(&model, &mut sequence, &tokens[..prompt]).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
@@ -125,21 +123,26 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
     let mut plain = model.sequence();
     let first = model.forward(prompt, &mut plain);
     let want = answer(&mut |token| model.forward(&[token], &mut plain), first);
-    let rules = [
-        (&spark, Rule::Set(Verify::Fixed(5))),
-        (&spark, Rule::Set(Verify::Sure(0.2))),
-        (&spark, Rule::Tuned),
-        (&fly, Rule::Set(Verify::Sure(0.2))),
-        (&fly, Rule::Tuned),
+    let sure = Plan::Chances {
+        read: 0.2,
+        make: 0.0,
+    };
+    let choosers = [
+        (&spark, Chooser::Always(Plan::Count(5))),
+        (&spark, Chooser::Always(sure)),
+        (&spark, Chooser::default()),
+        (&fly, Chooser::Always(sure)),
+        (&fly, Chooser::default()),
     ];
-    for (drafter, rule) in rules {
+    for (drafter, chooser) in choosers {
+        let told = format!("{chooser:?}");
         let mut sequence = model.sequence();
-        let mut drafting = Drafting::new(drafter, rule, CONTEXT);
+        let mut drafting = Drafting::new(drafter, chooser, CONTEXT);
         let first = drafting.read(&model, &mut sequence, prompt).unwrap();
         let next =
             &mut |token| (drafting.next(&model, &mut sequence, token, Phase::Answer)).unwrap();
         let kind = drafter.settings().kind;
-        assert_eq!(answer(next, first), want, "{kind:?} {rule:?}");
+        assert_eq!(answer(next, first), want, "{kind:?} {told}");
     }
 }
 
@@ -184,16 +187,16 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
             (draft.tokens.clone(), bits(&draft.logits()))
         };
         let mut sequence = model.sequence();
-        let mut drafting = Drafting::new(&drafter, Verify::Fixed(0), CONTEXT);
+        let mut drafting = Drafting::new(&drafter, Chooser::Always(Plan::Count(0)), CONTEXT);
         drafting.read(&model, &mut sequence, &tokens[..6]).unwrap();
         drafting.mark().unwrap();
-        let marked = block(6, drafting.memory.as_mut().unwrap());
+        let marked = block(6, &mut drafting.memory);
         for token in &tokens[6..9] {
             drafting
                 .next(&model, &mut sequence, *token, Phase::Answer)
                 .unwrap();
         }
-        let latest = block(9, drafting.memory.as_mut().unwrap());
+        let latest = block(9, &mut drafting.memory);
         let saved = drafting.save().unwrap();
         assert!(saved.bytes().0 > 0, "what the copy takes");
         for token in &tokens[9..12] {
@@ -202,9 +205,9 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
                 .unwrap();
         }
         let mut copy = saved.restore().unwrap();
-        assert_eq!(block(9, copy.memory.as_mut().unwrap()), latest);
+        assert_eq!(block(9, &mut copy.memory), latest);
         copy.rewind(Position(6));
-        assert_eq!(block(6, copy.memory.as_mut().unwrap()), marked);
+        assert_eq!(block(6, &mut copy.memory), marked);
     }
 }
 
@@ -212,14 +215,14 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
 fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
     let tokens = tokens();
     let mut straight = model.sequence();
-    let mut want = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
+    let mut want = Drafting::new(drafter, Chooser::Always(Plan::Count(5)), CONTEXT);
     want.read(model, &mut straight, &tokens[..6]).unwrap();
     let logits = want
         .next(model, &mut straight, tokens[6], Phase::Answer)
         .unwrap();
     assert!(!want.ahead().is_empty(), "drafts after a read");
     let mut sequence = model.sequence();
-    let mut drafting = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
+    let mut drafting = Drafting::new(drafter, Chooser::Always(Plan::Count(5)), CONTEXT);
     drafting.read(model, &mut sequence, &tokens[..6]).unwrap();
     sequence.mark(model.gpu()).unwrap();
     let marked = sequence.next();
@@ -237,92 +240,4 @@ fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
         .unwrap();
     assert_eq!(drafting.ahead(), want.ahead(), "the same drafts");
     assert_eq!(bits(&got), bits(&logits));
-}
-
-/// Whenever a drafting goes to rest, before its prompt or after any step, it serves the model's
-/// logits bit for bit, a pass a token, and reads no drafts.
-#[test]
-fn a_resting_drafting_decodes_plainly() {
-    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, spark) = tiny(&tiny_model, &draft_model);
-    let fly_model = Reference::open("dfly2-draft.gguf");
-    let fly = drafter(&tiny_model, &fly_model, &model);
-    let tokens = tokens();
-    let vocab = u32::try_from(model.vocab()).unwrap();
-    proptest!(ProptestConfig::with_cases(8), |(
-        flies in any::<bool>(),
-        prompt in 1..8_usize,
-        choices in vec(0..vocab, 1..8),
-        // How many steps draft before the rest begins: none rests before the prompt.
-        live in 0..4_usize,
-    )| {
-        let (mut plain, mut sequence) = (model.sequence(), model.sequence());
-        let drafter = if flies { &fly } else { &spark };
-        let mut drafting = Drafting::new(drafter, Verify::Fixed(3), CONTEXT);
-        drafting.rest(live == 0);
-        let want = model.forward(&tokens[..prompt], &mut plain);
-        let got = drafting.read(&model, &mut sequence, &tokens[..prompt]).unwrap();
-        prop_assert_eq!(bits(&got), bits(&want));
-        for (step, token) in choices.into_iter().map(TokenId).enumerate() {
-            if step == live && live > 0 {
-                drafting.settle(&model, &mut sequence).unwrap();
-                drafting.rest(true);
-            }
-            let want = model.forward(&[token], &mut plain);
-            let before = drafting.counts();
-            let got = drafting.next(&model, &mut sequence, token, Phase::Answer).unwrap();
-            prop_assert_eq!(bits(&got), bits(&want), "after {:?}", token);
-            if step >= live {
-                prop_assert_eq!(sequence.next(), plain.next(), "a pass of the token alone");
-                let counts = DraftCounts { steps: before.steps + 1, ..before };
-                prop_assert_eq!(drafting.counts(), counts, "a pass a token at rest");
-            }
-        }
-    });
-}
-
-/// After a rest either kind of drafter drafts from the tokens read since alone, and has nothing of
-/// the tokens before to go back to.
-#[test]
-fn a_drafter_drafts_after_a_rest_from_what_it_reads_since() {
-    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, spark) = tiny(&tiny_model, &draft_model);
-    let fly_model = Reference::open("dfly2-draft.gguf");
-    let fly = drafter(&tiny_model, &fly_model, &model);
-    let tokens = tokens();
-    let (before, since) = (&tokens[..6], &tokens[6..9]);
-    for drafter in [&spark, &fly] {
-        let block = |sequence: &Sequence, drafting: &mut Drafting| {
-            let memory = drafting.memory.as_mut().expect("a drafter that drafts");
-            let draft = drafter.draft_next(&model, sequence, tokens[9], memory, WHOLE);
-            draft.map(|draft| (draft.tokens, bits(&draft.confidence)))
-        };
-        let mut sequence = model.sequence();
-        let mut woken = Drafting::new(drafter, Verify::Fixed(3), CONTEXT);
-        woken.read(&model, &mut sequence, before).unwrap();
-        sequence.mark(model.gpu()).unwrap();
-        woken.mark().unwrap();
-        woken.rest(true);
-        woken.mark().unwrap();
-        woken.rest(false);
-        woken.read(&model, &mut sequence, since).unwrap();
-
-        let mut straight = model.sequence();
-        let mut fresh = Drafting::new(drafter, Verify::Fixed(3), CONTEXT);
-        model.forward(before, &mut straight);
-        fresh.read(&model, &mut straight, since).unwrap();
-        let want = block(&straight, &mut fresh);
-        assert!(want.is_some(), "drafts after a read");
-        assert_eq!(block(&sequence, &mut woken), want);
-
-        let back = sequence.rewind(model.gpu(), Position(6)).unwrap().unwrap();
-        woken.rewind(back);
-        let mut straight = model.sequence();
-        model.forward(before, &mut straight);
-        let want = block(
-            &straight,
-            &mut Drafting::new(drafter, Verify::Fixed(3), CONTEXT),
-        );
-        assert_eq!(block(&sequence, &mut woken), want);
-    }
 }

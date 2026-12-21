@@ -11,7 +11,7 @@ use super::{
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
 use crate::deepseek41::model::draft::Drafter;
-use crate::drafting::{Breaker, DraftCounts, Due, Verify};
+use crate::drafting::DraftCounts;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
@@ -22,7 +22,7 @@ use crate::model::fixture::{
 };
 use crate::model::{Drafting, Model};
 use crate::openai::Timings;
-use crate::payoff::{Phase, Rule};
+use crate::payoff::{Chooser, Phase, Plan};
 use crate::prompt::form::Form;
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
@@ -180,7 +180,6 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
         &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
-        None,
     );
     let _ = model.places().take_picks();
     sent(events)
@@ -402,7 +401,6 @@ fn kept_in(
 /// Has the engine, holding as `holding` says, answer `jobs` in turn, decoded with drafts or without.
 fn answered(tiny: &mut Tiny, jobs: Vec<Job>, with_drafts: bool, holding: Holding) {
     let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), with_drafts);
-    let drafts = drafts.map(|drafting| (drafting, None));
     serve(
         queued(jobs),
         &mut tiny.model,
@@ -410,7 +408,7 @@ fn answered(tiny: &mut Tiny, jobs: Vec<Job>, with_drafts: bool, holding: Holding
         holding,
         None,
         None,
-        drafts,
+        drafts.as_ref(),
         untold(),
         &[],
     );
@@ -1306,7 +1304,6 @@ fn a_penalized_answer_is_the_same_with_drafts() {
                 &mut Idle::default(),
                 &TOKENIZER,
                 CONTEXT,
-                None,
             );
             (conversation.counts().read, conversation.read)
         };
@@ -1345,7 +1342,6 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
                 &mut Idle::default(),
                 &tokenizer,
                 CONTEXT,
-                None,
             );
             (conversation.counts(), conversation.read)
         };
@@ -1663,7 +1659,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
         for count in [1, 2] {
             let (learned, _) = Learned::open(&path, None, experts).unwrap();
             let (jobs, _events): (_, Vec<_>) = (0..count).map(|_| job()).unzip();
-            let drafting = Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT).unwrap();
+            let drafting = Drafting::of(model, drafter.as_ref(), ALL, CONTEXT).unwrap();
             serve(
                 queued(jobs),
                 model,
@@ -1671,7 +1667,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
                 holding(1),
                 Some(learned),
                 None,
-                Some((drafting, None)),
+                Some(&drafting),
                 untold(),
                 &[],
             );
@@ -1785,18 +1781,10 @@ fn told_while_somebody_looks<'d, 'a>(tiny: &'d mut Tiny<'a>) {
 
     let answers = |teller: &mut Teller, desk: &mut Desk<'_, 'a, 'd, 'a>| {
         let (job, _events) = job();
-        let drafting = Drafting::of(desk.model, drafter, PAYING, CONTEXT);
+        let drafting = Drafting::of(desk.model, drafter, ALL, CONTEXT);
         let conversation = &mut Conversation::new(desk.model, drafting);
         let idle = &mut desk.idle;
-        let answered = answer(
-            job,
-            desk.model,
-            conversation,
-            idle,
-            &TOKENIZER,
-            CONTEXT,
-            None,
-        );
+        let answered = answer(job, desk.model, conversation, idle, &TOKENIZER, CONTEXT);
         let _ = desk.model.places().take_picks();
         teller.board.record((&answered).into());
     };
@@ -1816,81 +1804,29 @@ fn told_while_somebody_looks<'d, 'a>(tiny: &'d mut Tiny<'a>) {
     assert!(!teller.slice(&mut desk), "nobody has looked since");
 }
 
-/// A rule that reads every draft of a block, under which counts that read a draft pay.
-const PAYING: Rule = Rule::Set(Verify::Gated {
-    least: 0.0,
-    sure: 0.0,
+/// Reads every draft of a block at every step.
+const ALL: Chooser = Chooser::Always(Plan::Chances {
+    read: 0.0,
+    make: 0.0,
 });
 
-/// The tokens of an answer long enough to be judged.
-const JUDGED: TokenCount = TokenCount(64);
-
-/// A breaker by `limits` whose drafter rests after the first failed answer.
-fn resting(limits: &str) -> Breaker {
-    let mut breaker = Breaker::new(limits.parse().unwrap());
-    assert_eq!(breaker.answered(Some(false), JUDGED), Some(Due::Rest));
-    breaker
-}
-
-/// Answers a job that asks for up to `most` tokens after `prompt` in `conversation` of `model`,
-/// whose drafter `breaker` rests; gives what the answer came to and its events.
+/// Answers a job that asks for up to `most` tokens after `prompt` in `conversation` of `model`; gives what the
+/// answer came to and its events.
 fn turn(
     model: &mut Model,
     conversation: &mut Conversation<'_, '_>,
-    breaker: &mut Breaker,
     prompt: Vec<TokenId>,
     most: u32,
 ) -> (Answered, Vec<Event>) {
     let (job, events) = asking(prompt, most);
     let idle = &mut Idle::default();
-    let answered = answer(
-        job,
-        model,
-        conversation,
-        idle,
-        &TOKENIZER,
-        CONTEXT,
-        Some(breaker),
-    );
+    let answered = answer(job, model, conversation, idle, &TOKENIZER, CONTEXT);
     (answered, sent(events))
 }
 
 /// A prompt that goes on after what `conversation` read, with `token`.
 fn after(conversation: &Conversation<'_, '_>, token: u32) -> Vec<TokenId> {
     [&conversation.read[..], &[TokenId(token)]].concat()
-}
-
-/// A drafter that rests reads no drafts in any conversation, and drafts again in each from the
-/// answer on after those whose tokens reach the wait; every answer is as without a drafter.
-#[test]
-fn a_drafter_rests_and_returns_in_every_conversation() {
-    on_each(|tiny| {
-        let Tiny { model, drafter, .. } = tiny;
-        let opened = |model: &Model| {
-            let drafting = Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT);
-            Conversation::new(model, drafting)
-        };
-        let (mut first, mut second) = (opened(model), opened(model));
-        let mut drafts = Breaker::new("1:6:64".parse().unwrap());
-        let mut rests = resting("1:6:64");
-        let [opening, other] = [(2..7), (7..11)].map(|ids| ids.map(TokenId).collect::<Vec<_>>());
-        let mut answer = |conversation: &mut _, breaker: &mut _, prompt: Vec<TokenId>, most| {
-            let (answered, events) = turn(model, conversation, breaker, prompt.clone(), most);
-            let plain = alone(model, prompt, most);
-            assert_eq!(apart(events).0, apart(plain).0);
-            answered.drafted.0 > 0
-        };
-        assert!(answer(&mut first, &mut drafts, opening, 4), "drafts read");
-        let prompt = after(&first, 9);
-        assert!(!answer(&mut first, &mut rests, prompt, 4), "at rest");
-        assert!(rests.rests(), "short of the wait");
-        assert!(!answer(&mut second, &mut rests, other, 8), "at rest");
-        assert!(!rests.rests(), "the tokens of both answers reach the wait");
-        for conversation in [&mut first, &mut second] {
-            let prompt = after(conversation, 11);
-            assert!(answer(conversation, &mut rests, prompt, 4), "drafts again");
-        }
-    });
 }
 
 /// Has a read of the next pass of `model` give up waiting.
@@ -1902,27 +1838,22 @@ fn give_up(model: &mut Model) {
 }
 
 /// An answer goes on where a read of its prompt gave up, before the conversation has a mark and
-/// after, as if none had: with drafts, without, and with a drafter that rests and stays at rest.
+/// after, as if none had: with drafts and without.
 #[test]
 fn an_answer_goes_on_after_a_read_that_gave_up() {
     each_of(&QWEN4, |tiny| {
         let Tiny { model, drafter, .. } = tiny;
-        for (drafts, rests) in [(true, false), (false, false), (true, true)] {
-            let drafting = || Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT);
+        for drafts in [true, false] {
+            let drafting = || Drafting::of(model, drafter.as_ref(), ALL, CONTEXT);
             let drafting = drafts.then(drafting).flatten();
             let mut conversation = Conversation::new(model, drafting);
-            let mut breaker = Breaker::new("1:64:64".parse().unwrap());
-            if rests {
-                breaker = resting("1:64:64");
-            }
             let mut prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
             for next in [9, 11] {
                 give_up(model);
-                let (answered, events) =
-                    turn(model, &mut conversation, &mut breaker, prompt.clone(), 6);
+                let (answered, events) = turn(model, &mut conversation, prompt.clone(), 6);
                 let plain = alone(model, prompt, 6);
-                assert_eq!(apart(events).0, apart(plain).0, "{drafts} {rests}");
-                assert_eq!(answered.drafted.0 > 0, drafts && !rests);
+                assert_eq!(apart(events).0, apart(plain).0, "{drafts}");
+                assert_eq!(answered.drafted.0 > 0, drafts);
                 prompt = after(&conversation, next);
             }
         }
@@ -1968,82 +1899,5 @@ fn a_conversation_reads_its_answer_again_after_a_read_that_gave_up() {
                 tiny.assert_agree(&got.unwrap(), want, &format!("{with_drafts} {tokens:?}"));
             }
         }
-    });
-}
-
-/// The breaker weighs an answer by that answer's own counts: an answer of 64 tokens that read no
-/// drafts has the drafter rest, though the answer before it read drafts that pay.
-#[test]
-fn the_breaker_weighs_an_answer_by_its_own_counts() {
-    on_each(|tiny| {
-        let Tiny { model, drafter, .. } = tiny;
-        // Drafts are read up to the first answer's end, so the next answer's steps read none.
-        let drafting = Drafting::of(model, drafter.as_ref(), PAYING, TokenCount(6));
-        let mut conversation = Conversation::new(model, drafting);
-        let mut breaker = Breaker::new("1:1:64".parse().unwrap());
-        let mut answer = |conversation: &mut _, breaker: &mut _, prompt, most| {
-            let (job, _events) = asking(prompt, most);
-            let (idle, breaker) = (&mut Idle::default(), Some(breaker));
-            // Room for an answer long enough to be judged.
-            let context = TokenCount(80);
-            let answered = answer(job, model, conversation, idle, &TOKENIZER, context, breaker);
-            answered.drafted.0
-        };
-        let prompt = (2..5).map(TokenId).collect();
-        let read = answer(&mut conversation, &mut breaker, prompt, 3);
-        assert!(read > 0, "drafts read");
-        assert!(!breaker.rests(), "a short answer is not judged");
-        let prompt = after(&conversation, 9);
-        let held = prompt.len();
-        assert_eq!(answer(&mut conversation, &mut breaker, prompt, 66), 0);
-        let decoded = conversation.read.len() - held;
-        assert!(decoded >= JUDGED.0 as usize, "{decoded} tokens are judged");
-        assert!(breaker.rests(), "an answer that read no drafts fails");
-    });
-}
-
-/// An answer beside no drafter leaves the breaker as it was, though its drafter rests and it would
-/// count the answer's tokens.
-#[test]
-fn a_breaker_beside_no_drafter_stays_as_it_was() {
-    on_each(|tiny| {
-        let model = &mut tiny.model;
-        let mut conversation = Conversation::new(model, None);
-        let mut breaker = resting("1:64:64");
-        let before = breaker.clone();
-        let prompt = (2..7).map(TokenId).collect();
-        turn(model, &mut conversation, &mut breaker, prompt, 3);
-        assert_eq!(breaker, before);
-    });
-}
-
-/// Serving reads no drafts of a drafter that rests, and reads them again once the answers since
-/// decoded the wait.
-#[test]
-fn serving_tries_a_drafter_again_after_its_rest() {
-    on_each(|tiny| {
-        let Tiny { model, drafter, .. } = tiny;
-        let drafting = Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT).unwrap();
-        let (jobs, answers): (Vec<Job>, Vec<_>) = (0..2)
-            .map(|_| asking((2..7).map(TokenId).collect(), 4))
-            .unzip();
-        let board = Arc::default();
-        serve(
-            queued(jobs),
-            model,
-            &TOKENIZER,
-            holding(1),
-            None,
-            None,
-            Some((drafting, Some(resting("1:1:64")))),
-            telling(&board),
-            &[],
-        );
-        drop(answers);
-        let read: Vec<_> = (recent(&board).iter())
-            .map(|answer| answer["drafted"].as_u64().unwrap())
-            .collect();
-        assert_eq!(read[0], 0, "drafts read at rest");
-        assert!(read[1] > 0, "drafts read again: {read:?}");
     });
 }

@@ -4,7 +4,7 @@ use super::{Model, Sequence};
 use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::{self, DraftCounts};
 use crate::gpu::{Bytes, GpuError};
-use crate::payoff::{Phase, Rule};
+use crate::payoff::{Chooser, Phase};
 use crate::qwen4::draft::NextToken;
 use crate::tokens::{Position, TokenCount, TokenId};
 
@@ -42,21 +42,21 @@ macro_rules! beside {
 }
 
 impl<'d, 'a> Drafting<'d, 'a> {
-    /// The drafting of `model`, whose drafts are read by `rule`, for conversations of up to
+    /// The drafting of `model`, whose steps read the drafts `chooser` picks, for conversations of up to
     /// `context` tokens: by `drafter`, or by the next-token layer the model holds.
     #[must_use]
     pub fn of(
         model: &Model,
         drafter: Option<&'d Drafter<'a>>,
-        rule: Rule,
+        chooser: Chooser,
         context: TokenCount,
     ) -> Option<Self> {
         match model {
             Model::DeepSeek(_) => {
-                drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, rule, context)))
+                drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, chooser, context)))
             }
             Model::Qwen4(model) => (model.drafts())
-                .then(|| Self::Qwen4(drafting::Drafting::new(NextToken, rule, context))),
+                .then(|| Self::Qwen4(drafting::Drafting::new(NextToken, chooser, context))),
         }
     }
 }
@@ -69,22 +69,6 @@ impl Drafting<'_, '_> {
             Self::DeepSeek(drafting) => Self::DeepSeek(drafting.fresh()),
             Self::Qwen4(drafting) => Self::Qwen4(drafting.fresh()),
         }
-    }
-
-    /// As [`drafting::Drafting::rest`].
-    pub fn rest(&mut self, rests: bool) {
-        of!(self, drafting => drafting.rest(rests));
-    }
-
-    /// As [`drafting::Drafting::pays`].
-    #[must_use]
-    pub fn pays(&self, counts: DraftCounts) -> Option<bool> {
-        of!(self, drafting => drafting.pays(counts))
-    }
-
-    /// As [`drafting::Drafting::weigh_anew`].
-    pub fn weigh_anew(&self) {
-        of!(self, drafting => drafting.weigh_anew());
     }
 
     /// As [`drafting::Drafting::counts`].

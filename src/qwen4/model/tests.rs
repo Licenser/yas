@@ -1,5 +1,5 @@
 use super::{FEW, FIRST_IDS, Model, Sequence};
-use crate::drafting::{Drafting, Verify};
+use crate::drafting::Drafting;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{
@@ -10,7 +10,7 @@ use crate::lora::fixture::adapted;
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::pass::length::SLACK;
-use crate::payoff::{Phase, Plan};
+use crate::payoff::{Chooser, Phase, Plan};
 use crate::qwen4::config::{ARCHITECTURE, Config};
 use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, apart, tiny};
@@ -593,22 +593,19 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
     });
 }
 
-/// Decoded with the layer's drafts, some of which the sampler picks, and across a rest of the layer,
-/// each token gets the logits it gets without drafts.
+/// Decoded with the layer's drafts, some of which the sampler picks, each token gets the logits it gets without
+/// drafts.
 #[test]
 fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
     on_one(|model| {
         let tokens = text(TOKENS);
         let (mut plain, mut sequence) = (model.sequence(), model.sequence());
-        let mut drafting = Drafting::new(NextToken, Verify::Fixed(3), model.context());
+        let mut drafting =
+            Drafting::new(NextToken, Chooser::Always(Plan::Count(3)), model.context());
         let want = model.forward(&tokens[..11], &mut plain).unwrap();
         let got = drafting.read(model, &mut sequence, &tokens[..11]).unwrap();
         assert_eq!(bits(&got), bits(&want));
         for (step, token) in tokens[11..].iter().enumerate() {
-            if step % 16 == 0 {
-                drafting.settle(model, &mut sequence).unwrap();
-                drafting.rest(step % 32 == 16);
-            }
             let ahead = drafting.ahead().first().filter(|_| step % 3 != 0);
             let token = *ahead.unwrap_or(token);
             let want = model.forward(&[token], &mut plain).unwrap();
@@ -616,7 +613,10 @@ fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
             assert!(bits(&got) == bits(&want), "step {step}");
         }
         let counts = drafting.counts();
-        assert!(counts.kept > 0 && counts.read < counts.steps, "{counts:?}");
+        assert!(
+            counts.kept > 0 && counts.kept < counts.drafted,
+            "{counts:?}"
+        );
     });
 }
 

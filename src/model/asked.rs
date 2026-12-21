@@ -3,12 +3,10 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use crate::drafting::{Breaker, Limits};
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
-use crate::payoff::Rule;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -45,12 +43,8 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drafts {
     pub from: DraftSource,
-    /// How many of the drafts a step reads.
-    pub rule: Option<Rule>,
     /// The card of the network that drafts.
     pub card: Option<Ordinal>,
-    /// When a network whose drafts fail rests.
-    pub out: Option<Limits>,
 }
 
 /// Where the network that drafts for a model comes from.
@@ -75,7 +69,6 @@ pub(super) enum Answer {
 pub(super) struct Answers {
     pub drafter: Answer,
     pub draft_card: Answer,
-    pub drafter_out: Answer,
     pub own_drafts: Answer,
 }
 
@@ -116,36 +109,12 @@ impl Asked {
                 DraftSource::File(_) => (answers.drafter, "--drafter"),
                 DraftSource::Own => (answers.own_drafts, "--own-drafts"),
             };
-            let Drafts {
-                from,
-                rule,
-                card,
-                out,
-            } = answer.keep(option, Some(drafts), &mut notes)?;
+            let Drafts { from, card } = answer.keep(option, Some(drafts), &mut notes)?;
             Some(Drafts {
                 from,
-                rule,
                 card: (answers.draft_card).keep("--draft-card", card, &mut notes),
-                out: (answers.drafter_out).keep("--drafter-out", out, &mut notes),
             })
         });
         (Self { drafts, ..self }, notes)
     }
 }
-
-impl Drafts {
-    /// The rule the drafts are read by, the tuned one unless given, and the breaker that rests the
-    /// network that drafts, which needs a rule that tells whether drafts pay.
-    pub(super) fn read_by(&self) -> Result<(Rule, Option<Breaker>), Unjudged> {
-        let rule = self.rule.unwrap_or(Rule::Tuned);
-        if self.out.is_some() && !rule.judges() {
-            return Err(Unjudged);
-        }
-        Ok((rule, self.out.map(Breaker::new)))
-    }
-}
-
-/// A drafter is to rest, but its drafts are read by a rule that does not tell whether they pay.
-#[derive(Debug, thiserror::Error)]
-#[error("--drafter-out needs a rule that tells whether drafts pay: tuned or gated:<kept>:<chance>")]
-pub struct Unjudged;

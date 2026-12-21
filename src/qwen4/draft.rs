@@ -33,7 +33,7 @@ impl Drafts for NextToken {
         model: &Model,
         sequence: &mut Sequence,
         tokens: &[TokenId],
-        _: Option<&mut sequence::Sequence<()>>,
+        _: &mut sequence::Sequence<()>,
     ) -> Result<Vec<f32>, GpuError> {
         model.forward(tokens, sequence)
     }

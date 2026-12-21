@@ -49,11 +49,8 @@ impl Drafts for &Drafter<'_> {
         model: &Model,
         sequence: &mut Sequence,
         tokens: &[TokenId],
-        memory: Option<&mut sequence::Sequence<Kept>>,
+        memory: &mut sequence::Sequence<Kept>,
     ) -> Result<Vec<f32>, GpuError> {
-        let Some(memory) = memory else {
-            return Ok(model.forward(tokens, sequence));
-        };
         let taps = self.taps(self.reads(tokens.len()));
         let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
         let handout = Handout {

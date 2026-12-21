@@ -185,7 +185,7 @@ fn steps_run_the_tokens_of_those_of_late() {
 proptest! {
     /// An expert that every run of a looped layer picks gets as many picks a step as the layer runs in the
     /// steps that run it, the step's own run among them or not, and keeps that rate through steps that run
-    /// only the other layers, so that a drafter that rests stays as hot as it was.
+    /// only the other layers, so that a drafter that steps pass by stays as hot as it was.
     #[test]
     fn a_looped_layer_ages_only_with_the_steps_it_runs_in(
         runs in 1_u32..4,

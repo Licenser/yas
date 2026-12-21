@@ -8,7 +8,7 @@ use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::model::Model;
 use crate::model::asked::tests::nothing;
 use crate::model::fixture::{QWEN4, each_of};
-use crate::payoff::{Plan, Rule};
+use crate::payoff::Plan;
 use crate::progress::LoadProgress;
 use crate::qwen4::fixture::{LEVELS, VOCAB, split, tiny};
 use crate::tokens::TokenId;
@@ -73,9 +73,7 @@ fn a_profile_of_another_model_is_refused() {
     let drafter = || {
         Some(Drafts {
             from: DraftSource::File(file("draft.gguf")),
-            rule: None,
             card: None,
-            out: None,
         })
     };
     // The tiny model has 8 layers of 8 experts and its drafter 3 stages.
@@ -115,37 +113,6 @@ fn a_profile_of_another_model_is_refused() {
     }
 }
 
-/// A drafter of either kind is read by the tuned rule unless given another, and may rest beside any
-/// rule that tells whether drafts pay.
-#[test]
-fn a_drafter_rests_beside_a_rule_that_judges_drafts() {
-    let with = |name: &str, rule: Option<&str>, out: Option<&str>| {
-        open(Asked {
-            drafts: Some(Drafts {
-                from: DraftSource::File(file(name)),
-                rule: rule.map(|rule| rule.parse().unwrap()),
-                card: None,
-                out: out.map(|out| out.parse().unwrap()),
-            }),
-            ..nothing()
-        })
-    };
-    let reads = |opened: Result<Opened, _>| {
-        let (rule, breaker) = opened.unwrap().reads.unwrap();
-        (rule, breaker.is_some())
-    };
-    let rest = Some("3:256:4096");
-    assert_eq!(reads(with("draft.gguf", None, None)), (Rule::Tuned, false));
-    let gated = Rule::Set("gated:2:0.3".parse().unwrap());
-    for name in ["draft.gguf", "dfly2-draft.gguf"] {
-        assert_eq!(reads(with(name, None, rest)), (Rule::Tuned, true), "{name}");
-        let given = reads(with(name, Some("gated:2:0.3"), rest));
-        assert_eq!(given, (gated, true), "{name}");
-        let fixed = with(name, Some("fixed:2"), rest);
-        assert!(matches!(fixed, Err(LoadError::Unjudged(_))), "{name}");
-    }
-}
-
 /// The load of a model with a drafter counts the bytes of both, each once it is in its place.
 #[test]
 fn a_load_tells_the_drafters_bytes_too() {
@@ -159,7 +126,7 @@ fn a_load_tells_the_drafters_bytes_too() {
         let (opened, _) = Opened::open(&file("tiny.gguf"), asked, &progress).unwrap();
         let cards = opened.cards().unwrap();
         let loaded = opened.load(&cards).unwrap();
-        assert_eq!(loaded.drafter.is_some(), loaded.reads.is_some());
+        assert_eq!(loaded.drafter.is_some(), opened.drafter.is_some());
         let told = progress.snapshot();
         assert_eq!(told.memory.done, told.memory.total);
         assert_eq!(told.gpus.done, told.gpus.total);
@@ -168,9 +135,7 @@ fn a_load_tells_the_drafters_bytes_too() {
     for card in Gpu::roomiest_of_each_architecture().unwrap() {
         let drafter = Drafts {
             from: DraftSource::File(file("draft.gguf")),
-            rule: None,
             card: None,
-            out: None,
         };
         assert!(load(card, Some(drafter)) > load(card, None));
     }
@@ -184,16 +149,14 @@ fn a_drafters_file_brings_the_next_token_layer() {
     let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
     let drafts = Drafts {
         from: DraftSource::File(layer.to_owned()),
-        rule: None,
         card: None,
-        out: None,
     };
     let asked = Asked {
         drafts: Some(drafts),
         ..nothing()
     };
     let (opened, _) = Opened::open(trunk, asked, &Arc::default()).unwrap();
-    assert!(opened.reads.is_some() && opened.drafter.is_none());
+    assert!(opened.asked.drafts.is_some() && opened.drafter.is_none());
     let drafted = |model: &Model| {
         let Model::Qwen4(model) = model else {
             unreachable!("a Qwen4 model")

@@ -4,13 +4,11 @@
 mod tests;
 
 use crate::api::ApiKey;
-use crate::drafting::Limits;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
-use crate::payoff::Rule;
 use clap::{Args, Parser};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroUsize, ParseIntError};
@@ -49,16 +47,6 @@ pub struct Cli {
     /// tokens the model held, its answer and its timing.
     #[arg(long, env = "YAS_LOG")]
     log: Option<PathBuf>,
-
-    /// How many of the drafts a step reads, by one of these rules:
-    ///   tuned     by what steps cost and drafts save, measured while decoding;
-    ///   fixed:<n> the first n;
-    ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
-    ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    /// Without one the rule is tuned.
-    #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
-    #[arg(verbatim_doc_comment)]
-    drafts: Option<Rule>,
 }
 
 /// What a model is loaded with and how it runs, for every program that loads one.
@@ -98,7 +86,7 @@ pub struct ModelOptions {
 
     /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
     /// one with its next-token layer, read in place of the model's own.
-    #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
+    #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
 
     /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none
@@ -106,24 +94,9 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<Ordinal>,
 
-    /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
-    /// wait>: after that many failed answers in a row it stops drafting, and after the wait an
-    /// answer tries it again, the wait doubling from the first to the longest while such answers
-    /// fail; the waits count tokens decoded. An answer fails where its drafts cost time, by the tuned
-    /// rule, or were kept too seldom, by a gated one; the other rules cannot tell.
-    #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafting")]
-    drafter_out: Option<Limits>,
-
-    /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU; the
-    /// server tunes the drafts a step reads itself, unless given a rule of the `--drafts` forms.
-    #[arg(
-        long,
-        env = "YAS_OWN_DRAFTS",
-        conflicts_with = "drafter",
-        group = "drafting"
-    )]
-    #[arg(num_args = 0..=1, require_equals = true, default_missing_value = Rule::TUNED)]
-    own_drafts: Option<Rule>,
+    /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU.
+    #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
+    own_drafts: bool,
 
     /// How many conversations the GPU keeps at once, for clients that take turns to go on in their
     /// own; those not answering leave the GPU as an answer needs its memory.
@@ -192,12 +165,12 @@ impl FromStr for Gibibytes {
 }
 
 impl ModelOptions {
-    /// Everything asked of the model, whose steps read drafts by `rule`.
+    /// Everything asked of the model.
     #[must_use]
-    pub fn asked(&self, rule: Option<Rule>) -> Asked {
+    pub fn asked(&self) -> Asked {
         let from = match &self.drafter {
             Some(path) => Some(DraftSource::File(path.clone())),
-            None => self.own_drafts.map(|_| DraftSource::Own),
+            None => self.own_drafts.then_some(DraftSource::Own),
         };
         Asked {
             tables: self.tables.clone(),
@@ -210,9 +183,7 @@ impl ModelOptions {
             expert_bonus: self.expert_bonus,
             drafts: from.map(|from| Drafts {
                 from,
-                rule: self.own_drafts.or(rule),
                 card: self.draft_card,
-                out: self.drafter_out,
             }),
             slots: Slots(self.slots),
             cache_ram: self.cache_ram.map(|ram| ram.0),
@@ -248,7 +219,7 @@ impl Cli {
     /// Everything asked of the model.
     #[must_use]
     pub fn asked(&self) -> Asked {
-        self.options.asked(self.drafts)
+        self.options.asked()
     }
 
     /// The file of the chat template that replaces the model's, if one is given.

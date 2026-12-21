@@ -19,7 +19,7 @@ pub use queue::Queue;
 pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
-use crate::drafting::{Breaker, DraftCounts, Due};
+use crate::drafting::DraftCounts;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
@@ -1004,12 +1004,12 @@ struct Desk<'m, 'g, 'd, 'a> {
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone, in the
 /// conversations `holding` says; `learned` learns each answer's picks, `log` gets a line for each
-/// answer, `drafts` hold what decodes a new conversation with drafts and the breaker that rests the
-/// drafter, where something drafts for the model, `teller` the board that counts what each answer
-/// came to, and `cards` are all GPUs that work on the answers. While no job waits it does the work
-/// between answers, in the order of its list: it learns the picks, tells the board what somebody looks
-/// at, copies the conversations on the GPU to host memory, and times the products that the answers made
-/// and the ways experts go that the last one left unused.
+/// answer, `drafts` decode a new conversation with drafts, where something drafts for the model,
+/// `teller` the board that counts what each answer came to, and `cards` are all GPUs that work on
+/// the answers. While no job waits it does the work between answers, in the order of its list: it
+/// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
+/// host memory, and times the products that the answers made and the ways experts go that the last
+/// one left unused.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1021,12 +1021,10 @@ pub fn serve(
     holding: Holding,
     mut learned: Option<Learned>,
     log: Option<CallLog>,
-    drafts: Option<(Drafting, Option<Breaker>)>,
+    drafts: Option<&Drafting>,
     mut teller: Teller,
     cards: &[Gpu],
 ) {
-    let (drafts, breaker) = drafts.unzip();
-    let mut breaker = breaker.flatten();
     let mut products = Products::new(cards);
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
@@ -1055,7 +1053,7 @@ pub fn serve(
             job.prompt.len(),
         );
         let mut conversation = (idle.take(&job.prompt, model, holding.slots, &job.form))
-            .unwrap_or_else(|| Conversation::new(model, drafts.as_ref().map(Drafting::fresh)));
+            .unwrap_or_else(|| Conversation::new(model, drafts.map(Drafting::fresh)));
         let answered = answer(
             job,
             model,
@@ -1063,7 +1061,6 @@ pub fn serve(
             idle,
             tokenizer,
             holding.context,
-            breaker.as_mut(),
         );
         if let Some(learned) = &mut learned {
             learned.answered();
@@ -1111,9 +1108,8 @@ pub fn serve(
     drop((queue, log));
 }
 
-/// Answers `job` after what `conversation` holds of its prompt, in `model`, whose drafter `breaker`
-/// rests, and gives what the answer came to; the `idle` conversations leave the GPU as the answer
-/// needs its memory.
+/// Answers `job` after what `conversation` holds of its prompt, in `model`, and gives what
+/// the answer came to; the `idle` conversations leave the GPU as the answer needs its memory.
 fn answer<'d, 'a>(
     job: Job,
     model: &mut Model,
@@ -1121,16 +1117,8 @@ fn answer<'d, 'a>(
     idle: &mut Idle<'d, 'a>,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    breaker: Option<&mut Breaker>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, &job.users, model, &job.form);
-    let rests = breaker.as_ref().map(|breaker| breaker.rests());
-    let rest = |conversation: &mut Conversation| {
-        if let (Some(rests), Some(drafting)) = (rests, &mut conversation.drafts) {
-            drafting.rest(rests);
-        }
-    };
-    rest(conversation);
     (model.places()).answers_singly(conversation.drafts.is_none());
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
@@ -1146,7 +1134,6 @@ fn answer<'d, 'a>(
         if let Err(err @ GpuError::GaveUp) = &logits {
             tracing::warn!("{err}; the conversation is read again from its last mark");
             let again = conversation.undo(model);
-            rest(conversation);
             before = conversation.counts();
             logits = feed(conversation, &again);
         }
@@ -1158,16 +1145,5 @@ fn answer<'d, 'a>(
         .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
-    if let (Some(breaker), Some(drafting)) = (breaker, &conversation.drafts) {
-        // The answer decoded the tokens the sequence read past the prompt's end.
-        let decoded = conversation.read.len().saturating_sub(marks.end.0 as usize);
-        let decoded = TokenCount(u32::try_from(decoded).unwrap_or(u32::MAX));
-        if let Some(due) = breaker.answered(drafting.pays(drafts), decoded) {
-            if due == Due::Return {
-                drafting.weigh_anew();
-            }
-            tracing::info!("the drafter's next: {due:?}; the latest answer's drafts: {drafts:?}");
-        }
-    }
     answered
 }

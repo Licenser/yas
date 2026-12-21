@@ -4,11 +4,10 @@
 mod tests;
 
 use super::Model;
-use super::asked::{Answer, Answers, Asked, DraftSource, Drafts, Unjudged};
+use super::asked::{Answer, Answers, Asked, DraftSource, Drafts};
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
-use crate::drafting::Breaker;
 use crate::engine::{Holding, Learned, LearnedError};
 use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
@@ -17,7 +16,6 @@ use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::lora::{LoraError, Loras};
-use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
 use crate::settings;
@@ -41,8 +39,6 @@ pub enum LoadError {
     DrafterFile(#[source] GgufError),
     #[error(transparent)]
     Lora(#[from] LoraError),
-    #[error(transparent)]
-    Unjudged(#[from] Unjudged),
     #[error("cannot read the expert profile {}: {source}", path.display())]
     ProfileFile { path: PathBuf, source: io::Error },
     #[error("the expert profile {} does not fit the model: {source}", path.display())]
@@ -162,7 +158,6 @@ impl Architecture {
                 Answers {
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
-                    drafter_out: Answer::Acts,
                     own_drafts: Answer::Cannot("the model has no next-token layer"),
                 }
             }
@@ -174,7 +169,6 @@ impl Architecture {
                 Answers {
                     drafter: next,
                     draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
-                    drafter_out: next,
                     own_drafts: next,
                 }
             }
@@ -275,8 +269,6 @@ pub struct Opened {
     architecture: Architecture,
     /// The file of a drafter beside the model.
     drafter: Option<Gguf>,
-    /// The rule the drafts are read by and the breaker that rests what drafts, with drafts.
-    reads: Option<(Rule, Option<Breaker>)>,
     /// The profile that places the experts.
     profile: Option<Profile>,
     /// What is asked that the model acts on.
@@ -291,8 +283,6 @@ pub struct Cards(pub Vec<Gpu>);
 pub struct Loaded<'a> {
     pub model: Model<'a>,
     pub drafter: Option<Drafter<'a>>,
-    /// The rule the drafts are read by and the breaker that rests what drafts, with drafts.
-    pub reads: Option<(Rule, Option<Breaker>)>,
     pub holding: Holding,
 }
 
@@ -350,7 +340,6 @@ impl Opened {
             ) => architecture.join(&mut gguf, path, drafter)?,
             _ => None,
         };
-        let reads = asked.drafts.as_ref().map(Drafts::read_by).transpose()?;
         let (learned, profile) = profiles(&asked, &architecture.routed(drafter.as_ref())?)?;
         if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);
@@ -364,7 +353,6 @@ impl Opened {
             loras,
             architecture,
             drafter,
-            reads,
             profile,
             asked,
         };
@@ -413,7 +401,7 @@ impl Opened {
         }
         let drafting = Drafting {
             drafter: self.drafter.as_ref().map(|gguf| (gguf, card)),
-            own: self.reads.is_some() && self.drafter.is_none(),
+            own: self.asked.drafts.is_some() && self.drafter.is_none(),
         };
         let settings = Settings {
             profile: self.profile.as_ref(),
@@ -436,7 +424,6 @@ impl Opened {
         Ok(Loaded {
             model,
             drafter,
-            reads: self.reads.clone(),
             holding,
         })
     }

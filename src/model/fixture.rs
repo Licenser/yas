@@ -4,13 +4,12 @@ use super::{Drafting, Model};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::{Drafter, vocabulary};
-use crate::drafting::Verify;
 use crate::experts::places::{Places, Settings};
 use crate::experts::{DECODED, Picks, PlaceId};
 use crate::fixture::assert_close;
 use crate::gguf::Value;
 use crate::gpu::{Gpu, opened_for_models, own_of_each_architecture};
-use crate::payoff::Rule;
+use crate::payoff::{Chooser, Plan};
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{Kinds, LEVELS, STEPS, VOCAB, among, tiny};
 use crate::qwen4::model::Model as Qwen4;
@@ -39,16 +38,16 @@ pub(crate) struct Tiny<'a> {
     rounding: f32,
 }
 
-/// The rule by which the tests that draft read drafts.
-pub(crate) const READS: Verify = Verify::Fixed(3);
+/// How far each step drafts in the tests that draft.
+pub(crate) const READS: Plan = Plan::Count(3);
 
-/// The drafting of `model` beside `drafter` by the rule [`READS`], or none `with_drafts` unset.
+/// The drafting of `model` beside `drafter`, each step as far as [`READS`], or none `with_drafts` unset.
 pub(crate) fn drafts_of<'d, 'a>(
     model: &Model,
     drafter: Option<&'d Drafter<'a>>,
     with_drafts: bool,
 ) -> Option<Drafting<'d, 'a>> {
-    let drafting = || Drafting::of(model, drafter, Rule::Set(READS), CONTEXT);
+    let drafting = || Drafting::of(model, drafter, Chooser::Always(READS), CONTEXT);
     with_drafts.then(drafting).flatten()
 }
 

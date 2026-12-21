@@ -19,6 +19,7 @@ use yas::gui::{self, Files, NoPage};
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::openai::ModelId;
+use yas::payoff::Chooser;
 use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
@@ -251,7 +252,6 @@ impl Loading {
         let Loaded {
             mut model,
             drafter,
-            reads,
             holding,
         } = match self.opened.load(&cards) {
             Ok(ready) => ready,
@@ -264,10 +264,8 @@ impl Loading {
         let _alive = alive;
         // Pinned once the load's threads have started, which then keep every CPU.
         threads::keep_engine_core();
-        let drafts = reads.and_then(|(rule, breaker)| {
-            let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
-            Some((drafting, breaker))
-        });
+        let chooser = Chooser::default();
+        let drafts = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
         let most = if drafts.is_some() {
             model.sequence().back()
         } else {
@@ -299,7 +297,7 @@ impl Loading {
             holding,
             self.learned,
             self.log,
-            drafts,
+            drafts.as_ref(),
             teller,
             &cards.0,
         );

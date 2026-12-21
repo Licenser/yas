@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{DraftCounts, History};
+use super::DraftCounts;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::probes;
@@ -39,7 +39,7 @@ pub trait Drafts: Copy {
         model: &Self::Model<'_>,
         sequence: &mut Sequence<Self::Held>,
         tokens: &[TokenId],
-        memory: Option<&mut Sequence<Self::Kept>>,
+        memory: &mut Sequence<Self::Kept>,
     ) -> Result<Vec<f32>, GpuError>;
 
     /// The drafts of the tokens after `token`, which follows those of `sequence`, from what `memory`
@@ -111,9 +111,8 @@ pub struct Drafting<D: Drafts> {
     chooser: Chooser,
     /// The positions a sequence holds at most.
     context: TokenCount,
-    /// What the drafter keeps of the sequence, marked where the sequence is, or `None` while it
-    /// rests.
-    pub(crate) memory: Option<Sequence<D::Kept>>,
+    /// What the drafter keeps of the sequence, marked where the sequence is.
+    pub(crate) memory: Sequence<D::Kept>,
     ahead: Option<Ahead<D::Pass>>,
     counts: DraftCounts,
 }
@@ -141,7 +140,7 @@ pub struct SavedDrafting<D: Drafts> {
     drafter: D,
     chooser: Chooser,
     context: TokenCount,
-    memory: Option<Saved<<D::Kept as Parts>::Notes>>,
+    memory: Saved<<D::Kept as Parts>::Notes>,
     counts: DraftCounts,
 }
 
@@ -149,7 +148,7 @@ impl<D: Drafts> SavedDrafting<D> {
     /// Host memory it takes.
     #[must_use]
     pub fn bytes(&self) -> Bytes {
-        self.memory.as_ref().map_or(Bytes(0), Saved::bytes)
+        self.memory.bytes()
     }
 
     /// The drafting it holds, what the drafter keeps back on its GPU where it has one.
@@ -158,12 +157,10 @@ impl<D: Drafts> SavedDrafting<D> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
     pub fn restore(self) -> Result<Drafting<D>, GpuError> {
-        let load = |saved| {
-            let mut memory = self.drafter.memory();
-            memory.load(self.drafter.gpu(), saved).map(|()| memory)
-        };
+        let mut memory = self.drafter.memory();
+        memory.load(self.drafter.gpu(), self.memory)?;
         Ok(Drafting {
-            memory: self.memory.map(load).transpose()?,
+            memory,
             counts: self.counts,
             ..Drafting::new(self.drafter, self.chooser, self.context)
         })
@@ -173,11 +170,11 @@ impl<D: Drafts> SavedDrafting<D> {
 impl<D: Drafts> Drafting<D> {
     /// Decoding with the drafts of `drafter`, as many a step as `chooser` picks, within `context`.
     #[must_use]
-    pub fn new(drafter: D, chooser: impl Into<Chooser>, context: TokenCount) -> Self {
+    pub fn new(drafter: D, chooser: Chooser, context: TokenCount) -> Self {
         Self {
-            chooser: chooser.into(),
+            chooser,
             context,
-            memory: Some(drafter.memory()),
+            memory: drafter.memory(),
             drafter,
             ahead: None,
             counts: DraftCounts::default(),
@@ -190,40 +187,13 @@ impl<D: Drafts> Drafting<D> {
         Self::new(self.drafter, self.chooser.clone(), self.context)
     }
 
-    /// Has the drafter rest, keeping nothing of the sequence, or draft: after a rest from what it
-    /// reads from then on, its drafts weighed anew by a gated rule.
-    pub fn rest(&mut self, rests: bool) {
-        if rests {
-            self.memory = None;
-        } else if self.memory.is_none() {
-            self.memory = Some(self.drafter.memory());
-            if let Chooser::Set(_, history) = &mut self.chooser {
-                *history = History::default();
-            }
-        }
-    }
-
-    /// Whether the drafts that `counts` counts, those of an answer, paid, where the rule can tell.
-    #[must_use]
-    pub fn pays(&self, counts: DraftCounts) -> Option<bool> {
-        self.chooser.pays(counts)
-    }
-
-    /// Has the rule of it and of every drafting like it weigh drafts anew, for a drafter that
-    /// returns from a rest.
-    pub fn weigh_anew(&self) {
-        self.chooser.measure_anew();
-    }
-
     /// Marks what the drafter keeps where the sequence is marked, to go back to.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold the mark; the drafter starts anew there.
     pub fn mark(&mut self) -> Result<(), GpuError> {
-        if let Some(memory) = &mut self.memory {
-            memory.mark(self.drafter.gpu())?;
-        }
+        self.memory.mark(self.drafter.gpu())?;
         Ok(())
     }
 
@@ -235,11 +205,9 @@ impl<D: Drafts> Drafting<D> {
     /// When the GPU cannot copy the mark back.
     pub fn rewind(&mut self, to: Position) {
         self.ahead = None;
-        if let Some(memory) = &mut self.memory {
-            let back = memory.rewind(self.drafter.gpu(), to);
-            if back.expect("the GPU copies the mark back") != Some(to) {
-                *memory = self.drafter.memory();
-            }
+        let back = self.memory.rewind(self.drafter.gpu(), to);
+        if back.expect("the GPU copies the mark back") != Some(to) {
+            self.memory = self.drafter.memory();
         }
     }
 
@@ -249,12 +217,11 @@ impl<D: Drafts> Drafting<D> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy what the drafter keeps.
     pub fn save(&mut self) -> Result<SavedDrafting<D>, GpuError> {
-        let memory = (self.memory.as_mut()).map(|memory| memory.save(self.drafter.gpu()));
         Ok(SavedDrafting {
             drafter: self.drafter,
             chooser: self.chooser.clone(),
             context: self.context,
-            memory: memory.transpose()?,
+            memory: self.memory.save(self.drafter.gpu())?,
             counts: self.counts,
         })
     }
@@ -282,12 +249,12 @@ impl<D: Drafts> Drafting<D> {
         tokens: &[TokenId],
     ) -> Result<Vec<f32>, GpuError> {
         self.settle(model, sequence)?;
-        (self.drafter).read(model, sequence, tokens, self.memory.as_mut())
+        (self.drafter).read(model, sequence, tokens, &mut self.memory)
     }
 
     /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives the
     /// logits after it: from the step's pass when it is the next draft read, else from a pass of it
-    /// and the drafts made after it, or while the drafter rests of it alone.
+    /// and the drafts made after it.
     ///
     /// # Errors
     ///
@@ -315,9 +282,6 @@ impl<D: Drafts> Drafting<D> {
             self.chooser.push(ahead.phase, step);
         }
         self.counts.steps += 1;
-        let Some(memory) = &mut self.memory else {
-            return self.drafter.read(model, sequence, &[token], None);
-        };
         let began = Instant::now();
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
@@ -328,7 +292,8 @@ impl<D: Drafts> Drafting<D> {
         let (mut chances, mut further) = (None, Duration::ZERO);
         if let Some(plan) = plan {
             probes::draft_start(at);
-            let made = (self.drafter).draft(model, sequence, token, most, plan, memory)?;
+            let made =
+                (self.drafter).draft(model, sequence, token, most, plan, &mut self.memory)?;
             probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
             if let Some(made) = made {
                 fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
@@ -354,12 +319,9 @@ impl<D: Drafts> Drafting<D> {
     /// Takes the next fed token as picked and gives the logits after it.
     fn taken(&mut self) -> Vec<f32> {
         let ahead = self.ahead.as_mut().expect("a step's pass");
-        let memory = self
-            .memory
-            .as_mut()
-            .expect("a step of a drafter that drafts");
         ahead.taken += 1;
-        self.drafter.take(&mut ahead.pass, ahead.taken - 1, memory)
+        self.drafter
+            .take(&mut ahead.pass, ahead.taken - 1, &mut self.memory)
     }
 
     /// Takes the drafts the sampler passed over out of `sequence` in `model`: the step's pass cut

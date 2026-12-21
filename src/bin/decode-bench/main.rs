@@ -1,6 +1,6 @@
 //! Times a model decoding one fixed answer, so that setups compared decode the same tokens: the
 //! model loads as the server loads it, with the server's options and defaults, reads a prompt, then
-//! is fed the answer a token at a time, without drafts and with those of each rule asked for.
+//! is fed the answer a token at a time, without drafts and with those the server would read.
 //! With `--ab` one process times versions A and B of the code, as [`yas::variant`] switches them.
 
 #[cfg(test)]
@@ -18,7 +18,7 @@ use yas::gpu::{Gpu, GpuError};
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model::{Drafting, Model};
 use yas::openai::{Content, Message, Thinking};
-use yas::payoff::{Phase, Rule};
+use yas::payoff::{Chooser, Phase};
 use yas::progress::LoadProgress;
 use yas::prompt::{Prompt, PromptError, Prompter, PrompterError};
 use yas::replay::{Hash, Logits, Replay, Step, from_bytes, greedy, replay, to_bytes};
@@ -35,11 +35,6 @@ struct Cli {
     model: PathBuf,
     #[command(flatten)]
     options: ModelOptions,
-    /// The rules timed in turn after decoding without drafts, each telling how many of a drafter's
-    /// or a next-token layer's drafts a step reads: tuned, fixed:<drafts>, sure:<chance from 0 to
-    /// 1> or gated:<drafts kept>:<chance>; the server's when none is given.
-    #[arg(long, value_delimiter = ',')]
-    drafts: Vec<Rule>,
     /// A file whose text is the user's message.
     #[arg(long)]
     prompt: PathBuf,
@@ -87,10 +82,6 @@ enum BenchError {
     },
     #[error("{0} does not hold whole tokens")]
     Answer(PathBuf),
-    #[error(
-        "--drafts times nothing: the model decodes with no drafts without --drafter or --own-drafts"
-    )]
-    Drafts,
 }
 
 fn main() -> ExitCode {
@@ -124,7 +115,7 @@ struct Bench<'m, 'a> {
 fn run(cli: &Cli) -> Result<(), BenchError> {
     threads::start()?;
     let progress = Arc::new(LoadProgress::default());
-    let asked = cli.options.asked(cli.drafts.first().copied());
+    let asked = cli.options.asked();
     let (opened, _) = Opened::open(&cli.model, asked, &progress)?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
@@ -139,11 +130,9 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let Loaded {
         model,
         drafter,
-        reads,
         holding,
     } = opened.load(&cards)?;
     threads::keep_engine_core();
-    let rules = rules(&cli.drafts, reads.map(|(rule, _)| rule)).ok_or(BenchError::Drafts)?;
     let answer = answer(cli, &model, &prompt.tokens)?;
     let bench = Bench {
         model: &model,
@@ -157,13 +146,14 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         return bench.compare();
     }
     bench.time("", None, cli.hash)?;
-    for rule in rules {
-        let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context);
-        bench.time(
-            &format!(" with {}", named(rule)),
-            drafting.as_ref(),
-            cli.hash,
-        )?;
+    let drafting = Drafting::of(
+        &model,
+        drafter.as_ref(),
+        Chooser::default(),
+        holding.context,
+    );
+    if drafting.is_some() {
+        bench.time(" with drafts", drafting.as_ref(), cli.hash)?;
     }
     Ok(())
 }
@@ -174,16 +164,6 @@ fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
         path: path.to_owned(),
         source,
     })
-}
-
-/// The rules to time for a model that reads its drafts by `served`, if it has any: those `asked`
-/// for, or the served one; `None` where some are asked for a model without drafts.
-fn rules(asked: &[Rule], served: Option<Rule>) -> Option<Vec<Rule>> {
-    match (asked, served) {
-        ([], served) => Some(served.into_iter().collect()),
-        (asked, Some(_)) => Some(asked.to_vec()),
-        (_, None) => None,
-    }
 }
 
 /// The answer in the file `cli` names, which first gets the greedy answer of `model` to `prompt`
@@ -306,14 +286,6 @@ impl Bench<'_, '_> {
             .collect();
         summary("decode", "ms a token", &decodes);
         Ok(())
-    }
-}
-
-/// What `rule` is called in the output.
-fn named(rule: Rule) -> String {
-    match rule {
-        Rule::Tuned => Rule::TUNED.to_owned(),
-        Rule::Set(verify) => format!("{verify:?}"),
     }
 }
 
