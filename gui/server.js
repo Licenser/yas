@@ -1,5 +1,5 @@
 // What the page asks of the server: its model and how far its load has come, an answer as it is
-// written, a text's HTML, its stats and its experts.
+// written, a text's HTML, its stats, its experts and GLADOS's scene.
 
 // Where the browser keeps the API key between visits.
 export const KEY = "yas-key";
@@ -56,6 +56,11 @@ export class Server {
   async experts(heat) {
     const by = heat ? `?heat=${encodeURIComponent(heat)}` : "";
     return (await this.ask(`/api/experts${by}`)).json();
+  }
+
+  // GLADOS's scene of its work since the last ask, from a page that asks again in `every` ms.
+  async glados(every) {
+    return (await this.ask(`/api/glados?every_ms=${every}`)).json();
   }
 
   // The HTML of a markdown text.

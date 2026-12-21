@@ -39,6 +39,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("copy.js", include_bytes!("../gui/copy.js")),
     ("effort.js", include_bytes!("../gui/effort.js")),
     ("experts.js", include_bytes!("../gui/experts.js")),
+    ("glados.js", include_bytes!("../gui/glados.js")),
     ("icon.svg", include_bytes!("../gui/icon.svg")),
     (INDEX, include_bytes!("../gui/index.html")),
     ("loading.js", include_bytes!("../gui/loading.js")),

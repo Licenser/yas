@@ -24,6 +24,7 @@
   <nav class="tabs" aria-label="Views">
     <a class="tab" href="#chat" target="_self">Chat</a>
     <a class="tab" href="#stats" target="_self">Stats</a>
+    <a class="tab" href="#glados" target="_self">GLADOS</a>
   </nav>
   <span class="bar__model" id="model"></span>
 </header>
@@ -79,10 +80,19 @@
     </div>
     <figure class="card chart" id="experts"></figure>
   </section>
+  <section id="glados" class="view glados" aria-label="GLADOS" hidden>
+    <p class="notice" id="glados-notice" role="status" hidden></p>
+    <div class="glados__drawing" id="glados-drawing" hidden>
+      <div class="heat__legend" id="glados-legend"></div>
+      <svg class="glados__map" id="glados-map" role="img" aria-label="The machine's parts and links, each coloured by how busy it was"></svg>
+    </div>
+    <div class="card glados__panel" id="glados-panel" hidden></div>
+  </section>
 </main>
 <noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
 <script type="module" src="gui/app.js"></script>
 <script type="module" src="gui/chat.js"></script>
 <script type="module" src="gui/stats.js"></script>
+<script type="module" src="gui/glados.js"></script>
 </body>
 </html>

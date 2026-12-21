@@ -1252,6 +1252,33 @@ select {
   --fill: var(--track);
 }
 
+/* GLADOS's machine: its parts and links at the scene's own size, which the view scrolls. */
+.glados .notice {
+  padding: 0;
+  color: var(--ink-2);
+}
+
+.glados__drawing {
+  width: max-content;
+  margin: 0 auto;
+}
+
+.glados__map {
+  display: block;
+}
+
+/* The panel of what the pointer is over follows it, and may cover the drawing. */
+.glados__panel {
+  --cut: 8px;
+  --fill: var(--raised);
+  position: fixed;
+  z-index: 10;
+  padding: 8px 12px;
+  font: 12px/1.5 var(--mono);
+  white-space: pre;
+  pointer-events: none;
+}
+
 /* The model's load, above the conversation until the model is ready. */
 .loading {
   width: calc(100% - 32px);
