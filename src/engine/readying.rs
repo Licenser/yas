@@ -1,5 +1,5 @@
 //! Readies the cards for a read after an answer where that is worth it: what requests took after readying and after
-//! none tells what it saves long reads and what it costs the answers to short requests.
+//! none tells what it saves long reads and what it costs the answers to short requests, and how sure that is.
 
 #[cfg(test)]
 mod tests;
@@ -8,6 +8,9 @@ use super::Desk;
 use super::between::Work;
 use super::following::{After, Followed};
 use crate::tokens::TokenCount;
+use rand::rngs::StdRng;
+use rand::{Rng, RngExt};
+use std::f64::consts::TAU;
 use std::fmt;
 use std::time::Duration;
 
@@ -25,6 +28,8 @@ pub(super) struct Readying {
     outcomes: Outcomes,
     /// The fewest tokens of a long read.
     long: TokenCount,
+    /// Draws what readying may save and cost, so that the choice less sure to pay is still made as often as it may.
+    rng: StdRng,
 }
 
 impl Readying {
@@ -37,6 +42,7 @@ impl Readying {
             turn: false,
             outcomes: Outcomes::default(),
             long,
+            rng: rand::make_rng(),
         }
     }
 
@@ -91,8 +97,14 @@ impl Work<Desk<'_, '_, '_, '_>> for Readying {
             return false;
         };
         let readies = if let Some(odds) = Odds::of(&followed, &self.outcomes) {
-            tracing::info!("after {after}, {odds}");
-            long && odds.worth()
+            let drawn = long && odds.drawn(&mut self.rng);
+            let choice = match (long, drawn == odds.worth()) {
+                (false, _) => "",
+                (true, true) => ", and so drawn",
+                (true, false) => ", but drawn otherwise",
+            };
+            tracing::info!("after {after}, {odds}{choice}");
+            drawn
         } else {
             if long {
                 tracing::info!(
@@ -125,35 +137,76 @@ impl Work<Desk<'_, '_, '_, '_>> for Readying {
     }
 }
 
-/// The mean of some values.
+/// The mean of some values, and how far it may lie from theirs.
 #[derive(Clone, Copy, Debug, Default)]
-struct Mean {
+struct Measured {
     count: u64,
-    sum: f64,
+    mean: f64,
+    /// The sum of the squares of the values' distances from their mean.
+    squares: f64,
 }
 
-impl Mean {
+impl Measured {
     fn add(&mut self, value: f64) {
         self.count += 1;
-        self.sum += value;
+        let off = value - self.mean;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "counts of requests, far below 2^52"
+        )]
+        let count = self.count as f64;
+        self.mean += off / count;
+        self.squares += off * (value - self.mean);
     }
 
-    /// Their mean, none before any.
+    /// Their mean and its spread; none before two values.
     #[expect(
         clippy::cast_precision_loss,
         reason = "counts of requests, far below 2^52"
     )]
-    fn of(self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / self.count as f64)
+    fn guess(self) -> Option<Guess> {
+        let count = self.count as f64;
+        (self.count > 1).then(|| Guess {
+            mean: self.mean,
+            spread: self.squares / (count - 1.0) / count,
+        })
     }
+}
+
+/// A value as measured: its mean, and the variance of that mean.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Guess {
+    mean: f64,
+    spread: f64,
+}
+
+impl Guess {
+    /// By how much `self` exceeds `other`.
+    fn less(self, other: Self) -> Self {
+        Self {
+            mean: self.mean - other.mean,
+            spread: self.spread + other.spread,
+        }
+    }
+
+    /// A value it may well be, drawn as likely as the measurements make it.
+    fn draw(self, rng: &mut impl Rng) -> f64 {
+        self.mean + self.spread.sqrt() * normal(rng)
+    }
+}
+
+/// A draw of the standard normal, by the Box-Muller transform.
+fn normal(rng: &mut impl Rng) -> f64 {
+    let (above, turn) = (1.0 - rng.random::<f64>(), rng.random::<f64>());
+    (-2.0 * above.ln()).sqrt() * (TAU * turn).cos()
 }
 
 /// What requests took after one choice: the seconds of a token of their long reads, by the doubling of their tokens,
 /// and those of a token of the answers to the others.
 #[derive(Clone, Debug, Default)]
 struct Took {
-    reads: Vec<Mean>,
-    answers: Mean,
+    reads: Vec<Measured>,
+    answers: Measured,
 }
 
 impl Took {
@@ -171,7 +224,7 @@ impl Took {
         if let Some(read) = read.filter(|&(tokens, _)| tokens >= long) {
             let doubling = read.0.0.max(1).ilog2() as usize;
             if self.reads.len() <= doubling {
-                self.reads.resize(doubling + 1, Mean::default());
+                self.reads.resize(doubling + 1, Measured::default());
             }
             if let Some(took) = per_token(read) {
                 self.reads[doubling].add(took);
@@ -190,27 +243,42 @@ struct Outcomes {
 }
 
 impl Outcomes {
-    /// The seconds of a token that readying saved long reads: of the doublings of tokens that reads after both had,
-    /// each weighing as many reads as it had; none before such reads.
+    /// The seconds of a token that readying saved long reads: of the doublings of tokens that two reads after each
+    /// had, each weighing as many reads as it had; none before such reads.
     #[expect(
         clippy::cast_precision_loss,
         reason = "counts of requests, far below 2^52"
     )]
-    fn saved(&self) -> Option<f64> {
-        let (mut reads, mut saved) = (0.0, 0.0);
-        for (not, readied) in self.not.reads.iter().zip(&self.readied.reads) {
-            if let (Some(before), Some(after)) = (not.of(), readied.of()) {
-                let these = (not.count + readied.count) as f64;
-                reads += these;
-                saved += these * (before - after);
+    fn saved(&self) -> Option<Guess> {
+        let alike = self.not.reads.iter().zip(&self.readied.reads);
+        let saved = alike.filter_map(|(not, readied)| {
+            let these = (not.count + readied.count) as f64;
+            Some((these, not.guess()?.less(readied.guess()?)))
+        });
+        let saved: Vec<_> = saved.collect();
+        let reads: f64 = saved.iter().map(|&(these, _)| these).sum();
+        (reads > 0.0).then(|| {
+            let share = |these: f64| these / reads;
+            Guess {
+                mean: saved
+                    .iter()
+                    .map(|&(these, saved)| share(these) * saved.mean)
+                    .sum(),
+                spread: (saved.iter())
+                    .map(|&(these, saved)| share(these).powi(2) * saved.spread)
+                    .sum(),
             }
-        }
-        (reads > 0.0).then(|| saved / reads)
+        })
     }
 
-    /// The seconds of a token that readying cost the answers to short requests; none before answers after both.
-    fn cost(&self) -> Option<f64> {
-        Some(self.readied.answers.of()? - self.not.answers.of()?)
+    /// The seconds of a token that readying cost the answers to short requests; none before two answers after each.
+    fn cost(&self) -> Option<Guess> {
+        Some(
+            self.readied
+                .answers
+                .guess()?
+                .less(self.not.answers.guess()?),
+        )
     }
 }
 
@@ -224,9 +292,9 @@ struct Odds {
     /// The tokens the requests after such answers answered on average.
     answered: f64,
     /// The seconds of a token that readying saved long reads.
-    saved: f64,
+    saved: Guess,
     /// The seconds of a token that readying cost the answers to short requests.
-    cost: f64,
+    cost: Guess,
 }
 
 impl Odds {
@@ -242,19 +310,25 @@ impl Odds {
         })
     }
 
-    /// The seconds readying saves the next request, on average.
-    fn saves(&self) -> f64 {
-        self.long * self.read * self.saved
+    /// The seconds readying saves the next request, on average, where it saves long reads `saved` a token.
+    fn saves(&self, saved: f64) -> f64 {
+        self.long * self.read * saved
     }
 
-    /// The seconds readying costs the next request, on average.
-    fn costs(&self) -> f64 {
-        (1.0 - self.long) * self.answered * self.cost
+    /// The seconds readying costs the next request, on average, where it costs short answers `cost` a token.
+    fn costs(&self, cost: f64) -> f64 {
+        (1.0 - self.long) * self.answered * cost
     }
 
-    /// Whether readying saves more than it costs.
+    /// Whether readying saves more than it costs, as measured.
     fn worth(&self) -> bool {
-        self.saves() > self.costs()
+        self.saves(self.saved.mean) > self.costs(self.cost.mean)
+    }
+
+    /// Whether readying saves more than it costs, as drawn from what it may well save and cost: the less sure the
+    /// measurements, the more often the choice they favour less is drawn.
+    fn drawn(&self, rng: &mut impl Rng) -> bool {
+        self.saves(self.saved.draw(rng)) > self.costs(self.cost.draw(rng))
     }
 }
 
@@ -262,20 +336,24 @@ impl fmt::Display for Odds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ms = |seconds: f64| seconds * 1e3;
         let us = |seconds: f64| seconds * 1e6;
-        let (saves, costs) = (ms(self.saves()), ms(self.costs()));
+        let (saves, costs) = (
+            ms(self.saves(self.saved.mean)),
+            ms(self.costs(self.cost.mean)),
+        );
         let worth = if self.worth() {
             "worth it"
         } else {
             "not worth it"
         };
         let (long, read, answered) = (self.long * 100.0, self.read, self.answered);
-        let (per_read, per_answer) = (us(self.saved), us(self.cost));
+        let (per_read, per_answer) = (us(self.saved.mean), us(self.cost.mean));
+        let (read_off, answer_off) = (us(self.saved.spread.sqrt()), us(self.cost.spread.sqrt()));
         write!(
             f,
             "readying the cards for a read saves the next request {saves:.1} ms and costs it {costs:.1} ms, \
              {worth}: {long:.0}% of the requests after it read long, {read:.0} tokens, and readying saved long \
-             reads {per_read:.2} us a token; the requests after it answered {answered:.0} tokens, and readying \
-             cost the answers to short ones {per_answer:.2} us a token"
+             reads {per_read:.2} ± {read_off:.2} us a token; the requests after it answered {answered:.0} tokens, \
+             and readying cost the answers to short ones {per_answer:.2} ± {answer_off:.2} us a token"
         )
     }
 }
