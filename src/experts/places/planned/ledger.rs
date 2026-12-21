@@ -9,11 +9,12 @@ use crate::experts::{ExpertId, Owner};
 use crate::program;
 use std::collections::VecDeque;
 use yas_plan::executor::{
-    Copying, Dropping, Executor, ExecutorError, Input, Instance, Output, Updating,
+    Copying, Dropping, Executor, ExecutorError, Input, Instance, Output, Updating, Wait, Waiting,
 };
+use yas_plan::flow::{By, Flows, Shown};
 use yas_plan::live::{DISK, card_of, pool_of};
 use yas_plan::plan::{Item, Plan, Transition};
-use yas_plan::units;
+use yas_plan::units::{self, LaneId};
 
 /// What the places are to do for a plan, in turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +49,14 @@ pub(super) enum Order {
     Table { card: usize, row: usize },
 }
 
-/// A move on its way, to card `up` where it goes to one.
+/// A move on its way, of `bytes` over `lane`, to card `up` where it goes to one.
 #[derive(Clone, Copy, Debug)]
 struct Underway {
     instance: Instance,
     expert: Owner,
     up: Option<usize>,
+    lane: LaneId,
+    bytes: units::Bytes,
 }
 
 /// The executor of a plan and what its moves come to so far.
@@ -117,8 +120,13 @@ impl Ledger {
         self.out.extend(self.late.drain(..).map(Output::Copy));
     }
 
-    /// The next order, where `lent` tells whether memory lent to a card holds an expert as it is then.
-    pub(super) fn next(&mut self, lent: impl Fn(usize, Owner) -> bool) -> Option<Order> {
+    /// The next order, where `lent` tells whether memory lent to a card holds an expert as it is then;
+    /// counts the drops and the copies that wait for a slot in `counts`, where given.
+    pub(super) fn next(
+        &mut self,
+        lent: impl Fn(usize, Owner) -> bool,
+        mut counts: Option<&mut Flows>,
+    ) -> Option<Order> {
         loop {
             if let Some(order) = self.orders.pop_front() {
                 return Some(order);
@@ -131,8 +139,21 @@ impl Ledger {
             self.at += 1;
             match output {
                 Output::Copy(copying) => self.copy(copying, &lent),
-                Output::Drop(dropping) => self.drop(dropping),
+                Output::Drop(dropping) => {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.dropped(dropping.pool);
+                    }
+                    self.drop(dropping);
+                }
                 Output::Update(updating) => self.update(updating),
+                Output::Wait(Waiting {
+                    wait: Some(Wait::Lane { lane }),
+                    ..
+                }) => {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.waited_for_slot(lane);
+                    }
+                }
                 Output::Compute(_)
                 | Output::Wait(_)
                 | Output::WouldExpire(_)
@@ -141,19 +162,35 @@ impl Ledger {
         }
     }
 
-    /// Notes that the move `instance` came and was taken in.
+    /// Notes that the move `instance` came and was taken in, and counts it in `counts`, where given.
     ///
     /// # Panics
     ///
     /// When no such move is on its way.
-    pub(super) fn arrived(&mut self, instance: Instance) {
+    pub(super) fn arrived(&mut self, instance: Instance, counts: Option<&mut Flows>) {
         let at = self
             .underway
             .iter()
             .position(|one| one.instance == instance);
         #[cfg(feature = "glados-program")]
         program::arrived(instance);
-        let Underway { expert, up, .. } = self.underway.swap_remove(at.expect("a move on its way"));
+        let Underway {
+            expert,
+            up,
+            lane,
+            bytes,
+            ..
+        } = self.underway.swap_remove(at.expect("a move on its way"));
+        if let Some(counts) = counts {
+            let (row, ExpertId(index)) = expert;
+            let (row, index) = (u32::try_from(row), u32::try_from(index));
+            counts.arrived(Shown {
+                expert: units::ExpertId::new(row.expect("a row"), index.expect("an expert")),
+                lane,
+                by: By::Plan,
+                bytes,
+            });
+        }
         if let Some(card) = up {
             if self.executor.machine().row(pool_of(card)).is_some() {
                 self.landed.push((card, expert));
@@ -238,6 +275,8 @@ impl Ledger {
             instance,
             expert,
             up,
+            lane: copying.lane,
+            bytes: copying.bytes,
         });
     }
 

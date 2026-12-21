@@ -97,6 +97,15 @@ const PAD: f64 = 4.0;
 /// How far apart links between the same two parts run.
 const TRACK: f64 = 14.0;
 
+/// The width of the dot a move is drawn as.
+pub const DOT: f64 = 9.0;
+/// The most moves a link shows at once: as many as lie a dot apart along the shortest link, which
+/// spans at least the gutter or a cell's height.
+pub const DOTS: usize = {
+    let shortest = if GUTTER < cell() { GUTTER } else { cell() };
+    (shortest / (2.0 * DOT)) as usize
+};
+
 /// The height of a label of `lines` lines.
 fn tall(lines: usize) -> f64 {
     2.0 * PAD + lines as f64 * LETTERING.line
@@ -354,4 +363,5 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
         y: height + MARGIN,
     };
     scene.lettering = LETTERING;
+    scene.dot = DOT;
 }

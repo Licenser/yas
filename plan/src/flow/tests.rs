@@ -1,6 +1,7 @@
 use super::{By, Doublings, Flows, Recent, Shown};
 use crate::machine::Device;
 use crate::plan::Item;
+use crate::scene::DOTS;
 use crate::units::{
     Bytes, DeviceId, ExpertId, LaneId, Layer, Measured, PoolId, Rate, Rates, Seconds,
 };
@@ -11,7 +12,9 @@ use proptest::prelude::*;
 #[derive(Clone, Debug)]
 enum Event {
     Stepped(Seconds, Seconds),
+    Passed(Seconds, Seconds),
     Moved(LaneId, By, Bytes),
+    Arrived(Shown),
     WaitedForSlot(LaneId),
     Dropped(PoolId),
     Ran(DeviceId, Bytes, Option<Seconds>),
@@ -22,7 +25,9 @@ enum Event {
 fn record(flows: &mut Flows, event: &Event) {
     match *event {
         Event::Stepped(time, waited) => flows.stepped(time, waited),
+        Event::Passed(time, waited) => flows.passed(time, waited),
         Event::Moved(lane, by, bytes) => flows.moved(lane, by, bytes),
+        Event::Arrived(shown) => flows.arrived(shown),
         Event::WaitedForSlot(lane) => flows.waited_for_slot(lane),
         Event::Dropped(pool) => flows.dropped(pool),
         Event::Ran(device, over, took) => flows.ran(device, over, took),
@@ -46,9 +51,19 @@ fn events() -> impl Strategy<Value = Vec<Event>> {
         (0_u32..8).prop_map(|layer| Item::Layer(Layer(layer))),
         Just(Item::Head),
     ];
+    let arrived = (lane.clone(), by.clone(), bytes.clone(), any::<u32>()).prop_map(
+        |(lane, by, bytes, index)| Shown {
+            expert: ExpertId::new(0, index),
+            lane,
+            by,
+            bytes,
+        },
+    );
     let event = prop_oneof![
         (seconds(), seconds()).prop_map(|(time, waited)| Event::Stepped(time, waited)),
+        (seconds(), seconds()).prop_map(|(time, waited)| Event::Passed(time, waited)),
         (lane.clone(), by, bytes.clone()).prop_map(|(lane, by, b)| Event::Moved(lane, by, b)),
+        arrived.prop_map(Event::Arrived),
         lane.prop_map(Event::WaitedForSlot),
         (0_u16..4).prop_map(|pool| Event::Dropped(PoolId(pool))),
         (device.clone(), bytes, proptest::option::of(seconds()))
@@ -68,7 +83,8 @@ fn rates() -> impl Strategy<Value = Rates> {
 }
 
 proptest! {
-    /// Flows counted in parts and added up, in either order, are those counted all at once.
+    /// Flows counted in parts and added up in their order are those counted all at once; in the other
+    /// order too, but for which moves are the latest.
     #[test]
     fn flows_counted_in_parts_add_up_to_the_whole(
         events in events(),
@@ -93,6 +109,7 @@ proptest! {
         let mut backward = Flows::default();
         parts.iter().rev().for_each(|part| backward += part);
         prop_assert_eq!(&forward, &whole);
+        backward.recent = whole.recent.clone();
         prop_assert_eq!(&backward, &whole);
     }
 
@@ -116,12 +133,9 @@ proptest! {
         prop_assert!((took - each).abs() <= 1e-9 * each.max(took), "{} for {}", took, each);
     }
 
-    /// Each lane keeps the latest of its own moves, the oldest first, and as many as asked for.
+    /// Each lane keeps the latest of its own moves, the oldest first, as many as a link shows.
     #[test]
-    fn each_lane_keeps_its_latest_moves(
-        each in 0_usize..5,
-        moves in vec(0_u16..4, 0..40),
-    ) {
+    fn each_lane_keeps_its_latest_moves(moves in vec(0_u16..4, 0..40)) {
         let shown = |(at, &lane): (usize, &u16)| Shown {
             expert: ExpertId::new(0, u32::try_from(at).unwrap()),
             lane: LaneId(lane),
@@ -129,11 +143,11 @@ proptest! {
             bytes: Bytes(1),
         };
         let shown: Vec<Shown> = moves.iter().enumerate().map(shown).collect();
-        let mut recent = Recent::new(each);
+        let mut recent = Recent::default();
         shown.iter().for_each(|&one| recent.push(one));
         for lane in (0..4).map(LaneId) {
             let its: Vec<Shown> = shown.iter().copied().filter(|one| one.lane == lane).collect();
-            let latest = &its[its.len().saturating_sub(each)..];
+            let latest = &its[its.len().saturating_sub(DOTS)..];
             let kept: Vec<Shown> = recent.of(lane).copied().collect();
             prop_assert_eq!(kept, latest);
         }

@@ -9,7 +9,7 @@ use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
-use yas_plan::flow::{Flows, Now, Recent};
+use yas_plan::flow::{Flows, Now};
 use yas_plan::machine::Machine;
 use yas_plan::scene::{Names, Scene, scene};
 use yas_plan::units::MoveCount;
@@ -75,14 +75,21 @@ impl Watch {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether it knows GLADOS's machine.
+    #[cfg(test)]
+    pub(crate) fn knows_machine(&self) -> bool {
+        self.shared().machine.is_some()
+    }
+
     /// Takes `machine` as GLADOS's, with what the view calls its parts.
     pub fn machine(&self, machine: Arc<Machine>, names: Names) {
         self.shared().machine = Some((machine, names));
     }
 
-    /// Adds `flows` to the next cut and takes `now` as where things stand at `at`; while the API holds
-    /// the watch, `flows` keeps its counts for the next try. A watch no page asked of for two gaps lapses.
-    pub fn publish(&self, flows: &mut Flows, now: impl FnOnce() -> Now, at: Instant) {
+    /// Adds `flows` to the next cut and takes `now` as where things stand at `at`, where it knows; while
+    /// the API holds the watch, `flows` keeps its counts for the next try. A watch no page asked of for
+    /// two gaps lapses.
+    pub fn publish(&self, flows: &mut Flows, now: impl FnOnce() -> Option<Now>, at: Instant) {
         let mut shared = match self.shared.try_lock() {
             Ok(shared) => shared,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -95,7 +102,9 @@ impl Watch {
             return;
         }
         shared.total += &taken;
-        shared.now = Some(now());
+        if let Some(now) = now() {
+            shared.now = Some(now);
+        }
     }
 
     /// What a page that asks at `at`, and again every `every`, is shown: the last cut if made within
@@ -120,7 +129,6 @@ impl Watch {
             taken: Vec::new(),
             running: Vec::new(),
             reading: MoveCount(0),
-            recent: Recent::new(0),
         };
         let now = shared.now.as_ref().unwrap_or(&quiet);
         let shown =

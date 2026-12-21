@@ -1,6 +1,6 @@
 use super::{ComponentId, Link, Linked, Names, SHADES, Scene, Shade, Source, What, scene};
 use crate::example::two_cards;
-use crate::flow::{By, Flows, Now, Recent};
+use crate::flow::{By, Flows, Now};
 use crate::live::{DISK, HOST, Told, Took, machine_of, pool_of};
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::plan::Item;
@@ -63,7 +63,6 @@ fn quiet() -> Now {
         taken: Vec::new(),
         running: Vec::new(),
         reading: MoveCount(0),
-        recent: Recent::new(0),
     }
 }
 

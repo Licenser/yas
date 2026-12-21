@@ -171,6 +171,11 @@ impl<'a> Disk<'a> {
         })
     }
 
+    /// How many reads are under way.
+    pub(super) fn reading(&self) -> usize {
+        self.reading.load(Ordering::Relaxed)
+    }
+
     /// Has a thread read expert `id` of `layer` into `home`, unless others take it over by `taken` first;
     /// gives what tells that it is there.
     ///

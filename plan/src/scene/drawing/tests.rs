@@ -1,7 +1,7 @@
 use super::super::tests::machines;
 use super::super::{Names, Scene, scene};
 use super::{Frame, LETTERING, Label, PAD};
-use crate::flow::{By, Flows, Now, Recent};
+use crate::flow::{By, Flows, Now};
 use crate::machine::Machine;
 use crate::units::{Bytes, DeviceId, LaneId, MoveCount, Seconds};
 use proptest::collection::vec;
@@ -55,7 +55,7 @@ proptest! {
             flows.ran(DeviceId(device), Bytes(bytes), None);
         }
         flows.stepped(Seconds(f64::from(ticks) / 1024.0), Seconds(0.0));
-        let now = Now { taken: Vec::new(), running: Vec::new(), reading: MoveCount(0), recent: Recent::new(0) };
+        let now = Now { taken: Vec::new(), running: Vec::new(), reading: MoveCount(0) };
         let scene = scene(&machine, &names, &flows, &now);
 
         let labels = labels(&scene);

@@ -15,6 +15,7 @@ mod pool;
 #[cfg(test)]
 mod tests;
 pub mod unused;
+mod watched;
 
 use crate::experts::added::{Added, Stepped};
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
@@ -37,6 +38,7 @@ use crate::experts::places::long::{LongPasses, UnderWay};
 use crate::experts::places::moves::Returning;
 pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
+use crate::experts::places::watched::Watched;
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
@@ -353,6 +355,8 @@ struct State<'a> {
     unplanned: bool,
     /// The places that a plan has free.
     vacant: Vacant,
+    /// What the passes come to while a page watches GLADOS's work.
+    watched: Watched,
 }
 
 /// Where the time after a step's head has come to.
@@ -456,6 +460,7 @@ impl<'a> Places<'a> {
                 moves: Moves::default(),
                 unplanned: false,
                 vacant: Vacant::default(),
+                watched: Watched::default(),
             }),
         }))
     }
@@ -739,6 +744,7 @@ impl<'a> Places<'a> {
         let began = Instant::now();
         let mut state = self.state();
         state.stop_readying();
+        state.watched.begin();
         let step = state.is_step(tokens);
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
@@ -2727,7 +2733,8 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn end(mut self) -> Result<(), GpuError> {
-        if self.state.is_step(self.tokens) && !self.state.looped_alone(&self.rows) {
+        let step = self.state.is_step(self.tokens) && !self.state.looped_alone(&self.rows);
+        if step {
             self.state.after_head = AfterHead::Stepped;
         }
         if self.under_way() == Some(Part::Head) {
@@ -2749,6 +2756,7 @@ impl<'a> Held<'_, 'a> {
             } else {
                 self.state.by_plan(ByPlan::end)?;
             }
+            self.state.tell_watch(step);
             return self.report();
         }
         let retries = mem::take(&mut self.state.retries);
@@ -2772,6 +2780,7 @@ impl<'a> Held<'_, 'a> {
         if let Some((disk, card)) = disk.as_mut().zip(card) {
             disk.queued = Some(Copied::queued(card.gpu)?);
         }
+        self.state.tell_watch(step);
         self.report()
     }
 

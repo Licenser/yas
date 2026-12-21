@@ -4,9 +4,9 @@ use proptest::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yas_plan::example::one_card;
-use yas_plan::flow::{Flows, Now, Recent};
-use yas_plan::scene::Names;
-use yas_plan::units::{MoveCount, Seconds};
+use yas_plan::flow::{By, Flows, Now, Shown};
+use yas_plan::scene::{Linked, Names};
+use yas_plan::units::{Bytes, ExpertId, LaneId, MoveCount, Seconds};
 
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -31,7 +31,6 @@ fn now() -> Now {
         taken: Vec::new(),
         running: Vec::new(),
         reading: MoveCount(0),
-        recent: Recent::new(0),
     }
 }
 
@@ -53,18 +52,18 @@ fn an_ask_turns_the_watch_on_for_twice_the_gap_between_asks() {
     assert!(!watch.watched());
     watch.asked(start, EVERY);
     assert!(watch.watched());
-    watch.publish(&mut stepped(1), now, later(start, 1_900));
+    watch.publish(&mut stepped(1), || Some(now()), later(start, 1_900));
     assert!(watch.watched());
-    watch.publish(&mut stepped(1), now, later(start, 2_100));
+    watch.publish(&mut stepped(1), || Some(now()), later(start, 2_100));
     assert!(!watch.watched());
 
     let first = later(start, 3_000);
     watch.asked(first, EVERY);
     let second = later(first, 1_900);
     watch.asked(second, EVERY);
-    watch.publish(&mut stepped(1), now, later(second, 3_700));
+    watch.publish(&mut stepped(1), || Some(now()), later(second, 3_700));
     assert!(watch.watched());
-    watch.publish(&mut stepped(1), now, later(second, 3_900));
+    watch.publish(&mut stepped(1), || Some(now()), later(second, 3_900));
     assert!(!watch.watched());
 }
 
@@ -74,12 +73,12 @@ fn counts_no_page_watched_are_never_shown() {
     let watch = watch();
     let start = Instant::now();
     let mut flows = stepped(2);
-    watch.publish(&mut flows, now, start);
+    watch.publish(&mut flows, || Some(now()), start);
     assert_eq!(flows, Flows::default());
     assert!(!watch.watched());
     assert_eq!(steps(&watch.asked(later(start, 10), EVERY)), 0);
 
-    watch.publish(&mut stepped(3), now, later(start, 500));
+    watch.publish(&mut stepped(3), || Some(now()), later(start, 500));
     assert_eq!(steps(&watch.asked(later(start, 10_000), EVERY)), 0);
 }
 
@@ -89,12 +88,45 @@ fn asks_within_half_a_gap_share_a_cut() {
     let watch = watch();
     let start = Instant::now();
     watch.asked(start, EVERY);
-    watch.publish(&mut stepped(2), now, later(start, 100));
+    watch.publish(&mut stepped(2), || Some(now()), later(start, 100));
     let cut = watch.asked(later(start, 1_000), EVERY);
     assert_eq!(steps(&cut), 2);
-    watch.publish(&mut stepped(1), now, later(start, 1_100));
+    watch.publish(&mut stepped(1), || Some(now()), later(start, 1_100));
     assert_eq!(watch.asked(later(start, 1_300), EVERY), cut);
     assert_eq!(steps(&watch.asked(later(start, 2_000), EVERY)), 1);
+}
+
+/// The moves over each lane that a cut shows.
+fn shown(glados: &Glados) -> Vec<Vec<Shown>> {
+    let links = &glados.scene.as_ref().unwrap().links;
+    let ways = links.iter().flat_map(|link| match &link.what {
+        Linked::Queue { ways, .. } => ways.as_slice(),
+        Linked::Runs => &[],
+    });
+    ways.map(|way| way.recent.clone()).collect()
+}
+
+/// A cut shows the moves made since the cut before, and none over a lane that made none since.
+#[test]
+fn a_cut_shows_only_the_moves_within_it() {
+    let watch = watch();
+    let start = Instant::now();
+    watch.asked(start, EVERY);
+    let mut moved = stepped(1);
+    let read = Shown {
+        expert: ExpertId::new(0, 3),
+        lane: LaneId(0),
+        by: By::Plan,
+        bytes: Bytes(1 << 20),
+    };
+    moved.arrived(read);
+    watch.publish(&mut moved, || Some(now()), later(start, 100));
+    let ways = shown(&watch.asked(later(start, 1_000), EVERY));
+    assert!(ways.iter().flatten().eq([&read]), "{ways:?}");
+
+    watch.publish(&mut stepped(1), || Some(now()), later(start, 1_100));
+    let ways = shown(&watch.asked(later(start, 2_000), EVERY));
+    assert!(ways.iter().all(Vec::is_empty), "{ways:?}");
 }
 
 /// A watch that knows no machine yet shows no scene, though it records.
@@ -126,7 +158,7 @@ proptest! {
             let mut told = false;
             let tell = || {
                 told = true;
-                now()
+                Some(now())
             };
             watch.publish(&mut flows, tell, later(asked, after));
             prop_assert_eq!(told, !held);
@@ -143,7 +175,7 @@ proptest! {
                 since = 0;
             }
         }
-        watch.publish(&mut flows, now, later(asked, 100));
+        watch.publish(&mut flows, || Some(now()), later(asked, 100));
         let last = steps(&watch.asked(asked + EVERY, EVERY));
         prop_assert_eq!(shown + last, published);
     }

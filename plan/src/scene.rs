@@ -6,7 +6,7 @@ mod drawing;
 mod tests;
 mod words;
 
-pub use drawing::{Frame, LETTERING, Label, Lettering, Look, Point};
+pub use drawing::{DOT, DOTS, Frame, LETTERING, Label, Lettering, Look, Point};
 
 use crate::flow::{DeviceWork, Flows, Moves, Now, Shown};
 use crate::machine::Machine;
@@ -163,7 +163,7 @@ pub struct Way {
     pub picks: Option<Flowing>,
     /// The copies that waited for a free slot, a second of the steps' time.
     pub slot_waits: Option<PerSecond>,
-    /// Its latest moves, the oldest first.
+    /// Its latest moves of the steps shown, the oldest first.
     pub recent: Vec<Shown>,
 }
 
@@ -203,9 +203,9 @@ pub struct Link {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Scene {
     pub steps: StepCount,
-    /// The steps a second of their time.
+    /// The steps a second of the passes' time.
     pub steps_per_second: Option<PerSecond>,
-    /// The share of the steps' time they waited for moves.
+    /// The share of the passes' time they waited for moves.
     pub waited: Option<Share>,
     /// The steps a second and the share waited, in words.
     pub summary: String,
@@ -220,6 +220,8 @@ pub struct Scene {
     /// The width and height of the drawing.
     pub size: Point,
     pub lettering: Lettering,
+    /// The width of a move's dot.
+    pub dot: f64,
 }
 
 /// The scene of what `flows` came to on `machine`, where things stand as `now` says.
@@ -330,7 +332,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
                     plan: Flowing::of(flow.plan, time),
                     picks: Flowing::of(flow.picks, time),
                     slot_waits: per(flow.slot_waits.0 as f64, time).map(PerSecond),
-                    recent: now.recent.of(lane).copied().collect(),
+                    recent: flows.recent.of(lane).copied().collect(),
                 }
             })
             .collect();
@@ -388,6 +390,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
         shades: SHADES,
         size: Point::default(),
         lettering: LETTERING,
+        dot: DOT,
     };
     drawing::draw(machine, &mut scene);
     scene

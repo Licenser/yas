@@ -25,6 +25,7 @@ use yas::prompt::{Prompter, PrompterError};
 use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
 use yas::stats::Board;
+use yas::stats::glados::Watch;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
@@ -163,6 +164,7 @@ fn start(
         Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
     let loading = Loading {
         board: Arc::clone(engine.board()),
+        watch: Arc::clone(engine.watch()),
         opened,
         learned,
         log,
@@ -227,6 +229,8 @@ fn wait(
 struct Loading {
     /// Where the engine thread tells what its answers came to.
     board: Arc<Board>,
+    /// Where it tells a page that watches GLADOS's work what the passes come to.
+    watch: Arc<Watch>,
     opened: Opened,
     learned: Option<Learned>,
     /// Where the engine thread logs each answered request.
@@ -264,6 +268,7 @@ impl Loading {
         };
         // Dropped before the model, whose memory takes seconds to free, also in a panic.
         let _alive = alive;
+        model.places().watch(self.watch);
         // Pinned once the load's threads have started, which then keep every CPU.
         threads::keep_engine_core();
         let chooser = Chooser::default();

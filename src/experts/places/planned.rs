@@ -36,6 +36,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 use std::{io, iter, mem, thread};
 use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
+use yas_plan::flow::Now;
 use yas_plan::heat::Heats;
 #[cfg(feature = "glados-program")]
 use yas_plan::live::DISK;
@@ -43,7 +44,7 @@ use yas_plan::live::{HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
 use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Item, Plan, Transition};
-use yas_plan::units::{self, ExpertSet, Experts, PoolId};
+use yas_plan::units::{self, ExpertSet, Experts, MoveCount, PoolId};
 
 /// Places that hold no expert.
 #[derive(Debug, Default)]
@@ -443,7 +444,7 @@ impl<'a> State<'a> {
             marked: (0, Vec::new()),
             coming: Vec::new(),
             landed: Vec::new(),
-            planner: Beside::start(model, twice, sized(reads))?,
+            planner: Beside::start(model, twice, sized(reads), self.watched.shared())?,
             by: HeatsOf::Steps,
             log: Log::default(),
             changed: true,
@@ -828,7 +829,9 @@ impl<'a> Planned<'a> {
         }
         if let Some((since, missing)) = wait {
             probes::move_wait_done();
-            self.log.waited(item, since.elapsed(), missing);
+            let took = since.elapsed();
+            self.log.waited(item, took, missing);
+            state.watched.waited(took);
             #[cfg(feature = "glados-program")]
             program::waited(item, since, missing.map(|(expert, _)| expert));
         }
@@ -841,6 +844,23 @@ impl<'a> Planned<'a> {
         let missing = executor.missing()?;
         let action = executor.action(missing.instance)?;
         Some((missing.expert, *action))
+    }
+
+    /// Where things stand by the plan: the places it has taken and the copies its queues run, with
+    /// `reading` reads from disk under way.
+    pub(super) fn now(&self, reading: MoveCount) -> Now {
+        let executor = self.ledger.executor();
+        let machine = executor.machine();
+        let taken = machine
+            .pool_ids()
+            .map(|(pool, _)| executor.taken(pool).collect());
+        let running = machine.lane_ids();
+        let running = running.map(|(lane, _)| MoveCount(u64::from(executor.running(lane))));
+        Now {
+            taken: taken.collect(),
+            running: running.collect(),
+            reading,
+        }
     }
 
     /// What the page shows of the plan and of the steps so far, with the experts on `cards`.
@@ -873,7 +893,7 @@ impl<'a> Planned<'a> {
             }
             let (instance, coming) = self.coming.remove(at);
             self.take_in(state, coming);
-            self.ledger.arrived(instance);
+            self.ledger.arrived(instance, state.watched.counts());
             self.carry_out(state)?;
             any = true;
         }
@@ -965,7 +985,7 @@ impl<'a> Planned<'a> {
     fn carry_out(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         loop {
             let lent = |card: usize, expert| state.cards[card].holds(expert);
-            let Some(order) = self.ledger.next(lent) else {
+            let Some(order) = self.ledger.next(lent, state.watched.counts()) else {
                 return Ok(());
             };
             self.order(state, order)?;

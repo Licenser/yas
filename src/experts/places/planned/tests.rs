@@ -14,6 +14,7 @@ use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Tokens, opened_for_models};
 use crate::rows::RowKernels;
+use crate::stats::glados::Watch;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::iter;
@@ -474,6 +475,36 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
                 }
             }
         }
+    }
+}
+
+/// While a page watches, steps by a plan show it GLADOS's machine, each step, and the places the plan holds on the
+/// card.
+#[test]
+fn a_watched_plan_shows_its_machine_steps_and_places() {
+    let mut rng = StdRng::seed_from_u64(72);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        let watch = Arc::new(Watch::default());
+        places.watch(Arc::clone(&watch));
+        plan(&places, &layers, &mut rng);
+        let start = Instant::now();
+        let every = Duration::from_secs(1);
+        watch.asked(start, every);
+        let mut steps = 0;
+        while steps == 0 || !watch.knows_machine() {
+            assert!(steps < 2000, "the planner shows its machine");
+            step(&places, &layers, &tokens(1, &mut rng));
+            steps += 1;
+        }
+        let shown = serde_json::to_value(watch.asked(start + every, every)).unwrap();
+        let scene = &shown["scene"];
+        assert_eq!(scene["steps"], steps);
+        let card = &scene["components"][usize::from(pool_of(0).0)]["what"];
+        assert!(
+            card["taken"].as_u64().is_some_and(|taken| taken > 0),
+            "{card}"
+        );
     }
 }
 

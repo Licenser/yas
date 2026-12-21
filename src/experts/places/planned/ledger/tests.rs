@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::mem;
 use yas_plan::example::{self, Skew};
 use yas_plan::executor::{Executor, Holdings, Input, Instance};
+use yas_plan::flow::Flows;
 use yas_plan::heat::Heats;
 use yas_plan::live::{HOST, card_of};
 use yas_plan::machine::Machine;
@@ -146,6 +147,8 @@ struct Run<'m> {
     /// Where the transitions so far put the experts.
     told: Holdings,
     rng: StdRng,
+    /// What the ledger counted of the moves.
+    counts: Flows,
 }
 
 impl<'m> Run<'m> {
@@ -181,6 +184,7 @@ impl<'m> Run<'m> {
             places,
             told,
             rng: StdRng::seed_from_u64(seed),
+            counts: Flows::default(),
         }
     }
 
@@ -188,10 +192,8 @@ impl<'m> Run<'m> {
     fn carry_out(&mut self) {
         loop {
             let lent = &self.places.lent;
-            let Some(order) = self
-                .ledger
-                .next(|card, expert| lent.contains(&(card, expert)))
-            else {
+            let lent = |card, expert| lent.contains(&(card, expert));
+            let Some(order) = self.ledger.next(lent, Some(&mut self.counts)) else {
                 return;
             };
             self.places.carry_out(order, &self.ledger);
@@ -220,7 +222,7 @@ impl<'m> Run<'m> {
         if let Some(card) = card {
             self.places.landed.insert((card, expert));
         }
-        self.ledger.arrived(instance);
+        self.ledger.arrived(instance, Some(&mut self.counts));
         self.carry_out();
         true
     }
@@ -332,4 +334,25 @@ fn orders_make_the_moves_and_keep_tables_up_to_date_and_places_whole() {
         }
         assert_eq!(kinds.len(), 7, "every kind of order on {}", machine.name);
     }
+}
+
+/// A ledger counts as many moves that came and as many drops as its executor made, through the first plan and
+/// the change to the next.
+#[test]
+fn a_ledger_counts_every_copy_that_came_and_every_drop() {
+    let machine = example::two_cards();
+    let model = example::model(Skew::Zipf { exponent: 1.1 }, 0);
+    let mut run = Run::new(&machine, &model, 0);
+    run.settle();
+    let other = example::model(Skew::Zipf { exponent: 1.1 }, 100);
+    run.cycle(Some(&Heats::steady(&other)));
+    run.settle();
+    let made = run.ledger.executor().counts();
+    let lanes = run.counts.lanes.iter();
+    let came: u64 = lanes
+        .map(|lane| lane.plan.count.0 + lane.picks.count.0)
+        .sum();
+    let dropped: u64 = run.counts.drops.iter().map(|drops| drops.0).sum();
+    assert_eq!((came, dropped), (made.copies, made.drops));
+    assert!(came > 0 && dropped > 0);
 }

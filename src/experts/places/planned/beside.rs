@@ -2,14 +2,17 @@
 
 #[cfg(feature = "glados-program")]
 use crate::program;
+use crate::stats::glados::Watch;
 use crate::threads;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use yas_plan::drafting::StepCosts;
 use yas_plan::executor::Holdings;
 use yas_plan::heat::Heats;
-use yas_plan::live::{Told, Took, machine_of};
+use yas_plan::live::{Told, Took, machine_of, names};
+use yas_plan::machine::Machine;
 use yas_plan::model::Model;
 use yas_plan::plan::{Plan, Transition};
 use yas_plan::planner::{Hottest, Near};
@@ -55,16 +58,38 @@ pub(super) struct Beside {
 
 impl Beside {
     /// One that plans for `model`, with at most `twice` bytes of memory for experts on a card too as far as
-    /// others would leave for them, and that leaves none larger than `reads` to the disk alone.
-    pub(super) fn start(model: Model, twice: Option<Bytes>, reads: Bytes) -> io::Result<Self> {
-        let (asks, asked) = channel();
+    /// others would leave for them, and that leaves none larger than `reads` to the disk alone; it shows `watch`
+    /// the machine of its first plan, and of each while a page watches.
+    pub(super) fn start(
+        model: Model,
+        twice: Option<Bytes>,
+        reads: Bytes,
+        watch: Option<Arc<Watch>>,
+    ) -> io::Result<Self> {
+        let (asks, asked) = channel::<Ask>();
         let (answer, answers) = channel();
         thread::Builder::new().name("plan".into()).spawn(move || {
             threads::leave_engine_core();
+            let mut shown = false;
             for ask in asked {
+                let machine = machine_of(&ask.told, ask.sampling);
+                let planned = match &machine {
+                    Ok(machine) => planned(&model, (twice, reads), &ask, machine),
+                    Err(err) => {
+                        tracing::warn!("no plan: {err}");
+                        Answer::default()
+                    }
+                };
                 // Nobody waits for it any more once the plan has ended.
-                if answer.send(planned(&model, (twice, reads), &ask)).is_err() {
+                if answer.send(planned).is_err() {
                     break;
+                }
+                if let (Ok(machine), Some(watch)) = (machine, &watch)
+                    && (!shown || watch.watched())
+                {
+                    let names = names(&machine, &ask.told);
+                    watch.machine(Arc::new(machine), names);
+                    shown = true;
                 }
             }
         })?;
@@ -141,20 +166,18 @@ impl Beside {
     }
 }
 
-/// The next moves for `model` by `ask`, and what steps take once those before are done.
-fn planned(model: &Model, (twice, reads): (Option<Bytes>, Bytes), ask: &Ask) -> Answer {
-    let machine = match machine_of(&ask.told, ask.sampling) {
-        Ok(machine) => machine,
-        Err(err) => {
-            tracing::warn!("no plan: {err}");
-            return Answer::default();
-        }
-    };
+/// The next moves for `model` on `machine` by `ask`, and what steps take once those before are done.
+fn planned(
+    model: &Model,
+    (twice, reads): (Option<Bytes>, Bytes),
+    ask: &Ask,
+    machine: &Machine,
+) -> Answer {
     let holds = |pool, expert| ask.held.holds(pool, expert);
-    let costs = StepCosts::expected(&machine, model, &ask.heats, ask.most, holds);
+    let costs = StepCosts::expected(machine, model, &ask.heats, ask.most, holds);
     #[cfg(feature = "glados-program")]
-    program::foresees(&machine, model, &ask.heats, ask.most, holds);
-    let moves = match Hottest::new(&machine, model) {
+    program::foresees(machine, model, &ask.heats, ask.most, holds);
+    let moves = match Hottest::new(machine, model) {
         Ok(planner) => {
             let near = Near::new(
                 ask.told.experts.iter().map(|layer| layer.row),

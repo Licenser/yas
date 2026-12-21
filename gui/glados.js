@@ -179,10 +179,12 @@ function drawLabel(layer, label, lettering, key) {
 
 const curve = ([a, b, c, d]) => `M${a.x},${a.y} C${b.x},${b.y} ${c.x},${c.y} ${d.x},${d.y}`;
 
-// Dots that run along the link for each of the latest moves of `way`, forwards where it goes as drawn.
-function drawMoves(layer, id, way, forward) {
+// Dots `width` wide that run along the link for each of the latest moves of `way`, forwards where it goes as
+// drawn.
+function drawMoves(layer, id, way, forward, width) {
   way.recent.forEach((move, at) => {
-    const dot = element("circle", { r: 4.5, fill: move.by === "plan" ? INK : ACCENT, stroke: DARK }, layer);
+    const fill = move.by === "plan" ? INK : ACCENT;
+    const dot = element("circle", { r: width / 2, fill, stroke: DARK }, layer);
     const motion = element("animateMotion", {
       dur: `${EVERY}ms`,
       begin: `-${(at * EVERY) / way.recent.length}ms`,
@@ -195,7 +197,7 @@ function drawMoves(layer, id, way, forward) {
   });
 }
 
-function drawLink(lines, moving, link, key) {
+function drawLink(lines, moving, link, key, dot) {
   const id = `glados-${key}`;
   const d = curve(link.curve);
   const body = SHADE[link.shade];
@@ -206,7 +208,7 @@ function drawLink(lines, moving, link, key) {
     element("path", { id, d, fill: "none", stroke: body, "stroke-width": 10, "stroke-linecap": "round" }, lines);
     element("path", { d, fill: "none", stroke: DARK, "stroke-width": 1.5, "stroke-dasharray": "6 4" }, lines);
     // A queue's curve runs from its first end to its second.
-    for (const way of link.what.ways) drawMoves(moving, id, way, way.from === link.ends[0]);
+    for (const way of link.what.ways) drawMoves(moving, id, way, way.from === link.ends[0], dot);
   }
   element("path", { d, fill: "none", stroke: "transparent", "stroke-width": 18, "data-hover": key }, lines);
 }
@@ -234,7 +236,7 @@ function draw(scene) {
   scene.links.forEach((link, at) => {
     const key = `link-${at}`;
     says.set(key, link.hover);
-    drawLink(lines, moving, link, key);
+    drawLink(lines, moving, link, key, scene.dot);
     if (link.label) drawLabel(labels, link.label, scene.lettering, key);
   });
   scene.components.forEach((part, at) => {

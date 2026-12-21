@@ -6,6 +6,7 @@ mod tests;
 
 use crate::machine::Alike;
 use crate::plan::Item;
+use crate::scene::DOTS;
 use crate::units::{
     Bytes, DeviceId, ExpertId, LaneId, MoveCount, PlaceCount, PoolId, Rates, RunCount, Seconds,
     StepCount,
@@ -116,13 +117,14 @@ impl AddAssign<&Self> for DeviceWork {
     }
 }
 
-/// What the moves of experts and the devices' runs came to over some steps.
+/// What the moves of experts and the devices' runs came to over some passes through the layers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Flows {
+    /// The steps among the passes.
     pub steps: StepCount,
-    /// The steps' time from their begin to their head's end.
+    /// The time of every pass whose moves and runs are counted, prompts' too, each from its begin to its end.
     pub time: Seconds,
-    /// The time the steps waited for moves.
+    /// The time the passes waited for moves.
     pub waited: Seconds,
     /// By `LaneId`.
     pub lanes: Vec<LaneFlow>,
@@ -130,12 +132,19 @@ pub struct Flows {
     pub drops: Vec<MoveCount>,
     /// By `DeviceId`.
     pub devices: Vec<DeviceWork>,
+    /// The latest moves over each lane.
+    pub recent: Recent,
 }
 
 impl Flows {
-    /// Counts a step of `time` that waited `waited` for moves.
+    /// Counts a step: a pass of `time` that waited `waited` for moves.
     pub fn stepped(&mut self, time: Seconds, waited: Seconds) {
         self.steps.0 += 1;
+        self.passed(time, waited);
+    }
+
+    /// Counts a pass of `time`, a step's or a prompt's, that waited `waited` for moves.
+    pub fn passed(&mut self, time: Seconds, waited: Seconds) {
         self.time += time;
         self.waited += waited;
     }
@@ -149,6 +158,12 @@ impl Flows {
         };
         moves.count.0 += 1;
         moves.bytes += bytes;
+    }
+
+    /// Counts the move `shown`, and keeps it among the latest over its lane.
+    pub fn arrived(&mut self, shown: Shown) {
+        self.moved(shown.lane, shown.by, shown.bytes);
+        self.recent.push(shown);
     }
 
     /// Counts a copy over `lane` that waited for a free slot.
@@ -191,6 +206,7 @@ impl AddAssign<&Self> for Flows {
         add_each(&mut self.devices, &other.devices, |ours, theirs| {
             *ours += theirs
         });
+        self.recent += &other.recent;
     }
 }
 
@@ -222,29 +238,19 @@ pub struct Shown {
     pub bytes: Bytes,
 }
 
-/// The latest moves over each lane, as many of each as asked for.
-#[derive(Clone, Debug, PartialEq)]
+/// The latest moves over each lane, as many of each as a link shows at once.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recent {
-    /// How many of each lane's it keeps.
-    each: usize,
     /// By `LaneId`, the oldest first.
     lanes: Vec<VecDeque<Shown>>,
 }
 
 impl Recent {
-    /// One that keeps the latest `each` moves over each lane.
-    pub fn new(each: usize) -> Self {
-        Self {
-            each,
-            lanes: Vec::new(),
-        }
-    }
-
     /// Notes `shown`, the latest over its lane.
     pub fn push(&mut self, shown: Shown) {
         let lane = at(&mut self.lanes, usize::from(shown.lane.0));
         lane.push_back(shown);
-        if lane.len() > self.each {
+        if lane.len() > DOTS {
             lane.pop_front();
         }
     }
@@ -252,6 +258,17 @@ impl Recent {
     /// Those over `lane`, the oldest first.
     pub fn of(&self, lane: LaneId) -> impl Iterator<Item = &Shown> {
         self.lanes.get(usize::from(lane.0)).into_iter().flatten()
+    }
+}
+
+impl AddAssign<&Self> for Recent {
+    /// Notes the moves of `other` as later than its own.
+    fn add_assign(&mut self, other: &Self) {
+        other
+            .lanes
+            .iter()
+            .flatten()
+            .for_each(|&shown| self.push(shown));
     }
 }
 
@@ -264,5 +281,4 @@ pub struct Now {
     pub running: Vec<MoveCount>,
     /// The reads from disk under way.
     pub reading: MoveCount,
-    pub recent: Recent,
 }
