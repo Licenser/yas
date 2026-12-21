@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, mem, ptr};
 use yas_plan::model::LayerType;
+use yas_plan::units::StepTokens;
 
 /// What the experts' places start from.
 #[derive(Clone, Copy, Debug)]
@@ -284,6 +285,8 @@ struct State<'a> {
     heats: Heats,
     /// How hot the experts are in steps of a few tokens, which a planner plans by.
     step_heats: Steps,
+    /// The most tokens of a pass that is a step: a step's token and its drafts.
+    most_step: StepTokens,
     /// What the host takes for the experts it runs in passes of many tokens.
     host: Prices,
     /// What it takes for those it runs in steps.
@@ -379,6 +382,7 @@ impl<'a> Places<'a> {
                 layers: Vec::new(),
                 heats: Heats::default(),
                 step_heats: Steps::default(),
+                most_step: StepTokens::ONE,
                 host: Prices::default(),
                 steps: Prices::default(),
                 besides: Besides::default(),
@@ -650,13 +654,13 @@ impl<'a> Places<'a> {
         tokens: usize,
         lending: Option<Lending>,
     ) -> Result<Held<'p, 'a>, GpuError> {
-        let few = tokens <= STEP_TOKENS;
         let mut state = self.state();
+        let step = state.is_step(tokens);
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
         let looped_alone = state.looped_alone(&rows);
         if !looped_alone {
-            state.passes_once_run(few);
+            state.passes_once_run(step);
         }
         let way = if state.beside_plan(&rows) {
             Way::Beside
@@ -671,7 +675,7 @@ impl<'a> Places<'a> {
         } else if way != Way::Beside {
             state.end_plan()?;
         }
-        let mut turn = (gpu.filter(|_| few && !looped_alone))
+        let mut turn = (gpu.filter(|_| step && !looped_alone))
             .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
         if let Some((gpu, turn)) = &mut turn
             && turn.times(Part::Begin)
@@ -682,7 +686,7 @@ impl<'a> Places<'a> {
         if state.moves != Moves::Nothing {
             state.make_room(tokens, lending)?;
             state.heats.pass(tokens, rows.len());
-            if few {
+            if step {
                 state.step_heats.pass(tokens, rows.clone());
             }
         }
@@ -692,9 +696,9 @@ impl<'a> Places<'a> {
             turn = None;
             state.by_plan(ByPlan::begin)?;
         }
-        // A few tokens' layers ask the crew for their host experts in quick succession.
-        let awake = few && !settled && rows.clone().any(|row| !state.on_cards(row));
-        let trades = few && !settled && !by_plan && state.moves != Moves::Nothing;
+        // A step's layers ask the crew for their host experts in quick succession.
+        let awake = step && !settled && rows.clone().any(|row| !state.on_cards(row));
+        let trades = step && !settled && !by_plan && state.moves != Moves::Nothing;
         Ok(Held {
             here,
             state,
@@ -753,6 +757,22 @@ impl<'a> Places<'a> {
     #[must_use]
     pub fn are_settled(&self) -> bool {
         self.state().settled(0)
+    }
+
+    /// Has passes of up to `most` tokens count as steps: a step's token and the drafts its sequence takes back
+    /// inside, or one where no drafts are made.
+    pub fn steps_of_up_to(&self, most: StepTokens) {
+        let mut state = self.state();
+        state.most_step = most;
+        for card in &mut state.cards {
+            card.steps_of_up_to(most);
+        }
+    }
+
+    /// The most tokens of a pass that is a step.
+    #[must_use]
+    pub fn most_of_a_step(&self) -> StepTokens {
+        self.state().most_step
     }
 
     /// Notes when the sampler got the logits of the last pass, none at an answer's start: from the first after a
@@ -1319,6 +1339,11 @@ impl<'a> State<'a> {
         self.moves == Moves::Plans && tokens == 1 && !self.cards.is_empty()
     }
 
+    /// Whether a pass of `tokens` tokens is a step.
+    fn is_step(&self, tokens: usize) -> bool {
+        tokens <= self.most_step.0 as usize
+    }
+
     /// Notes that a pass through once-run layers begins: of a step, it ends what followed the last step's head.
     fn passes_once_run(&mut self, step: bool) {
         if let AfterHead::Since(gave) = mem::take(&mut self.after_head)
@@ -1801,7 +1826,7 @@ impl<'a> State<'a> {
             probes::expert_picked(row, expert.0, picks.0);
             let expert = (row, expert);
             self.heats.picked(expert, picks, weight);
-            if tokens <= STEP_TOKENS {
+            if self.is_step(tokens) {
                 self.step_heats.picked(expert);
             }
             let first = self.cards.first();
@@ -2068,6 +2093,7 @@ impl<'a> Held<'_, 'a> {
         let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
         let next = self.next.take();
+        let step = self.state.is_step(tokens);
         let State {
             cards,
             streaming,
@@ -2141,7 +2167,7 @@ impl<'a> Held<'_, 'a> {
         }
         card.learn()?;
         if let Some((bytes, took)) = timed.host {
-            let prices = if tokens > STEP_TOKENS { host } else { steps };
+            let prices = if step { steps } else { host };
             prices.push(bytes, took);
         }
         self.ran(row, None, &picked, timed.host);
@@ -2297,7 +2323,7 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn end(mut self) -> Result<(), GpuError> {
-        if self.tokens <= STEP_TOKENS && !self.state.looped_alone(&self.rows) {
+        if self.state.is_step(self.tokens) && !self.state.looped_alone(&self.rows) {
             self.state.after_head = AfterHead::Stepped;
         }
         if self.under_way() == Some(Part::Head) {

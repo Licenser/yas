@@ -2,7 +2,6 @@
 
 use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs, told};
 use crate::experts::heat::Heat;
-use crate::experts::limits::STEP_TOKENS;
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
@@ -12,6 +11,7 @@ use std::mem;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use yas_plan::units::StepTokens;
 use yas_plan::{live, machine};
 
 /// Whether memory holds an expert that lies on a card too, so that another may take its slot.
@@ -164,6 +164,8 @@ pub(crate) struct Card<'a> {
     /// Its runs of the experts it holds, in passes of many tokens and in steps.
     passes: Runs,
     steps: Runs,
+    /// The most tokens of a pass that is a step.
+    most_step: StepTokens,
     /// Each layer's table, by its row, and the zeros that stand in them for experts elsewhere.
     tables: Vec<Tabled>,
     gap: Option<Arc<Buffer<u8>>>,
@@ -189,6 +191,7 @@ impl<'a> Card<'a> {
             link: Link::default(),
             passes: Runs::of(gpu.ordinal()),
             steps: Runs::of(gpu.ordinal()),
+            most_step: StepTokens::ONE,
             tables: Vec::new(),
             gap: None,
             updates: Rate::default(),
@@ -206,9 +209,14 @@ impl<'a> Card<'a> {
         self.kept[row] = (0..experts).map(|_| None).collect();
     }
 
+    /// Has passes of up to `most` tokens count as steps.
+    pub(super) fn steps_of_up_to(&mut self, most: StepTokens) {
+        self.most_step = most;
+    }
+
     /// Its runs of the experts it holds in passes of `tokens` tokens.
     pub(super) fn timings(&self, tokens: usize) -> &Runs {
-        if tokens > STEP_TOKENS {
+        if tokens > self.most_step.0 as usize {
             &self.passes
         } else {
             &self.steps

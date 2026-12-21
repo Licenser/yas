@@ -16,6 +16,7 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yas_plan::live::Told;
+use yas_plan::units::StepTokens;
 
 /// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
 const ROUNDING: f64 = 0.05;
@@ -233,6 +234,7 @@ fn passes_that_make_drafts_time_nothing() {
     let last = LAYERS - 1;
     for [gpu, _] in one_card() {
         let [(places, layers), _] = laid_with(&[gpu], 1);
+        places.steps_of_up_to(StepTokens(2));
         places.on_trial(|| {
             for _ in 0..6 {
                 step(&places, &layers[..last], &tokens(2, &mut rng));

@@ -34,6 +34,15 @@ pub enum Saved {
 }
 
 impl Sequence {
+    /// The most tokens of a pass it takes back inside: a step's token and its drafts.
+    #[must_use]
+    pub fn back(&self) -> usize {
+        match self {
+            Self::DeepSeek(sequence) => sequence.back(),
+            Self::Qwen4(sequence) => sequence.back(),
+        }
+    }
+
     /// Whether its copy in host memory is under way or done, as [`Model::save_part`] began it.
     #[must_use]
     pub fn saving(&self) -> bool {

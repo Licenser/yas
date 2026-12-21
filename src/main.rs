@@ -26,6 +26,7 @@ use yas::stats::Board;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
+use yas_plan::units::StepTokens;
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
@@ -263,15 +264,21 @@ impl Loading {
         let _alive = alive;
         // Pinned once the load's threads have started, which then keep every CPU.
         threads::keep_engine_core();
+        let drafts = reads.and_then(|(rule, breaker)| {
+            let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
+            Some((drafting, breaker))
+        });
+        let most = if drafts.is_some() {
+            model.sequence().back()
+        } else {
+            1
+        };
+        (model.places()).steps_of_up_to(StepTokens(u32::try_from(most).unwrap_or(u32::MAX)));
         let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
         if let Err(err) = engine::trial::run(&model, first) {
             tracing::warn!("cannot time the model before its first answer: {err}");
         }
         let _ = loaded.send(Ok(holding.context));
-        let drafts = reads.and_then(|(rule, breaker)| {
-            let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
-            Some((drafting, breaker))
-        });
         let teller = Teller::new(self.board, &cards.0);
         engine::serve(
             queue,

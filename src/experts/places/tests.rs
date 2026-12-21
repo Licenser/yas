@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, iter};
+use yas_plan::units::StepTokens;
 
 /// The first card twice, as what places do with experts is the same on any card.
 pub(super) fn one_card() -> impl Iterator<Item = [&'static Gpu; 2]> {
@@ -644,20 +645,19 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
     }
 }
 
-/// On each architecture, what the host takes for the experts of a step is kept apart from what it
-/// takes for those of many tokens, as it shares the work in other ways.
+/// On each architecture, what the host takes for the experts of a step, of as many tokens as the places count
+/// as one, is kept apart from what it takes for those of more tokens, as it shares the work in other ways.
 #[test]
 fn the_hosts_experts_are_timed_apart_in_steps_and_in_chunks() {
+    const MOST: u32 = 3;
     let mut rng = StdRng::seed_from_u64(67);
     let file = layer(68);
     for [gpu, _] in one_card() {
-        for (count, want) in [
-            (1, [1, 0]),
-            (STEP_TOKENS, [1, 0]),
-            (STEP_TOKENS + 1, [0, 1]),
-        ] {
+        for (count, want) in [(1, [1, 0]), (MOST, [1, 0]), (MOST + 1, [0, 1])] {
             let moe = layer_in(file, 2, 0.0);
             let laid = Laid::new(file, moe, [gpu], Settings::default(), |_| MEMORY);
+            laid.places.steps_of_up_to(StepTokens(MOST));
+            let count = usize::try_from(count).unwrap();
             host_takes(&mut laid.places.state().host, 1e-12);
             laid.places.state().cards[0].link.rate = slow();
             laid.run(&tokens(count, &mut rng));
@@ -910,6 +910,7 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
                 ..Settings::default()
             };
             let (places, layers) = together(&files, &cards[..count], settings, 8);
+            places.steps_of_up_to(StepTokens(4));
             let on = |place| if place == count { 2 } else { place };
             let at_start = places.for_good().into_iter();
             let at_start = at_start.map(|row| row.iter().map(|place| on(place.0)).collect());

@@ -1,5 +1,5 @@
 use super::{MOST, run};
-use crate::experts::{Picks, STEP_TOKENS};
+use crate::experts::Picks;
 use crate::gpu::own_of_each_architecture;
 use crate::model::Model;
 use crate::model::fixture::{deepseek41, deepseek41_files};
@@ -10,8 +10,8 @@ use std::slice;
 use yas_plan::live::{Told, Took, machine_of};
 use yas_plan::units::StepTokens;
 
-/// After a trial a planner knows all it goes by in steps of every size, every expert lies where the load put
-/// it, and none counts as picked.
+/// After a trial a planner knows all it goes by in steps of every size the places count as steps, every expert
+/// lies where the load put it, and none counts as picked.
 #[test]
 fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
     let gguf = tiny(LEVELS, VOCAB);
@@ -21,6 +21,7 @@ fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
         let model = among(&gguf, slice::from_ref(&gpu), false, experts / 2, 0);
         let model = Model::Qwen4(Box::new(model));
         let places = model.places();
+        places.steps_of_up_to(StepTokens(3));
         let before = places.places();
         run(&model, TokenId(0)).unwrap();
         assert_eq!(places.places(), before);
@@ -33,8 +34,8 @@ fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
             milliseconds: 0.1,
             age_seconds: 0.0,
         };
-        for tokens in 1..=STEP_TOKENS {
-            told.step = StepTokens(u32::try_from(tokens).unwrap());
+        for tokens in 1..=3 {
+            told.step = StepTokens(tokens);
             machine_of(&told, Some(sampling)).unwrap();
         }
     }

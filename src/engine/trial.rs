@@ -4,7 +4,6 @@
 #[cfg(test)]
 mod tests;
 
-use crate::experts::STEP_TOKENS;
 use crate::gpu::GpuError;
 use crate::model::Model;
 use crate::sampler::{Sampler, Settings};
@@ -15,8 +14,8 @@ use std::time::Instant;
 /// for the disk in each, the answers' steps time.
 const MOST: usize = 8;
 
-/// Times what the steps of `model` of every size up to [`STEP_TOKENS`] and the ways of its experts take, by a
-/// few steps of each from `first` on and then copies and updates of tables alone, where experts may move
+/// Times what the steps of `model` of every size its places count as steps and the ways of its experts take, by
+/// a few steps of each from `first` on and then copies and updates of tables alone, where experts may move
 /// between its places.
 ///
 /// # Errors
@@ -27,14 +26,17 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
     if places.are_settled() {
         return Ok(());
     }
-    let context = model.context().0 as usize;
+    let (context, most) = (
+        model.context().0 as usize,
+        places.most_of_a_step().0 as usize,
+    );
     let steps = places.on_trial(|| -> Result<usize, GpuError> {
         let (mut sequence, mut sampler) = (
             model.sequence(),
             Sampler::new(Settings::default(), &[first]),
         );
         let (mut token, mut steps, mut fed) = (first, 0, 0);
-        for tokens in 1..=STEP_TOKENS {
+        for tokens in 1..=most {
             for _ in 0..MOST {
                 if fed + tokens > context {
                     break;
@@ -53,7 +55,7 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
     places.time_links()?;
     let took = began.elapsed().as_millis();
     tracing::info!(
-        "timed {steps} steps of 1 to {STEP_TOKENS} tokens and the ways of experts in {took} ms"
+        "timed {steps} steps of 1 to {most} tokens and the ways of experts in {took} ms"
     );
     Ok(())
 }
