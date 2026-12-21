@@ -7,6 +7,7 @@ pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
 mod foretold;
+mod gone_over;
 mod long;
 mod moves;
 mod planned;
@@ -2574,27 +2575,17 @@ impl<'a> Held<'_, 'a> {
             return;
         };
         let state = &*self.state;
-        let runs = |c: usize, id| state.cards[c].runs((row, id));
-        let by = |id| {
-            let others = || (0..state.cards.len()).find(|&c| runs(c, id));
-            Some(self.here).filter(|&c| runs(c, id)).or_else(others)
-        };
-        let over = |c| {
-            let here = here.filter(|_| c == self.here);
-            here.map_or_else(
-                || {
-                    let its = picked.iter().filter(|picked| by(picked.expert) == Some(c));
-                    let bytes =
-                        |its: &Picked| its.tokens.0 as usize * state.needs((row, its.expert)).0;
-                    its.map(bytes).sum()
-                },
-                |bytes| bytes.0,
-            )
-        };
-        let cards = (0..state.cards.len()).map(|c| (c, Bytes(over(c))));
+        let over = gone_over::by_card(
+            picked,
+            state.cards.len(),
+            self.here,
+            here,
+            |c, id| state.cards[c].runs((row, id)),
+            |id| state.needs((row, id)),
+        );
         let ran = Ran {
             host: host.map_or(Duration::ZERO, |(_, took)| took),
-            cards: cards.filter(|(_, bytes)| bytes.0 > 0).collect(),
+            cards: over.into_iter().enumerate().filter(|(_, bytes)| bytes.0 > 0).collect(),
         };
         turn.ran(row, ran);
     }
