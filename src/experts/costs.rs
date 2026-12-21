@@ -197,6 +197,15 @@ pub(super) struct Runs {
     timing: Mutex<Option<Run>>,
 }
 
+/// What a copy of an expert waits for before it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum After {
+    /// The work queued so far, when it is timed.
+    WorkWhenTimed,
+    /// What its queue waits for already.
+    Queued,
+}
+
 /// A piece of a card's work that goes over so many bytes of experts, timed there.
 #[derive(Debug)]
 struct Run {
@@ -237,14 +246,15 @@ impl Runs {
         Ok(queued)
     }
 
-    /// As [`Runs::time`] for copies that wait for the work of `gpu` queued so far, without the wait.
+    /// As [`Runs::time`] for copies that wait for the work of `gpu` as `after` says, without the wait.
     pub(super) fn time_after_work<R>(
         &self,
         gpu: &Gpu,
+        after: After,
         bytes: Bytes,
         queue: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
-        if !self.busy() {
+        if after == After::WorkWhenTimed && !self.busy() {
             gpu.copies_wait_for_work()?;
         }
         self.time(gpu, Lane::Copies, bytes, queue)

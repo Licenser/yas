@@ -325,6 +325,11 @@ impl Queue {
         self.0.join(&other.0)
     }
 
+    /// Makes the work queued from now on wait until the GPU reaches `event`.
+    pub(crate) fn wait(&self, event: &Event) -> Result<(), DriverError> {
+        self.0.wait(&event.0)
+    }
+
     /// `len` values of page-locked host memory, which every GPU copies directly.
     ///
     /// # Safety

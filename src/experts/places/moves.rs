@@ -3,9 +3,10 @@
 
 use super::State;
 use crate::experts::card::{Backed, Copied, Place};
+use crate::experts::costs::After;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::{Expert, ExpertId, Owner};
-use crate::gpu::{Bytes, GpuError, Lane};
+use crate::gpu::{Bytes, GpuError, Lane, Slot};
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
@@ -37,12 +38,33 @@ impl<'a> State<'a> {
         expert: Owner,
         place: Place,
     ) -> Result<(Owner, Expert<'a>), GpuError> {
-        let (row, id) = expert;
+        let slot = self.hold_in(c, expert, place);
+        Ok((
+            expert,
+            self.queue_in(c, expert, &slot, After::WorkWhenTimed)?,
+        ))
+    }
+
+    /// Has card `c` hold `expert` in `place`, its copy on the way from now on; gives the slot to queue it into.
+    pub(super) fn hold_in(&mut self, c: usize, expert: Owner, place: Place) -> Slot {
         let before = self.card_with(expert);
         let slot = self.cards[c].hold(expert, place);
         self.tell_move(expert, before);
         // Its copy on a later card makes way from now on.
         self.list(expert);
+        slot
+    }
+
+    /// Queues the copy of `expert` from memory into `slot` of card `c`, which holds it already, after the work
+    /// `after` says; gives it.
+    pub(super) fn queue_in(
+        &mut self,
+        c: usize,
+        expert: Owner,
+        slot: &Slot,
+        after: After,
+    ) -> Result<Expert<'a>, GpuError> {
+        let (row, id) = expert;
         let (routed, needs) = (Arc::clone(&self.layer(row).routed), self.needs(expert));
         let matrices = routed.in_memory(id).expect("an expert in memory");
         let gpu = self.cards[c].gpu;
@@ -50,9 +72,9 @@ impl<'a> State<'a> {
         // work is queued that reads a copy let go of.
         let fill = || unsafe { slot.fill(gpu, &matrices) };
         let up = &mut self.cards[c].link.up;
-        let copy = up.time_after_work(gpu, needs, fill)?;
+        let copy = up.time_after_work(gpu, after, needs, fill)?;
         up.learn()?;
-        Ok((expert, routed.copy(gpu, id, copy)))
+        Ok(routed.copy(gpu, id, copy))
     }
 
     /// Gives up the place of `expert` in memory.
@@ -72,7 +94,7 @@ impl<'a> State<'a> {
         expert: Owner,
         home: Home,
     ) -> Result<(), GpuError> {
-        let returning = self.send_back(c, expert, home)?;
+        let returning = self.send_back(c, expert, home, After::WorkWhenTimed)?;
         self.returning.push(returning);
         Ok(())
     }
@@ -83,6 +105,7 @@ impl<'a> State<'a> {
         c: usize,
         expert: Owner,
         home: Home,
+        after: After,
     ) -> Result<Returning, GpuError> {
         let (row, id) = expert;
         let card = &self.cards[c];
@@ -92,7 +115,7 @@ impl<'a> State<'a> {
         // SAFETY: nothing reads a place that was given up, neither a copy on its way nor the host; the
         // copy on the card stays until memory holds the expert.
         let queue = || unsafe { routed.copy_home(card.gpu, copy, id, &home) };
-        (card.link.down).time_after_work(card.gpu, needs, queue)?;
+        (card.link.down).time_after_work(card.gpu, after, needs, queue)?;
         let returning = Returning {
             expert,
             home,

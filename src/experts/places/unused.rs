@@ -6,6 +6,7 @@ mod tests;
 
 use super::disk::{PIECE, READERS};
 use super::{Places, State};
+use crate::experts::costs::After;
 use crate::experts::{ExpertId, Owner};
 use crate::gguf::Location;
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
@@ -237,19 +238,25 @@ impl State<'_> {
         let places = memory.matrices(file);
         let copy = card.copies(row).get(id).expect("a copy in use");
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
-        let copied = card.link.down.time_after_work(gpu, needs, || {
-            (matrices.iter().zip(&places)).try_for_each(|(matrix, place)| {
-                // SAFETY: the memory is this call's own, and it waits for the copies below.
-                unsafe { gpu.copy_back(matrix, place.bytes()) }
-            })
-        });
+        let copied = card
+            .link
+            .down
+            .time_after_work(gpu, After::WorkWhenTimed, needs, || {
+                (matrices.iter().zip(&places)).try_for_each(|(matrix, place)| {
+                    // SAFETY: the memory is this call's own, and it waits for the copies below.
+                    unsafe { gpu.copy_back(matrix, place.bytes()) }
+                })
+            });
         gpu.mark_copies()?.wait()?;
         copied?;
         if up {
             let slot = Slot::of(matrices);
             // SAFETY: no pass runs, and the memory stays until the copies are done below.
             let back = || unsafe { slot.fill(gpu, &places) };
-            let copied = card.link.up.time_after_work(gpu, needs, back);
+            let copied = card
+                .link
+                .up
+                .time_after_work(gpu, After::WorkWhenTimed, needs, back);
             gpu.mark_copies()?.wait()?;
             copied?;
         }

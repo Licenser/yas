@@ -484,6 +484,13 @@ impl Queue {
         self.0.wait(&[&other.0.record()?])
     }
 
+    /// Makes the work queued from now on wait until the GPU reaches `event`, if it was recorded.
+    pub(crate) fn wait(&self, event: &Event) -> Result<(), cl::ClError> {
+        event
+            .marker()
+            .map_or(Ok(()), |marker| self.0.wait(&[&marker]))
+    }
+
     /// `len` values of host memory the device copies.
     ///
     /// # Safety

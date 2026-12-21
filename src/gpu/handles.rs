@@ -335,6 +335,11 @@ impl Queue {
         on_api!(QueueOf(queue) = &self.0, QueueOf(other) = &other.0 => Ok(queue.join(other)?))
     }
 
+    /// Makes the work queued from now on wait until the GPU reaches `event`.
+    pub(super) fn wait(&self, event: &Event) -> Result<(), GpuError> {
+        on_api!(QueueOf(queue) = &self.0, EventOf(event) = &event.0 => Ok(queue.wait(event)?))
+    }
+
     /// `len` values of page-locked host memory, which every GPU copies directly.
     ///
     /// # Safety

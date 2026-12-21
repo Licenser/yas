@@ -13,16 +13,18 @@ use super::moves::Returning;
 use super::pool::Pool;
 use super::{Layer, State};
 use crate::experts::card::{Backed, Copied, Place};
+use crate::experts::costs::After;
 use crate::experts::costs::told::sized;
 use crate::experts::routed::Home;
 use crate::experts::{Expert, ExpertId, Owner};
-use crate::gpu::{Bytes, GpuError, Ordinal};
+use crate::gpu::{Bytes, GpuError, Marker, Ordinal, Slot};
 use crate::probes;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
 use shown::{Log, Planning};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -64,6 +66,50 @@ enum Coming<'a> {
     },
 }
 
+/// A copy whose places are taken, queued once the GPU runs the layer that the step went on to.
+enum Later {
+    /// To card `card`, into `slot`, which it holds already.
+    Up {
+        card: usize,
+        expert: Owner,
+        slot: Slot,
+    },
+    /// Back from card `card` into `home`.
+    Down {
+        card: usize,
+        expert: Owner,
+        home: Home,
+    },
+}
+
+/// What the copies of a card queued so far wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    Not,
+    /// The work before the card's marker.
+    Marked,
+    /// All its work queued so far.
+    All,
+}
+
+impl Later {
+    fn card(&self) -> usize {
+        match self {
+            Self::Up { card, .. } | Self::Down { card, .. } => *card,
+        }
+    }
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (way, card, expert) = match self {
+            Self::Up { card, expert, .. } => ("up", card, expert),
+            Self::Down { card, expert, .. } => ("down", card, expert),
+        };
+        write!(f, "{way} {expert:?} on card {card}")
+    }
+}
+
 /// A copy in its slot that the table of its layer lacks.
 #[derive(Debug)]
 struct Landed<'a> {
@@ -84,6 +130,10 @@ pub(super) struct Planned<'a> {
     memory: Vec<Alike>,
     cards: Vec<Vec<Alike>>,
     ledger: Ledger,
+    later: VecDeque<(Instance, Later)>,
+    /// How many of `later`, from the front, were ordered before the layer entered last was queued, and the
+    /// point in each card's work where that layer begins, which they wait for.
+    marked: (usize, Vec<Option<Marker>>),
     coming: Vec<(Instance, Coming<'a>)>,
     landed: Vec<Landed<'a>>,
     planner: Beside,
@@ -317,6 +367,8 @@ impl<'a> State<'a> {
             memory,
             cards,
             ledger: Ledger::new(rows, executor?),
+            later: VecDeque::new(),
+            marked: (0, Vec::new()),
             coming: Vec::new(),
             landed: Vec::new(),
             planner: Beside::start(model, twice)?,
@@ -355,7 +407,7 @@ impl<'a> State<'a> {
     pub(super) fn moves_on_plan(&mut self) -> Result<bool, GpuError> {
         self.by_plan(|planned, state| planned.poll(state).map(drop))?;
         let planned = self.planned.as_ref();
-        Ok(planned.is_some_and(|planned| !planned.coming.is_empty()))
+        Ok(planned.is_some_and(|planned| !(planned.coming.is_empty() && planned.later.is_empty())))
     }
 }
 
@@ -433,7 +485,8 @@ impl<'a> Planned<'a> {
         Ok(())
     }
 
-    /// Goes on to the layer of row `row`, or past the last, once the moves are done that are due by then.
+    /// Goes on to the layer of row `row`, or past the last, once the moves are done that are due by then; the
+    /// copies ordered so far are queued once the layer is, as they wait only for the work before it.
     pub(super) fn enter(
         &mut self,
         state: &mut State<'a>,
@@ -441,15 +494,32 @@ impl<'a> Planned<'a> {
     ) -> Result<(), GpuError> {
         match row.map(|row| self.ledger.layer(row)) {
             Some(Some(layer)) => self.go_to(state, Item::Layer(layer))?,
-            Some(None) => {}
+            Some(None) => return Ok(()),
             None => self.go_to(state, Item::Head)?,
         }
-        self.poll(state).map(drop)
+        self.take_in_arrived(state)?;
+        self.mark(state)
+    }
+
+    /// Marks where the work of each card stands, for the copies ordered so far to wait for.
+    fn mark(&mut self, state: &State<'a>) -> Result<(), GpuError> {
+        let (marked, marks) = &mut self.marked;
+        *marked = self.later.len();
+        marks.clear();
+        marks.resize_with(state.cards.len(), || None);
+        for (_, later) in &self.later {
+            let card = later.card();
+            if marks[card].is_none() {
+                marks[card] = Some(state.cards[card].gpu.mark()?);
+            }
+        }
+        Ok(())
     }
 
     /// Ends a step's work on the cards, and has the planner plan the next moves once the last are done.
     pub(super) fn end(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         self.go_to(state, Item::Sampling)?;
+        self.queue_later(state)?;
         let (ledger, executor) = (&self.ledger, self.ledger.executor());
         if executor.settled() {
             let rows = ledger.rows();
@@ -474,7 +544,7 @@ impl<'a> Planned<'a> {
             } else if let Some(cycle) = executor.awaits() {
                 if !executor.settled() {
                     self.tell(state, Input::Token(cycle))?;
-                } else if self.coming.is_empty() {
+                } else if self.coming.is_empty() && self.later.is_empty() {
                     break;
                 }
             } else if !arrived {
@@ -489,6 +559,18 @@ impl<'a> Planned<'a> {
 
     /// Leaves the experts where they are by now, once what is on its way has come.
     fn give_up(mut self: Box<Self>, state: &mut State<'a>) {
+        if let Err(err) = self.queue_later(state) {
+            tracing::warn!("copies of a plan that ends are not queued: {err}");
+        }
+        for (_, later) in mem::take(&mut self.later) {
+            match later {
+                Later::Up { card, expert, .. } => {
+                    let place = state.free_slot(card, expert);
+                    state.vacant.slots[card].push(place);
+                }
+                Later::Down { home, .. } => state.vacant.homes.push(home),
+            }
+        }
         for (_, coming) in mem::take(&mut self.coming) {
             match coming {
                 Coming::Up {
@@ -567,6 +649,15 @@ impl<'a> Planned<'a> {
 
     /// Takes in the copies and reads that are there by now; gives whether one was.
     pub(super) fn poll(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
+        self.queue_later(state)?;
+        let any = self.take_in_arrived(state)?;
+        self.queue_later(state)?;
+        Ok(any)
+    }
+
+    /// Takes in the copies and reads that are there by now, and carries out what comes of them; gives whether
+    /// one was.
+    fn take_in_arrived(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
         let captures = state.cards.iter().any(|card| card.gpu.is_capturing());
         debug_assert!(!captures, "copies go on queues that a capture leaves out");
         let mut any = false;
@@ -585,6 +676,53 @@ impl<'a> Planned<'a> {
             any = true;
         }
         Ok(any)
+    }
+
+    /// Queues the copies whose places the orders took, in their order, each after the work queued before it was
+    /// ordered: the marked after their card's marker, the others after all work so far.
+    fn queue_later(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
+        if self.later.is_empty() {
+            return Ok(());
+        }
+        let (mut before, marks) = mem::take(&mut self.marked);
+        let mut waits = vec![Waiting::Not; state.cards.len()];
+        while let Some((instance, later)) = self.later.pop_front() {
+            let card = later.card();
+            let gpu = state.cards[card].gpu;
+            let marker = marks
+                .get(card)
+                .and_then(Option::as_ref)
+                .filter(|_| before > 0);
+            before = before.saturating_sub(1);
+            match marker {
+                Some(marker) if waits[card] == Waiting::Not => {
+                    gpu.copies_wait_for(marker)?;
+                    waits[card] = Waiting::Marked;
+                }
+                None if waits[card] != Waiting::All => {
+                    gpu.copies_wait_for_work()?;
+                    waits[card] = Waiting::All;
+                }
+                Some(_) | None => {}
+            }
+            let coming = match later {
+                Later::Up { card, expert, slot } => {
+                    let copy = Box::new(state.queue_in(card, expert, &slot, After::Queued)?);
+                    let copied = Copied::queued(state.cards[card].gpu)?;
+                    Coming::Up {
+                        card,
+                        expert,
+                        copied,
+                        copy,
+                    }
+                }
+                Later::Down { card, expert, home } => {
+                    Coming::Down(state.send_back(card, expert, home, After::Queued)?)
+                }
+            };
+            self.coming.push((instance, coming));
+        }
+        Ok(())
     }
 
     /// Takes in what came.
@@ -634,16 +772,9 @@ impl<'a> Planned<'a> {
                 size,
             } => {
                 let place = self.slot(state, card, size);
-                let (expert, copy) = state.copy_in(card, expert, place)?;
-                let copied = Copied::queued(state.cards[card].gpu)?;
-                let copy = Box::new(copy);
-                let coming = Coming::Up {
-                    card,
-                    expert,
-                    copy,
-                    copied,
-                };
-                self.coming.push((instance, coming));
+                let slot = state.hold_in(card, expert, place);
+                self.later
+                    .push_back((instance, Later::Up { card, expert, slot }));
             }
             Order::Down {
                 instance,
@@ -652,8 +783,8 @@ impl<'a> Planned<'a> {
                 size,
             } => {
                 let home = self.home(state, size);
-                let coming = Coming::Down(state.send_back(card, expert, home)?);
-                self.coming.push((instance, coming));
+                self.later
+                    .push_back((instance, Later::Down { card, expert, home }));
             }
             Order::Read {
                 instance,
