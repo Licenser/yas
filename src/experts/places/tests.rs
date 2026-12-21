@@ -68,7 +68,7 @@ pub(super) fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
 }
 
 /// Asserts that `got` is `want` but for the rounding of tokens to int8, 3% of its norm.
-fn assert_near(got: &[f32], want: &[f32], what: &str) {
+pub(super) fn assert_near(got: &[f32], want: &[f32], what: &str) {
     assert_within(0.03, got, want, what);
 }
 

@@ -357,14 +357,13 @@ impl<'a> Card<'a> {
         (self.kept[row][id.0].as_ref()).is_some_and(|kept| kept.place.lasts && !kept.arriving)
     }
 
-    /// An expert that runs here from a slot that is the card's for good, if any does.
-    pub(super) fn any_for_good(&self) -> Option<Owner> {
-        let layers = self.kept.iter().enumerate();
-        let mut every = layers.flat_map(|(row, kept)| {
-            let ids = (0..kept.len()).map(ExpertId);
-            ids.map(move |id| (row, id))
-        });
-        every.find(|&expert| self.runs_for_good(expert))
+    /// An expert that runs here, if any does.
+    pub(super) fn any(&self) -> Option<Owner> {
+        let mut layers = self.layers.iter().enumerate();
+        layers.find_map(|(row, copies)| {
+            let id = copies.experts.iter().position(Option::is_some)?;
+            Some((row, ExpertId(id)))
+        })
     }
 
     /// The size of the slot that holds `expert`, if one does.

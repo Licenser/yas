@@ -220,7 +220,7 @@ impl State<'_> {
     /// since `since`, unless both were; gives whether it timed one.
     fn there_and_back(&mut self, card: usize, since: Instant) -> Result<bool, GpuError> {
         let card = &mut self.cards[card];
-        let Some((row, id)) = card.any_for_good() else {
+        let Some((row, id)) = card.any() else {
             return Ok(false);
         };
         let layer = self.layers[row].as_ref().expect("a layer that joined");
