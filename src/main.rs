@@ -274,10 +274,6 @@ impl Loading {
             1
         };
         (model.places()).steps_of_up_to(StepTokens(u32::try_from(most).unwrap_or(u32::MAX)));
-        let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
-        if let Err(err) = engine::trial::run(&model, first) {
-            tracing::warn!("cannot time the model before its first answer: {err}");
-        }
         let filling = Instant::now();
         match model.fill_unused() {
             Ok(count) => {
@@ -288,6 +284,11 @@ impl Loading {
                 );
             }
             Err(err) => tracing::warn!("cannot fill the cards' unused memory with experts: {err}"),
+        }
+        // After the fill, as a card may run experts from lent memory alone.
+        let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
+        if let Err(err) = engine::trial::run(&model, first) {
+            tracing::warn!("cannot time the model before its first answer: {err}");
         }
         let _ = loaded.send(Ok(holding.context));
         let teller = Teller::new(self.board, &cards.0);

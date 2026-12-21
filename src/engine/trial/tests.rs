@@ -41,6 +41,21 @@ fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
     }
 }
 
+/// A card with no place of its own for an expert is timed running those in the memory it lends them.
+#[test]
+fn a_trial_times_a_card_that_runs_lent_experts_alone() {
+    let gguf = tiny(LEVELS, VOCAB);
+    for gpu in own_of_each_architecture() {
+        let model = among(&gguf, slice::from_ref(&gpu), false, 0, 0);
+        let model = Model::Qwen4(Box::new(model));
+        assert!(model.fill_unused().unwrap().0 > 0);
+        run(&model, TokenId(0)).unwrap();
+        let told = serde_json::to_value(model.places().lanes()).unwrap();
+        let told: Told = serde_json::from_value(told).unwrap();
+        assert!(!told.cards[0].steps.is_empty(), "the card's runs");
+    }
+}
+
 /// A model without a card, between whose places no expert moves, runs no step before its first answer.
 #[test]
 fn a_model_without_a_card_needs_no_trial() {
