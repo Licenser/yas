@@ -18,7 +18,7 @@ use yas_plan::units::{Bytes, ExpertId};
 pub(super) struct Ask {
     pub(super) told: Told,
     pub(super) sampling: Option<Took>,
-    /// Where the experts lie once every move so far is done.
+    /// Where the experts lie once every move given so far is done.
     pub(super) held: Holdings,
     pub(super) heats: Heats,
     /// The experts that cards run from memory lent to them.
@@ -69,6 +69,19 @@ impl Beside {
             answers,
             asked: false,
         }
+    }
+
+    /// One whose asks the caller gets, and that gives what the caller answers.
+    #[cfg(test)]
+    pub(super) fn listening() -> (Self, Receiver<Ask>, Sender<Answer>) {
+        let (asks, asked) = channel();
+        let (answer, answers) = channel();
+        let beside = Self {
+            asks,
+            answers,
+            asked: false,
+        };
+        (beside, asked, answer)
     }
 
     /// Has it plan by `ask`, unless it still plans.

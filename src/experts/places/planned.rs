@@ -439,22 +439,10 @@ impl<'a> Planned<'a> {
         mem::take(&mut self.changed)
     }
 
-    /// Begins a step, by the next plan where the planner has one.
+    /// Begins a step.
     pub(super) fn begin(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         if let Some(sampled) = self.ledger.executor().computing() {
             self.tell(state, Input::Computed(sampled))?;
-        }
-        if let Some((transition, plan)) = self.planner.answer() {
-            let once = transition.clone();
-            match self.ledger.swap(transition, plan) {
-                Ok(()) => {
-                    tracing::debug!("a plan moves {} experts", once.moves.len());
-                    self.log.plans.0 += 1;
-                    self.log.once = once;
-                }
-                Err(err) => tracing::error!("a plan is not taken: {err}"),
-            }
-            self.carry_out(state)?;
         }
         if let Some(cycle) = self.ledger.executor().awaits() {
             self.tell(state, Input::Token(cycle))?;
@@ -516,21 +504,34 @@ impl<'a> Planned<'a> {
         Ok(())
     }
 
-    /// Ends a step's work on the cards, and has the planner plan the next moves once the last are done.
+    /// Ends a step's work on the cards: the planner's next moves take over before the next step once the last
+    /// are done, and it plans the ones after them meanwhile, from where those leave the experts.
     pub(super) fn end(&mut self, state: &mut State<'a>) -> Result<(), GpuError> {
         self.go_to(state, Item::Sampling)?;
         self.queue_later(state)?;
-        let (ledger, executor) = (&self.ledger, self.ledger.executor());
-        if executor.settled() {
-            let rows = ledger.rows();
-            self.planner.ask(|| Ask {
-                told: state.told(rows, self.memory.clone(), self.cards.clone()),
-                sampling: state.sampled(),
-                held: executor.base().clone(),
-                heats: state.step_heats.told(rows, self.experts),
-                lent: state.lent(rows),
-            });
+        if self.ledger.executor().settled()
+            && let Some((transition, plan)) = self.planner.answer()
+        {
+            let once = transition.clone();
+            match self.ledger.swap(transition, plan) {
+                Ok(()) => {
+                    tracing::debug!("a plan moves {} experts", once.moves.len());
+                    self.log.plans.0 += 1;
+                    self.log.once = once;
+                }
+                Err(err) => tracing::error!("a plan is not taken: {err}"),
+            }
+            self.carry_out(state)?;
         }
+        let (ledger, executor) = (&self.ledger, self.ledger.executor());
+        let rows = ledger.rows();
+        self.planner.ask(|| Ask {
+            told: state.told(rows, self.memory.clone(), self.cards.clone()),
+            sampling: state.sampled(),
+            held: executor.ahead(),
+            heats: state.step_heats.told(rows, self.experts),
+            lent: state.lent(rows),
+        });
         Ok(())
     }
 

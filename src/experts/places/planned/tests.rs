@@ -13,13 +13,16 @@ use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Tokens};
 use crate::rows::RowKernels;
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use std::iter;
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use yas_plan::live::Told;
+use yas_plan::heat::Heats;
+use yas_plan::live::{Told, setup_of};
+use yas_plan::planner::Hottest;
+use yas_plan::units::Chance;
 use yas_plan::units::StepTokens;
 
 /// The most that a single token's output is off by the rounding of experts' inputs to int8, of its norm.
@@ -284,6 +287,44 @@ fn the_plan_brings_the_experts_that_tokens_pick() {
                 }
             }
         }
+    }
+}
+
+/// A step's end hands the planner's next moves over once the last are done, and asks at once for the ones after
+/// them, from where those leave the experts, while they are still to come.
+#[test]
+fn a_steps_end_asks_for_the_next_moves_from_where_those_handed_over_leave_the_experts() {
+    let mut rng = StdRng::seed_from_u64(87);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        let (listening, asks, answers) = Beside::listening();
+        places.state().planned.as_mut().unwrap().planner = listening;
+        step(&places, &layers, &tokens(1, &mut rng));
+        let ask = asks
+            .try_recv()
+            .expect("a step's end asks for the next moves");
+        // Heats other than those the experts lie by, so that the planner moves some.
+        let count = ask.told.experts.iter().map(|layer| layer.experts as usize);
+        let chances = (0..count.sum()).map(|_| Chance(rng.random())).collect();
+        let setup = setup_of(&ask.told, ask.sampling, chances).unwrap().setup;
+        let planner = Hottest::new(&setup.machine, &setup.model).unwrap();
+        let next = planner
+            .lent(ask.lent.clone())
+            .next(&ask.held, &Heats::steady(&setup.model));
+        answers
+            .send(Some(next.expect("moves towards other heats")))
+            .unwrap();
+        step(&places, &layers, &tokens(1, &mut rng));
+        let ahead = asks.try_recv().expect("the next step's end asks again");
+        let state = places.state();
+        let executor = state.planned.as_ref().unwrap().ledger.executor();
+        assert!(
+            !executor.settled(),
+            "the moves handed over are still to come"
+        );
+        assert_eq!(ahead.held, executor.ahead());
+        assert_ne!(&ahead.held, executor.base());
     }
 }
 
