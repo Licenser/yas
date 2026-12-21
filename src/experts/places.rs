@@ -212,23 +212,14 @@ impl Filling {
         self.more > 0 && self.more >= self.largest
     }
 
-    /// The next piece of memory lent to them on `gpu`, unless they have all they get.
-    fn lend(&mut self, gpu: &Gpu) -> Option<CopyMemory> {
+    /// Has `loan` lend them its next piece of memory on `gpu`, unless they have all they get; gives its bytes.
+    fn lend(&mut self, loan: &mut Loan, gpu: &Gpu) -> Option<Bytes> {
         if !self.borrows() {
             return None;
         }
-        let piece = Bytes(self.more.min(LENT_PIECE.0.max(self.largest)));
-        match CopyMemory::lent(gpu, piece) {
-            Ok(memory) => {
-                self.more -= memory.size().0;
-                Some(memory)
-            }
-            Err(err) => {
-                tracing::warn!("cannot lend the experts memory: {err}");
-                self.more = 0;
-                None
-            }
-        }
+        let lent = loan.lend(gpu, Bytes(self.more), Bytes(self.largest));
+        self.more = lent.map_or(0, |lent| self.more - lent.0);
+        lent
     }
 }
 
@@ -244,6 +235,23 @@ impl Loan {
     /// The bytes lent.
     fn size(&self) -> Bytes {
         Bytes(self.pieces.iter().map(|piece| piece.size().0).sum())
+    }
+
+    /// Lends the experts a piece of memory on `gpu`, or `largest` bytes where that is more, `more` at most;
+    /// gives its bytes.
+    fn lend(&mut self, gpu: &Gpu, more: Bytes, largest: Bytes) -> Option<Bytes> {
+        let piece = Bytes(more.0.min(LENT_PIECE.0.max(largest.0)));
+        match CopyMemory::lent(gpu, piece) {
+            Ok(memory) => {
+                let size = memory.size();
+                self.pieces.push(memory);
+                Some(size)
+            }
+            Err(err) => {
+                tracing::warn!("cannot lend the experts memory: {err}");
+                None
+            }
+        }
     }
 }
 
@@ -1302,9 +1310,7 @@ impl<'a> State<'a> {
         let (mut each, mut count) = (Vec::new(), 0);
         // Lending waits for copies queued before, so all memory comes first.
         while count < streaming.at_once && !filling.hottest.is_empty() {
-            let mut room = if let Some(piece) = filling.lend(gpu) {
-                let size = piece.size();
-                streaming.loan.pieces.push(piece);
+            let mut room = if let Some(size) = filling.lend(&mut streaming.loan, gpu) {
                 size.0
             } else if let Some(size) = streaming.sizes().get(streaming.filled) {
                 streaming.filled += 1;
