@@ -358,6 +358,43 @@ fn without_time_there_is_no_saturation() {
     );
 }
 
+/// The summary gives the steps a second and the share of their time waited, and says when none were timed.
+#[test]
+fn the_summary_tells_the_steps_and_the_wait_or_that_none_were_timed() {
+    let machine = live(1);
+    let mut flows = Flows::default();
+    for _ in 0..30 {
+        flows.stepped(Seconds(2.0 / 30.0), Seconds(0.5 / 30.0));
+    }
+    let summary = |flows: &Flows| shown(&machine, flows, &quiet()).summary;
+    assert_eq!(
+        summary(&flows),
+        "steps 15/s · waited for moves 25% of the time"
+    );
+    let mut untimed = Flows::default();
+    untimed.stepped(Seconds(0.0), Seconds(0.0));
+    assert_eq!(summary(&untimed), "no steps timed");
+    assert_eq!(summary(&Flows::default()), "no steps timed");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Whatever the steps and their time, the least there is included, the summary reads in figures.
+    #[test]
+    fn the_summary_is_never_a_figure_that_is_none(
+        steps in 0_u32..1 << 20,
+        time in prop_oneof![Just(0.0), Just(f64::MIN_POSITIVE), 0.0..1e4],
+        waited in 0.0..1.0,
+    ) {
+        let mut flows = Flows::default();
+        flows.steps.0 = u64::from(steps);
+        flows.stepped(Seconds(time), Seconds(time * waited));
+        let summary = shown(&live(1), &flows, &quiet()).summary;
+        prop_assert!(!summary.contains("NaN") && !summary.contains("inf"), "{}", summary);
+    }
+}
+
 /// Copies both ways over a card's link take its time at each way's own rate.
 #[test]
 fn a_link_adds_its_ways_each_at_its_own_rate() {

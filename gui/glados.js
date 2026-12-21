@@ -9,6 +9,7 @@ const NS = "http://www.w3.org/2000/svg";
 const view = document.getElementById("glados");
 const notice = document.getElementById("glados-notice");
 const drawing = document.getElementById("glados-drawing");
+const summary = document.getElementById("glados-summary");
 const legend = document.getElementById("glados-legend");
 const map = document.getElementById("glados-map");
 const panel = document.getElementById("glados-panel");
@@ -211,6 +212,7 @@ function drawLink(lines, moving, link, key) {
 }
 
 function draw(scene) {
+  summary.textContent = scene.summary;
   legend.replaceChildren(
     ...scene.shades.map((name, shade) => {
       const swatch = element("svg", { class: "heat__swatch", width: 12, height: 12, "aria-hidden": "true" });

@@ -1263,6 +1263,11 @@ select {
   margin: 0 auto;
 }
 
+.glados__summary {
+  margin: 0 0 8px;
+  font: 600 16px/1.4 var(--display);
+}
+
 .glados__map {
   display: block;
 }

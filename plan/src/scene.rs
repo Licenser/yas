@@ -207,6 +207,8 @@ pub struct Scene {
     pub steps_per_second: Option<PerSecond>,
     /// The share of the steps' time they waited for moves.
     pub waited: Option<Share>,
+    /// The steps a second and the share waited, in words.
+    pub summary: String,
     /// How many columns and rows the cells take.
     pub columns: Column,
     pub rows: Row,
@@ -372,10 +374,13 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
         links[at].track = before as u32;
     }
 
+    let steps_per_second = per(flows.steps.0 as f64, time).map(PerSecond);
+    let waited = per(flows.waited.0, time).map(Share);
     let mut scene = Scene {
         steps: flows.steps,
-        steps_per_second: per(flows.steps.0 as f64, time).map(PerSecond),
-        waited: per(flows.waited.0, time).map(Share),
+        steps_per_second,
+        waited,
+        summary: words::summary(steps_per_second, waited),
         columns,
         rows,
         components,

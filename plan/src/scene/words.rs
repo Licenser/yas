@@ -1,7 +1,7 @@
 //! The words and figures of the scene's labels and hover panels.
 
 use super::{Component, Link, Linked, Source, What};
-use crate::units::{Bytes, PerSecond, Rate, Saturation};
+use crate::units::{Bytes, PerSecond, Rate, Saturation, Share};
 
 /// A saturation as a percentage, or that there is none.
 pub(super) fn percent(saturation: Option<Saturation>) -> String {
@@ -15,6 +15,18 @@ pub(super) fn rate(rate: Rate) -> String {
     match rate.0 {
         bytes if bytes >= 1e9 => format!("{:.2} GB/s", bytes / 1e9),
         bytes => format!("{:.0} MB/s", bytes / 1e6),
+    }
+}
+
+/// The steps a second and the share of their time they waited for moves, or that none were timed.
+pub(super) fn summary(steps: Option<PerSecond>, waited: Option<Share>) -> String {
+    match (steps, waited) {
+        (Some(steps), Some(waited)) => format!(
+            "steps {} · waited for moves {:.0}% of the time",
+            each(steps),
+            waited.0 * 100.0
+        ),
+        _ => "no steps timed".to_owned(),
     }
 }
 
