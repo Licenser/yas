@@ -6,6 +6,7 @@ mod following;
 mod learned;
 mod products;
 mod queue;
+mod scores;
 mod teller;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ use between::{Work, next};
 use following::{After, Following};
 use products::Products;
 use queue::{Entry, queue};
+use scores::Scores;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -1029,6 +1031,7 @@ pub fn serve(
     let mut following = Following::new(Instant::now());
     loop {
         let works: &mut [&mut dyn Work<Desk>] = &mut [
+            &mut Scores,
             &mut learned,
             &mut teller,
             &mut Copying,

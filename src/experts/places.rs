@@ -29,7 +29,7 @@ use crate::experts::placement::{
     seats_within, tell_less,
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
-use crate::experts::places::foretold::{Map, Read};
+use crate::experts::places::foretold::{Map, Read, Scoring};
 use crate::experts::places::moves::Returning;
 pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
@@ -300,6 +300,8 @@ struct State<'a> {
     read_heats: ReadHeats,
     /// The read under way: passes that are no steps since the last step.
     read: Option<Read>,
+    /// The read that ended last, scored a slice at a time between answers.
+    scoring: Option<Scoring>,
     /// The most tokens of a pass that is a step: a step's token and its drafts.
     most_step: StepTokens,
     /// What the host takes for the experts it runs in passes of many tokens.
@@ -399,6 +401,7 @@ impl<'a> Places<'a> {
                 step_heats: Steps::default(),
                 read_heats: ReadHeats::default(),
                 read: None,
+                scoring: None,
                 most_step: StepTokens::ONE,
                 host: Prices::default(),
                 steps: Prices::default(),
@@ -423,6 +426,11 @@ impl<'a> Places<'a> {
                 vacant: Vacant::default(),
             }),
         }))
+    }
+
+    /// Scores a slice of the read that ended last, for between answers; gives whether there was one.
+    pub fn score_slice(&self) -> bool {
+        self.state().score_slice()
     }
 
     fn state(&self) -> MutexGuard<'_, State<'a>> {
@@ -956,29 +964,43 @@ impl<'a> State<'a> {
             .collect()
     }
 
-    /// Tells how each map placed the read that a step ends and learns the read heats' prior from it, or begins a read
-    /// at a pass that is no step.
+    /// Has the read that a step ends scored between answers, or begins a read at a pass that is no step once the
+    /// last one is scored.
     fn score_read(&mut self, step: bool) {
         if step {
-            let Some(read) = self.read.take() else {
-                return;
-            };
-            let Some(mut shares) = read.shares() else {
-                return;
-            };
-            let in_use = self.read_heats.weight();
-            let ladder: Vec<TokenCount> = ReadHeats::ladder().collect();
-            let heats = &self.read_heats;
-            let held = read.held_by_weight(&ladder, |expert, weight| heats.rate(expert, weight));
-            if let Some(at) = ladder.iter().position(|&weight| weight == in_use) {
-                shares.add(Map::Reads(in_use), read.share_of(held[at]));
+            if let Some(read) = self.read.take() {
+                self.score_all();
+                let ladder = ReadHeats::ladder().collect();
+                self.scoring = Some(Scoring::new(read, ladder, self.read_heats.weight()));
             }
-            self.read_heats.learn(&held);
-            let weight = self.read_heats.weight().0;
-            tracing::info!("{shares}; the reads' prior weighs {weight} tokens from now on");
         } else if self.read.is_none() && !self.cards.is_empty() {
+            self.score_all();
             self.read = Some(self.reading());
         }
+    }
+
+    /// Scores the read that ended last by the next weight of the read heats' prior, and once none is left tells how
+    /// each map placed it and learns the prior's weight from it; gives whether a read was scored.
+    fn score_slice(&mut self) -> bool {
+        let Some(scoring) = &mut self.scoring else {
+            return false;
+        };
+        let heats = &self.read_heats;
+        if scoring.step(|expert, weight| heats.rate(expert, weight)) {
+            return true;
+        }
+        let (shares, held) = self.scoring.take().map(Scoring::scored).unzip();
+        self.read_heats.learn(&held.unwrap_or_default());
+        if let Some(shares) = shares.flatten() {
+            let weight = self.read_heats.weight().0;
+            tracing::info!("{shares}; the reads' prior weighs {weight} tokens from now on");
+        }
+        true
+    }
+
+    /// Scores the read that ended last to its end.
+    fn score_all(&mut self) {
+        while self.score_slice() {}
     }
 
     /// A read that finds the places as they are.

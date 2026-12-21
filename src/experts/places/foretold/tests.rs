@@ -1,4 +1,4 @@
-use super::{Map, Read};
+use super::{Map, Read, Scoring};
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::gpu::Bytes;
 use crate::tokens::TokenCount;
@@ -97,7 +97,8 @@ proptest! {
         }
     }
 
-    /// With each weight of the prior, a read holds the picks of the hottest by the read heats as they were before it.
+    /// Scored a placement a step, with each weight of the prior a read holds the picks of the hottest by the read heats
+    /// as they were before it, in at most a step for each weight and one more.
     #[test]
     fn each_weight_holds_what_the_read_heats_before_the_read_place(
         layers in layers(),
@@ -119,8 +120,14 @@ proptest! {
         }
         let of_read = |expert| picks.iter().filter(|(one, _)| *one == expert).map(|(_, picks)| f64::from(picks.0)).sum::<f64>();
         let ladder: Vec<TokenCount> = (0..u32::BITS).map(|doubling| TokenCount(1 << doubling)).collect();
-        let held = read.held_by_weight(&ladder, |expert, weight| before(expert, weight) + of_read(expert));
         let each: Vec<u64> = ladder.iter().map(|&weight| read.held(&read.hottest(|expert| before(expert, weight)))).collect();
+        let mut scoring = Scoring::new(read, ladder.clone(), TokenCount(1));
+        let mut steps = 1;
+        while scoring.step(|expert, weight| before(expert, weight) + of_read(expert)) {
+            steps += 1;
+        }
+        prop_assert!(steps <= ladder.len() + 1, "{} steps", steps);
+        let (_, held) = scoring.scored();
         prop_assert_eq!(held, each);
     }
 

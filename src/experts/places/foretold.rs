@@ -111,38 +111,6 @@ impl Read {
         })
     }
 
-    /// The read's picks that the places would have held, filled by the read heats as they were at its start with each
-    /// of `ladder`'s weights, the lightest first; `heats` tells them now, the read's own picks among them.
-    pub(super) fn held_by_weight(
-        &self,
-        ladder: &[TokenCount],
-        heats: impl Fn(Owner, TokenCount) -> f64,
-    ) -> Vec<u64> {
-        let heats = &heats;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "picks of one expert in a read, far below 2^52"
-        )]
-        let before = |weight| {
-            move |(row, id): Owner| heats((row, id), weight) - self.picks[row][id.0] as f64
-        };
-        let Some(&heaviest) = ladder.last() else {
-            return Vec::new();
-        };
-        let profile = self.hottest(before(heaviest));
-        let mut held = Vec::with_capacity(ladder.len());
-        for &weight in ladder {
-            let placed = self.hottest(before(weight));
-            // A heavier prior only raises the experts the profile ranks higher, so it places these too.
-            if placed == profile {
-                held.resize(ladder.len(), self.held(&profile));
-                break;
-            }
-            held.push(self.held(&placed));
-        }
-        held
-    }
-
     /// The share `held` is of the read's picks.
     #[expect(
         clippy::cast_precision_loss,
@@ -196,6 +164,78 @@ impl Read {
     }
 }
 
+/// A read that ended, scored with each weight of the read heats' prior in turn, one placement a step.
+#[derive(Debug)]
+pub(super) struct Scoring {
+    read: Read,
+    /// The prior's weights to score, the lightest first.
+    ladder: Vec<TokenCount>,
+    /// The weight of the prior through the read.
+    in_use: TokenCount,
+    /// The places the heaviest weight fills, once placed.
+    heaviest: Option<Vec<Vec<bool>>>,
+    /// The read's picks that each weight scored so far held.
+    held: Vec<u64>,
+}
+
+impl Scoring {
+    /// One of `read`, with each of `ladder`'s weights, the lightest first, the prior weighing `in_use` through it.
+    pub(super) fn new(read: Read, ladder: Vec<TokenCount>, in_use: TokenCount) -> Self {
+        Self {
+            read,
+            ladder,
+            in_use,
+            heaviest: None,
+            held: Vec::new(),
+        }
+    }
+
+    /// Places the read by the next weight of the read heats as they were at its start, which `heats` tells now with
+    /// the read's own picks among them; gives whether a weight is left.
+    pub(super) fn step(&mut self, heats: impl Fn(Owner, TokenCount) -> f64) -> bool {
+        let (read, heats) = (&self.read, &heats);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "picks of one expert in a read, far below 2^52"
+        )]
+        let before = |weight| {
+            move |(row, id): Owner| heats((row, id), weight) - read.picks[row][id.0] as f64
+        };
+        let Some(&heaviest) = self.ladder.last() else {
+            return false;
+        };
+        let Some(placed_heaviest) = &self.heaviest else {
+            self.heaviest = Some(read.hottest(before(heaviest)));
+            return true;
+        };
+        let Some(&weight) = self.ladder.get(self.held.len()) else {
+            return false;
+        };
+        let placed = read.hottest(before(weight));
+        // A heavier prior only raises the experts the profile ranks higher, so it places these too.
+        if placed == *placed_heaviest {
+            self.held
+                .resize(self.ladder.len(), read.held(placed_heaviest));
+        } else {
+            self.held.push(read.held(&placed));
+        }
+        self.held.len() < self.ladder.len()
+    }
+
+    /// The read's shares, that of the weight in use through it among them, and the picks each weight held; once no
+    /// weight is left.
+    pub(super) fn scored(self) -> (Option<Shares>, Vec<u64>) {
+        let at = self.ladder.iter().position(|&weight| weight == self.in_use);
+        let shares = self.read.shares().map(|mut shares| {
+            if let Some(&held) = at.and_then(|at| self.held.get(at)) {
+                shares.add(Map::Reads(self.in_use), self.read.share_of(held));
+            }
+            shares
+        });
+        (shares, self.held)
+    }
+}
+
 /// The one of `all` for `size`, a new one where there is none; a model's experts come in few sizes.
 fn of_size<T: Default>(all: &mut Vec<(Bytes, T)>, size: Bytes) -> &mut T {
     let at = all
@@ -220,7 +260,7 @@ pub(super) struct Shares {
 
 impl Shares {
     /// Adds the share `map` had.
-    pub(super) fn add(&mut self, map: Map, share: Share) {
+    fn add(&mut self, map: Map, share: Share) {
         self.maps.push((map, share));
     }
 }
