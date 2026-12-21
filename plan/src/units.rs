@@ -337,3 +337,15 @@ pub struct Belief(pub f64);
 /// How likely an expert is to be picked, against the others of its layer: a weight, not a share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Chance(pub f64);
+
+/// How many steps ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StepCount(pub u64);
+
+/// How many moves of experts, copies or reads, there were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MoveCount(pub u64);
+
+/// How many times a device ran an item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RunCount(pub u64);
