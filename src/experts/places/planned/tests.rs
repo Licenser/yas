@@ -4,6 +4,7 @@ use crate::experts::fixture::{
     DISK, Laid, MEMORY, both, drawn_alike, on, step, step_from, wait_for_copies,
 };
 use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
+use crate::experts::places::foretold::Scoring;
 use crate::experts::places::pool::Pool;
 use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
@@ -148,6 +149,22 @@ fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
         picks.collect::<Vec<_>>()
     });
     picks.collect()
+}
+
+/// Reads whose answers end before a step are scored apart, each by its own passes.
+#[test]
+fn reads_end_with_their_answers() {
+    let mut rng = StdRng::seed_from_u64(74);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        for read in [3, 5] {
+            step(&places, &layers, &tokens(read, &mut rng));
+            places.end_read();
+            let passed = places.state().scoring.as_ref().map(Scoring::passed);
+            assert_eq!(passed, Some(read * layers.len()));
+        }
+    }
 }
 
 /// Readying for a read brings the hottest experts by the read heats to the places the cards hold for good, and runs

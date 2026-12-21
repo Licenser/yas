@@ -1068,6 +1068,7 @@ pub fn serve(
         if let Some(learned) = &mut learned {
             learned.answered();
         }
+        model.places().end_read();
         let read = TokenCount(answered.prompt.0.saturating_sub(answered.pace.kept.0));
         let sampled = answered
             .finish

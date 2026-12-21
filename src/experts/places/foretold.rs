@@ -178,6 +178,14 @@ pub(super) struct Scoring {
     held: Vec<u64>,
 }
 
+#[cfg(test)]
+impl Scoring {
+    /// The tokens of the read's passes, each times the layers it ran through.
+    pub(super) fn passed(&self) -> usize {
+        self.read.passed
+    }
+}
+
 impl Scoring {
     /// One of `read`, with each of `ladder`'s weights, the lightest first, the prior weighing `in_use` through it.
     pub(super) fn new(read: Read, ladder: Vec<TokenCount>, in_use: TokenCount) -> Self {

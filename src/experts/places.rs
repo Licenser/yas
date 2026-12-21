@@ -433,6 +433,11 @@ impl<'a> Places<'a> {
         self.state().score_slice()
     }
 
+    /// Ends the read under way with its answer, so that the next prompt's read is scored apart.
+    pub fn end_read(&self) {
+        self.state().end_read();
+    }
+
     /// Readies the places the cards hold for good for a read, between answers: the memory lent to experts goes back,
     /// and the hottest experts by the read heats move there a slice at a time; the next pass ends it. Gives whether
     /// it began.
@@ -989,14 +994,19 @@ impl<'a> State<'a> {
     /// last one is scored.
     fn score_read(&mut self, step: bool) {
         if step {
-            if let Some(read) = self.read.take() {
-                self.score_all();
-                let ladder = ReadHeats::ladder().collect();
-                self.scoring = Some(Scoring::new(read, ladder, self.read_heats.weight()));
-            }
+            self.end_read();
         } else if self.read.is_none() && !self.cards.is_empty() {
             self.score_all();
             self.read = Some(self.reading());
+        }
+    }
+
+    /// Has the read under way scored between answers, once the last one is.
+    fn end_read(&mut self) {
+        if let Some(read) = self.read.take() {
+            self.score_all();
+            let ladder = ReadHeats::ladder().collect();
+            self.scoring = Some(Scoring::new(read, ladder, self.read_heats.weight()));
         }
     }
 
