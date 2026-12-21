@@ -1,5 +1,5 @@
 use super::{MOST, run};
-use crate::experts::Picks;
+use crate::experts::{Picks, STEP_TOKENS};
 use crate::gpu::own_of_each_architecture;
 use crate::model::Model;
 use crate::model::fixture::{deepseek41, deepseek41_files};
@@ -8,9 +8,10 @@ use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::tokens::TokenId;
 use std::slice;
 use yas_plan::live::{Told, Took, machine_of};
+use yas_plan::units::StepTokens;
 
-/// After a trial a planner knows all it goes by, every expert lies where the load put it, and none counts as
-/// picked.
+/// After a trial a planner knows all it goes by in steps of every size, every expert lies where the load put
+/// it, and none counts as picked.
 #[test]
 fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
     let gguf = tiny(LEVELS, VOCAB);
@@ -27,12 +28,15 @@ fn a_trial_times_what_a_planner_goes_by_and_leaves_the_experts_as_they_were() {
         assert!(picks.iter().flatten().all(|picks| *picks == Picks(0)));
         assert!(places.steps_are_timed(), "{MOST} steps are too few");
         let told = serde_json::to_value(places.lanes()).unwrap();
-        let told: Told = serde_json::from_value(told).unwrap();
+        let mut told: Told = serde_json::from_value(told).unwrap();
         let sampling = Took {
             milliseconds: 0.1,
             age_seconds: 0.0,
         };
-        machine_of(&told, Some(sampling)).unwrap();
+        for tokens in 1..=STEP_TOKENS {
+            told.step = StepTokens(u32::try_from(tokens).unwrap());
+            machine_of(&told, Some(sampling)).unwrap();
+        }
     }
 }
 
