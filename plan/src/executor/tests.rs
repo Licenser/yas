@@ -1,12 +1,12 @@
 use super::{
     Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Updating,
-    Wait,
+    Wait, undone,
 };
 use crate::example;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::{LayerType, Model};
 use crate::plan::{
-    Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition,
+    Action, Edge, Entry, Event, Expiry, Item, Moment, Plan, PlanError, Target, Transition, ranked,
 };
 use crate::units::{
     Bytes, Chance, Cycle, DeviceId, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount,
@@ -1559,4 +1559,70 @@ fn every_run_of_a_looped_layer_reads_a_row_of_experts_that_are_there() {
         }
     }
     assert!(ran > 1000, "{ran} runs once more");
+}
+
+/// Whether each list's bound comes no later than every step of it that is not done, over the next cycles.
+fn bounded(executor: &Executor) -> bool {
+    executor.lists().all(|(list, entries, progress)| {
+        let mut cursors = ranked(entries).zip(&progress.cursors);
+        cursors.all(|((rank, entry), cursor)| {
+            let far = Event {
+                cycle: Cycle(cursor.cycle.0 + 3),
+                moment: Moment::FIRST,
+            };
+            let mut steps = undone((list, rank), entry, cursor, far);
+            steps.all(|step| {
+                progress
+                    .soonest
+                    .is_some_and(|soonest| soonest <= step.expiry)
+            })
+        })
+    })
+}
+
+/// A list's bound comes no later than any of its steps that is not done, through cycles whose copies finish
+/// late, so that a scan it spares would have found nothing.
+#[test]
+fn a_lists_bound_comes_before_its_steps_not_done() {
+    // An expert that leaves the card by layer 2 and comes back by layer 3 of the next cycle: once it left,
+    // the leaving of the next cycle is due before the coming back.
+    let leaves = Action {
+        expiry: Expiry::within(start(2)),
+        ..dropped(CARD, end(1))
+    };
+    let back = Action {
+        expiry: Expiry::next(start(3)),
+        ..held(CARD, UP, end(2))
+    };
+    let around = of(1, 0, vec![leaves, back]);
+    let (machine, model) = (machine(8, 8, 1), model());
+    let mut first = Holdings::cold(&machine, &model);
+    for pool in [HOST, CARD] {
+        first.put(pool, around.expert, ONE);
+    }
+    let plan = Plan::new(model.layers, vec![around]);
+    let turning = Executor::new(machine, &model, Transition::default(), plan, first).unwrap();
+    for executor in [both_kinds(), turning] {
+        runs_bounded(executor);
+    }
+}
+
+/// Runs `executor` through cycles whose copies finish late, its bounds held after every event.
+fn runs_bounded(mut executor: Executor) {
+    let mut running = Vec::new();
+    for at in 0..60 {
+        let stuck = executor.computing().is_none() && executor.awaits().is_none();
+        let out = if stuck || (at % 3 == 0 && !running.is_empty()) {
+            let done: Output = running.remove(0);
+            finish(&mut executor, &[done])
+        } else {
+            go_on(&mut executor)
+        };
+        let started = out
+            .iter()
+            .filter(|output| matches!(output, Output::Copy(_) | Output::Update(_)));
+        running.extend(started.copied());
+        assert!(bounded(&executor), "at event {at}");
+    }
+    assert!(executor.place.cycle >= Cycle(3));
 }

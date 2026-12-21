@@ -316,6 +316,11 @@ impl Row {
         !self.wanted && self.due.is_none() && !self.updating
     }
 
+    /// Whether it is to change before some run of its layer, and is not changing yet.
+    fn pending(self) -> bool {
+        !self.updating && (self.wanted || self.due.is_some())
+    }
+
     /// Whether it has to change before the layer's `run`.
     fn wanted(self, run: Event) -> bool {
         self.wanted || self.due.is_some_and(|due| due <= run)
@@ -454,6 +459,8 @@ struct Progress {
     cursors: Vec<Cursor>,
     /// The ranks of each layer's experts, by layer.
     ranks: Vec<Vec<Rank>>,
+    /// An event no later than any step not done expires at, as cursors only move on; none only where all are done.
+    soonest: Option<Event>,
 }
 
 impl Progress {
@@ -468,12 +475,23 @@ impl Progress {
             cycle,
             ..Cursor::default()
         };
+        // Every cursor is at its first step, so either list's bound takes in every step.
+        let soonest = entries
+            .iter()
+            .filter_map(|entry| soonest(List::Plan, entry, &first))
+            .min();
         let mut progress = Self {
             cursors: vec![first; entries.len()],
             ranks,
+            soonest,
         };
         progress.find(entries, layout);
         progress
+    }
+
+    /// Whether a step not done may be due by `event`.
+    fn due_by(&self, event: Event) -> bool {
+        self.soonest.is_some_and(|soonest| soonest <= event)
     }
 
     /// Finds the experts of `entries` among those that move in `layout`.
@@ -483,6 +501,25 @@ impl Progress {
             cursor.spot = spot.expect("an entry's expert among those that move");
         }
     }
+}
+
+/// The soonest that a step of `entry`, one of `list`, expires in its cursor's cycle, from the cursor's step on
+/// where the steps are made once: no step of it that is not done expires before.
+fn soonest(list: List, entry: &Entry, cursor: &Cursor) -> Option<Event> {
+    let from = match list {
+        List::Transition => cursor.step.0 as usize,
+        List::Plan => 0,
+    };
+    let steps = entry.steps.get(from..).unwrap_or_default();
+    let expiries = steps
+        .iter()
+        .map(|action| Event::expiry(cursor.cycle, action.expiry));
+    expiries.min()
+}
+
+/// The sooner of `one` and `other`, where either may be none.
+fn sooner(one: Option<Event>, other: Option<Event>) -> Option<Event> {
+    one.into_iter().chain(other).min()
 }
 
 /// Whether the steps of `entry`, one of a transition, are done.
@@ -839,9 +876,12 @@ impl Executor {
     /// Has each row brought up to date that has to change before its layer runs, once no move of the
     /// layer's experts is due before that any more.
     fn update(&mut self, out: &mut Vec<Output>) {
-        let layers = self.bytes.len() as u32;
         for (pool, _) in self.machine.pool_ids() {
+            let layers = self.rows.rows[usize::from(pool.0)].len() as u32;
             for layer in (0..layers).map(Layer) {
+                if !self.rows.of(pool, layer).is_some_and(|row| row.pending()) {
+                    continue;
+                }
                 let run = self.next_run(layer);
                 let running = self.seen == Some(run) || self.runs_again() == Some(layer);
                 let row = self.rows.of(pool, layer).copied();
@@ -933,6 +973,9 @@ impl Executor {
     /// Whether no move of the experts of `layer` is due by `run` any more.
     fn moved(&self, layer: Layer, run: Event) -> bool {
         self.lists().all(|(list, entries, progress)| {
+            if !progress.due_by(run) {
+                return true;
+            }
             let mut ranks = progress.ranks[layer.0 as usize].iter();
             ranks.all(|&rank| {
                 let at = rank.0 as usize;
@@ -944,11 +987,14 @@ impl Executor {
 
     /// The steps due by `event` that are not done, in the planner's order.
     fn undone(&self, event: Event) -> impl Iterator<Item = Expired> {
-        self.lists().flat_map(move |(list, entries, progress)| {
-            let entries = ranked(entries).zip(&progress.cursors);
-            entries
-                .flat_map(move |((rank, entry), cursor)| undone((list, rank), entry, cursor, event))
-        })
+        self.lists()
+            .filter(move |(.., progress)| progress.due_by(event))
+            .flat_map(move |(list, entries, progress)| {
+                let entries = ranked(entries).zip(&progress.cursors);
+                entries.flat_map(move |((rank, entry), cursor)| {
+                    undone((list, rank), entry, cursor, event)
+                })
+            })
     }
 
     /// Where picked `expert` runs: where it already lies, on the device that runs it soonest. Counts
@@ -1123,9 +1169,19 @@ impl Executor {
             });
             let plan = ranked(&self.plan.entries).zip(&mut self.progress.cursors);
             let plan = plan.map(|entry| (List::Plan, entry));
+            let (mut once_soonest, mut plan_soonest) = (None, None);
             for (list, ((rank, entry), cursor)) in once.chain(plan) {
                 again |= walk.advance((list, rank), entry, cursor);
+                let bound = soonest(list, entry, cursor);
+                match list {
+                    List::Transition => once_soonest = sooner(once_soonest, bound),
+                    List::Plan => plan_soonest = sooner(plan_soonest, bound),
+                }
             }
+            if let Some((_, progress)) = &mut self.transition {
+                progress.soonest = once_soonest;
+            }
+            self.progress.soonest = plan_soonest;
             if !again {
                 return;
             }
@@ -1153,17 +1209,16 @@ impl Walk<'_> {
     fn advance(&mut self, (list, rank): (List, Rank), entry: &Entry, cursor: &mut Cursor) -> bool {
         let mut again = false;
         let expert = entry.expert;
-        let bytes = self.bytes[expert.layer.0 as usize];
         loop {
+            if cursor.copying.is_some() || done(entry, cursor) {
+                return again;
+            }
             let instance = Instance {
                 list,
                 rank,
                 cycle: cursor.cycle,
                 step: cursor.step,
             };
-            if cursor.copying.is_some() || done(entry, cursor) {
-                return again;
-            }
             let action = &entry.steps[cursor.step.0 as usize];
             let gate = Event {
                 cycle: cursor.cycle,
@@ -1236,6 +1291,7 @@ impl Walk<'_> {
                     self.state.busy[usize::from(queue.0)][slot.0 as usize] = true;
                     cursor.copying = Some((lane, slot));
                     let to = self.machine.lane(lane).to;
+                    let bytes = self.bytes[expert.layer.0 as usize];
                     let place = action.target.place_in(to).unwrap_or(bytes);
                     wait(instance, expert, cursor, None, self.out);
                     self.counts.copies += 1;
@@ -1271,7 +1327,7 @@ impl Walk<'_> {
                         instance,
                         expert,
                         pool,
-                        bytes,
+                        bytes: self.bytes[expert.layer.0 as usize],
                     }));
                     next(instance, entry, cursor, &mut self.state.layout, self.out);
                 }
