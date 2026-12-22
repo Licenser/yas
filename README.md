@@ -36,21 +36,35 @@ of forcing you to select those values upfront.
 
 ## Speeeed
 
-Currently supports Qwen4-35B and DS4.1-Flash and outperforms both Strata and Maya
-on my machine (obviously YMMV).
+Currently supports Qwen4-35B, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
+Strata and Maya on my machine (obviously YMMV).
 
 | tok/s on an A40, drafts on | read 3-4K | read 12-16K | answer a question | answer with thinking |
 | -------------------------- | --------: | ----------: | ----------------: | -------------------: |
 | **DeepSeek** ¹             |           |             |                   |                      |
-| yas 0.2.0                  |     1,901 |       2,862 |                66 |                   63 |
+| yas 0.2.0                  |     1,948 |       2,903 |                65 |                   65 |
 | Maya 1.2.16                |       693 |       1,512 |                46 |                   49 |
 | **Qwen4** ²                |           |             |                   |                      |
-| yas 0.2.0                  |     5,320 |       5,326 |               243 |                  213 |
+| yas 0.2.0                  |     6,270 |       6,709 |               242 |                  210 |
+| yas 0.2.0, full drafter ⁴  |     6,298 |       6,747 |               251 |                  210 |
 | Maya 1.2.16                |     3,597 |       3,877 |               216 |                  175 |
 | Strata 0.2.26              |     3,652 |       4,018 |               214 |                  202 |
+| **Flash-Next** ³           |           |             |                   |                      |
+| yas 0.2.0                  |     3,509 |       3,571 |               170 |                  128 |
+| yas 0.2.0, full drafter ⁴  |     3,479 |       3,560 |               164 |                  126 |
+| Maya 1.2.16                |     2,168 |       2,627 |                69 |                   58 |
+| Strata 0.2.26              |     2,608 |       3,250 |               152 |                  118 |
 
-¹ `DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS`<br>
-² `Qwen4-35B-A3B-UD-Q4_K_XL`
+¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
+[tables](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS),
+[drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE)<br>
+² [Qwen4-35B-A3B-UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_XL),
+[drafter](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf),
+conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 8-bit<br>
+³ [Qwen3.8-Flash-Next-UD-IQ2_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ2_XS),
+[drafter](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf),
+conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 2-bit<br>
+⁴ The 8-bit drafter as downloaded (`--full-drafter-precision`); without the flag yas rounds its experts to 2 bits
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 
@@ -97,6 +111,18 @@ hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-d
 target/release/yas \
   --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+### Qwen3.8-Flash-Next
+
+```sh
+hf download unsloth/Qwen3.8-Flash-Next-GGUF --include "UD-IQ2_XS/*" --local-dir models/flash-next
+hf download unsloth/Qwen3.8-Flash-Next-GGUF MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf --local-dir models/flash-next
+
+target/release/yas \
+  --model models/flash-next/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  --drafter models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf \
+  --learned-profile models/flash-next/profile.bin
 ```
 
 ### DS4.1-Flash
