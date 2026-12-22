@@ -8,7 +8,7 @@ use crate::kernels::Entry;
 use crate::kernels::ampere::{deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
 
-/// Tokens from which decoding a matrix to f16 once outruns the int8 tiles.
+/// Tokens from which decoding a matrix to f16 once outruns the tiles.
 const DECODED_FROM: usize = 1024;
 
 /// Bytes of shared memory a block of `half_gemm` takes: a ring of three steps' tiles of 128 tokens
@@ -87,9 +87,9 @@ pub(crate) struct Ampere;
 impl Backend for Ampere {
     fn product(&self, kind: WeightType) -> Product {
         match kind {
-            WeightType::F32 => floats!(matrix, F32),
-            WeightType::F16 => floats!(matrix, F16),
-            WeightType::BF16 => floats!(matrix, BF16),
+            WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
+            WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
+            WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
             WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
             WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
             WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),

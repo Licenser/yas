@@ -8,7 +8,7 @@ use crate::kernels::Entry;
 use crate::kernels::turing::{deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
 
-/// Tokens from which decoding a matrix to f16 once outruns the int8 tiles in every type and shape.
+/// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
 const DECODED_FROM: usize = 512;
 
 /// Bytes of shared memory a block of `half_gemm` takes: a ring of two steps' tiles of 128 tokens
@@ -73,9 +73,9 @@ pub(crate) struct Turing;
 impl Backend for Turing {
     fn product(&self, kind: WeightType) -> Product {
         match kind {
-            WeightType::F32 => floats!(matrix, F32),
-            WeightType::F16 => floats!(matrix, F16),
-            WeightType::BF16 => floats!(matrix, BF16),
+            WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
+            WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
+            WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
             WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
             WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
             WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),

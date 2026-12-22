@@ -20,9 +20,9 @@ macro_rules! opencl_backend {
                 use crate::kernels::$variant::matrix;
                 let apart = |product: Product| product;
                 match kind {
-                    WeightType::F32 => floats!(matrix, F32),
-                    WeightType::F16 => floats!(matrix, F16),
-                    WeightType::BF16 => floats!(matrix, BF16),
+                    WeightType::F32 => floats!(matrix, F32, Many::Tiles),
+                    WeightType::F16 => floats!(matrix, F16, Many::Tiles),
+                    WeightType::BF16 => floats!(matrix, BF16, Many::Tiles),
                     WeightType::IQ2_XXS => {
                         apart(levels!(matrix, IQ2_XXS, Many::Tiles, Grouped::Tiles, Few::Apart))
                     }

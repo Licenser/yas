@@ -1133,6 +1133,9 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             GgmlType::Q5_0,
             GgmlType::Q5_1,
             GgmlType::Q2_0,
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();

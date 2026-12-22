@@ -393,14 +393,20 @@ pub(crate) struct Floats<K = Entry> {
     pub(crate) rows: K,
     /// Many tokens in tiles, each block reusing its tokens and rows from shared memory.
     pub(crate) tiled: K,
+    pub(crate) many: Many<K>,
 }
 
 impl Floats {
-    /// The kernels with what `load` makes of each.
-    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Floats<L>, E> {
+    /// The kernels with what `load` makes of each, and `sharing` of each that takes shared memory.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+        sharing: impl Fn(Entry, u32) -> Result<L, E>,
+    ) -> Result<Floats<L>, E> {
         Ok(Floats {
             rows: load(self.rows)?,
             tiled: load(self.tiled)?,
+            many: self.many.load(load, sharing)?,
         })
     }
 }
@@ -481,8 +487,32 @@ pub(crate) enum Many<K = Entry> {
         from: usize,
         shared: u32,
     },
-    /// In the tiles of [`Int8`], which decode the matrix for each tile of tokens.
+    /// In the tiles of [`Int8`] or [`Floats`], which read the matrix for each tile of tokens.
     Tiles,
+}
+
+impl Many {
+    /// The kernels with what `load` makes of each, and `sharing` of each that takes shared memory.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+        sharing: impl Fn(Entry, u32) -> Result<L, E>,
+    ) -> Result<Many<L>, E> {
+        Ok(match self {
+            Many::Decoded {
+                decode,
+                multiply,
+                from,
+                shared,
+            } => Many::Decoded {
+                decode: load(decode)?,
+                multiply: sharing(multiply, shared)?,
+                from,
+                shared,
+            },
+            Many::Tiles => Many::Tiles,
+        })
+    }
 }
 
 /// How a GPU multiplies spans of several tokens with many matrices at once.
@@ -596,13 +626,14 @@ const IQ2_S_TABLES: usize = (1024 + 256) * 4;
 #[cfg(feature = "cuda")]
 const IQ1_S_TABLES: usize = 2048 * 4;
 
-/// The product of `$kind`, floats, in the module `$matrix`.
+/// The product of `$kind`, floats, in the module `$matrix`, of many tokens as `$many`.
 macro_rules! floats {
-    ($matrix:ident, $kind:ident) => {
+    ($matrix:ident, $kind:ident, $many:expr) => {
         pastey::paste! {
             crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
                 tiled: $matrix::[<TILED_ $kind>],
+                many: $many,
             })
         }
     };

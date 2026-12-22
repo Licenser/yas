@@ -2574,6 +2574,30 @@ __device__ __forceinline__ void decode_to_half(const typename Levels::Block* w, 
     }
 }
 
+// A stored value as a float, from an f32, an f16 or a bf16 one.
+__device__ __forceinline__ float stored_float(float value) { return value; }
+__device__ __forceinline__ float stored_float(__half value) { return __half2float(value); }
+__device__ __forceinline__ float stored_float(uint16_t value) { return from_bf16(value); }
+
+// Writes the floats of the matrix `w` as f16 rows to `out`, 64 values a thread, two at a time beside its neighbours'.
+template <typename Value>
+__device__ __forceinline__ void floats_to_half(const Value* w, __half* out, int rows, int cols) {
+    const size_t pairs = static_cast<size_t>(rows) * cols / 2;
+    for (int c = 0; c < 32; ++c) {
+        const size_t pair = (static_cast<size_t>(blockIdx.x) * 32 + c) * blockDim.x + threadIdx.x;
+        if (pair < pairs) {
+            reinterpret_cast<uint32_t*>(out)[pair] =
+                half_pair(stored_float(w[2 * pair]), stored_float(w[2 * pair + 1]));
+        }
+    }
+}
+
+#define FLOATS_TO_HALF(name, Value)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        decode_half_##name(const Value* w, __half* out, int rows, int cols) {                                    \
+        floats_to_half<Value>(w, out, rows, cols);                                                               \
+    }
+
 #define DECODE_TO_HALF(name, Levels)                                                                             \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
         decode_half_##name(const Levels::Block* w, __half* out, int rows, int cols) {                            \

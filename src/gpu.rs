@@ -1340,20 +1340,7 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
     let sharing = |entry, bytes| loader.kernel_sharing(entry, bytes);
     Ok(Levels {
         int8: levels.int8.load(load)?,
-        many: match levels.many {
-            Many::Decoded {
-                decode,
-                multiply,
-                from,
-                shared,
-            } => Many::Decoded {
-                decode: load(decode)?,
-                multiply: sharing(multiply, shared)?,
-                from,
-                shared,
-            },
-            Many::Tiles => Many::Tiles,
-        },
+        many: levels.many.load(load, sharing)?,
         grouped: match levels.grouped {
             Grouped::Whole { kernel, shared } => Grouped::Whole {
                 kernel: sharing(kernel, shared)?,
@@ -1445,9 +1432,10 @@ impl Gpu {
         let products = (WeightType::ALL.iter())
             .map(|&kind| {
                 Ok(match backend.product(kind) {
-                    Product::Floats(floats) => {
-                        Product::Floats(floats.load(|entry| kernels.kernel(entry))?)
-                    }
+                    Product::Floats(floats) => Product::Floats(floats.load(
+                        |entry| kernels.kernel(entry),
+                        |entry, bytes| kernels.kernel_sharing(entry, bytes),
+                    )?),
                     Product::Levels(levels) => {
                         Product::Levels(Box::new(load_levels(&levels, &kernels, shared)?))
                     }
@@ -2341,14 +2329,18 @@ impl Gpu {
     }
 
     /// The kernels that decode matrices of `kind` with `cols` columns to f16 for `tokens` tokens and
-    /// then multiply them, and the second's shared memory, where that outruns the int8 kernels.
+    /// then multiply them, and the second's shared memory, where that outruns the tiles.
     fn decode_half_for(
         &self,
         kind: WeightType,
         tokens: usize,
         cols: usize,
     ) -> Option<(&Kernel, &Kernel, u32)> {
-        match &self.levels_of(kind)?.many {
+        let many = match &self.products[kind as usize] {
+            Product::Floats(floats) => &floats.many,
+            Product::Levels(levels) => &levels.many,
+        };
+        match many {
             Many::Decoded {
                 decode,
                 multiply,
