@@ -1,4 +1,4 @@
-// The product of f16 rows and tokens on the tensor cores.
+// Products of f16 rows and tokens on the tensor cores, whose sums a kernel writes out or goes on with.
 
 #pragma once
 
@@ -16,9 +16,11 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
 
 // Block (128 rows, 128 tokens) of 4 warps, 64 x 64 each, two blocks a multiprocessor: products of the f16 rows `w`
 // with the tokens' f16 rows in `x`, 32 columns a step, the steps' tiles copied ahead through a ring in shared memory.
+// `row_at(first_row, r)` names the row of `w` that is row `r` of the block, and `put(sums, first_row, first_token, count)`
+// takes each lane's sums: `sums[mt][nt][2 * h + k]` of 16 tokens' steps `mt`, 8 rows' steps `nt`, half `h` and row `k`.
 template <Architecture Arch>
-__device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
-                                                int tokens) {
+__device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x, int rows, int cols, int tokens,
+                                               const auto& row_at, const auto& put) {
     // Stages of the ring of tiles in shared memory, halves in each tile, and chunks of it each thread copies.
     constexpr int GEMM_STAGES = Arch::STAGES, TILE = 128 * 32, COPIES = 128 * 4 / 128;
     // Tiles of tokens the blocks walk the rows' tiles with at once, so L2 keeps the tiles they share.
@@ -39,7 +41,7 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
     for (int j = 0; j < COPIES; ++j) {
         const int i = threadIdx.x + j * blockDim.x, r = i / 4, c = i % 4;
         token_from[j] = x + static_cast<size_t>(first_token + min(r, count - 1)) * cols + c * 8;
-        row_from[j] = w + static_cast<size_t>(min(first_row + r, rows - 1)) * cols + c * 8;
+        row_from[j] = w + static_cast<size_t>(row_at(first_row, r)) * cols + c * 8;
         at[j] = swizzled_32(r, c);
         bytes[j] = r < count ? 16 : 0;
     }
@@ -107,30 +109,43 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             }
         }
     }
-    // A lane's two neighbouring outputs of a token as one 8-byte store where the rows keep them aligned.
-    const int g = lane / 4, t = lane % 4;
-    const bool pairs = rows % 2 == 0;
+    put(acc, first_row, first_token, count);
+}
+
+// half_gemm_sums of the rows in order, written to `out`, a token's `rows` products after another's.
+template <Architecture Arch>
+__device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
+                                                int tokens) {
+    const auto row_at = [&](int first_row, int r) { return min(first_row + r, rows - 1); };
+    const auto put = [&](const float (&acc)[4][8][4], int first_row, int first_token, int count) {
+        const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+        const int wm = (warp / 2) * 64, wn = (warp % 2) * 64;
+        // A lane's two neighbouring outputs of a token as one 8-byte store where the rows keep them aligned.
+        const int g = lane / 4, t = lane % 4;
+        const bool pairs = rows % 2 == 0;
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
+        for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
+            for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int r = wm + mt * 16 + g + 8 * h, n = first_row + wn + nt * 8 + 2 * t;
-                const float first = acc[mt][nt][2 * h], second = acc[mt][nt][2 * h + 1];
-                float* to = out + static_cast<size_t>(first_token + r) * rows + n;
-                if (r >= count || n >= rows) {
-                    continue;
-                }
-                if (pairs) {
-                    *reinterpret_cast<float2*>(to) = make_float2(first, second);
-                } else {
-                    to[0] = first;
-                    if (n + 1 < rows) {
-                        to[1] = second;
+                for (int h = 0; h < 2; ++h) {
+                    const int r = wm + mt * 16 + g + 8 * h, n = first_row + wn + nt * 8 + 2 * t;
+                    const float first = acc[mt][nt][2 * h], second = acc[mt][nt][2 * h + 1];
+                    float* to = out + static_cast<size_t>(first_token + r) * rows + n;
+                    if (r >= count || n >= rows) {
+                        continue;
+                    }
+                    if (pairs) {
+                        *reinterpret_cast<float2*>(to) = make_float2(first, second);
+                    } else {
+                        to[0] = first;
+                        if (n + 1 < rows) {
+                            to[1] = second;
+                        }
                     }
                 }
             }
         }
-    }
+    };
+    half_gemm_sums<Arch>(w, x, rows, cols, tokens, row_at, put);
 }

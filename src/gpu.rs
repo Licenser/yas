@@ -2314,6 +2314,45 @@ impl Gpu {
         Ok(())
     }
 
+    /// Queues the products of the f16 rows `weights` with the tokens' f16 rows `x` on the tensor
+    /// cores into `out`, a token's after another's, by `multiply` with its shared memory.
+    fn half_products(
+        &self,
+        (multiply, shared): (&Kernel, u32),
+        weights: &Slice<f16>,
+        x: &Slice<f16>,
+        out: &mut Slice<f32>,
+        [rows, cols, tokens]: [usize; 3],
+    ) -> Result<(), GpuError> {
+        assert_eq!(weights.len(), rows * cols, "an f16 a weight");
+        assert_eq!(x.len(), tokens * cols, "an f16 a token's value");
+        assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
+        let too_large = |_| GpuError::TooLarge { rows, cols };
+        let tiles = |n: usize| n.div_ceil(HALF_GEMM_TILE as usize);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tiles(rows) * tiles(tokens)).map_err(too_large)?,
+                1,
+                1,
+            ),
+            block_dim: (HALF_GEMM_THREADS, 1, 1),
+            shared_mem_bytes: shared,
+        };
+        let n = |n: usize| i32::try_from(n).map_err(too_large);
+        let sizes = [n(rows)?, n(cols)?, n(tokens)?];
+        let mut launch = self.launcher(&multiply.function);
+        launch.arg(weights).arg(x).arg(out);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.timed(multiply.name, rows * cols * size_of::<f16>(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` f16 from `weights`, `tokens` rows of
+            // `cols` f16 from `x`, and writes `tokens` × `rows` floats to `out`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
     pub(crate) fn halved(&self, x: &View<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
         // SAFETY: the conversion writes the values of `x`; only those are read.
@@ -4212,7 +4251,6 @@ impl GpuMatrix {
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
-        let too_large = || GpuError::TooLarge { rows, cols };
         let converted = match x {
             Tokens::Floats(floats) | Tokens::Full(floats) | Tokens::Rounded(floats, _) => {
                 Some(gpu.halved(&floats.slice(..), floats.len())?)
@@ -4222,10 +4260,30 @@ impl GpuMatrix {
         let half = (converted.as_deref().or(x.halves())).expect("tokens in f16 or converted");
         // SAFETY: the decoding writes every value before the product reads them.
         let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
+        self.decode_in_half(gpu, decode, &mut weights.slice_mut(..))?;
+        gpu.half_products(
+            (multiply, shared),
+            &weights,
+            half,
+            out,
+            [rows, cols, tokens],
+        )
+    }
+
+    /// Queues on `gpu` the decoding of the matrix with `decode` to f16 rows in `weights`.
+    fn decode_in_half(
+        &self,
+        gpu: &Gpu,
+        decode: &Kernel,
+        weights: &mut ViewMut<f16>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        assert_eq!(weights.len(), rows * cols, "an f16 a weight");
         // A thread decodes 64 values.
         let blocks = (rows * cols / 64).div_ceil(HALF_THREADS as usize);
+        let blocks = u32::try_from(blocks).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks).map_err(|_| too_large())?, 1, 1),
+            grid_dim: (blocks, 1, 1),
             block_dim: (HALF_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -4233,35 +4291,12 @@ impl GpuMatrix {
         let mut launch = gpu.launcher(&decode.function);
         launch
             .arg(&bytes)
-            .arg(&mut weights)
+            .arg(weights)
             .arg(&self.rows)
             .arg(&self.cols);
         gpu.timed(decode.name, self.at.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes` and writes them as f16 to `weights`, which holds them all.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
-        let count = u32::try_from(tokens).map_err(|_| too_large())?;
-        let tiles =
-            self.rows.unsigned_abs().div_ceil(HALF_GEMM_TILE) * count.div_ceil(HALF_GEMM_TILE);
-        let config = LaunchConfig {
-            grid_dim: (tiles, 1, 1),
-            block_dim: (HALF_GEMM_THREADS, 1, 1),
-            shared_mem_bytes: shared,
-        };
-        let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
-        let mut launch = gpu.launcher(&multiply.function);
-        launch
-            .arg(&weights)
-            .arg(half)
-            .arg(out)
-            .arg(&self.rows)
-            .arg(&self.cols)
-            .arg(&tokens);
-        gpu.timed(multiply.name, rows * cols * size_of::<f16>(), || {
-            // SAFETY: the kernel reads `rows` rows of `cols` f16 from `weights`, `tokens` rows of
-            // `cols` f16 from `half`, and writes `tokens` × `rows` floats to `out`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })
