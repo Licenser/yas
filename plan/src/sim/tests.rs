@@ -168,6 +168,7 @@ fn reads(experts: u32) -> Plan {
 
 fn workload(tokens: u32, seed: u64) -> Workload {
     Workload {
+        chooses: false,
         tokens: Tokens(tokens),
         drafts: Tokens(0),
         seed,
@@ -918,6 +919,26 @@ fn a_step_reads_drafts_and_goes_on_after_those_that_hit() {
     assert!(close(one, (2.0 + 2.0) + 0.5 + 1.0 + 2.0), "{one}");
     let none = run(0);
     assert_eq!((none.tokens.len(), none.summary.drafts_read), (3, 0));
+}
+
+/// A step that chooses reads no draft without a chance, and still takes the time its first one was made in.
+#[test]
+fn a_step_that_chooses_leaves_drafts_without_a_chance_unread() {
+    let (machine, model) = drafting();
+    let hopeless = DRAFTED.replace("900000", "0");
+    let recording = Recording::parse(&hopeless, &model).unwrap();
+    let workload = Workload {
+        drafts: Tokens(2),
+        chooses: true,
+        ..workload(3, 1)
+    };
+    let trace = play(&machine, &model, &plan(Vec::new()), &workload, &recording).unwrap();
+    let steps: Vec<_> = (trace.tokens.iter())
+        .map(|step| (step.kept.0, step.drafts.0))
+        .collect();
+    assert_eq!(steps, [(1, 0); 3]);
+    // One draft made: 2 ms, and a read and a run of 1 ms each.
+    assert!(close(trace.tokens[0].drafting.0 * 1e3, 4.0));
 }
 
 /// What a step with drafts spent its time on adds up to it, the drafting apart from the waits.

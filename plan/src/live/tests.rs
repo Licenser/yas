@@ -121,6 +121,7 @@ fn a_setup_is_what_yas_told() {
     };
     let (transition, plan) = example_plan(machine, model, settings).unwrap();
     let workload = Workload {
+        chooses: false,
         tokens: Tokens(3),
         drafts: Tokens(0),
         seed: 1,

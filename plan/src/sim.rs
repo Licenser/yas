@@ -35,6 +35,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::drafting::{Drafting, StepCosts};
 use crate::executor::{
     Computing, Executor, ExecutorError, Expired, Holdings, Input, Instance, List, Output, Updating,
     Wait, Waiting,
@@ -49,8 +50,8 @@ use crate::trace::{
     Tally, TokenSpan, Trace, UpdateSpan, WaitSpan, Waits,
 };
 use crate::units::{
-    Bytes, Cycle, Cycles, ExpertId, ExpertIndex, LaneId, Layer, Places, PoolId, Rank, Rates,
-    Seconds, StepTokens, Time, Tokens,
+    Belief, Bytes, Cycle, Cycles, ExpertId, ExpertIndex, LaneId, Layer, Places, PoolId, Rank,
+    Rates, Seconds, StepTokens, Time, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -67,6 +68,9 @@ pub struct Workload {
     /// The most drafts each step reads, of those that a recording has.
     #[serde(default)]
     pub drafts: Tokens,
+    /// Whether each step chooses how many of them it makes and reads, by what they save.
+    #[serde(default)]
+    pub chooses: bool,
     /// Seeds the picks and the jitter.
     pub seed: u64,
     /// The most random delay added to each copy; none where zero.
@@ -395,6 +399,8 @@ struct Sim<'a, 'p> {
     /// The picks to play back; drawn where none.
     recording: Option<&'a Recording>,
     reads: Reads,
+    /// What drafting gave in answers and in thinking.
+    drafting: [Drafting; 2],
     heats: Heats,
     executor: Executor,
     rng: StdRng,
@@ -468,6 +474,7 @@ impl<'a, 'p> Sim<'a, 'p> {
             workload,
             recording: None,
             reads: Reads::default(),
+            drafting: Default::default(),
             heats: Heats::steady(model),
             rng: StdRng::seed_from_u64(workload.seed),
             queue: BinaryHeap::new(),
@@ -550,8 +557,14 @@ impl<'a, 'p> Sim<'a, 'p> {
         let recorded = recording.step(token);
         let left = self.workload.tokens.0 - token.0 - 1;
         let most = self.workload.drafts.0.min(left) as usize;
-        let drafts = recorded.map_or(0, |step| most.min(recording.read(step)));
-        let runs = recorded.into_iter().flat_map(|step| step.runs_for(drafts));
+        let all = recorded.map_or(0, |step| most.min(recording.read(step)));
+        let (made, drafts) = match (recorded, self.machine.drafter) {
+            (Some(step), Some(drafter)) if self.workload.chooses => {
+                self.choose(&step.drafts[..all], drafter, recording.thinking(token))
+            }
+            _ => (all, all),
+        };
+        let runs = recorded.into_iter().flat_map(|step| step.runs_for(made));
         let runs: Vec<&recording::Run> = runs.collect();
         for layer in self.model.layers.each() {
             let ran = runs.iter().any(|run| run.layer == layer);
@@ -559,19 +572,48 @@ impl<'a, 'p> Sim<'a, 'p> {
                 self.heats.rests(layer);
             }
         }
-        let (Some(step), Some(drafter), 1..) = (recorded, self.machine.drafter, drafts) else {
+        let (Some(step), Some(drafter), 1..) = (recorded, self.machine.drafter, made) else {
             return self.feed(Input::Token(cycle));
         };
         let hits = step.drafts.iter().take(drafts).filter(|draft| draft.hit);
         self.reads.hits = Tokens(hits.count() as u32);
         self.reads.drafts = Tokens(drafts as u32);
-        let mut took = drafter.takes(self.reads.drafts);
+        let mut took = drafter.takes(Tokens(made as u32));
         for run in runs {
             took += self.drafts(run)?;
         }
         self.reads.drafting = took;
         self.push(self.now + took, Happening::Drafted(cycle));
         Ok(())
+    }
+
+    /// How many of `drafts` a step makes and reads where the experts lie now, and learns from them.
+    fn choose(
+        &mut self,
+        drafts: &[recording::Draft],
+        drafter: Drafter,
+        thinking: bool,
+    ) -> (usize, usize) {
+        let most = StepTokens(self.workload.drafts.0 + 1);
+        let base = self.executor.base();
+        let holds = |pool, expert| base.holds(pool, expert);
+        let costs = StepCosts::expected(self.machine, self.model, &self.heats, most, holds);
+        let plain = costs.of(StepTokens(1));
+        let drafting = &mut self.drafting[usize::from(thinking)];
+        let choice = drafting
+            .choose(costs, drafter)
+            .filter(|_| !drafts.is_empty());
+        let Some(choice) = choice else {
+            drafting.rested(plain);
+            return (0, 0);
+        };
+        let chances: Vec<Belief> = drafts.iter().map(|draft| draft.belief).collect();
+        let goes_on = |made: &usize| choice.goes_on(*made, chances[made - 1]);
+        let made = 1 + (1..chances.len()).take_while(goes_on).count();
+        let read = choice.reads(&chances[..made]);
+        let kept = drafts[..read].iter().filter(|draft| draft.hit).count();
+        drafting.drafted(&choice, &chances[..made], read, kept);
+        (made, read)
     }
 
     /// What the experts take that a drafter's `run` picked, where they lie now.

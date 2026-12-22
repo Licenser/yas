@@ -18,6 +18,7 @@
 //! by the later one, in every cycle. What "earlier" should mean there is an open question. The
 //! simulator fails on a plan that leaves a layer waiting for ever.
 
+pub mod drafting;
 pub mod example;
 pub mod executor;
 pub mod heat;

@@ -66,6 +66,9 @@ struct Simulate {
     /// The most drafts each step reads, of those that `--picks` has.
     #[arg(long, default_value_t = 0, requires = "picks")]
     drafts: u32,
+    /// Has each step choose how many of them it makes and reads, by what they save.
+    #[arg(long)]
+    chooses: bool,
     /// Seeds the picks, the jitter and the made-up chances.
     #[arg(long, default_value_t = 7)]
     seed: u64,
@@ -202,10 +205,13 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
         let workload = Workload {
             tokens: args.tokens.map_or(all, Tokens),
             drafts: Tokens(args.drafts),
+            chooses: args.chooses,
             seed: args.seed,
             jitter: Seconds::ms(args.jitter_ms),
         };
-        let hottest = Hottest::new(machine, model)?.for_steps_of(StepTokens(args.drafts + 1));
+        // The smallest steps leave the copies the least time.
+        let size = StepTokens(if args.chooses { 1 } else { args.drafts + 1 });
+        let hottest = Hottest::new(machine, model)?.for_steps_of(size);
         let first = match (args.plans, held) {
             // Where the experts lie already, the first step runs with them there.
             (Plans::Hottest, Some(held)) => Start {

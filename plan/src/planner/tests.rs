@@ -516,6 +516,7 @@ fn planned(machine: &Machine, [told, text]: [&Model; 2], tokens: u32) -> Trace {
     let workload = Workload {
         tokens: Tokens(tokens),
         drafts: Tokens(0),
+        chooses: false,
         seed: 5,
         jitter: Seconds(0.0),
     };
