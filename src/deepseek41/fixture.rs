@@ -88,7 +88,7 @@ impl Reference {
             .0
             .tensor(name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
-        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
+        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.mapped().unwrap()).unwrap()
     }
 
     /// The f32 tensor `name`, flattened.
@@ -98,7 +98,7 @@ impl Reference {
             .tensor(name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
         assert_eq!(tensor.kind, NumberFormat::F32, "{name}");
-        let (values, _) = tensor.bytes.as_chunks::<4>();
+        let (values, _) = tensor.mapped().unwrap().as_chunks::<4>();
         values.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 
@@ -109,7 +109,7 @@ impl Reference {
             .tensor(name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
         assert_eq!(tensor.kind, NumberFormat::I32, "{name}");
-        let (values, _) = tensor.bytes.as_chunks::<4>();
+        let (values, _) = tensor.mapped().unwrap().as_chunks::<4>();
         values.iter().map(|b| i32::from_le_bytes(*b)).collect()
     }
 }

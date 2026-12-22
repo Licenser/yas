@@ -31,7 +31,10 @@ struct Memory {
 
 impl Resident {
     /// `matrix` copied into a region of its own.
-    #[cfg(test)]
+    ///
+    /// # Panics
+    ///
+    /// When there is no memory for it.
     #[must_use]
     pub fn copy(matrix: Matrix<'_>) -> Self {
         copied(&[matrix]).remove(0)
@@ -167,7 +170,6 @@ impl Region {
     }
 
     /// Where the bytes of matrix `index` start in the region.
-    #[cfg(test)]
     fn start(&self, index: usize) -> usize {
         self.starts[index]
     }
@@ -225,12 +227,11 @@ fn blank(total: usize) -> io::Result<MmapMut> {
 }
 
 /// `matrices` copied into one region.
-#[cfg(test)]
 fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
-    let mut region = Region::new(matrices).unwrap();
+    let mut region = Region::new(matrices).expect("memory for matrices");
     for (index, matrix) in matrices.iter().enumerate() {
         let start = region.start(index);
         region.bytes_mut()[start..start + matrix.bytes.len()].copy_from_slice(matrix.bytes);
     }
-    region.seal(None).unwrap()
+    region.seal(None).expect("memory for matrices")
 }

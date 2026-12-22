@@ -150,7 +150,7 @@ pub fn parts(gguf: &ModelFiles) -> (Vec<(String, Value)>, Vec<Spec>) {
                 name,
                 tensor.kind,
                 tensor.shape.dims(),
-                tensor.bytes.to_vec(),
+                tensor.mapped().unwrap().to_vec(),
             )
         })
         .collect();

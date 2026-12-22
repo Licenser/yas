@@ -102,6 +102,7 @@ fn read_to_their_places(gpu: &'static Gpu, sizes: Sizes, readers: Readers) {
             }
             Weights::Gpu(..) => products(&Weights::Gpu(gpu, gpu.matrix(m).unwrap()), cols, rows),
             Weights::Mapped(_) => panic!("{name} still in the file"),
+            Weights::Made(_) => panic!("{name} yet to be made"),
             Weights::Changed(_) => panic!("{name} changed"),
         };
         let on_gpu = matches!(weights, Weights::Gpu(..));
@@ -209,7 +210,7 @@ proptest! {
         let matrices = |gguf| {
             names.map(|name| {
                 let tensor = ModelFiles::tensor(gguf, name).unwrap();
-                Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
+                Matrix::new(tensor.kind, tensor.shape.dims(), tensor.mapped().unwrap()).unwrap()
             })
         };
         let sizes = Sizes {

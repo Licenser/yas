@@ -87,8 +87,9 @@ fn in_memory<'w>(weights: &'w Weights) -> Matrix<'w> {
     read.matrix()
 }
 
-/// Places those of `weights` that are still in the model's files on `gpu`, their products cut as `cut`
-/// says, or in memory without one; the changes to any of `weights` go there at once.
+/// Places those of `weights` that are still in the model's files, or yet to be made of them, on `gpu`,
+/// their products cut as `cut` says, or in memory without one; the changes to any of `weights` go there
+/// at once.
 ///
 /// # Errors
 ///
@@ -102,7 +103,12 @@ pub(crate) fn plan_weights<'w, 'a: 'w>(
     let mut planned = Vec::new();
     for weights in weights {
         let weights = weights.place_change(gpu)?;
-        if let Some(matrix) = weights.mapped() {
+        if let Weights::Made(made) = weights {
+            *weights = made.place(gpu)?;
+            if let (Weights::Gpu(_, matrix), Cut::Columns) = (&mut *weights, cut) {
+                matrix.split_columns();
+            }
+        } else if let Some(matrix) = weights.mapped() {
             planned.push((weights, plan_matrix(plan, gpu, matrix, cut)?));
         }
     }

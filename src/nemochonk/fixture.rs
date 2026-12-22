@@ -275,7 +275,7 @@ pub fn among<'a>(
 ) -> Model<'a> {
     let config = Config::from_metadata(gguf.metadata()).unwrap();
     let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
-    let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / config.moe.experts);
+    let sizes = matrices.map(|(_, tensor)| tensor.mapped().unwrap().len() / config.moe.experts);
     let expert = 2 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
     let settings = Settings {
         card: Bytes(experts * expert + expert / 2),

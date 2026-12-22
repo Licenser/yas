@@ -7,9 +7,10 @@ pub mod plan;
 mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
-use crate::matrix::{Matrix, Resident};
-use crate::model_files::ModelFiles;
+use crate::matrix::{Matrix, MatrixError, Resident};
+use crate::model_files::{ModelFiles, NumberFormat, Unmade};
 use crate::products;
+use crate::quant::WeightType;
 use std::ptr;
 
 pub use low_rank::LowRank;
@@ -22,10 +23,63 @@ pub enum Weights<'a> {
     /// Rows still in the model's file, until a [`plan::Plan`] reads them into memory or onto a
     /// GPU.
     Mapped(Matrix<'a>),
+    /// Rows to put together from the model's files once they are placed.
+    Made(Made<'a>),
     /// A copy on a GPU, which multiplies tokens copied to it and copies the products back.
     Gpu(&'a Gpu, GpuMatrix),
     /// Weights whose products a low-rank change adds to.
     Changed(Box<Changed<'a>>),
+}
+
+/// A matrix that is put together from parts of a model's files.
+#[derive(Clone, Copy, Debug)]
+pub struct Made<'a> {
+    kind: NumberFormat,
+    cols: usize,
+    rows: usize,
+    from: Unmade<'a>,
+}
+
+impl<'a> Made<'a> {
+    /// The matrix of `rows` rows of `cols` values of `kind` that `from` makes.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::Unsupported`] when no matrix is multiplied in `kind`.
+    pub fn new(
+        kind: NumberFormat,
+        [cols, rows]: [usize; 2],
+        from: Unmade<'a>,
+    ) -> Result<Self, MatrixError> {
+        WeightType::of(kind).ok_or(MatrixError::Unsupported(kind))?;
+        Ok(Self {
+            kind,
+            cols,
+            rows,
+            from,
+        })
+    }
+
+    /// What `read` makes of the matrix, put together for it.
+    fn read<T>(&self, read: impl FnOnce(Matrix) -> T) -> T {
+        let bytes = self.from.bytes();
+        let dims = [self.cols as u64, self.rows as u64];
+        read(Matrix::new(self.kind, &dims, &bytes).expect("bytes made of its shape"))
+    }
+
+    /// The matrix on `gpu`, or in memory without one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    pub(crate) fn place(&self, gpu: Option<&'a Gpu>) -> Result<Weights<'a>, GpuError> {
+        self.read(|matrix| {
+            Ok(match gpu {
+                Some(gpu) => Weights::Gpu(gpu, gpu.matrix(&matrix)?),
+                None => Weights::Host(Resident::copy(matrix)),
+            })
+        })
+    }
 }
 
 /// Weights and the change that adds to their products.
@@ -108,7 +162,7 @@ impl<'a> Weights<'a> {
     pub fn mapped(&self) -> Option<Matrix<'a>> {
         match self {
             Self::Mapped(matrix) => Some(*matrix),
-            Self::Host(_) | Self::Gpu(..) | Self::Changed(_) => None,
+            Self::Host(_) | Self::Made(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
@@ -118,6 +172,7 @@ impl<'a> Weights<'a> {
         match self {
             Self::Host(resident) => resident.matrix().rows(),
             Self::Mapped(matrix) => matrix.rows(),
+            Self::Made(made) => made.rows,
             Self::Gpu(_, matrix) => matrix.rows(),
             Self::Changed(changed) => changed.weights.rows(),
         }
@@ -129,6 +184,7 @@ impl<'a> Weights<'a> {
         match self {
             Self::Host(resident) => resident.matrix().cols(),
             Self::Mapped(matrix) => matrix.cols(),
+            Self::Made(made) => made.cols,
             Self::Gpu(_, matrix) => matrix.cols(),
             Self::Changed(changed) => changed.weights.cols(),
         }
@@ -144,7 +200,7 @@ impl<'a> Weights<'a> {
     pub fn apply(&self, x: &[f32], out: &mut [f32]) {
         match self {
             Self::Host(resident) => resident.matrix().apply(x, out),
-            Self::Mapped(_) => panic!("weights are placed before they multiply"),
+            Self::Mapped(_) | Self::Made(_) => panic!("weights are placed before they multiply"),
             Self::Gpu(gpu, matrix) => {
                 let input = gpu.upload(x).expect("the GPU takes the tokens");
                 let mut products = gpu.zeros(out.len()).expect("the GPU holds the products");
@@ -165,7 +221,7 @@ impl<'a> Weights<'a> {
     pub fn resident(&self) -> Option<&Resident> {
         match self {
             Self::Host(resident) => Some(resident),
-            Self::Mapped(_) | Self::Gpu(..) | Self::Changed(_) => None,
+            Self::Mapped(_) | Self::Made(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
@@ -174,7 +230,7 @@ impl<'a> Weights<'a> {
     pub fn in_memory(&self) -> Option<Matrix<'_>> {
         match self {
             Self::Host(resident) => Some(resident.matrix()),
-            Self::Mapped(_) | Self::Gpu(..) | Self::Changed(_) => None,
+            Self::Mapped(_) | Self::Made(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
@@ -184,7 +240,7 @@ impl<'a> Weights<'a> {
         match self {
             Self::Gpu(on, _) => ptr::eq(*on, gpu),
             Self::Changed(changed) => changed.weights.is_on(gpu) && changed.change.is_on(gpu),
-            Self::Host(_) | Self::Mapped(_) => false,
+            Self::Host(_) | Self::Mapped(_) | Self::Made(_) => false,
         }
     }
 

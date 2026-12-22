@@ -7,7 +7,7 @@ use std::fs;
 /// Every tensor's type and bytes, by name.
 fn held(gguf: &ModelFiles) -> HashMap<String, (NumberFormat, Vec<u8>)> {
     (gguf.tensors())
-        .map(|(name, tensor)| (name.to_owned(), (tensor.kind, tensor.bytes.to_vec())))
+        .map(|(name, tensor)| (name.to_owned(), (tensor.kind, tensor.bytes().into_owned())))
         .collect()
 }
 
@@ -28,17 +28,21 @@ fn the_experts_named_are_rounded_and_read_as_a_file() {
             let (kind, bytes) = &before[name];
             assert_eq!(tensor.shape.dims(), shapes[name], "{name}");
             if !(name.starts_with("blk.1.") && name.contains("_exps.")) {
-                assert_eq!((tensor.kind, tensor.bytes), (*kind, &bytes[..]), "{name}");
+                assert_eq!(
+                    (tensor.kind, &*tensor.bytes()),
+                    (*kind, &bytes[..]),
+                    "{name}"
+                );
                 continue;
             }
-            let mut want = vec![0; tensor.bytes.len()];
+            let mut want = vec![0; tensor.size()];
             rounding::to_q2_0(WeightType::of(*kind).unwrap(), bytes, &mut want).unwrap();
             assert_eq!(
-                (tensor.kind, tensor.bytes),
+                (tensor.kind, &*tensor.bytes()),
                 (NumberFormat::Q2_0, &want[..]),
                 "{name}"
             );
-            let place = gguf.locate(tensor.bytes).unwrap();
+            let place = gguf.locate(tensor.mapped().unwrap()).unwrap();
             let at = usize::try_from(place.at).unwrap();
             assert_eq!(
                 fs::read(paths[place.file]).unwrap()[at..at + want.len()],

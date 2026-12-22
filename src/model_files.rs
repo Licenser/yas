@@ -4,6 +4,7 @@
 pub(crate) mod fixture;
 mod format;
 mod gguf;
+mod listing;
 mod metadata;
 mod rounded;
 #[cfg(feature = "share-weights")]
@@ -13,6 +14,8 @@ mod tests;
 
 pub use format::{Layout, NumberFormat};
 pub use gguf::GgufProblem;
+use listing::{From as Origin, Placed, Span};
+pub use listing::{Listing, MakeError, Source, TensorRef, Unmade};
 pub use metadata::{Metadata, MetadataError, Value};
 pub use rounded::Saved;
 
@@ -21,7 +24,6 @@ use crate::progress::LoadProgress;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
 use memmap2::{Advice, Mmap};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::{self, File};
@@ -40,7 +42,7 @@ const READ_AHEAD: usize = 4 << 20;
 #[derive(Debug)]
 pub struct ModelFiles {
     metadata: Metadata,
-    tensors: HashMap<String, Placed>,
+    tensors: Listing,
     files: Vec<Mapped>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
@@ -71,23 +73,6 @@ struct Mapped {
 pub struct Location {
     pub file: usize,
     pub at: u64,
-}
-
-/// Where a tensor's bytes are.
-#[derive(Debug)]
-struct Placed {
-    kind: NumberFormat,
-    shape: Shape,
-    file: usize,
-    bytes: Range<usize>,
-}
-
-/// A tensor's type, dimensions and bytes.
-#[derive(Clone, Copy, Debug)]
-pub struct TensorRef<'a> {
-    pub kind: NumberFormat,
-    pub shape: &'a Shape,
-    pub bytes: &'a [u8],
 }
 
 impl ModelFiles {
@@ -195,16 +180,18 @@ impl ModelFiles {
         if tensors.is_empty() {
             return Err(mapped.invalid(Problem::Without(prefix.to_owned())));
         }
-        self.tensors.retain(|name, _| !name.starts_with(prefix));
+        self.tensors.0.retain(|name, _| !name.starts_with(prefix));
         self.place(mapped, tensors)
     }
 
     /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
-    /// back where it runs short; `None` without such a tensor, or where it takes more than half of
+    /// back where it runs short; `None` without such a tensor in a file, or where it takes more than half of
     /// the memory `available`.
     #[must_use]
     pub fn read_ahead(&self, name: &str, available: Bytes) -> Option<JoinHandle<io::Result<()>>> {
-        let Placed { file, bytes, .. } = self.tensors.get(name)?;
+        let Origin::File(Span { file, bytes }) = &self.tensors.0.get(name)?.from else {
+            return None;
+        };
         if bytes.len() > available.0 / 2 {
             return None;
         }
@@ -241,10 +228,12 @@ impl ModelFiles {
     /// The tensor called `name`.
     #[must_use]
     pub fn tensor(&self, name: &str) -> Option<TensorRef<'_>> {
-        let placed = self.tensors.get(name)?;
-        self.files[placed.file]
-            .looked_in
-            .store(true, Ordering::Relaxed);
+        let placed = self.tensors.0.get(name)?;
+        for span in placed.from.spans() {
+            self.files[span.file]
+                .looked_in
+                .store(true, Ordering::Relaxed);
+        }
         Some(self.view(placed))
     }
 
@@ -276,7 +265,11 @@ impl ModelFiles {
     /// The bytes of its tensors that no load copied elsewhere: the model reads them in the files.
     #[must_use]
     pub fn read_in_place(&self) -> Bytes {
-        let all: usize = self.tensors.values().map(|placed| placed.bytes.len()).sum();
+        let held = |placed: &Placed| match &placed.from {
+            Origin::File(span) => span.bytes.len(),
+            Origin::Made(_) => 0,
+        };
+        let all: usize = self.tensors.0.values().map(held).sum();
         Bytes(all.saturating_sub(self.copied.load(Ordering::Relaxed)))
     }
 
@@ -294,6 +287,7 @@ impl ModelFiles {
     /// Every tensor, by name, in no particular order.
     pub fn tensors(&self) -> impl Iterator<Item = (&str, TensorRef<'_>)> {
         self.tensors
+            .0
             .iter()
             .map(|(name, placed)| (name.as_str(), self.view(placed)))
     }
@@ -301,7 +295,7 @@ impl ModelFiles {
     fn empty(metadata: Metadata) -> Self {
         Self {
             metadata,
-            tensors: HashMap::new(),
+            tensors: Listing::default(),
             files: Vec::new(),
             absent: None,
             copied: AtomicUsize::new(0),
@@ -315,18 +309,26 @@ impl ModelFiles {
         TensorRef {
             kind: placed.kind,
             shape: &placed.shape,
-            bytes: &self.files[placed.file].map[placed.bytes.clone()],
+            source: match &placed.from {
+                Origin::File(span) => {
+                    Source::Mapped(&self.files[span.file].map[span.bytes.clone()])
+                }
+                Origin::Made(recipe) => Source::Made(Unmade {
+                    recipe,
+                    files: &self.files,
+                }),
+            },
         }
     }
 
     fn place(&mut self, mapped: Mapped, tensors: Vec<Parsed>) -> Result<(), FileError> {
         let file = self.files.len();
         for tensor in tensors {
-            match self.tensors.entry(tensor.name) {
+            match self.tensors.0.entry(tensor.name) {
                 Entry::Occupied(taken) => {
                     return Err(FileError::Duplicate {
                         name: taken.key().clone(),
-                        first: self.files[taken.get().file].path.clone(),
+                        first: self.files[taken.get().from.spans()[0].file].path.clone(),
                         second: mapped.path,
                     });
                 }
@@ -334,8 +336,10 @@ impl ModelFiles {
                     slot.insert(Placed {
                         kind: tensor.kind,
                         shape: tensor.shape,
-                        file,
-                        bytes: tensor.bytes,
+                        from: Origin::File(Span {
+                            file,
+                            bytes: tensor.bytes,
+                        }),
                     });
                 }
             }

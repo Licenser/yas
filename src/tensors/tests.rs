@@ -4,7 +4,7 @@ use crate::lora::Loras;
 use crate::lora::fixture::{Pair, settings, source, stored};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::fixture::{model, spec};
-use crate::model_files::{ModelFiles, NumberFormat, Shape, TensorRef};
+use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -15,7 +15,7 @@ fn one<'a>(shape: &'a Shape, bytes: &'a [u8]) -> Tensors<'a> {
     let tensor = TensorRef {
         kind: NumberFormat::F32,
         shape,
-        bytes,
+        source: Source::Mapped(bytes),
     };
     Tensors::found_by(Box::new(move |_| Some(tensor)))
 }
@@ -61,7 +61,7 @@ proptest! {
         let shapes = rows.map(|rows| Shape::from(vec![cols as u64, rows as u64]));
         let tensors = Tensors::found_by(Box::new(|name| {
             let i = ["a", "b"].iter().position(|known| *known == name)?;
-            Some(TensorRef { kind: kinds[i], shape: &shapes[i], bytes: &bytes[i] })
+            Some(TensorRef { kind: kinds[i], shape: &shapes[i], source: Source::Mapped(&bytes[i]) })
         }));
         let parts = [("a".to_owned(), first), ("b".to_owned(), second)];
         let (shape, joined) = tensors

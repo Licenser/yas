@@ -1,7 +1,7 @@
 use super::fixture::{Spec, gguf, spec};
 use super::{
-    FileError, GgufProblem, Location, Metadata, MetadataError, ModelFiles, NumberFormat, Problem,
-    READ_AHEAD, Value,
+    FileError, GgufProblem, Listing, Location, MakeError, Metadata, MetadataError, ModelFiles,
+    NumberFormat, Problem, READ_AHEAD, Shape, Value,
 };
 use crate::gpu::Bytes;
 use proptest::collection::{hash_map, hash_set, vec};
@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -184,7 +185,7 @@ proptest! {
             let dims = tensor.shape.dims();
             prop_assert_eq!(dims, &spec.dims[..dims.len()]);
             prop_assert!(spec.dims[dims.len()..].iter().all(|left_out| *left_out == 1));
-            prop_assert_eq!(tensor.bytes, &spec.data[..]);
+            prop_assert_eq!(tensor.mapped().unwrap(), &spec.data[..]);
         }
     }
 
@@ -246,8 +247,9 @@ fn a_layer_is_replaced_as_a_whole_by_another_files() {
     let (own, new) = (file("own.gguf", &own), file("new.gguf", &new));
     let mut model = ModelFiles::open(&own).unwrap();
     model.replace(&new, "blk.1.").unwrap();
-    let value =
-        |name| (model.tensor(name)).map(|t| f32::from_le_bytes(t.bytes.try_into().unwrap()));
+    let value = |name| {
+        (model.tensor(name)).map(|t| f32::from_le_bytes(t.mapped().unwrap().try_into().unwrap()))
+    };
     assert_eq!(value("blk.1.a"), Some(2.0));
     assert_eq!(value("blk.1.b"), None);
     assert_eq!(value("blk.1.c"), Some(2.0));
@@ -380,7 +382,10 @@ fn a_split_model_reads_as_one_from_any_shard() {
         names.sort_unstable();
         assert_eq!(names, ["a", "b", "c"]);
         let c = model.tensor("c").unwrap();
-        assert_eq!(c.bytes, &f32_tensor("c", &[4.0, 5.0, 6.0]).data[..]);
+        assert_eq!(
+            c.mapped().unwrap(),
+            &f32_tensor("c", &[4.0, 5.0, 6.0]).data[..]
+        );
     }
 }
 
@@ -412,10 +417,14 @@ fn later_shards_may_be_absent() {
             held.sort_unstable();
             assert_eq!(held, kept.iter().map(|&no| names[no]).collect::<Vec<_>>());
             for (name, tensor) in model.tensors() {
-                let Location { file, at } = model.locate(tensor.bytes).unwrap();
+                let Location { file, at } = model.locate(tensor.mapped().unwrap()).unwrap();
                 let at = usize::try_from(at).unwrap();
                 let file = fs::read(kept_paths[file]).unwrap();
-                assert_eq!(&file[at..at + tensor.bytes.len()], tensor.bytes, "{name}");
+                assert_eq!(
+                    &file[at..at + tensor.mapped().unwrap().len()],
+                    tensor.mapped().unwrap(),
+                    "{name}"
+                );
             }
         }
     }
@@ -579,7 +588,7 @@ fn parts_of_tensors_lie_in_their_files_where_they_are_mapped() {
         .map(|path| std::fs::read(path).unwrap())
         .collect();
     for (name, tensor) in model.tensors() {
-        let bytes = tensor.bytes;
+        let bytes = tensor.mapped().unwrap();
         for start in 0..bytes.len() {
             for end in start + 1..=bytes.len() {
                 let Location { file, at } = model.locate(&bytes[start..end]).unwrap();
@@ -615,7 +624,7 @@ fn add_brings_in_the_tensors_of_another_file() {
         "before a tensor of it is asked for"
     );
     assert_eq!(
-        model.tensor("table").unwrap().bytes,
+        model.tensor("table").unwrap().mapped().unwrap(),
         &7.0_f32.to_le_bytes()[..]
     );
     assert!(model.looked_in(&table));
@@ -727,4 +736,101 @@ fn metadata_errors_name_the_key() {
         metadata.str("absent"),
         Err(MetadataError::Missing { key }) if key == "absent"
     ));
+}
+
+/// A listing of tensors made of others, of the model at `path`.
+fn made(path: &Path, make: impl Fn(&mut Listing, &Listing)) -> ModelFiles {
+    let mut model = ModelFiles::open(path).unwrap();
+    let mut listing = Listing::default();
+    make(&mut listing, &model.tensors);
+    model.tensors = listing;
+    model
+}
+
+proptest! {
+    /// Rows put together are the rows of their tensors in the order told, in a file where they lie one
+    /// after another there.
+    #[test]
+    fn rows_put_together_keep_their_bytes_and_order(
+        cuts in (1_usize..5, 1_usize..5).prop_flat_map(|(a, b)| {
+            vec((any::<bool>(), 0..a.min(b), 1..=a.min(b)), 1..6).prop_map(move |runs| ([a, b], runs))
+        }),
+    ) {
+        const COLS: usize = 32;
+        let (rows, runs) = cuts;
+        let row = NumberFormat::Q8_0.layout().bytes;
+        let data = rows.map(|rows| (0..rows * row).map(|i| u8::try_from((i * 7 + rows) % 251).unwrap()).collect::<Vec<u8>>());
+        let tensors: Vec<Spec> = ["a", "b"].iter().zip(rows).zip(&data)
+            .map(|((name, rows), data)| {
+                spec(name, NumberFormat::Q8_0, &[COLS as u64, rows as u64], data.clone())
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "m.gguf", &gguf(&[], &tensors));
+        let runs: Vec<(usize, Range<usize>)> = runs.into_iter()
+            .map(|(second, from, len)| (usize::from(second), from..(from + len).min(rows[usize::from(second)])))
+            .collect();
+        let named: Vec<_> = runs.iter().map(|(of, rows)| (["a", "b"][*of], rows.clone())).collect();
+        let model = made(&path, |listing, of| listing.rows("t".into(), of, &named).unwrap());
+        let tensor = model.tensor("t").unwrap();
+        let want: Vec<u8> = runs.iter()
+            .flat_map(|(of, rows)| data[*of][rows.start * row..rows.end * row].to_vec())
+            .collect();
+        prop_assert_eq!(&*tensor.bytes(), &want[..]);
+        let total: usize = runs.iter().map(|(_, rows)| rows.len()).sum();
+        prop_assert_eq!(tensor.shape, &Shape::from(vec![COLS as u64, total as u64]));
+        let follow = runs.windows(2).all(|pair| pair[0].0 == pair[1].0 && pair[0].1.end == pair[1].1.start);
+        prop_assert!(!follow || tensor.mapped().is_some());
+    }
+}
+
+#[test]
+fn values_are_made_of_the_decoded_values_of_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let half = [1.0_f32, -2.0]
+        .iter()
+        .flat_map(|v| half::f16::from_f32(*v).to_le_bytes());
+    let tensors = [
+        spec("a", NumberFormat::F16, &[2], half.collect()),
+        f32_tensor("b", &[10.0, 20.0]),
+    ];
+    let path = write(dir.path(), "m.gguf", &gguf(&[], &tensors));
+    let model = made(&path, |listing, of| {
+        let add = |of: &[Vec<f32>]| of[0].iter().zip(&of[1]).map(|(a, b)| a + b).collect();
+        listing
+            .values("sum".into(), of, &["a", "b"], vec![2], add)
+            .unwrap();
+        listing
+            .values("none".into(), of, &["a", "c"], vec![2], add)
+            .unwrap();
+        listing.take("other".into(), of, "b");
+    });
+    let sum = model.tensor("sum").unwrap();
+    assert_eq!(&*sum.bytes(), &f32_tensor("", &[11.0, 18.0]).data[..]);
+    assert!(
+        model.tensor("none").is_none(),
+        "made of a tensor that is not there"
+    );
+    assert_eq!(
+        &*model.tensor("other").unwrap().bytes(),
+        &tensors[1].data[..]
+    );
+    // Only what a file holds stays read there.
+    assert_eq!(model.read_in_place(), Bytes(8));
+}
+
+#[test]
+fn rows_that_do_not_fit_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = [
+        spec("a", NumberFormat::F32, &[2, 2], vec![0; 16]),
+        spec("b", NumberFormat::F16, &[2, 2], vec![0; 8]),
+    ];
+    let path = write(dir.path(), "m.gguf", &gguf(&[], &tensors));
+    made(&path, |listing, of| {
+        for runs in [&[("a", 0..3)][..], &[("a", 0..1), ("b", 0..1)]] {
+            let refused = listing.rows("t".into(), of, runs).unwrap_err();
+            assert_eq!(refused, MakeError::Rows(runs.last().unwrap().0.into()));
+        }
+    });
 }

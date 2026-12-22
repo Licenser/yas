@@ -136,7 +136,9 @@ pub(super) fn layer_in(gguf: &ModelFiles, used: usize, limit: f32) -> Moe<'_> {
 pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -> Moe<'_> {
     let weights = |name: &str| {
         let tensor = gguf.tensor(name).unwrap();
-        Weights::Mapped(Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap())
+        Weights::Mapped(
+            Matrix::new(tensor.kind, tensor.shape.dims(), tensor.mapped().unwrap()).unwrap(),
+        )
     };
     let picking = Picking {
         score: Score::SqrtSoftplus,

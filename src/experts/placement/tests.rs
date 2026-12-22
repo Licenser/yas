@@ -348,7 +348,7 @@ proptest! {
         });
         let gguf = fixture::model(&[], &files);
         let stored = ["halved", "between"].map(|name| {
-            Matrix::new(NumberFormat::F32, &dims, gguf.tensor(name).unwrap().bytes).unwrap()
+            Matrix::new(NumberFormat::F32, &dims, gguf.tensor(name).unwrap().mapped().unwrap()).unwrap()
         });
         let mut routers = stored.map(Weights::Mapped);
         place_routers(&gguf, gpu, &mut routers, cut).unwrap();

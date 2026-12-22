@@ -1,7 +1,7 @@
 use super::{LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers};
 use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
-use crate::model_files::{Metadata, NumberFormat, Shape, TensorRef, Value};
+use crate::model_files::{Metadata, NumberFormat, Shape, Source, TensorRef, Value};
 use crate::ngram::{Lookback, NgramHash};
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::TokenId;
@@ -37,7 +37,7 @@ fn integers(tiny: &Reference, name: &str) -> Vec<i64> {
     if tensor.kind == NumberFormat::I32 {
         return tiny.ints(name).into_iter().map(i64::from).collect();
     }
-    let (values, _) = tensor.bytes.as_chunks::<8>();
+    let (values, _) = tensor.mapped().unwrap().as_chunks::<8>();
     values.iter().map(|b| i64::from_le_bytes(*b)).collect()
 }
 
@@ -156,7 +156,7 @@ impl Newer {
                 return Some(TensorRef {
                     kind: NumberFormat::F32,
                     shape: q.shape,
-                    bytes,
+                    source: Source::Mapped(bytes),
                 });
             }
             let tensor = gguf.tensor(name)?;
@@ -526,14 +526,14 @@ proptest! {
         ][table];
         let value = least - below;
         let original = tiny.gguf().tensor(name).unwrap();
-        let mut bytes = original.bytes.to_vec();
+        let mut bytes = original.mapped().unwrap().to_vec();
         if original.kind == NumberFormat::I32 {
             let value = i32::try_from(value).unwrap();
             bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
         } else {
             bytes[index * 8..(index + 1) * 8].copy_from_slice(&value.to_le_bytes());
         }
-        let swaps = [(name, Some(TensorRef { bytes: &bytes, ..original }))];
+        let swaps = [(name, Some(TensorRef { source: Source::Mapped(&bytes), ..original }))];
         let error = swapped(&tiny, tiny.config(), &swaps).ngram_hash().unwrap_err();
         let LoadError::Tensor(TensorError::Value { name: at, index: found, value: held, .. }) = &error else {
             panic!("{error}");

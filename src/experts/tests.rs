@@ -201,7 +201,7 @@ fn a_router_reads_rows_of_a_width_of_its_own() {
     let scores = file.tensor("router").unwrap();
     // Each row of scores, then zeros for the floats past the experts' width.
     let padded = |row: &[u8]| [row, &vec![0; beyond * 4]].concat();
-    let wide: Vec<u8> = (scores.bytes.chunks_exact(dim * 4))
+    let wide: Vec<u8> = (scores.mapped().unwrap().chunks_exact(dim * 4))
         .flat_map(padded)
         .collect();
     let dims = [(dim + beyond) as u64, EXPERTS as u64];

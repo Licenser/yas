@@ -34,7 +34,7 @@ fn read_shared(path: &Path, memory: &File, gpu: Option<&'static Gpu>, writes: bo
         .unwrap();
     let matrices = SHARED.map(|name| {
         let tensor = gguf.tensor(name).unwrap();
-        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
+        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.mapped().unwrap()).unwrap()
     });
     let mut plan = Plan::new(&gguf);
     let on_gpu: Vec<_> = (gpu.into_iter())
@@ -84,7 +84,7 @@ fn runs_share_weights() {
         fs::copy(&tiny, &path).unwrap();
         let sizes = {
             let gguf = ModelFiles::open(&path).unwrap();
-            SHARED.map(|name| gguf.tensor(name).unwrap().bytes.len())
+            SHARED.map(|name| gguf.tensor(name).unwrap().mapped().unwrap().len())
         };
         let joined = Bytes(sizes[..3].iter().sum());
         // On a GPU, each matrix is an extent of its own beside the three joined.
@@ -98,7 +98,7 @@ fn runs_share_weights() {
         let (at, mut bytes) = {
             let gguf = ModelFiles::open(&path).unwrap();
             let tensor = gguf.tensor(SHARED[0]).unwrap();
-            let at = gguf.locate(tensor.bytes).unwrap().at;
+            let at = gguf.locate(tensor.mapped().unwrap()).unwrap().at;
             (usize::try_from(at).unwrap(), fs::read(&path).unwrap())
         };
         bytes[at] ^= 1;
@@ -128,7 +128,9 @@ fn only_loads_from_disk_tell_its_speed() {
                 .unwrap();
             let mut plan = Plan::new(&gguf);
             for (_, tensor) in gguf.tensors() {
-                if let Ok(matrix) = Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes) {
+                if let Ok(matrix) =
+                    Matrix::new(tensor.kind, tensor.shape.dims(), tensor.mapped().unwrap())
+                {
                     plan.gpu(gpu, matrix).unwrap();
                 }
             }

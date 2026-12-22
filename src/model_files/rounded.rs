@@ -1,5 +1,6 @@
 //! Tensors rounded to a coarser type as the model opens, in memory that is read as a file of its own.
 
+use super::listing::{From as Origin, Span};
 use super::{FileError, Mapped, ModelFiles, NumberFormat};
 use crate::gpu::Bytes;
 use crate::host;
@@ -32,7 +33,7 @@ impl ModelFiles {
     pub fn round_experts(&mut self, prefix: &str) -> Result<Option<Saved>, FileError> {
         let to = NumberFormat::Q2_0.layout();
         let mut named = Vec::new();
-        for (name, placed) in &self.tensors {
+        for (name, placed) in &self.tensors.0 {
             let row = placed.shape.dims().first().copied().unwrap_or(0);
             let Some(kind) = WeightType::of(placed.kind) else {
                 continue;
@@ -41,16 +42,17 @@ impl ModelFiles {
             let smaller = to.bytes * from.block < from.bytes * to.block;
             let whole = row.is_multiple_of(to.block as u64);
             if name.starts_with(prefix) && name.contains("_exps.") && smaller && whole {
-                let len = placed.bytes.len() / from.bytes * from.block / to.block * to.bytes;
-                named.push((name.clone(), kind, len));
+                let len = self.view(placed).size() / from.bytes * from.block / to.block * to.bytes;
+                let first = placed.from.spans()[0];
+                named.push(((first.file, first.bytes.start), name.clone(), kind, len));
             }
         }
         // In the order of the files, which share-weights knows them by.
-        named.sort_by_key(|(name, ..)| (self.tensors[name].file, self.tensors[name].bytes.start));
-        let Some((first, ..)) = named.first() else {
+        named.sort_by_key(|&(first, ..)| first);
+        let Some(&((first, _), ..)) = named.first() else {
             return Ok(None);
         };
-        let from = self.files[self.tensors[first].file].path.clone();
+        let from = self.files[first].path.clone();
         let mut places = Vec::with_capacity(named.len());
         let mut end = 0_usize;
         for (.., len) in &named {
@@ -64,10 +66,10 @@ impl ModelFiles {
         };
         let (file, mut memory) = memory(end).map_err(io)?;
         let mut before = 0;
-        for ((name, kind, _), place) in named.iter().zip(&places) {
-            let bytes = self.view(&self.tensors[name]).bytes;
+        for ((_, name, kind, _), place) in named.iter().zip(&places) {
+            let bytes = self.view(&self.tensors.0[name]).bytes();
             before += bytes.len();
-            rounding::to_q2_0(*kind, bytes, &mut memory[place.clone()])
+            rounding::to_q2_0(*kind, &bytes, &mut memory[place.clone()])
                 .expect("whole blocks of both types");
         }
         let at = self.files.len();
@@ -80,10 +82,14 @@ impl ModelFiles {
             rounded_from: Some(from),
         });
         let mut after = 0;
-        for ((name, ..), place) in named.iter().zip(places) {
+        for ((_, name, ..), place) in named.iter().zip(places) {
             after += place.len();
-            let tensor = self.tensors.get_mut(name).expect("a tensor found above");
-            (tensor.kind, tensor.file, tensor.bytes) = (NumberFormat::Q2_0, at, place);
+            let tensor = self.tensors.0.get_mut(name).expect("a tensor found above");
+            tensor.kind = NumberFormat::Q2_0;
+            tensor.from = Origin::File(Span {
+                file: at,
+                bytes: place,
+            });
         }
         Ok(Some(Saved {
             before: Bytes(before),

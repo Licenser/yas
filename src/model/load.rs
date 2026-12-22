@@ -109,7 +109,7 @@ fn on_cards(gguf: &ModelFiles) -> Bytes {
     let run = gguf
         .tensors()
         .filter(|(name, _)| !name.ends_with("embd.weight"));
-    Bytes(run.map(|(_, tensor)| tensor.bytes.len()).sum())
+    Bytes(run.map(|(_, tensor)| tensor.size()).sum())
 }
 
 /// Whether `weights` fit in the `free` memory of the cards, beside the `room` of the longest pass on the

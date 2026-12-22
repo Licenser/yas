@@ -7,8 +7,8 @@ mod tests;
 use crate::gpu::Bytes;
 use crate::lora::{Change, LoraError, Loras};
 use crate::matrix::{Matrix, MatrixError, Table};
-use crate::model_files::{ModelFiles, NumberFormat, Shape, TensorRef};
-use crate::weights::Weights;
+use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
+use crate::weights::{Made, Weights};
 use std::ops::Range;
 
 /// Why a tensor is not what a model's settings say.
@@ -28,6 +28,8 @@ pub enum TensorError {
         #[source]
         source: MatrixError,
     },
+    #[error("tensor {0} is put together from others, where a file must hold it")]
+    Made(String),
     #[error("tensor {name} holds {found} values, where integers belong")]
     Integers { name: String, found: NumberFormat },
     #[error("tensor {name} holds {value} at {index}, where {expected}")]
@@ -147,7 +149,8 @@ impl<'a> Tensors<'a> {
         rows: usize,
     ) -> Result<Matrix<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
-        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+        let bytes = in_file(name, &tensor)?;
+        Matrix::new(tensor.kind, tensor.shape.dims(), bytes).map_err(undecodable(name))
     }
 
     /// The table `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.
@@ -159,7 +162,7 @@ impl<'a> Tensors<'a> {
     ) -> Result<Table<'a>, TensorError> {
         let rows = self.rows(name)?.unwrap_or(reach);
         let tensor = self.shaped(name, &[cols, rows])?;
-        let table = Table::new(tensor.kind, tensor.shape.dims(), tensor.bytes);
+        let table = Table::new(tensor.kind, tensor.shape.dims(), in_file(name, &tensor)?);
         let table = table.map_err(undecodable(name))?;
         if rows < reach {
             return Err(TensorError::Short {
@@ -185,15 +188,22 @@ impl<'a> Tensors<'a> {
         })
     }
 
-    /// The matrix `name`, which the model multiplies with, still in the model's file.
+    /// The matrix `name`, which the model multiplies with, still in the model's file or yet to be made.
     pub(crate) fn weights(
         &self,
         name: &str,
         cols: usize,
         rows: usize,
     ) -> Result<Weights<'a>, TensorError> {
-        let matrix = Weights::Mapped(self.matrix(name, cols, rows)?);
-        self.changed(matrix, &[(name, 0..rows)])
+        let tensor = self.shaped(name, &[cols, rows])?;
+        let weights = match tensor.source {
+            Source::Mapped(_) => Weights::Mapped(self.matrix(name, cols, rows)?),
+            Source::Made(unmade) => {
+                let made = Made::new(tensor.kind, [cols, rows], unmade);
+                Weights::Made(made.map_err(undecodable(name))?)
+            }
+        };
+        self.changed(weights, &[(name, 0..rows)])
     }
 
     /// `weights` with the changes of the LoRAs to the tensors of `parts`, each beside the rows of the
@@ -234,11 +244,13 @@ impl<'a> Tensors<'a> {
         read: impl FnOnce(&Matrix) -> T,
     ) -> Result<T, TensorError> {
         let [(first, above), (second, below)] = parts;
-        let stored = self.get(first)?.bytes.len() + self.get(second)?.bytes.len();
+        let held =
+            |name: &str| Ok::<_, TensorError>(self.get(name)?.mapped().map_or(0, <[u8]>::len));
+        let stored = held(first)? + held(second)?;
         let (kind, bytes) = if self.alike([first, second]) {
             let above = self.shaped(first, &[cols, *above])?;
             let below = self.shaped(second, &[cols, *below])?;
-            (above.kind, [above.bytes, below.bytes].concat())
+            (above.kind, [above.bytes(), below.bytes()].concat())
         } else {
             let mut values = self.floats(first, &[cols, *above])?;
             values.extend(self.floats(second, &[cols, *below])?);
@@ -268,7 +280,7 @@ impl<'a> Tensors<'a> {
             _ => self.shaped(name, &[cols, rows, count])?,
         };
         let dims = [cols, rows, count].map(width);
-        Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))
+        Matrix::stack(tensor.kind, &dims, in_file(name, &tensor)?).map_err(undecodable(name))
     }
 
     /// [`Tensors::stack`]'s matrices, which the model multiplies with, still in the model's file.
@@ -297,7 +309,8 @@ impl<'a> Tensors<'a> {
         let tensor = self.shaped(name, expected)?;
         let cols = expected[0];
         let rows = expected[1..].iter().product();
-        let matrix = Matrix::new(tensor.kind, &[width(cols), width(rows)], tensor.bytes)
+        let bytes = tensor.bytes();
+        let matrix = Matrix::new(tensor.kind, &[width(cols), width(rows)], &bytes)
             .map_err(undecodable(name))?;
         let mut values = vec![0.0; cols * rows];
         for (row, out) in values.chunks_exact_mut(cols).enumerate() {
@@ -309,16 +322,17 @@ impl<'a> Tensors<'a> {
     /// Tensor `name`'s integers, innermost dimension first.
     pub(crate) fn integers(&self, name: &str, expected: &[usize]) -> Result<Vec<i64>, TensorError> {
         let tensor = self.shaped(name, expected)?;
+        let bytes = tensor.bytes();
         match tensor.kind {
             NumberFormat::I32 => {
-                let (values, _) = tensor.bytes.as_chunks::<4>();
+                let (values, _) = bytes.as_chunks::<4>();
                 Ok(values
                     .iter()
                     .map(|b| i64::from(i32::from_le_bytes(*b)))
                     .collect())
             }
             NumberFormat::I64 => {
-                let (values, _) = tensor.bytes.as_chunks::<8>();
+                let (values, _) = bytes.as_chunks::<8>();
                 Ok(values.iter().map(|b| i64::from_le_bytes(*b)).collect())
             }
             found => Err(TensorError::Integers {
@@ -347,6 +361,11 @@ impl<'a> Tensors<'a> {
             None => Ok(values),
         }
     }
+}
+
+/// The bytes of `tensor`, called `name`, as its file holds them.
+fn in_file<'a>(name: &str, tensor: &TensorRef<'a>) -> Result<&'a [u8], TensorError> {
+    (tensor.mapped()).ok_or_else(|| TensorError::Made(name.to_owned()))
 }
 
 /// Names tensor `name` in the reason it cannot be decoded.

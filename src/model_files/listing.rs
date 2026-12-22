@@ -1,0 +1,264 @@
+//! The tensors of a model by name, each where a file holds it or put together from others.
+
+use super::{Mapped, NumberFormat, Shape};
+use crate::quant::decoder_of;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+
+/// Where bytes lie: in which of the model's files, and which of its bytes.
+#[derive(Clone, Debug)]
+pub(super) struct Span {
+    pub(super) file: usize,
+    pub(super) bytes: Range<usize>,
+}
+
+/// A tensor and where its bytes come from.
+#[derive(Clone, Debug)]
+pub(super) struct Placed {
+    pub(super) kind: NumberFormat,
+    pub(super) shape: Shape,
+    pub(super) from: From,
+}
+
+/// Where a tensor's bytes come from.
+#[derive(Clone, Debug)]
+pub(super) enum From {
+    File(Span),
+    Made(Recipe),
+}
+
+/// Makes the values of a tensor from those of others.
+pub(super) type Make = fn(&[Vec<f32>]) -> Vec<f32>;
+
+/// How a tensor is put together.
+#[derive(Clone, Debug)]
+pub(super) enum Recipe {
+    /// The bytes of spans, one after another.
+    Joined(Vec<Span>),
+    /// The f32 values that `make` gives of the values of tensors, each decoded from its format.
+    Values {
+        of: Vec<(NumberFormat, Span)>,
+        make: Make,
+    },
+}
+
+/// The bytes of a tensor.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// As a file holds them.
+    Mapped(&'a [u8]),
+    /// Made anew each time they are asked for.
+    Made(Unmade<'a>),
+}
+
+/// A tensor that is put together when its bytes are asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Unmade<'a> {
+    pub(super) recipe: &'a Recipe,
+    pub(super) files: &'a [Mapped],
+}
+
+/// A tensor's type, dimensions and bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct TensorRef<'a> {
+    pub kind: NumberFormat,
+    pub shape: &'a Shape,
+    pub source: Source<'a>,
+}
+
+impl<'a> TensorRef<'a> {
+    /// How many bytes the tensor is long.
+    ///
+    /// # Panics
+    ///
+    /// When that is more than memory can address.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let layout = self.kind.layout();
+        let values = usize::try_from(self.shape.elements()).expect("a tensor that memory holds");
+        values / layout.block * layout.bytes
+    }
+
+    /// The tensor's bytes.
+    #[must_use]
+    pub fn bytes(&self) -> Cow<'a, [u8]> {
+        match self.source {
+            Source::Mapped(bytes) => Cow::Borrowed(bytes),
+            Source::Made(unmade) => Cow::Owned(unmade.bytes()),
+        }
+    }
+
+    /// The tensor's bytes where a file holds them.
+    #[must_use]
+    pub fn mapped(&self) -> Option<&'a [u8]> {
+        match self.source {
+            Source::Mapped(bytes) => Some(bytes),
+            Source::Made(_) => None,
+        }
+    }
+}
+
+impl Unmade<'_> {
+    /// Puts the tensor together.
+    ///
+    /// # Panics
+    ///
+    /// When `make` reads values of a format without a decoder, which [`Listing::values`] refuses.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        let at = |span: &Span| &self.files[span.file].map[span.bytes.clone()];
+        match self.recipe {
+            Recipe::Joined(spans) => spans.iter().map(at).collect::<Vec<_>>().concat(),
+            Recipe::Values { of, make } => {
+                let values: Vec<Vec<f32>> = (of.iter())
+                    .map(|(kind, span)| {
+                        let (bytes, layout) = (at(span), kind.layout());
+                        let mut values = vec![0.0; bytes.len() / layout.bytes * layout.block];
+                        let decode = decoder_of(*kind).expect("values of a format that decodes");
+                        decode(bytes, &mut values);
+                        values
+                    })
+                    .collect();
+                make(&values)
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            }
+        }
+    }
+}
+
+impl From {
+    /// The spans of the files it reads.
+    pub(super) fn spans(&self) -> Vec<&Span> {
+        match self {
+            Self::File(span) => vec![span],
+            Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
+            Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
+        }
+    }
+}
+
+/// Why a tensor cannot be put together as a naming scheme says.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MakeError {
+    #[error("tensor `{0}` is not of whole rows that it can be cut or joined by")]
+    Rows(String),
+    #[error("tensor `{0}` has no values to make others from")]
+    Values(String),
+}
+
+/// A model's tensors by name.
+#[derive(Debug, Default)]
+pub struct Listing(pub(super) HashMap<String, Placed>);
+
+impl Listing {
+    /// Whether there is a tensor `name`.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Every tensor's name, in no particular order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Lists tensor `from` of `of` as `name`; does nothing where `of` lacks it.
+    pub fn take(&mut self, name: String, of: &Self, from: &str) {
+        if let Some(placed) = of.0.get(from) {
+            self.0.insert(name, placed.clone());
+        }
+    }
+
+    /// Lists as `name` the matrix of the rows `runs` of tensors of `of`, one run after another, in the
+    /// format they are all stored in; does nothing where `of` lacks one of the tensors.
+    ///
+    /// # Errors
+    ///
+    /// [`MakeError::Rows`] when a tensor has not such rows, or rows unlike the others'.
+    pub fn rows(
+        &mut self,
+        name: String,
+        of: &Self,
+        runs: &[(&str, Range<usize>)],
+    ) -> Result<(), MakeError> {
+        let mut spans: Vec<Span> = Vec::new();
+        let (mut alike, mut total) = (None, 0);
+        for (from, rows) in runs {
+            let Some(placed) = of.0.get(*from) else {
+                return Ok(());
+            };
+            let unfit = || MakeError::Rows((*from).to_owned());
+            let (From::File(span), dims) = (&placed.from, placed.shape.dims()) else {
+                return Err(unfit());
+            };
+            let all: u64 = dims[1..].iter().product();
+            let all = usize::try_from(all).map_err(|_| unfit())?;
+            if rows.end > all
+                || *alike.get_or_insert((placed.kind, dims[0])) != (placed.kind, dims[0])
+            {
+                return Err(unfit());
+            }
+            let row = span.bytes.len() / all;
+            let start = span.bytes.start;
+            let bytes = start + rows.start * row..start + rows.end * row;
+            total += rows.len();
+            match spans.last_mut() {
+                Some(last) if last.file == span.file && last.bytes.end == bytes.start => {
+                    last.bytes.end = bytes.end;
+                }
+                _ => spans.push(Span {
+                    file: span.file,
+                    bytes,
+                }),
+            }
+        }
+        let Some((kind, cols)) = alike else {
+            return Ok(());
+        };
+        let from = match <[Span; 1]>::try_from(spans) {
+            Ok([span]) => From::File(span),
+            Err(spans) => From::Made(Recipe::Joined(spans)),
+        };
+        let shape = Shape::from(vec![cols, total as u64]);
+        self.0.insert(name, Placed { kind, shape, from });
+        Ok(())
+    }
+
+    /// Lists as `name` a tensor of `shape` whose f32 values `make` gives of the values of the tensors
+    /// `from` of `of`; does nothing where `of` lacks one of them.
+    ///
+    /// # Errors
+    ///
+    /// [`MakeError::Values`] when a tensor's format does not decode.
+    pub fn values(
+        &mut self,
+        name: String,
+        of: &Self,
+        from: &[&str],
+        shape: Vec<u64>,
+        make: Make,
+    ) -> Result<(), MakeError> {
+        let mut sources = Vec::new();
+        for from in from {
+            let Some(placed) = of.0.get(*from) else {
+                return Ok(());
+            };
+            match &placed.from {
+                From::File(span) if decoder_of(placed.kind).is_some() => {
+                    sources.push((placed.kind, span.clone()));
+                }
+                _ => return Err(MakeError::Values((*from).to_owned())),
+            }
+        }
+        let placed = Placed {
+            kind: NumberFormat::F32,
+            shape: Shape::from(shape),
+            from: From::Made(Recipe::Values { of: sources, make }),
+        };
+        self.0.insert(name, placed);
+        Ok(())
+    }
+}

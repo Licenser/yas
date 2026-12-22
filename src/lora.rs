@@ -333,7 +333,8 @@ impl Lora {
     fn values(&self, name: &str, tensor: &TensorRef) -> Result<Vec<f32>, LoraError> {
         let dims = tensor.shape.dims();
         let dims = [dims[0], dims[1..].iter().product()];
-        let matrix = Matrix::new(tensor.kind, &dims, tensor.bytes);
+        let bytes = tensor.bytes();
+        let matrix = Matrix::new(tensor.kind, &dims, &bytes);
         let matrix = matrix.map_err(|source| LoraError::Matrix {
             path: self.source.path.clone(),
             name: name.to_owned(),
