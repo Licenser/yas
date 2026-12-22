@@ -36,6 +36,7 @@ use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
+use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
@@ -1055,7 +1056,7 @@ impl<'a> Model<'a> {
         held.end()?;
         let logits = logits.read()?;
         let each = logits.len() / (last.len() / width);
-        let logits = logits.chunks_exact(each).map(<[f32]>::to_vec).collect();
+        let logits = crew().map(logits.chunks_exact(each).collect(), <[f32]>::to_vec);
         // The pass that reads a step's drafts checks the reads that made them too.
         self.kernels.check_reads()?;
         probes::head_done();
