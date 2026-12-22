@@ -47,6 +47,8 @@ use crate::gpu::{
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::stats::ExpertCount;
 use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
@@ -726,6 +728,8 @@ impl<'a> Places<'a> {
         if !looped_alone {
             state.passes_once_run(step);
         }
+        #[cfg(feature = "glados-program")]
+        program::passes(gpu, tokens, step && !looped_alone);
         let way = if state.beside_plan(&rows) {
             Way::Beside
         } else if state.moves_by_plan(tokens) {
@@ -787,6 +791,8 @@ impl<'a> Places<'a> {
     /// Tells that an answer comes next, whose steps move experts by plans alone.
     pub fn answers(&self) {
         self.state().moves = Moves::Plans;
+        #[cfg(feature = "glados-program")]
+        program::answers();
     }
 
     /// What steps are expected to take by their tokens with the experts where they lie, once a planner told.
@@ -2292,6 +2298,8 @@ impl<'a> Held<'_, 'a> {
                 if let Some((bytes, took)) = host {
                     self.state.steps.push(bytes, took);
                 }
+                #[cfg(feature = "glados-program")]
+                self.tell_picked(moe.row, &picked);
                 self.picked = Some((moe.row, tokens, picked));
             }
             Known::Later(ids) => self.later.push((moe.row, tokens, ids)),
@@ -2477,8 +2485,17 @@ impl<'a> Held<'_, 'a> {
             prices.push(bytes, took);
         }
         self.ran(row, None, &picked, timed.host);
+        #[cfg(feature = "glados-program")]
+        self.tell_picked(row, &picked);
         self.picked = Some((row, tokens, picked));
         Ok(out)
+    }
+
+    /// Tells the step's program which place ran each of the experts `picked` in the layer of row `row`.
+    #[cfg(feature = "glados-program")]
+    fn tell_picked(&self, row: usize, picked: &[Picked]) {
+        let runs = |expert: Owner| self.state.cards.iter().position(|card| card.runs(expert));
+        program::picked(row, picked.iter().map(|picked| picked.expert), runs);
     }
 
     /// Notes what ran the experts of the layer of row `row`, where that is to be timed: the host as `host`
@@ -2531,6 +2548,10 @@ impl<'a> Held<'_, 'a> {
             self.timed()?;
         }
         let (row, way) = (moe.map(|moe| moe.row), self.way);
+        #[cfg(feature = "glados-program")]
+        if let Some(card) = self.state.cards.get(self.here) {
+            program::queued(card.gpu);
+        }
         (self.state).by_plan(|planned, state| {
             if way == Way::Beside {
                 planned.again(state, row)
@@ -2538,6 +2559,13 @@ impl<'a> Held<'_, 'a> {
                 planned.enter(state, row)
             }
         })?;
+        #[cfg(feature = "glados-program")]
+        if let Some(card) = self.state.cards.get(self.here) {
+            if way != Way::Beside {
+                program::enters(card.gpu, row);
+            }
+            program::queues(card.gpu);
+        }
         let to = row.map_or(Part::Head, Part::Layer);
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.times(to)) {
             let gpu = self.state.cards[self.here].gpu;
@@ -2614,6 +2642,8 @@ impl<'a> Held<'_, 'a> {
                     first: FirstTokens::of(same.iter().map(|pick| pick.1)),
                 })
                 .collect();
+            #[cfg(feature = "glados-program")]
+            self.tell_picked(row, &picked);
             for Picked { expert, tokens, .. } in &picked {
                 let routed = &self.state.layer(row).routed;
                 routed.count_picks(*expert, *tokens, PickedIn::Steps);
@@ -2637,6 +2667,13 @@ impl<'a> Held<'_, 'a> {
         }
         if self.under_way() == Some(Part::Head) {
             self.timed()?;
+        }
+        #[cfg(feature = "glados-program")]
+        if let Some(card) = self.state.cards.get(self.here) {
+            if self.way != Way::Beside {
+                program::ends(card.gpu);
+            }
+            program::queued(card.gpu);
         }
         self.keep_up()?;
         self.catch_up()?;

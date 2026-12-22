@@ -7,6 +7,8 @@ use crate::gpu::{
     Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, Lane, MatrixTable, Slice, TokenPicks,
     Tokens, int8_row_bytes,
 };
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::rows::RowKernels;
 use std::array;
 use std::sync::Arc;
@@ -271,6 +273,8 @@ impl<'a> Moe<'a> {
         let Some([weights, rows]) = missing else {
             return Ok((products, Known::Later(ids)));
         };
+        #[cfg(feature = "glados-program")]
+        program::queued(gpu);
         let chosen = ids.read()?.iter().zip(weights.read()?);
         let chosen: Vec<Choice> = chosen
             .map(|(&id, &weight)| Choice {
@@ -302,6 +306,8 @@ impl<'a> Moe<'a> {
                 || Ok(()),
             )?;
             host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
+            #[cfg(feature = "glados-program")]
+            program::queues(gpu);
             let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
             for (token, route) in routes.iter().enumerate() {
                 if let Some(pick) = route.iter().position(|choice| lacks(choice.expert)) {
@@ -311,6 +317,8 @@ impl<'a> Moe<'a> {
                 }
             }
         }
+        #[cfg(feature = "glados-program")]
+        program::queues(gpu);
         Ok((products, Known::Picked(picked_of(&groups), host)))
     }
 }

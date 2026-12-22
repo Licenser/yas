@@ -244,6 +244,21 @@ pub struct Expired {
     pub expiry: Event,
 }
 
+/// A step of an entry that is still to be done.
+#[cfg(feature = "program")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Left {
+    pub instance: Instance,
+    pub expert: ExpertId,
+    pub bytes: Bytes,
+    pub target: Target,
+    pub gate: Event,
+    /// The event that waits for it.
+    pub due: Event,
+    /// Whether its copy is on the way.
+    pub copying: bool,
+}
+
 /// How often the executor did what.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
@@ -1024,6 +1039,35 @@ impl Executor {
     /// The first step in the planner's order that the event now due still waits for.
     pub fn missing(&self) -> Option<Expired> {
         self.undone(self.due?).next()
+    }
+
+    /// The steps still to be done, of a plan's entry those of the cycle it is in, in the planner's order.
+    #[cfg(feature = "program")]
+    pub fn left(&self) -> impl Iterator<Item = Left> {
+        self.lists().flat_map(move |(list, entries, progress)| {
+            let entries = ranked(entries).zip(&progress.cursors);
+            entries.flat_map(move |((rank, entry), cursor)| {
+                let steps = (0u32..).map(Step).zip(&entry.steps);
+                let steps = steps.skip(cursor.step.0 as usize);
+                steps.map(move |(step, action)| Left {
+                    instance: Instance {
+                        list,
+                        rank,
+                        cycle: cursor.cycle,
+                        step,
+                    },
+                    expert: entry.expert,
+                    bytes: self.bytes[entry.expert.layer.0 as usize],
+                    target: action.target,
+                    gate: Event {
+                        cycle: cursor.cycle,
+                        moment: action.gate,
+                    },
+                    due: Event::expiry(cursor.cycle, action.expiry),
+                    copying: step == cursor.step && cursor.copying.is_some(),
+                })
+            })
+        })
     }
 
     /// Whether no move of the experts of `layer` is due by `run` any more.

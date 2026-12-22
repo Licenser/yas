@@ -5,6 +5,8 @@
 mod tests;
 
 use crate::experts::{ExpertId, Owner};
+#[cfg(feature = "glados-program")]
+use crate::program;
 use std::collections::VecDeque;
 use yas_plan::executor::{
     Copying, Dropping, Executor, ExecutorError, Input, Instance, Output, Updating,
@@ -149,6 +151,8 @@ impl Ledger {
             .underway
             .iter()
             .position(|one| one.instance == instance);
+        #[cfg(feature = "glados-program")]
+        program::arrived(instance);
         let Underway { expert, up, .. } = self.underway.swap_remove(at.expect("a move on its way"));
         if let Some(card) = up {
             if self.executor.machine().row(pool_of(card)).is_some() {
@@ -245,6 +249,8 @@ impl Ledger {
             self.landed.retain(|&landed| landed != (card, expert));
         }
         self.orders.push_back(Order::Free { card, expert });
+        #[cfg(feature = "glados-program")]
+        program::dropped(dropping.instance, dropping.bytes);
     }
 
     /// Orders the copies that came for a layer in use and its table up to date.

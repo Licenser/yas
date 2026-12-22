@@ -29,6 +29,8 @@ use crate::gpu::{
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
@@ -1096,10 +1098,14 @@ impl<'a> Moe<'a> {
             row,
             shared,
         } = early;
+        #[cfg(feature = "glados-program")]
+        program::queued(gpu);
         let picks = self.counted(&self.choices(routing, &spread)?);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
         spread.bring(&groups)?;
+        #[cfg(feature = "glados-program")]
+        program::queues(gpu);
         let memory = spread.routed.take();
         // The experts that are copied over for this layer alone.
         let room = memory.as_ref().map(|memory| memory.size());
@@ -1160,7 +1166,10 @@ impl<'a> Moe<'a> {
                 (Some(here), _) => here,
                 (None, work) => work.expect("work still to queue")()?,
             };
-            Ok((here, self.run_apart(apart, spread.row, ahead.as_mut())?))
+            let back = self.run_apart(apart, spread.row, ahead.as_mut())?;
+            #[cfg(feature = "glados-program")]
+            program::queued(gpu);
+            Ok((here, back))
         };
         let finished = |out, copies, host, ahead: Option<Handing<'_, 'a>>| Finished {
             out,
@@ -1170,6 +1179,8 @@ impl<'a> Moe<'a> {
         };
         let Some(OnHost { rows, listed }) = on_host else {
             let ((mut out, copies), back) = beside()?;
+            #[cfg(feature = "glados-program")]
+            program::queues(gpu);
             Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
             return Ok(finished(out, copies, None, ahead));
         };
@@ -1178,6 +1189,8 @@ impl<'a> Moe<'a> {
         let row = |token| listed.row(token);
         let (((mut out, copies), back), took) =
             self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
+        #[cfg(feature = "glados-program")]
+        program::queues(gpu);
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
         listed.add(kernels, &sums, &mut out)?;
         Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
@@ -1707,6 +1720,10 @@ impl<'a> Moe<'a> {
             Ok::<_, GpuError>((beside()?, self.queue_others(spread, groups, x, &row)?))
         });
         let took = began.elapsed();
+        #[cfg(feature = "glados-program")]
+        if !held.is_empty() {
+            program::host_ran(began);
+        }
         let (value, queued) = queued?;
         if whole {
             return Ok((value, took));

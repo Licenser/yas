@@ -19,6 +19,8 @@ use crate::experts::routed::Home;
 use crate::experts::{Expert, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError, Marker, Ordinal, Slot};
 use crate::probes;
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use crate::weights::plan::ReadError;
@@ -35,6 +37,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 use std::{io, mem, thread};
 use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
+#[cfg(feature = "glados-program")]
+use yas_plan::live::DISK;
 use yas_plan::live::{HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
 use yas_plan::model::LayerType;
@@ -99,6 +103,22 @@ impl Later {
     fn card(&self) -> usize {
         match self {
             Self::Up { card, .. } | Self::Down { card, .. } => *card,
+        }
+    }
+
+    #[cfg(feature = "glados-program")]
+    fn expert(&self) -> Owner {
+        match self {
+            Self::Up { expert, .. } | Self::Down { expert, .. } => *expert,
+        }
+    }
+
+    /// The pools it goes between.
+    #[cfg(feature = "glados-program")]
+    fn way(&self) -> (PoolId, PoolId) {
+        match self {
+            Self::Up { card, .. } => (HOST, pool_of(*card)),
+            Self::Down { card, .. } => (pool_of(*card), HOST),
         }
     }
 }
@@ -189,6 +209,22 @@ impl<'a> State<'a> {
     /// Whether a pass through the layers of `rows` runs looped ones alone, as a pass that makes drafts does.
     pub(super) fn looped_alone(&self, rows: &Range<usize>) -> bool {
         !rows.is_empty() && rows.clone().all(|row| self.looped(row))
+    }
+
+    /// How many experts of the layer of row `row` lie in each pool: on the cards, in memory, and on disk alone.
+    #[cfg(feature = "glados-program")]
+    fn lie(&self, row: usize) -> Vec<(PoolId, u32)> {
+        let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        let cards = self.cards.iter().enumerate();
+        let cards = cards.map(|(c, card)| (pool_of(c), count(card.copies(row).count())));
+        let ids = || (0..self.layer(row).routed.count()).map(ExpertId);
+        let backed = |id: &ExpertId| self.backed((row, *id)) == Backed::Yes;
+        let disk = ids().filter(|id| !backed(id) && self.card_with((row, *id)).is_none());
+        let rest = [
+            (HOST, count(ids().filter(backed).count())),
+            (DISK, count(disk.count())),
+        ];
+        cards.chain(rest).collect()
     }
 
     /// Whether a card runs `expert` from memory lent to it.
@@ -534,6 +570,14 @@ impl<'a> Planned<'a> {
         if let Some(sampled) = self.ledger.executor().computing() {
             self.tell(state, Input::Computed(sampled))?;
         }
+        #[cfg(feature = "glados-program")]
+        program::begins(
+            self.ledger.executor(),
+            self.ledger.rows(),
+            |row| state.lie(row),
+            state.foreseen.as_ref(),
+            state.cards.iter().map(|card| card.gpu),
+        );
         if let Some(cycle) = self.ledger.executor().awaits() {
             self.tell(state, Input::Token(cycle))?;
         }
@@ -607,6 +651,10 @@ impl<'a> Planned<'a> {
     fn replan(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
         let mut rest = false;
         let heard = self.planner.hear();
+        #[cfg(feature = "glados-program")]
+        if heard.is_some() {
+            program::heard();
+        }
         if self.by == HeatsOf::Steps && heard.is_some() {
             state.foreseen = heard;
         }
@@ -769,6 +817,8 @@ impl<'a> Planned<'a> {
         if let Some((since, missing)) = wait {
             probes::move_wait_done();
             self.log.waited(item, since.elapsed(), missing);
+            #[cfg(feature = "glados-program")]
+            program::waited(item, since, missing.map(|(expert, _)| expert));
         }
         Ok(())
     }
@@ -845,21 +895,28 @@ impl<'a> Planned<'a> {
                 }
                 Some(_) | None => {}
             }
-            let coming = match later {
+            #[cfg(feature = "glados-program")]
+            let (way, bytes) = (later.way(), state.needs(later.expert()));
+            let queue = || match later {
                 Later::Up { card, expert, slot } => {
                     let copy = Box::new(state.queue_in(card, expert, &slot, After::Queued)?);
                     let copied = Copied::queued(state.cards[card].gpu)?;
-                    Coming::Up {
+                    Ok::<_, GpuError>(Coming::Up {
                         card,
                         expert,
                         copied,
                         copy,
-                    }
+                    })
                 }
                 Later::Down { card, expert, home } => {
-                    Coming::Down(state.send_back(card, expert, home, After::Queued)?)
+                    let returning = state.send_back(card, expert, home, After::Queued)?;
+                    Ok(Coming::Down(returning))
                 }
             };
+            #[cfg(feature = "glados-program")]
+            let coming = program::copies(gpu, instance, way, bytes, queue)?;
+            #[cfg(not(feature = "glados-program"))]
+            let coming = queue()?;
             self.coming.push((instance, coming));
         }
         Ok(())
@@ -932,6 +989,8 @@ impl<'a> Planned<'a> {
                 size,
             } => {
                 let home = self.home(state, size);
+                #[cfg(feature = "glados-program")]
+                program::reads(instance, sized(state.needs(expert)));
                 let coming = Self::read(state, expert, home)?;
                 self.coming.push((instance, coming));
             }

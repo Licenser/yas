@@ -824,6 +824,21 @@ impl Reached {
             end: end.0,
         }
     }
+
+    /// Waits until the GPU reaches it.
+    #[cfg(feature = "glados-program")]
+    pub(crate) fn wait(&self) -> Result<(), GpuError> {
+        self.0.synchronize()
+    }
+
+    /// The seconds from it, which is reached, to `other`, once that is; below zero where it came before.
+    #[cfg(feature = "glados-program")]
+    pub(crate) fn seconds_to(&self, other: &Self) -> Result<Option<f64>, GpuError> {
+        if !other.0.is_complete()? {
+            return Ok(None);
+        }
+        Ok(Some(f64::from(self.0.elapsed_ms(&other.0)?) / 1e3))
+    }
 }
 
 /// Work queued on a GPU between two events that record when it reaches them.
@@ -3547,6 +3562,12 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub(crate) fn reached(&self) -> Result<Reached, GpuError> {
         Ok(Reached(self.stream.record(TIMED)?))
+    }
+
+    /// The point after the copies queued so far.
+    #[cfg(feature = "glados-program")]
+    pub(crate) fn reached_copies(&self) -> Result<Reached, GpuError> {
+        Ok(Reached(self.copies.record(TIMED)?))
     }
 
     /// Runs `queue`, with what it queues on `lane` timed from when the GPU is done with what was

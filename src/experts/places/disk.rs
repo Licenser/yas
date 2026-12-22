@@ -12,6 +12,8 @@ use crate::gguf::{Gguf, Location};
 use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::stats::ExpertCount;
 use crate::threads::{self, crew};
 use crate::timings;
@@ -404,6 +406,8 @@ impl<'a> Fetch<'_, 'a> {
         } else {
             Err(io::Error::other("memory has no place for an expert"))
         };
+        #[cfg(feature = "glados-program")]
+        program::brought(began);
         let took = began.elapsed();
         let bytes = Bytes(missing.iter().map(|&id| self.layer(row).needs(id).0).sum());
         let pool = self.disk.pool.as_mut().expect("the executor's places");

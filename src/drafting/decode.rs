@@ -8,6 +8,8 @@ use super::{DraftCounts, DraftTimes, DraftTook};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::probes;
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::sequence::{Parts, Saved, Sequence};
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::time::{Duration, Instant};
@@ -290,6 +292,8 @@ impl<D: Drafts> Drafting<D> {
         }
         let began = Instant::now();
         if let Some(ahead) = self.cut_back(model, sequence)? {
+            #[cfg(feature = "glados-program")]
+            program::kept(ahead.taken - 1);
             let step = Step {
                 plan: ahead.plan.as_ref(),
                 chances: ahead.chances.as_deref(),
@@ -302,6 +306,8 @@ impl<D: Drafts> Drafting<D> {
             self.chooser.push(ahead.phase, step);
         }
         self.counts.steps += 1;
+        #[cfg(feature = "glados-program")]
+        program::opens();
         let began = Instant::now();
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
@@ -327,6 +333,8 @@ impl<D: Drafts> Drafting<D> {
                     probes::draft_made(*token, *chance);
                 }
                 fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
+                #[cfg(feature = "glados-program")]
+                program::drafts(most, plan, &made.chances, fed.len() - 1);
                 (chances, further) = (Some(made.chances), made.further);
             }
         }

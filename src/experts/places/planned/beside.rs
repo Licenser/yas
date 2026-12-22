@@ -1,5 +1,7 @@
 //! The planner on a thread of its own, beside the steps.
 
+#[cfg(feature = "glados-program")]
+use crate::program;
 use crate::threads;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -148,6 +150,8 @@ fn planned(model: &Model, (twice, reads): (Option<Bytes>, Bytes), ask: &Ask) -> 
     };
     let holds = |pool, expert| ask.held.holds(pool, expert);
     let costs = StepCosts::expected(&machine, model, &ask.heats, ask.most, holds);
+    #[cfg(feature = "glados-program")]
+    program::foresees(&machine, model, &ask.heats, ask.most, holds);
     let moves = match Hottest::new(&machine, model) {
         Ok(planner) => {
             let near = Near::new(

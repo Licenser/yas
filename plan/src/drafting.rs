@@ -8,7 +8,7 @@ use crate::heat::Heats;
 use crate::machine::{Drafter, Machine};
 use crate::model::{LayerType, Model};
 use crate::plan::Item;
-use crate::units::{Belief, ExpertId, PoolId, Seconds, StepTokens, Tokens};
+use crate::units::{Belief, ExpertId, Layer, PoolId, Seconds, StepTokens, Tokens};
 
 /// The spans of chances whose worth is learned apart: a drafter may overstate some the most.
 const SPANS: usize = 10;
@@ -42,7 +42,6 @@ impl StepCosts {
         most: StepTokens,
         holds: impl Fn(PoolId, ExpertId) -> bool,
     ) -> Self {
-        let sizes = most.0.max(1) as usize;
         let mut all: Vec<Seconds> = (1..=most.0.max(1))
             .map(|tokens| {
                 let mut fixed = Seconds(0.0);
@@ -53,44 +52,13 @@ impl StepCosts {
                 fixed
             })
             .collect();
-        // The bytes each device goes over in a layer, and the time its reads from the disk take, by the size.
-        let mut over = vec![vec![0.0; machine.devices.len()]; sizes];
-        let mut reads = vec![0.0; sizes];
+        let mut over = Over::none(machine, most);
         let once = |layer: &_| model.layer_type(*layer) == LayerType::Once;
         for layer in model.layers.each().filter(once) {
-            over.iter_mut().for_each(|devices| devices.fill(0.0));
-            reads.fill(0.0);
-            let bytes = model.expert_bytes[layer.0 as usize];
-            for index in 0..model.experts.0 {
-                let expert = ExpertId::new(layer.0, index);
-                let Some(run) = machine.fastest(bytes, |pool| holds(pool, expert)) else {
-                    continue;
-                };
-                let device = usize::from(run.device.0);
-                let again = f64::from(machine.device(run.device).times) - 1.0;
-                let read = run
-                    .read
-                    .map_or(0.0, |lane| bytes.at(machine.lane(lane).rates.at(1)).0);
-                let picked = heats.rate(expert).clamp(0.0, 1.0);
-                let (mut unpicked, mut tokens) = (1.0, 0.0);
-                for (over, reads) in over.iter_mut().zip(&mut reads) {
-                    unpicked *= 1.0 - picked;
-                    tokens += picked;
-                    let any = 1.0 - unpicked;
-                    over[device] += bytes.0 as f64 * (again * any + tokens);
-                    *reads += read * any;
-                }
-            }
-            for ((all, over), read) in all.iter_mut().zip(&over).zip(&reads) {
-                let ran = machine.devices.iter().zip(over).map(|(device, &over)| {
-                    let over = crate::units::Bytes(over as u64);
-                    if over.0 == 0 {
-                        Seconds(0.0)
-                    } else {
-                        device.goes(over)
-                    }
-                });
-                *all += ran.fold(Seconds(0.0), Seconds::max) + Seconds(*read);
+            over.layer(machine, model, heats, layer, &holds);
+            for (tokens, all) in (1..).map(StepTokens).zip(&mut all) {
+                let ran = over.takes(machine, tokens);
+                *all += ran.fold(Seconds(0.0), Seconds::max) + over.read(tokens);
             }
         }
         Self(all)
@@ -112,6 +80,12 @@ impl StepCosts {
         self.0[(tokens.0 as usize).clamp(1, self.0.len()) - 1]
     }
 
+    /// The tokens of the largest.
+    #[cfg(feature = "program")]
+    pub fn sizes(&self) -> u32 {
+        self.0.len() as u32
+    }
+
     /// The seconds of a step that reads `drafts` drafts.
     fn with(&self, drafts: usize) -> f64 {
         self.0[drafts.min(self.most())].0
@@ -125,6 +99,84 @@ impl StepCosts {
     /// What a draft read adds on average.
     fn each(&self) -> f64 {
         (self.with(self.most()) - self.with(0)) / self.most().max(1) as f64
+    }
+}
+
+/// What running a layer's experts is expected to come to in steps, by their tokens, from one on.
+pub(crate) struct Over {
+    /// The bytes each device goes over.
+    devices: Vec<Vec<f64>>,
+    /// The seconds that reads from the disk take.
+    reads: Vec<f64>,
+}
+
+impl Over {
+    /// That of steps of up to `most` tokens on `machine`, of no layer yet.
+    pub(crate) fn none(machine: &Machine, most: StepTokens) -> Self {
+        let sizes = most.0.max(1) as usize;
+        Self {
+            devices: vec![vec![0.0; machine.devices.len()]; sizes],
+            reads: vec![0.0; sizes],
+        }
+    }
+
+    /// Takes in `layer` in place of the one before, its experts picked by `heats` and each run from the fastest
+    /// pool that `holds` it.
+    pub(crate) fn layer(
+        &mut self,
+        machine: &Machine,
+        model: &Model,
+        heats: &Heats,
+        layer: Layer,
+        holds: impl Fn(PoolId, ExpertId) -> bool,
+    ) {
+        self.devices
+            .iter_mut()
+            .for_each(|devices| devices.fill(0.0));
+        self.reads.fill(0.0);
+        let bytes = model.expert_bytes[layer.0 as usize];
+        for index in 0..model.experts.0 {
+            let expert = ExpertId::new(layer.0, index);
+            let Some(run) = machine.fastest(bytes, |pool| holds(pool, expert)) else {
+                continue;
+            };
+            let device = usize::from(run.device.0);
+            let again = f64::from(machine.device(run.device).times) - 1.0;
+            let read = run
+                .read
+                .map_or(0.0, |lane| bytes.at(machine.lane(lane).rates.at(1)).0);
+            let picked = heats.rate(expert).clamp(0.0, 1.0);
+            let (mut unpicked, mut tokens) = (1.0, 0.0);
+            for (over, reads) in self.devices.iter_mut().zip(&mut self.reads) {
+                unpicked *= 1.0 - picked;
+                tokens += picked;
+                let any = 1.0 - unpicked;
+                over[device] += bytes.0 as f64 * (again * any + tokens);
+                *reads += read * any;
+            }
+        }
+    }
+
+    /// What each device takes in a step of `tokens`.
+    pub(crate) fn takes(
+        &self,
+        machine: &Machine,
+        tokens: StepTokens,
+    ) -> impl Iterator<Item = Seconds> {
+        let over = &self.devices[tokens.0 as usize - 1];
+        machine.devices.iter().zip(over).map(|(device, &over)| {
+            let over = crate::units::Bytes(over as u64);
+            if over.0 == 0 {
+                Seconds(0.0)
+            } else {
+                device.goes(over)
+            }
+        })
+    }
+
+    /// What reads from the disk take in a step of `tokens`.
+    pub(crate) fn read(&self, tokens: StepTokens) -> Seconds {
+        Seconds(self.reads[tokens.0 as usize - 1])
     }
 }
 
@@ -188,6 +240,17 @@ impl Choice {
             }
         }
         best.0
+    }
+
+    /// It as text: what a token takes and the least chance after which it makes a further draft.
+    #[cfg(feature = "program")]
+    pub fn told(&self) -> String {
+        let token = self.token * 1e3;
+        let makes = (0..SPANS).find(|span| self.makes[*span]);
+        let after = makes.map_or("never".to_owned(), |span| {
+            format!("{:.1}", span as f64 / SPANS as f64)
+        });
+        format!("chosen(token={token:.2},further-from={after})")
     }
 
     /// Whether it makes another draft after `made` of them, the last with `chance`.

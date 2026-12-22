@@ -7,9 +7,11 @@ description = "Plans for moving experts between memories, the executor that runs
 publish = false
 
 [features]
-default = ["view"]
+default = ["view", "program"]
 # The program that simulates plans and writes pages of them.
 view = ["dep:clap", "dep:ureq"]
+# Steps as text, with what came of them.
+program = []
 
 [[bin]]
 name = "plan-view"

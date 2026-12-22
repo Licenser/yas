@@ -9,6 +9,8 @@ use crate::experts::places::Held;
 use crate::gpu::{Gpu, GpuError, Graph};
 use crate::lookup::LookedUp;
 use crate::pass::reach::Reach;
+#[cfg(feature = "glados-program")]
+use crate::program;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The layers of a model in a pass on a GPU, which [`run`] takes through them.
@@ -127,6 +129,8 @@ pub fn run<'a, L: Layers<'a>>(
             }
             None => layers.start(layer, None, held)?,
         };
+        #[cfg(feature = "glados-program")]
+        program::queued(gpu);
         // A layer whose experts still move is queued once they are there.
         let ahead = layer + 1 < layers.count()
             && held.captures(layers.moe(layer + 1), layers.reach(layer + 1).experts);

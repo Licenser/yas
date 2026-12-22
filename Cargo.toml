@@ -45,6 +45,8 @@ arc = []
 probes = ["dep:probe"]
 # Keeps weights in memory from one run to the next, for repeated tests; see `share-weights --help`.
 share-weights = []
+# Writes steps as programs of what GLADOS decided and what came of it; see `src/program.rs`.
+glados-program = ["yas-plan/program"]
 
 [[bin]]
 name = "share-weights"

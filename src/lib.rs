@@ -35,6 +35,8 @@ mod pass;
 pub mod payoff;
 pub mod probes;
 mod products;
+#[cfg(feature = "glados-program")]
+mod program;
 pub mod progress;
 pub mod prompt;
 pub mod quant;
