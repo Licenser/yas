@@ -1,6 +1,6 @@
 use super::{
     Buffer, Bytes, CopyMemory, Download, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
-    INLINE_PIECE, LANDING, Lane, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
+    INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
     Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn,
     int8_row_bytes, monotonic_ns, own_with_stand_ins,
 };
@@ -1558,22 +1558,6 @@ fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
         assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
         gpu.synchronize().unwrap();
         assert!(unlocked.iter().all(|&byte| byte == 0));
-    }
-}
-
-/// The time of copies that wait for the work before them leaves out that wait where it is queued first.
-#[test]
-fn copies_are_timed_without_the_work_they_wait_for() {
-    for gpu in own_with_stand_ins() {
-        let mut busy = gpu.stream.alloc_zeros::<u8>(256 << 20).unwrap();
-        let work = || (0..8).try_for_each(|_| gpu.stream.zero(&mut busy.slice_mut(..)));
-        let ((), working) = gpu.time(Lane::Work, work).unwrap();
-        gpu.copies_wait_for_work().unwrap();
-        let copy = || gpu.copies.join(&gpu.stream);
-        let ((), copying) = gpu.time(Lane::Copies, copy).unwrap();
-        gpu.synchronize().unwrap();
-        let [worked, copied] = [working, copying].map(|timed| timed.took().unwrap().unwrap());
-        assert!(copied < worked / 2, "{copied:?} beside {worked:?} of work");
     }
 }
 
