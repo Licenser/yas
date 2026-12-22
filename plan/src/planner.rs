@@ -708,23 +708,18 @@ impl<'a, 'p> Draft<'a, 'p> {
         let wanted = (of.model.every()).filter(|&expert| {
             self.in_memory(expert) && !self.after.holds(pool, expert) && !before(self, expert)
         });
-        let wanted = wanted.map(|expert| Reverse((self.heats.of(expert), expert)));
-        let wanted = first(wanted.collect(), of.most(up));
+        let wanted: Vec<ExpertId> = wanted.collect();
         if wanted.is_empty() {
             return;
         }
-        // One that a later card holds comes here from its place in memory.
-        let later = wanted.iter().map(|Reverse((_, expert))| *expert);
-        let later: Vec<_> = later.filter(|&one| self.card(one).is_some()).collect();
-        self.keep.extend(later);
-        let free = self.free(pool);
-        let places = self.places(c, &free, wanted.len());
-        let waiting = wanted.iter().map(|&Reverse((heat, expert))| Waiting {
+        let waiting = wanted.iter().map(|&expert| Waiting {
             bytes: of.model.bytes(expert).0,
-            heat: heat.rank(),
+            heat: self.heats.of(expert).rank(),
         });
         let waiting: Vec<Waiting> = waiting.collect();
-        let wanted: Vec<ExpertId> = wanted.iter().map(|Reverse((_, one))| *one).collect();
+        let most = of.most(up);
+        // One that goes at once may find its place taken and wait too, so twice as many may make way.
+        let places = self.places(c, &self.free(pool), 2 * most);
         let pays = |one: usize, over| self.pays(c, wanted[one], over);
         let busy = self.busy[usize::from(of.machine.queue(up).0)];
         let time = |moves: &[Move], one: usize| {
@@ -733,7 +728,12 @@ impl<'a, 'p> Draft<'a, 'p> {
             let busy = copied.fold(busy, |busy, one| busy + takes(one.waiting));
             busy.0 == 0.0 || busy + takes(one) <= of.cycle
         };
-        for Move { waiting, place } in fill::fill(&places, &waiting, pays, time) {
+        let moves = fill::fill(&places, &waiting, most, pays, time);
+        // One that a later card holds comes here from its place in memory.
+        let later = moves.iter().map(|one| wanted[one.waiting]);
+        let later: Vec<_> = later.filter(|&one| self.card(one).is_some()).collect();
+        self.keep.extend(later);
+        for Move { waiting, place } in moves {
             let expert = wanted[waiting];
             match place {
                 Place::Free { size } => self.up(up, expert, Bytes(places.bytes[size])),
