@@ -26,23 +26,15 @@ fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Work of a kernel and copies, rounding the rows of `x` and copying them into `into`.
-fn rounded_into(gpu: &Gpu, x: &[f32], cols: usize, into: &mut Buffer<u8>) {
-    let x = gpu.upload(x).unwrap();
-    let rounded = gpu.rounded_to_int8(&x, cols).unwrap();
-    gpu.copy_into(&rounded.slice(..), &mut into.slice_mut(..))
-        .unwrap();
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// A capture, updated by each new one, gives at its launches the bytes of the same work queued
-    /// directly; the uploads copy the values as they were at the capture.
+    /// A capture, updated by each new one, of more or less work than those before, gives at its launches the bytes
+    /// of the same work queued directly; the uploads copy the values as they were at the capture.
     #[test]
     fn launches_give_the_work_queued_directly(
         on in 0..CASES.len(),
-        seeds in prop::collection::vec(any::<u64>(), 1..4),
+        captures in prop::collection::vec((any::<u64>(), 1_usize..3), 1..7),
         tokens in 1_usize..4,
     ) {
         const COLS: usize = 256;
@@ -51,14 +43,21 @@ proptest! {
         let _untracked = unsafe { gpu.untracked() };
         let bytes = tokens * int8_row_bytes(COLS);
         let mut graph = Graph::default();
-        for seed in seeds {
+        for (seed, times) in captures {
             let x = drawn(seed, tokens, COLS);
-            let mut queued = gpu.zeroed::<u8>(bytes).unwrap();
-            rounded_into(gpu, &x, COLS, &mut queued);
-            let mut launched = gpu.zeroed::<u8>(bytes).unwrap();
+            let mut queued = gpu.zeroed::<u8>(times * bytes).unwrap();
+            let rounded = |x: &[f32], into: &mut Buffer<u8>| {
+                for at in 0..times {
+                    let rounded = gpu.rounded_to_int8(&gpu.upload(x).unwrap(), COLS).unwrap();
+                    let into = &mut into.slice_mut(at * bytes..(at + 1) * bytes);
+                    gpu.copy_into(&rounded.slice(..), into).unwrap();
+                }
+            };
+            rounded(&x, &mut queued);
+            let mut launched = gpu.zeroed::<u8>(times * bytes).unwrap();
             let mut later = x.clone();
             gpu.capture(&mut graph, || {
-                rounded_into(gpu, &later, COLS, &mut launched);
+                rounded(&later, &mut launched);
                 Ok(())
             })
             .unwrap();

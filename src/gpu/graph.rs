@@ -17,7 +17,9 @@ use std::{fmt, mem};
 /// Work captured from a GPU's stream, to be launched as one; each capture updates it.
 #[derive(Default)]
 pub struct Graph {
-    exec: Option<Exec>,
+    /// The executable graphs of its captures, one for each number of pieces of work they held, as captures may
+    /// alternate between them; the last capture's is the last.
+    execs: Vec<(usize, Exec)>,
     held: Held,
     /// Memory its capture's work freed, which its launch may still read, for the work after it.
     freed: Option<(Arc<Mutex<Spare>>, Freed)>,
@@ -28,7 +30,7 @@ pub struct Graph {
 impl fmt::Debug for Graph {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Graph")
-            .field("captured", &self.exec.is_some())
+            .field("captured", &!self.execs.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -124,15 +126,17 @@ impl Graph {
         }
     }
 
-    /// Takes the work of `captured`: updates the executable graph where the driver can, else
-    /// makes it anew.
+    /// Takes the work of `captured`: updates the executable graph of as many pieces of work where the driver can,
+    /// else makes it anew.
     fn take(&mut self, captured: &Captured) -> Result<(), GpuError> {
-        if let Some(exec) = &self.exec
-            && exec.update(captured)?
-        {
-            return Ok(());
-        }
-        self.exec = Some(Exec::of(captured)?);
+        let nodes = captured.nodes()?;
+        let alike = self.execs.iter().position(|&(held, _)| held == nodes);
+        let alike = alike.map(|at| self.execs.remove(at).1);
+        let exec = match alike {
+            Some(exec) if exec.update(captured)? => exec,
+            _ => Exec::of(captured)?,
+        };
+        self.execs.push((nodes, exec));
         Ok(())
     }
 }
@@ -236,7 +240,7 @@ impl Gpu {
     ///
     /// When `graph` holds no capture.
     pub fn launch(&self, graph: &mut Graph) -> Result<(), GpuError> {
-        let exec = graph.exec.as_ref().expect("a capture to launch");
+        let (_, exec) = graph.execs.last().expect("a capture to launch");
         self.stream.bind()?;
         // Ahead of the graph, as a graph's own copies wait for those queued on the copy engine.
         for (to, values) in &graph.held.uploads {

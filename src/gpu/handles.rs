@@ -375,6 +375,16 @@ pub(super) struct Exec(ExecOf);
 
 held!(ExecOf: Exec);
 
+impl Captured {
+    /// How many pieces of work it holds.
+    pub(super) fn nodes(&self) -> Result<usize, GpuError> {
+        on_api!(CapturedOf = &self.0 =>
+            Cuda(captured) { Ok(captured.nodes()?) }
+            OpenCl(captured) { match *captured {} }
+        )
+    }
+}
+
 impl Exec {
     /// The launch of the work of `captured`.
     pub(super) fn of(captured: &Captured) -> Result<Self, GpuError> {

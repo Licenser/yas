@@ -48,6 +48,16 @@ impl Exec {
 /// A graph a capture made, destroyed when dropped.
 pub(crate) struct Captured(pub(in crate::gpu) sys::CUgraph);
 
+impl Captured {
+    /// How many pieces of work it holds.
+    pub(crate) fn nodes(&self) -> Result<usize, DriverError> {
+        let mut nodes = 0;
+        // SAFETY: without a place for the nodes of the live graph the driver writes their number alone.
+        unsafe { sys::cuGraphGetNodes(self.0, ptr::null_mut(), &raw mut nodes) }.result()?;
+        Ok(nodes)
+    }
+}
+
 impl Drop for Captured {
     fn drop(&mut self) {
         if !self.0.is_null() {
