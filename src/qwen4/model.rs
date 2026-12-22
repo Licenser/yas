@@ -29,7 +29,7 @@ use crate::probes;
 use crate::products::{self, Written};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
-    HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Projections, Route, RoutedRead,
+    HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Projections, Route, RoutedRead, Write,
 };
 use crate::qwen4::memory::{self, KEPT};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
@@ -1057,13 +1057,13 @@ impl<'a> Model<'a> {
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
         let int8 = self.output.takes_int8(self.gpu, rows);
-        let Read { x, .. } = self.read(&last, &self.head, int8, None)?;
+        let Read { x, .. } = self.read_on(&mut last.into(), &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = self.gpu.queue_download(&*logits)?;
         held.end()?;
         let logits = logits.read()?;
-        let each = logits.len() / (last.len() / width);
+        let each = logits.len() / rows;
         let logits = crew().map(logits.chunks_exact(each).collect(), <[f32]>::to_vec);
         // The pass that reads a step's drafts checks the reads that made them too.
         self.kernels.check_reads()?;
@@ -1145,7 +1145,7 @@ impl<'a> Model<'a> {
         let mut first = None;
         loop {
             let int8 = self.output.takes_int8(self.gpu, 1);
-            let Read { x, .. } = self.read(&latest, &next.head, int8, None)?;
+            let Read { x, .. } = self.read_few(&latest, &next.head, int8, None)?;
             let Some(drafted) = self.drafted(x.tokens(), ids, head)? else {
                 break;
             };
@@ -1340,11 +1340,11 @@ impl<'a> Model<'a> {
         let (k, eps) = (&self.kernels, config.norm_eps);
         let floats = k.next_rows(embedded, kept, norms, eps, rounded.as_deref_mut())?;
         let paired = TokenFloats::new(floats, rounded);
-        let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
+        let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?.into();
         // The widest rows of a pass, let go before the layer takes its own.
         drop(paired);
         self.run_block(&next.layer, state, &mut streams, start, held)?;
-        Ok(streams)
+        self.settled(streams)
     }
 
     /// Runs one pass of `tokens`, at least one, as `reaches` says, which can be taken `back` inside, its
@@ -1384,11 +1384,11 @@ impl<'a> Model<'a> {
             start,
             back,
             parts,
-            streams,
+            streams: streams.into(),
         };
         let graphs = graphs.as_deref_mut();
         pass::run(gpu, &mut pass, &mut looked_up, held, graphs)?;
-        let streams = pass.streams;
+        let streams = self.settled(pass.streams)?;
         sequence.read_to(Position::after(start + count));
         Ok(streams)
     }
@@ -1399,7 +1399,7 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: &mut LayerState,
-        streams: &mut Slice<f32>,
+        streams: &mut Streams,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
@@ -1415,12 +1415,12 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut Slice<f32>,
+        streams: &mut Streams,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Started<'a>>, GpuError> {
         self.mix_block(layer, state, streams, start)?;
-        let count = streams.len() / (self.config.hyper.copies * self.config.dim);
+        let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
         probes::moe_start(layer.number, count);
         let int8 = layer.moe.takes_rows(held, self.gpu, count);
         let routes = held
@@ -1430,7 +1430,7 @@ impl<'a> Model<'a> {
             x,
             injections,
             route,
-        } = self.read(streams, &layer.before_moe, int8, routes)?;
+        } = self.read_on(streams, &layer.before_moe, int8, routes)?;
         let experts = layer.moe.start(&self.kernels, held, &x, route)?;
         let started = Started {
             x,
@@ -1450,19 +1450,24 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut Slice<f32>,
+        streams: &mut Streams,
         start: usize,
     ) -> Result<(), GpuError> {
-        let count = streams.len() / (self.config.hyper.copies * self.config.dim);
+        let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
         let mixer = match layer.mix {
             Mix::Delta { .. } => c"delta net",
             Mix::Attention(_) => c"attention",
         };
         probes::mixer_start(mixer, layer.number, count);
         let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
-        let Read { x, injections, .. } = self.read(streams, &layer.before_mix, int8, None)?;
+        let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
-        self.write_out(streams, out, y.tokens(), &injections)?;
+        if self.merges(&layer.before_moe, count) {
+            let out = out.apply_on_gpu(self.gpu, y.tokens())?;
+            streams.write = Some(Waiting { out, injections });
+        } else {
+            self.write_out(&mut streams.rows, out, y.tokens(), &injections)?;
+        }
         probes::mixer_done(layer.number);
         Ok(())
     }
@@ -1471,19 +1476,24 @@ impl<'a> Model<'a> {
     fn finish_block(
         &self,
         layer: &Layer<'a>,
-        streams: &mut Slice<f32>,
+        streams: &mut Streams,
         started: Started<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
         let copies = self.config.hyper.copies;
+        let count = streams.rows.len() / (copies * self.config.dim);
         let Started {
             x,
-            injections: Injections { rows, from },
+            injections,
             experts,
         } = started;
+        let Injections { rows, from } = &injections;
         match layer.moe.finish(held, &x, experts)? {
+            Output::Summed(out) if self.merges(&layer.before_moe, count) => {
+                streams.write = Some(Waiting { out, injections });
+            }
             Output::Summed(out) => {
-                (self.kernels).hyper_write(streams, &out, &rows, from, copies)?;
+                (self.kernels).hyper_write(&mut streams.rows, &out, rows, *from, copies)?;
             }
             Output::Parts { shared, picked } => {
                 let parts = MoeParts {
@@ -1492,45 +1502,77 @@ impl<'a> Model<'a> {
                     gate: &layer.moe.shared_gate,
                     picked: &picked,
                 };
-                (self.kernels).hyper_write_parts(streams, &parts, &rows, from, copies)?;
+                let to = &mut streams.rows;
+                (self.kernels).hyper_write_parts(to, &parts, rows, *from, copies)?;
             }
         }
         probes::moe_done(layer.number);
         Ok(())
     }
 
+    /// Whether `tokens` tokens' read by `hyper` adds the write before it as it goes over the streams.
+    fn merges(&self, hyper: &Hyper, tokens: usize) -> bool {
+        self.projections_of_many(hyper, tokens).is_some()
+    }
+
+    /// The projections by which `hyper` reads the streams of `tokens` tokens in f16, where it does.
+    fn projections_of_many<'m>(&self, hyper: &'m Hyper, tokens: usize) -> Option<Projections<'m>> {
+        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        (hyper.matrices_on(self.gpu)).filter(|&by| self.kernels.reads_many(by, dim, copies, tokens))
+    }
+
+    /// The rows of `streams` with the write that waits for the next read added.
+    fn settled(&self, mut streams: Streams) -> Result<Buffer<f32>, GpuError> {
+        self.settle(&mut streams)?;
+        Ok(streams.rows)
+    }
+
+    /// Adds the write that waits for the next read to the `streams`.
+    fn settle(&self, streams: &mut Streams) -> Result<(), GpuError> {
+        let Some(waiting) = streams.write.take() else {
+            return Ok(());
+        };
+        let (write, copies) = (waiting.write(), self.config.hyper.copies);
+        (self.kernels).hyper_write(
+            &mut streams.rows,
+            write.out,
+            write.projected,
+            write.rank,
+            copies,
+        )
+    }
+
     /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections that
     /// weigh the write after it; a single token's read routes it by `router` where one launch can.
-    fn read(
+    fn read_on(
         &self,
-        streams: &Slice<f32>,
+        streams: &mut Streams,
         hyper: &Hyper,
         int8: bool,
         router: Option<&Router>,
     ) -> Result<Read, GpuError> {
-        let (gpu, config) = (self.gpu, &self.config);
-        let (dim, copies) = (config.dim, config.hyper.copies);
-        let tokens = streams.len() / (copies * dim);
-        match hyper.matrices_on(gpu) {
-            Some(by) if self.kernels.reads_many(by, dim, copies, tokens) => {
-                self.read_many(streams, &hyper.norm, by, int8)
-            }
-            _ => self.read_few(streams, hyper, int8, router),
+        let tokens = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
+        if let Some(by) = self.projections_of_many(hyper, tokens) {
+            return self.read_many(streams, &hyper.norm, by, int8);
         }
+        self.settle(streams)?;
+        self.read_few(&streams.rows, hyper, int8, router)
     }
 
-    /// [`Model::read`] of a long pass, in f16.
+    /// [`Model::read_on`] of a long pass, in f16.
     fn read_many(
         &self,
-        streams: &Slice<f32>,
+        streams: &mut Streams,
         norm: &Slice<f32>,
         by: Projections,
         int8: bool,
     ) -> Result<Read, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
         let (dim, hyper) = (config.dim, &config.hyper);
+        let waiting = streams.write.take();
         let read = (self.kernels).hyper_read_many(
-            streams,
+            &mut streams.rows,
+            waiting.as_ref().map(Waiting::write),
             norm,
             by,
             dim,
@@ -1549,7 +1591,7 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// [`Model::read`] in one launch where a few tokens' shape has a kernel, else a kernel a step.
+    /// [`Model::read_on`] in one launch where a few tokens' shape has a kernel, else a kernel a step.
     fn read_few(
         &self,
         streams: &Slice<f32>,
@@ -2044,7 +2086,35 @@ struct Pass<'p, 'a> {
     /// Whether it can be taken back inside.
     back: bool,
     parts: &'p mut Remembered,
-    streams: Buffer<f32>,
+    streams: Streams,
+}
+
+/// The hyper streams of a pass's tokens, and the write into them that the next read adds as it goes over them.
+struct Streams {
+    rows: Buffer<f32>,
+    write: Option<Waiting>,
+}
+
+/// A block's output, and what weighs its write.
+struct Waiting {
+    out: Buffer<f32>,
+    injections: Injections,
+}
+
+impl Waiting {
+    fn write(&self) -> Write<'_> {
+        Write {
+            out: &self.out,
+            projected: &self.injections.rows,
+            rank: self.injections.from,
+        }
+    }
+}
+
+impl From<Buffer<f32>> for Streams {
+    fn from(rows: Buffer<f32>) -> Self {
+        Self { rows, write: None }
+    }
 }
 
 impl Family for Model<'_> {
@@ -2079,7 +2149,10 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
     /// Adds the per-layer embedding ahead of its layer.
     fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {
         match looked_up.take(layer) {
-            Some(rows) => (self.model).add_ple(&rows, &mut self.streams, self.parts, self.back),
+            Some(rows) => {
+                self.model.settle(&mut self.streams)?;
+                (self.model).add_ple(&rows, &mut self.streams.rows, self.parts, self.back)
+            }
             None => Ok(()),
         }
     }

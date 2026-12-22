@@ -2,7 +2,7 @@
 use super::NORM_WARPS;
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
-    Projections, ROUTE_SHAPE, ReadShape, Route, RouteShape,
+    Projections, ROUTE_SHAPE, ReadShape, Route, RouteShape, Write,
 };
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
@@ -569,7 +569,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(4))]
 
     /// Many tokens' read in f16 gives the bits of the kernels it merges, with the injections in rows of the down
-    /// projection or of a matrix of their own.
+    /// projection or of a matrix of their own, and leaves the streams as the write before it does by itself.
     #[test]
     fn many_tokens_read_in_f16_as_kernel_by_kernel(
         architecture in architecture(),
@@ -577,6 +577,7 @@ proptest! {
         dim in (1_usize..5).prop_map(|n| 64 * n),
         rank in (1_usize..3).prop_map(|n| 64 * n),
         apart in any::<bool>(),
+        written in proptest::option::of(prop_oneof![Just(0_usize), Just(64)]),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
@@ -590,8 +591,16 @@ proptest! {
         let (up, own) = (drawn(width, rank, 3), drawn(copies, width, 4));
         let by = Projections { inject: apart.then_some(&own), ..through(&down, &up) };
         prop_assert!(kernels.reads_many(by, dim, copies, tokens));
-        let streams = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
+        let mut streams = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
+        let mut together = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
         let weight = gpu.upload(&values(seed ^ 1, width, 1.5)).unwrap();
+        let written = written.map(|rank| {
+            let out = gpu.upload(&values(seed ^ 5, tokens * dim, 2.0)).unwrap();
+            let projected = gpu.upload(&values(seed ^ 6, tokens * (rank + copies), 4.0)).unwrap();
+            kernels.hyper_write(&mut streams, &out, &projected, rank, copies).unwrap();
+            (out, projected, rank)
+        });
+        let write = written.as_ref().map(|(out, projected, rank)| Write { out, projected, rank: *rank });
 
         let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
         let product = |matrix: &GpuMatrix, x: &Slice<f32>| {
@@ -604,7 +613,10 @@ proptest! {
         let mixed = kernels.hyper_mix(&normed, &product(&up, &low), dim, copies, None).unwrap();
         let injected = if apart { product(&own, &normed) } else { projected };
 
-        let read = kernels.hyper_read_many(&streams, &weight, by, dim, copies, 1e-6).unwrap();
+        let read = kernels
+            .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6)
+            .unwrap();
+        prop_assert_eq!(floats(gpu, &together), floats(gpu, &streams));
         let mixed = floats(gpu, &mixed);
         prop_assert_eq!(gpu.download(&read.halves).unwrap(), halves(&mixed));
         prop_assert_eq!(floats(gpu, &read.mixed), mixed);

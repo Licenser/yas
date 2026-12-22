@@ -60,14 +60,17 @@ __device__ __forceinline__ float renormed(float value, float factor, float scale
     return __fmul_rn(scale, __fmul_rn(value, factor));
 }
 
-// Block (stream of a token): the stream normed with the bits of norm_rows, in f16, and the factor of its norm.
-extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    hyper_norm_half(const float* streams, const float* weight, __half* normed, float* factors, int dim,
-                    int copies, float eps) {
+// What weighs a block's output in the write into one of `copies` streams, by the stream's `injection`.
+__device__ __forceinline__ float write_weight(float injection, int copies) {
+    return 2.0f * sigmoid(injection / copies);
+}
+
+// The block's stream `from`, whose values' `squares` sum to its norm, in f16 as norm_rows leaves it by its weights `by`,
+// into `normed`, and the factor of its norm.
+__device__ __forceinline__ void norm_stream_half(const float* from, const float* by, float squares, __half* normed,
+                                                 float* factors, int dim, float eps) {
     const size_t row = blockIdx.x;
-    const float* from = streams + row * dim;
-    const float* by = weight + (row % copies) * dim;
-    const float factor = rsqrtf(norm_squares<float>(from, dim) / dim + eps);
+    const float factor = rsqrtf(squares / dim + eps);
     if (threadIdx.x == 0) {
         factors[row] = factor;
     }
@@ -77,6 +80,34 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         *reinterpret_cast<uint32_t*>(normed + row * dim + j) =
             pack_halves(renormed(value.x, factor, scale.x), renormed(value.y, factor, scale.y));
     }
+}
+
+// Block (stream of a token): the stream normed with the bits of norm_rows, in f16, and the factor of its norm.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    hyper_norm_half(const float* streams, const float* weight, __half* normed, float* factors, int dim,
+                    int copies, float eps) {
+    const size_t row = blockIdx.x;
+    const float* from = streams + row * dim;
+    norm_stream_half(from, weight + (row % copies) * dim, norm_squares<float>(from, dim), normed, factors, dim, eps);
+}
+
+// Block (stream of a token): hyper_write's addition to the stream, then hyper_norm_half's norm of it.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    hyper_write_norm_half(float* __restrict__ streams, const float* __restrict__ out,
+                          const float* __restrict__ projected, const float* __restrict__ weight,
+                          __half* __restrict__ normed, float* __restrict__ factors, int dim, int copies, int stride,
+                          int rank, float eps) {
+    const size_t row = blockIdx.x, token = row / copies;
+    const int copy = static_cast<int>(row % copies);
+    float* to = streams + row * dim;
+    const float* from = out + token * dim;
+    const float by = write_weight(projected[token * stride + rank + copy], copies);
+    const float squares = norm_squares_of<float>(dim, [&](int j) {
+        const float value = to[j] + from[j] * by;
+        to[j] = value;
+        return value;
+    });
+    norm_stream_half(to, weight + copy * dim, squares, normed, factors, dim, eps);
 }
 
 // Block (128 / COPIES dims of every copy, 128 tokens): the gates `up` times `low`, and the bits hyper_mix makes with them
@@ -878,7 +909,7 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
     if (i < static_cast<size_t>(tokens) * copies * dim) {
         const size_t token = i / (static_cast<size_t>(copies) * dim);
         const int copy = static_cast<int>(i / dim % copies);
-        const float weight = 2.0f * sigmoid(projected[token * stride + rank + copy] / copies);
+        const float weight = write_weight(projected[token * stride + rank + copy], copies);
         streams[i] += out[token * dim + i % dim] * weight;
     }
 }
@@ -938,7 +969,7 @@ extern "C" __global__ void hyper_write_parts(float* __restrict__ streams, const 
         for (int k = PARTS_LOADS; k < count; ++k) {
             out = __fadd_rn(out, picked[static_cast<size_t>(k) * dim + j]);
         }
-        const float weight = 2.0f * sigmoid(injection / copies);
+        const float weight = write_weight(injection, copies);
         streams[i] = before + out * weight;
     }
 }

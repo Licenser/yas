@@ -186,6 +186,7 @@ impl Backend for Ampere {
         &[ManyReads {
             copies: 4,
             norm: qwen4::HYPER_NORM_HALF,
+            write_norm: qwen4::HYPER_WRITE_NORM_HALF,
             up_mix: qwen4::HYPER_UP_MIX_4,
             shared: DECODED_SHARED,
         }]

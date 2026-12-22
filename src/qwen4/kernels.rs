@@ -186,6 +186,15 @@ pub struct HyperRead {
     pub injected: Option<Buffer<f32>>,
 }
 
+/// A block's output, `out`, to add to each of its tokens' streams, weighted by the injections from `rank` on in
+/// each token's row of `projected`.
+#[derive(Clone, Copy)]
+pub struct Write<'w> {
+    pub out: &'w Slice<f32>,
+    pub projected: &'w Slice<f32>,
+    pub rank: usize,
+}
+
 /// Many tokens' hyper reads: their mixes in f32 and f16, and their projections, whose values past
 /// the bottleneck are the streams' injections.
 pub struct ManyRead {
@@ -309,6 +318,7 @@ impl<'g> Kernels<'g> {
             Ok(ManyReads {
                 copies: many.copies,
                 norm: gpu.function(many.norm)?,
+                write_norm: gpu.function(many.write_norm)?,
                 up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
                 shared: many.shared,
             })
@@ -623,7 +633,8 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Many tokens' hyper reads in f16, with the bits of the kernels for each step.
+    /// Many tokens' hyper reads in f16, with the bits of the kernels for each step, after the `write` into the
+    /// streams where given, as [`Kernels::hyper_write`] adds it.
     ///
     /// # Errors
     ///
@@ -631,10 +642,12 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When [`Kernels::reads_many`] does not hold, or `weight` is not the streams'.
+    /// When [`Kernels::reads_many`] does not hold, or `weight` or the `write` is not the streams'.
+    #[expect(clippy::too_many_arguments, reason = "the write, then a read's")]
     pub fn hyper_read_many(
         &self,
-        streams: &Slice<f32>,
+        streams: &mut Slice<f32>,
+        write: Option<Write>,
         weight: &Slice<f32>,
         by: Projections,
         dim: usize,
@@ -645,7 +658,7 @@ impl<'g> Kernels<'g> {
         let tokens = streams.len() / width;
         assert!(self.reads_many(by, dim, copies, tokens), "a read in f16");
         assert_eq!(weight.len(), width, "a weight a value of the streams");
-        let (normed, factors) = self.norm_in_half(streams, weight, dim, copies, eps)?;
+        let (normed, factors) = self.norm_in_half(streams, write, weight, dim, copies, eps)?;
         let down: Vec<&GpuMatrix> = [Some(by.down), by.inject].into_iter().flatten().collect();
         let projected = GpuMatrix::stacked_products(gpu, &down, &normed)?;
         drop(normed);
@@ -658,7 +671,7 @@ impl<'g> Kernels<'g> {
         let many = self.many_of(copies).expect("kernels for as many streams");
         let sizes = [dim, rank, tokens].map(int);
         let mut launch = gpu.launcher(&many.up_mix);
-        launch.arg(&up).arg(&low).arg(streams).arg(&factors);
+        launch.arg(&up).arg(&low).arg(&*streams).arg(&factors);
         launch.arg(weight).arg(&mut mixed).arg(&mut halves);
         for size in &sizes {
             launch.arg(size);
@@ -682,11 +695,12 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// The `copies` streams of each token normed by their parts of `weight` in f16, and the factor
-    /// of each one's norm.
+    /// The `copies` streams of each token, after the `write` into them where given, normed by their
+    /// parts of `weight` in f16, and the factor of each one's norm.
     fn norm_in_half(
         &self,
-        streams: &Slice<f32>,
+        streams: &mut Slice<f32>,
+        write: Option<Write>,
         weight: &Slice<f32>,
         dim: usize,
         copies: usize,
@@ -697,19 +711,35 @@ impl<'g> Kernels<'g> {
         let (mut normed, mut factors) =
             unsafe { (gpu.unwritten(streams.len())?, gpu.unwritten(rows)?) };
         let many = self.many_of(copies).expect("kernels for as many streams");
-        let [dim, copies] = [dim, copies].map(int);
-        let mut launch = gpu.launcher(&many.norm);
-        launch.arg(streams).arg(weight);
-        launch.arg(&mut normed).arg(&mut factors);
-        launch.arg(&dim).arg(&copies).arg(&eps);
+        let (kernel, name) = match write {
+            Some(_) => (&many.write_norm, c"hyper_write_norm_half"),
+            None => (&many.norm, c"hyper_norm_half"),
+        };
+        let mut launch = gpu.launcher(kernel);
+        launch.arg(streams);
+        let stride = write.map_or(0, |write| write.rank + copies);
+        if let Some(Write { out, projected, .. }) = &write {
+            let tokens = rows / copies;
+            assert_eq!(out.len(), tokens * dim, "an output a token");
+            assert_eq!(projected.len(), tokens * stride, "injections a token");
+            launch.arg(*out).arg(*projected);
+        }
+        launch.arg(weight).arg(&mut normed).arg(&mut factors);
+        let [dim, copies, stride] = [dim, copies, stride].map(int);
+        let rank = int(write.map_or(0, |write| write.rank));
+        launch.arg(&dim).arg(&copies);
+        if write.is_some() {
+            launch.arg(&stride).arg(&rank);
+        }
+        launch.arg(&eps);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        gpu.timed(c"hyper_norm_half", 0, || {
-            // SAFETY: a block reads its stream and that copy's part of `weight`, and writes the
-            // stream's row of `normed` and its factor.
+        gpu.timed(name, 0, || {
+            // SAFETY: a block reads its stream, that copy's part of `weight`, and its token's rows of the write,
+            // and writes the stream, its row of `normed` and its factor.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
