@@ -145,12 +145,8 @@ impl Heats {
 
     /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them.
     pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
-        let heats = rows.iter().flat_map(|&row| {
-            let heats = self.experts[row].iter().chain(iter::repeat(&Heat::NONE));
-            heats.take(experts.0 as usize)
-        });
-        let heats = heats.map(|heat| yas_plan::heat::Heat::of(heat.0));
-        yas_plan::heat::Heats::noted(self.tokens, experts, heats.collect())
+        let heats = rows.iter().map(|&row| (&self.experts[row][..], 0.0));
+        yas_plan::heat::Heats::noted(self.tokens, experts, planned(heats, experts))
     }
 
     /// Every expert, the hottest first; of equally hot ones the last layer's last first.
@@ -162,6 +158,23 @@ impl Heats {
         all.sort_by_key(|&expert| Reverse(self.of(expert)));
         all
     }
+}
+
+/// The heats of `layers` as a planner takes them, each layer's lowered by the halvings beside them; one with fewer
+/// than `experts` has cold ones for the rest.
+fn planned<'h>(
+    layers: impl ExactSizeIterator<Item = (&'h [Heat], f64)>,
+    experts: Experts,
+) -> Vec<yas_plan::heat::Heat> {
+    let each = experts.0 as usize;
+    let mut all = Vec::with_capacity(layers.len() * each);
+    for (layer, (heats, halvings)) in layers.enumerate() {
+        let heats = heats.iter().take(each);
+        all.extend(heats.map(|heat| yas_plan::heat::Heat::of(heat.0 - halvings)));
+        let cold = yas_plan::heat::Heat::of(Heat::NONE.0 - halvings);
+        all.resize((layer + 1) * each, cold);
+    }
+    all
 }
 
 /// How hot each expert is in the steps its layer runs in, a step that picks it counting once however many of
@@ -270,15 +283,10 @@ impl Steps {
     /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them, as rates on the tokens'
     /// clock, so that layers whose picks halve over different steps compare.
     pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
-        let heats = rows.iter().flat_map(|&row| {
-            let ahead = self.clocks[row].ahead();
-            let heats = self.heats.experts[row].iter();
-            // A layer with fewer experts has room for as many as the others.
-            let heats = heats.chain(iter::repeat(&Heat::NONE));
-            let heats = heats.take(experts.0 as usize);
-            heats.map(move |heat| yas_plan::heat::Heat::of(heat.0 - ahead))
-        });
-        yas_plan::heat::Heats::noted(0.0, experts, heats.collect())
+        let heats = rows
+            .iter()
+            .map(|&row| (&self.heats.experts[row][..], self.clocks[row].ahead()));
+        yas_plan::heat::Heats::noted(0.0, experts, planned(heats, experts))
     }
 
     /// How hot the experts are, a step as a token, as rates on the tokens' clock.

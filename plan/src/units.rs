@@ -202,6 +202,43 @@ impl ExpertId {
     }
 }
 
+/// Some of the experts of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpertSet {
+    /// How many experts each layer has.
+    experts: Experts,
+    /// Whether each expert is among them, by `ExpertId::flat`, as far as the last that is.
+    among: Vec<bool>,
+}
+
+impl ExpertSet {
+    /// None of the experts of layers with `experts` each.
+    pub fn none(experts: Experts) -> Self {
+        let among = Vec::new();
+        Self { experts, among }
+    }
+
+    /// Adds `expert`.
+    pub fn insert(&mut self, expert: ExpertId) {
+        let at = expert.flat(self.experts);
+        if self.among.len() <= at {
+            self.among.resize(at + 1, false);
+        }
+        self.among[at] = true;
+    }
+
+    /// Whether `expert` is among them.
+    pub fn contains(&self, expert: ExpertId) -> bool {
+        let at = expert.flat(self.experts);
+        self.among.get(at).copied().unwrap_or(false)
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.among.is_empty()
+    }
+}
+
 impl fmt::Display for ExpertId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "L{}E{}", self.layer.0, self.index.0)

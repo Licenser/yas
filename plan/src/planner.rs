@@ -23,7 +23,9 @@ use crate::machine::{Alike, Lane, Machine, MachineError};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
-use crate::units::{Bytes, Cycles, DeviceId, ExpertId, LaneId, Layer, PoolId, Seconds, StepTokens};
+use crate::units::{
+    Bytes, Cycles, DeviceId, ExpertId, ExpertSet, LaneId, Layer, PoolId, Seconds, StepTokens,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -64,7 +66,7 @@ pub struct Hottest<'a> {
     /// The most bytes of memory for experts that a card holds too, as far as others would leave for them.
     twice: Option<Bytes>,
     /// The experts that cards run from memory lent to them beside their places, which memory keeps.
-    lent: HashSet<ExpertId>,
+    lent: ExpertSet,
     /// The largest experts that may lie on the disk alone, where not all may.
     reads: Option<Bytes>,
     /// The layers whose experts stay in memory while a prompt's read brings those of each layer.
@@ -130,7 +132,7 @@ impl<'a> Hottest<'a> {
             starts,
             tokens: None,
             twice: None,
-            lent: HashSet::new(),
+            lent: ExpertSet::none(model.experts),
             reads: None,
             near: Near::new(0..model.layers.0 as usize, 0),
         })
@@ -155,7 +157,7 @@ impl<'a> Hottest<'a> {
 
     /// The same, but that cards run the experts `lent` from memory lent to them, which memory keeps, as the
     /// loan may end.
-    pub fn lent(self, lent: HashSet<ExpertId>) -> Self {
+    pub fn lent(self, lent: ExpertSet) -> Self {
         Self { lent, ..self }
     }
 
@@ -818,7 +820,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         let of = self.of;
         let mut twice: BySize<(InMemory, usize)> = BTreeMap::new();
         let mut once: BySize<Reverse<InMemory>> = BTreeMap::new();
-        for expert in of.model.every().filter(|expert| !of.lent.contains(expert)) {
+        for expert in of.model.every().filter(|expert| !of.lent.contains(*expert)) {
             if let Some(place) = self.after.place(of.host, expert) {
                 let heat = self.heats.of(expert);
                 let one = InMemory { heat, expert };

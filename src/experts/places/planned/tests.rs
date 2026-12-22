@@ -664,7 +664,7 @@ fn the_copies_to_come_to_the_card_with_lent_memory_count_as_lent() {
         let comes: Vec<_> = comes.collect();
         assert!(!comes.is_empty(), "the moves copy some to the card");
         assert!(
-            comes.iter().all(|expert| ahead.lent.contains(expert)),
+            comes.iter().all(|expert| ahead.lent.contains(*expert)),
             "{comes:?}"
         );
     }

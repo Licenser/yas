@@ -8,8 +8,8 @@ use crate::plan::{Entry, Plan, Target, Transition};
 use crate::sim::{Start, Workload, simulate_by};
 use crate::trace::Trace;
 use crate::units::{
-    Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
-    Rates, Seconds, Slots, StepTokens, Tokens,
+    Bytes, Chance, ExpertId, ExpertSet, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId,
+    Rate, Rates, Seconds, Slots, StepTokens, Tokens,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -281,6 +281,13 @@ fn the_coldest_make_way_within_what_memory_may_hold_twice() {
     assert!(!moves(Some(Bytes(0))).contains(&way));
 }
 
+/// `experts` of `model` as a set.
+fn set(model: &Model, experts: impl IntoIterator<Item = ExpertId>) -> ExpertSet {
+    let mut set = ExpertSet::none(model.experts);
+    experts.into_iter().for_each(|expert| set.insert(expert));
+    set
+}
+
 /// Memory keeps the experts that cards run from memory lent to them: the next coldest that only memory holds
 /// makes way in their stead, and none where no other is left.
 #[test]
@@ -292,7 +299,8 @@ fn memory_keeps_the_experts_that_lent_memory_runs() {
     let base = holdings(&machine, &model, &held);
     let heats = Heats::steady(&model);
     let leave = |lent: &[u32]| {
-        let lent = lent.iter().map(|&index| ExpertId::new(1, index)).collect();
+        let lent = lent.iter().map(|&index| ExpertId::new(1, index));
+        let lent = set(&model, lent);
         let planner = Hottest::new(&machine, &model).unwrap().lent(lent);
         let next = planner.next(&base, &heats);
         let moves = next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves));
@@ -319,7 +327,7 @@ fn memory_keeps_an_expert_copied_up_beside_lent_memory() {
     let held = [&held[..], &[(CARD, 0, 1, 1), (CARD, 0, 2, 1)]].concat();
     let base = holdings(&machine, &model, &held);
     let planner = Hottest::new(&machine, &model).unwrap();
-    let planner = planner.lent([ExpertId::new(0, 1)].into());
+    let planner = planner.lent(set(&model, [ExpertId::new(0, 1)]));
     let (transition, _) = planner.next(&base, &Heats::steady(&model)).unwrap();
     let moves = told(&transition.moves);
     assert!(moves.contains(&(1, 1, vec![(CARD, Some(1))])), "{moves:?}");

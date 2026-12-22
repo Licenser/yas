@@ -1,7 +1,6 @@
 //! The planner on a thread of its own, beside the steps.
 
 use crate::threads;
-use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
@@ -12,7 +11,7 @@ use yas_plan::live::{Told, Took, machine_of};
 use yas_plan::model::Model;
 use yas_plan::plan::{Plan, Transition};
 use yas_plan::planner::{Hottest, Near};
-use yas_plan::units::{Bytes, ExpertId, StepTokens};
+use yas_plan::units::{Bytes, ExpertSet, StepTokens};
 
 /// What a planner goes by.
 #[derive(Debug)]
@@ -23,7 +22,7 @@ pub(super) struct Ask {
     pub(super) held: Holdings,
     pub(super) heats: Heats,
     /// The experts that cards run from memory lent to them.
-    pub(super) lent: HashSet<ExpertId>,
+    pub(super) lent: ExpertSet,
     /// The most tokens of a step.
     pub(super) most: StepTokens,
 }

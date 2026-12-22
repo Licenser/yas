@@ -25,7 +25,7 @@ use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
 use shown::{Log, Planning};
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ use yas_plan::live::{HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
 use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Item, Plan, Transition};
-use yas_plan::units::{self, Experts, PoolId};
+use yas_plan::units::{self, ExpertSet, Experts, PoolId};
 
 /// Places that hold no expert.
 #[derive(Debug, Default)]
@@ -197,8 +197,8 @@ impl<'a> State<'a> {
 
     /// The experts of the layers of `rows`, by their place among them, that cards run from memory lent to them, and
     /// those that the moves to come of `executor` copy to the card that memory is lent to, as they may land in it.
-    fn lent(&self, rows: &[usize], executor: &Executor) -> HashSet<units::ExpertId> {
-        let mut lent = HashSet::new();
+    fn lent(&self, rows: &[usize], experts: Experts, executor: &Executor) -> ExpertSet {
+        let mut lent = ExpertSet::none(experts);
         for (layer, &row) in rows.iter().enumerate() {
             for id in (0..self.layer(row).routed.count()).map(ExpertId) {
                 if self.runs_lent((row, id)) {
@@ -209,7 +209,8 @@ impl<'a> State<'a> {
             }
         }
         if let Some(streaming) = &self.streaming {
-            lent.extend(executor.copies_to(pool_of(streaming.card)));
+            let coming = executor.copies_to(pool_of(streaming.card));
+            coming.for_each(|expert| lent.insert(expert));
         }
         lent
     }
@@ -639,7 +640,7 @@ impl<'a> Planned<'a> {
             sampling: state.sampled(),
             held: executor.ahead(),
             heats,
-            lent: state.lent(rows, executor),
+            lent: state.lent(rows, self.experts, executor),
             most: state.most_step,
         });
         Ok(rest)
