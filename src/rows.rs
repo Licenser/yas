@@ -33,6 +33,16 @@ pub(crate) fn spread(threads: usize) -> LaunchConfig {
     }
 }
 
+/// A block of [`THREADS`] threads for each of `blocks`.
+pub(crate) fn blocks(blocks: (usize, usize)) -> LaunchConfig {
+    let count = |n: usize| u32::try_from(n).expect("blocks fit in u32");
+    LaunchConfig {
+        grid_dim: (count(blocks.0), count(blocks.1), 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// What a router scores each expert by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Score {

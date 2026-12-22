@@ -44,6 +44,13 @@ pub(crate) trait Backend: Sync {
     /// The lightning indexer's kernels that any model runs.
     fn index(&self) -> Index;
 
+    /// The attention over grouped heads that any model runs.
+    fn attention(&self) -> Attention;
+
+    /// [`Attention::attend_groups`] for eight query heads to a key head, where a kernel of that
+    /// number outruns it.
+    fn attend_eight(&self) -> Option<Entry>;
+
     /// The delta net a token at a time.
     fn delta(&self) -> Delta;
 
@@ -61,10 +68,6 @@ pub(crate) trait Backend: Sync {
 
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
-
-    /// [`Qwen4::attend_groups`] for eight query heads to a key head, where a kernel of that number
-    /// outruns it.
-    fn attend_eight(&self) -> Option<Entry>;
 
     /// How `Qwen4` reads the streams of many tokens in f16, by how many a token has.
     fn many_reads(&self) -> &'static [ManyReads];
@@ -200,6 +203,18 @@ group! {
 }
 
 group! {
+    /// The kernels of `kernels/attention.cuh`.
+    Attention in attention {
+        prepare_heads,
+        prepare_heads_f32,
+        pool_blocks,
+        pick_mask,
+        attend_groups,
+        merge_groups,
+    }
+}
+
+group! {
     /// The kernels of `kernels/qwen4.cuh`.
     Qwen4 in qwen4 {
         hyper_low,
@@ -214,12 +229,6 @@ group! {
         hyper_write_out_q5_k,
         hyper_write_out_q6_k,
         hyper_write_out_q8_0,
-        prepare_heads,
-        prepare_heads_f32,
-        pool_blocks,
-        pick_mask,
-        attend_groups,
-        merge_groups,
         add_gated,
         ple_conv,
         ple_history,

@@ -1,12 +1,12 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats, levels, reads,
-    row_and_tiles,
+    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index,
+    IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats, levels,
+    reads, row_and_tiles,
 };
 use crate::kernels::Entry;
-use crate::kernels::ampere::{deepseek, delta, index, matrix, qwen4};
+use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles.
@@ -145,6 +145,14 @@ impl Backend for Ampere {
         Index::AMPERE
     }
 
+    fn attention(&self) -> Attention {
+        Attention::AMPERE
+    }
+
+    fn attend_eight(&self) -> Option<Entry> {
+        Some(attention::ATTEND_GROUPS_8)
+    }
+
     fn delta(&self) -> Delta {
         Delta::AMPERE
     }
@@ -190,10 +198,6 @@ impl Backend for Ampere {
             up_mix: qwen4::HYPER_UP_MIX_4,
             shared: DECODED_SHARED,
         }]
-    }
-
-    fn attend_eight(&self) -> Option<Entry> {
-        Some(qwen4::ATTEND_GROUPS_8)
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {

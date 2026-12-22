@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod aside;
+pub mod attention;
 mod backend;
 pub mod calls;
 pub mod chat;

@@ -1,9 +1,8 @@
-// Qwen4's kernels for Ampere: those of every architecture, and its attention on the tensor cores and reads of its own.
+// Qwen4's kernels for Ampere: those of every architecture, and reads of its own.
 
 #include "../ampere.cuh"
 #include "../qwen4.cuh"
 
-ATTEND_GROUPS(Ampere)
 HYPER_READ_MANY(Ampere, 4)
 
 // A single token's reads of Qwen4-35B-A3B's streams, which outrun separate launches on Ampere.

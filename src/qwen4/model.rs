@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare};
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
@@ -28,9 +29,7 @@ use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{
-    HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Projections, Route, RoutedRead, Write,
-};
+use crate::qwen4::kernels::{Kernels, MoeParts, Projections, Route, RoutedRead, Write};
 use crate::qwen4::memory::{self, KEPT};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
@@ -1770,7 +1769,7 @@ impl<'a> Model<'a> {
         // A few tokens attend one by one, each as a single token, which gives their rows its bits.
         let alone = (2..=FEW).contains(&tokens);
         // So do more whose picked blocks no mask tells apart.
-        let lists = alone || !Kernels::masks(self.config.indexer.ratio);
+        let lists = alone || !AttentionKernels::masks(self.config.indexer.ratio);
         let floats = x.floats().expect("the tokens in f32");
         let index = self.index(indexer, floats, index_keys, blocks, start, lists)?;
         let [full, new_keys, new_values] = products::of_each(gpu, [q, k, v], x)?;
@@ -1788,7 +1787,7 @@ impl<'a> Model<'a> {
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
         let k = &self.kernels;
-        k.prepare_heads(
+        k.attention.prepare_heads(
             &full,
             paired,
             prepare(Some(q_norm), a.rope_dim),
@@ -1799,7 +1798,7 @@ impl<'a> Model<'a> {
             tokens,
         )?;
         let packed = HeadsIn::packed(a.kv_heads, hd);
-        k.prepare_heads(
+        k.attention.prepare_heads(
             &new_keys,
             packed,
             prepare(Some(k_norm), a.rope_dim),
@@ -1809,7 +1808,7 @@ impl<'a> Model<'a> {
             start,
             tokens,
         )?;
-        k.prepare_heads(
+        k.attention.prepare_heads(
             &new_values,
             packed,
             prepare(None, 0),
@@ -1830,7 +1829,7 @@ impl<'a> Model<'a> {
         let picks = (index.as_ref()).map(|index| index.picks(self.config.indexer.ratio));
         let (queries, gates) = (queries.slice(..), full.slice(..));
         let kv = a.kv_heads;
-        k.attend(
+        k.attention.attend(
             &queries,
             keys,
             values,
@@ -1878,7 +1877,7 @@ impl<'a> Model<'a> {
             };
             let mine = queries.slice(t * width..(t + 1) * width);
             let gates = full.slice(2 * t * width..2 * (t + 1) * width);
-            let one = self.kernels.attend(
+            let one = self.kernels.attention.attend(
                 &mine,
                 keys,
                 values,
@@ -1945,11 +1944,13 @@ impl<'a> Model<'a> {
         let dim = i.head_dim;
         let mut joined = index_keys.joined(gpu, Position::after(start), tokens)?;
         let (to, at) = joined.pass();
-        k.prepare_heads(&raw, one, unturned, to, dim, at / dim, start, tokens)?;
+        k.attention
+            .prepare_heads(&raw, one, unturned, to, dim, at / dim, start, tokens)?;
         let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
         let pooled = prepare(Some(&indexer.k_norm), a.rope_dim);
         let raw = joined.rows(joined.whole());
-        k.pool_blocks(&raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
+        k.attention
+            .pool_blocks(&raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
         joined.keep(gpu)?;
         let budget = i.top_k / i.ratio;
         if seen <= budget {
@@ -1961,7 +1962,7 @@ impl<'a> Model<'a> {
         let mut queries = unsafe { gpu.unwritten::<f32>(tokens * width) }?;
         let heads = HeadsIn::packed(i.heads, i.head_dim);
         let turned = prepare(Some(&indexer.q_norm), a.rope_dim);
-        k.prepare_heads_f32(
+        k.attention.prepare_heads_f32(
             &projected,
             heads,
             turned,
@@ -2001,7 +2002,9 @@ impl<'a> Model<'a> {
             return Ok(Some(Index::Lists(picks)));
         }
         let rows = start + tokens;
-        let mask = k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
+        let mask = k
+            .attention
+            .pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
         Ok(Some(Index::Mask(mask)))
     }
 

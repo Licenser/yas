@@ -2,8 +2,8 @@
 //! on Ampere.
 
 use super::{
-    Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide, ManyReads,
-    Product, Qwen4, ReadShape, Reads, Rows,
+    Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide,
+    ManyReads, Product, Qwen4, ReadShape, Reads, Rows,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -29,6 +29,14 @@ impl Backend for Blackwell {
 
     fn index(&self) -> Index {
         Ampere.index()
+    }
+
+    fn attention(&self) -> Attention {
+        Ampere.attention()
+    }
+
+    fn attend_eight(&self) -> Option<Entry> {
+        Ampere.attend_eight()
     }
 
     fn delta(&self) -> Delta {
@@ -57,10 +65,6 @@ impl Backend for Blackwell {
 
     fn many_reads(&self) -> &'static [ManyReads] {
         Ampere.many_reads()
-    }
-
-    fn attend_eight(&self) -> Option<Entry> {
-        Ampere.attend_eight()
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {

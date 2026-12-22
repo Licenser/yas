@@ -3,8 +3,8 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels, reads,
+    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index,
+    IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels, reads,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -105,6 +105,14 @@ macro_rules! opencl_backend {
                 Index::$groups
             }
 
+            fn attention(&self) -> Attention {
+                Attention::$groups
+            }
+
+            fn attend_eight(&self) -> Option<Entry> {
+                None
+            }
+
             fn delta(&self) -> Delta {
                 Delta::$groups
             }
@@ -131,10 +139,6 @@ macro_rules! opencl_backend {
 
             fn many_reads(&self) -> &'static [ManyReads] {
                 &[]
-            }
-
-            fn attend_eight(&self) -> Option<Entry> {
-                None
             }
 
             fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
