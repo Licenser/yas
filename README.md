@@ -25,7 +25,7 @@ to be self tuning.
 The whole 'select the right drafter, memory share ...' and 200 CLI options really
 is tiring to me especially since you got to pick the numbers AFTER running benchmarks
 and then the results of the benchmarks don't match what your actual usecase looks
-like.
+like. This is how [GLADOS](#glados) was born.
 
 So yas does tune itself, it moves experts, it adjusts drafting, it can update it's
 initial placement. 
@@ -42,17 +42,41 @@ on my machine (obviously YMMV).
 | tok/s on an A40, drafts on | read 3-4K | read 12-16K | answer a question | answer with thinking |
 | -------------------------- | --------: | ----------: | ----------------: | -------------------: |
 | **DeepSeek** ¹             |           |             |                   |                      |
-| yas 0.1.0                  |     1,815 |       2,846 |                63 |                   60 |
-| Maya 1.2.16                |       693 |       1,512 |                43 |                   49 |
+| yas 0.2.0                  |     1,901 |       2,862 |                66 |                   63 |
+| Maya 1.2.16                |       693 |       1,512 |                46 |                   49 |
 | **Qwen4** ²                |           |             |                   |                      |
-| yas 0.1.0                  |     4,716 |       4,526 |               241 |                  211 |
-| Maya 1.2.16                |     3,597 |       3,877 |               223 |                  176 |
-| Strata 0.2.26              |     3,652 |       4,018 |               204 |                  206 |
+| yas 0.2.0                  |     5,320 |       5,326 |               243 |                  213 |
+| Maya 1.2.16                |     3,597 |       3,877 |               216 |                  175 |
+| Strata 0.2.26              |     3,652 |       4,018 |               214 |                  202 |
 
 ¹ `DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS`<br>
 ² `Qwen4-35B-A3B-UD-Q4_K_XL`
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
+
+## GLADOS
+
+Not to be confused with GLaDOS, another evil AI, GLADOS is the Global Link Adjustment for
+Density Optimisation System, the part of yas that is responsible for deciding where and when
+experts go.
+
+The brilliant observation behind [Strata](https://github.com/Niko1221/Strata) was that a MoE model does not use its
+experts uniformly, so by moving the important ones into the GPU's VRAM and keeping the less
+important ones in system RAM or even on an NVMe drive it is possible to run much larger models
+than the VRAM alone could hold. This is a case of: Use the existing resources to their
+best.
+
+GLADOS builds on this observation and adds its own: knowing the most used experts is only
+half of it. Which ones those are changes with every prompt, and moving them costs time too. So
+it keeps asking what is worth moving, and when the move gets in nobody's way.
+
+In performance engineering we chase 'the next bottleneck', in the case of an inference
+engine this goes back and forth between VRAM speed, PCIe bandwidth, CPU, memory bandwidth,
+GPU, NVMe reads.
+
+GLADOS builds a virtual model of the system and measures each part's practical limits
+and balances them against each other to reduce delays and slowdowns introduced by
+each individual one.
 
 ## Installation
 
