@@ -12,7 +12,7 @@ use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
-    Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, int8_row_bytes,
+    Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, int8_row_bytes,
 };
 use crate::products::{self, Written};
 use crate::rows::{Norm, RowKernels};
@@ -624,8 +624,8 @@ impl Attention<'_> {
             let [Written::Floats(heads)] = parts else {
                 panic!("a few tokens' heads in one part, in f32");
             };
-            let rounding = matrices[0].rounding();
-            let rounded = gpu.rounded(rounding, heads, width)?;
+            let roundings = Roundings::taken_by(matrices.iter().copied());
+            let rounded = roundings.each(|rounding| gpu.rounded(rounding, heads, width))?;
             let row = int8_row_bytes(width);
             let out = &mut grouped.slice_mut(..);
             gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;

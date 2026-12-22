@@ -1,6 +1,6 @@
 //! Makes GGUF files for the tests, and the tensors of small models.
 
-use super::{ModelFiles, NumberFormat, Value};
+use super::{ModelFiles, NumberFormat, Shape, Value};
 use crate::quant::fixture::drawn_to_size;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -129,13 +129,32 @@ pub fn gguf(metadata: &[(String, Value)], tensors: &[Spec]) -> Vec<u8> {
     out
 }
 
-/// The model of `metadata` and `tensors`, read from a file that no directory lists.
+/// Whether GGUF has an id for `kind`.
+fn in_gguf(kind: NumberFormat) -> bool {
+    super::gguf::IDS.iter().any(|(_, format)| *format == kind)
+}
+
+/// The model of `metadata` and `tensors`, read from a file that no directory lists, which holds the
+/// tensors of formats that GGUF lacks as bytes.
 pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> ModelFiles {
     let mut file = tempfile::tempfile().unwrap();
-    file.write_all(&gguf(metadata, tensors)).unwrap();
+    let written = tensors.iter().cloned().map(|tensor| {
+        if in_gguf(tensor.kind) {
+            return tensor;
+        }
+        let bytes = [tensor.data.len() as u64];
+        spec(&tensor.name, NumberFormat::I8, &bytes, tensor.data)
+    });
+    let written: Vec<Spec> = written.collect();
+    file.write_all(&gguf(metadata, &written)).unwrap();
     // The file stays open for the rest of the process, as a load opens it again by its path.
     let path = format!("/proc/self/fd/{}", file.into_raw_fd());
-    ModelFiles::open(Path::new(&path)).unwrap()
+    let mut model = ModelFiles::open(Path::new(&path)).unwrap();
+    for tensor in tensors.iter().filter(|tensor| !in_gguf(tensor.kind)) {
+        let placed = model.tensors.0.get_mut(&tensor.name).unwrap();
+        (placed.kind, placed.shape) = (tensor.kind, Shape::from(tensor.dims.clone()));
+    }
+    model
 }
 
 /// The settings and the tensors of `gguf`, to write into another file.

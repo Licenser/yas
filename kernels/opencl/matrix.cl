@@ -639,6 +639,9 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
         const int m = blockIdx_y, pick = m % count;                                                                \
         __global const uchar* token = x + (size_t)(pick / per_row) * x_stride;                                     \
         __global const Block_##name* w = (__global const Block_##name*)table[m / count * span + picks[pick]];      \
+        if (w == 0) {                                                                                              \
+            return;                                                                                                \
+        }                                                                                                          \
         int row;                                                                                                   \
         const float sum = single_product_##name(w, token, rows, cols, blockIdx_x, &row, staged);                   \
         if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                                 \
@@ -793,6 +796,9 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
         int same[FEW_TOKENS];                                                                                      \
         const int naming = same_picks(picks, count, pick, same);                                                   \
         __global const Block_##name* w = (__global const Block_##name*)table[m / count * span + picks[pick]];      \
+        if (w == 0) {                                                                                              \
+            return;                                                                                                \
+        }                                                                                                          \
         __global float* to = out + (size_t)(m - pick) * rows;                                                      \
         for (int first = 0; first < naming; first += PACKED_TOKENS) {                                              \
             const int left = naming - first;                                                                       \

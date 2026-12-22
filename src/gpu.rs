@@ -13,6 +13,7 @@ mod handles;
 #[cfg(feature = "arc")]
 pub mod opencl;
 mod pci;
+mod rounded;
 mod slots;
 mod spread;
 mod values;
@@ -25,6 +26,7 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Host, Waits};
+pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
 pub use values::{DeviceRepr, ValidAsZeroBits};
 
@@ -1063,28 +1065,42 @@ pub(crate) struct TokenPicks<'a> {
     pub(crate) per_row: usize,
 }
 
-/// Matrices of one type and shape that the GPU multiplies a single token with in int8, by their
-/// addresses on the GPU, for a kernel to pick among there.
+/// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
+/// GPU, for a kernel of each type to pick among there.
 pub(crate) struct MatrixTable {
-    /// The addresses, and the same where the kernels read them.
-    addresses: Vec<u64>,
-    on_gpu: Buffer<u64>,
-    kind: WeightType,
+    /// The types there are.
+    kinds: Vec<OfKind>,
     rows: i32,
     cols: i32,
-    /// Bytes of each matrix.
-    bytes: usize,
-    /// The memory each address points into, held as long as its matrix is in the table; none for a gap.
+    /// The memory each place points into, held as long as its matrix is in the table; none for a gap.
     held: Vec<Option<Arc<Slice<u8>>>>,
     gap: Option<Arc<Buffer<u8>>>,
     /// The places whose matrices were let go of, with no other there yet.
     open: BTreeSet<usize>,
 }
 
+/// The matrices of a [`MatrixTable`] that are of one type.
+struct OfKind {
+    kind: WeightType,
+    /// Bytes of each matrix.
+    bytes: usize,
+    /// The address of each place's matrix, 0 where it is of another type, and the same where the kernel
+    /// reads them.
+    addresses: Vec<u64>,
+    on_gpu: Buffer<u64>,
+}
+
+impl OfKind {
+    /// Bytes of all its matrices, a gap counted as one.
+    fn all_bytes(&self) -> usize {
+        self.bytes * self.addresses.iter().filter(|&&at| at != 0).count()
+    }
+}
+
 impl MatrixTable {
-    /// How tokens are rounded to int8 for its matrices.
-    pub(crate) fn rounding(&self) -> Rounding {
-        self.kind.rounding()
+    /// The roundings of tokens to int8 that its matrices take.
+    pub(crate) fn roundings(&self) -> Roundings {
+        Roundings::among(self.kinds.iter().map(|of| of.kind.rounding()))
     }
 
     /// Rows of each matrix.
@@ -1097,14 +1113,20 @@ impl MatrixTable {
         self.cols.unsigned_abs() as usize
     }
 
-    /// Bytes of each matrix.
-    pub(crate) fn matrix_bytes(&self) -> usize {
-        self.bytes
+    /// The zeros that stand for a matrix that is none: as many as one of the smallest type has bytes.
+    pub(crate) fn gap_bytes(&self) -> usize {
+        self.kinds.iter().map(|of| of.bytes).min().unwrap_or(0)
     }
 
-    /// Whether `matrix` is of the table's type and shape.
+    /// The bytes of the matrices of all places, a gap's zeros included.
+    pub(crate) fn all_bytes(&self) -> usize {
+        self.kinds.iter().map(OfKind::all_bytes).sum()
+    }
+
+    /// Whether `matrix` is of the table's shape and one of its types.
     pub(crate) fn takes(&self, matrix: &GpuMatrix) -> bool {
-        (matrix.kind, matrix.rows, matrix.cols) == (self.kind, self.rows, self.cols)
+        (matrix.rows, matrix.cols) == (self.rows, self.cols)
+            && self.kinds.iter().any(|of| of.kind == matrix.kind)
     }
 
     /// Lets go of the matrix at `place` and of its memory: no kernel picks from the table until
@@ -1116,7 +1138,7 @@ impl MatrixTable {
 
     /// How many places there are.
     pub(crate) fn len(&self) -> usize {
-        self.addresses.len()
+        self.held.len()
     }
 
     /// The places whose matrices were let go of.
@@ -1133,8 +1155,11 @@ impl MatrixTable {
 impl fmt::Debug for MatrixTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MatrixTable")
-            .field("kind", &self.kind)
-            .field("matrices", &self.addresses.len())
+            .field(
+                "kinds",
+                &self.kinds.iter().map(|of| of.kind).collect::<Vec<_>>(),
+            )
+            .field("matrices", &self.held.len())
             .finish_non_exhaustive()
     }
 }
@@ -1167,8 +1192,8 @@ unsafe impl DeviceRepr for OneRow {}
 /// The form of the tokens' rows that matrices multiplied together read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
-    /// Rounded to int8, for launches over all matrices of a type.
-    Int8(Rounding),
+    /// Rounded to int8 as each matrix takes them, for launches over all matrices of a type.
+    Int8(Roundings),
     /// Rounded to f16, for launches over all matrices of a type.
     Half,
     /// As they are, for each matrix to multiply alone.
@@ -1177,7 +1202,7 @@ pub(crate) enum Form {
 
 /// Tokens' rows in one of the [`Form`]s.
 pub(crate) enum TokenRows<'a> {
-    Int8(Int8Rows<'a>),
+    Int8(EachRounding<Int8Rows<'a>>),
     Half(Buffer<f16>),
     Floats(Buffer<f32>),
 }
@@ -1738,7 +1763,7 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        rounded: &Slice<u8>,
+        rounded: &EachRounding<impl Deref<Target = Slice<u8>>>,
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
@@ -1746,10 +1771,11 @@ impl Gpu {
             matrices.iter().all(|matrix| self.groups(matrix)),
             "matrices with grouped kernels"
         );
+        let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
         // A tile takes as long for one token as for a whole tile of them.
         let (matrices, spans) =
-            self.spread_few(Sums::Grouped, (matrices, spans), rounded, listed, out)?;
-        self.grouped_with(&matrices, &spans, rounded, listed, out, |kind| {
+            self.spread_few(Sums::Grouped, (matrices, spans), &rows, listed, out)?;
+        self.grouped_with(&matrices, &spans, &rows, listed, out, |kind| {
             let levels = self
                 .levels_of(kind)
                 .expect("an int8 kernel for each expert");
@@ -1788,7 +1814,7 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        rounded: &Slice<u8>,
+        rounded: &EachRounding<impl Deref<Target = Slice<u8>>>,
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
@@ -1796,6 +1822,7 @@ impl Gpu {
             (matrices.iter().zip(spans)).all(|(m, &(_, tokens))| self.takes_few(m, tokens)),
             "int8 matrices that read a few tokens each"
         );
+        let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
         let tokens = spans.iter().map(|&(_, tokens)| tokens).sum();
         if matrices
             .iter()
@@ -1803,10 +1830,10 @@ impl Gpu {
         {
             let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
             let out = &mut out.slice_mut(..);
-            return self.spread_products(Sums::Single, matrices, (spans, 1), row, rounded, out);
+            return self.spread_products(Sums::Single, matrices, (spans, 1), row, &rows, out);
         }
         let cols = matrices.first().map_or(0, |matrix| matrix.cols());
-        self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
+        self.grouped_with(matrices, spans, &rows, listed, out, |kind| {
             let kernel = &self.int8_for(kind, cols).expect("checked above").spans_few;
             GroupedKernels {
                 kernels: [kernel; 2],
@@ -1832,10 +1859,10 @@ impl Gpu {
     }
 
     /// Whether [`Gpu::single_int8_products`] takes `matrices`: of one shape, that the GPU multiplies
-    /// in int8 with rows of one rounding.
+    /// in int8.
     pub(crate) fn multiplies_singles(&self, matrices: &[&GpuMatrix]) -> bool {
         matrices.first().is_some_and(|first| {
-            let of = |m: &GpuMatrix| (m.rows, m.cols, m.rounding());
+            let of = |m: &GpuMatrix| (m.rows, m.cols);
             let alike = |m: &&GpuMatrix| of(m) == of(first);
             matrices.iter().all(|m| alike(m) && self.groups(m))
         })
@@ -1856,7 +1883,7 @@ impl Gpu {
     pub(crate) fn single_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &Slice<u8>,
+        rounded: &EachRounding<impl Deref<Target = Slice<u8>>>,
         stride: usize,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
@@ -1876,7 +1903,7 @@ impl Gpu {
     pub(crate) fn few_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &Slice<u8>,
+        rounded: &EachRounding<impl Deref<Target = Slice<u8>>>,
         stride: usize,
         tokens: usize,
         out: &mut ViewMut<f32>,
@@ -1887,10 +1914,14 @@ impl Gpu {
         );
         let (count, rows, cols) = (matrices.len(), matrices[0].rows(), matrices[0].cols());
         let row_bytes = int8_row_bytes(cols);
-        assert!(
-            rounded.len() >= (tokens * count - 1) * stride + row_bytes,
-            "an int8 row for each matrix and token"
-        );
+        let rows_for = |kind: WeightType| -> &Slice<u8> {
+            let rounded: &Slice<u8> = rounded.get(kind.rounding());
+            assert!(
+                rounded.len() >= (tokens * count - 1) * stride + row_bytes,
+                "an int8 row for each matrix and token"
+            );
+            rounded
+        };
         assert_eq!(
             out.len(),
             tokens * count * rows,
@@ -1899,11 +1930,11 @@ impl Gpu {
         if stride.is_multiple_of(row_bytes) && self.few_spread(matrices, tokens) {
             let spans: Vec<(usize, usize)> = (0..count).map(|m| (m, tokens)).collect();
             let (spans, row) = ((&spans[..], count), |product| product * stride / row_bytes);
-            return self.spread_products(Sums::Single, matrices, spans, row, rounded, out);
+            return self.spread_products(Sums::Single, matrices, spans, row, &rows_for, out);
         }
         let mut at = 0;
         for some in runs(matrices).flat_map(|run| run.chunks(MOST_MATRICES)) {
-            let rounded = rounded.slice(at * stride..);
+            let rounded = rows_for(some[0].kind).slice(at * stride..);
             let its = at * tokens * rows..(at + some.len()) * tokens * rows;
             self.alike_int8_products(some, &rounded, stride, tokens, &mut out.slice_mut(its))?;
             at += some.len();
@@ -2071,9 +2102,9 @@ impl Gpu {
         Ok(())
     }
 
-    /// The table of `matrices`, of one type and shape that the GPU multiplies a single token with in
-    /// int8, for [`Gpu::picked_int8_products`] to pick among on the GPU. `gap`, zeros at least as many
-    /// as a matrix's bytes, stands for each that is none: its products are zeros.
+    /// The table of `matrices`, of one shape that the GPU multiplies a single token with in int8, for
+    /// [`Gpu::picked_int8_products`] to pick among on the GPU. `gap`, zeros at least as many as a
+    /// matrix of the smallest type has bytes, stands for each that is none: its products are zeros.
     ///
     /// # Errors
     ///
@@ -2081,29 +2112,36 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When every one of `matrices` is none, they are not of one such type and shape, or `gap` is
+    /// When every one of `matrices` is none, they are not of such types and one shape, or `gap` is
     /// missing or short where one is none.
     pub(crate) fn matrix_table(
         &self,
         matrices: &[Option<&GpuMatrix>],
         gap: Option<&Arc<Buffer<u8>>>,
     ) -> Result<MatrixTable, GpuError> {
-        let there = || matrices.iter().copied().flatten();
-        let first = there().next().expect("a matrix for the table");
-        let alike =
-            |m: &GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
+        let there: Vec<&GpuMatrix> = matrices.iter().copied().flatten().collect();
+        let first = *there.first().expect("a matrix for the table");
         assert!(
-            self.int8_for(first.kind, first.cols()).is_some() && there().all(alike),
-            "int8 matrices of one type and shape"
+            self.multiplies_singles(&there),
+            "int8 matrices of one shape"
         );
+        let mut kinds: Vec<OfKind> = Vec::new();
+        for matrix in there {
+            if kinds.iter().all(|of| of.kind != matrix.kind) {
+                kinds.push(OfKind {
+                    kind: matrix.kind,
+                    bytes: matrix.at.len(),
+                    addresses: vec![0; matrices.len()],
+                    // SAFETY: the table is mended in every place before a kernel picks from it.
+                    on_gpu: unsafe { self.unwritten(matrices.len()) }?,
+                });
+            }
+        }
+        kinds.sort_by_key(|of| of.bytes);
         let mut table = MatrixTable {
-            addresses: vec![0; matrices.len()],
-            // SAFETY: the table is mended in every place before a kernel picks from it.
-            on_gpu: unsafe { self.unwritten(matrices.len()) }?,
-            kind: first.kind,
+            kinds,
             rows: first.rows,
             cols: first.cols,
-            bytes: first.at.len(),
             held: vec![None; matrices.len()],
             gap: None,
             open: (0..matrices.len()).collect(),
@@ -2131,28 +2169,35 @@ impl Gpu {
         for &place in &table.open {
             let matrix = matrix(place);
             table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
-            table.addresses[place] = if let Some(matrix) = matrix {
+            let (kind, address) = if let Some(matrix) = matrix {
                 assert!(
                     table.takes(matrix),
-                    "a matrix of the table's type and shape"
+                    "a matrix of the table's shape and types"
                 );
-                matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64
+                let base = matrix.memory.device_ptr(&self.stream).0;
+                (matrix.kind, base + matrix.at.start as u64)
             } else {
+                let smallest = &table.kinds[0];
                 let gap =
                     (table.gap).get_or_insert_with(|| Arc::clone(gap.expect("zeros for the gaps")));
-                assert!(gap.len() >= table.bytes, "zeros for a whole matrix");
-                gap.device_ptr(&self.stream).0
+                assert!(gap.len() >= smallest.bytes, "zeros for a whole matrix");
+                (smallest.kind, gap.device_ptr(&self.stream).0)
             };
+            for of in &mut table.kinds {
+                of.addresses[place] = if of.kind == kind { address } else { 0 };
+            }
         }
         // Small enough to pass the copies of experts that are queued.
-        self.upload_into(&table.addresses, &mut table.on_gpu.slice_mut(..))?;
+        for of in &mut table.kinds {
+            self.upload_into(&of.addresses, &mut of.on_gpu.slice_mut(..))?;
+        }
         table.open.clear();
         Ok(())
     }
 
     /// Multiplies the matrix of `table` that each of `picks` names with the pick's int8 row of
     /// `rounded`, `stride` bytes after the row before, into its rows of `out`, a pick's after
-    /// another's: one launch. The picks name matrices in each of `runs` equal runs of `table` in
+    /// another's: a launch for each type of them. The picks name matrices in each of `runs` equal runs of `table` in
     /// turn, a run's products after the run's before.
     ///
     /// # Errors
@@ -2168,22 +2213,23 @@ impl Gpu {
         &self,
         table: &MatrixTable,
         picks: TokenPicks,
-        (rounded, stride): (&Slice<u8>, usize),
+        (rounded, stride): (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
         runs: usize,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
+        let named = picks;
         let TokenPicks {
             ids,
             tokens,
             per_row,
-        } = picks;
+        } = named;
         let count = ids.len();
         assert!(
             (1..=FEW_TOKENS).contains(&tokens) && count.is_multiple_of(tokens),
             "as many picks for each of a few tokens"
         );
         assert!(table.is_whole(), "a matrix in every place");
-        let matrices = table.addresses.len();
+        let matrices = table.len();
         assert!(
             runs > 0 && matrices.is_multiple_of(runs),
             "{runs} equal runs of {matrices} matrices"
@@ -2192,64 +2238,67 @@ impl Gpu {
             table.rows.unsigned_abs(),
             table.cols.unsigned_abs() as usize,
         );
-        assert!(
-            count > 0
-                && per_row > 0
-                && rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
-            "an int8 row for each pick"
-        );
+        assert!(count > 0 && per_row > 0, "some picks");
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
-        if stride == int8_row_bytes(cols)
-            && let Some(spreading) = self.spreading_picked(table, count / per_row, count)
-        {
-            return self.spread_picked(&spreading, table, picks, rounded, runs, out);
-        }
-        let kernels = (self.int8_for(table.kind, cols)).expect("checked by the table");
         // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
         let packed = !(cols / 64).is_multiple_of(single_lanes(cols));
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
-        let (kernel, blocks) = if packed {
-            let kernel = &kernels.picked_packed;
-            (kernel, rows.div_ceil(kernel.threads / lanes))
-        } else {
-            let kernel = &kernels.picked;
-            (kernel, single_blocks(kernel, rows as usize, cols))
-        };
-        let config = LaunchConfig {
-            grid_dim: (
-                blocks,
-                u32::try_from(runs * count).expect("picks fit in u32"),
-                1,
-            ),
-            block_dim: (kernel.threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
-        let [per_row, count_arg, span] =
+        let picks = u32::try_from(runs * count).expect("picks fit in u32");
+        let row_bytes = i32::try_from(stride).expect("a row's bytes fit in i32");
+        let [per_row_arg, count_arg, span] =
             [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
-        let mut launch = self.launcher(&kernel.function);
-        launch
-            .arg(&*table.on_gpu)
-            .arg(ids)
-            .arg(rounded)
-            .arg(out)
-            .arg(&table.rows)
-            .arg(&table.cols)
-            .arg(&stride)
-            .arg(&per_row)
-            .arg(&count_arg)
-            .arg(&span);
-        let lanes = lanes.cast_signed();
-        if packed {
-            launch.arg(&lanes);
+        for of in &table.kinds {
+            let rounded: &Slice<u8> = rounded.get(of.kind.rounding());
+            assert!(
+                rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
+                "an int8 row for each pick"
+            );
+            if stride == int8_row_bytes(cols)
+                && let Some(spreading) = self.spreading_picked(table, of, count / per_row, count)
+            {
+                self.spread_picked(&spreading, (table, of), named, rounded, runs, out)?;
+                continue;
+            }
+            let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
+            let (kernel, blocks) = if packed {
+                let kernel = &kernels.picked_packed;
+                (kernel, rows.div_ceil(kernel.threads / lanes))
+            } else {
+                let kernel = &kernels.picked;
+                (kernel, single_blocks(kernel, rows as usize, cols))
+            };
+            let config = LaunchConfig {
+                grid_dim: (blocks, picks, 1),
+                block_dim: (kernel.threads, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = self.launcher(&kernel.function);
+            launch
+                .arg(&*of.on_gpu)
+                .arg(ids)
+                .arg(rounded)
+                .arg(&mut *out)
+                .arg(&table.rows)
+                .arg(&table.cols)
+                .arg(&row_bytes)
+                .arg(&per_row_arg)
+                .arg(&count_arg)
+                .arg(&span);
+            let lanes = lanes.cast_signed();
+            if packed {
+                launch.arg(&lanes);
+            }
+            let bytes = runs * count * of.all_bytes() / matrices;
+            self.timed(kernel.name, bytes, || {
+                // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
+                // rows of `cols` values of the kernel's type, or none where that is of another, and the
+                // int8 rows of `rounded` of the picks it takes, and writes the `rows` floats of `out` of
+                // each of them, which no other block of any launch takes.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
         }
-        self.timed(kernel.name, runs * count * table.bytes, || {
-            // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
-            // rows of `cols` values of their type, and the int8 rows of `rounded` of the picks it
-            // takes, and writes the `rows` floats of `out` of each of them, which no other takes.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })
+        Ok(())
     }
 
     /// Whether [`Gpu::grouped_half_products`] takes matrices of `kind`, and then outruns
@@ -2260,13 +2309,12 @@ impl Gpu {
     }
 
     /// The form of the tokens that `matrices` multiply together in: f16 where that outruns int8
-    /// for all of them, int8 where all have grouped kernels for rows of one rounding, else floats,
-    /// which every matrix takes.
+    /// for all of them, int8 where all have grouped kernels, else floats, which every matrix takes.
     pub(crate) fn form(&self, matrices: &[&GpuMatrix]) -> Form {
         if matrices.iter().all(|matrix| self.halves(matrix.kind)) {
             Form::Half
         } else if matrices.iter().all(|matrix| self.groups(matrix)) {
-            one_rounding(matrices).map_or(Form::Floats, Form::Int8)
+            Form::Int8(Roundings::taken_by(matrices.iter().copied()))
         } else {
             Form::Floats
         }
@@ -2287,12 +2335,12 @@ impl Gpu {
     ) -> Result<TokenRows<'static>, GpuError> {
         Ok(match form {
             Form::Half => TokenRows::Half(self.halved(x, capacity * cols)?),
-            Form::Int8(rounding) => {
+            Form::Int8(roundings) => TokenRows::Int8(roundings.each(|rounding| {
                 // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
                 let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
                 self.round_to_int8(rounding, x, cols, &mut rows.slice_mut(..))?;
-                TokenRows::Int8(Int8Rows::Own(rows))
-            }
+                Ok::<_, GpuError>(Int8Rows::Own(rows))
+            })?),
             Form::Floats => {
                 // SAFETY: the copy writes the rows of `x`'s tokens; only those are read.
                 let mut rows = unsafe { self.unwritten::<f32>(capacity * cols) }?;
@@ -2579,8 +2627,9 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let (matrices, spans) = self.spread_few(Sums::Halves, (matrices, spans), x, listed, out)?;
-        self.grouped_with(&matrices, &spans, x, listed, out, |kind| {
+        let (matrices, spans) =
+            self.spread_few(Sums::Halves, (matrices, spans), &|_| x, listed, out)?;
+        self.grouped_with(&matrices, &spans, &|_| x, listed, out, |kind| {
             let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
             let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {
                 panic!("an f16 kernel for each expert");
@@ -2589,13 +2638,13 @@ impl Gpu {
         })
     }
 
-    /// Launches `kernels(kind)` for each type of `matrices` over their spans of the tokens' rows in
-    /// `x`.
-    fn grouped_with<'a, T: DeviceRepr>(
+    /// Launches `kernels(kind)` for each type of `matrices` over their spans of the tokens' rows that
+    /// `x` gives for the type.
+    fn grouped_with<'a, 'x, T: DeviceRepr + 'x>(
         &'a self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        x: &Slice<T>,
+        x: &impl Fn(WeightType) -> &'x Slice<T>,
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
         kernels: impl Fn(WeightType) -> GroupedKernels<'a>,
@@ -2665,7 +2714,7 @@ impl Gpu {
                     shared_mem_bytes,
                 };
                 let mut launch = self.launcher(function);
-                launch.arg(&pointers).arg(&tiles).arg(x);
+                launch.arg(&pointers).arg(&tiles).arg(x(kind));
                 match &listed {
                     Some(listed) => launch.arg(&**listed),
                     None => launch.arg(&unlisted),
@@ -4116,12 +4165,6 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
-/// The rounding that tokens take for each of `matrices`, where it is one.
-pub(crate) fn one_rounding(matrices: &[&GpuMatrix]) -> Option<Rounding> {
-    let first = matrices.first()?.rounding();
-    (matrices.iter().all(|m| m.rounding() == first)).then_some(first)
-}
-
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
 /// on the shape alone, so a token's products are the same in any batch.
 fn column_parts(rows: u32, cols: u32) -> u32 {
@@ -4446,7 +4489,7 @@ impl GpuMatrix {
     ) -> Result<(), GpuError> {
         if spreads {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
-            return gpu.spread_products(Sums::Single, &[self], spans, |t| t, rounded, out);
+            return gpu.spread_products(Sums::Single, &[self], spans, |t| t, &|_| rounded, out);
         }
         let (kernel, blocks) = if tokens == 1 {
             let kernel = &kernels.single;

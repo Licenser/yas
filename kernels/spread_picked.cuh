@@ -155,7 +155,7 @@ __device__ __forceinline__ void picked_rows(const uint8_t* w, uint32_t row, cons
 
 // The picked kernel's products for `runs` runs of `span` matrices of `table`, whose `count` picks read `per_row` after
 // another the same of the int8 rows `x`: each warp of the blocks takes the same share of the rows of all matrices that
-// the picks name, each matrix once for all picks that name it.
+// the picks name, each matrix once for all picks that name it, and leaves those whose address in `table` is 0.
 template <typename Decoder>
 __device__ __forceinline__ void spread_picked(const uint8_t* const* table, const uint32_t* picks, const uint8_t* x,
                                               float* out, int rows, int cols, int per_row, int count, int span,
@@ -177,6 +177,9 @@ __device__ __forceinline__ void spread_picked(const uint8_t* const* table, const
          i += gridDim.x * (SPREAD_THREADS / 32)) {
         const uint32_t m = i / each, r = m / distinct, pick = run.distinct[m - r * distinct];
         const uint8_t* w = table[r * span + run.named[pick]];
+        if (w == nullptr) {
+            continue;
+        }
         __builtin_assume(__isGlobal(w));
         float* to = out + static_cast<size_t>(r) * count * rows;
         uint4 alike = run.alike[pick];

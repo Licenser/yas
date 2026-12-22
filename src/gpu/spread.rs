@@ -4,7 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, MatrixTable, TokenPicks, int8_row_bytes, packed_lanes};
+use super::{
+    Gpu, GpuError, GpuMatrix, MatrixTable, OfKind, TokenPicks, int8_row_bytes, packed_lanes,
+};
 use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
@@ -303,18 +305,18 @@ impl Gpu {
             .is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
-    /// Multiplies those of `matrices`, all of one shape, whose spans of the rows of `x`, or of the
-    /// rows of it that `listed` names, a launch for `sums` takes whole, into the same rows of `out`,
+    /// Multiplies those of `matrices`, all of one shape, whose spans of the rows that `x` gives for
+    /// their type, or of those of them that `listed` names, a launch for `sums` takes whole, into the same rows of `out`,
     /// and gives the other matrices with their spans.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub(super) fn spread_few<'m, T: DeviceRepr>(
+    pub(super) fn spread_few<'m, 'x, T: DeviceRepr + 'x>(
         &self,
         sums: Sums,
         (matrices, spans): (&[&'m GpuMatrix], &[(usize, usize)]),
-        x: &Slice<T>,
+        x: &impl Fn(WeightType) -> &'x Slice<T>,
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<Spans<'m>, GpuError> {
@@ -331,8 +333,8 @@ impl Gpu {
     }
 
     /// Multiplies each of `matrices`, all of one shape, with its span of tokens: token `i` of a span
-    /// `(first, tokens)` into row `first + i * step` of products in `out`, reading the row of `x`,
-    /// of the form `sums` takes, that `row` gives for that row of products.
+    /// `(first, tokens)` into row `first + i * step` of products in `out`, reading the row of what
+    /// `x` gives for its type, of the form `sums` takes, that `row` gives for that row of products.
     ///
     /// # Errors
     ///
@@ -341,24 +343,25 @@ impl Gpu {
     /// # Panics
     ///
     /// When [`Gpu::spreads`] refuses a matrix, or the slices do not hold the tokens' rows.
-    pub(super) fn spread_products<T: DeviceRepr>(
+    pub(super) fn spread_products<'x, T: DeviceRepr + 'x>(
         &self,
         sums: Sums,
         matrices: &[&GpuMatrix],
         (spans, step): (&[(usize, usize)], usize),
         row: impl Fn(usize) -> usize,
-        x: &Slice<T>,
+        x: &impl Fn(WeightType) -> &'x Slice<T>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let Some(&like) = matrices.first() else {
             return Ok(());
         };
         let (rows, cols) = (like.rows(), like.cols());
-        let held = x.len() * size_of::<T>() / sums.row_bytes(cols);
         for &kind in WeightType::ALL {
             if !matrices.iter().any(|matrix| matrix.kind == kind) {
                 continue;
             }
+            let x = x(kind);
+            let held = x.len() * size_of::<T>() / sums.row_bytes(cols);
             let spreading =
                 (self.spreading(sums, kind, (rows, cols))).expect("a shape that spreads");
             let mut read = Vec::new();
@@ -403,15 +406,16 @@ impl Gpu {
         Ok(())
     }
 
-    /// What spreads the matrices of `table` that `count` picks name, whose tokens are `staged` int8
-    /// rows; none where the GPU has no kernel for their type and shape.
+    /// What spreads the matrices `of` a type of `table` that `count` picks name, whose tokens are `staged`
+    /// int8 rows; none where the GPU has no kernel for the type and shape.
     pub(super) fn spreading_picked(
         &self,
         table: &MatrixTable,
+        of: &OfKind,
         staged: usize,
         count: usize,
     ) -> Option<SpreadingPicked<'_>> {
-        let Few::Rows { picked, tables, .. } = &self.levels_of(table.kind)?.few else {
+        let Few::Rows { picked, tables, .. } = &self.levels_of(of.kind)?.few else {
             return None;
         };
         let cols = table.cols();
@@ -426,7 +430,7 @@ impl Gpu {
             })
     }
 
-    /// Multiplies the matrices of `table` that `picks` name as [`Gpu::picked_int8_products`] does, the
+    /// Multiplies the matrices `of` a type of `table` that `picks` name as [`Gpu::picked_int8_products`] does, the
     /// rows of `rounded` one after another.
     ///
     /// # Errors
@@ -435,7 +439,7 @@ impl Gpu {
     pub(super) fn spread_picked(
         &self,
         &SpreadingPicked { kernel, shared }: &SpreadingPicked,
-        table: &MatrixTable,
+        (table, of): (&MatrixTable, &OfKind),
         picks: TokenPicks,
         rounded: &Slice<u8>,
         runs: usize,
@@ -447,12 +451,11 @@ impl Gpu {
             shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
         };
         let count = picks.ids.len();
-        let [per_row, count_arg, span, runs_arg] =
-            [picks.per_row, count, table.addresses.len() / runs, runs]
-                .map(|n| i32::try_from(n).expect("fits in i32"));
+        let [per_row, count_arg, span, runs_arg] = [picks.per_row, count, table.len() / runs, runs]
+            .map(|n| i32::try_from(n).expect("fits in i32"));
         let mut launch = self.launcher(&kernel.function);
         launch
-            .arg(&*table.on_gpu)
+            .arg(&*of.on_gpu)
             .arg(picks.ids)
             .arg(rounded)
             .arg(out)
@@ -462,7 +465,8 @@ impl Gpu {
             .arg(&count_arg)
             .arg(&span)
             .arg(&runs_arg);
-        self.timed(kernel.name, runs * count * table.bytes, || {
+        let bytes = runs * count * of.all_bytes() / table.len();
+        self.timed(kernel.name, bytes, || {
             // SAFETY: the blocks read the matrices the picks name in each run, held by the table, and
             // the picks' rows of `rounded`, and write each pick's `rows` floats of `out` once.
             unsafe { launch.launch(config) }?;

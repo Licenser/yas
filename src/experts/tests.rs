@@ -391,23 +391,34 @@ fn off_by(got: &[f32], want: &[f32]) -> f64 {
     norm(&mut got.iter().zip(want).map(|(g, w)| g - w)) / norm(&mut want.iter().copied())
 }
 
+/// Types whose matrices round tokens to int8 plain and rotated, mixed among experts and within one.
+fn of_both_roundings(expert: usize) -> [NumberFormat; 3] {
+    let (one, two, three) = (
+        NumberFormat::IQ1_M,
+        NumberFormat::S2_E8P,
+        NumberFormat::S3_K,
+    );
+    [[one; 3], [two, two, three], [NumberFormat::MXFP4, two, one]][expert % 3]
+}
+
 /// On each architecture, experts of any types and of a width that the int8 kernels leave columns of
-/// give the host's outputs for a token, a few and a chunk, wherever they lie, within the rounding of
-/// their activations to int8.
+/// give the outputs of their decoded matrices on the host for a token, a few and a chunk, wherever they
+/// lie, within the rounding of their activations to int8.
 #[test]
 fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(13);
     let types = |e: usize| [[NumberFormat::Q8_0, NumberFormat::F32, NumberFormat::BF16][e % 3]; 3];
-    let files = [
-        drawn(14, 160, |_| [NumberFormat::Q8_0; 3]),
-        drawn(14, 128, types),
-    ];
-    for (dim, file, activation) in [
-        (160, files[0], GATED),
-        (128, files[1], GATED),
-        (128, files[1], SQUARED),
+    let kinds: [fn(usize) -> [NumberFormat; 3]; 3] =
+        [|_| [NumberFormat::Q8_0; 3], types, of_both_roundings];
+    for (dim, kinds, activation) in [
+        (160, kinds[0], GATED),
+        (128, kinds[1], GATED),
+        (128, kinds[1], SQUARED),
+        (256, kinds[2], GATED),
+        (256, kinds[2], SQUARED),
     ] {
-        let host = activated_on(file, activation, [], |_| MEMORY);
+        let (file, exact) = (drawn(14, dim, kinds), drawn_as(14, dim, kinds, decoded));
+        let host = activated_on(exact, activation, [], |_| MEMORY);
         let each = [1, 3, 40].map(|tokens| evenly(tokens * dim, &mut rng));
         let each = each.map(|x| (host.run(&x), x));
         for cards in cards() {
@@ -499,6 +510,8 @@ fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
             (drawn(17, 256, steps), GATED),
             (drawn(17, 256, each), GATED),
             (drawn(17, 256, each), SQUARED),
+            (drawn(17, 256, of_both_roundings), GATED),
+            (drawn(17, 256, of_both_roundings), SQUARED),
         ];
         let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
@@ -530,6 +543,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
             (NumberFormat::Q8_0, GATED),
             (NumberFormat::IQ1_M, GATED),
             (NumberFormat::IQ1_M, SQUARED),
+            (NumberFormat::S3_K, GATED),
         ] {
             let file = drawn(22, 256, |_| [kind; 3]);
             let Copied { moe, copies } = Copied::activated(gpu, file, activation, |_| true);
@@ -891,7 +905,7 @@ proptest! {
 #[test]
 fn a_steered_layer_runs_the_picks_steered_to_its_card() {
     let mut rng = StdRng::seed_from_u64(31);
-    let (dim, file) = (256, drawn(32, 256, |_| [NumberFormat::IQ1_M; 3]));
+    let (dim, file) = (256, drawn(32, 256, of_both_roundings));
     let x = evenly((STEP_TOKENS + 1) * dim, &mut rng);
     let bonus = ExpertBonus::try_from(1.0).unwrap();
     let host = drawn_on(file, [], |_| MEMORY).moe;
@@ -990,9 +1004,9 @@ proptest! {
 }
 
 thread_local! {
-    /// A layer of `IQ1_M` experts, all on a GPU of each architecture.
+    /// A layer of experts [`of_both_roundings`], all on a GPU of each architecture.
     static ON_GPU: Each<Copied> =
-        Each::new(|gpu| Copied::new(gpu, drawn(20, 256, |_| [NumberFormat::IQ1_M; 3]), |_| true));
+        Each::new(|gpu| Copied::new(gpu, drawn(20, 256, of_both_roundings), |_| true));
 
     /// A layer of experts in memory of the types the host multiplies, gate and up of one type or
     /// of two, their activations clamped.
