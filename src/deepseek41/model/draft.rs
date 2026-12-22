@@ -606,7 +606,7 @@ impl<'a> Drafter<'a> {
         sequence: &Sequence,
         anchor: TokenId,
         memory: &mut DraftMemory,
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Option<Draft> {
         let last = Position(sequence.next().0.checked_sub(1)?);
         if self.settings.kind == Kind::DSpark {
@@ -698,7 +698,7 @@ impl<'a> Drafter<'a> {
         anchor: TokenId,
         last: Position,
         memory: &DraftMemory,
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Draft {
         let Around::DSpark(weights) = &self.around else {
             panic!("a DSpark drafter");
@@ -735,7 +735,7 @@ impl<'a> Drafter<'a> {
         anchor: TokenId,
         last: Position,
         windows: &Memory,
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Result<Draft, GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let mut held = (self.places).pass(Some(gpu), self.rows(), self.settings.block, None)?;
@@ -814,7 +814,7 @@ impl<'a> Drafter<'a> {
         sequence: &Sequence,
         anchor: TokenId,
         handed: &Handed,
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Draft {
         let Around::DFly2(weights) = &self.around else {
             panic!("a DFly2 drafter");
@@ -893,7 +893,7 @@ impl<'a> Drafter<'a> {
 }
 
 /// Whether a step of `plan` reads the last of the drafts of these scores.
-fn reads_last(plan: payoff::Plan, confidence: &[f32]) -> bool {
+fn reads_last(plan: &payoff::Plan, confidence: &[f32]) -> bool {
     plan.reads(&decode::chances(confidence)) == confidence.len()
 }
 
@@ -905,7 +905,7 @@ fn markov(
     anchor: TokenId,
     x: &[f32],
     mut logits: Vec<f32>,
-    plan: payoff::Plan,
+    plan: &payoff::Plan,
 ) -> Draft {
     let DraftWeights {
         markov_embed,
@@ -950,7 +950,7 @@ fn markov_on_gpu(
     anchor: TokenId,
     x: &[f32],
     mut logits: Buffer<f32>,
-    plan: payoff::Plan,
+    plan: &payoff::Plan,
 ) -> Result<Draft, GpuError> {
     let DraftWeights {
         markov_embed,

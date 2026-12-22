@@ -7,11 +7,11 @@ pub(super) mod shown;
 #[cfg(test)]
 mod tests;
 
+use super::State;
 use super::basis::{Basis, BasisError, Sizes};
 use super::disk::{Disk, Took};
 use super::moves::Returning;
 use super::pool::Pool;
-use super::{Layer, State};
 use crate::experts::card::{Backed, Copied, Place};
 use crate::experts::costs::After;
 use crate::experts::costs::told::sized;
@@ -24,6 +24,7 @@ use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
 use shown::{Log, Planning};
+use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
@@ -255,7 +256,7 @@ impl<'a> State<'a> {
                 self.planned = Some(Box::new(planned));
             }
             Err(err) => {
-                tracing::warn!("answers without drafts move no experts between places: {err}");
+                tracing::warn!("answers move no experts between places: {err}");
                 self.unplanned = true;
                 self.vacate()?;
             }
@@ -279,40 +280,58 @@ impl<'a> State<'a> {
     }
 
     /// Hands the executor its own places in memory for the experts that a step picks from disk alone, as many
-    /// as a step picks of any layer of `rows`: those of the coldest experts in memory, then free ones.
-    fn pool_up(&mut self, rows: &[usize]) -> Result<(), Unplanned> {
-        let layers = || rows.iter().map(|&row| self.layer(row));
-        let picks = layers().map(|layer| layer.used).max().unwrap_or(0);
-        let experts = layers()
-            .map(|layer| layer.routed.count())
-            .max()
-            .unwrap_or(0);
-        let count = (picks * self.most_step.0 as usize).min(experts);
-        let largest = |layer: &Layer| {
-            let ids = (0..layer.routed.count()).map(ExpertId);
-            ids.map(|id| layer.needs(id)).max()
-        };
-        let most = layers().filter_map(largest).max();
-        let (Some(&row), Some(most)) = (rows.first(), most) else {
-            return Err(Unplanned::Pool);
-        };
-        let routed = Arc::clone(&self.layer(row).routed);
+    /// as a step picks of any layer of `rows`: those of the coldest experts in memory, then free ones. They hold
+    /// the largest experts that memory has enough places for, whose size it gives; larger ones have to lie
+    /// elsewhere.
+    fn pool_up(&mut self, rows: &[usize]) -> Result<Bytes, Unplanned> {
         if self.disk.is_none() {
             self.disk = Some(self.files()?);
         }
-        let mut held = self.coldest_in_memory(rows, most);
-        held.truncate(count);
-        let disk = self.disk.as_mut().expect("the experts' files");
-        let mut free = mem::take(&mut disk.free);
-        free.append(&mut self.vacant.homes);
-        let fits = |home: &mut Home| routed.at(home).size() >= most;
-        let empty: Vec<Home> = (free.extract_if(.., fits))
-            .take(count - held.len())
-            .collect();
-        self.vacant.homes = free;
-        let enough = held.len() + empty.len() == count;
-        disk.pool = Some(Pool::new(held, empty));
-        if enough { Ok(()) } else { Err(Unplanned::Pool) }
+        let routed = Arc::clone(&self.layer(*rows.first().ok_or(Unplanned::Pool)?).routed);
+        let size = |&row: &usize| {
+            let ids = (0..self.layer(row).routed.count()).map(ExpertId);
+            ids.map(|id| self.needs((row, id))).max()
+        };
+        let mut sizes: Vec<Bytes> = rows.iter().filter_map(size).collect();
+        sizes.sort_unstable_by_key(|&bytes| Reverse(bytes));
+        sizes.dedup();
+        for most in sizes {
+            let (fit, larger): (Vec<usize>, Vec<usize>) =
+                (rows.iter()).partition(|row| size(row).is_none_or(|bytes| bytes <= most));
+            if larger.iter().any(|&row| self.any_on_disk_alone(row)) {
+                break;
+            }
+            let layers = || fit.iter().map(|&row| self.layer(row));
+            let picks = layers().map(|layer| layer.used).max().unwrap_or(0);
+            let experts = layers().map(|layer| layer.routed.count()).max();
+            let count = (picks * self.most_step.0 as usize).min(experts.unwrap_or(0));
+            let mut held = self.coldest_in_memory(&fit, most);
+            held.truncate(count);
+            let fits = |home: &Home| routed.at(home).size() >= most;
+            let disk = self.disk.as_ref().expect("the experts' files");
+            let free = disk.free.iter().chain(&self.vacant.homes);
+            if held.len() + free.filter(|home| fits(home)).count() < count {
+                continue;
+            }
+            let disk = self.disk.as_mut().expect("the experts' files");
+            let mut free = mem::take(&mut disk.free);
+            free.append(&mut self.vacant.homes);
+            let empty = free.extract_if(.., |home| fits(home));
+            let empty = empty.take(count - held.len()).collect();
+            self.vacant.homes = free;
+            disk.pool = Some(Pool::new(held, empty));
+            return Ok(most);
+        }
+        Err(Unplanned::Pool)
+    }
+
+    /// Whether only the disk holds any expert of the layer of row `row`.
+    fn any_on_disk_alone(&self, row: usize) -> bool {
+        let layer = self.layer(row);
+        (0..layer.routed.count()).map(ExpertId).any(|id| {
+            let on_card = self.cards.iter().any(|card| card.holds((row, id)));
+            layer.backed[id.0] != Backed::Yes && !on_card
+        })
     }
 
     /// The experts of the layers of `rows` in places of memory of `most` bytes or more: those that memory alone
@@ -362,7 +381,7 @@ impl<'a> State<'a> {
 
     /// The plan that moves nothing yet, for steps through `range`, whose layers of `rows` have experts.
     fn planned(&mut self, range: Range<usize>, rows: Vec<usize>) -> Result<Planned<'a>, Unplanned> {
-        self.pool_up(&rows)?;
+        let reads = self.pool_up(&rows)?;
         let Basis {
             setup, held, sizes, ..
         } = self.basis(range.clone())?;
@@ -386,7 +405,7 @@ impl<'a> State<'a> {
             marked: (0, Vec::new()),
             coming: Vec::new(),
             landed: Vec::new(),
-            planner: Beside::start(model, twice)?,
+            planner: Beside::start(model, twice, sized(reads))?,
             by: HeatsOf::Steps,
             log: Log::default(),
             changed: true,
@@ -578,6 +597,10 @@ impl<'a> Planned<'a> {
     /// where those leave the experts; gives whether it found none to make.
     fn replan(&mut self, state: &mut State<'a>) -> Result<bool, GpuError> {
         let mut rest = false;
+        let heard = self.planner.hear();
+        if self.by == HeatsOf::Steps && heard.is_some() {
+            state.foreseen = heard;
+        }
         if self.ledger.executor().settled() {
             let planning = self.planner.planning();
             match self.planner.answer() {
@@ -611,6 +634,7 @@ impl<'a> Planned<'a> {
             held: executor.ahead(),
             heats,
             lent: state.lent(rows, executor),
+            most: state.most_step,
         });
         Ok(rest)
     }

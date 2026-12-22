@@ -146,7 +146,7 @@ fn experts_that_a_plan_moves_leave_shared_memory_whole_for_later_runs() {
             });
             assert!(timed, "steps time every part");
             places.time_links().unwrap();
-            places.answers_singly(true);
+            places.answers();
             for _ in 0..40 {
                 step(&places, &layers, &tokens(1, &mut rng));
                 assert!(places.state().planned.is_some(), "a step by a plan");

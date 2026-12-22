@@ -1084,7 +1084,7 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         token: TokenId,
         most: usize,
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
         let mut drafts = Vec::with_capacity(most);
         let Some(next) = self.next.as_ref().filter(|_| most > 0) else {

@@ -206,7 +206,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             });
             assert!(timed, "steps time every part");
             places.time_links().unwrap();
-            places.answers_singly(true);
+            places.answers();
             let mut sequences = [&part, &whole].map(Model::sequence);
             let (mut off, mut planned) = (Vec::new(), 0);
             for token in tokens.chunks(1) {
@@ -566,10 +566,10 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
             }
             let what = format!("at {at}: {kept} of {reads}");
             let (drafts, _) = model
-                .draft(&mut drafting, tokens[at], reads, WHOLE)
+                .draft(&mut drafting, tokens[at], reads, &WHOLE)
                 .unwrap();
             let (same, _) = model
-                .draft(&mut kept_only, tokens[at], reads, WHOLE)
+                .draft(&mut kept_only, tokens[at], reads, &WHOLE)
                 .unwrap();
             assert_eq!(drafts.len(), reads, "{what}");
             assert_eq!(drafted(&drafts), drafted(&same), "{what}");
@@ -627,7 +627,7 @@ fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
     on_one(|model| {
         let tokens = text(TOKENS);
         let drafts = |sequence: &mut Sequence, token| {
-            let (drafts, _) = model.draft(sequence, token, FEW - 1, WHOLE).unwrap();
+            let (drafts, _) = model.draft(sequence, token, FEW - 1, &WHOLE).unwrap();
             drafted(&drafts)
         };
         let (mut back, mut straight) = (model.sequence(), model.sequence());
@@ -651,7 +651,7 @@ fn a_sequence_is_cut_inside_its_last_pass_alone() {
         let tokens = text(9);
         let mut sequence = model.sequence();
         read(model, &mut sequence, &tokens[..4], &[4]);
-        model.draft(&mut sequence, tokens[4], 1, WHOLE).unwrap();
+        model.draft(&mut sequence, tokens[4], 1, &WHOLE).unwrap();
         read(model, &mut sequence, &tokens[4..], &[5]);
         // Where to cut, whether it could, and where the sequence then is.
         for (to, could, at) in [
@@ -711,7 +711,7 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             let at = sequence.next().0 as usize;
             let logits = read(model, sequence, &tokens[at..at + 20], &[12, 1, 3, 4]);
             let (drafts, _) = model
-                .draft(sequence, tokens[at + 20], FEW - 1, WHOLE)
+                .draft(sequence, tokens[at + 20], FEW - 1, &WHOLE)
                 .unwrap();
             (bits(&logits), drafted(&drafts))
         };
@@ -771,7 +771,7 @@ fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
             let mut sequence = model.sequence();
             read(model, &mut sequence, &tokens, chunks);
             let (drafts, _) = model
-                .draft(&mut sequence, tokens[3], FEW - 1, WHOLE)
+                .draft(&mut sequence, tokens[3], FEW - 1, &WHOLE)
                 .unwrap();
             drafted(&drafts)
         };

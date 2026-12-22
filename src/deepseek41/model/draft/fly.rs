@@ -111,7 +111,7 @@ impl Correction<'_> {
         rows: &[f32],
         context: &[&[f32]],
         (anchor, start): (TokenId, Position),
-        plan: payoff::Plan,
+        plan: &payoff::Plan,
     ) -> Draft {
         let sizes = &config.attention;
         #[expect(clippy::cast_precision_loss, reason = "head widths are small")]

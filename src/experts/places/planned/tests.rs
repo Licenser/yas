@@ -94,7 +94,7 @@ fn plan(places: &Places<'static>, layers: &[Moe<'static>], rng: &mut StdRng) {
     });
     assert!(timed, "steps time every part");
     places.time_links().unwrap();
-    places.answers_singly(true);
+    places.answers();
     step(places, layers, &tokens(1, rng));
     let planned = places.state().planned.is_some();
     assert!(planned, "the first step goes by a plan");
@@ -344,6 +344,47 @@ fn passes_that_make_drafts_time_nothing() {
     }
 }
 
+/// Steps go by a plan beside a drafter's layer of fewer and larger experts than memory has places to read from
+/// disk into.
+#[test]
+fn a_drafters_fewer_larger_experts_leave_steps_their_plan() {
+    let mut rng = StdRng::seed_from_u64(81);
+    for [gpu, _] in one_card() {
+        let last = LAYERS - 1;
+        let layers = (1300..).take(last);
+        let layers = layers.map(|seed| drawn_alike(EXPERTS, seed, DIM, GgmlType::IQ1_M));
+        let drafter = drawn_alike(EXPERTS / 2, 1299, DIM, GgmlType::F32);
+        let files: Vec<&Gguf> = layers.chain([drafter]).collect();
+        let settings = Settings {
+            ram: None,
+            ..Settings::default()
+        };
+        let seat = |(row, ExpertId(id)): Owner| match (row, id) {
+            (row, _) if row == last => on(0),
+            (_, 0) => on(0),
+            (_, 7) => DISK,
+            _ => MEMORY,
+        };
+        let (places, layers) = laid_in(&files, [gpu], settings, seat, 1);
+        places.steps_of_up_to(StepTokens(2));
+        let timed = places.on_trial(|| {
+            (0..100).any(|_| {
+                step(&places, &layers[..last], &tokens(1, &mut rng));
+                places.logits_given(Some(Instant::now()));
+                step(&places, &layers[..last], &tokens(2, &mut rng));
+                places.steps_are_timed()
+            })
+        });
+        assert!(timed, "steps time every part");
+        places.time_links().unwrap();
+        places.answers();
+        for size in [1, 2, 1, 2] {
+            step(&places, &layers[..last], &tokens(size, &mut rng));
+            assert!(places.state().planned.is_some(), "a step of {size}");
+        }
+    }
+}
+
 /// The experts that tokens pick over and over come to the card, from the disk too, and make way for those
 /// picked after them.
 #[test]
@@ -393,7 +434,10 @@ fn a_steps_end_asks_for_the_next_moves_from_where_those_handed_over_leave_the_ex
             .lent(ask.lent.clone())
             .next(&ask.held, &Heats::steady(&setup.model));
         answers
-            .send(Some(next.expect("moves towards other heats")))
+            .send(super::beside::Answer {
+                costs: None,
+                moves: Some(next.expect("moves towards other heats")),
+            })
             .unwrap();
         step(&places, &layers, &tokens(1, &mut rng));
         let ahead = asks.try_recv().expect("the next step's end asks again");
@@ -469,8 +513,8 @@ fn misses_go_to_places_of_the_executor_that_the_plan_counts_as_disk() {
     }
 }
 
-/// Steps of an answer without drafts leave the experts on the cards where they are while no plan can be made
-/// yet, and move them once the answer has drafts.
+/// Steps of an answer leave the experts on the cards where they are while no plan can be made yet, and other
+/// steps move them.
 #[test]
 fn experts_stay_on_their_cards_until_there_is_a_plan() {
     let mut rng = StdRng::seed_from_u64(76);
@@ -483,9 +527,13 @@ fn experts_stay_on_their_cards_until_there_is_a_plan() {
             lie.collect::<Vec<Vec<_>>>()
         };
         let (before, x) = (there(), tokens(1, &mut rng));
-        for singly in [true, false] {
-            places.answers_singly(singly);
-            // With drafts, the experts that a token picks move in its first step.
+        for answers in [true, false] {
+            // Before an answer, the experts that a token picks move in its first step.
+            places.state().moves = if answers {
+                crate::experts::places::Moves::Plans
+            } else {
+                crate::experts::places::Moves::Picks
+            };
             for _ in 0..4 {
                 step(&places, &layers, &x);
                 for gpu in cards {
@@ -493,7 +541,7 @@ fn experts_stay_on_their_cards_until_there_is_a_plan() {
                 }
                 assert!(places.planning().is_none());
             }
-            assert_eq!(there() == before, singly);
+            assert_eq!(there() == before, answers);
         }
     }
 }
@@ -504,7 +552,7 @@ fn steps_without_a_card_go_by_no_plan() {
     let mut rng = StdRng::seed_from_u64(77);
     let file = layer(78);
     let [single, drafted] = [(); 2].map(|()| loaded(file, None, 0, None));
-    single.places.answers_singly(true);
+    single.places.answers();
     for _ in 0..3 {
         let x = tokens(1, &mut rng);
         assert_eq!(single.run(&x), drafted.run(&x));
@@ -562,7 +610,10 @@ fn the_copies_to_come_to_the_card_with_lent_memory_count_as_lent() {
             .lent(ask.lent.clone())
             .next(&ask.held, &Heats::steady(&setup.model));
         answers
-            .send(Some(next.expect("moves towards other heats")))
+            .send(super::beside::Answer {
+                costs: None,
+                moves: Some(next.expect("moves towards other heats")),
+            })
             .unwrap();
         step_of(&part, &tokens(1, &mut rng));
         let ahead = asks.try_recv().expect("the next step's end asks again");

@@ -46,7 +46,8 @@ impl StepCosts {
         let mut all: Vec<Seconds> = (1..=most.0.max(1))
             .map(|tokens| {
                 let mut fixed = Seconds(0.0);
-                for item in Item::cycle(model.layers) {
+                let items = Item::cycle(model.layers);
+                for item in items.into_iter().filter(|item| *item != Item::Sampling) {
                     fixed += machine.fixed_in(item, StepTokens(tokens));
                 }
                 fixed
@@ -93,6 +94,17 @@ impl StepCosts {
             }
         }
         Self(all)
+    }
+
+    /// Those of steps that take `plain` without drafts and `each` more for each of up to `most` drafts read.
+    pub fn line(plain: Seconds, each: Seconds, most: usize) -> Self {
+        let with = |drafts| Seconds(plain.0 + each.0 * drafts as f64);
+        Self((0..=most).map(with).collect())
+    }
+
+    /// Those of steps that read up to `most` drafts.
+    pub fn up_to(&self, most: usize) -> Self {
+        Self(self.0.iter().copied().take(most + 1).collect())
     }
 
     /// That of a step of `tokens`, or of the largest.
@@ -153,7 +165,7 @@ impl Average {
 }
 
 /// How far a step drafts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     costs: StepCosts,
     /// What a token takes, which each one kept saves.
@@ -166,10 +178,10 @@ pub struct Choice {
 
 impl Choice {
     /// How many of the drafts it reads that hit, with all before them, with `chances`: as many as save the most.
-    pub fn reads(&self, chances: &[Belief]) -> usize {
+    pub fn reads(&self, chances: impl IntoIterator<Item = Belief>) -> usize {
         let (mut best, mut saved) = ((0, 0.0), 0.0);
         for (read, chance) in (1..=self.costs.most()).zip(chances) {
-            saved += chance.0 * self.worth[span(*chance)] * self.token;
+            saved += chance.0 * self.worth[span(chance)] * self.token;
             let net = saved - (self.costs.with(read) - self.costs.with(0));
             if net > best.1 {
                 best = (read, net);
@@ -191,7 +203,7 @@ impl Drafting {
             return None;
         }
         let plain = costs.with(0);
-        let drafted = self.token(&costs, drafter);
+        let drafted = self.token(&costs, drafter).map(|token| token.0);
         if let Some(drafted) = drafted {
             let steps: f64 = self.sizes.iter().sum();
             let lost = (drafted - plain) * self.tokens / steps;
@@ -219,20 +231,35 @@ impl Drafting {
         })
     }
 
+    /// The most drafts that a step read.
+    pub fn most_read(&self) -> usize {
+        self.sizes.len().saturating_sub(1)
+    }
+
     /// Learns from a step without drafts, which took `took`.
     pub fn rested(&mut self, took: Seconds) {
         self.since += took.0;
     }
 
-    /// Learns from a step by `choice` that made drafts with `chances` and read `read`, of which `kept` hit.
-    pub fn drafted(&mut self, choice: &Choice, chances: &[Belief], read: usize, kept: usize) {
-        for pair in chances.windows(2) {
+    /// Learns from a step that made drafts with `chances` and read `read`, of which `kept` hit, by `choice` or
+    /// to measure what steps take.
+    pub fn drafted(
+        &mut self,
+        choice: Option<&Choice>,
+        chances: &[Belief],
+        read: usize,
+        kept: usize,
+    ) {
+        let chosen = choice.into_iter();
+        for (choice, pair) in
+            chosen.flat_map(|choice| chances.windows(2).map(move |pair| (choice, pair)))
+        {
             let saves = pair[1].0 * choice.worth[span(pair[1])] * choice.token;
             let gain = (saves - choice.costs.each()).max(0.0);
             self.gains[span(pair[0])].push(gain, 1.0);
         }
         let chances_read = &chances[..read];
-        let worth = |chance: &Belief| chance.0 * choice.worth[span(*chance)];
+        let worth = |chance: &Belief| chance.0 * self.worth(span(*chance));
         let tokens = 1.0 + chances_read.iter().map(worth).sum::<f64>();
         for (at, chance) in chances_read.iter().enumerate() {
             let hit = f64::from(u8::from(at < kept));
@@ -248,18 +275,19 @@ impl Drafting {
         let further = chances.len().saturating_sub(1) as f64;
         self.further = self.further * (1.0 - FADES) + further;
         self.tokens = self.tokens * (1.0 - FADES) + tokens;
-        self.drafted += 1;
+        self.drafted += u32::from(choice.is_some());
         self.since = 0.0;
     }
 
     /// What a token of the latest drafted steps takes, once there is one.
-    fn token(&self, costs: &StepCosts, drafter: Drafter) -> Option<f64> {
+    pub fn token(&self, costs: &StepCosts, drafter: Drafter) -> Option<Seconds> {
         let first = drafter.takes(Tokens(1)).0;
         let steps = (0..).zip(&self.sizes);
         let steps: f64 = steps
             .map(|(drafts, weight)| weight * (costs.with(drafts) + first))
             .sum();
-        (self.tokens > 0.0).then(|| (steps + self.further * drafter.further.0) / self.tokens)
+        let all = steps + self.further * drafter.further.0;
+        (self.tokens > 0.0).then(|| Seconds(all / self.tokens))
     }
 
     /// How often a draft of `span` hits for each time the drafter says it does.

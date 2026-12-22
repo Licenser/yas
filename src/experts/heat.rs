@@ -7,6 +7,7 @@ use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
+use std::iter;
 use std::ops::Range;
 use yas_plan::model::LayerType;
 use yas_plan::units::{Experts, StepTokens};
@@ -144,7 +145,10 @@ impl Heats {
 
     /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them.
     pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
-        let heats = rows.iter().flat_map(|&row| &self.experts[row]);
+        let heats = rows.iter().flat_map(|&row| {
+            let heats = self.experts[row].iter().chain(iter::repeat(&Heat::NONE));
+            heats.take(experts.0 as usize)
+        });
         let heats = heats.map(|heat| yas_plan::heat::Heat::of(heat.0));
         yas_plan::heat::Heats::noted(self.tokens, experts, heats.collect())
     }
@@ -269,6 +273,9 @@ impl Steps {
         let heats = rows.iter().flat_map(|&row| {
             let ahead = self.clocks[row].ahead();
             let heats = self.heats.experts[row].iter();
+            // A layer with fewer experts has room for as many as the others.
+            let heats = heats.chain(iter::repeat(&Heat::NONE));
+            let heats = heats.take(experts.0 as usize);
             heats.map(move |heat| yas_plan::heat::Heat::of(heat.0 - ahead))
         });
         yas_plan::heat::Heats::noted(0.0, experts, heats.collect())
@@ -389,7 +396,9 @@ impl ReadHeats {
             } else {
                 0.0
             };
-            rates.into_iter().map(move |rate| rate * each)
+            let rates = rates.into_iter().chain(iter::repeat(0.0));
+            let rates = rates.take(experts.0 as usize);
+            rates.map(move |rate| rate * each)
         });
         yas_plan::heat::Heats::at_rates(experts, rates)
     }

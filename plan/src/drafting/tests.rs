@@ -28,7 +28,7 @@ fn drafts_that_miss_are_left_to_tests() {
     let mut drafted = Vec::new();
     for step in 0..3000 {
         if let Some(choice) = drafting.choose(costs.clone(), drafter) {
-            drafting.drafted(&choice, &sure, choice.reads(&sure), 0);
+            drafting.drafted(Some(&choice), &sure, choice.reads(sure), 0);
             drafted.push(step);
         } else {
             drafting.rested(Seconds::ms(10.0));
@@ -53,7 +53,7 @@ fn dearer_drafts_are_read_no_further() {
             .collect();
         let reads = |each| {
             let choice = Drafting::default().choose(costs(10.0, each), drafter(1.0, 0.5));
-            choice.unwrap().reads(&chances)
+            choice.unwrap().reads(chances.clone())
         };
         let each = rng.random_range(0.0..10.0);
         let dearer = each + rng.random_range(0.0..10.0);

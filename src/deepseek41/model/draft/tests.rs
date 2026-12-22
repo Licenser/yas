@@ -33,7 +33,7 @@ const WHOLE: Plan = Plan::Count(usize::MAX);
 /// The drafts of the tiny drafter as far as `plan` reads them, its windows filled one position at a
 /// time from the reference's inputs, or `prefilled` at once first: one from each position after the
 /// first, its anchor the token after the position.
-fn drafts(drafter: &Drafter, model: &Model, prefilled: usize, plan: Plan) -> Vec<Draft> {
+fn drafts(drafter: &Drafter, model: &Model, prefilled: usize, plan: &Plan) -> Vec<Draft> {
     let reference = Reference::open("dspark.gguf");
     let hidden = reference.floats("draft.hidden");
     let tokens = tokens(&Reference::open("model.gguf"));
@@ -66,7 +66,7 @@ fn stages_draft_what_the_reference_drafts() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, drafter) = tiny(&tiny_model, &draft_model);
     let reference = Reference::open("dspark.gguf");
-    let got = drafts(&drafter, &model, 0, WHOLE);
+    let got = drafts(&drafter, &model, 0, &WHOLE);
     let tokens: Vec<i32> = got
         .iter()
         .flat_map(|d| &d.tokens)
@@ -90,7 +90,7 @@ fn stages_draft_what_the_reference_drafts() {
         "confidence",
     );
     // Eleven positions at once pass the window of four.
-    let prefilled = drafts(&drafter, &model, 11, WHOLE);
+    let prefilled = drafts(&drafter, &model, 11, &WHOLE);
     let bits = |drafts: &[Draft]| -> Vec<u32> {
         drafts
             .iter()
@@ -108,7 +108,7 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     let (model, in_memory) = tiny(&tiny_model, &draft_model);
     let config = tiny_model.config();
     // Eleven positions at once pass the window of four.
-    let want = [0, 11].map(|prefilled| (prefilled, drafts(&in_memory, &model, prefilled, WHOLE)));
+    let want = [0, 11].map(|prefilled| (prefilled, drafts(&in_memory, &model, prefilled, &WHOLE)));
     blocks_end_where_their_plan_stops_reading(&in_memory, &model);
     for gpu in own_of_each_architecture() {
         let on_card = Drafter::load(draft_model.gguf(), &config, model.vocab(), Some(&gpu));
@@ -119,7 +119,7 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
         };
         let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
         for (prefilled, want) in &want {
-            let got = drafts(&on_card, &model, *prefilled, WHOLE);
+            let got = drafts(&on_card, &model, *prefilled, &WHOLE);
             assert_eq!(tokens(&got), tokens(want));
             assert_close(&logits(&got), &logits(want), 4e-6, "logits");
         }
@@ -130,10 +130,10 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
 /// Whatever a plan reads of a whole block, the block made for it holds those tokens, with their
 /// scores and the next one's.
 fn blocks_end_where_their_plan_stops_reading(drafter: &Drafter, model: &Model) {
-    let whole = drafts(drafter, model, 0, WHOLE);
+    let whole = drafts(drafter, model, 0, &WHOLE);
     let bars = [0.1, 0.3, 0.5, 0.7, 0.9].map(|read| Plan::Chances { read, make: 0.0 });
     for plan in (0..=whole[0].tokens.len()).map(Plan::Count).chain(bars) {
-        for (got, whole) in drafts(drafter, model, 0, plan).iter().zip(&whole) {
+        for (got, whole) in drafts(drafter, model, 0, &plan).iter().zip(&whole) {
             let read = plan.reads(&chances(&whole.confidence));
             assert_eq!(got.tokens, whole.tokens[..read], "{plan:?}");
             let scored = (read + 1).min(whole.confidence.len());
@@ -179,8 +179,8 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
                 places.last().map(Vec::len).as_ref(),
                 "{held:?}"
             );
-            let want = drafts(&in_memory, &alone, 0, WHOLE);
-            let got = drafts(&beside, &model, 0, WHOLE);
+            let want = drafts(&in_memory, &alone, 0, &WHOLE);
+            let got = drafts(&beside, &model, 0, &WHOLE);
             let tokens = |drafts: &[Draft]| {
                 drafts
                     .iter()
@@ -303,7 +303,7 @@ fn dfly2_drafts_what_the_reference_drafts() {
         let picks: Vec<Vec<usize>> = picks.iter().map(row).collect();
         let normed = hidden[p * dim..(p + 1) * dim].to_vec();
         let handed = Handed { normed, picks };
-        let fly = |plan| drafter.fly(&model, &sequence, tokens[p + 1], &handed, plan);
+        let fly = |plan: Plan| drafter.fly(&model, &sequence, tokens[p + 1], &handed, &plan);
         let whole = fly(Plan::Count(usize::MAX));
         // Cut where the chance that all hit falls below what a further draft needs.
         let all = chances(&whole.confidence);

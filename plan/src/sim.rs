@@ -610,9 +610,9 @@ impl<'a, 'p> Sim<'a, 'p> {
         let chances: Vec<Belief> = drafts.iter().map(|draft| draft.belief).collect();
         let goes_on = |made: &usize| choice.goes_on(*made, chances[made - 1]);
         let made = 1 + (1..chances.len()).take_while(goes_on).count();
-        let read = choice.reads(&chances[..made]);
+        let read = choice.reads(chances[..made].iter().copied());
         let kept = drafts[..read].iter().filter(|draft| draft.hit).count();
-        drafting.drafted(&choice, &chances[..made], read, kept);
+        drafting.drafted(Some(&choice), &chances[..made], read, kept);
         (made, read)
     }
 

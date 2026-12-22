@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
+use yas_plan::drafting::StepCosts;
 use yas_plan::executor::Holdings;
 use yas_plan::heat::Heats;
 use yas_plan::live::{Told, Took, machine_of};
 use yas_plan::model::Model;
 use yas_plan::plan::{Plan, Transition};
 use yas_plan::planner::{Hottest, Near};
-use yas_plan::units::{Bytes, ExpertId};
+use yas_plan::units::{Bytes, ExpertId, StepTokens};
 
 /// What a planner goes by.
 #[derive(Debug)]
@@ -23,31 +24,43 @@ pub(super) struct Ask {
     pub(super) heats: Heats,
     /// The experts that cards run from memory lent to them.
     pub(super) lent: HashSet<ExpertId>,
+    /// The most tokens of a step.
+    pub(super) most: StepTokens,
 }
 
-/// What it gives: the moves to make and the plan after them, or none where no expert is to move.
-type Answer = Option<(Transition, Plan)>;
+/// The moves to make and the plan after them, or none where no expert is to move.
+type Moves = Option<(Transition, Plan)>;
+
+/// What it gives.
+#[derive(Debug, Default)]
+pub(super) struct Answer {
+    /// What steps take with the experts where they lie by then, by their tokens.
+    pub(super) costs: Option<StepCosts>,
+    pub(super) moves: Moves,
+}
 
 /// The planner's thread, which ends once this is dropped.
 #[derive(Debug)]
 pub(super) struct Beside {
     asks: Sender<Ask>,
     answers: Receiver<Answer>,
-    /// Whether it is at work.
+    /// Whether it is at work, or its moves are still to be taken.
     asked: bool,
+    /// The moves of its answer, once that came.
+    came: Option<Moves>,
 }
 
 impl Beside {
     /// One that plans for `model`, with at most `twice` bytes of memory for experts on a card too as far as
-    /// others would leave for them.
-    pub(super) fn start(model: Model, twice: Option<Bytes>) -> io::Result<Self> {
+    /// others would leave for them, and that leaves none larger than `reads` to the disk alone.
+    pub(super) fn start(model: Model, twice: Option<Bytes>, reads: Bytes) -> io::Result<Self> {
         let (asks, asked) = channel();
         let (answer, answers) = channel();
         thread::Builder::new().name("plan".into()).spawn(move || {
             threads::leave_engine_core();
             for ask in asked {
                 // Nobody waits for it any more once the plan has ended.
-                if answer.send(planned(&model, twice, &ask)).is_err() {
+                if answer.send(planned(&model, (twice, reads), &ask)).is_err() {
                     break;
                 }
             }
@@ -56,6 +69,7 @@ impl Beside {
             asks,
             answers,
             asked: false,
+            came: None,
         })
     }
 
@@ -68,6 +82,7 @@ impl Beside {
             asks,
             answers,
             asked: false,
+            came: None,
         }
     }
 
@@ -80,6 +95,7 @@ impl Beside {
             asks,
             answers,
             asked: false,
+            came: None,
         };
         (beside, asked, answer)
     }
@@ -96,38 +112,65 @@ impl Beside {
         self.asked
     }
 
-    /// What it planned, once it has.
-    pub(super) fn answer(&mut self) -> Answer {
-        if !self.asked {
+    /// Takes in its answer once it is there, and gives what steps take by it.
+    pub(super) fn hear(&mut self) -> Option<StepCosts> {
+        if !self.asked || self.came.is_some() {
             return None;
         }
-        let answer = self.answers.try_recv();
-        self.asked = answer == Err(TryRecvError::Empty);
-        answer.ok().flatten()
+        match self.answers.try_recv() {
+            Ok(Answer { costs, moves }) => {
+                self.came = Some(moves);
+                costs
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.came = Some(None);
+                None
+            }
+        }
+    }
+
+    /// The moves of the answer heard, which it plans on from once they are taken.
+    pub(super) fn answer(&mut self) -> Moves {
+        let moves = self.came.take()?;
+        self.asked = false;
+        moves
     }
 }
 
-/// The next moves for `model` by `ask`.
-fn planned(model: &Model, twice: Option<Bytes>, ask: &Ask) -> Answer {
+/// The next moves for `model` by `ask`, and what steps take once those before are done.
+fn planned(model: &Model, (twice, reads): (Option<Bytes>, Bytes), ask: &Ask) -> Answer {
     let machine = match machine_of(&ask.told, ask.sampling) {
         Ok(machine) => machine,
         Err(err) => {
             tracing::warn!("no plan: {err}");
-            return None;
+            return Answer::default();
         }
     };
-    match Hottest::new(&machine, model) {
+    let holds = |pool, expert| ask.held.holds(pool, expert);
+    let costs = StepCosts::expected(&machine, model, &ask.heats, ask.most, holds);
+    let moves = match Hottest::new(&machine, model) {
         Ok(planner) => {
             let near = Near::new(
                 ask.told.experts.iter().map(|layer| layer.row),
                 ask.told.near,
             );
-            let planner = planner.within(twice).lent(ask.lent.clone()).near(near);
+            // The smallest steps leave the copies the least time.
+            let planner = planner.for_steps_of(StepTokens::ONE);
+            let planner = planner
+                .within(twice)
+                .reading(reads)
+                .lent(ask.lent.clone())
+                .near(near);
             planner.next(&ask.held, &ask.heats)
         }
         Err(err) => {
             tracing::warn!("no plan: {err}");
             None
         }
+    };
+    Answer {
+        costs: Some(costs),
+        moves,
     }
 }

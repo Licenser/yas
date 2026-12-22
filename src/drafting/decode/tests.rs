@@ -6,6 +6,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::time::Duration;
+use yas_plan::drafting::StepCosts;
 
 /// Positions a sequence holds at most.
 const CONTEXT: TokenCount = TokenCount(48);
@@ -82,6 +83,10 @@ impl Drafts for Toy {
         None
     }
 
+    fn foreseen(&self, (): &()) -> Option<StepCosts> {
+        None
+    }
+
     fn read(
         &self,
         (): &(),
@@ -100,7 +105,7 @@ impl Drafts for Toy {
         sequence: &mut Sequence<Read>,
         token: TokenId,
         most: usize,
-        plan: Plan,
+        plan: &Plan,
         memory: &mut Sequence<Read>,
     ) -> Result<Option<Made>, GpuError> {
         assert!(0 < most && most < Read::BACK, "{plan:?}");

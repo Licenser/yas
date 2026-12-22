@@ -3,6 +3,8 @@ use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::time::Duration;
+use yas_plan::drafting::StepCosts;
+use yas_plan::units::Seconds;
 
 /// A number of drafts.
 fn count(n: usize) -> f64 {
@@ -65,15 +67,13 @@ impl Machine {
 }
 
 /// How many of the drafts with `chances` a step by `plan` makes, and how many it reads.
-fn drafted(plan: Plan, chances: &[f32]) -> [usize; 2] {
-    let (most, read, make) = match plan {
-        Plan::Count(n) => (n.min(chances.len()), 0.0, 0.0),
-        Plan::Chances { read, make } => (chances.len(), read, make),
-    };
-    let on = |c: &&f32| **c >= read.max(make);
-    let first = &chances[..(chances[..most].iter().take_while(on).count() + 1).min(most)];
-    let reads = first.iter().take_while(|c| **c >= read).count();
-    [first.len(), reads]
+fn drafted(plan: &Plan, chances: &[f32]) -> [usize; 2] {
+    if matches!(plan, Plan::Count(0)) {
+        return [0, 0];
+    }
+    let goes_on = |made: &usize| plan.goes_on(*made, chances[made - 1]);
+    let made = 1 + (1..chances.len()).take_while(goes_on).count();
+    [made, plan.reads(&chances[..made])]
 }
 
 /// Milliseconds a token of `tokens` tokens of `text` on `machine`, read by `reader`.
@@ -95,20 +95,22 @@ fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed:
             chance
         });
         let plan = match &reader {
-            Reader::Rule(rule) => *rule,
-            Reader::Payoff(payoff) => payoff.plan(),
+            Reader::Rule(rule) => rule.clone(),
+            Reader::Payoff(payoff) => payoff.plan(BLOCK, None),
         };
-        let drafts = plan.map(|plan| drafted(plan, &chances));
+        let drafts = plan.as_ref().map(|plan| drafted(plan, &chances));
         let [made, read] = drafts.unwrap_or([0, 0]);
         let kept = kept_at_most.min(read);
         let took = machine.step(at, drafts, after, &mut rng);
         after = drafts.is_some();
         if let Reader::Payoff(payoff) = &mut reader {
             payoff.push(Step {
+                plan: plan.as_ref(),
                 chances: drafts.map(|_| &chances[..made]),
                 read,
                 kept,
                 time: Duration::from_secs_f64(took / 1e3),
+                first: Duration::ZERO,
                 further: Duration::from_secs_f64(machine.further(made) / 1e3),
             });
         }
@@ -252,10 +254,10 @@ fn a_run_of_slow_steps_does_not_mislead_it() {
         let (mut time, mut tokens) = (0.0, 0);
         for at in 0..20_000_usize {
             let plan = match &reader {
-                Reader::Rule(rule) => *rule,
-                Reader::Payoff(payoff) => payoff.plan(),
+                Reader::Rule(rule) => rule.clone(),
+                Reader::Payoff(payoff) => payoff.plan(BLOCK, None),
             };
-            let drafts = plan.map(|plan| drafted(plan, &chances)[1]);
+            let drafts = plan.as_ref().map(|plan| drafted(plan, &chances)[1]);
             let slow = if at % 97 < 7 { 9.0 } else { 0.0 };
             let took = slow + drafts.map_or(22.0, |read| 36.0 + 8.0 * count(read));
             let hit: f32 = rng.random();
@@ -263,10 +265,12 @@ fn a_run_of_slow_steps_does_not_mislead_it() {
             let kept = hits.min(drafts.unwrap_or(0));
             if let Reader::Payoff(payoff) = &mut reader {
                 payoff.push(Step {
+                    plan: plan.as_ref(),
                     chances: drafts.map(|_| &chances[..]),
                     read: drafts.unwrap_or(0),
                     kept,
                     time: Duration::from_secs_f64(took / 1e3),
+                    first: Duration::ZERO,
                     further: Duration::ZERO,
                 });
             }
@@ -323,7 +327,13 @@ fn slow_first_steps_mislead_it_for_one_answer_at_most() {
         decode(arriving, EASY, Reader::Payoff(&mut payoff), 20, seed);
         decode(machine, EASY, Reader::Payoff(&mut payoff), 255, seed);
         let found = decode(machine, EASY, Reader::Payoff(&mut payoff), 1000, seed);
-        let set = decode(machine, EASY, Reader::Rule(Some(by_hand)), 1000, seed);
+        let set = decode(
+            machine,
+            EASY,
+            Reader::Rule(Some(by_hand.clone())),
+            1000,
+            seed,
+        );
         assert!(
             found < set * 1.1,
             "{found:.2} ms a token, {set:.2} by a rule set by hand"
@@ -393,7 +403,15 @@ fn it_weighs_making_a_draft_apart_from_reading_it() {
     let one = |tenths: u8| {
         let read = f32::from(tenths) / 10.0;
         let rule = Plan::Chances { read, make: 0.0 };
-        let time = |seed| decode(machine, text, Reader::Rule(Some(rule)), ANSWER, seed);
+        let time = |seed| {
+            decode(
+                machine,
+                text,
+                Reader::Rule(Some(rule.clone())),
+                ANSWER,
+                seed,
+            )
+        };
         (0..8).map(time).sum::<f64>() / 8.0
     };
     let single = (1..10).map(one).fold(f64::INFINITY, f64::min);
@@ -408,13 +426,16 @@ fn it_learns_the_costs_from_its_tries() {
     let chances = [0.5; BLOCK];
     let mut tries = |run: f64, steps: usize| {
         let mut step = || {
-            let drafts = payoff.plan().map(|plan| drafted(plan, &chances));
+            let plan = payoff.plan(BLOCK, None);
+            let drafts = plan.as_ref().map(|plan| drafted(plan, &chances));
             let reads = |[_, read]: [usize; 2]| run + count(read);
             payoff.push(Step {
+                plan: plan.as_ref(),
                 chances: drafts.map(|[made, _]| &chances[..made]),
                 read: drafts.map_or(0, |[_, read]| read),
                 kept: 0,
                 time: Duration::from_secs_f64(drafts.map_or(1.0, reads) / 1e3),
+                first: Duration::ZERO,
                 further: Duration::ZERO,
             });
             drafts.is_some()
@@ -468,7 +489,7 @@ fn thinking_and_answers_are_tuned_apart() {
             decode(machine, text, Reader::Payoff(tuners.of(phase)), 500, seed);
         }
     }
-    let drafts = |phase| tuners.clone().of(phase).plan().is_some();
+    let drafts = |phase| tuners.clone().of(phase).plan(BLOCK, None).is_some();
     assert!(!drafts(Phase::Thinking));
     assert!(drafts(Phase::Answer));
 }
@@ -480,18 +501,20 @@ fn conversations_share_what_the_tuned_rule_learns() {
     let mut first = Chooser::default();
     let mut next = first.clone();
     for _ in 0..5 {
-        assert_eq!(next.plan(Phase::Answer), None);
+        assert_eq!(next.plan(Phase::Answer, BLOCK, None), None);
         let step = Step {
+            plan: None,
             chances: None,
             read: 0,
             kept: 0,
             time: Duration::from_millis(1),
+            first: Duration::ZERO,
             further: Duration::ZERO,
         };
         first.push(Phase::Answer, step);
     }
-    assert!(next.plan(Phase::Answer).is_some());
-    assert_eq!(next.plan(Phase::Thinking), None);
+    assert!(next.plan(Phase::Answer, BLOCK, None).is_some());
+    assert_eq!(next.plan(Phase::Thinking, BLOCK, None), None);
 }
 
 /// The first steps go without the drafter, then with few and more drafts in turn, so that each cost
@@ -501,18 +524,20 @@ fn its_first_steps_measure_each_cost() {
     let mut payoff = Payoff::default();
     let mut plans = Vec::new();
     for _ in 0..15 {
-        let plan = payoff.plan();
+        let plan = payoff.plan(BLOCK, None);
         let chances = [0.5; 3];
-        let drafts = plan.map(|plan| match plan {
-            Plan::Count(n) => &chances[..n],
-            plan @ Plan::Chances { .. } => panic!("{plan:?} before the costs are known"),
+        let drafts = plan.as_ref().map(|plan| match plan {
+            Plan::Count(n) => &chances[..*n],
+            plan => panic!("{plan:?} before the costs are known"),
         });
         let read = drafts.map_or(0, <[f32]>::len);
         payoff.push(Step {
+            plan: plan.as_ref(),
             chances: drafts,
             read,
             kept: 0,
             time: Duration::from_millis(1 + read as u64),
+            first: Duration::ZERO,
             further: Duration::ZERO,
         });
         plans.push(plan);
@@ -523,5 +548,27 @@ fn its_first_steps_measure_each_cost() {
         let reads = |plan: &&Option<Plan>| **plan == Some(Plan::Count(n));
         assert_eq!(drafted.iter().filter(reads).count(), 5, "{n} drafts");
     }
-    assert!(!matches!(payoff.plan(), Some(Plan::Count(_))));
+    assert!(!matches!(payoff.plan(BLOCK, None), Some(Plan::Count(_))));
+}
+
+/// Drafts that paid are left out once steps that read them are foreseen to take longer than they save, whatever
+/// steps took before, and are read again once they are not.
+#[test]
+fn foreseen_steps_outweigh_those_measured() {
+    let machine = Machine {
+        plain: 20.0,
+        run: 2.0,
+        make: 0.5,
+        read: 1.0,
+        after: 0.0,
+        noise: 0.0,
+    };
+    let mut payoff = Payoff::default();
+    decode(machine, EASY, Reader::Payoff(&mut payoff), 300, 5);
+    let reads = |each| {
+        let steps = StepCosts::line(Seconds::ms(20.0), Seconds::ms(each), BLOCK);
+        let plan = payoff.plan(BLOCK, Some(&steps));
+        plan.map_or(0, |plan| plan.reads(&[0.9, 0.8]))
+    };
+    assert_eq!([1.0, 40.0, 1.0].map(reads), [2, 0, 2]);
 }

@@ -11,6 +11,7 @@ use crate::probes;
 use crate::sequence::{Parts, Saved, Sequence};
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::time::{Duration, Instant};
+use yas_plan::drafting::StepCosts;
 
 /// What makes drafts of the tokens to come for the sequences of a model.
 pub trait Drafts: Copy {
@@ -27,6 +28,9 @@ pub trait Drafts: Copy {
 
     /// The GPU that holds what it keeps, when one does.
     fn gpu(&self) -> Option<&Gpu>;
+
+    /// What steps of `model` are expected to take with its experts where they lie, where it tells.
+    fn foreseen(&self, model: &Self::Model<'_>) -> Option<StepCosts>;
 
     /// Reads `tokens` in `sequence`, keeps in `memory` what it reads of them, and gives the logits
     /// after the last.
@@ -54,7 +58,7 @@ pub trait Drafts: Copy {
         sequence: &mut Sequence<Self::Held>,
         token: TokenId,
         most: usize,
-        plan: Plan,
+        plan: &Plan,
         memory: &mut Sequence<Self::Kept>,
     ) -> Result<Option<Made>, GpuError>;
 
@@ -121,11 +125,14 @@ pub struct Drafting<D: Drafts> {
 /// A step's pass: the tokens it read past those the sampler has picked.
 struct Ahead<P> {
     phase: Phase,
+    /// How far it drafts, where the drafter ran.
+    plan: Option<Plan>,
     /// The chance of each draft made that it and all before it hit, when the drafter ran.
     chances: Option<Vec<f32>>,
     /// From the token before to the logits.
     time: Duration,
-    /// What making the drafts after the first took of it.
+    /// What making the first draft took of it, and those after it.
+    first: Duration,
     further: Duration,
     /// The position of the sampled token that starts the step.
     at: Position,
@@ -284,10 +291,12 @@ impl<D: Drafts> Drafting<D> {
         let began = Instant::now();
         if let Some(ahead) = self.cut_back(model, sequence)? {
             let step = Step {
+                plan: ahead.plan.as_ref(),
                 chances: ahead.chances.as_deref(),
                 read: ahead.fed.len() - 1,
                 kept: ahead.taken - 1,
                 time: ahead.time + began.elapsed(),
+                first: ahead.first,
                 further: ahead.further,
             };
             self.chooser.push(ahead.phase, step);
@@ -297,18 +306,23 @@ impl<D: Drafts> Drafting<D> {
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
         let most = room.min(sequence.back() - 1);
-        let plan = (most > 0).then(|| self.chooser.plan(phase)).flatten();
+        let foreseen = self.drafter.foreseen(model);
+        let plan = (most > 0)
+            .then(|| self.chooser.plan(phase, most, foreseen.as_ref()))
+            .flatten();
         let plan = plan.filter(|plan| *plan != Plan::Count(0));
         let mut fed = vec![token];
-        let (mut chances, mut further) = (None, Duration::ZERO);
-        if let Some(plan) = plan {
+        let (mut chances, mut first, mut further) = (None, Duration::ZERO, Duration::ZERO);
+        if let Some(plan) = &plan {
             probes::draft_start(at);
             let drafting = Instant::now();
             let made =
                 (self.drafter).draft(model, sequence, token, most, plan, &mut self.memory)?;
             probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
             if let Some(made) = made {
-                (self.times).push(made.tokens.len(), drafting.elapsed(), made.further);
+                let took = drafting.elapsed();
+                (self.times).push(made.tokens.len(), took, made.further);
+                first = took.saturating_sub(made.further);
                 for (token, chance) in made.tokens.iter().zip(&made.chances) {
                     probes::draft_made(*token, *chance);
                 }
@@ -323,8 +337,10 @@ impl<D: Drafts> Drafting<D> {
         probes::step_done(time, further);
         self.ahead = Some(Ahead {
             phase,
+            plan,
             chances,
             time,
+            first,
             further,
             at,
             fed,

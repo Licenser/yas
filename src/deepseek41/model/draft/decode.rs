@@ -1,5 +1,6 @@
 //! A drafter's file as what drafts for `DeepSeek`.
 
+use yas_plan::drafting::StepCosts;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,10 @@ impl Drafts for &Drafter<'_> {
         Drafter::gpu(self)
     }
 
+    fn foreseen(&self, model: &Model) -> Option<StepCosts> {
+        model.places().foreseen()
+    }
+
     fn read(
         &self,
         model: &Model,
@@ -69,7 +74,7 @@ impl Drafts for &Drafter<'_> {
         sequence: &mut Sequence,
         token: TokenId,
         _: usize,
-        plan: Plan,
+        plan: &Plan,
         memory: &mut sequence::Sequence<Kept>,
     ) -> Result<Option<Made>, GpuError> {
         let draft = self.draft_next(model, sequence, token, memory, plan);

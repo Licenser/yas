@@ -1,18 +1,17 @@
-//! Reads drafts while they pay, by what steps cost and drafts save as measured while decoding.
+//! Has GLADOS choose the drafts that steps read, by what it expects steps to take or, where it tells nothing, by
+//! what they took.
 
 mod measured;
 #[cfg(test)]
 mod tests;
 
-use crate::timings::{SPENT, count};
-use measured::{Measured, SPANS};
+use measured::{Costs, Measured};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
-
-/// Of so many drafted steps one makes further drafts wherever a certain one would pay, to find
-/// where they pay by now.
-const TRIES: usize = 64;
+use yas_plan::drafting::{Choice, Drafting, StepCosts};
+use yas_plan::machine::Drafter;
+use yas_plan::units::{Belief, Seconds};
 
 /// What a step's first token belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,34 +38,38 @@ impl Tuners {
 }
 
 /// How far a step drafts.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
     /// It makes and reads this many drafts.
     Count(usize),
     /// It reads the drafts whose chance, that they and all before them hit, is at least `read`, and
     /// makes a further one after a draft whose chance is at least `make`.
     Chances { read: f32, make: f32 },
+    /// It makes and reads those that save the most time.
+    Chosen(Choice),
 }
 
 impl Plan {
     /// How many of the drafts made with `chances` it reads.
     #[must_use]
-    pub fn reads(self, chances: &[f32]) -> usize {
+    pub fn reads(&self, chances: &[f32]) -> usize {
         match self {
-            Self::Count(n) => n.min(chances.len()),
+            Self::Count(n) => chances.len().min(*n),
             Self::Chances { read, .. } => {
-                chances.iter().take_while(|chance| **chance >= read).count()
+                chances.iter().take_while(|chance| *chance >= read).count()
             }
+            Self::Chosen(choice) => choice.reads(chances.iter().copied().map(belief)),
         }
     }
 
     /// Whether a drafter that scores a draft once made makes another after `made` of them, with the
     /// `chance` that they all hit.
     #[must_use]
-    pub fn goes_on(self, made: usize, chance: f32) -> bool {
+    pub fn goes_on(&self, made: usize, chance: f32) -> bool {
         match self {
-            Self::Count(n) => made < n,
-            Self::Chances { read, make } => chance >= read.max(make),
+            Self::Count(n) => made < *n,
+            Self::Chances { read, make } => chance >= read.max(*make),
+            Self::Chosen(choice) => choice.goes_on(made, belief(chance)),
         }
     }
 }
@@ -88,11 +91,17 @@ impl Default for Chooser {
 }
 
 impl Chooser {
-    /// How far the next step, of `phase`, drafts, or `None` where it goes without the drafter.
-    pub fn plan(&mut self, phase: Phase) -> Option<Plan> {
+    /// How far the next step, of `phase`, drafts where it reads `most` drafts at most, or `None` where it goes
+    /// without the drafter; `foreseen` is what steps are expected to take, where that is told.
+    pub fn plan(
+        &mut self,
+        phase: Phase,
+        most: usize,
+        foreseen: Option<&StepCosts>,
+    ) -> Option<Plan> {
         match self {
-            Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
-            Self::Always(plan) => Some(*plan),
+            Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(most, foreseen),
+            Self::Always(plan) => Some(plan.clone()),
         }
     }
 
@@ -108,6 +117,8 @@ impl Chooser {
 /// A step that was decoded.
 #[derive(Clone, Copy, Debug)]
 pub struct Step<'a> {
+    /// How far it drafted, where the drafter ran.
+    pub plan: Option<&'a Plan>,
     /// The chance the drafter gave each draft made that it and all before it hit, or `None` when
     /// the drafter did not run.
     pub chances: Option<&'a [f32]>,
@@ -117,6 +128,8 @@ pub struct Step<'a> {
     pub kept: usize,
     /// From the token before to the logits of all it read.
     pub time: Duration,
+    /// What making the first draft took of it.
+    pub first: Duration,
     /// What making the drafts after the first took of it.
     pub further: Duration,
 }
@@ -125,60 +138,62 @@ pub struct Step<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Payoff {
     measured: Measured,
+    drafting: Drafting,
 }
 
 impl Payoff {
-    /// How far the next step drafts, or `None` where it goes without the drafter.
+    /// How far the next step drafts where it reads `most` drafts at most, or `None` where it goes without the
+    /// drafter: by what steps take as `foreseen`, or else as measured.
     #[must_use]
-    pub fn plan(&self) -> Option<Plan> {
+    pub fn plan(&self, most: usize, foreseen: Option<&StepCosts>) -> Option<Plan> {
         let measured = &self.measured;
-        let plain = measured.plain()?;
-        let Some(costs) = measured.costs() else {
-            return Some(Plan::Count(measured.tries()));
+        let (costs, drafter) = if let Some(foreseen) = foreseen {
+            let Some(drafter) = measured.drafter() else {
+                return Some(Plan::Count(1));
+            };
+            (foreseen.up_to(most), drafter)
+        } else {
+            let plain = measured.plain()?;
+            let Some(costs) = measured.costs() else {
+                return Some(Plan::Count(measured.tries()));
+            };
+            of_steps(plain, costs, most)
         };
-        let drafted = measured.drafted(costs);
-        let lost = (drafted - plain) * measured.tokens();
-        if lost > measured.since_drafted() * plain * SPENT {
-            return None;
-        }
-        // A draft pays where the time it saves, by its chance, is more than its reading.
-        let token = plain.min(drafted);
-        let (read, make) = (costs.read / token, costs.make / token);
-        Some(Plan::Chances {
-            read: narrow(measured.said(read)),
-            make: narrow(self.makes(read, make)),
-        })
-    }
-
-    /// The lowest chance the drafter gives from which on a further draft pays, where one pays to
-    /// read from the worth `read` on and takes as long to make as `make` tokens.
-    fn makes(&self, read: f64, make: f64) -> f64 {
-        let measured = &self.measured;
-        // No further draft has a better chance than the one before it.
-        let certain = measured.said(read + make);
-        if measured.steps().is_multiple_of(TRIES) {
-            return certain;
-        }
-        let pays = |span: &usize| {
-            let middle = (count(*span) + 0.5) / count(SPANS);
-            let above = middle * measured.worth(*span) - read;
-            measured.gain(*span, above.max(0.0)) >= make
-        };
-        let paying = (0..SPANS).rev().take_while(pays).count();
-        if paying == 0 {
-            return f64::INFINITY;
-        }
-        certain.max(count(SPANS - paying) / count(SPANS))
+        self.drafting.choose(costs, drafter).map(Plan::Chosen)
     }
 
     /// Learns from a step.
     pub fn push(&mut self, step: Step) {
-        self.measured.push(step);
+        if let Some(chances) = step.chances {
+            let chances: Vec<Belief> = chances.iter().copied().map(belief).collect();
+            let choice = match step.plan {
+                Some(Plan::Chosen(choice)) => Some(choice),
+                _ => None,
+            };
+            (self.drafting).drafted(choice, &chances, step.read, step.kept);
+        } else {
+            self.drafting.rested(Seconds(step.time.as_secs_f64()));
+        }
+        let drafting = &self.drafting;
+        self.measured.push(step, |plain, costs| {
+            let (costs, drafter) = of_steps(plain, costs, drafting.most_read());
+            let token = drafting.token(&costs, drafter);
+            token.map_or(plain, |token| token.0.min(plain))
+        });
     }
 }
 
-/// A chance in the precision the drafters give theirs in.
-#[allow(clippy::cast_possible_truncation)]
-fn narrow(chance: f64) -> f32 {
-    chance as f32
+/// What steps of up to `most` drafts take, and what the drafter does, by a step without it of `plain` seconds and
+/// the `costs` of those with it.
+fn of_steps(plain: f64, costs: Costs, most: usize) -> (StepCosts, Drafter) {
+    let drafter = Drafter {
+        first: Seconds(costs.run - plain),
+        further: Seconds(costs.make),
+    };
+    let steps = StepCosts::line(Seconds(plain), Seconds(costs.read), most);
+    (steps, drafter)
+}
+
+fn belief(chance: f32) -> Belief {
+    Belief(f64::from(chance))
 }

@@ -165,7 +165,7 @@ fn a_drafters_file_brings_the_next_token_layer() {
         let tokens: Vec<TokenId> = (2..30).map(TokenId).collect();
         let logits = model.forward_each(&tokens, &mut sequence).unwrap();
         let (drafts, _) = model
-            .draft(&mut sequence, TokenId(30), 4, Plan::Count(usize::MAX))
+            .draft(&mut sequence, TokenId(30), 4, &Plan::Count(usize::MAX))
             .unwrap();
         assert_eq!(drafts.len(), 4);
         let drafts = drafts.iter().map(|d| (d.token, d.chance.to_bits()));

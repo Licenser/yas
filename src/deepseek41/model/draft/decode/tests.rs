@@ -129,7 +129,7 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
     };
     let choosers = [
         (&spark, Chooser::Always(Plan::Count(5))),
-        (&spark, Chooser::Always(sure)),
+        (&spark, Chooser::Always(sure.clone())),
         (&spark, Chooser::default()),
         (&fly, Chooser::Always(sure)),
         (&fly, Chooser::default()),
@@ -182,7 +182,7 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
         let block = |read: usize, memory: &mut DraftMemory| {
             let mut sequence = model.sequence();
             model.forward(&tokens[..read], &mut sequence);
-            let draft = drafter.draft_next(&model, &sequence, tokens[read], memory, WHOLE);
+            let draft = drafter.draft_next(&model, &sequence, tokens[read], memory, &WHOLE);
             let draft = draft.expect("a block after a read");
             (draft.tokens.clone(), bits(&draft.logits()))
         };

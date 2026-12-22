@@ -1123,7 +1123,7 @@ fn answer<'d, 'a>(
     context: TokenCount,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, &job.users, model, &job.form);
-    (model.places()).answers_singly(conversation.drafts.is_none());
+    (model.places()).answers();
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {

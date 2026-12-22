@@ -7,6 +7,7 @@ use crate::payoff::Plan;
 use crate::sequence;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::mem;
+use yas_plan::drafting::StepCosts;
 
 /// The model's own next-token layer.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +29,10 @@ impl Drafts for NextToken {
         None
     }
 
+    fn foreseen(&self, model: &Model) -> Option<StepCosts> {
+        model.places().foreseen()
+    }
+
     fn read(
         &self,
         model: &Model,
@@ -44,7 +49,7 @@ impl Drafts for NextToken {
         sequence: &mut Sequence,
         token: TokenId,
         most: usize,
-        plan: Plan,
+        plan: &Plan,
         _: &mut sequence::Sequence<()>,
     ) -> Result<Option<Made>, GpuError> {
         let (drafts, further) = model.draft(sequence, token, most, plan)?;

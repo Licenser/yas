@@ -170,11 +170,15 @@ impl Basis {
         for (card, count) in told.cards.iter_mut().zip(cards) {
             card.places = count.alike();
         }
-        let experts = facts.layers.iter().flat_map(|shape| {
-            let ids = (0..shape.experts).map(ExpertId);
-            ids.map(|id| (shape.row, id))
+        // A layer with fewer experts has room for as many as the others.
+        let most = facts.layers.iter().map(|shape| shape.experts).max();
+        let chances = facts.layers.iter().flat_map(|shape| {
+            let ids = (0..most.unwrap_or(0)).map(ExpertId);
+            ids.map(|id| {
+                let own = (id.0 < shape.experts).then(|| heats.rate((shape.row, id)));
+                Chance(own.unwrap_or(0.0))
+            })
         });
-        let chances = experts.map(|expert| Chance(heats.rate(expert)));
         let setup = setup_of(&told, sampled, chances.collect())?.setup;
         let mut holdings = Holdings::cold(&setup.machine, &setup.model);
         for (pool, expert, size) in held {

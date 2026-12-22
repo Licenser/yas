@@ -65,6 +65,8 @@ pub struct Hottest<'a> {
     twice: Option<Bytes>,
     /// The experts that cards run from memory lent to them beside their places, which memory keeps.
     lent: HashSet<ExpertId>,
+    /// The largest experts that may lie on the disk alone, where not all may.
+    reads: Option<Bytes>,
     /// The layers whose experts stay in memory while a prompt's read brings those of each layer.
     near: Near,
 }
@@ -129,6 +131,7 @@ impl<'a> Hottest<'a> {
             tokens: None,
             twice: None,
             lent: HashSet::new(),
+            reads: None,
             near: Near::new(0..model.layers.0 as usize, 0),
         })
     }
@@ -154,6 +157,13 @@ impl<'a> Hottest<'a> {
     /// loan may end.
     pub fn lent(self, lent: HashSet<ExpertId>) -> Self {
         Self { lent, ..self }
+    }
+
+    /// The same, but that no expert larger than `most` leaves memory for the disk, as steps cannot read it from
+    /// there.
+    pub fn reading(self, most: Bytes) -> Self {
+        let reads = Some(most);
+        Self { reads, ..self }
     }
 
     /// The same, but that the experts of the layers `near` a layer stay in memory while a prompt's read brings
@@ -814,6 +824,7 @@ impl<'a, 'p> Draft<'a, 'p> {
                 let one = InMemory { heat, expert };
                 match self.card(expert) {
                     Some(card) => twice.entry(place).or_default().push((one, card)),
+                    None if of.reads.is_some_and(|most| of.model.bytes(expert) > most) => {}
                     None => once.entry(place).or_default().push(Reverse(one)),
                 }
             }

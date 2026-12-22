@@ -58,6 +58,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, mem, ptr};
+use yas_plan::drafting::StepCosts;
 use yas_plan::model::LayerType;
 use yas_plan::units::StepTokens;
 
@@ -287,7 +288,7 @@ struct State<'a> {
     cards: Vec<Card<'a>>,
     /// Dropped before the layers, whose places in memory they write, as they wait for their copies.
     returning: Vec<Returning>,
-    /// The plan that steps of one token go by, if they do; dropped before the layers for its copies.
+    /// The plan that steps go by, if they do; dropped before the layers for its copies.
     planned: Option<Box<ByPlan<'a>>>,
     /// The experts' files, where memory lacks some that no card holds.
     disk: Option<Disk<'a>>,
@@ -310,6 +311,8 @@ struct State<'a> {
     steps: Prices,
     /// What steps take besides their experts.
     besides: Besides,
+    /// What steps are expected to take by their tokens, as the planner last told.
+    foreseen: Option<StepCosts>,
     /// What a step takes from its logits to the next step's start, in seconds: sampling, and drafts where made.
     sampling: Rate,
     after_head: AfterHead,
@@ -354,10 +357,10 @@ enum AfterHead {
 /// What moves experts between places in steps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Moves {
-    /// What each picks, as in an answer with drafts.
+    /// What each picks, as before the first answer.
     #[default]
     Picks,
-    /// Plans alone, as in an answer that runs a token at a time.
+    /// Plans alone, as in an answer.
     Plans,
     /// Nothing, as a trial only times its steps: their picks count for none.
     Nothing,
@@ -407,6 +410,7 @@ impl<'a> Places<'a> {
                 steps: Prices::default(),
                 besides: Besides::default(),
                 sampling: Rate::default(),
+                foreseen: None,
                 after_head: AfterHead::default(),
                 worth: Worth::default(),
                 ram: settings.ram,
@@ -780,10 +784,15 @@ impl<'a> Places<'a> {
         })
     }
 
-    /// Tells whether the answer that comes next runs a token at a time, as one without drafts does: its
-    /// steps move experts by plans alone.
-    pub fn answers_singly(&self, singly: bool) {
-        self.state().moves = if singly { Moves::Plans } else { Moves::Picks };
+    /// Tells that an answer comes next, whose steps move experts by plans alone.
+    pub fn answers(&self) {
+        self.state().moves = Moves::Plans;
+    }
+
+    /// What steps are expected to take by their tokens with the experts where they lie, once a planner told.
+    #[must_use]
+    pub fn foreseen(&self) -> Option<StepCosts> {
+        self.state().foreseen.clone()
     }
 
     /// Runs `trial`, whose passes time their every part; they move no experts, and no expert counts as
@@ -1600,10 +1609,10 @@ impl<'a> State<'a> {
         self.cards.iter().any(Card::filling)
     }
 
-    /// Whether plans alone move experts in a pass of `tokens` tokens, as on cards in a step of an answer
-    /// without drafts.
+    /// Whether plans alone move experts in a pass of `tokens` tokens, as on cards in a step of an
+    /// answer.
     fn moves_by_plan(&self, tokens: usize) -> bool {
-        self.moves == Moves::Plans && tokens == 1 && !self.cards.is_empty()
+        self.moves == Moves::Plans && self.is_step(tokens) && !self.cards.is_empty()
     }
 
     /// Whether a pass of `tokens` tokens is a step.
