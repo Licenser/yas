@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Where a process finds `memory`, which this one shares.
@@ -141,6 +142,24 @@ fn a_changed_file_is_not_served_from_memory() {
 }
 
 /// One process at a time uses the memory, and what is none says so.
+#[test]
+fn a_file_whose_mode_changed_is_served_from_memory() {
+    let memory = super::share().unwrap();
+    let (_folder, files) = files();
+    let group = vec![(Location { file: 0, at: 0 }, 7)];
+    let first = share(&memory, &files);
+    let [extent] = &first.extents([group.clone()], None).unwrap()[..] else {
+        panic!("an extent for the group");
+    };
+    first.fill(extent);
+    drop(first);
+    let mode = fs::metadata(&files[0]).unwrap().permissions().mode();
+    fs::set_permissions(&files[0], fs::Permissions::from_mode(mode ^ 0o20)).unwrap();
+    let again = share(&memory, &files);
+    let extents = again.extents([group], None).unwrap();
+    assert!(again.is_filled(&extents[0]));
+}
+
 #[test]
 fn only_shared_memory_that_nobody_uses_opens() {
     let memory = super::share().unwrap();

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 static USED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// The first word of shared memory, which names the layout of its table.
-const MAGIC: u64 = u64::from_ne_bytes(*b"yasshar1");
+const MAGIC: u64 = u64::from_ne_bytes(*b"yasshar2");
 
 /// The bytes that shared memory spans, of which only those written take memory.
 const SPAN: usize = 1 << 40;
@@ -36,7 +36,7 @@ const EXTENTS: usize = 2;
 
 /// The table's files, each the words of its [`Identity`].
 const FIRST_FILE: usize = 8;
-const FILE_WORDS: usize = 7;
+const FILE_WORDS: usize = 5;
 const MOST_FILES: usize = 1 << 10;
 
 /// The table's extents: the words of its parts, where it starts, and whether it is filled.
@@ -455,15 +455,9 @@ impl Share {
 /// What the file at `path` is by now.
 fn identity(path: &Path) -> io::Result<Identity> {
     let told = fs::metadata(path)?;
-    let times = [
-        told.mtime(),
-        told.mtime_nsec(),
-        told.ctime(),
-        told.ctime_nsec(),
-    ];
-    let [mtime, mtime_ns, ctime, ctime_ns] = times.map(i64::cast_unsigned);
+    let [mtime, mtime_ns] = [told.mtime(), told.mtime_nsec()].map(i64::cast_unsigned);
     let (device, inode, size) = (told.dev(), told.ino(), told.size());
-    Ok([device, inode, size, mtime, mtime_ns, ctime, ctime_ns])
+    Ok([device, inode, size, mtime, mtime_ns])
 }
 
 /// The bytes that `len` bytes take of the memory, in whole pages.
