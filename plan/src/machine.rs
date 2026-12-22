@@ -37,6 +37,9 @@ pub struct Machine {
     /// What steps take by their tokens, the fewest first; where none is listed, every step the same.
     #[serde(default)]
     pub sizes: Vec<StepTimes>,
+    /// What copies beside a step and experts run by the CPU add to it, once steps told.
+    #[serde(default)]
+    pub adds: Option<Adds>,
     /// What drafting takes, where something drafts.
     #[serde(default)]
     pub drafter: Option<Drafter>,
@@ -49,6 +52,13 @@ pub struct StepTimes {
     pub begin: Seconds,
     pub layer_fixed: Vec<Seconds>,
     pub head: Seconds,
+}
+
+/// What each byte adds to a step: of the experts copied beside it, and of those the CPU goes over to run them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Adds {
+    pub copied: Seconds,
+    pub on_cpu: Seconds,
 }
 
 /// What a drafter takes besides its experts.

@@ -98,6 +98,7 @@ pub fn one_card() -> Machine {
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }
@@ -132,6 +133,7 @@ pub fn two_cards() -> Machine {
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }
@@ -162,6 +164,7 @@ pub fn slow_disk() -> Machine {
         head: Seconds::ms(0.9),
         sampling: Seconds::ms(0.05),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }

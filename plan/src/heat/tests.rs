@@ -1,6 +1,6 @@
-use super::Heats;
+use super::{HALVED_OVER, HalvedOver, Heats};
 use crate::example::{Skew, model};
-use crate::units::{Chance, ExpertId};
+use crate::units::{Chance, ExpertId, Experts, Layer};
 
 const ONE: ExpertId = ExpertId::new(3, 5);
 const OTHER: ExpertId = ExpertId::new(4, 5);
@@ -64,4 +64,16 @@ fn heats_at_rates_tell_the_rates() {
             "{expert:?}"
         );
     }
+}
+
+/// Each layer's picks lose half their weight over what was told of it, or as those counted here do.
+#[test]
+fn heats_tell_how_fast_each_layer_fades() {
+    let heats = Heats::at_rates(Experts(1), [1.0, 1.0]);
+    assert_eq!(heats.fades(Layer(1)), HalvedOver(HALVED_OVER));
+    let fading = heats.fading(vec![HalvedOver(64.0), HalvedOver(8.0)]);
+    assert_eq!(
+        [0, 1].map(|layer| fading.fades(Layer(layer)).0),
+        [64.0, 8.0]
+    );
 }

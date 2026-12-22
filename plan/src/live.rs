@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::executor::Holdings;
-use crate::machine::{Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
+use crate::machine::{Adds, Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
 use crate::model::{LayerType, Model, ModelError, Own};
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates,
@@ -149,6 +149,11 @@ pub struct Told {
     pub layers: Vec<LayerTime>,
     #[serde(default)]
     pub heads: Vec<PassTime>,
+    /// What each MiB of experts copied beside a step adds to it, and each that the host goes over to run them.
+    #[serde(default)]
+    pub mib_copied_adds: Option<Took>,
+    #[serde(default)]
+    pub mib_on_host_adds: Option<Took>,
     pub experts: Vec<LayerExperts>,
     /// The tokens a step runs, whose times a machine takes; one where yas tells none.
     #[serde(default = "one_token")]
@@ -446,7 +451,21 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         head,
         sampling,
         sizes: sizes(told),
+        adds: adds(told, ages),
         drafter: None,
+    })
+}
+
+/// What copies and experts run by the host add to steps, once both were told.
+fn adds(told: &Told, ages: &mut Ages) -> Option<Adds> {
+    let (copied, on_host) = told.mib_copied_adds.zip(told.mib_on_host_adds)?;
+    let mut byte = |name: &str, took: Took| {
+        ages.note(name, took.age_seconds);
+        Seconds(Seconds::ms(took.milliseconds).0 / Bytes::mib(1).0 as f64)
+    };
+    Some(Adds {
+        copied: byte("what copies add to steps", copied),
+        on_cpu: byte("what experts run by the host add to steps", on_host),
     })
 }
 

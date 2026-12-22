@@ -55,6 +55,10 @@ fn steady() -> f64 {
     1.0 / (1.0 - (-1.0 / HALVED_OVER).exp2())
 }
 
+/// The tokens over which the weight of a pick halves.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct HalvedOver(pub f64);
+
 /// The heat of every expert. A heat only grows: the later picks weigh more.
 #[derive(Clone, Debug)]
 pub struct Heats {
@@ -64,6 +68,8 @@ pub struct Heats {
     experts: Experts,
     /// The heat of each expert, by `ExpertId::flat`.
     heats: Vec<Heat>,
+    /// How fast the picks of each layer that `heats` are of lost their weight, where told.
+    fades: Vec<HalvedOver>,
 }
 
 impl Heats {
@@ -89,6 +95,7 @@ impl Heats {
             tokens: 0.0,
             experts,
             heats: rates.into_iter().map(Heat::steady).collect(),
+            fades: Vec::new(),
         }
     }
 
@@ -98,7 +105,19 @@ impl Heats {
             tokens,
             experts,
             heats,
+            fades: Vec::new(),
         }
+    }
+
+    /// The same, noted from picks whose weight halved over `fades`, layer by layer.
+    pub fn fading(self, fades: Vec<HalvedOver>) -> Self {
+        Self { fades, ..self }
+    }
+
+    /// The tokens over which the picks of `layer` lost half their weight.
+    pub fn fades(&self, layer: Layer) -> HalvedOver {
+        let told = self.fades.get(layer.0 as usize);
+        told.copied().unwrap_or(HalvedOver(HALVED_OVER))
     }
 
     /// How hot `expert` is.

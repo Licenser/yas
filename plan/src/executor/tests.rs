@@ -89,6 +89,7 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
         head: Seconds(0.0),
         sampling: Seconds(0.0),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }

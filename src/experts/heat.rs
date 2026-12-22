@@ -10,6 +10,7 @@ use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
 use std::iter;
 use std::ops::Range;
+use yas_plan::heat::HalvedOver;
 use yas_plan::model::LayerType;
 use yas_plan::units::{Experts, StepTokens};
 
@@ -287,7 +288,10 @@ impl Steps {
         let heats = rows
             .iter()
             .map(|&row| (&self.heats.experts[row][..], self.clocks[row].ahead()));
-        yas_plan::heat::Heats::noted(0.0, experts, planned(heats, experts))
+        let fades = rows
+            .iter()
+            .map(|&row| HalvedOver(self.clocks[row].halved_over));
+        yas_plan::heat::Heats::noted(0.0, experts, planned(heats, experts)).fading(fades.collect())
     }
 
     /// How hot the experts are, a step as a token, as rates on the tokens' clock.

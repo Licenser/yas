@@ -333,6 +333,8 @@ impl State<'_> {
             begins: self.besides.begins().into_iter().map(Into::into).collect(),
             layers: self.layer_times().into_iter().map(Into::into).collect(),
             heads: self.besides.heads().into_iter().map(Into::into).collect(),
+            mib_copied_adds: self.added.copied().map(Into::into),
+            mib_on_host_adds: self.added.on_host().map(Into::into),
             experts: experts.collect(),
             step: self.step_heats.tokens(),
             near: NEAR,

@@ -75,6 +75,7 @@ fn machine(host: &[(u64, u32)], cards: &[&[(u64, u32)]], up: f64) -> Machine {
         head: Seconds(0.0),
         sampling: Seconds(0.0),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }

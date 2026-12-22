@@ -75,6 +75,7 @@ fn machine(reads: u32) -> Machine {
         head: Seconds(0.0),
         sampling: Seconds(0.0),
         sizes: Vec::new(),
+        adds: None,
         drafter: None,
     }
 }
@@ -869,6 +870,7 @@ fn drafting() -> (Machine, Model) {
     };
     let machine = Machine {
         sizes: sizes.to_vec(),
+        adds: None,
         drafter: Some(drafter),
         ..machine(1)
     };
@@ -969,6 +971,7 @@ fn drafts_without_a_recording_or_a_drafter_are_refused() {
     assert_eq!(drawn, Err(SimError::Unrecorded));
     let recording = Recording::parse(DRAFTED, &model).unwrap();
     let untold = Machine {
+        adds: None,
         drafter: None,
         ..machine
     };

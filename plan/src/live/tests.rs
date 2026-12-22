@@ -132,6 +132,21 @@ fn a_setup_is_what_yas_told() {
     assert_eq!((trace.tokens.len(), trace.summary.broken), (3, 0));
 }
 
+/// The machine tells what a byte copied and one run by the CPU add to a step once yas told both, and nothing by one.
+#[test]
+fn a_machine_tells_what_bytes_add_to_steps_once_both_are_told() {
+    let adds = |stats: &Value| made(stats, &experts()).unwrap().setup.machine.adds;
+    let mut told = stats();
+    assert_eq!(adds(&told), None);
+    let mib = |ms: f64| json!({"milliseconds": ms, "age_seconds": 1.0});
+    told["lanes"]["mib_copied_adds"] = mib(1.048_576);
+    assert_eq!(adds(&told), None);
+    told["lanes"]["mib_on_host_adds"] = mib(2.097_152);
+    let got = adds(&told).unwrap();
+    let near = |got: Seconds, want: f64| (got.0 - want).abs() < 1e-18;
+    assert!(near(got.copied, 1e-9) && near(got.on_cpu, 2e-9), "{got:?}");
+}
+
 /// The experts of a layer that no answer picked from yet are cold, and the planner plans with them.
 #[test]
 fn a_layer_that_no_answer_picked_from_is_cold() {

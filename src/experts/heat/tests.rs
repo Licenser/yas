@@ -5,6 +5,7 @@ use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use yas_plan::heat::HalvedOver;
 use yas_plan::model::LayerType;
 use yas_plan::units::{Experts, StepTokens};
 
@@ -243,7 +244,7 @@ proptest! {
     }
 
     /// Layers whose picks halve over different steps tell their experts' heats as rates, so that a planner
-    /// ranks experts of both by how often steps pick them.
+    /// ranks experts of both by how often steps pick them, and over how many steps those rates halve.
     #[test]
     fn layers_of_different_half_lives_tell_rates(short in 4_u32..32, long in 32_u32..96) {
         let mut steps = Steps::default();
@@ -264,6 +265,14 @@ proptest! {
         prop_assert!(of(0, 0) > of(1, 0));
         prop_assert!(of(1, 0) > of(0, 1));
         prop_assert!(of(0, 1) > of(1, 1));
+        for (layer, halved_over, more) in [(0, short, short), (1, long, long - short)] {
+            let fades = told.fades(yas_plan::units::Layer(layer));
+            prop_assert_eq!(fades, HalvedOver(f64::from(halved_over)));
+            (0..more).for_each(|_| steps.pass(1, 0..2));
+            let expert = yas_plan::units::ExpertId::new(layer, 0);
+            let halves = steps.told(&[0, 1], Experts(2)).rate(expert) / told.rate(expert);
+            prop_assert!((halves - 0.5).abs() < 1e-6, "{halves}");
+        }
     }
 }
 
