@@ -1,4 +1,4 @@
-use super::{SimError, Workload, simulate_by};
+use super::{SimError, Start, Workload, drafting_experts, simulate_by};
 use crate::example::{self, Settings, Skew, example_plan};
 use crate::executor::{ExecutorError, Holdings, Wait};
 use crate::heat::Heats;
@@ -793,7 +793,7 @@ fn the_planner_changes_the_plan_between_tokens() {
         let moves = vec![goes.clone(), comes.clone()];
         (held[0] == 0).then(|| (Transition { moves }, plan(Vec::new())))
     };
-    let first = (first, plan(Vec::new()));
+    let first = Start::cold(&machine, &model, (first, plan(Vec::new())));
     let trace = simulate_by(
         &machine,
         &model,
@@ -830,6 +830,7 @@ fn the_planner_is_told_how_hot_the_picks_made_the_experts() {
         None
     };
     let first = (Transition::default(), plan(Vec::new()));
+    let first = Start::cold(&machine, &model, first);
     let played = Some(&recording);
     simulate_by(
         &machine,
@@ -965,6 +966,7 @@ fn a_drafter_left_out_does_not_cool() {
         None
     };
     let first = (Transition::default(), plan(Vec::new()));
+    let first = Start::cold(&machine, &model, first);
     simulate_by(
         &machine,
         &model,
@@ -983,4 +985,50 @@ fn a_drafter_left_out_does_not_cool() {
         rates.iter().all(|[_, unpicked]| *unpicked < steady),
         "{rates:?}"
     );
+}
+
+/// What a drafter's experts take is of the places they lie in: read and run from the disk at first, only run
+/// from memory, and each further draft's apart from the first's.
+#[test]
+fn a_drafters_experts_take_what_the_places_they_lie_in_say() {
+    let (machine, model) = drafting();
+    let recording = Recording::parse(DRAFTED, &model).unwrap();
+    let mut held = Holdings::cold(&machine, &model);
+    let told = |held: &Holdings| {
+        let Drafter { first, further } = drafting_experts(&machine, &model, held, &recording);
+        [first, further].map(|took| took.0 * 1e3)
+    };
+    // A read and a run of 1 ms each.
+    assert!(
+        told(&held).iter().all(|&took| close(took, 2.0)),
+        "{:?}",
+        told(&held)
+    );
+    let place = machine.pools[1].places()[0].bytes;
+    held.put(PoolId(1), ExpertId::new(1, 0), place);
+    assert!(
+        told(&held).iter().all(|&took| close(took, 1.0)),
+        "{:?}",
+        told(&held)
+    );
+}
+
+/// An answer starts with the experts where they are said to lie, which are not read again.
+#[test]
+fn a_run_starts_from_where_the_experts_lie() {
+    let (mut machine, model) = (machine(1), model(4, 2));
+    let place = machine.pools[1].places()[0].bytes;
+    machine.pools[1].capacity = places(place, model.count() as u32);
+    let mut held = Holdings::cold(&machine, &model);
+    model
+        .every()
+        .for_each(|expert| held.put(PoolId(1), expert, place));
+    let start = Start {
+        held,
+        transition: Transition::default(),
+        plan: plan(Vec::new()),
+    };
+    let mut goes_on = |_: Cycle, _: &Holdings, _: &Heats| None;
+    let trace = simulate_by(&machine, &model, start, &mut goes_on, &workload(3, 1), None).unwrap();
+    assert_eq!((trace.summary.picks_read.count, trace.copies.len()), (0, 0));
 }

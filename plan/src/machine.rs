@@ -61,6 +61,15 @@ pub struct Drafter {
 }
 
 impl Drafter {
+    /// The same without the times of `experts`, as far as it has as much.
+    pub fn without(self, experts: Self) -> Self {
+        let less = |all: Seconds, its: Seconds| Seconds((all.0 - its.0).max(0.0));
+        Self {
+            first: less(self.first, experts.first),
+            further: less(self.further, experts.further),
+        }
+    }
+
     /// What making `drafts` drafts takes.
     pub fn takes(&self, drafts: Tokens) -> Seconds {
         match drafts.0 {

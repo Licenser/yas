@@ -4,13 +4,15 @@
 #[cfg(test)]
 mod tests;
 
+use crate::executor::Holdings;
 use crate::machine::{Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
 use crate::model::{LayerType, Model, ModelError, Own};
 use crate::units::{
-    Bytes, Chance, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates, Seconds, Slots,
-    StepTokens,
+    Bytes, Chance, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate, Rates,
+    Seconds, Slots, StepTokens,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::{Ordering, Reverse};
 use thiserror::Error;
 
 /// A machine and a model to run on it.
@@ -18,6 +20,41 @@ use thiserror::Error;
 pub struct Setup {
     pub machine: Machine,
     pub model: Model,
+    /// The pool that each expert was told to lie in, the fastest of its own, by `ExpertId::flat`; empty where
+    /// untold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lies: Vec<PoolId>,
+    /// What making drafts was told to take, the drafter's experts included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafting: Option<Drafter>,
+}
+
+impl Setup {
+    /// Where the experts lay as told, each in the smallest place that holds it; none where untold.
+    pub fn held(&self) -> Result<Option<Holdings>, LiveError> {
+        if self.lies.is_empty() {
+            return Ok(None);
+        }
+        let model = &self.model;
+        let mut held = Holdings::cold(&self.machine, model);
+        let pools = self.machine.pools.iter();
+        let mut free: Vec<Vec<Alike>> = pools.map(|pool| pool.places().to_vec()).collect();
+        let mut told: Vec<(ExpertId, PoolId)> = (model.every())
+            .map(|expert| (expert, self.lies[expert.flat(model.experts)]))
+            .filter(|(_, pool)| !self.machine.is_disk(*pool))
+            .collect();
+        // The largest first, which fit the fewest places.
+        told.sort_by_key(|&(expert, _)| Reverse(model.bytes(expert)));
+        for (expert, pool) in told {
+            let mut places = free[usize::from(pool.0)].iter_mut();
+            let place = places
+                .find(|place| place.bytes >= model.bytes(expert) && place.count.0 > 0)
+                .ok_or(LiveError::Room { expert, pool })?;
+            place.count.0 -= 1;
+            held.put(pool, expert, place.bytes);
+        }
+        Ok(Some(held))
+    }
 }
 
 /// What keeps a setup from being made of what yas told.
@@ -30,6 +67,8 @@ pub enum LiveError {
     /// A value yas has yet to measure, as by answers that do what it is of.
     #[error("yas has not measured {0} yet")]
     Unmeasured(String),
+    #[error("{expert} is told to lie in pool {}, which has no place left for it", .pool.0)]
+    Room { expert: ExpertId, pool: PoolId },
     #[error("layer {row} is told of {got} experts' picks and holds {want} experts")]
     Experts { row: usize, got: usize, want: usize },
 }
@@ -183,7 +222,7 @@ pub struct LayerExperts {
     pub layer_type: LayerType,
 }
 
-/// What `/api/experts` says of them: each layer's in each place, with their shares of its picks.
+/// What `/api/experts` says of them: each layer's in each place, the cards first and then memory, with their shares of its picks.
 #[derive(Deserialize)]
 struct Picked {
     layers: Vec<Vec<Row>>,
@@ -247,9 +286,13 @@ pub fn setup(stats: &str, experts: &str) -> Result<Live, LiveError> {
         drafting,
     } = serde_json::from_str(stats)?;
     let told = lanes.ok_or_else(|| LiveError::Unmeasured("anything".to_owned()))?;
-    let chances = chances(&told.experts, &serde_json::from_str(experts)?)?;
+    let picked = serde_json::from_str(experts)?;
+    let (chances, lies) = lying(&told.experts, told.cards.len(), &picked)?
+        .into_iter()
+        .unzip();
     let mut live = setup_of(&told, sampling, chances)?;
-    live.setup.machine.drafter = drafting.map(|Drafting { first, further }| Drafter {
+    live.setup.lies = lies;
+    live.setup.drafting = drafting.map(|Drafting { first, further }| Drafter {
         first: Seconds::ms(first.milliseconds),
         further: Seconds::ms(further.milliseconds),
     });
@@ -272,7 +315,12 @@ pub fn setup_of(
     let machine = machine(told, sampling, &mut ages)?;
     let (name, age) = ages.0.expect("a speed at least");
     Ok(Live {
-        setup: Setup { machine, model },
+        setup: Setup {
+            machine,
+            model,
+            lies: Vec::new(),
+            drafting: None,
+        },
         oldest: (name, Seconds(age)),
     })
 }
@@ -430,29 +478,41 @@ fn sizes(told: &Told) -> Vec<StepTimes> {
     sizes.into_iter().filter_map(times).collect()
 }
 
-/// Each expert's chance by its share of the picks told, layer by layer, none for those a layer has less than another.
-fn chances(layers: &[LayerExperts], picked: &Picked) -> Result<Vec<Chance>, LiveError> {
+/// Each expert's chance by its share of the picks told, and the pool it lies in where the first `cards` places
+/// are cards, layer by layer; none, on the disk, for those a layer has less than another.
+fn lying(
+    layers: &[LayerExperts],
+    cards: usize,
+    picked: &Picked,
+) -> Result<Vec<(Chance, PoolId)>, LiveError> {
+    let pool = |place: usize| match place.cmp(&cards) {
+        Ordering::Less => pool_of(place),
+        Ordering::Equal => HOST,
+        Ordering::Greater => DISK,
+    };
     let most = layers.iter().map(|layer| layer.experts).max();
     let most = most.unwrap_or(0) as usize;
-    let mut chances = Vec::new();
+    let mut all = Vec::new();
     for layer in layers {
         let (row, want) = (layer.row, layer.experts as usize);
         let mut shares = vec![None; want];
         let places = picked.layers.get(row).map_or(&[][..], Vec::as_slice);
-        for (id, share) in (places.iter()).flat_map(|row| row.experts.iter().zip(&row.shares_ppm)) {
-            if let Some(told) = shares.get_mut(*id) {
-                *told = Some(Chance(*share));
+        for (place, row) in places.iter().enumerate() {
+            for (id, share) in row.experts.iter().zip(&row.shares_ppm) {
+                if let Some(told) = shares.get_mut(*id) {
+                    *told = Some((Chance(*share), pool(place)));
+                }
             }
         }
-        let told: Vec<Chance> = shares.into_iter().flatten().collect();
+        let told: Vec<(Chance, PoolId)> = shares.into_iter().flatten().collect();
         if told.len() != want {
             let got = told.len();
             return Err(LiveError::Experts { row, got, want });
         }
-        chances.extend(told);
-        chances.resize(chances.len() + most - want, Chance(0.0));
+        all.extend(told);
+        all.resize(all.len() + most - want, (Chance(0.0), DISK));
     }
-    Ok(chances)
+    Ok(all)
 }
 
 /// The model of `layers`, whose experts are as likely as `chances` say, each layer's as many as the most.

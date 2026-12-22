@@ -28,7 +28,8 @@
 //! - Bringing a row up to date takes the time its device tells, beside all else, other rows among it.
 //! - Jitter, where asked for, adds a random delay of up to its length to each copy after its bytes
 //!   are moved, which holds the lane's slot but not its rate. It is off by default.
-//! - The run starts cold: the disk holds every expert and the other pools none.
+//! - The run starts from where the experts are said to lie, or cold: the disk holds every expert and the other
+//!   pools none.
 //! - After the last token, the copies already running or ready are left to finish.
 
 #[cfg(test)]
@@ -39,7 +40,7 @@ use crate::executor::{
     Wait, Waiting,
 };
 use crate::heat::Heats;
-use crate::machine::{Machine, Run};
+use crate::machine::{Drafter, Machine, Run};
 use crate::model::{LayerType, Model};
 use crate::plan::{Item, Plan, Transition};
 use crate::recording::{self, Recording};
@@ -70,6 +71,26 @@ pub struct Workload {
     pub seed: u64,
     /// The most random delay added to each copy; none where zero.
     pub jitter: Seconds,
+}
+
+/// What a simulation starts from: where the experts lie, and the plan with the transition from there to it.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub held: Holdings,
+    pub transition: Transition,
+    pub plan: Plan,
+}
+
+impl Start {
+    /// That of `plan`, with `transition` to it, where only the disks of `machine` hold experts.
+    pub fn cold(machine: &Machine, model: &Model, (transition, plan): (Transition, Plan)) -> Self {
+        let held = Holdings::cold(machine, model);
+        Self {
+            held,
+            transition,
+            plan,
+        }
+    }
 }
 
 /// What stops a simulation.
@@ -105,7 +126,7 @@ pub fn simulate(
     plan: &Plan,
     workload: &Workload,
 ) -> Result<Trace, SimError> {
-    let first = (transition.clone(), plan.clone());
+    let first = Start::cold(machine, model, (transition.clone(), plan.clone()));
     let mut goes_on = |_, _: &Holdings, _: &Heats| None;
     simulate_by(machine, model, first, &mut goes_on, workload, None)
 }
@@ -119,7 +140,7 @@ pub fn play(
     workload: &Workload,
     recording: &Recording,
 ) -> Result<Trace, SimError> {
-    let first = (transition.clone(), plan.clone());
+    let first = Start::cold(machine, model, (transition.clone(), plan.clone()));
     let mut goes_on = |_, _: &Holdings, _: &Heats| None;
     simulate_by(
         machine,
@@ -137,7 +158,7 @@ pub fn play(
 pub fn simulate_by(
     machine: &Machine,
     model: &Model,
-    first: (Transition, Plan),
+    first: Start,
     planner: &mut Planner<'_>,
     workload: &Workload,
     recording: Option<&Recording>,
@@ -154,13 +175,70 @@ pub fn simulate_by(
         recording.ok_or(SimError::Unrecorded)?;
         machine.drafter.ok_or(SimError::Drafter)?;
     }
-    let held = Holdings::cold(machine, model);
-    let (transition, plan) = first.clone();
+    let Start {
+        held,
+        transition,
+        plan,
+    } = first;
+    let first = (transition.clone(), plan.clone());
     let executor = Executor::new(machine.clone(), model, transition, plan, held)?;
     let mut sim = Sim::new(machine, model, first, planner, workload, executor);
     sim.recording = recording;
     sim.run()?;
     Ok(sim.finish())
+}
+
+/// What the experts take in the drafter's runs of `recording` where they lie as `held` says, a typical step's:
+/// until its first draft and for each one after it.
+pub fn drafting_experts(
+    machine: &Machine,
+    model: &Model,
+    held: &Holdings,
+    recording: &Recording,
+) -> Drafter {
+    let took = |run: &recording::Run| {
+        let bytes = model.expert_bytes[run.layer.0 as usize];
+        let picks = run.picks.iter().filter_map(|&(index, tokens)| {
+            let layer = run.layer;
+            let lies = |pool| held.holds(pool, ExpertId { layer, index });
+            Some((machine.fastest(bytes, lies)?, tokens))
+        });
+        drafted(machine, bytes, picks).0
+    };
+    let steps = (0..recording.tokens().0).filter_map(|token| recording.step(Cycle(token)));
+    let (mut first, mut further) = ((0.0, 0), (0.0, 0));
+    for step in steps.filter(|step| !step.drafts.is_empty()) {
+        let runs = |drafts| step.runs_for(drafts).map(took).sum::<f64>();
+        let (one, all) = (runs(1), runs(step.drafts.len()));
+        first = (first.0 + one, first.1 + 1);
+        further = (further.0 + all - one, further.1 + step.drafts.len() - 1);
+    }
+    let each = |(all, count): (f64, usize)| Seconds(all / count.max(1) as f64);
+    Drafter {
+        first: each(first),
+        further: each(further),
+    }
+}
+
+/// What a drafter's `picks` of experts of `bytes` take, each run as it says for so many tokens: the reads one
+/// after another, then the slowest device.
+fn drafted(
+    machine: &Machine,
+    bytes: Bytes,
+    picks: impl IntoIterator<Item = (Run, Tokens)>,
+) -> Seconds {
+    let mut over = vec![Bytes(0); machine.devices.len()];
+    let mut read = Seconds(0.0);
+    for (run, tokens) in picks {
+        if let Some(lane) = run.read {
+            read += bytes.at(machine.lane(lane).rates.at(1));
+        }
+        over[usize::from(run.device.0)] += machine.device(run.device).over(bytes, tokens);
+    }
+    let ran = machine.devices.iter().zip(over);
+    let ran = ran.filter(|(_, over)| over.0 > 0);
+    let ran = ran.map(|(device, over)| device.goes(over).0);
+    read + Seconds(ran.fold(0.0, f64::max))
 }
 
 /// Something due at a time.
@@ -499,8 +577,7 @@ impl<'a, 'p> Sim<'a, 'p> {
     /// What the experts take that a drafter's `run` picked, where they lie now.
     fn drafts(&mut self, run: &recording::Run) -> Result<Seconds, SimError> {
         let bytes = self.model.expert_bytes[run.layer.0 as usize];
-        let mut over = vec![Bytes(0); self.machine.devices.len()];
-        let mut read = Seconds(0.0);
+        let mut picks = Vec::with_capacity(run.picks.len());
         for &(index, tokens) in &run.picks {
             let expert = ExpertId {
                 layer: run.layer,
@@ -512,15 +589,10 @@ impl<'a, 'p> Sim<'a, 'p> {
                 let took = bytes.at(self.machine.lane(lane).rates.at(1));
                 self.picks_read.count += 1;
                 self.picks_read.seconds += took;
-                read += took;
             }
-            let device = self.machine.device(found.device);
-            over[usize::from(found.device.0)] += device.over(bytes, tokens);
+            picks.push((found, tokens));
         }
-        let ran = self.machine.devices.iter().zip(over);
-        let ran = ran.filter(|(_, over)| over.0 > 0);
-        let ran = ran.map(|(device, over)| device.goes(over).0);
-        Ok(read + Seconds(ran.fold(0.0, f64::max)))
+        Ok(drafted(self.machine, bytes, picks))
     }
 
     /// Tells the executor of `input` and carries out what it asks for.

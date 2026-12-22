@@ -5,7 +5,7 @@ use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
 use crate::model::Model;
 use crate::plan::{Entry, Plan, Target, Transition};
-use crate::sim::{Workload, simulate_by};
+use crate::sim::{Start, Workload, simulate_by};
 use crate::trace::Trace;
 use crate::units::{
     Bytes, Chance, ExpertId, Experts, LaneId, Layer, Layers, Picks, PlaceCount, PoolId, Rate,
@@ -511,7 +511,7 @@ fn sized(sizes: &[u64], seed: u64) -> Model {
 /// they pick as `told` says.
 fn planned(machine: &Machine, [told, text]: [&Model; 2], tokens: u32) -> Trace {
     let planner = Hottest::new(machine, told).unwrap();
-    let first = planner.first(&Heats::steady(told));
+    let first = Start::cold(machine, text, planner.first(&Heats::steady(told)));
     let mut next = |_, base: &Holdings, heats: &Heats| planner.next(base, heats);
     let workload = Workload {
         tokens: Tokens(tokens),

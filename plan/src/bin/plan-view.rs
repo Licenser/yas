@@ -14,9 +14,10 @@ use yas_plan::executor::Holdings;
 use yas_plan::heat::Heats;
 use yas_plan::live::{self, Live, LiveError, Setup};
 use yas_plan::page::page;
+use yas_plan::plan::{Plan, Transition};
 use yas_plan::planner::{Hottest, PlannerError};
 use yas_plan::recording::{Recording, RecordingError};
-use yas_plan::sim::{SimError, Workload, simulate_by};
+use yas_plan::sim::{SimError, Start, Workload, drafting_experts, simulate_by};
 use yas_plan::trace::Trace;
 use yas_plan::units::{Layers, Seconds, StepTokens, Tokens};
 
@@ -174,6 +175,8 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
             let setup = |machine| Setup {
                 machine,
                 model: model.clone(),
+                lies: Vec::new(),
+                drafting: None,
             };
             args.machine.iter().map(machine).map(setup).collect()
         }
@@ -185,9 +188,16 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
     let picks = args.picks.as_deref().map(read).transpose()?;
     mkdir(&args.out)?;
     for setup in setups {
-        let Setup { machine, model } = &setup;
+        let model = &setup.model;
         let recording = picks.as_deref().map(|picks| Recording::parse(picks, model));
         let recording = recording.transpose()?;
+        let held = setup.held()?;
+        let mut machine = setup.machine.clone();
+        if let (Some(told), Some(held), Some(recording)) = (setup.drafting, &held, &recording) {
+            let experts = drafting_experts(&machine, model, held, recording);
+            machine.drafter = Some(told.without(experts));
+        }
+        let machine = &machine;
         let all = recording.as_ref().map_or(Tokens(32), Recording::tokens);
         let workload = Workload {
             tokens: args.tokens.map_or(all, Tokens),
@@ -196,9 +206,20 @@ fn run(args: &Simulate) -> Result<(), ViewError> {
             jitter: Seconds::ms(args.jitter_ms),
         };
         let hottest = Hottest::new(machine, model)?.for_steps_of(StepTokens(args.drafts + 1));
-        let first = match args.plans {
-            Plans::Hottest => hottest.first(&Heats::steady(model)),
-            Plans::Example => example::example_plan(machine, model, settings)?,
+        let first = match (args.plans, held) {
+            // Where the experts lie already, the first step runs with them there.
+            (Plans::Hottest, Some(held)) => Start {
+                held,
+                transition: Transition::default(),
+                plan: Plan::new(model.layers, Vec::new()),
+            },
+            (Plans::Hottest, None) => {
+                Start::cold(machine, model, hottest.first(&Heats::steady(model)))
+            }
+            (Plans::Example, _) => {
+                let first = example::example_plan(machine, model, settings)?;
+                Start::cold(machine, model, first)
+            }
         };
         let mut next = |_, base: &Holdings, heats: &Heats| match args.plans {
             Plans::Hottest => hottest.next(base, heats),

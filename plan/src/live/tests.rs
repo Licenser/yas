@@ -1,7 +1,8 @@
-use super::{LiveError, setup};
+use super::{HOST, LiveError, Setup, pool_of, setup};
 use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
+use crate::machine::Drafter;
 use crate::model::LayerType;
 use crate::plan::Item;
 use crate::planner::Hottest;
@@ -322,11 +323,37 @@ fn layers_may_have_experts_of_their_own_number() {
     assert!(transition.moves.iter().all(|entry| model.has(entry.expert)));
 }
 
-/// A yas that drafted tells what its drafter takes.
+/// The experts lie where told, each in the smallest place that holds it, and one more than a pool has places
+/// for is named.
 #[test]
-fn a_machine_has_the_times_of_the_drafter_told() {
+fn the_experts_lie_where_told() {
+    let setup = made(&stats(), &experts()).unwrap().setup;
+    let held = setup.held().unwrap().unwrap();
+    let on_card = |expert| held.place(pool_of(0), expert).map(|place| place.0);
+    let places: Vec<_> = setup.model.every().map(on_card).collect();
+    let (small, large) = (Some(1_000_000), Some(2_000_000));
+    assert_eq!(places, [small, None, small, None, None, large, None, None]);
+    let in_memory = setup
+        .model
+        .every()
+        .filter(|&expert| held.holds(HOST, expert));
+    assert_eq!(in_memory.count(), 5);
+
+    let mut full = setup.clone();
+    full.lies[4] = pool_of(0);
+    assert!(matches!(full.held(), Err(LiveError::Room { pool, .. }) if pool == pool_of(0)));
+    let untold = Setup {
+        lies: Vec::new(),
+        ..setup
+    };
+    assert!(untold.held().unwrap().is_none());
+}
+
+/// A yas that drafted tells what making drafts takes, its drafter's experts included.
+#[test]
+fn a_setup_has_the_times_of_the_drafting_told() {
     let mut stats = stats();
-    let drafter = |stats: &Value| made(stats, &experts()).unwrap().setup.machine.drafter;
+    let drafter = |stats: &Value| made(stats, &experts()).unwrap().setup.drafting;
     assert_eq!(drafter(&stats), None);
     let took = |ms: f64| json!({"milliseconds": ms, "age_seconds": 1.0});
     stats["drafting"] = json!({"first": took(2.5), "further": took(0.5)});
@@ -335,4 +362,10 @@ fn a_machine_has_the_times_of_the_drafter_told() {
         [1, 3].map(|drafts| told.takes(Tokens(drafts))),
         [2.5, 3.5].map(Seconds::ms)
     );
+    let experts = Drafter {
+        first: Seconds::ms(0.5),
+        further: Seconds::ms(0.75),
+    };
+    let left = told.without(experts);
+    assert_eq!([left.first, left.further], [2.0, 0.0].map(Seconds::ms));
 }
