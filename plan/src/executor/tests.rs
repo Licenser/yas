@@ -1004,6 +1004,51 @@ fn a_layer_waits_for_the_moves_of_a_transition_due_by_its_start() {
     assert_eq!(started(&out), Some(Item::Layer(Layer(0))));
 }
 
+/// However many cycles a copy is late, its layer runs the expert from the host meanwhile, and from the card
+/// at its first start after the copy is there.
+#[test]
+fn a_layer_goes_on_without_a_late_copy_of_an_expert_the_host_holds() {
+    for late in 1..4 {
+        let moves = vec![entry(0, vec![at_first(CARD, UP)])];
+        let mut executor = moving(machine(4, 4, 1), moves, Vec::new(), &[(HOST, 0)]);
+        let copy = go_on(&mut executor);
+        assert_eq!(copied(&copy), [(0, CARD)]);
+        for cycle in 0..late {
+            let out = reach(&mut executor, cycle, start(0));
+            assert_eq!(
+                (started(&out), expired(&out)),
+                (Some(Item::Layer(Layer(0))), 0)
+            );
+            assert_eq!(executor.run(expert(0)).unwrap().0.from, HOST);
+        }
+        finish(&mut executor, &copy);
+        let row = go_on(&mut executor);
+        assert_eq!(updates(&row), [(late, 0, CARD)]);
+        finish(&mut executor, &row);
+        let out = reach(&mut executor, late, start(0));
+        assert_eq!(started(&out), Some(Item::Layer(Layer(0))));
+        assert_eq!(executor.run(expert(0)).unwrap().0.from, CARD);
+        assert_eq!(executor.transition(), None);
+    }
+}
+
+/// The plan finds an expert where the transition took it, so its layer waits for that however late it is.
+#[test]
+fn a_layer_waits_for_a_copy_that_the_plan_goes_on_from() {
+    let moves = vec![entry(0, vec![at_first(CARD, UP)])];
+    let steps = vec![dropped(CARD, end(0)), held(CARD, UP, end(1))];
+    let plan = vec![entry(0, steps)];
+    let mut executor = moving(machine(4, 4, 1), moves, plan, &[(HOST, 0)]);
+    let copy = go_on(&mut executor);
+    let out = reach(&mut executor, 0, start(0));
+    assert_eq!((started(&out), expired(&out)), (None, 1));
+    let row = finish(&mut executor, &copy);
+    assert_eq!(
+        started(&finish(&mut executor, &row)),
+        Some(Item::Layer(Layer(0)))
+    );
+}
+
 #[test]
 fn a_transition_goes_on_into_the_next_cycles() {
     let later = Action {

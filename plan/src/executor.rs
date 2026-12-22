@@ -37,7 +37,9 @@
 //! once the layer ran; an expert that left has to be out of it before the layer runs.
 //!
 //! Every copy started runs to its end, and an event, an item's start or end, happens once every step due
-//! by it is done: a layer waits for its copies. The steps an event had to wait for are counted.
+//! by it is done. A step of the transition that is late falls due a cycle later instead where a device can run
+//! its expert from where that lies: a layer waits only for experts it could not run otherwise. The steps an
+//! event had to wait for are counted.
 //!
 //! A looped layer runs once more as often as it is asked to, beside the item computed. Such a run starts once
 //! its rows name no expert that left, and its experts leave no pool and its rows stay as they are until it
@@ -450,6 +452,15 @@ struct Cursor {
     /// The pool its step brought the expert to, on the way to the step's own.
     on_the_way: Option<PoolId>,
     wait: Option<Wait>,
+    /// How many cycles later than planned its steps are due, as layers went on without them.
+    later: Cycles,
+}
+
+impl Cursor {
+    /// When `action`, a step in `cycle`, is due.
+    fn due(&self, cycle: Cycle, action: &Action) -> Event {
+        Event::expiry(cycle + self.later, action.expiry)
+    }
 }
 
 /// Where the entries of a list are.
@@ -511,9 +522,7 @@ fn soonest(list: List, entry: &Entry, cursor: &Cursor) -> Option<Event> {
         List::Plan => 0,
     };
     let steps = entry.steps.get(from..).unwrap_or_default();
-    let expiries = steps
-        .iter()
-        .map(|action| Event::expiry(cursor.cycle, action.expiry));
+    let expiries = steps.iter().map(|action| cursor.due(cursor.cycle, action));
     expiries.min()
 }
 
@@ -551,7 +560,7 @@ fn undone(
                 step,
             },
             expert: entry.expert,
-            expiry: Event::expiry(cycle, action.expiry),
+            expiry: cursor.due(cycle, action),
         })
     });
     steps.filter(move |step| step.expiry <= event)
@@ -740,6 +749,18 @@ impl Executor {
                 .any(|(_, one, _)| one.layer == layer)
     }
 
+    /// How many moves of the experts of `layer` the transition and the plan have, those done too.
+    pub fn moves_of(&self, layer: Layer) -> usize {
+        let at = layer.0 as usize;
+        let leaving = self.state.leaving.iter();
+        let leaving = leaving.filter(|(_, one, _)| one.layer == layer).count();
+        let lists = self.lists();
+        leaving
+            + lists
+                .map(|(.., progress)| progress.ranks[at].len())
+                .sum::<usize>()
+    }
+
     /// Has happen whatever waits for nothing more.
     fn go_on(&mut self, out: &mut Vec<Output>) {
         loop {
@@ -921,10 +942,45 @@ impl Executor {
             cycle: self.place.cycle,
             moment: Moment { item, edge },
         };
+        self.put_off(event);
         self.due = Some(event);
         let before = out.len();
         out.extend(self.undone(event).map(Output::WouldExpire));
         self.counts.would_expire += (out.len() - before) as u64;
+    }
+
+    /// Has the transition's moves that `event` would wait for fall due a cycle later, where a device can run
+    /// their experts from where they lie.
+    fn put_off(&mut self, event: Event) {
+        let Some((once, progress)) = &mut self.transition else {
+            return;
+        };
+        if !progress.due_by(event) {
+            return;
+        }
+        let entries = ranked(&once.moves).zip(&mut progress.cursors);
+        for ((rank, entry), cursor) in entries {
+            let expert = entry.expert;
+            let waits = |cursor: &Cursor| {
+                let mut due = undone((List::Transition, rank), entry, cursor, event);
+                due.next().is_some()
+            };
+            let layout = &self.state.layout;
+            let mut pools = self.machine.pool_ids().map(|(id, _)| id);
+            let mut runs =
+                || pools.any(|pool| !self.machine.is_disk(pool) && layout.holds(pool, expert));
+            // The plan moves its experts from where the transition took them.
+            let planned = || self.plan.entries.iter().any(|other| other.expert == expert);
+            if !waits(cursor) || !runs() || planned() {
+                continue;
+            }
+            while waits(cursor) {
+                cursor.later.0 += 1;
+            }
+        }
+        let entries = once.moves.iter().zip(&progress.cursors);
+        let bounds = entries.filter_map(|(entry, cursor)| soonest(List::Transition, entry, cursor));
+        progress.soonest = bounds.min();
     }
 
     /// Takes in that `event` happens: an item that starts is computed, and one that ends makes way for
@@ -1135,8 +1191,7 @@ impl Executor {
         if let Some(way) = cursor.on_the_way.take() {
             self.state.leaving.push((instance, entry.expert, way));
         }
-        let expiry = entry.steps[instance.step.0 as usize].expiry;
-        let due = Event::expiry(instance.cycle, expiry);
+        let due = cursor.due(instance.cycle, &entry.steps[instance.step.0 as usize]);
         if !listed {
             self.rows.arrived(pool, entry.expert.layer, due);
         }
@@ -1265,7 +1320,7 @@ impl Walk<'_> {
                         // A copy that a plan asks for stays, though it was only on the way before.
                         let stays = |&(_, other, at): &(_, _, _)| (other, at) != (expert, pool);
                         self.state.leaving.retain(stays);
-                        let due = Event::expiry(cursor.cycle, action.expiry);
+                        let due = cursor.due(cursor.cycle, action);
                         if !moving.listed.has(pool) {
                             self.rows.arrived(pool, expert.layer, due);
                         }
