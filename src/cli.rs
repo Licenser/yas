@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
+use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
@@ -109,6 +110,11 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_CACHE_RAM")]
     cache_ram: Option<Mebibytes>,
 
+    /// How a conversation's keys and values are kept (Qwen4), f16 unless set: q8 takes about half the
+    /// memory, for longer or more conversations, and changes the answers slightly.
+    #[arg(long, env = "YAS_CACHE_PRECISION", value_enum)]
+    cache_precision: Option<Precision>,
+
     /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
     /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
@@ -194,6 +200,7 @@ impl ModelOptions {
             }),
             slots: Slots(self.slots),
             cache_ram: self.cache_ram.map(|ram| ram.0),
+            cache_precision: self.cache_precision,
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),
         }

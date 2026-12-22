@@ -7,6 +7,7 @@ mod tests;
 
 use super::Model;
 use super::asked::{Answer, Answers, Asked, DraftSource, Drafts};
+use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
@@ -153,6 +154,17 @@ impl Architecture {
         }
     }
 
+    /// The architecture, its keys and values kept in `precision`.
+    fn keeping(self, precision: Precision) -> Self {
+        match self {
+            Self::Qwen4(mut config) => {
+                config.attention.kept = precision;
+                Self::Qwen4(config)
+            }
+            Self::DeepSeek(_) => self,
+        }
+    }
+
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any.
     fn answers(&self, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
         Ok(match self {
@@ -164,6 +176,7 @@ impl Architecture {
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
                     own_drafts: Answer::Cannot("the model has no next-token layer"),
+                    cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                 }
             }
             Self::Qwen4(config) => {
@@ -175,6 +188,7 @@ impl Architecture {
                     drafter: next,
                     draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
                     own_drafts: next,
+                    cache_precision: Answer::Acts,
                 }
             }
         })
@@ -334,6 +348,9 @@ impl Opened {
         let (mut asked, notes) = asked.within(answers);
         for note in notes {
             tracing::warn!("{note}");
+        }
+        if let Some(precision) = asked.cache_precision {
+            architecture = architecture.keeping(precision);
         }
         let drafter = match (&asked.drafts, drafter) {
             (

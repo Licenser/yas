@@ -1,4 +1,5 @@
 use super::Cli;
+use crate::attention::kept::Precision;
 use crate::gpu::Bytes;
 use crate::model::asked::DraftSource;
 use clap::Parser;
@@ -61,6 +62,17 @@ fn memory_is_given_in_units() {
         let error = saved(&["yas", option, &(most + 1).to_string()]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
+}
+
+/// Keys and values are kept as the model does by default unless a precision is named.
+#[test]
+fn a_cache_precision_is_named() {
+    let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked().cache_precision);
+    assert_eq!(asked(&["yas"]).unwrap(), None);
+    let named = |name| asked(&["yas", "--cache-precision", name]);
+    assert_eq!(named("f16").unwrap(), Some(Precision::Halves));
+    assert_eq!(named("q8").unwrap(), Some(Precision::Bytes));
+    assert_eq!(named("q4").unwrap_err().kind(), ErrorKind::InvalidValue);
 }
 
 /// LoRAs are given by file, each with a scale or applied once, and several at a time.

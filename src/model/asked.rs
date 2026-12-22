@@ -3,6 +3,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 
+use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
@@ -37,6 +38,8 @@ pub struct Asked {
     pub slots: Slots,
     /// The most host memory for conversations that left the cards, as much as they leave free if none.
     pub cache_ram: Option<Bytes>,
+    /// How keys and values are kept, as the model does by default if none.
+    pub cache_precision: Option<Precision>,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
@@ -73,6 +76,7 @@ pub(super) struct Answers {
     pub drafter: Answer,
     pub draft_card: Answer,
     pub own_drafts: Answer,
+    pub cache_precision: Answer,
 }
 
 /// What the start says of an option given that the model does not act on.
@@ -118,6 +122,12 @@ impl Asked {
                 card: (answers.draft_card).keep("--draft-card", card, &mut notes),
             })
         });
-        (Self { drafts, ..self }, notes)
+        let precision = answers.cache_precision;
+        let asked = Self {
+            drafts,
+            cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
+            ..self
+        };
+        (asked, notes)
     }
 }

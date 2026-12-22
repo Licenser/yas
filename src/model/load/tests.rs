@@ -1,6 +1,7 @@
 use super::{
     Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, room_for_weights,
 };
+use crate::attention::kept::Precision;
 use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
 use crate::gguf::{Gguf, Metadata, Value};
@@ -186,5 +187,27 @@ fn a_drafters_file_brings_the_next_token_layer() {
         each_of(slice::from_ref(shared), |whole| {
             assert!(got == drafted(&whole.model), "as the layer of its own");
         });
+    }
+}
+
+/// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
+#[test]
+fn a_model_keeps_the_cache_in_the_precision_asked_for() {
+    let whole = tiny(LEVELS, VOCAB);
+    let path = whole.paths().next().unwrap();
+    for (cache_precision, want) in [
+        (None, Precision::Halves),
+        (Some(Precision::Halves), Precision::Halves),
+        (Some(Precision::Bytes), Precision::Bytes),
+    ] {
+        let asked = Asked {
+            cache_precision,
+            ..nothing()
+        };
+        let (opened, _) = Opened::open(path, asked, &Arc::default()).unwrap();
+        let Architecture::Qwen4(config) = opened.architecture else {
+            unreachable!("a Qwen4 model")
+        };
+        assert_eq!(config.attention.kept, want);
     }
 }

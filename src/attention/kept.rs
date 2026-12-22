@@ -7,14 +7,18 @@ mod tests;
 use super::{AttentionKernels, HeadsIn, Prepare, Stored, bytes, fours};
 use crate::gpu::{Bytes, GpuError, Slice};
 use crate::sequence::{Part, Walk};
+use clap::ValueEnum;
 use half::f16;
 
 /// How the values of kept keys and values are stored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Precision {
+    /// 16-bit floats.
     #[default]
+    #[value(name = "f16")]
     Halves,
-    /// 8 bits, as [`bytes`] lays heads out.
+    /// 8-bit integers with a scale for every 32.
+    #[value(name = "q8")]
     Bytes,
 }
 
