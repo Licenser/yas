@@ -510,6 +510,12 @@ impl<'a> Planned<'a> {
         layer.is_none_or(|layer| self.ledger.executor().still(layer))
     }
 
+    /// How many moves the plan has of experts of the layer of row `row`.
+    pub(super) fn moves_of(&self, row: usize) -> usize {
+        let layer = self.ledger.layer(row);
+        layer.map_or(0, |layer| self.ledger.executor().moves_of(layer))
+    }
+
     /// Notes that experts left lent memory.
     pub(super) fn lent_left(&mut self) {
         self.changed = true;

@@ -2162,9 +2162,23 @@ pub struct Held<'p, 'a> {
 }
 
 impl<'a> Held<'_, 'a> {
-    /// Whether the pass's card runs every expert of the layer of `moe`.
+    /// Whether the pass's card runs every expert of the layer of `moe`, those of work captured until its launch.
     fn whole(&self, moe: &Moe) -> bool {
-        self.state.cards[self.here].copies(moe.row).count() == moe.routed.count()
+        let card = &self.state.cards[self.here];
+        card.copies(moe.row).count() == moe.routed.count()
+            && (!card.gpu.is_capturing() || self.still(moe))
+    }
+
+    /// Whether the experts of `moe` stay where they are until the pass has run it.
+    pub(super) fn still(&self, moe: &Moe) -> bool {
+        (self.state.planned.as_ref()).is_none_or(|planned| planned.still(moe.row))
+    }
+
+    /// Whether work captured for `tokens` tokens picks by the table of `moe` as the plan's moves leave it: the
+    /// table stays where it is as long as one expert does, those of a layer being alike.
+    fn keeps_table(&self, moe: &Moe, tokens: usize) -> bool {
+        let moves = (self.state.planned.as_ref()).map_or(0, |planned| planned.moves_of(moe.row));
+        self.picks_here(moe, tokens) && self.state.cards[self.here].copies(moe.row).count() > moves
     }
 
     /// The lane for rows to copy beside the experts: while copies fill a memory, the work's, instead
@@ -2204,15 +2218,16 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Whether the work of the layer of `moe` for `tokens` tokens may be captured ahead: its experts stay where
-    /// they are until the pass has run it, and where any may move, the pass's card has a price for a run of
-    /// that size, which a capture does not time.
+    /// they are until the pass has run it, or it picks them by a table that is brought up to date before the
+    /// work is launched; and where any may move, the pass's card has a price for a run of that size, which a
+    /// capture does not time.
     #[must_use]
     pub fn captures(&self, moe: &Moe, tokens: usize) -> bool {
-        let (planned, card) = (self.state.planned.as_ref(), &self.state.cards[self.here]);
+        let card = &self.state.cards[self.here];
         let table = card.table(moe.row);
         let timed =
             table.is_none_or(|table| card.prices(tokens, table.over(tokens, moe.router.used())));
-        (self.settled || timed) && planned.is_none_or(|planned| planned.still(moe.row))
+        (self.settled || timed) && (self.still(moe) || self.keeps_table(moe, tokens))
     }
 
     /// Whether the GPU picks among the experts of `moe` by itself for `tokens` tokens, by

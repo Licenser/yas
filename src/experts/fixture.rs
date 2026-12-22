@@ -1,11 +1,11 @@
 //! Layers of experts for the tests, and places to run them in.
 
 use super::placement::Seat;
-use super::places::{Blocks, Places, Settings};
+use super::places::{Blocks, Held, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
 use crate::gguf::fixture::{Spec, model, spec};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Buffer, Bytes, Gpu, Tokens, opened};
+use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::fixture::drawn_within;
 use crate::rows::{RowKernels, Score};
@@ -178,7 +178,8 @@ pub(super) fn wait_for_copies(gpu: &Gpu) {
 }
 
 /// Runs the few tokens of `x` through `layers` in one pass, the GPU picking among their experts by itself,
-/// as a model runs a step: each layer's outputs of the picks, a row each in their order, or their sums where
+/// as a model runs a step, each layer's work captured ahead where it can be while the
+/// queues go unsynced: each layer's outputs of the picks, a row each in their order, or their sums where
 /// the card has none of its experts.
 pub(super) fn step<'a>(places: &Places<'a>, layers: &[Moe<'a>], x: &[f32]) -> Vec<Vec<f32>> {
     step_from(places, 0, layers, x)
@@ -191,6 +192,16 @@ pub(super) fn step_from<'a>(
     layers: &[Moe<'a>],
     x: &[f32],
 ) -> Vec<Vec<f32>> {
+    step_ahead(places, first, layers, x).0
+}
+
+/// As [`step_from`], and how many layers were captured ahead whose experts a plan still had to move.
+pub(super) fn step_ahead<'a>(
+    places: &Places<'a>,
+    first: usize,
+    layers: &[Moe<'a>],
+    x: &[f32],
+) -> (Vec<Vec<f32>>, usize) {
     let gpu = places.first().unwrap();
     let kernels = RowKernels::new(gpu).unwrap();
     let tokens = x.len() / layers[0].width();
@@ -198,20 +209,42 @@ pub(super) fn step_from<'a>(
     let mut held = (places.pass(Some(gpu), rows, tokens, None)).unwrap();
     held.ready(layers).unwrap();
     let x = gpu.upload(x).unwrap();
-    let outs = layers.iter().map(|moe| {
+    let start = |moe: &Moe<'a>, held: &Held<'_, 'a>| {
+        let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights))
+    };
+    let mut graphs: Vec<Graph> = layers.iter().map(|_| Graph::default()).collect();
+    let (mut captured, mut moving) = (None, 0);
+    let outs = layers.iter().enumerate().map(|(at, moe)| {
         held.enter(Some(moe)).unwrap();
-        if !held.picks_here(moe, tokens) {
+        let picking = if let Some(picking) = captured.take() {
+            gpu.launch(&mut graphs[at]).unwrap();
+            picking
+        } else if held.picks_here(moe, tokens) {
+            start(moe, &held).unwrap()
+        } else {
             let early = held.start(moe, Tokens::Floats(&x)).unwrap();
             return held.finish(moe, Tokens::Floats(&x), early).unwrap();
+        };
+        let next = layers.get(at + 1).filter(|next| {
+            !gpu.tracks()
+                && gpu.captures()
+                && held.captures(next, tokens)
+                && held.picks_here(next, tokens)
+        });
+        if let Some(next) = next {
+            held.keep_up().unwrap();
+            moving += usize::from(!held.still(next));
+            let work = || start(next, &held);
+            captured = Some(gpu.capture(&mut graphs[at + 1], work).unwrap());
         }
-        let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
-        let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
-        held.finish_picks(moe, picking.unwrap(), tokens).unwrap()
+        held.finish_picks(moe, picking, tokens).unwrap()
     });
     let outs: Vec<Buffer<f32>> = outs.collect();
     held.enter(None).unwrap();
     held.end().unwrap();
-    outs.iter().map(|out| gpu.download(out).unwrap()).collect()
+    let outs = outs.iter().map(|out| gpu.download(out).unwrap());
+    (outs.collect(), moving)
 }
 
 /// A layer and the places its experts lie in.
