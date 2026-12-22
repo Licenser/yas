@@ -97,7 +97,7 @@ const FEW_BIT: [NumberFormat; 7] = [
 ];
 
 /// The other types with kernels that spread.
-const DENSE: [NumberFormat; 14] = [
+const DENSE: [NumberFormat; 16] = [
     NumberFormat::Q2_K,
     NumberFormat::Q3_K,
     NumberFormat::Q4_K,
@@ -110,12 +110,14 @@ const DENSE: [NumberFormat; 14] = [
     NumberFormat::Q2_0,
     NumberFormat::S8_K,
     NumberFormat::S6_K,
+    NumberFormat::S3_K,
+    NumberFormat::S2_E8P,
     NumberFormat::MXFP4,
     NumberFormat::IQ4_NL,
 ];
 
 /// The types with kernels that spread for the floats of the grouped ones.
-const GROUPED: [NumberFormat; 11] = [
+const GROUPED: [NumberFormat; 13] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ2_XS,
     NumberFormat::IQ1_M,
@@ -127,6 +129,8 @@ const GROUPED: [NumberFormat; 11] = [
     NumberFormat::IQ4_NL,
     NumberFormat::S8_K,
     NumberFormat::S6_K,
+    NumberFormat::S3_K,
+    NumberFormat::S2_E8P,
 ];
 
 /// The types with kernels that spread for the floats of the f16 ones.

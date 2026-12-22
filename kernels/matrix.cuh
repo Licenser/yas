@@ -438,10 +438,11 @@ extern "C" __global__ void FOUR_BLOCKS matrix_q6_k(const BlockQ6_K* w, const flo
                 out, rows, cols, tokens);
 }
 
-// The IQ grids and sign patterns, filled from ggml's tables when the host loads the module.
+// The grids and sign patterns, filled from the host's tables when the host loads the module.
 __device__ uint8_t ksigns_iq2xs[128];
 __device__ uint64_t iq2xxs_grid[256];
 __device__ uint64_t iq2xs_grid[512];
+__device__ uint64_t e8p_grid[256];
 __device__ uint64_t iq1s_grid[2048];
 
 // Eight grid magnitudes times `scale`, each negated where its bit of `signs` is set.
@@ -1090,6 +1091,36 @@ struct Iq2XxsLevels {
                 acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[8 * i + 2 * l + 1], acc);
             }
             dot[i] = acc;
+        }
+    }
+};
+
+// As S8_K's, for each eight values their magnitudes' place in the grid, then their signs.
+struct BlockS2_E8P {
+    __half d;
+    uint8_t scales[4];
+    uint16_t qs[32];
+};
+static_assert(sizeof(BlockS2_E8P) == 70, "an S2_E8P block is 70 bytes");
+
+struct S2E8PLevels {
+    using Block = BlockS2_E8P;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const int quarter = (col % 256) / 64;
+        d[0] = d[1] = quarter_scale(block, quarter, 1.0f / 255.0f);
+        uint32_t words[4];
+        closing_words(reinterpret_cast<const uint8_t*>(block.qs + 8 * quarter), words);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint32_t code = words[e / 2] >> (16 * (e % 2));
+            const uint64_t grid = e8p_grid[code & 0xFF];
+            q[2 * e] = signed_bytes(static_cast<uint32_t>(grid), code >> 8 & 0xF);
+            q[2 * e + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), code >> 12 & 0xF);
         }
     }
 };
@@ -2361,6 +2392,8 @@ FEW_PRODUCTS(q5_1, Q5_1Levels)
 FEW_PRODUCTS(q2_0, Q2_0Levels)
 FEW_PRODUCTS(s8_k, S8KLevels)
 FEW_PRODUCTS(s6_k, S6KLevels)
+FEW_PRODUCTS(s3_k, S3KLevels)
+FEW_PRODUCTS(s2_e8p, S2E8PLevels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -2385,6 +2418,8 @@ SINGLE_PRODUCTS(q5_1, Q5_1Levels)
 SINGLE_PRODUCTS(q2_0, Q2_0Levels)
 SINGLE_PRODUCTS(s8_k, S8KLevels)
 SINGLE_PRODUCTS(s6_k, S6KLevels)
+SINGLE_PRODUCTS(s3_k, S3KLevels)
+SINGLE_PRODUCTS(s2_e8p, S2E8PLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`

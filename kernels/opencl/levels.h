@@ -74,6 +74,13 @@ typedef struct {
 } Block_s6_k;
 
 typedef struct {
+    ushort d;
+    uchar scales[4];
+    uchar ql[64];
+    uchar qh[32];
+} Block_s3_k;
+
+typedef struct {
     uchar ql[128];
     uchar qh[64];
     char scales[16];
@@ -548,6 +555,28 @@ inline void decode_s6_k(__global const Block_s6_k* blocks, int col, int* q, floa
     }
 }
 
+// The four lowest bits of `x`, a byte each.
+inline uint bit_bytes(uint x) { return ((x & 0xF) * 0x00204081u) & 0x01010101u; }
+
+#define S3_K_VALUES 256
+#define S3_K_SCALE 32
+#define S3_K_MINIMUMS 0
+#define S3_K_ROWS 1
+#define S3_K_DOTS 0
+// S3_K's levels less 3.5, taken twice under half the scale to be whole.
+inline void decode_s3_k(__global const Block_s3_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_s3_k* block = blocks + col / 256;
+    const int quarter = (col % 256) / 64;
+    d[0] = d[1] = quarter_scale(block->d, block->scales, quarter, 0.5f / 255.0f);
+    uint lows[4], highs[2];
+    closing_words(block->ql + 16 * quarter, lows, 4);
+    closing_words(block->qh + 8 * quarter, highs, 2);
+    for (int k = 0; k < 16; ++k) {
+        const uint low = pair_bytes(lows[k / 4] >> (8 * (k % 4)) & 0xFFu);
+        q[k] = doubled_less(low | bit_bytes(highs[k / 8] >> (4 * (k % 8))) << 2, 0x07070707u);
+    }
+}
+
 // The widest token row the single-token int8 kernels stage in local memory.
 #define STAGED_COLS 8192
 
@@ -832,6 +861,7 @@ inline int reversed(int n, int count) {
 #define DOTS_Q2_0 dots_by_decode_q2_0
 #define DOTS_S8_K dots_by_decode_s8_k
 #define DOTS_S6_K dots_by_decode_s6_k
+#define DOTS_S3_K dots_by_decode_s3_k
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q3_k, Q3_K)
@@ -846,3 +876,4 @@ LEVEL_PRODUCTS(q5_1, Q5_1)
 LEVEL_PRODUCTS(q2_0, Q2_0)
 LEVEL_PRODUCTS(s8_k, S8_K)
 LEVEL_PRODUCTS(s6_k, S6_K)
+LEVEL_PRODUCTS(s3_k, S3_K)

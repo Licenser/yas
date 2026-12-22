@@ -89,6 +89,8 @@ macro_rules! opencl_backend {
                     }
                     WeightType::S8_K => apart(rotated!(matrix, S8_K, Few::Apart)),
                     WeightType::S6_K => apart(rotated!(matrix, S6_K, Few::Apart)),
+                    WeightType::S3_K => apart(rotated!(matrix, S3_K, Few::Apart)),
+                    WeightType::S2_E8P => apart(rotated!(matrix, S2_E8P, Few::Apart)),
                 }
             }
 

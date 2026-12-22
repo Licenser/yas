@@ -129,7 +129,7 @@ const VECTORS: [(NumberFormat, &[u8], &[u8]); 24] = [
 
 /// Blocks of rotated values and the f16 each stands for before it is rotated back, from the self-check that a
 /// Strata file holds of its own formats.
-const ROTATED: [(NumberFormat, &[u8], &[u8]); 2] = [
+const ROTATED: [(NumberFormat, &[u8], &[u8]); 4] = [
     (
         NumberFormat::S8_K,
         include_bytes!("testdata/S8_K.blocks"),
@@ -139,6 +139,16 @@ const ROTATED: [(NumberFormat, &[u8], &[u8]); 2] = [
         NumberFormat::S6_K,
         include_bytes!("testdata/S6_K.blocks"),
         include_bytes!("testdata/S6_K.halves"),
+    ),
+    (
+        NumberFormat::S3_K,
+        include_bytes!("testdata/S3_K.blocks"),
+        include_bytes!("testdata/S3_K.halves"),
+    ),
+    (
+        NumberFormat::S2_E8P,
+        include_bytes!("testdata/S2_E8P.blocks"),
+        include_bytes!("testdata/S2_E8P.halves"),
     ),
 ];
 
@@ -294,6 +304,8 @@ fn scaled_kind() -> impl Strategy<Value = (NumberFormat, Vec<u8>)> {
         Just(NumberFormat::Q2_0),
         Just(NumberFormat::S8_K),
         Just(NumberFormat::S6_K),
+        Just(NumberFormat::S3_K),
+        Just(NumberFormat::S2_E8P),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

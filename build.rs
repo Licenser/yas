@@ -187,7 +187,7 @@ fn preprocessed(source: &Path, defines: &[&str], generated: &Path, sources: &Pat
     )
 }
 
-/// ggml's grids, signs and `IQ4_NL` levels as OpenCL constants, from the tables the host decodes with.
+/// The grids, signs and `IQ4_NL` levels as OpenCL constants, from the tables the host decodes with.
 fn grids_header() -> String {
     fn table<T: std::fmt::LowerHex>(kind: &str, name: &str, values: &[T]) -> String {
         let values: Vec<String> = values.iter().map(|v| format!("0x{v:x}")).collect();
@@ -211,7 +211,7 @@ fn grids_header() -> String {
             )
         });
     [
-        "// ggml's tables, which `build.rs` writes from `src/quant/grids.rs`.\n#pragma once\n"
+        "// The tables of grids and signs, which `build.rs` writes from `src/quant/grids.rs`.\n#pragma once\n"
             .to_owned(),
     ]
     .into_iter()
@@ -223,6 +223,7 @@ fn grids_header() -> String {
         table("uint", "iq3xxs_grid", &grids::IQ3XXS_GRID),
         table("uint", "iq3s_grid", &grids::IQ3S_GRID),
         table("ulong", "iq2s_grid", &grids::IQ2S_GRID),
+        table("ulong", "e8p_grid", &grids::E8P_GRID),
     ])
     .chain(words)
     .collect()

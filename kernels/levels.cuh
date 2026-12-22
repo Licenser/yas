@@ -84,6 +84,15 @@ struct BlockS6_K {
 };
 static_assert(sizeof(BlockS6_K) == 198, "an S6_K block is 198 bytes");
 
+// As S8_K's, each level's low 2 bits and its high one.
+struct BlockS3_K {
+    __half d;
+    uint8_t scales[4];
+    uint8_t ql[64];
+    uint8_t qh[32];
+};
+static_assert(sizeof(BlockS3_K) == 102, "an S3_K block is 102 bytes");
+
 // Whether `Levels` gives a single token's dot products itself, from its grid's values.
 template <typename Levels, typename = void>
 struct HasDots : std::false_type {};
@@ -479,6 +488,31 @@ struct S6KLevels {
             const uint32_t low = nibble_bytes(lows[k / 2] >> (16 * (k % 2)) & 0xFFFFu);
             const uint32_t high = pair_bytes(highs[k / 4] >> (8 * (k % 4)) & 0xFFu);
             q[k] = doubled_less(low | high << 4, 0x3F3F3F3Fu);
+        }
+    }
+};
+
+// The four lowest bits of `x`, a byte each.
+__device__ __forceinline__ uint32_t bit_bytes(uint32_t x) { return ((x & 0xF) * 0x00204081u) & 0x01010101u; }
+
+// S3_K's levels less 3.5, taken twice under half the scale to be whole.
+struct S3KLevels {
+    using Block = BlockS3_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const int quarter = (col % 256) / 64;
+        d[0] = d[1] = quarter_scale(block, quarter, 0.5f / 255.0f);
+        uint32_t lows[4], highs[2];
+        aligned_words(block.ql + 16 * quarter, lows);
+        closing_words(block.qh + 8 * quarter, highs);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint32_t low = pair_bytes(lows[k / 4] >> (8 * (k % 4)) & 0xFFu);
+            q[k] = doubled_less(low | bit_bytes(highs[k / 8] >> (4 * (k % 8))) << 2, 0x07070707u);
         }
     }
 };

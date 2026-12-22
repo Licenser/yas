@@ -82,9 +82,10 @@ impl Loader {
 
 /// Copies the tables the IQ kernels decode with into `matrix`'s globals.
 fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
-    let grids: [(&str, Vec<u8>); 10] = [
+    let grids: [(&str, Vec<u8>); 11] = [
         ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
         ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
+        ("e8p_grid", le_bytes(&grids::E8P_GRID)),
         ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
         ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
         (

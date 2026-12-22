@@ -49,6 +49,10 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (NumberFormat::S8_K, 256, 2 + 4 + 256),
         // d, scales[4], ql[128], qh[64]
         (NumberFormat::S6_K, 256, 2 + 4 + 128 + 64),
+        // d, scales[4], ql[64], qh[32]
+        (NumberFormat::S3_K, 256, 2 + 4 + 64 + 32),
+        // d, scales[4], qs[32] as u16
+        (NumberFormat::S2_E8P, 256, 2 + 4 + 64),
         // d, qs[32]
         (NumberFormat::Q8_0, 32, 2 + 32),
         // d, dmin, scales[12], qs[128]

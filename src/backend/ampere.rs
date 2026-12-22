@@ -131,6 +131,8 @@ impl Backend for Ampere {
             WeightType::Q2_0 => by_row!(Q2_0),
             WeightType::S8_K => rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
             WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
+            WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
+            WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
         }
     }
 

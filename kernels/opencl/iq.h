@@ -520,6 +520,29 @@ inline void dots_iq2_s(__global const Block_iq2_s* blocks, int col, const int* x
     }
 }
 
+typedef struct {
+    ushort d;
+    uchar scales[4];
+    ushort qs[32];
+} Block_s2_e8p;
+
+#define S2_E8P_VALUES 256
+#define S2_E8P_SCALE 32
+#define S2_E8P_MINIMUMS 0
+#define S2_E8P_ROWS 1
+#define S2_E8P_DOTS 0
+inline void decode_s2_e8p(__global const Block_s2_e8p* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_s2_e8p* block = blocks + col / 256;
+    const int quarter = (col % 256) / 64;
+    d[0] = d[1] = quarter_scale(block->d, block->scales, quarter, 1.0f / 255.0f);
+    for (int e = 0; e < 8; ++e) {
+        const uint code = block->qs[8 * quarter + e];
+        const ulong grid = e8p_grid[code & 0xFF];
+        q[2 * e] = signed_bytes((uint)grid, code >> 8 & 0xF);
+        q[2 * e + 1] = signed_bytes((uint)(grid >> 32), code >> 12);
+    }
+}
+
 // The types whose single-token steps take the dot products straight from their grids.
 #define DOTS_IQ2_XXS dots_iq2_xxs
 #define DOTS_IQ2_XS dots_iq2_xs
@@ -528,6 +551,7 @@ inline void dots_iq2_s(__global const Block_iq2_s* blocks, int col, const int* x
 #define DOTS_IQ1_S dots_iq1_s
 #define DOTS_IQ3_S dots_iq3_s
 #define DOTS_IQ2_S dots_iq2_s
+#define DOTS_S2_E8P dots_by_decode_s2_e8p
 #define DOTS_MXFP4 dots_by_decode_mxfp4
 #define DOTS_IQ4_NL dots_by_decode_iq4_nl
 #define DOTS_IQ4_XS dots_by_decode_iq4_xs
@@ -536,6 +560,7 @@ LEVEL_PRODUCTS(iq2_xxs, IQ2_XXS)
 LEVEL_PRODUCTS(iq2_xs, IQ2_XS)
 LEVEL_PRODUCTS(iq1_m, IQ1_M)
 LEVEL_PRODUCTS(mxfp4, MXFP4)
+LEVEL_PRODUCTS(s2_e8p, S2_E8P)
 LEVEL_PRODUCTS(iq3_xxs, IQ3_XXS)
 LEVEL_PRODUCTS(iq1_s, IQ1_S)
 LEVEL_PRODUCTS(iq3_s, IQ3_S)

@@ -1382,41 +1382,45 @@ const OWN_SUMS: [NumberFormat; 3] = [
     NumberFormat::IQ1_M,
 ];
 
+/// The types of the matrices that are multiplied together, one of them twice.
+const TOGETHER: [NumberFormat; 26] = [
+    NumberFormat::IQ2_XXS,
+    NumberFormat::IQ1_M,
+    NumberFormat::IQ2_XXS,
+    NumberFormat::Q5_K,
+    NumberFormat::Q6_K,
+    NumberFormat::Q8_0,
+    NumberFormat::IQ2_XS,
+    NumberFormat::MXFP4,
+    NumberFormat::IQ3_XXS,
+    NumberFormat::IQ1_S,
+    NumberFormat::IQ3_S,
+    NumberFormat::IQ2_S,
+    NumberFormat::Q4_K,
+    NumberFormat::IQ4_NL,
+    NumberFormat::Q2_K,
+    NumberFormat::Q3_K,
+    NumberFormat::IQ4_XS,
+    NumberFormat::Q4_0,
+    NumberFormat::Q4_1,
+    NumberFormat::Q5_0,
+    NumberFormat::Q5_1,
+    NumberFormat::Q2_0,
+    NumberFormat::S8_K,
+    NumberFormat::S6_K,
+    NumberFormat::S3_K,
+    NumberFormat::S2_E8P,
+];
+
 /// Matrices of several types multiplied together on `gpu` each give the products they give alone, or the
 /// decoded rows' dot products for the types whose whole blocks add in an order of their own, for spans
 /// of one token, none, more than a narrow tile and more than a wide one.
 fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     let (rows, cols) = (130, 768);
-    let kinds = [
-        NumberFormat::IQ2_XXS,
-        NumberFormat::IQ1_M,
-        NumberFormat::IQ2_XXS,
-        NumberFormat::Q5_K,
-        NumberFormat::Q6_K,
-        NumberFormat::Q8_0,
-        NumberFormat::IQ2_XS,
-        NumberFormat::MXFP4,
-        NumberFormat::IQ3_XXS,
-        NumberFormat::IQ1_S,
-        NumberFormat::IQ3_S,
-        NumberFormat::IQ2_S,
-        NumberFormat::Q4_K,
-        NumberFormat::IQ4_NL,
-        NumberFormat::Q2_K,
-        NumberFormat::Q3_K,
-        NumberFormat::IQ4_XS,
-        NumberFormat::Q4_0,
-        NumberFormat::Q4_1,
-        NumberFormat::Q5_0,
-        NumberFormat::Q5_1,
-        NumberFormat::Q2_0,
-        NumberFormat::S8_K,
-        NumberFormat::S6_K,
-    ];
-    let matrices: Vec<Vec<u8>> = (kinds.iter())
+    let matrices: Vec<Vec<u8>> = (TOGETHER.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
         .collect();
-    let matrices: Vec<Matrix> = (kinds.iter().zip(&matrices))
+    let matrices: Vec<Matrix> = (TOGETHER.iter().zip(&matrices))
         .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
         .collect();
     let spans = [

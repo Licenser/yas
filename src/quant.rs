@@ -6,7 +6,7 @@ mod rotation;
 pub mod rounding;
 
 use crate::model_files::NumberFormat;
-use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use grids::{E8P_GRID, IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 pub use rotation::{Rounding, TURNED, rotate};
 use std::fmt;
@@ -55,7 +55,7 @@ macro_rules! weight_types {
 weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
-    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K
+    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P
 }
 
 impl WeightType {
@@ -93,7 +93,7 @@ impl WeightType {
             | Self::Q5_0
             | Self::Q5_1
             | Self::Q2_0 => Rounding::Plain,
-            Self::S8_K | Self::S6_K => Rounding::Rotated,
+            Self::S8_K | Self::S6_K | Self::S3_K | Self::S2_E8P => Rounding::Rotated,
         }
     }
 
@@ -122,7 +122,9 @@ impl WeightType {
             | Self::Q5_0
             | Self::Q2_0
             | Self::S8_K
-            | Self::S6_K => Minimums::None,
+            | Self::S6_K
+            | Self::S3_K
+            | Self::S2_E8P => Minimums::None,
         }
     }
 }
@@ -183,6 +185,8 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::Q2_0 => |bytes, out| each(bytes, out, q2_0),
         WeightType::S8_K => |bytes, out| rotated(bytes, out, s8_k),
         WeightType::S6_K => |bytes, out| rotated(bytes, out, s6_k),
+        WeightType::S3_K => |bytes, out| rotated(bytes, out, s3_k),
+        WeightType::S2_E8P => |bytes, out| rotated(bytes, out, s2_e8p),
     }
 }
 
@@ -265,6 +269,33 @@ fn s6_k(block: &[u8; 198], out: &mut [f32; 256]) {
         let low = low[i / 2] >> (4 * (i % 2)) & 0xF;
         let high = high[i / 4] >> (2 * (i % 4)) & 3;
         *value = quarter_scale(block, i / 64) * (f32::from(low | high << 4) - 31.5);
+    }
+}
+
+/// `d: f16, scales: [u8; 4], ql: [u8; 64], qh: [u8; 32]`, rotated: a 3-bit level to each value, 3.5 above its
+/// weight's, two bits in `ql` and one in `qh`, the lowest bits of a byte for its first value.
+fn s3_k(block: &[u8; 102], out: &mut [f32; 256]) {
+    let (low, high) = block[6..].split_at(64);
+    for (i, value) in out.iter_mut().enumerate() {
+        let low = low[i / 4] >> (2 * (i % 4)) & 3;
+        let high = high[i / 8] >> (i % 8) & 1;
+        *value = quarter_scale(block, i / 64) * (f32::from(low | high << 2) - 3.5);
+    }
+}
+
+/// `d: f16, scales: [u8; 4], qs: [[u8; 2]; 32]`, rotated: for each eight values, their magnitudes' place in
+/// [`E8P_GRID`], then a bit to each that is set where it is negative.
+fn s2_e8p(block: &[u8; 70], out: &mut [f32; 256]) {
+    let (codes, _) = block[6..].as_chunks::<2>();
+    for (e, (values, [index, signs])) in
+        out.as_chunks_mut::<8>().0.iter_mut().zip(codes).enumerate()
+    {
+        let scale = quarter_scale(block, e / 8);
+        let magnitudes = E8P_GRID[usize::from(*index)].to_le_bytes();
+        for (i, (value, magnitude)) in values.iter_mut().zip(magnitudes).enumerate() {
+            let sign = if signs >> i & 1 == 0 { 1.0 } else { -1.0 };
+            *value = scale * sign * f32::from(magnitude);
+        }
     }
 }
 

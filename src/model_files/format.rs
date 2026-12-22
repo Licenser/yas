@@ -74,6 +74,8 @@ number_formats! {
     F8_E4M3 1 1,
     S8_K 256 262,
     S6_K 256 198,
+    S3_K 256 102,
+    S2_E8P 256 70,
 }
 
 impl fmt::Display for NumberFormat {
