@@ -256,7 +256,7 @@ impl<'a> State<'a> {
     /// Whether the layer of row `row` is one that steps run once more as often as they ask.
     fn looped(&self, row: usize) -> bool {
         let layer = self.layers.get(row).and_then(Option::as_ref);
-        layer.is_some_and(|layer| layer.runs == LayerType::Looped)
+        layer.is_some_and(|layer| layer.runs.steps == LayerType::Looped)
     }
 
     /// `rows` and the rows of the looped layers right after them, which steps through `rows` run once more.

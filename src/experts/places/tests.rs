@@ -15,6 +15,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
+use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
 use crate::stats::ExpertCount;
@@ -29,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, iter};
+use yas_plan::model::LayerType;
 use yas_plan::units::StepTokens;
 
 /// The first card twice, as what places do with experts is the same on any card.
@@ -112,7 +114,7 @@ fn together<'a>(
     let places = Places::new(cards.iter().copied(), settings).unwrap();
     let join = |(row, file): (usize, &&'a Gguf)| {
         let mut layer = layer_in(file, 2, 0.0);
-        places.join(file, row, &mut layer);
+        places.join(file, row, &mut layer, Runs::ALL);
         read_dense(&mut layer, Some(cards[0]));
         layer
     };
@@ -1127,9 +1129,13 @@ pub(super) fn laid_in<'a>(
     let join = |(row, file): (usize, &&'a Gguf)| {
         let mut layer = layer_in(file, 2, 0.0);
         if row + looped < files.len() {
-            places.join(file, row, &mut layer);
+            places.join(file, row, &mut layer, Runs::ALL);
         } else {
-            places.join_looped(file, row, &mut layer);
+            let runs = Runs {
+                steps: LayerType::Looped,
+                ..Runs::ALL
+            };
+            places.join(file, row, &mut layer, runs);
         }
         read_dense(&mut layer, gpu);
         layer

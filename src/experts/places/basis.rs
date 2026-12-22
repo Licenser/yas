@@ -323,7 +323,7 @@ impl State<'_> {
                 experts: counted(layer.routed.count()),
                 bytes: sized(layer.needs(ExpertId(0))).0,
                 picks: counted(layer.used),
-                layer_type: layer.runs,
+                layer_type: layer.runs.steps,
             }
         });
         let cards = self.cards.iter().zip(cards);

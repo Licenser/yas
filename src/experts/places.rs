@@ -46,6 +46,7 @@ use crate::gpu::{
 };
 use crate::host;
 use crate::matrix::Space;
+use crate::pass::family::Runs;
 use crate::probes::{self, Refusal};
 #[cfg(feature = "glados-program")]
 use crate::program;
@@ -61,7 +62,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, mem, ptr};
 use yas_plan::drafting::StepCosts;
-use yas_plan::model::LayerType;
 use yas_plan::units::StepTokens;
 
 /// What the experts' places start from.
@@ -148,8 +148,7 @@ struct Layer<'a> {
     used: usize,
     /// Whether memory holds each expert.
     backed: Vec<Backed>,
-    /// How steps run it.
-    runs: LayerType,
+    runs: Runs,
 }
 
 impl Layer<'_> {
@@ -468,26 +467,13 @@ impl<'a> Places<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes in `moe`, whose experts are still in `gguf`, as the layer of row `row` of a profile.
+    /// Takes in `moe`, whose experts are still in `gguf`, as the layer of row `row` of a profile, which runs as its
+    /// family tells by `runs`.
     ///
     /// # Panics
     ///
     /// When a token goes to more experts than fit in `u32`.
-    pub fn join(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>) {
-        self.join_as(gguf, row, moe, LayerType::Once);
-    }
-
-    /// As [`Places::join`], a layer that a step runs once more as often as it asks: a drafter's.
-    ///
-    /// # Panics
-    ///
-    /// When a token goes to more experts than fit in `u32`.
-    pub fn join_looped(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>) {
-        self.join_as(gguf, row, moe, LayerType::Looped);
-    }
-
-    /// Takes in `moe` as a layer that steps run as `runs` says.
-    fn join_as(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>, runs: LayerType) {
+    pub fn join(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>, runs: Runs) {
         moe.row = row;
         moe.bonus = self.bonus;
         let experts = moe.routed.count();
@@ -499,7 +485,12 @@ impl<'a> Places<'a> {
         let mut state = self.state();
         state.heats.join(row, (0..experts).map(heat).collect());
         let halved_over = heat::halved_over(experts, moe.router.used());
-        (state.step_heats).join(row, (0..experts).map(heat).collect(), runs, halved_over);
+        (state.step_heats).join(
+            row,
+            (0..experts).map(heat).collect(),
+            runs.steps,
+            halved_over,
+        );
         let prior = |id| {
             (self.profile.as_ref()).map_or(0.0, |profile| {
                 profile.share(row, ExpertId(id)) * f64::from(used)
@@ -966,7 +957,7 @@ impl<'a> Places<'a> {
                 experts: ExpertCount(layer.routed.count()),
                 bytes: sizes.max()?,
                 picks: ExpertCount(layer.used),
-                layer_type: layer.runs,
+                layer_type: layer.runs.steps,
             })
         });
         // Every layer's experts lie in the same places.

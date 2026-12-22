@@ -23,6 +23,7 @@ use crate::lora::Loras;
 use crate::matrix::Resident;
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
+use crate::pass::family::{Family, Runs};
 use crate::pass::length::Lengths;
 pub use crate::pass::reach::Rows;
 use crate::pass::reach::{self, Keeps, Reach};
@@ -449,7 +450,7 @@ impl<'a> Model<'a> {
             .map(|layer| Block::load(&loader, layer, ngrams.as_ref()))
             .collect::<Result<Vec<_>, LoadError>>()?;
         for block in &mut blocks {
-            places.join(gguf, block.layer, &mut block.moe);
+            places.join(gguf, block.layer, &mut block.moe, config.runs(block.layer));
         }
         let (norm, mut head) = loader.head()?;
         let mut plan = Plan::new(gguf);
@@ -1281,6 +1282,13 @@ impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
         let (output, coefficients) = (self.last.output.as_deref(), &self.last.coefficients);
         block.attend_around(on_gpu, &mut self.streams, output, coefficients, attend)?;
         self.take_picks(layer)
+    }
+}
+
+impl Family for Config {
+    fn runs(&self, layer: usize) -> Runs {
+        let keeps: Vec<Keeps> = self.layers.iter().map(|layer| keeps(self, layer)).collect();
+        Runs::of(&keeps, reach::Rows::Last, layer)
     }
 }
 

@@ -7,6 +7,7 @@ use crate::gguf::fixture::{Spec, model, spec};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
+use crate::pass::family::Runs;
 use crate::quant::fixture::drawn_within;
 use crate::rows::{RowKernels, Score};
 use crate::weights::Weights;
@@ -266,7 +267,7 @@ impl<'a> Laid<'a> {
     ) -> Self {
         let places = Places::new(cards, settings).unwrap();
         let gpu = places.first();
-        places.join(gguf, 0, &mut moe);
+        places.join(gguf, 0, &mut moe, Runs::ALL);
         read_dense(&mut moe, gpu);
         places.lay(gguf, |(_, ExpertId(id))| seat(id));
         Self { places, moe, gpu }
@@ -282,7 +283,7 @@ impl<'a> Laid<'a> {
     ) -> Self {
         let places = Places::new(cards, settings).unwrap();
         let gpu = places.first();
-        places.join(gguf, 0, &mut moe);
+        places.join(gguf, 0, &mut moe, Runs::ALL);
         read_dense(&mut moe, gpu);
         let blocks = gpu.map(|gpu| Blocks {
             gpu,

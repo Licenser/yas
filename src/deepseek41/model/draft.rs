@@ -24,6 +24,7 @@ use crate::experts::places::{Held, Places};
 use crate::gguf::{Gguf, Metadata};
 use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::ops::{dot, rms_norm};
+use crate::pass::family::{Family, Runs};
 use crate::payoff;
 use crate::rows::Norm;
 use crate::sequence::{self, Parts, Walk};
@@ -34,6 +35,7 @@ use crate::weights::plan::{Plan, ReadError};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
+use yas_plan::model::LayerType;
 
 /// The `general.architecture` of a drafter's GGUFs, which prefixes its settings.
 const ARCHITECTURE: &str = "dflash";
@@ -75,6 +77,16 @@ pub struct DraftSettings {
     pub noise: TokenId,
     /// The stages as a model of window layers.
     pub stages: Config,
+}
+
+impl Family for DraftSettings {
+    /// A step's drafts run every stage; a prompt leaves the stages its keys alone.
+    fn runs(&self, _: usize) -> Runs {
+        Runs {
+            steps: LayerType::Looped,
+            reads: TokenCount(0),
+        }
+    }
 }
 
 /// What the stages share around their blocks.
@@ -482,7 +494,8 @@ impl<'a> Drafter<'a> {
             .collect::<Result<Vec<_>, LoadError>>()?;
         let row = backbone.layers.len();
         for stage in &mut stages {
-            places.join_looped(gguf, row + stage.layer, &mut stage.moe);
+            let runs = settings.runs(stage.layer);
+            places.join(gguf, row + stage.layer, &mut stage.moe, runs);
         }
         let mut around = match settings.kind {
             Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),

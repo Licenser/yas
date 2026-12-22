@@ -1,5 +1,6 @@
 //! How a pass runs through the layers of a model, whatever model it is of.
 
+pub mod family;
 pub mod length;
 pub mod reach;
 

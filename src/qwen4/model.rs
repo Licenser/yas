@@ -20,6 +20,7 @@ use crate::lookup::{self, LookedUp, Lookup};
 use crate::lora::Loras;
 use crate::matrix::{Matrix, Table};
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
+use crate::pass::family::{Family, Runs};
 use crate::pass::length::Lengths;
 use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
@@ -45,6 +46,7 @@ use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use yas_plan::model::LayerType;
 
 /// Why a Qwen4 model cannot be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -673,11 +675,10 @@ impl<'a> Model<'a> {
     /// them beside room for a context, the others onto the GPU.
     fn place(&mut self, gguf: &'a Gguf) -> Result<(), LoadError> {
         let (gpu, places) = (self.gpu, Arc::clone(&self.places));
-        for (row, layer) in self.layers.iter_mut().enumerate() {
-            places.join(gguf, row, &mut layer.moe.routed);
-        }
-        if let Some(next) = &mut self.next {
-            places.join_looped(gguf, self.layers.len(), &mut next.layer.moe.routed);
+        let runs: Vec<Runs> = (0..=self.layers.len()).map(|row| self.runs(row)).collect();
+        let next = self.next.as_mut().map(|next| &mut next.layer);
+        for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
+            places.join(gguf, row, &mut layer.moe.routed, runs[row]);
         }
         let (config, drafts) = (self.config.clone(), self.next.is_some());
         let looked_up = self.ple.key.cols();
@@ -1067,14 +1068,22 @@ impl<'a> Model<'a> {
     /// By layer, how many of a pass of `tokens` tokens, `ahead` more of the forward after them, run
     /// through it to give the logits after the last token, or after `each` one.
     fn reaches(&self, each: bool, tokens: usize, ahead: usize) -> Vec<Reach> {
-        // The next-token layer reads every token's streams.
-        let rows = if each || self.next.is_some() {
+        reach::reaches(&self.keeps(), self.read_after(each), tokens, ahead)
+    }
+
+    /// What each layer leaves for later tokens, which read every token's state or rows.
+    fn keeps(&self) -> Vec<Keeps> {
+        vec![Keeps::All; self.layers.len()]
+    }
+
+    /// The tokens whose streams are read after the last layer, `each` one's logits asked for or not: the next-token
+    /// layer reads every one's.
+    fn read_after(&self, each: bool) -> reach::Rows {
+        if each || self.next.is_some() {
             reach::Rows::Each
         } else {
             reach::Rows::Last
-        };
-        // Later tokens read every token's state or rows.
-        reach::reaches(&vec![Keeps::All; self.layers.len()], rows, tokens, ahead)
+        }
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
@@ -1979,6 +1988,19 @@ struct Pass<'p, 'a> {
     back: bool,
     parts: &'p mut Remembered,
     streams: Buffer<f32>,
+}
+
+impl Family for Model<'_> {
+    /// The next-token layer, after the others, runs again for each draft and catches up on every token of a prompt.
+    fn runs(&self, layer: usize) -> Runs {
+        if layer == self.layers.len() {
+            return Runs {
+                steps: LayerType::Looped,
+                ..Runs::ALL
+            };
+        }
+        Runs::of(&self.keeps(), self.read_after(false), layer)
+    }
 }
 
 impl<'a> Layers<'a> for Pass<'_, 'a> {
