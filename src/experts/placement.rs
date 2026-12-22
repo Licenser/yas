@@ -12,7 +12,7 @@ use crate::matrix::Matrix;
 use crate::pass::length::largest;
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 /// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
@@ -107,25 +107,27 @@ const PASSES: usize = 8;
 const LAYERS: usize = 4;
 
 /// The bytes of memory for experts on the cards of `rooms` too, so that hotter ones may take their
-/// slots at once: `most`, or unless set what those that arrive in [`PASSES`] passes take on each card.
-/// It is no more than the cards hold, nor than it leaves of what is `free` beside the experts, of all
-/// `sizes`, that no card has room for. Within a `limit` it is no more than that leaves beside them, but
-/// what a few passes need, for which others stay on disk.
+/// slots at once: `most`, or unless set what those that arrive in [`PASSES`] passes take on each card,
+/// for any one of their sizes. It is no more than the cards hold, nor than it leaves of what is `free`
+/// beside the experts, of all `sizes`, that no card has room for. Within a `limit` it is no more than
+/// that leaves beside them, but what a few passes need, for which others stay on disk.
 pub(super) fn making_way(
     sizes: impl IntoIterator<Item = Bytes>,
     rooms: &[Room],
     (free, limit): (Option<Bytes>, Option<Bytes>),
     most: Option<Bytes>,
 ) -> Bytes {
-    let (all, largest) = (sizes.into_iter()).fold((0, 0), |(all, largest), size| {
-        (all + size.0, largest.max(size.0))
-    });
+    let (mut all, mut each) = (0, BTreeSet::new());
+    for size in sizes {
+        all += size.0;
+        each.insert(size.0);
+    }
     let held = rooms
         .iter()
         .map(|room| room.bytes.0)
         .fold(0, usize::saturating_add);
     let beside = |of: Bytes| Bytes(of.0.saturating_sub(all.saturating_sub(held)));
-    let few = Bytes(PASSES * MOST_ARRIVING * largest * rooms.len());
+    let few = Bytes(PASSES * MOST_ARRIVING * each.iter().sum::<usize>() * rooms.len());
     let wanted = most.unwrap_or(few).min(Bytes(held.min(all)));
     let room = host::room(Bytes(0), free.map(beside), Some(wanted));
     limit.map_or(room, |limit| {

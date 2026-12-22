@@ -115,18 +115,23 @@ fn the_coldest_of_each_card_are_in_memory_too() {
 }
 
 proptest! {
-    /// Experts that make way take what was set or what a few passes need on each card, no more than
+    /// Experts that make way take what was set or what a few passes need of each size on each card, no more than
     /// there are on the cards, and no more than they leave free beside those that no card has room
     /// for; within a limit what it leaves beside those, but what a few passes need and half of it holds.
     #[test]
     fn experts_that_make_way_leave_as_much_free(
-        sizes in vec(1_usize..1 << 30, 1..40),
+        each in vec(1_usize..1 << 30, 1..6),
+        alike in 1_usize..8,
         rooms in vec(0_usize..1 << 34, 0..4),
         free in 0_usize..1 << 36,
         most in proptest::option::of(0_usize..1 << 35),
     ) {
+        let mut each = each;
+        each.sort_unstable();
+        each.dedup();
+        let sizes = each.repeat(alike);
         let (all, held) = (sizes.iter().sum::<usize>(), rooms.iter().sum::<usize>());
-        let few = PASSES * MOST_ARRIVING * sizes.iter().max().unwrap() * rooms.len();
+        let few = PASSES * MOST_ARRIVING * each.iter().sum::<usize>() * rooms.len();
         let cards: Vec<Room> = (rooms.iter())
             .map(|&bytes| Room { bytes: Bytes(bytes), lent: Bytes(0) })
             .collect();
