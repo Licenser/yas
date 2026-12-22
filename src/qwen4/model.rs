@@ -719,6 +719,7 @@ impl<'a> Model<'a> {
         let (gpu, k, config) = (self.gpu, &self.kernels, &self.config);
         let (dim, copies) = (config.dim, config.hyper.copies);
         let read = |hyper: &Hyper| k.general_read(hyper.matrices_on(gpu)?, dim, copies);
+        let many = |hyper: &Hyper| k.general_read_many(hyper.matrices_on(gpu)?, dim, copies);
         let mut parts = vec![read(&self.head)];
         parts.extend(self.next.iter().map(|next| read(&next.head)));
         let next = self.next.iter().map(|next| &next.layer);
@@ -732,6 +733,8 @@ impl<'a> Model<'a> {
             parts.extend([
                 read(&layer.before_mix),
                 read(&layer.before_moe),
+                many(&layer.before_mix),
+                many(&layer.before_moe),
                 write,
                 route,
             ]);
@@ -1336,7 +1339,7 @@ impl<'a> Model<'a> {
         let norms = [&*next.enorm, &*next.hnorm];
         let (k, eps) = (&self.kernels, config.norm_eps);
         let floats = k.next_rows(embedded, kept, norms, eps, rounded.as_deref_mut())?;
-        let paired = TokenFloats { floats, rounded };
+        let paired = TokenFloats::new(floats, rounded);
         let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
         // The widest rows of a pass, let go before the layer takes its own.
         drop(paired);
@@ -1506,6 +1509,55 @@ impl<'a> Model<'a> {
         router: Option<&Router>,
     ) -> Result<Read, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
+        let (dim, copies) = (config.dim, config.hyper.copies);
+        let tokens = streams.len() / (copies * dim);
+        match hyper.matrices_on(gpu) {
+            Some(by) if self.kernels.reads_many(by, dim, copies, tokens) => {
+                self.read_many(streams, &hyper.norm, by, int8)
+            }
+            _ => self.read_few(streams, hyper, int8, router),
+        }
+    }
+
+    /// [`Model::read`] of a long pass, in f16.
+    fn read_many(
+        &self,
+        streams: &Slice<f32>,
+        norm: &Slice<f32>,
+        by: Projections,
+        int8: bool,
+    ) -> Result<Read, GpuError> {
+        let (gpu, config) = (self.gpu, &self.config);
+        let (dim, hyper) = (config.dim, &config.hyper);
+        let read = (self.kernels).hyper_read_many(
+            streams,
+            norm,
+            by,
+            dim,
+            hyper.copies,
+            config.norm_eps,
+        )?;
+        let rounded = int8.then(|| gpu.rounded_to_int8(&read.mixed, dim));
+        Ok(Read {
+            x: TokenFloats {
+                floats: read.mixed,
+                halves: Some(read.halves),
+                rounded: rounded.transpose()?,
+            },
+            injections: Injections::after(hyper.rank, read.projected),
+            route: None,
+        })
+    }
+
+    /// [`Model::read`] in one launch where a few tokens' shape has a kernel, else a kernel a step.
+    fn read_few(
+        &self,
+        streams: &Slice<f32>,
+        hyper: &Hyper,
+        int8: bool,
+        router: Option<&Router>,
+    ) -> Result<Read, GpuError> {
+        let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
         let tokens = streams.len() / (copies * dim);
         // SAFETY: the kernel given them writes every group of every row.
@@ -1532,7 +1584,7 @@ impl<'a> Model<'a> {
                 )?;
                 let floats = read.mixed;
                 return Ok(Read {
-                    x: TokenFloats { floats, rounded },
+                    x: TokenFloats::new(floats, rounded),
                     injections: Injections::after(rank, read.projected),
                     route: Some(route),
                 });
@@ -1548,7 +1600,7 @@ impl<'a> Model<'a> {
             )?;
             let floats = read.mixed;
             return Ok(Read {
-                x: TokenFloats { floats, rounded },
+                x: TokenFloats::new(floats, rounded),
                 injections: match read.injected {
                     Some(rows) => Injections::after(0, rows),
                     None => Injections::after(rank, read.projected),
@@ -1579,7 +1631,7 @@ impl<'a> Model<'a> {
             let rows = rounded.as_deref_mut();
             let floats = k.hyper_read_up(&projected, up, &normed, dim, copies, rows)?;
             return Ok(Read {
-                x: TokenFloats { floats, rounded },
+                x: TokenFloats::new(floats, rounded),
                 injections: own.unwrap_or_else(|| Injections::after(rank, projected)),
                 route: None,
             });
@@ -1588,12 +1640,13 @@ impl<'a> Model<'a> {
         let rows = low_rows.as_deref_mut();
         let low = TokenFloats {
             floats: k.hyper_low(&projected, hyper.down.rows(), rank, copies, rows)?,
+            halves: None,
             rounded: low_rows,
         };
         let gates = hyper.up.apply_on_gpu(gpu, low.tokens())?;
         let floats = k.hyper_mix(&normed, &gates, dim, copies, rounded.as_deref_mut())?;
         Ok(Read {
-            x: TokenFloats { floats, rounded },
+            x: TokenFloats::new(floats, rounded),
             injections: own.unwrap_or_else(|| Injections::after(rank, projected)),
             route: None,
         })

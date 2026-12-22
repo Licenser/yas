@@ -4,3 +4,4 @@
 #include "../qwen4.cuh"
 
 ATTEND_GROUPS(Turing)
+HYPER_READ_MANY(Turing, 4)

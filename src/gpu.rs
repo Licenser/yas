@@ -1286,14 +1286,25 @@ impl<'a> From<&'a Buffer<f32>> for Tokens<'a> {
     }
 }
 
-/// Tokens' rows in f32 on a GPU, with their int8 rows where the products that take them read those.
+/// Tokens' rows in f32 on a GPU, with their int8 rows where the products that take them read those,
+/// and in f16 where what made them wrote both.
 #[derive(Debug)]
 pub struct TokenFloats {
     pub(crate) floats: Buffer<f32>,
+    pub(crate) halves: Option<Buffer<f16>>,
     pub(crate) rounded: Option<Buffer<u8>>,
 }
 
 impl TokenFloats {
+    /// Rows in f32, with their int8 rows where given.
+    pub(crate) fn new(floats: Buffer<f32>, rounded: Option<Buffer<u8>>) -> Self {
+        Self {
+            floats,
+            halves: None,
+            rounded,
+        }
+    }
+
     #[must_use]
     pub fn floats(&self) -> &Slice<f32> {
         &self.floats
@@ -1307,9 +1318,10 @@ impl TokenFloats {
     /// The rows as products take them.
     #[must_use]
     pub fn tokens(&self) -> Tokens<'_> {
-        match &self.rounded {
-            Some(rounded) => Tokens::Rounded(&self.floats, rounded),
-            None => Tokens::Floats(&self.floats),
+        match (&self.rounded, &self.halves) {
+            (Some(rounded), _) => Tokens::Rounded(&self.floats, rounded),
+            (None, Some(halves)) => Tokens::Both(&self.floats, halves),
+            (None, None) => Tokens::Floats(&self.floats),
         }
     }
 }
@@ -4268,6 +4280,67 @@ impl GpuMatrix {
             out,
             [rows, cols, tokens],
         )
+    }
+
+    /// The rows of `matrices` in f16, one matrix after another, as `tokens` tokens multiply them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When a matrix multiplies as many tokens in another type.
+    pub(crate) fn decoded(
+        gpu: &Gpu,
+        matrices: &[&Self],
+        tokens: usize,
+    ) -> Result<Buffer<f16>, GpuError> {
+        let len = |matrix: &Self| matrix.rows() * matrix.cols();
+        // SAFETY: the decodings write every value before they are read.
+        let mut weights =
+            unsafe { gpu.unwritten::<f16>(matrices.iter().map(|matrix| len(matrix)).sum()) }?;
+        let mut from = 0;
+        for matrix in matrices {
+            let (decode, ..) = (gpu.decode_half_for(matrix.kind, tokens, matrix.cols()))
+                .expect("a matrix that multiplies in f16");
+            let to = from + len(matrix);
+            matrix.decode_in_half(gpu, decode, &mut weights.slice_mut(from..to))?;
+            from = to;
+        }
+        Ok(weights)
+    }
+
+    /// The products of the f16 tokens `x` with `matrices` in one launch, so that `x` is read once.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work, [`GpuError::TooLarge`] when the tokens
+    /// exceed the kernels' integers.
+    ///
+    /// # Panics
+    ///
+    /// When there is no matrix, or one multiplies as many tokens in another type.
+    pub(crate) fn stacked_products(
+        gpu: &Gpu,
+        matrices: &[&Self],
+        x: &Slice<f16>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (kind, cols) = (matrices[0].kind, matrices[0].cols());
+        let (rows, tokens) = (matrices.iter().map(|m| m.rows()).sum(), x.len() / cols);
+        let weights = Self::decoded(gpu, matrices, tokens)?;
+        let (_, multiply, shared) =
+            (gpu.decode_half_for(kind, tokens, cols)).expect("a matrix that multiplies in f16");
+        // SAFETY: the products below write every value.
+        let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
+        gpu.half_products(
+            (multiply, shared),
+            &weights,
+            x,
+            &mut out,
+            [rows, cols, tokens],
+        )?;
+        Ok(out)
     }
 
     /// Queues on `gpu` the decoding of the matrix with `decode` to f16 rows in `weights`.

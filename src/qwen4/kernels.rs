@@ -3,7 +3,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::{Qwen4, ReadShape, Reads};
+use crate::backend::{ManyReads, Qwen4, ReadShape, Reads};
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
     self, Buffer, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice, View,
     int8_row_bytes,
@@ -101,6 +102,8 @@ pub struct Kernels<'g> {
     attend_eight: Option<Function>,
     /// The reads in one launch, by their shape and the type of their up projection.
     reads: Vec<(ReadShape, WeightType, Reads<Function>)>,
+    /// The reads of many tokens in f16, by how many streams a token has.
+    many: Vec<ManyReads<Function>>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
     /// blocks may write, the routed read's count of blocks done, which its last block resets, and
     /// at [`GAVE_UP`] whether a block gave up waiting at the barrier.
@@ -123,6 +126,10 @@ const READ_UP_THREADS: usize = 512;
 /// Columns of the streams a warp's step of the persistent read's down projection takes, 64 a lane:
 /// the kernel's `DOWN_STEP`.
 const DOWN_STEP: usize = 2048;
+
+/// The rows of the up projection and the tokens a block of `hyper_up_mix` takes, and its threads.
+const UP_MIX_ROWS: usize = 128;
+const UP_MIX_THREADS: u32 = 128;
 
 /// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
 pub const PERSIST_TOKENS: usize = 8;
@@ -177,6 +184,14 @@ pub struct HyperRead {
     pub mixed: Buffer<f32>,
     pub projected: Buffer<f32>,
     pub injected: Option<Buffer<f32>>,
+}
+
+/// Many tokens' hyper reads: their mixes in f32 and f16, and their projections, whose values past
+/// the bottleneck are the streams' injections.
+pub struct ManyRead {
+    pub mixed: Buffer<f32>,
+    pub halves: Buffer<f16>,
+    pub projected: Buffer<f32>,
 }
 
 /// A shape the routed read has a kernel for: the read's, the router's experts and a token's picks.
@@ -290,8 +305,17 @@ impl<'g> Kernels<'g> {
         let reads = (gpu.backend().reads().iter())
             .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
             .collect::<Result<_, GpuError>>()?;
+        let many = (gpu.backend().many_reads().iter()).map(|many| {
+            Ok(ManyReads {
+                copies: many.copies,
+                norm: gpu.function(many.norm)?,
+                up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
+                shared: many.shared,
+            })
+        });
         Ok(Self {
             gpu,
+            many: many.collect::<Result<_, GpuError>>()?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
             reads,
@@ -565,6 +589,131 @@ impl<'g> Kernels<'g> {
             let rank = by.up.cols();
             format!("reads of {copies} streams {dim} wide through {kinds:?} matrices {rank} wide")
         })
+    }
+
+    /// Whether [`Kernels::hyper_read_many`] takes streams of this shape through `by`.
+    #[must_use]
+    pub fn reads_many(&self, by: Projections, dim: usize, copies: usize, tokens: usize) -> bool {
+        self.many_of(copies).is_some()
+            && dim.is_multiple_of(UP_MIX_ROWS / copies)
+            && (by.up.rows(), by.down.cols()) == (copies * dim, copies * dim)
+            && ([Some(by.down), Some(by.up), by.inject]
+                .into_iter()
+                .flatten())
+            .all(|matrix| matrix.takes_halves(self.gpu, tokens))
+    }
+
+    /// The kernels of many tokens' reads of `copies` streams.
+    fn many_of(&self, copies: usize) -> Option<&ManyReads<Function>> {
+        self.many.iter().find(|many| many.copies == copies)
+    }
+
+    /// Names the reads that [`Kernels::reads_many`] refuses in long prompts, where the GPU has its kernels.
+    pub(crate) fn general_read_many(
+        &self,
+        by: Projections,
+        dim: usize,
+        copies: usize,
+    ) -> Option<String> {
+        let merges = !self.many.is_empty();
+        (merges && !self.reads_many(by, dim, copies, PREFETCH_TOKENS)).then(|| {
+            let matrices = [Some(by.down), Some(by.up), by.inject];
+            let kinds: Vec<_> = matrices.iter().flatten().map(|m| m.kind()).collect();
+            format!("long prompts' reads of {copies} streams {dim} wide through {kinds:?} matrices")
+        })
+    }
+
+    /// Many tokens' hyper reads in f16, with the bits of the kernels for each step.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::reads_many`] does not hold, or `weight` is not the streams'.
+    pub fn hyper_read_many(
+        &self,
+        streams: &Slice<f32>,
+        weight: &Slice<f32>,
+        by: Projections,
+        dim: usize,
+        copies: usize,
+        eps: f32,
+    ) -> Result<ManyRead, GpuError> {
+        let (gpu, width, rank) = (self.gpu, copies * dim, by.up.cols());
+        let tokens = streams.len() / width;
+        assert!(self.reads_many(by, dim, copies, tokens), "a read in f16");
+        assert_eq!(weight.len(), width, "a weight a value of the streams");
+        let (normed, factors) = self.norm_in_half(streams, weight, dim, copies, eps)?;
+        let down: Vec<&GpuMatrix> = [Some(by.down), by.inject].into_iter().flatten().collect();
+        let projected = GpuMatrix::stacked_products(gpu, &down, &normed)?;
+        drop(normed);
+        let low = self.hyper_low(&projected, projected.len() / tokens, rank, copies, None)?;
+        let low = gpu.halved(&low.slice(..), low.len())?;
+        let up = GpuMatrix::decoded(gpu, &[by.up], tokens)?;
+        // SAFETY: the kernel writes every value of both.
+        let (mut mixed, mut halves) =
+            unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens * dim)?) };
+        let many = self.many_of(copies).expect("kernels for as many streams");
+        let sizes = [dim, rank, tokens].map(int);
+        let mut launch = gpu.launcher(&many.up_mix);
+        launch.arg(&up).arg(&low).arg(streams).arg(&factors);
+        launch.arg(weight).arg(&mut mixed).arg(&mut halves);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        let blocks = width / UP_MIX_ROWS * tokens.div_ceil(UP_MIX_ROWS);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
+            block_dim: (UP_MIX_THREADS, 1, 1),
+            shared_mem_bytes: many.shared,
+        };
+        gpu.timed(c"hyper_up_mix", 0, || {
+            // SAFETY: a block reads its rows of `up`, and its tokens' rows of `low`, their streams
+            // and factors, and writes its dims of those tokens, which the buffers hold.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(ManyRead {
+            mixed,
+            halves,
+            projected,
+        })
+    }
+
+    /// The `copies` streams of each token normed by their parts of `weight` in f16, and the factor
+    /// of each one's norm.
+    fn norm_in_half(
+        &self,
+        streams: &Slice<f32>,
+        weight: &Slice<f32>,
+        dim: usize,
+        copies: usize,
+        eps: f32,
+    ) -> Result<(Buffer<f16>, Buffer<f32>), GpuError> {
+        let (gpu, rows) = (self.gpu, streams.len() / dim);
+        // SAFETY: the kernel writes every value of both.
+        let (mut normed, mut factors) =
+            unsafe { (gpu.unwritten(streams.len())?, gpu.unwritten(rows)?) };
+        let many = self.many_of(copies).expect("kernels for as many streams");
+        let [dim, copies] = [dim, copies].map(int);
+        let mut launch = gpu.launcher(&many.norm);
+        launch.arg(streams).arg(weight);
+        launch.arg(&mut normed).arg(&mut factors);
+        launch.arg(&dim).arg(&copies).arg(&eps);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        gpu.timed(c"hyper_norm_half", 0, || {
+            // SAFETY: a block reads its stream and that copy's part of `weight`, and writes the
+            // stream's row of `normed` and its factor.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok((normed, factors))
     }
 
     /// The kernels that read `shape` in one launch through an up projection of type `up`, where

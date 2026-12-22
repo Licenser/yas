@@ -215,7 +215,7 @@ impl<'g> RowKernels<'g> {
         let (to, written) = floats.device_ptr_mut(&queue);
         self.queue_norm(from, to, len, parts, norm, rounded.as_mut())?;
         drop((read, written));
-        Ok(TokenFloats { floats, rounded })
+        Ok(TokenFloats::new(floats, rounded))
     }
 
     /// Launches `norm_rows` over the `len` floats at `from` into those at `to`, the same or others,

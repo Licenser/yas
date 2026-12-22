@@ -565,6 +565,60 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4))]
+
+    /// Many tokens' read in f16 gives the bits of the kernels it merges, with the injections in rows of the down
+    /// projection or of a matrix of their own.
+    #[test]
+    fn many_tokens_read_in_f16_as_kernel_by_kernel(
+        architecture in architecture(),
+        tokens in 1024_usize..1200,
+        dim in (1_usize..5).prop_map(|n| 64 * n),
+        rank in (1_usize..3).prop_map(|n| 64 * n),
+        apart in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let kernels = KERNELS.of(architecture);
+        let (gpu, copies) = (kernels.gpu, 4);
+        if gpu.backend().many_reads().is_empty() {
+            return Ok(());
+        }
+        let width = copies * dim;
+        let drawn = |rows, cols, n| drawn_to_size(gpu, GgmlType::Q8_0, rows, cols, seed ^ n);
+        let down = drawn(if apart { rank } else { rank + copies }, width, 2);
+        let (up, own) = (drawn(width, rank, 3), drawn(copies, width, 4));
+        let by = Projections { inject: apart.then_some(&own), ..through(&down, &up) };
+        prop_assert!(kernels.reads_many(by, dim, copies, tokens));
+        let streams = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
+        let weight = gpu.upload(&values(seed ^ 1, width, 1.5)).unwrap();
+
+        let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
+        let product = |matrix: &GpuMatrix, x: &Slice<f32>| {
+            let mut out = gpu.zeros(x.len() / matrix.cols() * matrix.rows()).unwrap();
+            matrix.apply(gpu, x, &mut out).unwrap();
+            out
+        };
+        let projected = product(&down, &normed);
+        let low = kernels.hyper_low(&projected, down.rows(), rank, copies, None).unwrap();
+        let mixed = kernels.hyper_mix(&normed, &product(&up, &low), dim, copies, None).unwrap();
+        let injected = if apart { product(&own, &normed) } else { projected };
+
+        let read = kernels.hyper_read_many(&streams, &weight, by, dim, copies, 1e-6).unwrap();
+        let mixed = floats(gpu, &mixed);
+        prop_assert_eq!(gpu.download(&read.halves).unwrap(), halves(&mixed));
+        prop_assert_eq!(floats(gpu, &read.mixed), mixed);
+        let injections = |rows: &[f32]| -> Vec<f32> {
+            let rows = rows.chunks_exact(rows.len() / tokens);
+            rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
+        };
+        prop_assert_eq!(
+            injections(&floats(gpu, &read.projected)),
+            injections(&floats(gpu, &injected))
+        );
+    }
+}
+
 /// A read through `down`, which holds the injections too, and `up`.
 fn through<'m>(down: &'m GpuMatrix, up: &'m GpuMatrix) -> Projections<'m> {
     Projections {

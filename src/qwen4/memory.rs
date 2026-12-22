@@ -56,7 +56,7 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     let (a, i, p, m) = (&config.attention, &config.indexer, &config.ple, &config.moe);
     let (dim, rank, copies) = (config.dim, config.hyper.rank, config.hyper.copies);
     let streams = copies * dim;
-    let input = floats(dim + rank + copies) + int8_row_bytes(dim);
+    let input = floats(dim + rank + copies) + int8_row_bytes(dim).max(dim * size_of::<f16>());
     // The normed streams, a row of the low rank, and the gates made of it.
     let read = floats(2 * streams + rank) + int8_row_bytes(streams) + int8_row_bytes(rank);
     // The looked-up rows, their keys and values, and the streams gated and normed.

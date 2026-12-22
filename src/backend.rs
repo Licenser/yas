@@ -66,9 +66,23 @@ pub(crate) trait Backend: Sync {
     /// outruns it.
     fn attend_eight(&self) -> Option<Entry>;
 
+    /// How `Qwen4` reads the streams of many tokens in f16, by how many a token has.
+    fn many_reads(&self) -> &'static [ManyReads];
+
     /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
+}
+
+/// The kernels that read many tokens' `copies` streams each through projections in f16.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ManyReads<K = Entry> {
+    pub(crate) copies: usize,
+    /// The streams normed.
+    pub(crate) norm: K,
+    /// The product with the up projection and the mix, with `shared` bytes of shared memory a block.
+    pub(crate) up_mix: K,
+    pub(crate) shared: u32,
 }
 
 /// Declares a group of kernels named as in their source, [`Entry`]s or loaded onto a GPU, and the

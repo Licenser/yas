@@ -524,7 +524,7 @@ impl<'a> Expert<'a> {
             (rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut(),
         )?;
         let floats = gate;
-        (self.down).apply_on_gpu(gpu, TokenFloats { floats, rounded }.tokens())
+        (self.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
     }
 
     /// Its gate, up and down weights.

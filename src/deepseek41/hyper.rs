@@ -485,7 +485,7 @@ impl Step<'_> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        Ok(TokenFloats { floats, rounded })
+        Ok(TokenFloats::new(floats, rounded))
     }
 
     /// Launches `hyper_mix`: `next`'s coefficients, with its `constants`, from the parts'

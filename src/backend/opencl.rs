@@ -4,7 +4,7 @@
 
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    Product, Qwen4, ReadShape, Reads, Rows, floats, levels, reads,
+    ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels, reads,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -127,6 +127,10 @@ macro_rules! opencl_backend {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$groups
+            }
+
+            fn many_reads(&self) -> &'static [ManyReads] {
+                &[]
             }
 
             fn attend_eight(&self) -> Option<Entry> {
