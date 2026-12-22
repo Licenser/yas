@@ -102,6 +102,36 @@ cd yas
 cargo build --release
 ```
 
+### Let an agent do it
+
+Paste this into your coding agent (Claude Code, Codex, OpenCode, ...):
+
+```text
+Set up yas, an LLM inference server, from https://github.com/Licenser/yas on this machine.
+Its README is the reference: take the download and start commands from its Installation section.
+
+1. Check the machine, and tell me what is missing before you install anything:
+   - Linux and an NVIDIA card, RTX 20 or newer (nvidia-smi)
+   - the CUDA toolkit: nvcc in /usr/local/cuda/bin, or CUDA_PATH set to where the toolkit is
+   - a current stable Rust (rustup) and the Hugging Face CLI (hf)
+2. Clone the repository and run: cargo build --release
+3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
+   - Qwen4-35B, a 38 GB download
+   - Qwen3.8-Flash-Next, an 80 GB download
+   - DS4.1-Flash, a 300 GB download, best on an NVMe drive
+   The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
+   slow. 160 GB of DS4.1-Flash are lookup tables that may stay on disk.
+4. Download the model and its drafter with the README's commands, and start yas with the README's
+   options for it. Add no others, yas tunes itself. It listens on the whole network without a
+   password: ask me whether to keep that, add --api-key, or use --host 127.0.0.1.
+5. Wait until http://localhost:8080/v1/models lists the model, then send a short question to
+   http://localhost:8080/v1/chat/completions and show me the answer.
+6. Tell me the command that starts yas again, and how to stop it.
+
+Ask me before you use sudo, download a model or stop a running program. If a step fails, show me
+the error instead of working around it.
+```
+
 ### Qwen4-35B
 
 ```sh
