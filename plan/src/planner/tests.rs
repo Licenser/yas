@@ -172,7 +172,8 @@ fn beside_steps(machine: &Machine, copied: f64, memory: bool, rates: [f64; 2]) -
 }
 
 /// A hotter expert takes a colder one's place beside steps just where the picks it gets more until its heat halved
-/// cost the CPU more than its copy adds, or both copies where the colder one has to come back first.
+/// cost the CPU more than its copy adds, or both copies where the colder one has to come back first, which it does
+/// just there.
 #[test]
 fn an_expert_moves_beside_steps_where_that_pays() {
     let mut rng = StdRng::seed_from_u64(91);
@@ -191,6 +192,8 @@ fn an_expert_moves_beside_steps_where_that_pays() {
             memory && pays,
             "{copied} for {more}, {memory}: {moves:?}"
         );
+        let back = moves.contains(&(0, 0, vec![(HOST, Some(1))]));
+        assert_eq!(back, !memory && pays, "{copied} for {more}: {moves:?}");
         paid[usize::from(pays)] += 1;
     }
     assert!(paid.iter().all(|&cases| cases > 50), "{paid:?}");

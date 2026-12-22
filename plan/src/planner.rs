@@ -775,8 +775,8 @@ impl<'a, 'p> Draft<'a, 'p> {
         }
     }
 
-    /// Brings back to memory those that `blocked` ones wait for and the coldest of each size on each card,
-    /// and then the hottest that only the disk holds, as far as others there make way.
+    /// Brings back to memory those that `blocked` ones wait for and, unless moves have to pay, the coldest of each
+    /// size on each card, and then the hottest that only the disk holds, as far as others there make way.
     fn bring_back(&mut self, blocked: &[Blocked]) {
         let of = self.of;
         let coldest = self.coldest();
@@ -784,7 +784,9 @@ impl<'a, 'p> Draft<'a, 'p> {
         let disk = disk.filter(|&one| !self.in_memory(one) && self.card(one).is_none());
         let disk = disk.map(|expert| Reverse((self.heats.of(expert), expert)));
         let disk = first(disk.collect(), of.most(of.read));
-        let alone = coldest.iter().copied();
+        // Where moves have to pay, those that a swap that pays waits for are the only ones to come back.
+        let spare = if of.adds.is_none() { &coldest[..] } else { &[] };
+        let alone = spare.iter().copied();
         let alone: Vec<_> = alone.filter(|&(_, one)| !self.in_memory(one)).collect();
         if blocked.is_empty() && alone.is_empty() && disk.is_empty() {
             return;
