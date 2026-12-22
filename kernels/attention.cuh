@@ -189,6 +189,82 @@ extern "C" __global__ void pick_mask(const unsigned* __restrict__ picks, const i
     }
 }
 
+// The rows a tile of attend_shared holds, and the blocks of MASK_BLOCK that makes: more blocks than one run beside each
+// other in the shared memory saved.
+constexpr int SHARED_KEYS = 16, SHARED_BLOCKS = SHARED_KEYS / MASK_BLOCK;
+
+// The blocks of MASK_BLOCK rows that each `per` tokens attend over together: unit u's `counts[u]` entries from
+// `lists + u * most` on, filled up to whole tiles. An entry holds a block's number, and from bit SHARED_TOKENS on a bit
+// for each of the tokens that attends over it.
+constexpr int SHARED_TOKENS = 24;
+struct SharedBlocks {
+    const unsigned* lists;
+    const int* counts;
+    int most, per;
+};
+
+// Block (unit of `per` tokens, at most 8) of 8 warps, a thread a tile of the mask: the blocks up to its own that any
+// of the unit's tokens picks in `mask`, in order, as SharedBlocks says.
+extern "C" __global__ void __launch_bounds__(256) share_blocks(const uint8_t* __restrict__ mask, int mask_stride,
+                                                               int tiles, int tokens, int start, int per,
+                                                               unsigned* __restrict__ lists,
+                                                               int* __restrict__ counts, int most) {
+    __shared__ int found[8];
+    const int unit = blockIdx.x, t0 = unit * per, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    unsigned* list = lists + static_cast<size_t>(unit) * most;
+    int listed = 0;
+    for (int from = 0; from < tiles; from += 256) {
+        const int tile = from + tid;
+        unsigned bits[8] = {}, any = 0;
+        if (tile < tiles) {
+            const uint8_t* row = mask + static_cast<size_t>(tile) * mask_stride + t0;
+#pragma unroll
+            for (int t = 0; t < 8; t++) {
+                if (t < per && t0 + t < tokens) {
+                    // The token's own block is the last it sees.
+                    const int own = (start + t0 + t) / MASK_BLOCK - 8 * tile;
+                    bits[t] = own < 0 ? 0u : row[t] & (own >= 7 ? 0xffu : (2u << own) - 1u);
+                    any |= bits[t];
+                }
+            }
+        }
+        const int mine = __popc(any);
+        int upto = mine;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset *= 2) {
+            const int before = __shfl_up_sync(0xffffffffu, upto, offset);
+            upto += lane >= offset ? before : 0;
+        }
+        if (lane == 31) {
+            found[warp] = upto;
+        }
+        __syncthreads();
+        int at = listed + upto - mine;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            at += w < warp ? found[w] : 0;
+            listed += found[w];
+        }
+        for (; any != 0; any &= any - 1) {
+            const int bit = __ffs(any) - 1;
+            unsigned entry = static_cast<unsigned>(8 * tile + bit);
+#pragma unroll
+            for (int t = 0; t < 8; t++) {
+                entry |= (bits[t] >> bit & 1u) << (SHARED_TOKENS + t);
+            }
+            list[at++] = entry;
+        }
+        __syncthreads();
+    }
+    // Entries that no token attends over fill the last tile.
+    if (tid < (SHARED_BLOCKS - listed % SHARED_BLOCKS) % SHARED_BLOCKS) {
+        list[listed + tid] = 0;
+    }
+    if (tid == 0) {
+        counts[unit] = listed;
+    }
+}
+
 // Chunk c of 8 halves of row r of a tile of rows GROUP_DIM wide, swizzled so that 8 rows at one chunk fall in distinct
 // banks.
 __device__ __forceinline__ int chunk_at(int r, int c) { return r * GROUP_DIM + 8 * (c ^ (r & 7)); }
@@ -238,14 +314,15 @@ struct ByteHeads {
 // blocks of `block_rows` rows in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of
 // its gate (a head every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the
 // block leaves each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups.
-template <Architecture Arch, typename Heads>
+// Where SHARED, a block takes the queries of a unit of `shared` instead, over the unit's blocks, unsplit.
+template <Architecture Arch, typename Heads, bool SHARED>
 __device__ __forceinline__ void attend_groups_block(int group, const __half* queries, Heads keys, Heads values,
                                                     const float* gates, int gate_stride,
                                                     int gate_offset, Written out, int heads, int kv_heads, int tokens,
                                                     int start, float scale, float* parts, int part, const uint8_t* mask,
                                                     int mask_stride, const unsigned* blocks, int block_count,
-                                                    int block_rows, int own) {
-    constexpr int D = GROUP_DIM, T = GROUP_KEYS, M = GROUP_QUERIES, CHUNKS = D / 8;
+                                                    int block_rows, int own, SharedBlocks shared) {
+    constexpr int D = GROUP_DIM, T = SHARED ? SHARED_KEYS : GROUP_KEYS, M = GROUP_QUERIES, CHUNKS = D / 8;
     constexpr int THREADS = 32 * GROUP_WARPS;
     extern __shared__ __align__(16) uint16_t group_tiles[];
     uint16_t* qs = group_tiles;  // [M][D] the queries
@@ -254,10 +331,12 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     // The row and the chunk the lane names for ldmatrix_x4 of a 16 x 16 tile.
     const int r8 = (lane & 7) + 8 * ((lane >> 3) & 1), c8 = lane >> 4;
-    // The block's first query, and the tokens of its first and its last.
-    const int kv = blockIdx.y, query = (gridDim.x - 1 - blockIdx.x) * M;
-    const int t0 = query / group, last = min((query + M - 1) / group, tokens - 1);
-    const int begin = blockIdx.z * part, end = min(begin + part, start + last + 1);
+    // The block's queries and its first, and the tokens of its first and its last.
+    const int unit = gridDim.x - 1 - blockIdx.x, taken = SHARED ? shared.per * group : M;
+    const int kv = blockIdx.y, query = unit * taken;
+    const int t0 = query / group, last = min((query + taken - 1) / group, tokens - 1);
+    const int begin = blockIdx.z * part;
+    const int end = SHARED ? shared.counts[unit] * MASK_BLOCK : min(begin + part, start + last + 1);
     if (begin >= end) {
         return;
     }
@@ -265,18 +344,35 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     for (int k = 0; k < M * CHUNKS / THREADS; k++) {
         const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS;
         const int t = (query + r) / group, head = kv * group + (query + r) % group;
-        const bool in = t < tokens;
+        const bool in = t < tokens && r < taken;
         const __half* from = queries + (static_cast<size_t>(in ? t : 0) * heads + head) * D + 8 * c;
         Arch::copy_16(qs + chunk_at(r, c), from, in ? 16 : 0);
     }
-    // Starts to copy the tile of rows from `first` of `rows`, zeros past the block's last.
-    const auto load = [&](uint16_t* to, Heads rows, int first) {
+    // The entries of the unit's blocks in the tile from `first`.
+    const auto entries_at = [&](int first) {
+        if constexpr (SHARED) {
+            const unsigned* list = shared.lists + static_cast<size_t>(unit) * shared.most;
+            return *reinterpret_cast<const uint4*>(list + first / MASK_BLOCK);
+        } else {
+            return uint4{};
+        }
+    };
+    // Starts to copy the tile of rows from `first` of `rows`, those of `entries` where SHARED, zeros past the last
+    // token's.
+    const auto load = [&](uint16_t* to, Heads rows, int first, const uint4& entries) {
 #pragma unroll
         for (int k = 0; k < T * CHUNKS / THREADS; k++) {
             const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS, row = first + r;
-            const bool in = row < end;
+            bool in = row < end;
             int at = row;
-            if (blocks != nullptr) {
+            if constexpr (SHARED) {
+                // Each warp takes a row of every block.
+                static_assert(GROUP_WARPS == MASK_BLOCK && SHARED_BLOCKS == 4);
+                const unsigned entry = k == 0 ? entries.x : k == 1 ? entries.y : k == 2 ? entries.z : entries.w;
+                at = static_cast<int>(entry & ((1u << SHARED_TOKENS) - 1)) * MASK_BLOCK + warp;
+                // The rows of an unfinished block past the last token are still to be written.
+                in = at <= start + last;
+            } else if (blocks != nullptr) {
                 const int gathered = block_rows * block_count;
                 // The usual blocks divide by a constant, a shift.
                 const int block = block_rows == MASK_BLOCK ? row / MASK_BLOCK : row / block_rows;
@@ -293,23 +389,24 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     };
     // The first tile from `first` on that a token of the block picks.
     const auto picked = [&](int first) {
-        if (mask == nullptr) {
-            return first;
-        }
-        for (; first < end; first += T) {
-            for (int from = t0 / MASK_TOKENS * MASK_TOKENS; from <= last; from += MASK_TOKENS) {
-                const uint64_t of_block = (~0ull << 8 * max(t0 - from, 0)) &
-                                          (~0ull >> 8 * max(from + MASK_TOKENS - 1 - last, 0));
-                if ((*reinterpret_cast<const uint64_t*>(bytes_at(first, from)) & of_block) != 0) {
-                    return first;
+        if constexpr (!SHARED) {
+            for (; mask != nullptr && first < end; first += T) {
+                for (int from = t0 / MASK_TOKENS * MASK_TOKENS; from <= last; from += MASK_TOKENS) {
+                    const uint64_t of_block = (~0ull << 8 * max(t0 - from, 0)) &
+                                              (~0ull >> 8 * max(from + MASK_TOKENS - 1 - last, 0));
+                    if ((*reinterpret_cast<const uint64_t*>(bytes_at(first, from)) & of_block) != 0) {
+                        return first;
+                    }
                 }
             }
         }
         return first;
     };
     int first = picked(begin);
+    uint4 entries{};
     if (first < end) {
-        load(ks, keys, first);
+        entries = entries_at(first);
+        load(ks, keys, first, entries);
     }
     Arch::copies_grouped();
     // The lane's two rows of the products are queries `own_query` and the eighth after it: each one's token, the last
@@ -319,7 +416,7 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         token[i] = min((own_query + 8 * i) / group, last);
-        limit[i] = min(start + token[i], end - 1);
+        limit[i] = SHARED ? start + token[i] : min(start + token[i], end - 1);
     }
     const float factor = scale * 1.4426950408889634f;
     float o[D / 8][4] = {}, most[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
@@ -327,11 +424,11 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     while (first < end) {
         const int following = picked(first + T);
         unsigned row_bits[2] = {0xffu, 0xffu};
-        if (mask != nullptr) {
+        if (!SHARED && mask != nullptr) {
             row_bits[0] = *bytes_at(first, token[0]);
             row_bits[1] = *bytes_at(first, token[1]);
         }
-        load(vs, values, first);
+        load(vs, values, first, entries);
         Arch::copies_grouped();
         Arch::template copies_pending<1>();
         __syncthreads();
@@ -350,17 +447,28 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
             }
         }
         __syncthreads();
+        uint4 ahead{};
         if (following < end) {
-            load(ks, keys, following);
+            ahead = entries_at(following);
+            load(ks, keys, following, ahead);
         }
         Arch::copies_grouped();
         float top[2] = {most[0], most[1]};
 #pragma unroll
         for (int n = 0; n < T / 8; n++) {
+            // The entry of the lane's two keys.
+            const unsigned entry = n == 0 ? (tq < 2 ? entries.x : entries.y) : (tq < 2 ? entries.z : entries.w);
 #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const int key = first + 8 * n + 2 * tq + (e & 1);
-                const bool seen = key <= limit[e >> 1] && (row_bits[e >> 1] >> ((key % T) / MASK_BLOCK) & 1u) != 0;
+                int key = first + 8 * n + 2 * tq + (e & 1);
+                bool seen;
+                if constexpr (SHARED) {
+                    key = static_cast<int>(entry & ((1u << SHARED_TOKENS) - 1)) * MASK_BLOCK + key % MASK_BLOCK;
+                    seen = (entry >> (SHARED_TOKENS + token[e >> 1] - t0) & 1u) != 0;
+                } else {
+                    seen = (row_bits[e >> 1] >> ((key % T) / MASK_BLOCK) & 1u) != 0;
+                }
+                seen = seen && key <= limit[e >> 1];
                 s[n][e] = seen ? s[n][e] * factor : -INFINITY;
                 top[e >> 1] = fmaxf(top[e >> 1], s[n][e]);
             }
@@ -413,6 +521,7 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
         }
         __syncthreads();
         first = following;
+        entries = ahead;
     }
 #pragma unroll
     for (int i = 0; i < 2; i++) {
@@ -453,17 +562,33 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
              int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start, float scale,           \
              float* parts, int part, const uint8_t* mask, int mask_stride, const unsigned* blocks,                \
              int block_count, int block_rows, int own) {                                                          \
-        attend_groups_block<Arch>(group, queries, Heads{keys}, Heads{values}, gates, gate_stride, gate_offset, out, heads,      \
+        attend_groups_block<Arch, Heads, false>(group, queries, Heads{keys}, Heads{values}, gates, gate_stride,   \
+                                  gate_offset, out, heads,                                                        \
                                   kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks,         \
-                                  block_count, block_rows, own);                                                  \
+                                  block_count, block_rows, own, {});                                              \
     }
 
-// attend_groups over rows in f16 and in 8 bits, and each for eight query heads a key head: the constant saves registers.
+// Two blocks beside each other on a multiprocessor.
+#define ATTEND_SHARED_OF(Arch, name, Heads)                                                                       \
+    extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 2)                                             \
+        name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
+             int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,       \
+             float scale, const unsigned* lists, const int* counts, int most, int per) {                          \
+        attend_groups_block<Arch, Heads, true>(heads / kv_heads, queries, Heads{keys}, Heads{values}, gates,      \
+                                               gate_stride, gate_offset, out, heads, kv_heads, tokens, start,     \
+                                               scale, nullptr, 0, nullptr, 0, nullptr, 0, 1, 0,                   \
+                                               {lists, counts, most, per});                                       \
+    }
+
+// attend_groups over rows in f16 and in 8 bits, each for eight query heads a key head too, as the constant saves
+// registers, and attend_shared over both.
 #define ATTEND_GROUPS(Arch)                                                                                       \
     ATTEND_GROUPS_OF(Arch, attend_groups, heads / kv_heads, HalfHeads)                                            \
     ATTEND_GROUPS_OF(Arch, attend_groups_8, 8, HalfHeads)                                                         \
     ATTEND_GROUPS_OF(Arch, attend_groups_bytes, heads / kv_heads, ByteHeads)                                      \
-    ATTEND_GROUPS_OF(Arch, attend_groups_bytes_8, 8, ByteHeads)
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes_8, 8, ByteHeads)                                                   \
+    ATTEND_SHARED_OF(Arch, attend_shared, HalfHeads)                                                              \
+    ATTEND_SHARED_OF(Arch, attend_shared_bytes, ByteHeads)
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to `part`
 // rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates it, goes

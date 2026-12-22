@@ -173,6 +173,60 @@ KERNEL void pick_mask(__global const uint* restrict picks, __global const int* r
     }
 }
 
+// The blocks of MASK_BLOCK rows that each `per` tokens attend over together: unit u's `counts[u]` entries from
+// `lists + u * most` on, filled up to whole tiles. An entry holds a block's number, and from bit SHARED_TOKENS on a
+// bit for each of the tokens that attends over it.
+#define SHARED_TOKENS 24
+
+// Block (unit of `per` tokens, at most 8), a thread a tile of the mask: the blocks up to its own that any of the
+// unit's tokens picks in `mask`, in order, as said above.
+KERNEL_HOLDING void share_blocks(__global const uchar* restrict mask, int mask_stride, int tiles, int tokens,
+                                 int start, int per, __global uint* restrict lists, __global int* restrict counts,
+                                 int most) {
+    __local uchar found[256];
+    const int unit = blockIdx_x, t0 = unit * per, tid = threadIdx_x;
+    __global uint* list = lists + (size_t)unit * most;
+    int listed = 0;
+    for (int first = 0; first < tiles; first += 256) {
+        const int tile = first + tid;
+        uint bits[8], any = 0;
+        for (int t = 0; t < 8; ++t) {
+            bits[t] = 0;
+            if (tile < tiles && t < per && t0 + t < tokens) {
+                // The token's own block is the last it sees.
+                const int own = (start + t0 + t) / MASK_BLOCK - 8 * tile;
+                const uint seen = own < 0 ? 0u : own >= 7 ? 0xffu : (2u << own) - 1u;
+                bits[t] = mask[(size_t)tile * mask_stride + t0 + t] & seen;
+                any |= bits[t];
+            }
+        }
+        found[tid] = (uchar)popcount(any);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int at = listed;
+        for (int i = 0; i < 256; ++i) {
+            at += i < tid ? found[i] : 0;
+            listed += found[i];
+        }
+        for (; any != 0; any &= any - 1) {
+            const int bit = 31 - clz(any & -any);
+            uint entry = (uint)(8 * tile + bit);
+            for (int t = 0; t < 8; ++t) {
+                entry |= (bits[t] >> bit & 1u) << (SHARED_TOKENS + t);
+            }
+            list[at++] = entry;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    // Entries that no token attends over fill the last tile.
+    const int per_tile = GROUP_KEYS / MASK_BLOCK;
+    if (tid < (per_tile - listed % per_tile) % per_tile) {
+        list[listed + tid] = 0;
+    }
+    if (tid == 0) {
+        counts[unit] = listed;
+    }
+}
+
 // Values `2 * pair` and the one after it, as f16, of head `head` GROUP_DIM wide of `heads`, in 8 bits where `bytes`,
 // else f16.
 inline uint pair_of(__global const uchar* heads, bool bytes, size_t head, int pair) {
@@ -194,29 +248,36 @@ inline uint pair_of(__global const uchar* heads, bool bytes, size_t head, int pa
 // token's rows are numbered in the order it attends over them: those of its `block_count` blocks of `block_rows`
 // rows in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of its gate (a head
 // every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves
-// each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Two neighbouring
-// threads take a query, each half its dims.
+// each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Where `lists` is
+// given, a block takes the queries of a unit of `per` tokens instead, over the unit's blocks in `lists` as share_blocks
+// leaves them, unsplit. Two neighbouring threads take a query, each half its dims.
 inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort (*vs)[GROUP_DIM], bool bytes,
                                 __global const ushort* queries, __global const uchar* keys,
                                 __global const uchar* values, __global const float* gates, int gate_stride,
                                 int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
                                 float scale, __global float* parts, int part, __global const uchar* mask,
                                 int mask_stride, __global const uint* blocks, int block_count, int block_rows,
-                                int own) {
+                                int own, __global const uint* lists, __global const int* counts, int most_listed,
+                                int per) {
 #define D GROUP_DIM
 #define T GROUP_KEYS
 #define HALF_D (GROUP_DIM / 2)
     const int tid = threadIdx_x, side = tid % 2;
-    // The query heads that share the key head, the block's first query, and the tokens of its first and its last.
-    const int group = heads / kv_heads, kv = blockIdx_y, query = (gridDim_x - 1 - blockIdx_x) * GROUP_QUERIES;
-    const int t0 = query / group, last = min((query + GROUP_QUERIES - 1) / group, tokens - 1);
-    const int begin = blockIdx_z * part, end = min(begin + part, start + last + 1);
+    // The query heads that share the key head, the block's queries and its first, and the tokens of its first and its
+    // last.
+    const bool shared = lists != 0;
+    const int group = heads / kv_heads, kv = blockIdx_y, unit = gridDim_x - 1 - blockIdx_x;
+    const int taken = shared ? per * group : GROUP_QUERIES, query = unit * taken;
+    const int t0 = query / group, last = min((query + taken - 1) / group, tokens - 1);
+    const int begin = shared ? 0 : blockIdx_z * part;
+    const int end = shared ? counts[unit] * MASK_BLOCK : min(begin + part, start + last + 1);
+    __global const uint* list = lists + (shared ? (size_t)unit * most_listed : 0);
     if (begin >= end) {
         return;
     }
     // The query's token and head; one past the tokens sees the keys of the last.
     const int row = query + tid / 2, t = row / group, head = kv * group + row % group, seen_t = min(t, last);
-    const int limit = min(start + seen_t, end - 1);
+    const int limit = shared ? start + seen_t : min(start + seen_t, end - 1);
     uint q[HALF_D / 2];
     {
         __global const uint* from =
@@ -252,13 +313,18 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
         for (int i = tid; i < T * D / 2; i += 32 * GROUP_WARPS) {
             const int k = i / (D / 2), c = i % (D / 2), key_row = first + k;
             int at = key_row;
-            if (blocks != 0) {
+            bool in = key_row < end;
+            if (shared) {
+                const uint number = list[key_row / MASK_BLOCK] & ((1u << SHARED_TOKENS) - 1);
+                at = (int)number * MASK_BLOCK + key_row % MASK_BLOCK;
+                // The rows of an unfinished block past the last token are still to be written.
+                in = at <= start + last;
+            } else if (blocks != 0) {
                 const int gathered = block_rows * block_count;
                 const int block = key_row / block_rows;
                 at = key_row < gathered ? block_rows * ((int)blocks[block] - block) + key_row
                                         : own + key_row - gathered;
             }
-            const bool in = key_row < end;
             const size_t from = (size_t)(in ? at : 0) * kv_heads + kv;
             ((__local uint*)ks[k])[c] = in ? pair_of(keys, bytes, from, c) : 0u;
             ((__local uint*)vs[k])[c] = in ? pair_of(values, bytes, from, c) : 0u;
@@ -276,8 +342,16 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
                 partial = fma(from_f16((ushort)(a >> 16)), from_f16((ushort)(b >> 16)), partial);
             }
             const float whole = partial + shfl_xor_f(partial, 1);
-            const int key_row = first + k;
-            const bool seen = key_row <= limit && (row_bits >> ((key_row % T) / MASK_BLOCK) & 1u) != 0;
+            int key_row = first + k;
+            bool seen;
+            if (shared) {
+                const uint entry = list[key_row / MASK_BLOCK];
+                key_row = (int)(entry & ((1u << SHARED_TOKENS) - 1)) * MASK_BLOCK + key_row % MASK_BLOCK;
+                seen = (entry >> (SHARED_TOKENS + seen_t - t0) & 1u) != 0;
+            } else {
+                seen = (row_bits >> ((key_row % T) / MASK_BLOCK) & 1u) != 0;
+            }
+            seen = seen && key_row <= limit;
             s[k] = seen ? whole * factor : -INFINITY;
             top = fmax(top, s[k]);
         }
@@ -302,7 +376,7 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
         }
         sum = sum * fade + added;
     }
-    if (t >= tokens) {
+    if (t >= tokens || tid / 2 >= taken) {
         return;
     }
     if (parts == 0) {
@@ -343,11 +417,28 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
         __local ushort vs[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
         attend_groups_block(ks, vs, bytes, queries, keys, values, gates, gate_stride, gate_offset, out, heads,     \
                             kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks, block_count,   \
-                            block_rows, own);                                                                      \
+                            block_rows, own, 0, 0, 0, 0);                                                          \
     }
 
 ATTEND_GROUPS(attend_groups, false)
 ATTEND_GROUPS(attend_groups_bytes, true)
+
+// attend_groups_block over the blocks that units of tokens share, in f16, and in 8 bits.
+#define ATTEND_SHARED(name, bytes)                                                                                 \
+    KERNEL_HOLDING void name(__global const ushort* queries, __global const uchar* keys,                           \
+                             __global const uchar* values, __global const float* gates, int gate_stride,           \
+                             int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,         \
+                             float scale, __global const uint* lists, __global const int* counts, int most,        \
+                             int per) {                                                                            \
+        /* Aligned for the wide loads that the compilers make of a row's words. */                                 \
+        __local ushort ks[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
+        __local ushort vs[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
+        attend_groups_block(ks, vs, bytes, queries, keys, values, gates, gate_stride, gate_offset, out, heads,     \
+                            kv_heads, tokens, start, scale, 0, 0, 0, 0, 0, 0, 1, 0, lists, counts, most, per);     \
+    }
+
+ATTEND_SHARED(attend_shared, false)
+ATTEND_SHARED(attend_shared_bytes, true)
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to
 // `part` rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates

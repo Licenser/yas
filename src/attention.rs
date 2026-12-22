@@ -36,6 +36,43 @@ pub struct Mask {
     pub(crate) bytes: Buffer<u8>,
     /// The tokens, rounded up to a multiple of [`MASK_TOKENS`].
     pub(crate) stride: usize,
+    /// The most blocks of [`MASK_BLOCK`] rows that a token attends over.
+    pub(crate) most: usize,
+}
+
+/// The blocks of [`MASK_BLOCK`] rows that units of neighbouring tokens attend over together, as
+/// `share_blocks` lists them.
+#[derive(Debug)]
+struct SharedBlocks {
+    lists: Buffer<u32>,
+    counts: Buffer<i32>,
+    /// The entries a unit's list has room for.
+    most: usize,
+    /// The tokens of a unit.
+    per: usize,
+}
+
+/// The parts that a token's rows are split in at most to fill the multiprocessors: where the units
+/// of `attend_shared` need no more, their fewer rows beat the splits of `attend_groups`.
+const SPLITS: usize = 3;
+
+/// The most tokens of a unit, a bit each in an entry of its list.
+const SHARED_TOKENS: usize = 8;
+
+/// The blocks a list's room is a multiple of: those of the longest tile an architecture reads.
+const LISTED: usize = GROUP_KEYS / MASK_BLOCK;
+
+/// The most blocks of [`MASK_BLOCK`] rows a token attends over that picks `picks` blocks of `ratio`
+/// rows, its unfinished block's among them.
+const fn most_blocks(picks: usize, ratio: usize) -> usize {
+    (picks + 1) * (ratio / MASK_BLOCK)
+}
+
+/// GPU memory that a token's share of its unit's list takes where it picks `picks` blocks of `ratio`
+/// rows.
+#[must_use]
+pub const fn listed_bytes(picks: usize, ratio: usize) -> usize {
+    (most_blocks(picks, ratio) + LISTED) * size_of::<u32>()
 }
 
 /// The blocks of rows the tokens of a pass attend over where they see more blocks than they pick,
@@ -53,6 +90,9 @@ const GROUP_BYTES: u32 = (64 + 2 * 32) * 256 * 2;
 const _: () = assert!(
     GROUP_BYTES as usize == (GROUP_QUERIES + 2 * GROUP_KEYS) * GROUP_DIM * size_of::<f16>()
 );
+
+/// Shared memory of a block of `attend_shared`: its queries, a tile of keys and one of values.
+const SHARED_BYTES: u32 = (64 + 2 * 16) * 256 * 2;
 
 /// Where a pass's heads lie in a buffer: a head every `stride` floats from `offset` on, `heads` of
 /// those strides a token.
@@ -136,6 +176,9 @@ impl<'g> AttentionKernels<'g> {
         let sharing = |entry| gpu.function_sharing(entry, GROUP_BYTES);
         functions.attend_groups = sharing(entries.attend_groups)?;
         functions.attend_groups_bytes = sharing(entries.attend_groups_bytes)?;
+        let sharing_less = |entry| gpu.function_sharing(entry, SHARED_BYTES);
+        functions.attend_shared = sharing_less(entries.attend_shared)?;
+        functions.attend_shared_bytes = sharing_less(entries.attend_shared_bytes)?;
         let attend_eight = match gpu.backend().attend_eight() {
             Some([halves, bytes]) => Some([sharing(halves)?, sharing(bytes)?]),
             None => None,
@@ -382,6 +425,7 @@ impl<'g> AttentionKernels<'g> {
         );
         let stride = tokens.next_multiple_of(MASK_TOKENS);
         let tiles = rows.div_ceil(GROUP_KEYS);
+        let most = most_blocks(k, ratio);
         // SAFETY: a block writes its slot of every tile.
         let mut bytes = unsafe { self.gpu.unwritten::<u8>(tiles * stride) }?;
         let [k, stride_arg, tiles_arg, tokens, start, bits] =
@@ -399,7 +443,11 @@ impl<'g> AttentionKernels<'g> {
             unsafe { launch.launch(blocks((stride, 1))) }?;
             Ok(())
         })?;
-        Ok(Mask { bytes, stride })
+        Ok(Mask {
+            bytes,
+            stride,
+            most,
+        })
     }
 
     /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
@@ -434,6 +482,15 @@ impl<'g> AttentionKernels<'g> {
         let queries_each = tokens * gate_layout.heads / kv_heads;
         let blocks = queries_each.div_ceil(GROUP_QUERIES) * kv_heads;
         let processors = self.gpu.multiprocessors() as usize;
+        if let Some(Picks::Mask(mask)) = picked
+            && let Some(per) = Self::unit(gate_layout.heads / kv_heads)
+            && tokens.div_ceil(per) * kv_heads * SPLITS >= processors
+        {
+            assert_eq!(head_dim, GROUP_DIM, "heads of 256");
+            let shared = self.share_blocks(mask, tokens, start, per)?;
+            let both = (queries, stored);
+            return self.attend_shared(both, gates, gate_layout, kv_heads, start, &shared, halves);
+        }
         let part = (blocks < processors).then(|| {
             let splits = processors.div_ceil(blocks);
             Self::attended(tokens, start, picked)
@@ -452,6 +509,116 @@ impl<'g> AttentionKernels<'g> {
             picked,
             halves,
         )
+    }
+
+    /// The tokens whose queries, `group` to a key head, make a block of `attend_shared`, where they
+    /// are no more than an entry has bits for.
+    fn unit(group: usize) -> Option<usize> {
+        let per = GROUP_QUERIES / group;
+        (1..=SHARED_TOKENS).contains(&per).then_some(per)
+    }
+
+    /// The blocks that each `per` of `tokens` tokens from row `start` on attend over together, of
+    /// those of `mask`.
+    fn share_blocks(
+        &self,
+        mask: &Mask,
+        tokens: usize,
+        start: usize,
+        per: usize,
+    ) -> Result<SharedBlocks, GpuError> {
+        let (units, tiles) = (tokens.div_ceil(per), (start + tokens).div_ceil(GROUP_KEYS));
+        assert!(
+            mask.stride >= tokens && mask.bytes.len() >= tiles * mask.stride,
+            "a byte a tile and token"
+        );
+        let most = (per * mask.most)
+            .min(tiles * GROUP_KEYS / MASK_BLOCK)
+            .next_multiple_of(LISTED);
+        // SAFETY: a block writes its unit's count and as many entries, all the attention reads.
+        let (mut lists, mut counts) = unsafe {
+            (
+                self.gpu.unwritten::<u32>(units * most)?,
+                self.gpu.unwritten::<i32>(units)?,
+            )
+        };
+        let args = [mask.stride, tiles, tokens, start, per].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.share_blocks);
+        launch.arg(&mask.bytes);
+        for arg in &args {
+            launch.arg(arg);
+        }
+        let most_arg = int(most);
+        launch.arg(&mut lists).arg(&mut counts).arg(&most_arg);
+        self.gpu.timed(c"share_blocks", 0, || {
+            // SAFETY: a block reads its tokens' bytes and writes its unit's list and count.
+            unsafe { launch.launch(blocks((units, 1))) }?;
+            Ok(())
+        })?;
+        Ok(SharedBlocks {
+            lists,
+            counts,
+            most,
+            per,
+        })
+    }
+
+    /// [`Self::attend`] over the `shared` blocks of each unit of tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_shared(
+        &self,
+        (queries, stored): (&View<f16>, Stored),
+        gates: &View<f32>,
+        gate_layout: HeadsIn,
+        kv_heads: usize,
+        start: usize,
+        shared: &SharedBlocks,
+        halves: bool,
+    ) -> Result<Written, GpuError> {
+        let heads = gate_layout.heads;
+        assert!(
+            heads.is_multiple_of(kv_heads),
+            "as many heads to each key head"
+        );
+        let tokens = queries.len() / (heads * GROUP_DIM);
+        assert!(
+            stored.heads(GROUP_DIM) >= (start + tokens) * kv_heads,
+            "rows up to the last token's"
+        );
+        // SAFETY: a block writes each head of its tokens.
+        let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * GROUP_DIM, halves) }?;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = 1.0 / (GROUP_DIM as f32).sqrt();
+        let [stride, offset] = [gate_layout.stride, gate_layout.offset].map(int);
+        let sizes = [heads, kv_heads, tokens, start].map(int);
+        let [most, per] = [shared.most, shared.per].map(int);
+        let queue = out.queue();
+        let (out_at, written) = out.argument(&queue);
+        let mut launch = self.gpu.launcher(match stored {
+            Stored::Halves(_) => &self.functions.attend_shared,
+            Stored::Bytes(_) => &self.functions.attend_shared_bytes,
+        });
+        launch.arg(queries);
+        stored.add_to(&mut launch).arg(gates);
+        launch.arg(&stride).arg(&offset).arg(&out_at);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&scale).arg(&shared.lists).arg(&shared.counts);
+        launch.arg(&most).arg(&per);
+        let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (dim(tokens.div_ceil(shared.per)), dim(kv_heads), 1),
+            block_dim: (dim(32 * GROUP_WARPS), 1, 1),
+            shared_mem_bytes: SHARED_BYTES,
+        };
+        self.gpu.timed(c"attend_shared", 0, || {
+            // SAFETY: a block reads its queries and the rows of its unit's blocks, and writes their heads.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        drop(written);
+        Ok(out)
     }
 
     /// How many rows the last of `tokens` tokens from row `start` attends over as the kernel

@@ -5,6 +5,7 @@ mod tests;
 
 use super::config::{Config, Mixer};
 use super::moe::FEW;
+use crate::attention::listed_bytes;
 use crate::experts;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
@@ -61,10 +62,11 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     let read = floats(2 * streams + rank) + int8_row_bytes(streams) + int8_row_bytes(rank);
     // The looked-up rows, their keys and values, and the streams gated and normed.
     let ngrams = floats(p.buckets.len() * p.head_dim + 3 * streams + dim);
-    // The queries in f32 and f16, their gates and outputs, the keys and values, and the index's.
+    // The queries in f32 and f16, their gates and outputs, the keys and values, and the index's, with
+    // the blocks they pick.
     let heads = floats(3 * a.heads + 2 * a.kv_heads) + a.heads * size_of::<f16>();
     let index = floats(2 * i.heads * i.head_dim + i.top_k / i.ratio + 1);
-    let attention = heads * a.head_dim + index;
+    let attention = heads * a.head_dim + index + listed_bytes(i.top_k / i.ratio, i.ratio);
     // The outputs, and the tokens' rows and sums of the experts elsewhere.
     let moe = floats(3 * dim) + experts::token_bytes(dim, m.hidden, m.used);
     let parts = [read, ngrams, config.delta.token_bytes(), attention, moe];

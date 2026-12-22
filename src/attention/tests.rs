@@ -265,6 +265,8 @@ fn picked(t: usize, block: usize, start: usize, ratio: usize) -> bool {
 enum Over {
     All,
     Masked,
+    /// Those of the mask that each unit of tokens shares.
+    Shared,
     Gathered(usize),
 }
 
@@ -282,40 +284,26 @@ fn attends_as_the_host(
     attends_in_groups(kernels, 8, tokens, start, part, over);
 }
 
-/// [`attends_as_the_host`] with `group` query heads to each key head.
-fn attends_in_groups(
-    kernels: &'static AttentionKernels<'static>,
-    group: usize,
-    tokens: usize,
-    start: usize,
-    part: Option<usize>,
-    over: Over,
-) {
-    let gpu = kernels.gpu;
-    let ratio = match over {
-        Over::All | Over::Masked => MASK_BLOCK,
-        Over::Gathered(ratio) => ratio,
-    };
-    let masked = over != Over::All;
-    let (heads, kv_heads, dim) = (2 * group, 2, 256);
-    let rows = start + tokens;
-    let queries = rounded(&values(8, tokens * heads * dim, 3.0));
-    let keys = rounded(&values(9, rows * kv_heads * dim, 1.0));
-    let cache = rounded(&values(10, rows * kv_heads * dim, 1.0));
-    let gates = values(11, tokens * heads * 2 * dim, 3.0);
+/// The host's outputs of the heads of `queries` over the rows of `keys` and `cache` that `seen` tells of
+/// their token, each gated by the sigmoid of its gate in the second half of its stride of `gates`.
+fn attended_on_host(
+    [queries, keys, cache, gates]: [&[f32]; 4],
+    [heads, kv_heads, dim]: [usize; 3],
+    seen: impl Fn(usize, usize) -> bool,
+) -> Vec<f32> {
+    let (tokens, rows) = (queries.len() / (heads * dim), keys.len() / (kv_heads * dim));
     #[allow(clippy::cast_precision_loss)]
     let scale = 1.0 / (dim as f32).sqrt();
     let mut want = vec![0.0; tokens * heads * dim];
     for t in 0..tokens {
         for h in 0..heads {
-            let kv = h / group;
+            let kv = h / (heads / kv_heads);
             let query = &queries[(t * heads + h) * dim..][..dim];
-            let seen = |r: usize| r <= start + t && (!masked || picked(t, r / ratio, start, ratio));
             let scores: Vec<f32> = (0..rows)
                 .map(|r| {
                     let key = &keys[(r * kv_heads + kv) * dim..][..dim];
                     let score = query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale;
-                    if seen(r) { score } else { f32::NEG_INFINITY }
+                    if seen(t, r) { score } else { f32::NEG_INFINITY }
                 })
                 .collect();
             let most = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -330,6 +318,37 @@ fn attends_in_groups(
             }
         }
     }
+    want
+}
+
+/// [`attends_as_the_host`] with `group` query heads to each key head.
+fn attends_in_groups(
+    kernels: &'static AttentionKernels<'static>,
+    group: usize,
+    tokens: usize,
+    start: usize,
+    part: Option<usize>,
+    over: Over,
+) {
+    let gpu = kernels.gpu;
+    let ratio = match over {
+        Over::All | Over::Masked | Over::Shared => MASK_BLOCK,
+        Over::Gathered(ratio) => ratio,
+    };
+    let masked = over != Over::All;
+    let (heads, kv_heads, dim) = (2 * group, 2, 256);
+    let rows = start + tokens;
+    let queries = rounded(&values(8, tokens * heads * dim, 3.0));
+    let keys = rounded(&values(9, rows * kv_heads * dim, 1.0));
+    let cache = rounded(&values(10, rows * kv_heads * dim, 1.0));
+    let gates = values(11, tokens * heads * 2 * dim, 3.0);
+    let seen =
+        |t: usize, r: usize| r <= start + t && (!masked || picked(t, r / ratio, start, ratio));
+    let want = attended_on_host(
+        [&queries, &keys, &cache, &gates],
+        [heads, kv_heads, dim],
+        seen,
+    );
     let layout = HeadsIn {
         stride: 2 * dim,
         offset: dim,
@@ -338,7 +357,13 @@ fn attends_in_groups(
     let packed = [&keys, &cache].map(|x| gpu.upload(&in_bytes(x, dim)).unwrap());
     let unpacked =
         [&keys, &cache].map(|x| (gpu.upload(&halves(&of_bytes(&in_bytes(x, dim), dim)))).unwrap());
-    let [queries, keys, cache] = [queries, keys, cache].map(|x| gpu.upload(&halves(&x)).unwrap());
+    let queries = gpu.upload(&halves(&queries)).unwrap();
+    // Rows still to be written may hold anything.
+    let unwritten = vec![f16::NAN; MASK_BLOCK * kv_heads * dim];
+    let [keys, cache] = [keys, cache].map(|x| {
+        gpu.upload(&[halves(&x), unwritten.clone()].concat())
+            .unwrap()
+    });
     // A single token's blocks before its unfinished one, in key order.
     let gathered = (0..(start + 1) / ratio)
         .filter(|&block| picked(0, block, start, ratio))
@@ -351,10 +376,20 @@ fn attends_in_groups(
             list: gathered.slice(..),
             ratio,
         }),
-        Over::Masked => Some(Picks::Mask(&mask)),
+        Over::Masked | Over::Shared => Some(Picks::Mask(&mask)),
     };
     let gates = gpu.upload(&gates).unwrap();
+    let shared = (over == Over::Shared).then(|| {
+        let per = AttentionKernels::unit(group).unwrap();
+        kernels.share_blocks(&mask, tokens, start, per).unwrap()
+    });
     let attended = |stored, in_halves| {
+        if let Some(shared) = &shared {
+            let (both, gates) = ((&queries.slice(..), stored), gates.slice(..));
+            return kernels
+                .attend_shared(both, &gates, layout, kv_heads, start, shared, in_halves)
+                .unwrap();
+        }
         kernels
             .attend_split(
                 (&queries.slice(..), stored),
@@ -406,6 +441,7 @@ fn mask_of(gpu: &Gpu, tokens: usize, start: usize) -> Mask {
     Mask {
         bytes: gpu.upload(&bytes).unwrap(),
         stride,
+        most: rows.div_ceil(MASK_BLOCK),
     }
 }
 
@@ -441,6 +477,57 @@ fn tokens_attend_over_the_blocks_they_pick() {
         attends_as_the_host(kernels, 1, 600, Some(96), Over::Masked);
         attends_as_the_host(kernels, 9, 600, None, Over::Masked);
         attends_as_the_host(kernels, 9, 600, Some(128), Over::Masked);
+    }
+}
+
+/// Units of tokens attend over the blocks any of them picks, each over its own alone: units that the
+/// tokens do not fill, that take all of a block's queries or part of them, of one token too, and lists
+/// that end inside a tile.
+#[test]
+fn units_of_tokens_attend_over_the_blocks_they_share() {
+    for kernels in KERNELS.each() {
+        for (group, tokens, start) in [(8, 19, 600), (12, 13, 603), (12, 5, 0), (64, 3, 130)] {
+            attends_in_groups(kernels, group, tokens, start, None, Over::Shared);
+        }
+    }
+}
+
+/// A unit's list holds each block that one of its tokens picks, up to the token's own, in order and
+/// with a bit for each token that does; entries of no token fill its last tile.
+#[test]
+fn units_list_the_blocks_their_tokens_pick() {
+    for kernels in KERNELS.each() {
+        for (per, tokens, start) in [(5, 23, 9000), (8, 16, 130), (1, 3, 1)] {
+            let mask = mask_of(kernels.gpu, tokens, start);
+            let shared = kernels.share_blocks(&mask, tokens, start, per).unwrap();
+            let [lists, counts] = [
+                kernels.gpu.download(&shared.lists).unwrap(),
+                (kernels.gpu.download(&shared.counts).unwrap().iter())
+                    .map(|count| count.unsigned_abs())
+                    .collect(),
+            ];
+            for (unit, first) in (0..tokens).step_by(per).enumerate() {
+                let of = |block: usize| {
+                    (first..tokens.min(first + per))
+                        .filter(|&t| block <= (start + t) / MASK_BLOCK)
+                        .filter(|&t| picked(t, block, start, MASK_BLOCK))
+                        .fold(0_u32, |bits, t| bits | 1 << (t - first))
+                };
+                let want: Vec<u32> = (0..(start + tokens).div_ceil(MASK_BLOCK))
+                    .filter(|&block| of(block) != 0)
+                    .map(|block| u32::try_from(block).unwrap() | of(block) << 24)
+                    .collect();
+                let what = format!("unit {unit} of {per} tokens after {start} rows");
+                let count = counts[unit] as usize;
+                let list = &lists[unit * shared.most..][..shared.most];
+                assert_eq!(list[..count], want, "{what}");
+                let filled = count.next_multiple_of(4);
+                assert!(
+                    list[count..filled].iter().all(|&entry| entry == 0),
+                    "{what}"
+                );
+            }
+        }
     }
 }
 
