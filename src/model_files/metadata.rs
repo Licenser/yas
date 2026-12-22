@@ -60,6 +60,11 @@ impl Metadata {
         Some(&stated.value)
     }
 
+    /// Every setting with its value.
+    pub(super) fn pairs(&self) -> impl Iterator<Item = (String, Value)> {
+        (self.0.iter()).map(|(key, stated)| (key.clone(), stated.value.clone()))
+    }
+
     /// The same metadata, unread, with `value` at `key`.
     #[cfg(test)]
     pub(crate) fn with(&self, key: &str, value: Value) -> Self {

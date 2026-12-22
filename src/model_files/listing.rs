@@ -4,7 +4,9 @@ use super::{Mapped, NumberFormat, Shape};
 use crate::quant::decoder_of;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Where bytes lie: in which of the model's files, and which of its bytes.
 #[derive(Clone, Debug)]
@@ -29,10 +31,10 @@ pub(super) enum From {
 }
 
 /// Makes the values of a tensor from those of others.
-pub(super) type Make = fn(&[Vec<f32>]) -> Vec<f32>;
+pub(super) type Make = Arc<dyn Fn(&[Vec<f32>]) -> Vec<f32> + Send + Sync>;
 
 /// How a tensor is put together.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) enum Recipe {
     /// The bytes of spans, one after another.
     Joined(Vec<Span>),
@@ -41,6 +43,15 @@ pub(super) enum Recipe {
         of: Vec<(NumberFormat, Span)>,
         make: Make,
     },
+}
+
+impl fmt::Debug for Recipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Joined(spans) => f.debug_tuple("Joined").field(spans).finish(),
+            Self::Values { of, .. } => f.debug_tuple("Values").field(of).finish(),
+        }
+    }
 }
 
 /// The bytes of a tensor.
@@ -130,6 +141,23 @@ impl Unmade<'_> {
 }
 
 impl From {
+    /// The same bytes once `files` others go before the files they are in.
+    fn shift(&mut self, files: usize) {
+        match self {
+            Self::File(span) => span.file += files,
+            Self::Made(Recipe::Joined(spans)) => {
+                for span in spans {
+                    span.file += files;
+                }
+            }
+            Self::Made(Recipe::Values { of, .. }) => {
+                for (_, span) in of {
+                    span.file += files;
+                }
+            }
+        }
+    }
+
     /// The spans of the files it reads.
     pub(super) fn spans(&self) -> Vec<&Span> {
         match self {
@@ -163,6 +191,13 @@ impl Listing {
     /// Every tensor's name, in no particular order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+
+    /// The same tensors once `files` others go before the files they are in.
+    pub(super) fn shift(&mut self, files: usize) {
+        self.0
+            .values_mut()
+            .for_each(|placed| placed.from.shift(files));
     }
 
     /// Lists tensor `from` of `of` as `name`; does nothing where `of` lacks it.

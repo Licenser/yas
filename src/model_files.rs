@@ -6,6 +6,7 @@ mod format;
 mod gguf;
 mod listing;
 mod metadata;
+mod names;
 mod rounded;
 #[cfg(feature = "share-weights")]
 mod shared;
@@ -17,6 +18,7 @@ pub use gguf::GgufProblem;
 use listing::{From as Origin, Placed, Span};
 pub use listing::{Listing, MakeError, Source, TensorRef, Unmade};
 pub use metadata::{Metadata, MetadataError, Value};
+pub use names::NamesError;
 pub use rounded::Saved;
 
 use crate::gpu::Bytes;
@@ -76,7 +78,8 @@ pub struct Location {
 }
 
 impl ModelFiles {
-    /// Opens the model in `path`, and in the rest of its split when `path` is one shard of one.
+    /// Opens the model in `path`, and in the rest of its split when `path` is one shard of one, with
+    /// its settings and tensors under the names yas reads.
     /// Shards after the first that are not on disk are left out and named by [`ModelFiles::absent`].
     ///
     /// # Errors
@@ -84,6 +87,20 @@ impl ModelFiles {
     /// [`FileError::Io`] when a file on disk or the split's first shard cannot be read,
     /// [`FileError::Invalid`] when one is malformed or its shards disagree.
     pub fn open(path: &Path) -> Result<Self, FileError> {
+        let mut model = Self::stored(path)?;
+        let translated = names::translated(&model.metadata, &model.tensors);
+        let translated = translated.map_err(|source| FileError::Names {
+            path: path.to_owned(),
+            source,
+        })?;
+        if let Some((metadata, tensors)) = translated {
+            (model.metadata, model.tensors) = (metadata, tensors);
+        }
+        Ok(model)
+    }
+
+    /// The model in `path` under the names that its files give.
+    fn stored(path: &Path) -> Result<Self, FileError> {
         let first = Mapped::open(path)?;
         let header = first.parse()?;
         let Some(Part { of: count, .. }) = header.part.filter(|part| part.of > 1) else {
@@ -174,14 +191,19 @@ impl ModelFiles {
     ///
     /// As [`ModelFiles::open`], and [`FileError::Invalid`] when the file has no such tensor.
     pub fn replace(&mut self, path: &Path, prefix: &str) -> Result<(), FileError> {
-        let mapped = Mapped::open(path)?;
-        let mut tensors = mapped.parse()?.tensors;
-        tensors.retain(|tensor| tensor.name.starts_with(prefix));
-        if tensors.is_empty() {
-            return Err(mapped.invalid(Problem::Without(prefix.to_owned())));
+        let mut other = Self::open(path)?;
+        other.tensors.0.retain(|name, _| name.starts_with(prefix));
+        if other.tensors.0.is_empty() {
+            return Err(FileError::Invalid {
+                path: path.to_owned(),
+                problem: Problem::Without(prefix.to_owned()),
+            });
         }
+        other.tensors.shift(self.files.len());
         self.tensors.0.retain(|name, _| !name.starts_with(prefix));
-        self.place(mapped, tensors)
+        self.tensors.0.extend(other.tensors.0);
+        self.files.extend(other.files);
+        Ok(())
     }
 
     /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
@@ -454,6 +476,8 @@ pub enum FileError {
     Io { path: PathBuf, source: io::Error },
     #[error("{}: {problem}", path.display())]
     Invalid { path: PathBuf, problem: Problem },
+    #[error("{}: {source}", path.display())]
+    Names { path: PathBuf, source: NamesError },
     #[error("tensor `{name}` is in both {} and {}", first.display(), second.display())]
     Duplicate {
         name: String,

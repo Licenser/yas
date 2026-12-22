@@ -11,6 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
@@ -798,10 +799,10 @@ fn values_are_made_of_the_decoded_values_of_others() {
     let model = made(&path, |listing, of| {
         let add = |of: &[Vec<f32>]| of[0].iter().zip(&of[1]).map(|(a, b)| a + b).collect();
         listing
-            .values("sum".into(), of, &["a", "b"], vec![2], add)
+            .values("sum".into(), of, &["a", "b"], vec![2], Arc::new(add))
             .unwrap();
         listing
-            .values("none".into(), of, &["a", "c"], vec![2], add)
+            .values("none".into(), of, &["a", "c"], vec![2], Arc::new(add))
             .unwrap();
         listing.take("other".into(), of, "b");
     });
