@@ -27,7 +27,7 @@ fn files() -> (tempfile::TempDir, [PathBuf; 2]) {
 
 fn share(memory: &File, files: &[PathBuf]) -> Share {
     let shared = Shared::open(&path(memory)).unwrap();
-    Share::new(&shared, files.iter().map(PathBuf::as_path)).unwrap()
+    Share::new(&shared, files.iter().map(|file| (file.as_path(), 7))).unwrap()
 }
 
 /// What a run does with the memory.

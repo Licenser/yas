@@ -15,7 +15,7 @@ use crate::engine::{Holding, Learned, LearnedError};
 use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
-use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
+use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError, Saved};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::lora::{LoraError, Loras};
@@ -208,6 +208,27 @@ impl Architecture {
         }
     }
 
+    /// Rounds the experts of the network that drafts: those of `drafter`, or of the model's own
+    /// next-token layer in `gguf`.
+    fn round_drafter(&self, gguf: &mut Gguf, drafter: Option<&mut Gguf>) -> Result<(), LoadError> {
+        let saved = match (self, drafter) {
+            (_, Some(drafter)) => drafter.round_experts(""),
+            (Self::Qwen4(config), None) => {
+                gguf.round_experts(&format!("blk.{}.", config.layers.len()))
+            }
+            (Self::DeepSeek(_), None) => Ok(None),
+        };
+        if let Some(Saved { before, after }) = saved.map_err(LoadError::DrafterFile)? {
+            tracing::info!(
+                "drafting with experts rounded to 2 bits, {} MiB instead of {}; \
+                 --full-drafter-precision keeps the file's",
+                after.0 >> 20,
+                before.0 >> 20
+            );
+        }
+        Ok(())
+    }
+
     /// The layers of routed experts of the model and of the drafter in `drafter`, if any.
     fn routed(&self, drafter: Option<&Gguf>) -> Result<Routed, LoadError> {
         Ok(match self {
@@ -352,7 +373,7 @@ impl Opened {
         if let Some(precision) = asked.cache_precision {
             architecture = architecture.keeping(precision);
         }
-        let drafter = match (&asked.drafts, drafter) {
+        let mut drafter = match (&asked.drafts, drafter) {
             (
                 Some(Drafts {
                     from: DraftSource::File(path),
@@ -362,6 +383,11 @@ impl Opened {
             ) => architecture.join(&mut gguf, path, drafter)?,
             _ => None,
         };
+        if let Some(drafts) = &asked.drafts
+            && !drafts.full_precision
+        {
+            architecture.round_drafter(&mut gguf, drafter.as_mut())?;
+        }
         let (learned, profile) = profiles(&asked, &architecture.routed(drafter.as_ref())?)?;
         if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);

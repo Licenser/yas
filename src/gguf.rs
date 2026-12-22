@@ -5,6 +5,7 @@ use crate::progress::LoadProgress;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
 use memmap2::{Advice, Mmap};
+pub use rounded::Saved;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
@@ -43,6 +44,11 @@ struct Mapped {
     map: Arc<Mmap>,
     /// Whether a tensor of it was looked up.
     looked_in: AtomicBool,
+    /// A file of memory, kept open as readers open it by its descriptor.
+    _memory: Option<File>,
+    /// The file that the tensors in memory were rounded from.
+    #[cfg(feature = "share-weights")]
+    rounded_from: Option<PathBuf>,
 }
 
 /// Where bytes of a tensor lie: in which of the model's files, and from which byte of it on.
@@ -340,6 +346,9 @@ impl Mapped {
             path: path.to_owned(),
             map: Arc::new(map),
             looked_in: AtomicBool::new(false),
+            _memory: None,
+            #[cfg(feature = "share-weights")]
+            rounded_from: None,
         })
     }
 
@@ -1002,6 +1011,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 pub(crate) mod fixture;
+mod rounded;
 #[cfg(feature = "share-weights")]
 mod shared;
 #[cfg(test)]

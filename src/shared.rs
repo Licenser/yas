@@ -328,17 +328,17 @@ impl Known {
 }
 
 impl Share {
-    /// `memory` as the place of the files at `paths`.
+    /// `memory` as the place of `files`, each at a path and of a length, or made from the file there.
     ///
     /// # Errors
     ///
     /// [`SharedError::File`] when the system tells nothing of a file.
     pub fn new<'p>(
         memory: &Arc<Shared>,
-        paths: impl IntoIterator<Item = &'p Path>,
+        files: impl IntoIterator<Item = (&'p Path, usize)>,
     ) -> Result<Self, SharedError> {
-        let files = paths.into_iter().map(|path| {
-            let identity = identity(path).map_err(|source| SharedError::File {
+        let files = files.into_iter().map(|(path, len)| {
+            let identity = identity(path, len).map_err(|source| SharedError::File {
                 path: path.to_owned(),
                 source,
             })?;
@@ -452,12 +452,11 @@ impl Share {
     }
 }
 
-/// What the file at `path` is by now.
-fn identity(path: &Path) -> io::Result<Identity> {
+/// What the file of `len` bytes at `path`, or made from it, is by now.
+fn identity(path: &Path, len: usize) -> io::Result<Identity> {
     let told = fs::metadata(path)?;
     let [mtime, mtime_ns] = [told.mtime(), told.mtime_nsec()].map(i64::cast_unsigned);
-    let (device, inode, size) = (told.dev(), told.ino(), told.size());
-    Ok([device, inode, size, mtime, mtime_ns])
+    Ok([told.dev(), told.ino(), len as u64, mtime, mtime_ns])
 }
 
 /// The bytes that `len` bytes take of the memory, in whole pages.

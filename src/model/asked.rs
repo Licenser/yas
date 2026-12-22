@@ -49,6 +49,8 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drafts {
     pub from: DraftSource,
+    /// Whether the experts of the network that drafts keep the precision of its file.
+    pub full_precision: bool,
     /// The card of the network that drafts.
     pub card: Option<Ordinal>,
 }
@@ -116,11 +118,9 @@ impl Asked {
                 DraftSource::File(_) => (answers.drafter, "--drafter"),
                 DraftSource::Own => (answers.own_drafts, "--own-drafts"),
             };
-            let Drafts { from, card } = answer.keep(option, Some(drafts), &mut notes)?;
-            Some(Drafts {
-                from,
-                card: (answers.draft_card).keep("--draft-card", card, &mut notes),
-            })
+            let drafts = answer.keep(option, Some(drafts), &mut notes)?;
+            let card = (answers.draft_card).keep("--draft-card", drafts.card, &mut notes);
+            Some(Drafts { card, ..drafts })
         });
         let precision = answers.cache_precision;
         let asked = Self {

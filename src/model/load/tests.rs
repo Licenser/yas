@@ -2,9 +2,10 @@ use super::{
     Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, room_for_weights,
 };
 use crate::attention::kept::Precision;
+use crate::deepseek41::fixture::Reference;
 use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
-use crate::gguf::{Gguf, Metadata, Value};
+use crate::gguf::{GgmlType, Gguf, Metadata, TensorRef, Value};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::model::Model;
 use crate::model::asked::tests::nothing;
@@ -74,6 +75,7 @@ fn a_profile_of_another_model_is_refused() {
     let drafter = || {
         Some(Drafts {
             from: DraftSource::File(file("draft.gguf")),
+            full_precision: false,
             card: None,
         })
     };
@@ -136,6 +138,7 @@ fn a_load_tells_the_drafters_bytes_too() {
     for card in Gpu::roomiest_of_each_architecture().unwrap() {
         let drafter = Drafts {
             from: DraftSource::File(file("draft.gguf")),
+            full_precision: false,
             card: None,
         };
         assert!(load(card, Some(drafter)) > load(card, None));
@@ -150,6 +153,7 @@ fn a_drafters_file_brings_the_next_token_layer() {
     let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
     let drafts = Drafts {
         from: DraftSource::File(layer.to_owned()),
+        full_precision: true,
         card: None,
     };
     let asked = Asked {
@@ -209,5 +213,66 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
             unreachable!("a Qwen4 model")
         };
         assert_eq!(config.attention.kept, want);
+    }
+}
+
+/// The experts of the network that drafts are 2-bit unless its full precision is asked for, whether it is a
+/// file beside the model, a layer from another file or the model's own; the model's experts stay, and
+/// those whose rows are no whole blocks of 64.
+#[test]
+fn drafting_experts_are_rounded_unless_asked_otherwise() {
+    let whole = tiny(LEVELS, VOCAB);
+    let files = split(&whole);
+    let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
+    let of_deepseek = Reference::drafter_of_other_experts();
+    let beside = of_deepseek.gguf().paths().next().unwrap().to_owned();
+    let cases = [
+        (trunk.to_owned(), DraftSource::File(layer.to_owned())),
+        (whole.paths().next().unwrap().to_owned(), DraftSource::Own),
+        (file("tiny.gguf"), DraftSource::File(beside)),
+    ];
+    for (path, from) in cases {
+        for full_precision in [false, true] {
+            let drafts = Drafts {
+                from: from.clone(),
+                full_precision,
+                card: None,
+            };
+            let asked = Asked {
+                drafts: Some(drafts),
+                ..nothing()
+            };
+            let (opened, _) = Opened::open(&path, asked, &Arc::default()).unwrap();
+            let coarse = |gguf: &Gguf| {
+                let coarse = (gguf.tensors()).filter(|(_, tensor)| tensor.kind == GgmlType::Q2_0);
+                coarse.map(|(name, _)| name.to_owned()).collect::<Vec<_>>()
+            };
+            let (own, drafter) = (&opened.gguf, opened.drafter.as_ref());
+            let experts = |gguf: &Gguf, prefix: &str| {
+                let named = |name: &str| name.starts_with(prefix) && name.contains("_exps.");
+                let whole = |tensor: TensorRef| tensor.shape.dims()[0].is_multiple_of(64);
+                let experts = gguf.tensors().filter(|(name, _)| named(name));
+                experts.filter(|(_, tensor)| whole(*tensor)).count()
+            };
+            let (rounded, all) = match (&opened.architecture, drafter) {
+                (_, Some(drafter)) => {
+                    assert_eq!(coarse(own), Vec::<String>::new());
+                    (coarse(drafter), experts(drafter, ""))
+                }
+                (Architecture::Qwen4(config), None) => {
+                    let layer = format!("blk.{}.", config.layers.len());
+                    let rounded = coarse(own);
+                    assert!(rounded.iter().all(|name| name.starts_with(&layer)));
+                    (rounded, experts(own, &layer))
+                }
+                _ => unreachable!("a drafter's file stands beside the model"),
+            };
+            assert!(all > 0);
+            assert_eq!(
+                rounded.len(),
+                if full_precision { 0 } else { all },
+                "{from:?}"
+            );
+        }
     }
 }

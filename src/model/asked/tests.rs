@@ -29,6 +29,7 @@ pub fn nothing() -> Asked {
 fn drafts(from: DraftSource) -> Drafts {
     Drafts {
         from,
+        full_precision: true,
         card: Some(Ordinal(2)),
     }
 }

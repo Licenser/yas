@@ -39,6 +39,22 @@ fn own_drafts_are_asked_for_and_stand_without_a_drafter() {
     assert_eq!(kind, ErrorKind::ArgumentConflict);
 }
 
+/// The network that drafts, whichever it is, keeps its file's precision only when asked, and the option is
+/// turned down where nothing drafts.
+#[test]
+fn a_drafter_keeps_its_precision_when_asked() {
+    let full = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked().drafts);
+    let option = "--full-drafter-precision";
+    for source in [&["--own-drafts"][..], &["--drafter", "d.gguf"]] {
+        let plain = [&["yas"], source].concat();
+        assert!(!full(&plain).unwrap().unwrap().full_precision);
+        let asked = [&plain[..], &[option]].concat();
+        assert!(full(&asked).unwrap().unwrap().full_precision);
+    }
+    let kind = full(&["yas", option]).unwrap_err().kind();
+    assert_eq!(kind, ErrorKind::MissingRequiredArgument);
+}
+
 /// Memory is given in the option's unit; more than can be addressed is turned down.
 #[test]
 fn memory_is_given_in_units() {

@@ -11,7 +11,11 @@ impl Gguf {
     ///
     /// As [`Share::new`].
     pub fn lie_in(&mut self, memory: &Arc<Shared>) -> Result<(), SharedError> {
-        self.share = Some(Share::new(memory, self.paths())?);
+        let files = self.files.iter().map(|mapped| {
+            let from = mapped.rounded_from.as_ref().unwrap_or(&mapped.path);
+            (from.as_path(), mapped.map.len())
+        });
+        self.share = Some(Share::new(memory, files)?);
         Ok(())
     }
 

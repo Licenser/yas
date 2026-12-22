@@ -87,8 +87,15 @@ pub struct ModelOptions {
 
     /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
     /// one with its next-token layer, read in place of the model's own.
-    #[arg(long, env = "YAS_DRAFTER")]
+    #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
     drafter: Option<PathBuf>,
+
+    /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file
+    /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where they are larger: that leaves
+    /// room for the model's experts, but the drafts may be kept less often. The model picks every
+    /// token itself either way.
+    #[arg(long, env = "YAS_FULL_DRAFTER_PRECISION", requires = "drafting")]
+    full_drafter_precision: bool,
 
     /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none
     /// is given. One outside `--gpu` is the last of the GPUs for experts, the model's among them.
@@ -96,7 +103,12 @@ pub struct ModelOptions {
     draft_card: Option<Ordinal>,
 
     /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU.
-    #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
+    #[arg(
+        long,
+        env = "YAS_OWN_DRAFTS",
+        conflicts_with = "drafter",
+        group = "drafting"
+    )]
     own_drafts: bool,
 
     /// How many conversations the GPU keeps at once, for clients that take turns to go on in their
@@ -196,6 +208,7 @@ impl ModelOptions {
             expert_bonus: self.expert_bonus,
             drafts: from.map(|from| Drafts {
                 from,
+                full_precision: self.full_drafter_precision,
                 card: self.draft_card,
             }),
             slots: Slots(self.slots),
