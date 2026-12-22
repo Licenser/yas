@@ -1,4 +1,5 @@
 use super::{Compressor, Pending};
+use crate::attention::fours::fixture as fours;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -61,7 +62,7 @@ fn run(
         let pending = sequence.parts_mut().held.as_mut();
         for compressed in compressor.compress(&input[span], position, pending) {
             latents.extend(compressed.latent);
-            keys.extend(compressed.key);
+            keys.extend(fours::kept(&compressed.key));
         }
         sequence.read_to(end);
         start += tokens;

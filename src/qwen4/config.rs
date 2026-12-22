@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::attention::kept::{KeepsHeads, KeptHeads, Precision};
+use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::delta::DeltaSizes;
 use crate::gguf::Metadata;
 use crate::gpu::Bytes;
@@ -170,24 +170,30 @@ impl Config {
     /// `next`: its keys and values, and its share of its block's pooled index key in f32.
     #[must_use]
     pub fn row_bytes(&self, next: bool) -> Bytes {
-        let i = &self.indexer;
-        let index = i.head_dim * size_of::<f32>() / i.ratio;
-        Bytes(self.kept_bytes(next).0 + self.kept(next).count() * index)
+        // Those of a block hold for a whole pooled row.
+        let block = self.indexer.ratio;
+        Bytes(self.kept_bytes(next, block).0 / block)
     }
 }
 
-impl KeepsHeads for Config {
-    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptHeads> {
-        let mixers = self
-            .layers
-            .iter()
-            .chain(self.next.iter().filter(move |_| drafts));
-        let attending = mixers.filter(|&&mixer| mixer == Mixer::Attention);
-        attending.map(|_| self.attention.kept_heads())
-    }
-
-    fn precision(&self) -> Precision {
-        self.attention.kept
+impl KeepsRows for Config {
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptRows> {
+        let next = self.next.iter().filter(move |_| drafts);
+        let attending = (self.layers.iter().chain(next)).filter(|&&m| m == Mixer::Attention);
+        let (a, i) = (&self.attention, &self.indexer);
+        let heads = KeptRows {
+            per: 1,
+            heads: 2 * a.kv_heads,
+            dim: a.head_dim,
+            form: a.kept.into(),
+        };
+        let pooled = KeptRows {
+            per: i.ratio,
+            heads: 1,
+            dim: i.head_dim,
+            form: Form::Floats,
+        };
+        attending.flat_map(move |_| [heads, pooled])
     }
 }
 

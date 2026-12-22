@@ -387,14 +387,33 @@ KERNEL void copy_columns(__global const float* from, int from_width, int from_of
     }
 }
 
-// Row `row` of the keys a token attends to, numbered across `window` slots of a ring, then the chunk's `tokens`
-// rows, then the compressed rows.
-inline __global const float* key_row(__global const float* ring, __global const float* chunk,
-                                     __global const float* compressed, uint window, uint tokens, uint row,
-                                     int head_dim) {
-    return row < window            ? ring + (size_t)row * head_dim
-           : row < window + tokens ? chunk + (size_t)(row - window) * head_dim
-                                   : compressed + (size_t)(row - window - tokens) * head_dim;
+// The bytes of a row of `dim` values in 4 bits: `attention::fours` tells how they lie.
+inline size_t fours_bytes(int dim) { return (dim / 2 + dim / 16 + 3) & ~3; }
+
+// The value of an e4m3 `code`.
+inline float scale_of(uint code) { return code < 8 ? (float)code / 512.0f : as_float((code << 20) + (120u << 23)); }
+
+// The value of the lowest 4 bits of `code` times `scale`.
+inline float four_of(uint code, float scale) {
+    // Twice each magnitude, 4 bits each.
+    const uint twice = (0xC8643210u >> (4 * (code & 7))) & 15;
+    return as_float(as_uint((float)twice * 0.5f * scale) | (code & 8) << 28);
+}
+
+// Values 4j .. 4j + 3 of row `row` of the keys a token attends to, numbered across `window` slots of a ring, then
+// the chunk's `tokens` rows, then the compressed rows.
+inline float4 key_values(__global const float* ring, __global const float* chunk, __global const uchar* compressed,
+                         uint window, uint tokens, uint row, int head_dim, int j) {
+    if (row < window + tokens) {
+        __global const float* from =
+            row < window ? ring + (size_t)row * head_dim : chunk + (size_t)(row - window) * head_dim;
+        return ((__global const float4*)from)[j];
+    }
+    __global const uchar* from = compressed + (row - window - tokens) * fours_bytes(head_dim);
+    const uint codes = ((__global const ushort*)from)[j];
+    const float scale = scale_of(from[head_dim / 2 + j / 4]);
+    return (float4)(four_of(codes, scale), four_of(codes >> 4, scale), four_of(codes >> 8, scale),
+                    four_of(codes >> 12, scale));
 }
 
 // The widest head attention takes, and how many of its rows a block holds at once.
@@ -410,7 +429,7 @@ inline size_t part_floats(int head_dim) { return (size_t)head_dim + 2; }
 // each key also its value. It leaves its running maximum, total weight and weighted sum in `parts`, `most_parts`
 // slots a token's head. A lane holds the dims 32 apart from its own.
 KERNEL void attend_part(__global float* parts, __global const float* queries, __global const float* ring,
-                        __global const float* chunk, __global const float* compressed, int window, int tokens,
+                        __global const float* chunk, __global const uchar* compressed, int window, int tokens,
                         __global const uint* lists, __global const int* counts, int stride, int part, int most_parts,
                         int heads, int head_dim, float scale) {
     __local float4 tile[TILE * MOST_DIMS / 4];
@@ -436,8 +455,8 @@ KERNEL void attend_part(__global float* parts, __global const float* queries, __
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int i = threadIdx_x; i < here * head_dim / 4; i += blockDim_x) {
             const int k = i / (head_dim / 4), j = i % (head_dim / 4);
-            __global const float* key = key_row(ring, chunk, compressed, window, tokens, list[first + k], head_dim);
-            tile[k * (head_dim / 4) + j] = ((__global const float4*)key)[j];
+            tile[k * (head_dim / 4) + j] =
+                key_values(ring, chunk, compressed, window, tokens, list[first + k], head_dim, j);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float scores[TILE];
@@ -578,20 +597,42 @@ inline float half_warp_max(float value) {
     return value;
 }
 
-// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does; with
-// `fine`, each block of 16 by an e4m3 scale, as `rounding::fp4_fine` does. A thread a float.
-KERNEL void fp4_rows(__global float* x, ulong n, int fine) {
+// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does. A thread a
+// float.
+KERNEL void fp4_rows(__global float* x, ulong n) {
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
     const bool inside = i < n;
     const float value = inside ? x[i] : 0.0f;
-    float scale;
-    if (fine) {
-        scale = e4m3(fmax(half_warp_max(fabs(value)), FP4_MAX / 512.0f) / FP4_MAX);
-    } else {
-        scale = pow2_ceil(fmax(warp_max(fabs(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
-    }
+    const float scale = pow2_ceil(fmax(warp_max(fabs(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
     if (inside) {
         x[i] = e2m1(fmin(fmax(value / scale, -FP4_MAX), FP4_MAX)) * scale;
+    }
+}
+
+// Rounds the rows of `x`, `width` floats each and `n` in all, into rows of `out` in 4 bits, as `attention::fours`
+// writes them: a scale for each 16 values. A thread a float.
+KERNEL void write_fours(__global uchar* out, __global const float* x, ulong n, int width) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    const bool inside = i < n;
+    const float value = inside ? x[i] : 0.0f;
+    const float scale = e4m3(fmax(half_warp_max(fabs(value)), FP4_MAX / 512.0f) / FP4_MAX);
+    const float rounded = e2m1(fmin(fmax(value / scale, -FP4_MAX), FP4_MAX));
+    const uint bits = as_uint(rounded), magnitude = bits & 0x7fffffffu;
+    // From 1 on the exponent and the first bit of the mantissa count up as the codes do.
+    const uint code = fabs(rounded) < 1.0f ? (uint)(2.0f * fabs(rounded)) : (magnitude >> 22) - 252;
+    const uint four = code | (bits >> 31) << 3;
+    const uint next = shfl_xor_u(four, 1);
+    if (!inside) {
+        return;
+    }
+    __global uchar* row = out + i / width * fours_bytes(width);
+    const int d = (int)(i % width);
+    if (d % 2 == 0) {
+        row[d / 2] = (uchar)(four | next << 4);
+    }
+    if (d % 16 == 0) {
+        row[width / 2 + d / 16] =
+            (uchar)(scale < 1.0f / 64.0f ? (uint)(512.0f * scale) : (as_uint(scale) >> 20) - (120 << 3));
     }
 }
 

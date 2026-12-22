@@ -1,10 +1,10 @@
-//! The keys and values a sequence keeps for attention, in the precision asked for: a model's family
-//! tells which heads its layers keep, and how they are laid out, counted and written is here once.
+//! The rows a sequence keeps for attention: a model's family tells which its layers keep and in what form,
+//! and how they are counted, and keys and values laid out and written, is here once.
 
 #[cfg(test)]
 mod tests;
 
-use super::{AttentionKernels, HeadsIn, Prepare, Stored, bytes};
+use super::{AttentionKernels, HeadsIn, Prepare, Stored, bytes, fours};
 use crate::gpu::{Bytes, GpuError, Slice};
 use crate::sequence::{Part, Walk};
 use half::f16;
@@ -18,14 +18,36 @@ pub enum Precision {
     Bytes,
 }
 
-impl Precision {
-    /// The bytes a head of `dim` values takes.
+/// How the values of rows that a sequence keeps are stored, some by the model's own rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Floats,
+    Halves,
+    /// 8 bits, as [`bytes`] lays heads out.
+    Bytes,
+    /// 4 bits, as [`fours`] lays rows out.
+    Fours,
+}
+
+impl Form {
+    /// The bytes `dim` values take.
     #[must_use]
-    pub const fn head_bytes(self, dim: usize) -> Bytes {
+    pub const fn bytes(self, dim: usize) -> Bytes {
         Bytes(match self {
+            Self::Floats => dim * size_of::<f32>(),
             Self::Halves => dim * size_of::<f16>(),
             Self::Bytes => bytes::head_bytes(dim),
+            Self::Fours => fours::row_bytes(dim),
         })
+    }
+}
+
+impl From<Precision> for Form {
+    fn from(precision: Precision) -> Self {
+        match precision {
+            Precision::Halves => Self::Halves,
+            Precision::Bytes => Self::Bytes,
+        }
     }
 }
 
@@ -37,17 +59,28 @@ pub struct KeptHeads {
     pub dim: usize,
 }
 
-/// A model's family whose layers keep keys and values, which each family tells of its own.
-pub trait KeepsHeads {
-    /// What each of its attention layers keeps, those of the network that drafts for it where `drafts`.
-    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptHeads>;
+/// Rows that a sequence keeps for a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptRows {
+    /// The positions a row stands for.
+    pub per: usize,
+    /// The heads of a row, those of keys and of values counted apart.
+    pub heads: usize,
+    /// The values of a head.
+    pub dim: usize,
+    pub form: Form,
+}
 
-    /// How they are stored.
-    fn precision(&self) -> Precision;
+/// A model's family whose layers keep rows for attention, which each family tells of its own.
+pub trait KeepsRows {
+    /// The rows each of its layers keeps, those of the network that drafts for it where `drafts`.
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptRows>;
 
-    /// The memory the keys and values of a position take across the layers.
-    fn kept_bytes(&self, drafts: bool) -> Bytes {
-        let of = |kept: KeptHeads| 2 * kept.heads * self.precision().head_bytes(kept.dim).0;
+    /// The memory the rows of `positions` positions take across the layers.
+    fn kept_bytes(&self, drafts: bool, positions: usize) -> Bytes {
+        let of = |rows: KeptRows| {
+            positions.div_ceil(rows.per) * rows.heads * rows.form.bytes(rows.dim).0
+        };
         Bytes(self.kept(drafts).map(of).sum())
     }
 }

@@ -2,6 +2,7 @@
 //! token picks, and the attention of the queries over their keys and values.
 
 pub mod bytes;
+pub mod fours;
 pub mod kept;
 #[cfg(test)]
 mod tests;

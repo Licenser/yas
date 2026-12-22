@@ -1,4 +1,5 @@
-use super::{Attention, GpuHandoff, Handoff, Keys, Memory, key_bytes};
+use super::{Attention, GpuHandoff, Handoff, Memory, key_bytes};
+use crate::attention::fours;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -60,7 +61,7 @@ fn run_keeping(
         let vectors: Vec<_> = layers.iter().map(|l| l.vectors(gpu).unwrap()).collect();
         (Kernels::new(gpu).unwrap(), vectors)
     });
-    let mut sequence = only(Memory::new(config, false), Memory::walk);
+    let mut sequence = only(Memory::new(config), Memory::walk);
     let mut run = Run {
         outputs: inputs.iter().map(|input| vec![0.0; input.len()]).collect(),
         picks: BTreeMap::new(),
@@ -159,7 +160,8 @@ fn the_gpu_keeps_the_compressed_rows_counted() {
         let tokens = inputs[0].len() / config.dim;
         let (_, mut sequence) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(gpu));
         let room = room_for(tokens, config.context);
-        let widths = [config.attention.head_dim, config.indexer.head_dim];
+        let keys_row = fours::row_bytes(config.attention.head_dim);
+        let index_row = config.indexer.head_dim;
         let mut bytes = 0;
         let layers = config
             .layers
@@ -176,12 +178,11 @@ fn the_gpu_keeps_the_compressed_rows_counted() {
                 continue;
             };
             let held = held.as_ref().unwrap();
-            let Keys::Floats(keys) = &held.keys else {
-                panic!("keys in f32")
-            };
-            let rows = [keys, &held.index_keys].map(|part| part.on_gpu().len());
-            assert_eq!(rows, widths.map(|width| room.div_ceil(ratio) * width));
-            bytes += rows.iter().sum::<usize>() * size_of::<f32>();
+            let rows = room.div_ceil(ratio);
+            let (keys, index_keys) = (held.keys.on_gpu(), held.index_keys.on_gpu());
+            assert_eq!(keys.len(), rows * keys_row);
+            assert_eq!(index_keys.len(), rows * index_row);
+            bytes += keys.len() + index_keys.len() * size_of::<f32>();
         }
         assert!(bytes > 0 && key_bytes(&config, tokens) >= Bytes(bytes));
     }

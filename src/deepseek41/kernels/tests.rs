@@ -1,10 +1,11 @@
-use super::{Columns, CompressedRows, Heads, Kernels, KeyRows, Picked, Split, Turn};
+use super::{Columns, Heads, Kernels, KeyRows, Picked, Split, Turn};
+use crate::attention::fours;
 use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Architecture, Gpu, Slice, architecture, each_architecture};
+use crate::gpu::{Architecture, Buffer, Gpu, Slice, architecture, each_architecture};
 use crate::ops::rms_norm;
 use crate::products::Written;
 use crate::tokens::Position;
@@ -65,7 +66,7 @@ fn head_shapes() -> impl Strategy<Value = (usize, usize)> {
 
 /// A chunk's attention: its queries, the ring, the chunk's keys, compressed rows and each token's
 /// list of rows, with the sizes they come in.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Case {
     heads: usize,
     head_dim: usize,
@@ -75,7 +76,9 @@ struct Case {
     queries: Vec<f32>,
     ring: Vec<f32>,
     chunk: Vec<f32>,
+    /// The compressed rows before their rounding, and as it leaves them.
     compressed: Vec<f32>,
+    rounded: Vec<f32>,
     lists: Vec<Vec<u32>>,
     sinks: Vec<f32>,
 }
@@ -125,6 +128,10 @@ fn cases_of(
                         queries,
                         ring,
                         chunk,
+                        rounded: compressed
+                            .chunks_exact(head_dim)
+                            .flat_map(fours::fixture::kept)
+                            .collect(),
                         compressed,
                         lists,
                         sinks,
@@ -134,6 +141,16 @@ fn cases_of(
     )
 }
 
+/// The rows of `values`, `width` each, as the GPU of `kernels` writes them in 4 bits.
+fn in_fours(kernels: &Kernels, values: &[f32], width: usize) -> Buffer<u8> {
+    let gpu = kernels.gpu;
+    let bytes = values.len() / width * fours::row_bytes(width);
+    let mut rows = gpu.zeroed(bytes).unwrap();
+    let from = gpu.upload(values).unwrap();
+    (kernels.write_fours(&from, &mut rows.slice_mut(..), width)).unwrap();
+    rows
+}
+
 /// How far attention in f16 lands from the host's: its queries, keys, values and softmax are
 /// rounded to f16, with 11 bits.
 const F16_ERROR: f32 = 4e-3;
@@ -141,6 +158,36 @@ const F16_ERROR: f32 = 4e-3;
 impl Case {
     fn tokens(&self) -> usize {
         self.lists.len()
+    }
+
+    /// The case with each token reading every compressed row after its own list.
+    fn reading_compressed(mut self) -> Self {
+        let first = self.window + self.tokens();
+        let rows = first..first + self.rounded.len() / self.head_dim;
+        for list in &mut self.lists {
+            list.extend(rows.clone().map(|row| u32::try_from(row).unwrap()));
+        }
+        self
+    }
+
+    /// The case with the rounded values of its compressed rows as further slots of the ring.
+    fn with_values_in_the_ring(&self) -> Self {
+        let mut case = self.clone();
+        let (own, rows) = (self.window, self.rounded.len() / self.head_dim);
+        case.ring.extend(&self.rounded);
+        case.window += rows;
+        (case.compressed, case.rounded) = (Vec::new(), Vec::new());
+        let end = own + self.tokens();
+        for row in case.lists.iter_mut().flatten() {
+            let at = usize::try_from(*row).unwrap();
+            let moved = match at {
+                _ if at < own => at,
+                _ if at < end => at + rows,
+                _ => at - self.tokens(),
+            };
+            *row = u32::try_from(moved).unwrap();
+        }
+        case
     }
 
     /// The split the model's attention in f32 takes for the case.
@@ -162,7 +209,7 @@ impl Case {
         } else if row < window + tokens {
             (&self.chunk, row - window)
         } else {
-            (&self.compressed, row - window - tokens)
+            (&self.rounded, row - window - tokens)
         };
         &from[at * self.head_dim..(at + 1) * self.head_dim]
     }
@@ -198,8 +245,7 @@ impl Case {
     /// What the GPU makes of the case in f32, its work split as `split` gives or as the model's
     /// is; without a split, as the model attends.
     fn on_gpu(&self, kernels: &Kernels, round: bool, split: Option<Split>) -> Vec<f32> {
-        let halves = split.is_none() && kernels.in_tiles(self.shape());
-        self.attended(kernels, halves, |keys, queries, sinks, rotations, heads| {
+        self.attended(kernels, |keys, queries, sinks, rotations, heads| {
             let out = match split {
                 Some(split) => {
                     kernels.attend_split(queries, keys, sinks, rotations, heads, round, split)
@@ -212,8 +258,7 @@ impl Case {
 
     /// What the GPU makes of the case with the heads in `groups` groups, put back by token.
     fn on_gpu_in_groups(&self, kernels: &Kernels, round: bool, groups: usize) -> Vec<f32> {
-        let halves = kernels.in_tiles(self.shape());
-        self.attended(kernels, halves, |keys, queries, sinks, rotations, heads| {
+        self.attended(kernels, |keys, queries, sinks, rotations, heads| {
             let parts = kernels
                 .attend_grouped(queries, keys, sinks, rotations, heads, round, groups, false)
                 .unwrap();
@@ -232,7 +277,7 @@ impl Case {
         split: Option<usize>,
         halves: bool,
     ) -> Vec<f32> {
-        self.attended(kernels, true, |keys, queries, sinks, rotations, heads| {
+        self.attended(kernels, |keys, queries, sinks, rotations, heads| {
             let parts = kernels
                 .attend_in_tiles(
                     queries, keys, sinks, rotations, heads, round, groups, split, halves,
@@ -273,12 +318,10 @@ impl Case {
         }
     }
 
-    /// What `attend` makes of the case's buffers on the GPU of `kernels`, the compressed rows in
-    /// f16 when `halves`, else in f32.
+    /// What `attend` makes of the case's buffers on the GPU of `kernels`.
     fn attended(
         &self,
         kernels: &Kernels,
-        halves: bool,
         attend: impl FnOnce(&KeyRows, &Slice<f32>, &Slice<f32>, &Slice<f32>, Heads) -> Vec<f32>,
     ) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
@@ -291,20 +334,8 @@ impl Case {
             .iter()
             .map(|l| i32::try_from(l.len()).unwrap())
             .collect();
-        let floats =
-            (!self.compressed.is_empty()).then(|| kernels.gpu.upload(&self.compressed).unwrap());
-        let halves = floats.as_ref().filter(|_| halves).map(|floats| {
-            let mut halves = kernels.gpu.zeroed::<u16>(floats.len()).unwrap();
-            kernels
-                .halves(&floats.slice(..), &mut halves.slice_mut(..))
-                .unwrap();
-            halves
-        });
-        let compressed = match (&floats, &halves) {
-            (_, Some(halves)) => Some(CompressedRows::Halves(halves)),
-            (Some(floats), None) => Some(CompressedRows::Floats(floats)),
-            (None, None) => None,
-        };
+        let compressed = (!self.compressed.is_empty())
+            .then(|| in_fours(kernels, &self.compressed, self.head_dim));
         let (ring, chunk) = (
             kernels.gpu.upload(&self.ring).unwrap(),
             kernels.gpu.upload(&self.chunk).unwrap(),
@@ -319,7 +350,7 @@ impl Case {
             window: self.window,
             chunk: &chunk,
             halves: halves.as_deref(),
-            compressed,
+            compressed: compressed.as_deref(),
             lists: &lists,
             counts: &counts,
             stride,
@@ -420,6 +451,22 @@ proptest! {
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
+    /// Rows written in 4 bits are the bytes the host writes, so that each reads the other's.
+    #[test]
+    fn rows_in_4_bits_are_the_hosts(
+        architecture in architecture(),
+        width in select(vec![32_usize, 64, 96, 512]),
+        values in spread_values(48..49),
+    ) {
+        let kernels = kernels_of(architecture);
+        let mut want = vec![0; values.len() / width * fours::row_bytes(width)];
+        for (row, bytes) in values.chunks_exact(width).zip(want.chunks_exact_mut(fours::row_bytes(width))) {
+            fours::write(row, bytes);
+        }
+        let got = kernels.gpu.download(&in_fours(kernels, &values, width)).unwrap();
+        prop_assert_eq!(got, want);
+    }
+
     /// Columns land where they are sent, and the rest of the rows stay.
     #[test]
     fn columns_copy_to_their_places(
@@ -485,6 +532,22 @@ proptest! {
                 }
             }
             prop_assert!(equal * 100 >= got.len() * 99, "{equal} of {} equal", got.len());
+        }
+    }
+
+    /// Compressed rows attend as rows of the chunk with the same values do, bit for bit: their 4 bits
+    /// lose nothing of what the model's rounding leaves.
+    #[test]
+    fn rows_in_4_bits_attend_as_their_values(
+        architecture in architecture(),
+        case in prop_oneof![cases(), tile_cases()],
+    ) {
+        let kernels = kernels_of(architecture);
+        let case = case.reading_compressed();
+        let split = Some(case.model_split());
+        for split in [None, split] {
+            let want = case.with_values_in_the_ring().on_gpu(kernels, false, split);
+            prop_assert_eq!(bits(&case.on_gpu(kernels, false, split)), bits(&want));
         }
     }
 

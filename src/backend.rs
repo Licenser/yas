@@ -193,6 +193,7 @@ group! {
         attend_merge,
         store_window,
         fp4_rows,
+        write_fours,
         pool_groups,
         candidate_pick,
         block_best,

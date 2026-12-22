@@ -1,4 +1,4 @@
-use super::{e2m1, e4m3, fp4, fp4_fine, fp8};
+use super::{e2m1, e4m3, fp4, fp8};
 use crate::deepseek41::fixture::Reference;
 use proptest::prelude::*;
 
@@ -56,8 +56,8 @@ fn e4m3_saturates() {
 #[test]
 fn round_trips_match_the_reference() {
     let reference = Reference::open("ops.gguf");
-    let rounds: [fn(&mut [f32]); 3] = [fp8, fp4, fp4_fine];
-    for (name, round) in ["fp8", "fp4", "fp4_fine"].into_iter().zip(rounds) {
+    let rounds: [fn(&mut [f32]); 2] = [fp8, fp4];
+    for (name, round) in ["fp8", "fp4"].into_iter().zip(rounds) {
         let mut values = reference.floats(&format!("{name}.input"));
         round(&mut values);
         let expected = reference.floats(&format!("{name}.output"));

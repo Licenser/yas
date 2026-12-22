@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::kept::{Form, KeepsRows, KeptRows};
 use crate::gguf::{Metadata, Value};
 use crate::rows::Score;
 pub use crate::settings::ConfigError;
@@ -183,6 +184,33 @@ pub enum Indexer {
     CandidateSource,
     /// From the candidate blocks only.
     Candidates,
+}
+
+impl KeepsRows for Config {
+    /// Each compressing layer's keys, which are the values too, as the model rounds them, and its index
+    /// keys; the drafter keeps no such rows.
+    fn kept(&self, _: bool) -> impl Iterator<Item = KeptRows> {
+        let (keys, index) = (self.attention.head_dim, self.indexer.head_dim);
+        let compressing = self
+            .layers
+            .iter()
+            .filter_map(|layer| match layer.attention {
+                Attention::Compressed {
+                    ratio,
+                    compresses: true,
+                    ..
+                } => Some(ratio),
+                _ => None,
+            });
+        compressing.flat_map(move |per| {
+            [(keys, Form::Fours), (index, Form::Floats)].map(|(dim, form)| KeptRows {
+                per,
+                heads: 1,
+                dim,
+                form,
+            })
+        })
+    }
 }
 
 impl Config {

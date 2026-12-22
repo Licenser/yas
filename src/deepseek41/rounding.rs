@@ -41,21 +41,6 @@ pub fn fp4(values: &mut [f32]) {
     }
 }
 
-/// Rounds blocks of 16 values to e2m1, each block scaled by an e4m3 scale that fits its largest
-/// magnitude to 6; the compressed key-value cache.
-///
-/// # Panics
-///
-/// When `values` is not whole blocks.
-pub fn fp4_fine(values: &mut [f32]) {
-    let (blocks, rest) = values.as_chunks_mut::<16>();
-    assert!(rest.is_empty(), "blocks of 16");
-    for block in blocks {
-        let scale = e4m3(amax(block).max(FP4_MAX / 512.0) / FP4_MAX);
-        round_e2m1(block, scale);
-    }
-}
-
 fn round_e2m1(block: &mut [f32], scale: f32) {
     for value in block {
         *value = e2m1((*value / scale).clamp(-FP4_MAX, FP4_MAX)) * scale;

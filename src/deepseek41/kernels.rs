@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::fours;
 use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
 use crate::gpu::{
@@ -160,19 +161,12 @@ pub struct KeyRows<'k> {
     pub chunk: &'k Slice<f32>,
     /// Both in f16, the chunk's after the ring's, where attention reads them so.
     pub halves: Option<&'k Slice<u16>>,
-    pub compressed: Option<CompressedRows<'k>>,
+    /// In 4 bits, as [`fours`] lays them out.
+    pub compressed: Option<&'k Slice<u8>>,
     /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
     pub lists: &'k Slice<u32>,
     pub counts: &'k Slice<i32>,
     pub stride: usize,
-}
-
-/// Compressed key rows in the one form the kernels read them: f16 where attention runs on the
-/// tensor cores, f32 where it does not.
-#[derive(Clone, Copy, Debug)]
-pub enum CompressedRows<'k> {
-    Floats(&'k Slice<f32>),
-    Halves(&'k Slice<u16>),
 }
 
 /// A block of [`THREADS`] threads a token.
@@ -362,8 +356,7 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Rounds each block of 32 floats of `x` to e2m1 by a power of two, as `rounding::fp4` does;
-    /// with `fine`, each block of 16 by an e4m3 scale, as `rounding::fp4_fine` does.
+    /// Rounds each block of 32 floats of `x` to e2m1 by a power of two, as `rounding::fp4` does.
     ///
     /// # Errors
     ///
@@ -372,14 +365,47 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When `x` is not whole blocks of 32.
-    pub fn fp4_rows(&self, x: &mut Slice<f32>, fine: bool) -> Result<(), GpuError> {
+    pub fn fp4_rows(&self, x: &mut Slice<f32>) -> Result<(), GpuError> {
         let n = x.len();
         assert!(n.is_multiple_of(32), "blocks of 32");
-        let fine = i32::from(fine);
         let mut launch = self.gpu.launcher(&self.functions.fp4_rows);
-        launch.arg(x).arg(&n).arg(&fine);
+        launch.arg(x).arg(&n);
         self.gpu.timed(c"fp4_rows", 0, || {
             // SAFETY: a warp rounds whole blocks of `x`.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })
+    }
+
+    /// Rounds the rows of `from`, `width` floats each, into the rows of `to` in 4 bits, as
+    /// [`fours::write`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not whole rows of blocks of 32, or `to` not as many.
+    pub fn write_fours(
+        &self,
+        from: &Slice<f32>,
+        to: &mut ViewMut<u8>,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        let n = from.len();
+        assert!(width.is_multiple_of(32), "blocks of 32");
+        assert!(n.is_multiple_of(width), "whole rows");
+        assert_eq!(
+            to.len(),
+            n / width * fours::row_bytes(width),
+            "as many rows"
+        );
+        let width = int(width);
+        let mut launch = self.gpu.launcher(&self.functions.write_fours);
+        launch.arg(to).arg(from).arg(&n).arg(&width);
+        self.gpu.timed(c"write_fours", 0, || {
+            // SAFETY: a warp reads 32 floats of a row of `from` and writes their bytes of its row in `to`.
             unsafe { launch.launch(spread(n)) }?;
             Ok(())
         })
@@ -622,7 +648,7 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When heads are wider than [`MOST_DIMS`] or not whole blocks of 32, the buffers do not fit
-    /// `heads` and a list a token, or the compressed rows are not in the form its kernel reads.
+    /// `heads` and a list a token.
     pub fn attend(
         &self,
         queries: &Slice<f32>,
@@ -697,7 +723,7 @@ impl<'g> Kernels<'g> {
             .collect()
     }
 
-    /// Whether `attend_tiles` takes heads of `heads`, and so reads the compressed rows in f16.
+    /// Whether `attend_tiles` takes heads of `heads`.
     pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
         matches!(self.attend_wide, AttendWide::Tiles { .. }) && tiled(heads.count, heads.dim)
     }
@@ -712,7 +738,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// [`Kernels::attend_grouped`] on the tensor cores in f16, a block a token's 32 heads, over an
-    /// f16 copy of the ring's and the chunk's rows and the compressed rows in f16, in the order
+    /// f16 copy of the ring's and the chunk's rows and the compressed rows, in the order
     /// the lists number them; with `split`, a block a part of `split` keys of a token's, the parts
     /// then merged.
     #[expect(
@@ -798,8 +824,7 @@ impl<'g> Kernels<'g> {
         let mut launch = self.gpu.launcher(attend);
         launch.arg(&out).arg(queries).arg(rows);
         match keys.compressed {
-            Some(CompressedRows::Halves(compressed)) => launch.arg(compressed),
-            Some(CompressedRows::Floats(_)) => panic!("tiles read f16 rows"),
+            Some(compressed) => launch.arg(compressed),
             None => launch.arg(&null),
         };
         launch.arg(&own);
@@ -812,7 +837,7 @@ impl<'g> Kernels<'g> {
         };
         launch.arg(&part_keys).arg(&most);
         self.gpu.timed(c"attend_tiles", 0, || {
-            // SAFETY: a block reads its token's query, list and rotation, the f16 rows its list
+            // SAFETY: a block reads its token's query, list and rotation, the rows its list
             // names, numbered across `rows`' `own` and the compressed rows, and its heads' sinks;
             // it writes its token's rows of its heads' groups in `outs`, whose addresses `out`
             // holds, or with a split its part's slots of its heads in `parts`.
@@ -997,11 +1022,7 @@ impl<'g> Kernels<'g> {
             heads.dim,
         ]
         .map(int);
-        let compressed = match keys.compressed {
-            Some(CompressedRows::Floats(compressed)) => compressed,
-            Some(CompressedRows::Halves(_)) => panic!("split attention reads f32 rows"),
-            None => keys.chunk,
-        };
+        let null = 0_u64;
         let head_blocks = u32::try_from(heads.count.div_ceil(8)).expect("heads fit in u32");
         for first in (0..tokens).step_by(launched) {
             let here = launched.min(tokens - first);
@@ -1024,7 +1045,11 @@ impl<'g> Kernels<'g> {
             };
             let mut launch = self.gpu.launcher(&self.functions.attend_part);
             launch.arg(&mut parts).arg(&queries);
-            launch.arg(keys.ring).arg(keys.chunk).arg(compressed);
+            launch.arg(keys.ring).arg(keys.chunk);
+            match keys.compressed {
+                Some(compressed) => launch.arg(compressed),
+                None => launch.arg(&null),
+            };
             launch.arg(&window).arg(&chunk_tokens);
             launch
                 .arg(&lists)

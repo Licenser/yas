@@ -8,6 +8,7 @@ mod tests;
 
 pub use gpu::{DraftBlock, GpuHandoff, Vectors, key_bytes};
 
+use crate::attention::fours;
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
@@ -104,6 +105,9 @@ impl<'a> Reach<'a> {
     }
 }
 
+/// The compressed keys a thread brings to floats at once.
+const READ_AT_ONCE: usize = 32;
+
 /// What a sequence keeps in attention between its passes: each layer's window of keys, and the keys
 /// of each layer that compresses.
 #[derive(Debug)]
@@ -117,18 +121,10 @@ pub struct Memory {
 #[derive(Debug)]
 struct CompressedKeys {
     pending: Option<Pending>,
-    /// What attention reads.
-    keys: Keys,
+    /// What attention reads, in 4 bits.
+    keys: Part<u8>,
     /// What indexers read.
     index_keys: Part<f32>,
-}
-
-/// The keys attention reads of a compressing layer, in the one form its kernels read: f16 for the
-/// tensor cores, converted once as they are added, or f32.
-#[derive(Debug)]
-enum Keys {
-    Floats(Part<f32>),
-    Halves(Part<u16>),
 }
 
 /// What a chunk's tokens hand from a layer to the layers after it.
@@ -141,10 +137,9 @@ pub struct Handoff {
 }
 
 impl Memory {
-    /// The memory of a sequence that has read nothing, in a model of `config` whose compressed keys
-    /// attention reads in f16 where `halves`.
+    /// The memory of a sequence that has read nothing, in a model of `config`.
     #[must_use]
-    pub fn new(config: &Config, halves: bool) -> Self {
+    pub fn new(config: &Config) -> Self {
         let (window, width) = (config.attention.window, config.attention.head_dim);
         let compressed = config.layers.iter().map(|layer| match layer.attention {
             config::Attention::Compressed {
@@ -153,11 +148,7 @@ impl Memory {
                 ..
             } => Some(CompressedKeys {
                 pending: (ratio > 1).then(|| Pending::new(ratio, width)),
-                keys: if halves {
-                    Keys::Halves(Part::rows(width, ratio))
-                } else {
-                    Keys::Floats(Part::rows(width, ratio))
-                },
+                keys: Part::rows(fours::row_bytes(width), ratio),
                 index_keys: Part::rows(config.indexer.head_dim, ratio),
             }),
             _ => None,
@@ -183,10 +174,7 @@ impl Memory {
             if let Some(pending) = &mut layer.pending {
                 pending.walk(next, walk)?;
             }
-            match &mut layer.keys {
-                Keys::Floats(keys) => walk.part(keys, next)?,
-                Keys::Halves(keys) => walk.part(keys, next)?,
-            }
+            walk.part(&mut layer.keys, next)?;
             walk.part(&mut layer.index_keys, next)?;
         }
         Ok(())
@@ -194,12 +182,20 @@ impl Memory {
 }
 
 impl CompressedKeys {
-    /// The keys attention reads, of a model on the host.
-    fn on_host(&self) -> &[f32] {
-        match &self.keys {
-            Keys::Floats(keys) => keys.on_host(),
-            Keys::Halves(_) => panic!("the host attends over f32"),
-        }
+    /// The keys at `picks`, one after another, `head_dim` values each, of a model on the host.
+    fn picked(&self, picks: &[usize], head_dim: usize) -> Vec<f32> {
+        let (rows, bytes) = (self.keys.on_host(), fours::row_bytes(head_dim));
+        let mut keys = vec![0.0; picks.len() * head_dim];
+        let each = keys.chunks_mut(READ_AT_ONCE * head_dim);
+        crew().for_each(
+            each.zip(picks.chunks(READ_AT_ONCE)).collect(),
+            |(keys, picks)| {
+                for (key, pick) in keys.chunks_exact_mut(head_dim).zip(picks) {
+                    fours::read(&rows[pick * bytes..(pick + 1) * bytes], key);
+                }
+            },
+        );
+        keys
     }
 }
 
@@ -396,15 +392,14 @@ impl<'a> Attention<'a> {
             let position = start.0 as usize + t;
             let slot = window.slot(position);
             window.on_host_mut()[slot].copy_from_slice(key);
-            let mut keys: Vec<&[f32]> = window_keys(window, position).collect();
-            if let Some(reach) = &self.reach {
-                let cache = memory.compressed[reach.source]
-                    .as_ref()
-                    .expect("memory for this model")
-                    .on_host();
-                let group = |g: &usize| &cache[g * head_dim..(g + 1) * head_dim];
-                keys.extend(handoff.picks[t].iter().map(group));
-            }
+            let picked = self.reach.as_ref().map_or_else(Vec::new, |reach| {
+                let cache = memory.compressed[reach.source].as_ref();
+                let cache = cache.expect("memory for this model");
+                cache.picked(&handoff.picks[t], head_dim)
+            });
+            let keys: Vec<&[f32]> = window_keys(window, position)
+                .chain(picked.chunks_exact(head_dim))
+                .collect();
             attend(query, &keys, &self.weights.sinks, self.scale, out);
             for head in out.chunks_exact_mut(head_dim) {
                 rotations[t].undo(&mut head[tail..]);
@@ -545,10 +540,8 @@ impl<'a> Attention<'a> {
         let window = window_keys(&memory.windows[self.layer], last.0 as usize);
         let mut context: Vec<f32> = window.flatten().copied().collect();
         if let Some(source) = source {
-            let rows = memory.compressed[source].as_ref().expect("keys").on_host();
-            for pick in picks {
-                context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
-            }
+            let compressed = memory.compressed[source].as_ref().expect("keys");
+            context.extend(compressed.picked(picks, head_dim));
         }
         Ok(context)
     }
@@ -632,11 +625,11 @@ impl<'a> Attention<'a> {
         }
         let first = start.0 as usize / compressor.ratio();
         let latents: Vec<f32> = made.iter().flat_map(|c| c.latent.iter().copied()).collect();
-        let keys: Vec<f32> = made.into_iter().flat_map(|c| c.key).collect();
-        let Keys::Floats(rows) = &mut cache.keys else {
-            panic!("the host attends over f32")
-        };
-        rows.put_on_host(first, &keys);
+        for (group, made) in (first..).zip(&made) {
+            let mut key = vec![0; fours::row_bytes(made.key.len())];
+            fours::write(&made.key, &mut key);
+            cache.keys.put_on_host(group, &key);
+        }
         let indexer = self.reach.as_ref().and_then(|r| r.indexer.as_ref());
         let indexer = indexer.expect("layers that compress index");
         (cache.index_keys).put_on_host(first, &indexer.keys(&latents, first));

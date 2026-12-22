@@ -549,7 +549,7 @@ impl<'a> Drafter<'a> {
     pub fn memory(&self) -> DraftMemory {
         let stages = &self.settings.stages;
         let kept = Kept {
-            windows: (self.settings.kind == Kind::DSpark).then(|| Memory::new(stages, false)),
+            windows: (self.settings.kind == Kind::DSpark).then(|| Memory::new(stages)),
             handed: None,
         };
         let most = u32::try_from(stages.context).expect("positions fit in u32");

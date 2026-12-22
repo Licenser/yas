@@ -409,13 +409,35 @@ extern "C" __global__ void copy_columns(const float* from, int from_width, int f
     }
 }
 
-// Row `row` of the keys a token attends to, numbered across `window` slots of a ring, then the
-// chunk's `tokens` rows, then the compressed rows.
-__device__ __forceinline__ const float* key_row(const float* ring, const float* chunk, const float* compressed,
-                                                unsigned window, unsigned tokens, unsigned row, int head_dim) {
-    return row < window            ? ring + static_cast<size_t>(row) * head_dim
-           : row < window + tokens ? chunk + static_cast<size_t>(row - window) * head_dim
-                                   : compressed + static_cast<size_t>(row - window - tokens) * head_dim;
+// The bytes of a row of `dim` values in 4 bits: `attention::fours` tells how they lie.
+__device__ __forceinline__ size_t fours_bytes(int dim) { return (dim / 2 + dim / 16 + 3) & ~3; }
+
+// The value of an e4m3 `code`.
+__device__ __forceinline__ float scale_of(unsigned code) {
+    return code < 8 ? static_cast<float>(code) / 512.0f : __uint_as_float((code << 20) + (120u << 23));
+}
+
+// The value of the lowest 4 bits of `code` times `scale`.
+__device__ __forceinline__ float four_of(unsigned code, float scale) {
+    // Twice each magnitude, 4 bits each.
+    const unsigned twice = (0xC8643210u >> (4 * (code & 7))) & 15;
+    return __uint_as_float(__float_as_uint(static_cast<float>(twice) * 0.5f * scale) | (code & 8) << 28);
+}
+
+// Values 4j .. 4j + 3 of row `row` of the keys a token attends to, numbered across `window` slots of a ring, then
+// the chunk's `tokens` rows, then the compressed rows.
+__device__ __forceinline__ float4 key_values(const float* ring, const float* chunk, const uint8_t* compressed,
+                                             unsigned window, unsigned tokens, unsigned row, int head_dim, int j) {
+    if (row < window + tokens) {
+        const float* from = row < window ? ring + static_cast<size_t>(row) * head_dim
+                                         : chunk + static_cast<size_t>(row - window) * head_dim;
+        return reinterpret_cast<const float4*>(from)[j];
+    }
+    const uint8_t* from = compressed + (row - window - tokens) * fours_bytes(head_dim);
+    const unsigned codes = reinterpret_cast<const uint16_t*>(from)[j];
+    const float scale = scale_of(from[head_dim / 2 + j / 4]);
+    return make_float4(four_of(codes, scale), four_of(codes >> 4, scale), four_of(codes >> 8, scale),
+                       four_of(codes >> 12, scale));
 }
 
 // The widest head attention takes, and how many of its rows a block holds at once.
@@ -432,7 +454,7 @@ __device__ __forceinline__ size_t part_floats(int head_dim) { return static_cast
 // weight and weighted sum in `parts`, `most_parts` slots a token's head. A lane holds the dims 32
 // apart from its own.
 extern "C" __global__ void __launch_bounds__(256)
-    attend_part(float* parts, const float* queries, const float* ring, const float* chunk, const float* compressed,
+    attend_part(float* parts, const float* queries, const float* ring, const float* chunk, const uint8_t* compressed,
                 int window, int tokens, const unsigned* lists, const int* counts, int stride, int part,
                 int most_parts, int heads, int head_dim, float scale) {
     __shared__ __align__(16) float tile[TILE * MOST_DIMS];
@@ -457,9 +479,8 @@ extern "C" __global__ void __launch_bounds__(256)
         __syncthreads();
         for (int i = threadIdx.x; i < here * head_dim / 4; i += blockDim.x) {
             const int k = i / (head_dim / 4), j = i % (head_dim / 4);
-            const float* key = key_row(ring, chunk, compressed, window, tokens, list[first + k], head_dim);
-            const float4* row = reinterpret_cast<const float4*>(key);
-            reinterpret_cast<float4*>(tile)[k * (head_dim / 4) + j] = row[j];
+            reinterpret_cast<float4*>(tile)[k * (head_dim / 4) + j] =
+                key_values(ring, chunk, compressed, window, tokens, list[first + k], head_dim, j);
         }
         __syncthreads();
         float scores[TILE];
@@ -616,20 +637,43 @@ __device__ __forceinline__ float half_warp_max(float value) {
     return value;
 }
 
-// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does;
-// with `fine`, each block of 16 by an e4m3 scale, as `rounding::fp4_fine` does. A thread a float.
-extern "C" __global__ void fp4_rows(float* x, size_t n, int fine) {
+// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does. A thread a
+// float.
+extern "C" __global__ void fp4_rows(float* x, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool inside = i < n;
     const float value = inside ? x[i] : 0.0f;
-    float scale;
-    if (fine) {
-        scale = e4m3(fmaxf(half_warp_max(fabsf(value)), FP4_MAX / 512.0f) / FP4_MAX);
-    } else {
-        scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
-    }
+    const float scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
     if (inside) {
         x[i] = e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX)) * scale;
+    }
+}
+
+// Rounds the rows of `x`, `width` floats each and `n` in all, into rows of `out` in 4 bits, as `attention::fours`
+// writes them: a scale for each 16 values. A thread a float.
+extern "C" __global__ void write_fours(uint8_t* out, const float* x, size_t n, int width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool inside = i < n;
+    const float value = inside ? x[i] : 0.0f;
+    const float scale = e4m3(fmaxf(half_warp_max(fabsf(value)), FP4_MAX / 512.0f) / FP4_MAX);
+    const float rounded = e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX));
+    const unsigned bits = __float_as_uint(rounded), magnitude = bits & 0x7fffffffu;
+    // From 1 on the exponent and the first bit of the mantissa count up as the codes do.
+    const unsigned code =
+        fabsf(rounded) < 1.0f ? static_cast<unsigned>(2.0f * fabsf(rounded)) : (magnitude >> 22) - 252;
+    const unsigned four = code | (bits >> 31) << 3;
+    const unsigned next = __shfl_xor_sync(0xffffffffu, four, 1);
+    if (!inside) {
+        return;
+    }
+    uint8_t* row = out + i / width * fours_bytes(width);
+    const int d = static_cast<int>(i % width);
+    if (d % 2 == 0) {
+        row[d / 2] = static_cast<uint8_t>(four | next << 4);
+    }
+    if (d % 16 == 0) {
+        row[width / 2 + d / 16] = static_cast<uint8_t>(
+            scale < 1.0f / 64.0f ? static_cast<unsigned>(512.0f * scale) : (__float_as_uint(scale) >> 20) - (120 << 3));
     }
 }
 
@@ -834,21 +878,75 @@ struct TileAttention {
         }
         return rows;
     }
-    // Starts to copy a tile of keys, the thread's the rows `rows`, of which n are left: of the `own` rows of `keys` or
-    // the rows of `compressed` after them.
-    __device__ __forceinline__ void load_keys(uint16_t* to, const uint16_t* keys, const uint16_t* compressed,
-                                              unsigned own, const Rows& rows, int n) {
+    // The thread's 64 values of each of its compressed rows in a tile, in 4 bits, with their scales.
+    struct Fours {
+        uint4 values[EACH][2];
+        uint32_t scales[EACH];
+        bool in[EACH];
+    };
+    // Starts to copy a tile of keys, the thread's the rows `rows`, of which n are left, where they are of the `own`
+    // rows of `keys`; those of `compressed` after them start on their way to registers, for `store_fours`.
+    __device__ __forceinline__ Fours load_keys(uint16_t* to, const uint16_t* keys, const uint8_t* compressed,
+                                               unsigned own, const Rows& rows, int n) {
+        Fours fours;
 #pragma unroll
         for (int e = 0; e < EACH; e++) {
             const int j = (tid >> 3) + HEADS * e;
             const bool in = j < n;
             const unsigned row = in ? rows.at[e] : 0u;
-            const uint16_t* kc =
-                row < own ? keys + static_cast<size_t>(row) * D : compressed + static_cast<size_t>(row - own) * D;
-            const uint16_t* from = kc + 8 * (tid & 7);
+            fours.in[e] = row >= own;
+            if (fours.in[e]) {
+                const uint8_t* from = compressed + (row - own) * fours_bytes(D);
+                fours.values[e][0] = reinterpret_cast<const uint4*>(from)[2 * (tid & 7)];
+                fours.values[e][1] = reinterpret_cast<const uint4*>(from)[2 * (tid & 7) + 1];
+                fours.scales[e] = reinterpret_cast<const uint32_t*>(from + D / 2)[tid & 7];
+            } else {
+                const uint16_t* from = keys + static_cast<size_t>(row) * D + 8 * (tid & 7);
 #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                Arch::copy_16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in ? 16 : 0);
+                for (int i = 0; i < 8; i++) {
+                    Arch::copy_16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in ? 16 : 0);
+                }
+            }
+        }
+        return fours;
+    }
+    // Two of the f16 whose high bytes `high` holds, those that `pick` names, times `scale`; their low bytes are 0.
+    __device__ __forceinline__ static uint32_t scaled_pair(uint32_t high, uint32_t pick, __half2 scale) {
+        const uint32_t bits = __byte_perm(high, 0, pick);
+        const __half2 pair = __hmul2(*reinterpret_cast<const __half2*>(&bits), scale);
+        return *reinterpret_cast<const uint32_t*>(&pair);
+    }
+    // Four values in the lowest 16 bits of `codes`, times `scale`, as f16.
+    __device__ __forceinline__ static uint2 four_fours(uint32_t codes, __half2 scale) {
+        // The high bytes of the magnitudes' f16, 0 0.5 1 1.5 and 2 3 4 6, then those of the signs.
+        const uint32_t high = __byte_perm(0x3E3C3800, 0x46444240, codes) | __byte_perm(0x8000, 0, codes >> 3 & 0x1111);
+        return make_uint2(scaled_pair(high, 0x1404, scale), scaled_pair(high, 0x3424, scale));
+    }
+    // Writes the compressed rows of the tile that `fours` holds as f16. A row's threads each write another of 8
+    // neighbouring chunks at a time, which lie in distinct banks: chunk i ^ u of thread u's 8 as its i-th.
+    __device__ __forceinline__ void store_fours(uint16_t* to, const Fours& fours) {
+        const int u = tid & 7;
+#pragma unroll
+        for (int e = 0; e < EACH; e++) {
+            if (!fours.in[e]) {
+                continue;
+            }
+            const int j = (tid >> 3) + HEADS * e;
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const uint4 four = u & 4 ? fours.values[e][1 - half] : fours.values[e][half];
+                const uint4 pairs = u & 2 ? make_uint4(four.z, four.w, four.x, four.y) : four;
+                const uint4 words = u & 1 ? make_uint4(pairs.y, pairs.x, pairs.w, pairs.z) : pairs;
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const int chunk = (4 * half + k) ^ u;
+                    const uint32_t word = k == 0 ? words.x : k == 1 ? words.y : k == 2 ? words.z : words.w;
+                    // An e4m3 code after an f16's sign is 2^-8 of its value.
+                    const __half code = __ushort_as_half(((fours.scales[e] >> (8 * (chunk / 2))) & 0xff) << 7);
+                    const __half2 scale = __half2half2(__hmul(code, __ushort_as_half(0x5C00)));
+                    const uint2 low = four_fours(word, scale), high = four_fours(word >> 16, scale);
+                    *reinterpret_cast<uint4*>(to + at(j, 8 * u + chunk)) = make_uint4(low.x, low.y, high.x, high.y);
+                }
             }
         }
     }
@@ -1026,15 +1124,15 @@ struct TileAttention {
 };
 
 // Block (token, 32 heads) of 8 warps, the blocks of a token neighbours: attention on the tensor cores, f16 in, f32
-// sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the f16 rows its list
-// names, numbered across the `own` rows of `keys`, the ring's and the chunk's, then the rows of `compressed`, each key
-// also its value, with its sink of `sinks` taking a share; the output is turned back by the token's `rotations` of
-// its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
+// sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the rows its list
+// names, numbered across the `own` rows of `keys` in f16, the ring's and the chunk's, then those of `compressed` in 4
+// bits, each key also its value, with its sink of `sinks` taking a share; the output is turned back by the token's
+// `rotations` of its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
 template <Architecture Arch, int HEADS>
 __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const float* queries, const uint16_t* keys,
-                                                   const uint16_t* compressed, int own, const unsigned* lists,
+                                                   const uint8_t* compressed, int own, const unsigned* lists,
                                                    const int* counts, int stride, const float* sinks,
                                                    const float* rotations, int rope, int heads, float scale, int round,
                                                    float* parts, int part, int most_parts) {
@@ -1055,10 +1153,11 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     if (split && n <= 0) {
         return;
     }
+    typename A::Fours fours[2];
     if constexpr (A::TILES > 1) {
-        a.load_keys(tile(0), keys, compressed, own, rows[0], n);
+        fours[0] = a.load_keys(tile(0), keys, compressed, own, rows[0], n);
         Arch::copies_grouped();
-        a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
+        fours[1] = a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
         Arch::copies_grouped();
     }
     // The thread's rows of the next tile to load, read a tile ahead.
@@ -1075,6 +1174,8 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
         mx[i] = split ? -INFINITY : sinks[h0 + 16 * a.half + a.g + 8 * i];
     }
     if constexpr (A::TILES > 1) {
+        a.store_fours(tile(0), fours[0]);
+        a.store_fours(tile(1), fours[1]);
         Arch::template copies_pending<1>();
         __syncthreads();
         if (n > 0) {
@@ -1086,7 +1187,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
         for (int j = 0; j * A::T < n; j++) {
             a.softmax(s, mx, sum);
             const int later = n - (j + 2) * A::T;
-            a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
+            const typename A::Fours next = a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
             Arch::copies_grouped();
             ahead = a.key_rows(sel + (j + 3) * A::T, later - A::T);
             Arch::template copies_pending<1>();
@@ -1095,6 +1196,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
             if ((j + 1) * A::T < n) {
                 a.score(tile(j + 1), q, n - (j + 1) * A::T, s);
             }
+            a.store_fours(tile(j + 2), next);
             __syncthreads();
         }
     } else {
@@ -1103,7 +1205,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
         for (int j = 0; j * A::T < n; j++) {
             const int here = n - j * A::T;
             __syncthreads();
-            a.load_keys(tile(j), keys, compressed, own, ahead, here);
+            a.store_fours(tile(j), a.load_keys(tile(j), keys, compressed, own, ahead, here));
             ahead = a.key_rows(sel + (j + 1) * A::T, here - A::T);
             __syncthreads();
             a.score(tile(j), q, here, s);
@@ -1129,7 +1231,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
 #define ATTEND_TILES_OF(Arch, name, HEADS)                                                                       \
     extern "C" __global__ void __launch_bounds__(HEADS * 8, 1)                                                   \
         name(const __grid_constant__ HeadGroups out, const float* queries, const uint16_t* keys,                 \
-             const uint16_t* compressed, int own, const unsigned* lists, const int* counts, int stride,          \
+             const uint8_t* compressed, int own, const unsigned* lists, const int* counts, int stride,           \
              const float* sinks, const float* rotations, int rope, int heads, float scale, int round,            \
              float* parts, int part, int most_parts) {                                                           \
         attend_tiles_block<Arch, HEADS>(out, queries, keys, compressed, own, lists, counts, stride, sinks,       \

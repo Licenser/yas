@@ -514,11 +514,8 @@ impl<'a> Model<'a> {
     /// A sequence that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        let heads = self.blocks.first().map(|block| block.attention.heads());
-        let halves = (self.on_gpu.as_ref().zip(heads))
-            .is_some_and(|(on_gpu, heads)| on_gpu.kernels.in_tiles(heads));
         let held = Remembered {
-            memory: Memory::new(&self.config, halves),
+            memory: Memory::new(&self.config),
             lookback: Lookback::default(),
         };
         Sequence::new(held, self.context())

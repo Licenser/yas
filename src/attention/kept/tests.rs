@@ -1,35 +1,34 @@
-use super::{KeepsHeads, KeptHeads, Precision};
+use super::{Form, KeepsRows, KeptRows, Precision};
 use crate::gpu::Bytes;
 
-/// A family with a layer of two heads of 256, and one of three of 64 where it drafts.
+/// A family with a layer of two heads of keys and two of values a position, and one that drafts, with a row
+/// of its own rounding for each two positions.
 struct Made(Precision);
 
-impl KeepsHeads for Made {
-    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptHeads> {
-        let layers = [
-            KeptHeads { heads: 2, dim: 256 },
-            KeptHeads { heads: 3, dim: 64 },
-        ];
-        layers.into_iter().take(1 + usize::from(drafts))
-    }
-
-    fn precision(&self) -> Precision {
-        self.0
+impl KeepsRows for Made {
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptRows> {
+        let heads = KeptRows {
+            per: 1,
+            heads: 4,
+            dim: 256,
+            form: self.0.into(),
+        };
+        let own = KeptRows {
+            per: 2,
+            heads: 1,
+            dim: 512,
+            form: Form::Fours,
+        };
+        [heads, own].into_iter().take(1 + usize::from(drafts))
     }
 }
 
-/// The memory plan goes by these bytes: the keys and values of every layer, a scale for each 32 values in 8 bits.
+/// The memory plan goes by these bytes: every layer's rows in their form, an unfinished group's too.
 #[test]
-fn a_position_takes_the_bytes_of_its_precision() {
-    let taken = |precision| [false, true].map(|drafts| Made(precision).kept_bytes(drafts));
-    let trunk = 2 * 2 * 512;
-    assert_eq!(
-        taken(Precision::Halves),
-        [Bytes(trunk), Bytes(trunk + 2 * 3 * 128)]
-    );
-    let trunk = 2 * 2 * (256 + 16);
-    assert_eq!(
-        taken(Precision::Bytes),
-        [Bytes(trunk), Bytes(trunk + 2 * 3 * (64 + 4))]
-    );
+fn positions_take_the_bytes_of_their_rows() {
+    let taken = |precision, drafts| Made(precision).kept_bytes(drafts, 3);
+    assert_eq!(taken(Precision::Halves, false), Bytes(3 * 4 * 512));
+    assert_eq!(taken(Precision::Bytes, false), Bytes(3 * 4 * (256 + 16)));
+    let own = 2 * (256 + 32);
+    assert_eq!(taken(Precision::Halves, true), Bytes(3 * 4 * 512 + own));
 }

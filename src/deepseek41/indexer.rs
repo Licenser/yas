@@ -268,7 +268,7 @@ impl<'a> Indexer<'a> {
             self.rope_dim,
             Turn::Forward,
         )?;
-        kernels.fp4_rows(&mut keys, false)?;
+        kernels.fp4_rows(&mut keys)?;
         Ok(keys)
     }
 
@@ -309,7 +309,7 @@ impl<'a> Indexer<'a> {
             self.rope_dim,
             Turn::Forward,
         )?;
-        kernels.fp4_rows(&mut heads, false)?;
+        kernels.fp4_rows(&mut heads)?;
         let weights = self.weights.proj.apply_on_gpu(gpu, x)?;
         let source = match (self.role, self.candidates) {
             (config::Indexer::CandidateSource, Some(c)) => Some(c),

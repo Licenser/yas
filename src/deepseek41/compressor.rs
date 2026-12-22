@@ -7,7 +7,6 @@ mod tests;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
-use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, GpuError, Tokens};
 use crate::ops::rms_norm;
 use crate::rows::Norm;
@@ -41,7 +40,7 @@ pub struct Compressor<'a> {
 }
 
 /// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
-/// keys, as attention reads them.
+/// keys, which attention reads in 4 bits.
 #[derive(Debug)]
 pub struct GpuGroups {
     pub latents: Buffer<f32>,
@@ -62,8 +61,7 @@ pub struct Pending {
 pub struct Compressed {
     /// The pooled group, normalized, as the indexer reads it.
     pub latent: Vec<f32>,
-    /// The latent rotated to the group's first position and rounded through fp4, as attention
-    /// reads it.
+    /// The latent rotated to the group's first position, which attention reads in 4 bits.
     pub key: Vec<f32>,
 }
 
@@ -191,7 +189,6 @@ impl<'a> Compressor<'a> {
         let start = Position::after(first * ratio);
         let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
-        kernels.fp4_rows(&mut keys, true)?;
         Ok(Some(GpuGroups {
             latents,
             keys,
@@ -249,14 +246,13 @@ impl<'a> Compressor<'a> {
         compressed
     }
 
-    /// Normalizes a pooled group, and rotates and rounds the key of a group starting at `first`.
+    /// Normalizes a pooled group, and rotates the key of a group starting at `first`.
     fn finish(&self, pooled: &[f32], first: Position) -> Compressed {
         let mut latent = vec![0.0; pooled.len()];
         rms_norm(pooled, &self.weights.norm, self.norm_eps, &mut latent);
         let mut key = latent.clone();
         let tail = key.len() - self.rope_dim;
         self.rope.at(first).apply(&mut key[tail..]);
-        rounding::fp4_fine(&mut key);
         Compressed { latent, key }
     }
 }

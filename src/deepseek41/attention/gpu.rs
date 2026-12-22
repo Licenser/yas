@@ -4,10 +4,12 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Attention, Keys, Memory};
-use crate::deepseek41::config::{self, AttentionSizes, Config};
+use super::{Attention, Memory};
+use crate::attention::fours;
+use crate::attention::kept::KeepsRows;
+use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
+use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
     Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, int8_row_bytes,
@@ -73,45 +75,17 @@ impl DraftBlock {
 }
 
 /// The most GPU memory a sequence's compressed keys take until it holds `tokens` of at most
-/// `config.context`: each compressing layer's keys and index keys, all in f32, the wider form keys
-/// take, with their room, and while that grows, the rows it grows from.
+/// `config.context`: each compressing layer's keys and index keys, with their room, and while that
+/// grows, the rows it grows from.
 #[must_use]
 pub fn key_bytes(config: &Config, tokens: usize) -> Bytes {
-    let width = config.attention.head_dim + config.indexer.head_dim;
     let positions = [tokens, room_for(tokens, config.context)];
-    let rows = config.layers.iter().map(|layer| match layer.attention {
-        config::Attention::Compressed {
-            ratio,
-            compresses: true,
-            ..
-        } => positions
-            .map(|positions| positions.div_ceil(ratio))
+    Bytes(
+        positions
+            .map(|held| config.kept_bytes(false, held).0)
             .iter()
             .sum(),
-        _ => 0,
-    });
-    Bytes(rows.sum::<usize>() * width * size_of::<f32>())
-}
-
-impl Keys {
-    /// Writes `new` from row `first` on, in the keys' form, on the GPU of `kernels`.
-    fn put(&mut self, kernels: &Kernels, first: usize, new: &Slice<f32>) -> Result<(), GpuError> {
-        match self {
-            Self::Floats(keys) => keys.put(kernels.gpu, first, new),
-            Self::Halves(keys) => {
-                let span = keys.span(first, new.len());
-                kernels.halves(&new.slice(..), &mut keys.on_gpu_mut().slice_mut(span))
-            }
-        }
-    }
-
-    /// The keys as the kernels read them.
-    fn rows(&self) -> CompressedRows<'_> {
-        match self {
-            Self::Floats(keys) => CompressedRows::Floats(keys.on_gpu()),
-            Self::Halves(keys) => CompressedRows::Halves(keys.on_gpu()),
-        }
-    }
+    )
 }
 
 impl Memory {
@@ -140,17 +114,12 @@ impl Memory {
             .collect();
         let picks = gpu.upload(&picks)?;
         let picks = picks.slice(..);
-        match &compressed.keys {
-            Keys::Floats(keys) => {
-                let picked = kernels.gather_rows(keys.on_gpu(), &picks, width)?;
-                context.extend(gpu.download(&picked)?);
-            }
-            Keys::Halves(keys) => {
-                let picked =
-                    gpu.download(&*kernels.gather_rows(keys.on_gpu(), &picks, width)?)?;
-                context
-                    .extend((picked.into_iter()).map(|bits| half::f16::from_bits(bits).to_f32()));
-            }
+        let bytes = fours::row_bytes(width);
+        let picked = kernels.gather_rows(compressed.keys.on_gpu(), &picks, bytes)?;
+        for row in gpu.download(&picked)?.chunks_exact(bytes) {
+            let mut key = vec![0.0; width];
+            fours::read(row, &mut key);
+            context.extend(key);
         }
         Ok(context)
     }
@@ -301,7 +270,7 @@ impl Attention<'_> {
             window,
             chunk: &keys.floats,
             halves: keys.halves.as_deref(),
-            compressed: compressed.map(|c| c.keys.rows()),
+            compressed: compressed.map(|c| &**c.keys.on_gpu()),
             lists: &lists,
             counts: &counts,
             stride,
@@ -407,7 +376,11 @@ impl Attention<'_> {
         let pending = held.pending.as_mut();
         let groups = compressor.compress_on_gpu(kernels, x, start, pending, tables)?;
         if let Some(groups) = groups {
-            held.keys.put(kernels, groups.first, &groups.keys)?;
+            let width = self.sizes.head_dim;
+            let rows = groups.keys.len() / width;
+            let span = (held.keys).span(groups.first, rows * fours::row_bytes(width));
+            let mut to = held.keys.on_gpu_mut().slice_mut(span);
+            kernels.write_fours(&groups.keys, &mut to, width)?;
             let indexer = reach.indexer.as_ref().expect("layers that compress index");
             let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first, tables)?;
             (held.index_keys).put(kernels.gpu, groups.first, &index_keys)?;
