@@ -45,8 +45,7 @@ Strata and Maya on my machine (obviously YMMV).
 | yas 0.2.0                  |     1,948 |       2,903 |                65 |                   65 |
 | Maya 1.2.16                |       693 |       1,512 |                46 |                   49 |
 | **Qwen4** ²                |           |             |                   |                      |
-| yas 0.2.0                  |     6,270 |       6,709 |               242 |                  210 |
-| yas 0.2.0, full drafter ⁴  |     6,298 |       6,747 |               251 |                  210 |
+| yas 0.2.0                  |     6,298 |       6,747 |               251 |                  210 |
 | Maya 1.2.16                |     3,597 |       3,877 |               216 |                  175 |
 | Strata 0.2.26              |     3,652 |       4,018 |               214 |                  202 |
 | **Flash-Next** ³           |           |             |                   |                      |
@@ -65,6 +64,7 @@ conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, who
 [drafter](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf),
 conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 2-bit<br>
 ⁴ The 8-bit drafter as downloaded (`--full-drafter-precision`); without the flag yas rounds its experts to 2 bits
+where the model's do not all fit on the GPU, as here
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 
