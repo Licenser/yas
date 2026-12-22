@@ -4,7 +4,6 @@ mod shared;
 use super::unused::{Unused, blank};
 use super::{Beside, Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
-use crate::experts::costs::Rate;
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
@@ -687,14 +686,17 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
             let laid = laid(&[card]);
             {
                 let state = &mut *laid.places.state();
-                (0..3).for_each(|_| state.cards[0].link.rate.push(link));
-                host_takes(&mut state.host, host);
+                takes(&mut state.cards[0].link.up.prices, link);
+                takes(&mut state.host, host);
             }
             assert_near(&laid.run(&x), &want, "a pass of many tokens");
             wait_for_copies(card);
             let state = &mut *laid.places.state();
             state.cards[0].link.learn(None).unwrap();
-            let timed = [state.cards[0].link.rate.held() > 3, state.host.sizes() > 1];
+            let timed = [
+                state.cards[0].link.up.prices.sizes() > 1,
+                state.host.sizes() > 1,
+            ];
             assert_eq!(timed, [link < host, host < link]);
         }
     }
@@ -713,8 +715,8 @@ fn the_hosts_experts_are_timed_apart_in_steps_and_in_chunks() {
             let laid = Laid::new(file, moe, [gpu], Settings::default(), |_| MEMORY);
             laid.places.steps_of_up_to(StepTokens(MOST));
             let count = usize::try_from(count).unwrap();
-            host_takes(&mut laid.places.state().host, 1e-12);
-            laid.places.state().cards[0].link.rate = slow();
+            takes(&mut laid.places.state().host, 1e-12);
+            takes(&mut laid.places.state().cards[0].link.up.prices, 1.0);
             laid.run(&tokens(count, &mut rng));
             let state = laid.places.state();
             let timed = [state.steps.sizes(), state.host.sizes() - 1];
@@ -723,15 +725,8 @@ fn the_hosts_experts_are_timed_apart_in_steps_and_in_chunks() {
     }
 }
 
-/// The latest times of a link so slow that nothing is copied.
-fn slow() -> Rate {
-    let mut rate = Rate::default();
-    (0..3).for_each(|_| rate.push(1.0));
-    rate
-}
-
-/// Has the host take `seconds` a byte, whatever the size of its work.
-fn host_takes(prices: &mut Prices, seconds: f64) {
+/// Has work priced by `prices` take `seconds` a byte, whatever its size.
+fn takes(prices: &mut Prices, seconds: f64) {
     const MUCH: Bytes = Bytes::gib(1 << 10);
     let took = Duration::from_secs_f64(seconds * count(MUCH.0));
     (0..3).for_each(|_| prices.push(MUCH, took));
@@ -753,8 +748,8 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
             let laid = loaded(file, [card], 2, None);
             {
                 let state = &mut *laid.places.state();
-                (0..15).for_each(|_| state.cards[0].link.rate.push(link));
-                host_takes(&mut state.host, host);
+                takes(&mut state.cards[0].link.up.prices, link);
+                takes(&mut state.host, host);
             }
             for _ in 0..2 {
                 assert_near(&laid.run(&x), &want, "a long pass");
@@ -918,8 +913,8 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
             let (places, layers) = together(&files, &cards[..count], settings, LONG);
             {
                 let state = &mut *places.state();
-                (0..15).for_each(|_| state.cards[0].link.rate.push(1e-15));
-                host_takes(&mut state.host, 1e-18);
+                takes(&mut state.cards[0].link.up.prices, 1e-15);
+                takes(&mut state.host, 1e-18);
             }
             for _ in 0..3 {
                 let mut held = places.pass(places.first(), 0..2, LONG, None).unwrap();
@@ -958,7 +953,7 @@ fn the_longest_pass_finds_its_memory_locked() {
             let (places, layers) = together(&files, &cards[..count], settings, LONG);
             let ready = locked();
             assert_eq!(ready, [first + count, second + count - 1], "{count} cards");
-            host_takes(&mut places.state().host, 1e-18);
+            takes(&mut places.state().host, 1e-18);
             let mut held = places.pass(places.first(), 0..1, LONG, None).unwrap();
             held.apply(&layers[0], &x, &mut vec![0.0; x.len()]).unwrap();
             held.end().unwrap();
@@ -1350,7 +1345,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
     assert_eq!(lanes(&places), untimed);
     {
         let mut state = places.state();
-        host_takes(&mut state.host, 1e-12);
+        takes(&mut state.host, 1e-12);
         let disk = state.disk.as_mut().unwrap();
         (0..3).for_each(|_| disk.one.push(1e-9));
         let second = Duration::from_secs(1);
@@ -1423,7 +1418,7 @@ fn tight(
         for row in 0..files.len() {
             state.heats.join(row, vec![Heat::steady(0.01); EXPERTS]);
         }
-        host_takes(&mut state.steps, 1e-9);
+        takes(&mut state.steps, 1e-9);
         let one = &mut state.disk.as_mut().unwrap().one;
         // As many as are kept, so that the few reads of a test do not change what is typical.
         (0..15).for_each(|_| one.push(read));

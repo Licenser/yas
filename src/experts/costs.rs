@@ -91,8 +91,26 @@ impl Prices {
 
     /// How long work of `bytes` takes, once any has a price.
     pub(super) fn takes(&self, bytes: Bytes) -> Option<Duration> {
-        let seconds = self.nearest(bytes)? * count(bytes.0);
-        Some(Duration::from_secs_f64(seconds))
+        Some(Duration::from_secs_f64(self.seconds(bytes)?))
+    }
+
+    /// The seconds work of `bytes` takes, once any has a price.
+    fn seconds(&self, bytes: Bytes) -> Option<f64> {
+        Some(self.nearest(bytes)? * count(bytes.0))
+    }
+
+    /// The bytes that work goes over in `seconds`, by the largest size that comes to its own bytes in them,
+    /// or else by the smallest; none before any has a price.
+    fn bytes_in(&self, seconds: f64) -> Option<f64> {
+        let mut bytes = None;
+        for (size, price) in self.sizes.iter().rev() {
+            let Some(price) = price.typical else { continue };
+            bytes = Some(seconds / price);
+            if bytes >= Some(2.0_f64.powi((*size).cast_signed())) {
+                break;
+            }
+        }
+        bytes
     }
 
     /// Whether work of about `bytes` has no price yet, or was last timed before `since`.
@@ -307,20 +325,18 @@ pub(super) struct Copying {
 /// The way from memory to a card.
 #[derive(Debug)]
 pub(super) struct Link {
-    pub(super) rate: Rate,
     /// Copies of experts to the card and back to memory, by their bytes.
     pub(super) up: Runs,
     pub(super) down: Runs,
     /// Copies being timed.
     timing: Option<Copying>,
-    /// When the copies queued so far are done, by the rate.
+    /// When the copies queued so far are done, by their prices.
     done: Option<Instant>,
 }
 
 impl Default for Link {
     fn default() -> Self {
         Self {
-            rate: Rate::default(),
             up: Runs::over_link(),
             down: Runs::over_link(),
             timing: None,
@@ -336,7 +352,6 @@ impl Link {
         if let Some(Copying { bytes, timed, .. }) = &self.timing
             && let Some(took) = timed.took()?
         {
-            self.rate.push(took.as_secs_f64() / count(bytes.0));
             self.up.prices.push(*bytes, took);
             self.timing = None;
         }
@@ -352,31 +367,21 @@ impl Link {
     /// Notes copies of `bytes` queued at `at`, which start once those before are done.
     pub(super) fn queued(&mut self, bytes: Bytes, at: Instant) {
         let start = self.done.map_or(at, |done| done.max(at));
-        let took = self.rate.typical().map(|rate| count(bytes.0) * rate);
-        self.done = took.map(|took| start + Duration::from_secs_f64(took));
+        self.done = self.up.prices.takes(bytes).map(|took| start + took);
     }
 
-    /// When the copies queued so far are done and what a byte takes, once known.
-    fn clock(&self) -> Option<Clock> {
-        let (done, rate) = self.done.zip(self.rate.typical())?;
-        Some(Clock { done, rate })
+    /// The seconds by `at` since it was done with its copies, or below zero those until it is; none
+    /// before copies have a price.
+    fn idle(&self, at: Instant) -> Option<f64> {
+        let done = self.done?;
+        let since = at.saturating_duration_since(done).as_secs_f64();
+        Some(since - done.saturating_duration_since(at).as_secs_f64())
     }
-}
 
-/// When a link is done with its copies, at so many seconds a byte.
-#[derive(Clone, Copy, Debug)]
-struct Clock {
-    done: Instant,
-    rate: f64,
-}
-
-impl Clock {
-    /// The bytes the link could have copied by `at` since it was done, or below zero those that it
-    /// is still to copy.
-    fn idle(self, at: Instant) -> f64 {
-        let since = at.saturating_duration_since(self.done).as_secs_f64();
-        let until = self.done.saturating_duration_since(at).as_secs_f64();
-        (since - until) / self.rate
+    /// The bytes it could have copied in `idle` seconds, or below zero those it is still to copy.
+    fn copied_in(&self, idle: f64) -> Option<f64> {
+        let bytes = self.up.prices.bytes_in(idle.abs())?;
+        Some(bytes.copysign(idle))
     }
 }
 
@@ -516,17 +521,14 @@ impl Told {
 /// What copies and the host's work cost.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Costs<'c> {
-    link: Option<Clock>,
-    /// What the link takes to copy a byte, once timed.
-    rate: Option<f64>,
+    link: &'c Link,
     host: &'c Prices,
 }
 
 impl<'c> Costs<'c> {
     /// Those by the times of the `link` and, by the size of its work, of the `host`.
-    pub(super) fn of(link: &Link, host: &'c Prices) -> Self {
-        let (rate, link) = (link.rate.typical(), link.clock());
-        Self { link, rate, host }
+    pub(super) fn of(link: &'c Link, host: &'c Prices) -> Self {
+        Self { link, host }
     }
 
     /// Those of `loose` to copy from `now` on, into `room`, for the layer to end the soonest: copies
@@ -535,24 +537,26 @@ impl<'c> Costs<'c> {
     pub(super) fn share(self, loose: &[Loose], rows: Rows, room: Bytes, now: Instant) -> Sharing {
         let mut order: Vec<&Loose> = loose.iter().collect();
         order.sort_by_key(|expert| Reverse(expert.tokens));
-        let idle = self.link.map(|link| link.idle(now));
-        let behind = idle.map_or(0.0, |idle| (-idle).max(0.0));
+        let idle = self.link.idle(now);
+        let behind = idle.filter(|_| self.timed());
+        let behind = behind.map_or(0.0, |idle| (-idle).max(0.0));
         let mut on_host = Bytes(loose.iter().map(|expert| expert.on_host().0).sum());
         let mut split = Split {
             copies: behind,
             host: self.host(on_host),
             picks: loose.iter().map(|expert| expert.tokens).sum(),
         };
+        let row = self.copies(Bytes(rows.tokens * rows.row.0)) / count(rows.tokens.max(1));
         // The quickest split that the room holds, and that of a room without end.
-        let (mut best, mut wanted) = ([split.time(rows); 2], [(0, 0); 2]);
+        let (mut best, mut wanted) = ([split.time(rows, row); 2], [(0, 0); 2]);
         let mut copies = 0;
         for (i, expert) in order.iter().enumerate() {
             copies += expert.bytes.0;
-            split.copies = behind + count(copies);
+            split.copies = behind + self.copies(Bytes(copies));
             on_host.0 -= expert.on_host().0;
             split.host = self.host(on_host);
             split.picks -= expert.tokens;
-            let time = split.time(rows);
+            let time = split.time(rows, row);
             for (which, holds) in [copies <= room.0, true].into_iter().enumerate() {
                 if holds && time < best[which] {
                     (best[which], wanted[which]) = (time, (i + 1, copies));
@@ -560,6 +564,7 @@ impl<'c> Costs<'c> {
             }
         }
         let [(most, over_bytes), (_, wanted)] = wanted;
+        let idle = idle.and_then(|idle| self.link.copied_in(idle));
         probes::link_at_routes(idle, Bytes(over_bytes));
         let mut over: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
         over.sort_unstable();
@@ -570,19 +575,25 @@ impl<'c> Costs<'c> {
 
     /// Whether the link and the host were timed, which the split goes by.
     pub(super) fn timed(self) -> bool {
-        self.rate.is_some() && self.host.any()
+        self.link.up.prices.any() && self.host.any()
     }
 
-    /// What the host takes to go over `bytes`, in bytes copied meanwhile; until the link and the
-    /// host were timed, as long as copies of an expert of [`HOST_TOKENS`] tokens take.
+    /// The seconds the link takes to copy `bytes`, or as many as those are until it and the host were
+    /// timed.
+    fn copies(self, bytes: Bytes) -> f64 {
+        let priced = self.timed().then(|| self.link.up.prices.seconds(bytes));
+        priced.flatten().unwrap_or(count(bytes.0))
+    }
+
+    /// The seconds the host takes to go over `bytes`; until it and the link were timed, as long as
+    /// copies of an expert of [`HOST_TOKENS`] tokens take.
     fn host(self, bytes: Bytes) -> f64 {
-        let priced = self.rate.zip(self.host.nearest(bytes));
-        let ratio = priced.map_or(1.0 / count(1 + HOST_TOKENS), |(link, host)| host / link);
-        count(bytes.0) * ratio
+        let priced = self.timed().then(|| self.host.seconds(bytes));
+        (priced.flatten()).unwrap_or(count(bytes.0) / count(1 + HOST_TOKENS))
     }
 }
 
-/// A layer's loose experts split between copies and the host, in bytes copied meanwhile.
+/// A layer's loose experts split between copies and the host, in seconds once both were timed.
 #[derive(Clone, Copy, Debug)]
 struct Split {
     /// Those still on their way before, and those of the experts.
@@ -593,14 +604,15 @@ struct Split {
 }
 
 impl Split {
-    /// How long the layer takes for both: the host waits for its rows, the card for the host's sums.
-    fn time(self, rows: Rows) -> f64 {
+    /// How long the layer takes for both, a row copied in `row`: the host waits for its rows, the card
+    /// for the host's sums.
+    fn time(self, rows: Rows, row: f64) -> f64 {
         let tokens = if rows.anyway {
             rows.tokens
         } else {
             rows.tokens.min(self.picks)
         };
-        let rows = count(tokens) * count(rows.row.0);
+        let rows = count(tokens) * row;
         self.copies.max(rows + self.host) + rows
     }
 }
@@ -659,7 +671,7 @@ pub struct CardLanes {
     copies_at_once: usize,
     /// How many times it goes over an expert's bytes to run it for one token.
     times_over: usize,
-    /// The speed of the copies a pass waits for, which the split between them and the host goes by.
+    /// The speed of the largest copies to it.
     link: Option<Speed>,
     /// Copies of experts from host memory by the bytes copied together, and back to it.
     from_host: Vec<Sized>,
@@ -693,7 +705,7 @@ impl CardLanes {
             places,
             copies_at_once: Lane::AT_ONCE,
             times_over: Loose::ONE.on_card().0,
-            link: link.rate.speed(),
+            link: link.up.prices.speeds().last().map(|sized| sized.speed),
             from_host: link.up.prices.speeds(),
             to_host: link.down.prices.speeds(),
             passes: passes.speeds(),

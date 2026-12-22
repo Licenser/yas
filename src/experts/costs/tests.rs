@@ -11,13 +11,6 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-/// The latest times of work that takes `seconds` a byte.
-fn rate(seconds: f64) -> Rate {
-    let mut rate = Rate::default();
-    (0..3).for_each(|_| rate.push(seconds));
-    rate
-}
-
 /// Work that takes `seconds` a byte, whatever its size.
 fn prices(seconds: f64) -> Prices {
     let mut prices = Prices::default();
@@ -29,10 +22,9 @@ fn prices(seconds: f64) -> Prices {
 
 /// A link that copies a byte in `seconds`.
 fn link(seconds: f64) -> Link {
-    Link {
-        rate: rate(seconds),
-        ..Link::default()
-    }
+    let mut link = Link::default();
+    link.up.prices = prices(seconds);
+    link
 }
 
 /// The experts picked by as many tokens as `drawn` says, of so many bytes.
@@ -122,7 +114,7 @@ proptest! {
         for _ in 0..4 {
             link.queued(ahead, now);
             now += Duration::from_secs_f64(window);
-            let idle = link.clock().unwrap().idle(now);
+            let idle = link.copied_in(link.idle(now).unwrap()).unwrap();
             ahead = Told { idle, beyond: f64::NEG_INFINITY }.ahead(ahead);
             now = now.max(link.done.unwrap());
         }
@@ -131,12 +123,41 @@ proptest! {
     }
 }
 
+proptest! {
+    /// However slow small copies were of late, large ones are split between the link and the host as if
+    /// those had never been.
+    #[test]
+    fn slow_small_copies_change_nothing_for_large_ones(
+        drawn in vec((1_usize..200, 1_usize << 26..1 << 27), 4..12),
+        slower in 1.0_f64..1e4,
+        since in 0_u64..5_000,
+    ) {
+        let experts = loose(&drawn);
+        let rows = Rows { tokens: 4096, row: Bytes(1 << 14), anyway: false };
+        let (host, now) = (prices(1e-10), Instant::now());
+        let large = Duration::from_secs_f64(4e-11 * count(1 << 26));
+        let split = |small: Option<f64>| {
+            let mut link = Link::default();
+            (0..3).for_each(|_| link.up.prices.push(Bytes(1 << 26), large));
+            if let Some(slower) = small {
+                let took = Duration::from_secs_f64(slower * 4e-11 * count(1 << 21));
+                (0..15).for_each(|_| link.up.prices.push(Bytes(1 << 21), took));
+            }
+            link.queued(Bytes(1 << 26), now);
+            let at = now + Duration::from_micros(since);
+            Costs::of(&link, &host).share(&experts, rows, Bytes(usize::MAX), at)
+        };
+        prop_assert_eq!(split(Some(slower)).over, split(None).over);
+    }
+}
+
 /// Until the link and the host were timed, an expert that many tokens picked is copied and one that a
 /// single token picked is not.
 #[test]
 fn an_expert_of_many_tokens_is_copied_before_anything_was_timed() {
     let host = Prices::default();
-    let costs = Costs::of(&Link::default(), &host);
+    let link = Link::default();
+    let costs = Costs::of(&link, &host);
     let rows = Rows {
         tokens: 64,
         row: Bytes(1 << 14),
@@ -175,10 +196,11 @@ fn the_host_works_at_the_price_of_the_nearest_size() {
         host.push(Bytes(1 << 10), Duration::from_micros(10));
         host.push(Bytes(1 << 30), Duration::from_millis(100));
     }
-    let costs = Costs::of(&link(1e-10), &host);
+    let link = link(1e-10);
+    let costs = Costs::of(&link, &host);
     let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
-    assert!(near(costs.host(Bytes(1 << 12)), 4.0 * 1e-5 / 1e-10));
-    assert!(near(costs.host(Bytes(1 << 28)), 0.025 / 1e-10));
+    assert!(near(costs.host(Bytes(1 << 12)), 4.0 * 1e-5));
+    assert!(near(costs.host(Bytes(1 << 28)), 0.025));
 }
 
 proptest! {
@@ -212,9 +234,9 @@ fn a_size_has_a_price_from_three_times_on() {
     host.push(Bytes(1 << 30), Duration::from_millis(500));
     let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
     let price = |host: &Prices| Costs::of(&link(1e-10), host).host(Bytes(1 << 30));
-    assert!(near(price(&host), 0.4 / 1e-10));
+    assert!(near(price(&host), 0.4));
     host.push(Bytes(1 << 30), Duration::from_millis(500));
-    assert!(near(price(&host), 0.5 / 1e-10));
+    assert!(near(price(&host), 0.5));
 }
 
 proptest! {
@@ -278,12 +300,11 @@ fn work_without_time_has_no_speed() {
     assert_eq!(BytesPerSecond::of(0.5), Some(BytesPerSecond(2.0)));
 }
 
-/// A card tells how fast its link copied experts over, in all and by the copies' size each way, and
+/// A card tells how fast its link copied experts over, the largest copies and by the copies' size each way, and
 /// how fast it ran them, under the names the page reads; a link not timed yet tells nothing.
 #[test]
 fn a_card_tells_its_link_and_its_runs() {
-    let mut link = link(1e-9);
-    link.up.prices = prices(2e-10);
+    let mut link = link(2e-10);
     link.down.prices = prices(5e-10);
     let runs = [&prices(1e-10), &prices(4e-10)];
     let mut updates = Rate::default();
@@ -309,7 +330,7 @@ fn a_card_tells_its_link_and_its_runs() {
         told["places"],
         json!([{"bytes": 30, "count": 2}, {"bytes": 40, "count": 1}])
     );
-    assert!(near(&told["link"]["bytes_per_second"], 1e9), "{told}");
+    assert!(near(&told["link"]["bytes_per_second"], 5e9), "{told}");
     assert_eq!(told["passes"][0]["bytes"], json!(1_u64 << 40));
     assert!(near(&told["passes"][0]["bytes_per_second"], 1e10), "{told}");
     assert!(near(&told["steps"][0]["bytes_per_second"], 2.5e9), "{told}");
