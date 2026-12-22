@@ -5,19 +5,36 @@ use super::mistral::{self, Parameters, UPDATES};
 use super::{Named, NamesError};
 use crate::model_files::{Listing, Metadata};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 /// The ends of the names of the tensors that hold a delta net's inputs, and the inputs of its convolution.
 const INPUTS: &str = ".w_gdp_in.weight";
 const CONVOLVED: &str = ".w_conv1d.weight";
 
+/// The start of the names of what a drafter's file adds to the next-token layer, to draft several tokens at
+/// once.
+const ADDED: &str = "dmtp5.";
+
 /// Whether `tensors` are named as here.
 pub(super) fn names(metadata: &Metadata, tensors: &Listing) -> bool {
-    mistral::names(metadata, tensors) && tensors.names().any(|name| name.ends_with(INPUTS))
+    mistral::names(metadata, tensors)
+        && tensors
+            .names()
+            .any(|name| name.ends_with(INPUTS) || name.starts_with(ADDED))
 }
 
 /// The settings and tensors under the names yas reads.
 pub(super) fn translate(metadata: &Metadata, tensors: &Listing) -> Result<Named, NamesError> {
+    if tensors.names().any(|name| name.starts_with(ADDED)) {
+        // A load opens the file once for its settings and once for its tensors.
+        static TOLD: Once = Once::new();
+        TOLD.call_once(|| {
+        tracing::warn!(
+            "the drafter's file adds to the next-token layer what drafts several tokens at once \
+             (`{ADDED}*`), which yas leaves out: it drafts with the layer alone"
+        );
+        });
+    }
     let own = own_names(&Parameters::of(metadata)?, tensors)?;
     mistral::translate(metadata, &own)
 }

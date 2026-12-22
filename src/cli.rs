@@ -32,8 +32,8 @@ pub struct Cli {
     #[arg(long, env = "YAS_API_KEY", hide_env_values = true)]
     api_key: Option<ApiKey>,
 
-    /// The model's GGUF file, its first part when it is split; the server answers with a model
-    /// only when one is given.
+    /// The model's file, in GGUF or Strata's container, its first part when it is split; the server
+    /// answers with a model only when one is given.
     #[arg(long, env = "YAS_MODEL")]
     model: Option<PathBuf>,
 
@@ -85,7 +85,7 @@ pub struct ModelOptions {
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
     gpus: Vec<Ordinal>,
 
-    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
+    /// A drafter's file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
     /// Mistral 5 one with the model's next-token layer, read in place of the model's own.
     #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
     drafter: Option<PathBuf>,

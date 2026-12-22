@@ -8,6 +8,9 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// What an expert's bytes are padded to multiples of.
+const SLAB: usize = 16 << 10;
+
 /// A vocabulary of the 256 bytes after three special tokens.
 pub fn tekken() -> String {
     use base64::prelude::{BASE64_STANDARD, Engine};
@@ -53,13 +56,15 @@ pub fn written(
         directory.extend(matrices.each_ref().map(code));
         directory.extend([0; 4]);
         directory.extend((slabs.len() as u64).to_le_bytes());
-        for number in [first + second, first, first, second] {
+        let all = (first + second).next_multiple_of(SLAB);
+        for number in [all, first, first, second] {
             directory.extend(u32::try_from(number).unwrap().to_le_bytes());
         }
         assert!(directory.len().is_multiple_of(EXPERT));
         for of in matrices {
             slabs.extend(&of.data);
         }
+        slabs.resize(slabs.len().next_multiple_of(SLAB), 0);
     }
     let manifest = json!({
         "format_version": VERSION, "trunk_tensors": listed, "moe_layer_ids": layers,

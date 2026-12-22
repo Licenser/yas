@@ -103,9 +103,10 @@ enum Feed {
     Experts,
 }
 
-/// Whether `metadata` and `tensors` are named as here.
+/// Whether `metadata` and `tensors`, a model's or its next-token layer's alone, are named as here.
 pub(super) fn names(metadata: &Metadata, tensors: &Listing) -> bool {
-    metadata.get(PARAMETERS).is_some() && tensors.has("tok_embeddings.weight")
+    let held = ["tok_embeddings.weight", "mtp_linear.weight"];
+    metadata.get(PARAMETERS).is_some() && held.iter().any(|name| tensors.has(name))
 }
 
 /// The settings and tensors under the names yas reads.

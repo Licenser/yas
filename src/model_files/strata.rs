@@ -229,23 +229,25 @@ fn experts(file: &[u8], manifest: &Manifest) -> Result<Vec<Parsed>, StrataProble
             let entry = &file[entry];
             let id = u16_at(entry, 0, what)?;
             let start = u64_at(entry, 8, what)?;
-            let [all, second] = [16, 20].map(|at| u32_at(entry, at, what).map(|n| n as usize));
-            let (all, second) = (all?, second?);
-            for (matrix, code, bytes) in
-                [("w1", entry[2], 0..second), ("w2", entry[3], second..all)]
-            {
+            // Where the second matrix starts after the first, and the bytes of each.
+            let numbers = [20, 24, 28].map(|at| u32_at(entry, at, what).map(|n| n as usize));
+            let [second, first_len, second_len] = numbers;
+            for (matrix, code, at, len) in [
+                ("w1", entry[2], 0, first_len?),
+                ("w2", entry[3], second?, second_len?),
+            ] {
                 let name = format!("{layer}.experts.{id}.{matrix}.weight");
                 let Some(&(_, kind)) = CODES.iter().find(|(known, _)| *known == code) else {
                     let format = code.to_string();
                     return Err(StrataProblem::Format { name, format });
                 };
                 let layout = kind.layout();
-                let values = (bytes.len() / layout.bytes * layout.block) as u64;
+                let values = (len / layout.bytes * layout.block) as u64;
                 let dims = match matrix {
                     "w1" => vec![width, values / width],
                     _ => vec![values / width, width],
                 };
-                let bytes = part(&within, start + bytes.start, bytes.len());
+                let bytes = part(&within, start.saturating_add(at), len);
                 let bytes = bytes.ok_or(StrataProblem::Truncated("an expert"))?;
                 tensors.push(tensor(name, kind, dims, bytes)?);
             }

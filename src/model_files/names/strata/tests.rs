@@ -67,3 +67,37 @@ fn a_delta_nets_inputs_come_apart() {
     assert_eq!(rows("blk.0.ssm_conv1d.weight", 4), whole);
     assert_eq!(rows("blk.1.ffn_routed_norm.weight", 1), [1; 256]);
 }
+
+/// A drafter's file has the next-token layer after the model's, its experts each by itself, without what it
+/// adds to draft several tokens at once.
+#[test]
+fn a_drafters_file_has_the_next_token_layer() {
+    let settings = [(
+        "nemochonk.params_json".to_owned(),
+        Value::String(parameters()),
+    )];
+    let expert = |id: usize| numbered(&format!("mtp_layers.0.experts.{id}.w1.weight"), 256, 512);
+    let mut tensors: Vec<_> = (0..10).map(expert).collect();
+    tensors.extend([
+        numbered("mtp_linear.weight", 1024, 512),
+        numbered("mtp_layers.0.attention.wq.weight", 512, 1024),
+        numbered("mtp_layers.0.routed_expert_up_proj.weight", 256, 512),
+        numbered("dmtp5.slot_pos_emb", 512, 4),
+    ]);
+    let model = model(&settings, &tensors);
+    let mut names: Vec<&str> = model.tensors().map(|(name, _)| name).collect();
+    names.sort_unstable();
+    let experts = (0..10).map(|id| format!("blk.5.ffn_up.{id}.weight"));
+    let others = [
+        "attn_q",
+        "ffn_latent_up",
+        "ffn_routed_norm",
+        "nextn.eh_proj",
+    ];
+    let others = others.map(|part| format!("blk.5.{part}.weight"));
+    let mut want: Vec<String> = experts.chain(others).collect();
+    want.sort_unstable();
+    assert_eq!(names, want);
+    let layers = model.metadata().u64("nemochonk.nextn_predict_layers");
+    assert_eq!(layers.unwrap(), 1);
+}
