@@ -22,7 +22,6 @@ use crate::probes;
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::threads::crew;
-use crate::tokens::TokenCount;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
 use ledger::{Ledger, Order};
@@ -35,8 +34,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
-use std::{io, mem, thread};
+use std::{io, iter, mem, thread};
 use yas_plan::executor::{Executor, ExecutorError, Input, Instance};
+use yas_plan::heat::Heats;
 #[cfg(feature = "glados-program")]
 use yas_plan::live::DISK;
 use yas_plan::live::{HOST, card_of, machine_of, pool_of};
@@ -168,11 +168,11 @@ pub(super) struct Planned<'a> {
 }
 
 /// The heats a plan places the experts by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum HeatsOf {
     Steps,
-    /// Those of reads, the prior weighing as many tokens.
-    Reads(TokenCount),
+    /// These, of reads.
+    Reads(Heats),
 }
 
 /// Why steps cannot go by a plan.
@@ -490,11 +490,26 @@ impl<'a> State<'a> {
         if !self.go_by_plan(&range)? {
             return Ok(false);
         }
-        let weight = self.read_heats.weight();
-        if let Some(planned) = &mut self.planned {
-            planned.by = HeatsOf::Reads(weight);
+        if let Some(mut planned) = self.planned.take() {
+            planned.by = HeatsOf::Reads(self.told_reads(&planned));
+            self.planned = Some(planned);
         }
         Ok(true)
+    }
+
+    /// What readies the layers of `planned` for a read: the time each expert saves it, or the read heats until that is
+    /// known and where the places cannot hold every expert, as reads from the disk then take the most.
+    fn told_reads(&self, planned: &Planned) -> Heats {
+        let (rows, experts) = (planned.ledger.rows(), planned.experts);
+        let places = iter::once(&planned.memory).chain(&planned.cards).flatten();
+        let places: usize = places.map(|alike| alike.count.0 as usize).sum();
+        let all = rows.iter().map(|&row| self.layer(row).routed.count()).sum();
+        let saved = (places >= all).then(|| self.saved_in_reads(rows, experts));
+        saved.flatten().unwrap_or_else(|| {
+            let picks = |row| self.layer(row).used;
+            let weight = self.read_heats.weight();
+            self.read_heats.told(rows, experts, weight, picks)
+        })
     }
 
     /// Goes on readying the places for a read; gives whether moves are left.
@@ -520,7 +535,7 @@ impl<'a> State<'a> {
 
     /// Whether a plan readies the places for a read.
     fn readies(&self) -> bool {
-        (self.planned.as_ref()).is_some_and(|planned| planned.by != HeatsOf::Steps)
+        (self.planned.as_ref()).is_some_and(|planned| matches!(planned.by, HeatsOf::Reads(_)))
     }
 
     /// Takes in what came of the plan's moves; gives whether more are on their way.
@@ -655,7 +670,7 @@ impl<'a> Planned<'a> {
         if heard.is_some() {
             program::heard();
         }
-        if self.by == HeatsOf::Steps && heard.is_some() {
+        if matches!(self.by, HeatsOf::Steps) && heard.is_some() {
             state.foreseen = heard;
         }
         if self.ledger.executor().settled() {
@@ -678,12 +693,9 @@ impl<'a> Planned<'a> {
         }
         let (ledger, executor) = (&self.ledger, self.ledger.executor());
         let rows = ledger.rows();
-        let heats = match self.by {
+        let heats = match &self.by {
             HeatsOf::Steps => state.step_heats.told(rows, self.experts),
-            HeatsOf::Reads(weight) => {
-                let picks = |row| state.layer(row).used;
-                state.read_heats.told(rows, self.experts, weight, picks)
-            }
+            HeatsOf::Reads(heats) => heats.clone(),
         };
         self.planner.ask(|| Ask {
             told: state.told(rows, self.memory.clone(), self.cards.clone()),

@@ -95,7 +95,7 @@ impl Prices {
     }
 
     /// The seconds work of `bytes` takes, once any has a price.
-    fn seconds(&self, bytes: Bytes) -> Option<f64> {
+    pub(super) fn seconds(&self, bytes: Bytes) -> Option<f64> {
         Some(self.nearest(bytes)? * count(bytes.0))
     }
 

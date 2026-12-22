@@ -7,6 +7,7 @@ pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
 mod foretold;
+mod long;
 mod moves;
 mod planned;
 mod pool;
@@ -30,6 +31,7 @@ use crate::experts::placement::{
 };
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
 use crate::experts::places::foretold::{Map, Read, Scoring};
+use crate::experts::places::long::{LongPasses, UnderWay};
 use crate::experts::places::moves::Returning;
 pub use crate::experts::places::planned::shown::Planning;
 use crate::experts::places::planned::{Planned as ByPlan, Vacant};
@@ -312,6 +314,8 @@ struct State<'a> {
     steps: Prices,
     /// What steps take besides their experts.
     besides: Besides,
+    /// What long passes take besides their experts.
+    long: LongPasses,
     /// What steps are expected to take by their tokens, as the planner last told.
     foreseen: Option<StepCosts>,
     /// What a step takes from its logits to the next step's start, in seconds: sampling, and drafts where made.
@@ -410,6 +414,7 @@ impl<'a> Places<'a> {
                 host: Prices::default(),
                 steps: Prices::default(),
                 besides: Besides::default(),
+                long: LongPasses::default(),
                 sampling: Rate::default(),
                 foreseen: None,
                 after_head: AfterHead::default(),
@@ -715,6 +720,7 @@ impl<'a> Places<'a> {
         let step = state.is_step(tokens);
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
         state.besides.learn()?;
+        state.long.learn()?;
         let looped_alone = state.looped_alone(&rows);
         if !looped_alone {
             state.passes_once_run(step);
@@ -745,6 +751,7 @@ impl<'a> Places<'a> {
         if state.moves != Moves::Nothing {
             state.score_read(step);
             state.make_room(tokens, lending)?;
+            state.long.pass(tokens);
             state.heats.pass(tokens, rows.len());
             if step {
                 state.step_heats.pass(tokens, rows.clone());
@@ -775,6 +782,7 @@ impl<'a> Places<'a> {
             picked: None,
             later: Vec::new(),
             turn: turn.map(|(_, turn)| turn),
+            long: None,
             _awake: awake.then(|| crew().awake()),
         })
     }
@@ -2156,6 +2164,8 @@ pub struct Held<'p, 'a> {
     later: Vec<(usize, usize, Download<'a, u32>)>,
     /// The layer it is to time.
     turn: Option<Turn>,
+    /// The layer under way in a long pass.
+    long: Option<UnderWay>,
     _awake: Option<Awake<'static>>,
 }
 
@@ -2392,6 +2402,10 @@ impl<'a> Held<'_, 'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
         let (row, tokens) = (moe.row, x.len() / moe.width());
+        if let Some(layer) = self.long.take() {
+            let reached = self.state.cards[self.here].gpu.reached()?;
+            self.long = Some(layer.routed(tokens, reached));
+        }
         let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
         let next = self.next.take();
@@ -2476,6 +2490,10 @@ impl<'a> Held<'_, 'a> {
             prices.push(bytes, took);
         }
         self.ran(row, None, &picked, timed.host);
+        if let Some(layer) = self.long.take() {
+            let reached = self.state.cards[self.here].gpu.reached()?;
+            self.long = Some(layer.summed(reached));
+        }
         #[cfg(feature = "glados-program")]
         self.tell_picked(row, &picked);
         self.picked = Some((row, tokens, picked));
@@ -2561,6 +2579,18 @@ impl<'a> Held<'_, 'a> {
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.times(to)) {
             let gpu = self.state.cards[self.here].gpu;
             turn.begin(to, gpu.reached()?, self.state.waited());
+        }
+        if self.tokens >= PREFETCH_TOKENS
+            && let Some(card) = self.state.cards.get(self.here)
+        {
+            let gpu = card.gpu;
+            if let Some(layer) = self.long.take() {
+                self.state.long.ended(layer, gpu.reached()?);
+            }
+            self.long = match row {
+                Some(row) => Some(UnderWay::new(row, gpu.reached()?)),
+                None => None,
+            };
         }
         Ok(())
     }
