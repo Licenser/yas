@@ -12,12 +12,11 @@ use std::time::{Duration, Instant};
 use yas_plan::flow::{Flows, Now};
 use yas_plan::machine::Machine;
 use yas_plan::scene::{Names, Scene, scene};
-use yas_plan::units::MoveCount;
 
 /// What `/api/glados` gives.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Glados {
-    /// GLADOS's machine and its work since the cut before, once GLADOS has a machine.
+    /// GLADOS's machine and its work since the cut before, once GLADOS has a machine and told where things stand.
     scene: Option<Scene>,
 }
 
@@ -56,6 +55,8 @@ struct Shared {
     /// What moved and ran since the last cut.
     total: Flows,
     now: Option<Now>,
+    /// Where things stood when the last answer's moves were done, watched or not.
+    rest: Option<Now>,
     /// The last cut.
     cut: Option<Cut>,
 }
@@ -97,6 +98,11 @@ impl Watch {
     /// Takes `machine` as GLADOS's, with what the view calls its parts.
     pub fn machine(&self, machine: Arc<Machine>, names: Names) {
         self.shared().machine = Some((machine, names));
+    }
+
+    /// Takes `now` as where things stand between answers, which a page is shown until a pass it watches tells.
+    pub fn rests(&self, now: Now) {
+        self.shared().rest = Some(now);
     }
 
     /// Adds `flows` to the next cut and takes `now` as where things stand at `at`, where it knows; while
@@ -142,6 +148,7 @@ impl Watch {
             machine,
             total,
             now,
+            rest,
             cut,
             ..
         } = &mut *shared;
@@ -149,7 +156,7 @@ impl Watch {
         let cut = cut.get_or_insert_with(|| Cut {
             at,
             flows: mem::take(total),
-            now: now.clone(),
+            now: now.as_ref().or(rest.as_ref()).cloned(),
             shown: None,
         });
         with(cut, machine.as_ref())
@@ -166,13 +173,9 @@ impl Watch {
     pub fn asked(&self, at: Instant, every: Duration) -> Glados {
         self.ready(at, every, |cut, machine| {
             let draw = || {
-                let quiet = Now {
-                    taken: Vec::new(),
-                    running: Vec::new(),
-                    reading: MoveCount(0),
-                };
-                let now = cut.now.as_ref().unwrap_or(&quiet);
-                let drawn = machine.map(|(machine, names)| scene(machine, names, &cut.flows, now));
+                let known = machine.zip(cut.now.as_ref());
+                let drawn =
+                    known.map(|((machine, names), now)| scene(machine, names, &cut.flows, now));
                 Glados { scene: drawn }
             };
             cut.shown.get_or_insert_with(draw).clone()

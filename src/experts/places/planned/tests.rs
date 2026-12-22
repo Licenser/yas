@@ -509,6 +509,23 @@ fn a_watched_plan_tells_its_machine_steps_and_places() {
     }
 }
 
+/// Once the moves between answers are done, a page opened then is told the places the plan holds on the card, though
+/// none watched the steps.
+#[test]
+fn a_page_opened_between_answers_is_told_the_places_held() {
+    let mut rng = StdRng::seed_from_u64(72);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        let watch = Arc::new(Watch::default());
+        places.watch(Arc::clone(&watch));
+        plan(&places, &layers, &mut rng);
+        while places.state().moves_between().unwrap() {}
+        let now = watch.cut(Instant::now(), HOURLY).now;
+        let card = &now.expect("where the plan stands").taken[usize::from(pool_of(0).0)];
+        assert!(card.iter().any(|&(_, taken)| taken.0 > 0), "{card:?}");
+    }
+}
+
 /// While a page watches, steps by their picks record what each device ran and the moves their picks had made:
 /// the reads from disk of the experts that lie there alone, and the copies to the card; a longer pass records the
 /// copies it makes for its own layers.

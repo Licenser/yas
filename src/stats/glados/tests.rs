@@ -70,6 +70,23 @@ fn counts_no_page_watched_are_never_shown() {
     assert_eq!(steps(&watch, later(start, 10_000)), 0);
 }
 
+/// A page opened between answers is shown where things came to rest, until a pass it watches tells anew; so is one
+/// opened after the watch lapsed.
+#[test]
+fn a_page_opened_between_answers_is_shown_where_things_rest() {
+    let at_rest = Now {
+        reading: MoveCount(7),
+        ..now()
+    };
+    let watch = Watch::default();
+    let start = Instant::now();
+    watch.rests(at_rest.clone());
+    assert_eq!(watch.cut(start, EVERY).now, Some(at_rest.clone()));
+    watch.publish(&mut stepped(1), || Some(now()), later(start, 500));
+    assert_eq!(watch.cut(later(start, 1_000), EVERY).now, Some(now()));
+    assert_eq!(watch.cut(later(start, 60_000), EVERY).now, Some(at_rest));
+}
+
 /// Asks within half a gap of a cut share it; a later ask cuts what came since.
 #[test]
 fn asks_within_half_a_gap_share_a_cut() {

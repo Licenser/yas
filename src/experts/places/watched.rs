@@ -212,7 +212,18 @@ impl State<'_> {
         let moving = self.moves_on_plan()?;
         self.tell_watch(false);
         self.watched.polled(moving);
+        if !moving {
+            self.tell_rest();
+        }
         Ok(moving)
+    }
+
+    /// Tells the watch where things stand by the plan with no move on its way, for a page opened between answers.
+    fn tell_rest(&self) {
+        if let (Some(watch), Some(planned)) = (&self.watched.watch, &self.planned) {
+            let reading = (self.disk.as_ref()).map_or(0, |disk| disk.reading() as u64);
+            watch.rests(planned.now(MoveCount(reading)));
+        }
     }
 
     /// Counts the copy of `expert` over `lane` that the picks had made.
