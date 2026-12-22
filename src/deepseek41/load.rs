@@ -14,10 +14,10 @@ use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusi
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{Expert, Moe, Picking, Router};
-use crate::gguf::{Gguf, Metadata};
 use crate::gpu::GpuError;
 use crate::lora::Loras;
 use crate::matrix::Matrix;
+use crate::model_files::{Metadata, ModelFiles};
 use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::rows::Score;
 use crate::settings::Settings;
@@ -67,10 +67,10 @@ pub enum Sublayer {
     FeedForward,
 }
 
-/// Checks that the model in `gguf` mixes its streams for its sublayers alone, as its head reads
+/// Checks that the model in `files` mixes its streams for its sublayers alone, as its head reads
 /// them by the last one's mix.
-pub(super) fn mixes_for_sublayers(gguf: &Gguf) -> Result<(), LoadError> {
-    match head_mix(gguf.tensors().map(|(name, _)| name)) {
+pub(super) fn mixes_for_sublayers(files: &ModelFiles) -> Result<(), LoadError> {
+    match head_mix(files.tensors().map(|(name, _)| name)) {
         Some(name) => Err(LoadError::HeadMix(name.to_owned())),
         None => Ok(()),
     }
@@ -93,10 +93,10 @@ pub struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    /// A loader of the model in `gguf`, which `config` describes.
+    /// A loader of the model in `files`, which `config` describes.
     #[must_use]
-    pub fn new(gguf: &'a Gguf, config: Config) -> Self {
-        Self::of(Tensors::new(gguf), gguf.metadata(), config)
+    pub fn new(files: &'a ModelFiles, config: Config) -> Self {
+        Self::of(Tensors::new(files), files.metadata(), config)
     }
 
     /// A loader of `tensors`, those of the model `metadata` describes.

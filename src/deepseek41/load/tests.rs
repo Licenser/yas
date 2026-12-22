@@ -1,7 +1,7 @@
 use super::{LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers};
 use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::{GgmlType, Metadata, Shape, TensorRef, Value};
+use crate::model_files::{Metadata, NumberFormat, Shape, TensorRef, Value};
 use crate::ngram::{Lookback, NgramHash};
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::TokenId;
@@ -34,7 +34,7 @@ fn swapped<'a>(
 /// The integers of tensor `name`.
 fn integers(tiny: &Reference, name: &str) -> Vec<i64> {
     let tensor = tiny.gguf().tensor(name).unwrap();
-    if tensor.kind == GgmlType::I32 {
+    if tensor.kind == NumberFormat::I32 {
         return tiny.ints(name).into_iter().map(i64::from).collect();
     }
     let (values, _) = tensor.bytes.as_chunks::<8>();
@@ -154,7 +154,7 @@ impl Newer {
             if let Some((_, bytes)) = self.gates.iter().find(|(gate, _)| gate == name) {
                 let q = gguf.tensor(&name.replace("engram_gate", "engram_q"))?;
                 return Some(TensorRef {
-                    kind: GgmlType::F32,
+                    kind: NumberFormat::F32,
                     shape: q.shape,
                     bytes,
                 });
@@ -450,12 +450,12 @@ fn tensors_of_the_wrong_type_are_named() {
         ..tiny.gguf().tensor(name).unwrap()
     };
     let map = "engram_token_map.weight";
-    let swaps = [(map, Some(as_kind(map, GgmlType::F32)))];
+    let swaps = [(map, Some(as_kind(map, NumberFormat::F32)))];
     let error = swapped(&tiny, tiny.config(), &swaps)
         .ngram_hash()
         .unwrap_err();
     assert!(
-        matches!(&error, LoadError::Tensor(TensorError::Integers { name, found: GgmlType::F32 }) if name == map)
+        matches!(&error, LoadError::Tensor(TensorError::Integers { name, found: NumberFormat::F32 }) if name == map)
     );
     // A vector, a matrix and a stack of matrices, each decoded differently.
     let ngrams = Loader::new(tiny.gguf(), tiny.config())
@@ -468,7 +468,7 @@ fn tensors_of_the_wrong_type_are_named() {
         ("blk.0.ffn_gate_exps.weight", |l, _| l.moe(0).map(drop)),
     ];
     for (name, load) in cases {
-        let swaps = [(name, Some(as_kind(name, GgmlType::I32)))];
+        let swaps = [(name, Some(as_kind(name, NumberFormat::I32)))];
         let error = load(&swapped(&tiny, tiny.config(), &swaps), &ngrams).unwrap_err();
         assert!(
             matches!(&error, LoadError::Tensor(TensorError::Matrix { name: at, .. }) if at == name),
@@ -527,7 +527,7 @@ proptest! {
         let value = least - below;
         let original = tiny.gguf().tensor(name).unwrap();
         let mut bytes = original.bytes.to_vec();
-        if original.kind == GgmlType::I32 {
+        if original.kind == NumberFormat::I32 {
             let value = i32::try_from(value).unwrap();
             bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
         } else {

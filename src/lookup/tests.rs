@@ -1,8 +1,8 @@
 use super::{Lookup, embeddings, embeddings_on_gpu, reading_ahead, streams_on_gpu};
-use crate::gguf::GgmlType;
 use crate::gpu::Lane;
 use crate::gpu::each_architecture;
 use crate::matrix::{Matrix, Table};
+use crate::model_files::NumberFormat;
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
 use half::f16;
@@ -34,7 +34,7 @@ proptest! {
         let halves: Vec<f16> = table.iter().copied().map(f16::from_f32).collect();
         let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
         let dims = [width, table.len() / width].map(|n| n as u64);
-        let table = Table::new(GgmlType::F16, &dims, &bytes).unwrap();
+        let table = Table::new(NumberFormat::F16, &dims, &bytes).unwrap();
         let lookup = Lookup { index: 0, table: &table, rows: &rows };
         let want: Vec<f32> = rows
             .iter()
@@ -62,7 +62,7 @@ proptest! {
     ) {
         let bytes: Vec<u8> = embedding.iter().flat_map(|value| value.to_le_bytes()).collect();
         let dims = [width, embedding.len() / width].map(|n| n as u64);
-        let matrix = Matrix::new(GgmlType::F32, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::F32, &dims, &bytes).unwrap();
         let rows = tokens.iter().map(|token| &embedding[token.0 as usize * width..][..width]);
         let want = rows.clone().collect::<Vec<_>>().concat();
         let streams: Vec<f32> = rows.flat_map(|row| row.repeat(copies)).collect();

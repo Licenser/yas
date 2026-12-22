@@ -1,7 +1,7 @@
 //! The test vocabulary, and the tokenizer it makes.
 
 use super::Tokenizer;
-use crate::gguf::{Metadata, Value};
+use crate::model_files::{Metadata, Value};
 use serde::Deserialize;
 use std::sync::LazyLock;
 

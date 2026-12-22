@@ -2,7 +2,7 @@
 //! in front of it: the likeliest at temperature 0, else a draw from the tempered softmax, cut to
 //! the likeliest tokens.
 
-use crate::gguf::{Metadata, MetadataError};
+use crate::model_files::{Metadata, MetadataError};
 use crate::openai::{
     ChatCompletionRequest, FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty,
     Seed, Temperature, TopK, TopP,

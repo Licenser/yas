@@ -1,8 +1,8 @@
 use super::of_each;
-use crate::gguf::GgmlType;
 use crate::gpu::each_architecture;
 use crate::gpu::{Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::weights::{LowRank, Weights};
 use proptest::prelude::*;
@@ -23,8 +23,8 @@ proptest! {
     fn matrices_reading_the_same_tokens_give_what_each_gives_alone(
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
         kinds in (
-            select(vec![[GgmlType::Q8_0; 2], [GgmlType::Q4_K; 2], [GgmlType::IQ2_XXS; 2], [GgmlType::BF16; 2]]),
-            select(vec![GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::BF16]),
+            select(vec![[NumberFormat::Q8_0; 2], [NumberFormat::Q4_K; 2], [NumberFormat::IQ2_XXS; 2], [NumberFormat::BF16; 2]]),
+            select(vec![NumberFormat::Q8_0, NumberFormat::Q4_K, NumberFormat::BF16]),
             any::<bool>(),
         ).prop_map(|([a, b], other, mixed)| [a, b, if mixed { other } else { a }]),
         rows in [1_usize..40, 1_usize..40, 1_usize..40],
@@ -60,7 +60,7 @@ proptest! {
     #[test]
     fn a_change_adds_to_the_products_of_its_matrix(
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
-        kind in select(vec![GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::IQ2_XXS, GgmlType::F16]),
+        kind in select(vec![NumberFormat::Q8_0, NumberFormat::Q6_K, NumberFormat::Q4_K, NumberFormat::IQ2_XXS, NumberFormat::F16]),
         rows in 1_usize..40,
         rank in 1_usize..9,
         tokens in prop_oneof![1_usize..10, 10_usize..80],

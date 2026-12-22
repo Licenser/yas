@@ -4,9 +4,9 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::gguf::Location;
 use crate::gpu::Bytes;
 use crate::host;
+use crate::model_files::Location;
 use memmap2::{MmapMut, MmapOptions, MmapRaw};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};

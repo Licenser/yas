@@ -4,7 +4,7 @@ pub(crate) mod grids;
 pub mod int8;
 pub mod rounding;
 
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 use std::fmt;
@@ -13,10 +13,10 @@ use std::fmt;
 #[derive(Debug, thiserror::Error)]
 pub enum QuantError {
     #[error("decoding {0} is unsupported")]
-    Unsupported(GgmlType),
+    Unsupported(NumberFormat),
     #[error("{bytes} bytes of {kind} do not decode to {values} values")]
     Length {
-        kind: GgmlType,
+        kind: NumberFormat,
         bytes: usize,
         values: usize,
     },
@@ -39,11 +39,11 @@ macro_rules! weight_types {
             /// Every type, each at its place among them.
             pub const ALL: &[Self] = &[$(Self::$kind,)+];
 
-            /// The type as a file names it.
+            /// The type as files hold it.
             #[must_use]
-            pub const fn ggml(self) -> GgmlType {
+            pub const fn format(self) -> NumberFormat {
                 match self {
-                    $(Self::$kind => GgmlType::$kind,)+
+                    $(Self::$kind => NumberFormat::$kind,)+
                 }
             }
         }
@@ -59,8 +59,8 @@ weight_types! {
 impl WeightType {
     /// The type of weights that a file holds as `kind`, if they are of one.
     #[must_use]
-    pub fn of(kind: GgmlType) -> Option<Self> {
-        (Self::ALL.iter().copied()).find(|weights| weights.ggml() == kind)
+    pub fn of(kind: NumberFormat) -> Option<Self> {
+        (Self::ALL.iter().copied()).find(|weights| weights.format() == kind)
     }
 
     /// The minimums its weights are stored above.
@@ -101,7 +101,7 @@ enum Minimums {
 
 impl fmt::Display for WeightType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.ggml().fmt(f)
+        self.format().fmt(f)
     }
 }
 
@@ -150,9 +150,9 @@ pub fn decoder(kind: WeightType) -> Decode {
 
 /// The decoder for what a file holds as `kind`, if there is one: weights, or values that only tables hold.
 #[must_use]
-pub fn decoder_of(kind: GgmlType) -> Option<Decode> {
+pub fn decoder_of(kind: NumberFormat) -> Option<Decode> {
     match kind {
-        GgmlType::F8_E4M3 => Some(|bytes, out| {
+        NumberFormat::F8_E4M3 => Some(|bytes, out| {
             each(bytes, out, |b: &[u8; 1], o: &mut [f32; 1]| {
                 o[0] = f8_e4m3(b[0]);
             });
@@ -167,9 +167,9 @@ pub fn decoder_of(kind: GgmlType) -> Option<Decode> {
 ///
 /// [`QuantError::Unsupported`] for types without a decoder, [`QuantError::Length`] when `bytes`
 /// is not whole blocks or `out` does not hold exactly their values.
-pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
+pub fn dequantize(kind: NumberFormat, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     let decode = decoder_of(kind).ok_or(QuantError::Unsupported(kind))?;
-    let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
+    let layout = kind.layout();
     if !bytes.len().is_multiple_of(layout.bytes)
         || bytes.len() / layout.bytes * layout.block != out.len()
     {

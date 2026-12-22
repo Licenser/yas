@@ -1,6 +1,6 @@
 //! Tensors rounded to a coarser type as the model opens, in memory that is read as a file of its own.
 
-use super::{GgmlType, Gguf, GgufError, Mapped};
+use super::{FileError, Mapped, ModelFiles, NumberFormat};
 use crate::gpu::Bytes;
 use crate::host;
 use crate::quant::{WeightType, rounding};
@@ -18,26 +18,26 @@ pub struct Saved {
     pub after: Bytes,
 }
 
-impl Gguf {
+impl ModelFiles {
     /// Rounds the routed experts whose names start with `prefix` to `Q2_0`, those of coarser types
     /// and of rows that are no whole blocks left as they are; `None` when that is all of them.
     ///
     /// # Errors
     ///
-    /// [`GgufError::Io`] naming the file they come from when there is no memory for them.
+    /// [`FileError::Io`] naming the file they come from when there is no memory for them.
     ///
     /// # Panics
     ///
     /// When a tensor is not as long as its shape, which opening its file has checked.
-    pub fn round_experts(&mut self, prefix: &str) -> Result<Option<Saved>, GgufError> {
-        let to = GgmlType::Q2_0.layout().expect("a type of weights");
+    pub fn round_experts(&mut self, prefix: &str) -> Result<Option<Saved>, FileError> {
+        let to = NumberFormat::Q2_0.layout();
         let mut named = Vec::new();
         for (name, placed) in &self.tensors {
             let row = placed.shape.dims().first().copied().unwrap_or(0);
-            let (Some(kind), Some(from)) = (WeightType::of(placed.kind), placed.kind.layout())
-            else {
+            let Some(kind) = WeightType::of(placed.kind) else {
                 continue;
             };
+            let from = placed.kind.layout();
             let smaller = to.bytes * from.block < from.bytes * to.block;
             let whole = row.is_multiple_of(to.block as u64);
             if name.starts_with(prefix) && name.contains("_exps.") && smaller && whole {
@@ -58,7 +58,7 @@ impl Gguf {
             end = start + len;
             places.push(start..end);
         }
-        let io = |source| GgufError::Io {
+        let io = |source| FileError::Io {
             path: from.clone(),
             source,
         };
@@ -83,7 +83,7 @@ impl Gguf {
         for ((name, ..), place) in named.iter().zip(places) {
             after += place.len();
             let tensor = self.tensors.get_mut(name).expect("a tensor found above");
-            (tensor.kind, tensor.file, tensor.bytes) = (GgmlType::Q2_0, at, place);
+            (tensor.kind, tensor.file, tensor.bytes) = (NumberFormat::Q2_0, at, place);
         }
         Ok(Some(Saved {
             before: Bytes(before),

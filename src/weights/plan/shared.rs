@@ -67,7 +67,10 @@ impl<'a> Plan<'a> {
     ) -> Result<Placed<'a>, ReadError> {
         let (pieces, groups) = (self.pieces()?, self.groups());
         let Self {
-            gguf, slots, locks, ..
+            files,
+            slots,
+            locks,
+            ..
         } = self;
         // New weights need memory beside what is held, which counts as free.
         let held = shared::held();
@@ -104,7 +107,7 @@ impl<'a> Plan<'a> {
             Bytes(lacks.values().map(|(extent, _)| extent.at.len()).sum()),
             bytes(&from_there),
         );
-        let progress = gguf.progress();
+        let progress = files.progress();
         progress.expect(read, to_gpus);
         progress.enter(Phase::Reading);
         let mut memory = share.map().map_err(ReadError::Memory)?;
@@ -113,7 +116,7 @@ impl<'a> Plan<'a> {
             let (from, places) = lacking(&lacks, &pieces, &mut memory);
             let how = (sizes, readers, buffers(read, read, free));
             let (_, speeds) =
-                Stream::new(gguf.paths().collect(), from, places, how, progress).run()?;
+                Stream::new(files.paths().collect(), from, places, how, progress).run()?;
             // The few reads that fill gaps tell less of the disk than those of all weights.
             if anew {
                 progress.read_at(speeds);
@@ -129,7 +132,7 @@ impl<'a> Plan<'a> {
             (timed, _) =
                 Stream::new(vec![path.as_path()], from_there, copies, how, progress).run()?;
         }
-        gguf.copied(distinct(&pieces));
+        files.copied(distinct(&pieces));
         let (matrices, starts): (Vec<Matrix<'a>>, Vec<usize>) = (slots.iter().zip(starts))
             .filter_map(|(slot, start)| Some((slot.in_memory()?, start)))
             .unzip();

@@ -7,10 +7,10 @@ mod tests;
 use crate::experts::Owner;
 use crate::experts::limits::{AHEAD_SHARE, MOST_ARRIVING};
 use crate::experts::matrices::Matrices;
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Slot};
 use crate::host;
 use crate::matrix::Matrix;
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::length::largest;
 use crate::quant::WeightType;
 use crate::threads::crew;
@@ -48,14 +48,14 @@ impl Cut {
 /// A model's weights, each beside its place in a [`Plan`].
 pub(crate) struct PlannedWeights<'w, 'a>(Vec<(&'w mut Weights<'a>, Planned)>);
 
-/// Reads those of `routers` that are f32 in `gguf`'s files and copies them onto `gpu`, their products
+/// Reads those of `routers` that are f32 in `files` and copies them onto `gpu`, their products
 /// cut as `cut` says: in BF16 where it has all their values, so that a token reads half the bytes.
 ///
 /// # Errors
 ///
 /// [`ReadError`] when a router cannot be read or the GPU cannot hold it.
 pub(crate) fn place_routers<'w, 'a: 'w>(
-    gguf: &'a Gguf,
+    files: &'a ModelFiles,
     gpu: &'a Gpu,
     routers: impl IntoIterator<Item = &'w mut Weights<'a>>,
     cut: Cut,
@@ -64,15 +64,15 @@ pub(crate) fn place_routers<'w, 'a: 'w>(
         (router.mapped()).is_some_and(|matrix| matrix.kind() == WeightType::F32)
     };
     let mut routers: Vec<_> = routers.into_iter().filter(f32_in_files).collect();
-    read_in(gguf, routers.iter_mut().map(|router| &mut **router))?;
+    read_in(files, routers.iter_mut().map(|router| &mut **router))?;
     let read = routers.iter().map(|router| in_memory(router)).collect();
     let halves = crew().map(read, |router| router.in_bf16());
     for (router, halves) in routers.into_iter().zip(halves) {
         let read = in_memory(router);
         let dims = [read.cols() as u64, read.rows() as u64];
-        let narrow = halves
-            .as_ref()
-            .map(|halves| Matrix::new(GgmlType::BF16, &dims, halves).expect("the router's shape"));
+        let narrow = halves.as_ref().map(|halves| {
+            Matrix::new(NumberFormat::BF16, &dims, halves).expect("the router's shape")
+        });
         let copy = gpu.matrix(narrow.as_ref().unwrap_or(&read));
         *router = Weights::Gpu(gpu, cut.of(copy.map_err(ReadError::Gpu)?));
     }

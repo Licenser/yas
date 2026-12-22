@@ -6,8 +6,8 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::{Gguf, GgufError, MetadataError, TensorRef};
 use crate::matrix::{Matrix, MatrixError};
+use crate::model_files::{FileError, MetadataError, ModelFiles, TensorRef};
 use crate::weights::LowRank;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -48,7 +48,7 @@ impl FromStr for Source {
 #[derive(Debug, thiserror::Error)]
 pub enum LoraError {
     #[error("cannot open the LoRA: {0}")]
-    File(#[from] GgufError),
+    File(#[from] FileError),
     #[error("cannot read the LoRA {}: {source}", path.display())]
     Metadata {
         path: PathBuf,
@@ -104,7 +104,7 @@ pub struct Loras {
 #[derive(Debug)]
 struct Lora {
     source: Source,
-    gguf: Gguf,
+    files: ModelFiles,
     /// What its changes are scaled by, before they are divided by their rank; 0 where the file sets
     /// none.
     alpha: f32,
@@ -207,8 +207,8 @@ impl Lora {
     /// Opens the file of `source`, a LoRA for a model of `architecture`.
     fn open(source: &Source, architecture: &str) -> Result<Self, LoraError> {
         let path = || source.path.clone();
-        let gguf = Gguf::open(&source.path)?;
-        let metadata = gguf.metadata();
+        let files = ModelFiles::open(&source.path)?;
+        let metadata = files.metadata();
         let wrong = |source| LoraError::Metadata {
             path: path(),
             source,
@@ -237,7 +237,7 @@ impl Lora {
         };
         Ok(Self {
             source: source.clone(),
-            gguf,
+            files,
             alpha,
         })
     }
@@ -246,7 +246,7 @@ impl Lora {
     fn targets(&self) -> Result<Vec<String>, LoraError> {
         let path = || self.source.path.clone();
         let mut names = Vec::new();
-        for (tensor, _) in self.gguf.tensors() {
+        for (tensor, _) in self.files.tensors() {
             let halves = HALVES.map(|half| tensor.strip_suffix(half));
             let Some(name) = halves.into_iter().flatten().next() else {
                 let name = tensor.to_owned();
@@ -265,7 +265,7 @@ impl Lora {
 
     /// The two halves of its change to tensor `name`, where it has both.
     fn halves(&self, name: &str) -> Option<[TensorRef<'_>; 2]> {
-        let [down, up] = HALVES.map(|half| self.gguf.tensor(&format!("{name}{half}")));
+        let [down, up] = HALVES.map(|half| self.files.tensor(&format!("{name}{half}")));
         Some([down?, up?])
     }
 

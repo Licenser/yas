@@ -1,22 +1,22 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
 use super::{WeightType, decoder};
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use half::{bf16, f16};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
 /// `values` as the bytes of a matrix of `kind`.
-fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
-    let layout = kind.layout().unwrap();
+fn encoded(kind: NumberFormat, values: &[f32]) -> Vec<u8> {
+    let layout = kind.layout();
     let mut bytes = vec![0; values.len() * layout.bytes];
     let each = bytes.chunks_exact_mut(layout.bytes).zip(values);
     match kind {
-        GgmlType::F32 => each.for_each(|(to, v)| to.copy_from_slice(&v.to_le_bytes())),
-        GgmlType::F16 => {
+        NumberFormat::F32 => each.for_each(|(to, v)| to.copy_from_slice(&v.to_le_bytes())),
+        NumberFormat::F16 => {
             each.for_each(|(to, &v)| to.copy_from_slice(&f16::from_f32(v).to_le_bytes()));
         }
-        GgmlType::BF16 => {
+        NumberFormat::BF16 => {
             each.for_each(|(to, &v)| to.copy_from_slice(&bf16::from_f32(v).to_le_bytes()));
         }
         other => panic!("no encoder for {other:?}"),
@@ -25,44 +25,46 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
 }
 
 /// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
-fn scales(kind: GgmlType) -> &'static [usize] {
+fn scales(kind: NumberFormat) -> &'static [usize] {
     match kind {
-        GgmlType::Q8_0
-        | GgmlType::IQ2_XXS
-        | GgmlType::IQ2_XS
-        | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_S
-        | GgmlType::IQ3_S
-        | GgmlType::IQ2_S
-        | GgmlType::IQ4_NL
-        | GgmlType::IQ4_XS
-        | GgmlType::Q4_0
-        | GgmlType::Q5_0
-        | GgmlType::Q2_0 => &[0],
-        GgmlType::Q2_K => &[80, 82],
-        GgmlType::Q3_K => &[108],
-        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
-        GgmlType::Q6_K => &[208],
-        GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
+        NumberFormat::Q8_0
+        | NumberFormat::IQ2_XXS
+        | NumberFormat::IQ2_XS
+        | NumberFormat::IQ3_XXS
+        | NumberFormat::IQ1_S
+        | NumberFormat::IQ3_S
+        | NumberFormat::IQ2_S
+        | NumberFormat::IQ4_NL
+        | NumberFormat::IQ4_XS
+        | NumberFormat::Q4_0
+        | NumberFormat::Q5_0
+        | NumberFormat::Q2_0 => &[0],
+        NumberFormat::Q2_K => &[80, 82],
+        NumberFormat::Q3_K => &[108],
+        NumberFormat::Q4_K | NumberFormat::Q5_K | NumberFormat::Q4_1 | NumberFormat::Q5_1 => {
+            &[0, 2]
+        }
+        NumberFormat::Q6_K => &[208],
+        NumberFormat::IQ1_M | NumberFormat::MXFP4 => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
 /// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1.
-pub fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
+pub fn drawn(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
     drawn_within(1.0, kind, rows, cols, rng)
 }
 
 /// [`drawn`] with its floats and scales times `bound`, a power of two below it for `MXFP4`.
 pub fn drawn_within(
     bound: f32,
-    kind: GgmlType,
+    kind: NumberFormat,
     rows: usize,
     cols: usize,
     rng: &mut StdRng,
 ) -> Vec<u8> {
-    let layout = kind.layout().unwrap();
+    let layout = kind.layout();
     if layout.block == 1 {
         // Sixteen random bits a value's place in -1..1, the others its power of two.
         let mut bits = vec![0_u32; rows * cols];
@@ -85,7 +87,7 @@ pub fn drawn_within(
             let scale = f16::from_f32(rng.random_range(-bound..bound));
             block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
         }
-        if kind == GgmlType::IQ1_M {
+        if kind == NumberFormat::IQ1_M {
             // The scale's four nibbles top the block's last four 16-bit words.
             let scale = f16::from_f32(rng.random_range(-bound..bound)).to_bits();
             for i in 0..4 {
@@ -95,7 +97,7 @@ pub fn drawn_within(
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
         }
-        if kind == GgmlType::MXFP4 {
+        if kind == NumberFormat::MXFP4 {
             // The block's scale is two to the power of its first byte less 128.
             block[0] = (120 + block[0] % 9).saturating_add_signed(exponent);
         }
@@ -105,7 +107,7 @@ pub fn drawn_within(
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
 /// values near 1 values near 1.
-pub fn drawn_to_size(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
+pub fn drawn_to_size(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
     // The size that scales within 1 give, over a few rows.
     let probe = drawn(kind, 8, cols, rng);
     let mut values = vec![0.0; 8 * cols];

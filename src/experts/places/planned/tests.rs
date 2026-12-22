@@ -11,8 +11,8 @@ use crate::experts::places::tests::{
 };
 use crate::experts::places::{Lending, Places, Settings, State};
 use crate::experts::{ExpertId, Moe, Owner, PlaceId};
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Tokens, opened_for_models};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::rows::RowKernels;
 use crate::stats::glados::{Cut, Watch};
 use rand::rngs::StdRng;
@@ -46,9 +46,11 @@ fn laid_with(
     cards: &[&'static Gpu],
     looped: usize,
 ) -> [(Arc<Places<'static>>, Vec<Moe<'static>>); 2] {
-    let kinds = [GgmlType::IQ1_M, GgmlType::IQ4_NL].into_iter().cycle();
+    let kinds = [NumberFormat::IQ1_M, NumberFormat::IQ4_NL]
+        .into_iter()
+        .cycle();
     let file = |(seed, kind)| drawn_alike(EXPERTS, seed, DIM, kind);
-    let files: Vec<&Gguf> = (1200..).zip(kinds.take(LAYERS)).map(file).collect();
+    let files: Vec<&ModelFiles> = (1200..).zip(kinds.take(LAYERS)).map(file).collect();
     let last = cards.len() - 1;
     let settings = Settings {
         ram: None,
@@ -390,9 +392,9 @@ fn a_drafters_fewer_larger_experts_leave_steps_their_plan() {
     for [gpu, _] in one_card() {
         let last = LAYERS - 1;
         let layers = (1300..).take(last);
-        let layers = layers.map(|seed| drawn_alike(EXPERTS, seed, DIM, GgmlType::IQ1_M));
-        let drafter = drawn_alike(EXPERTS / 2, 1299, DIM, GgmlType::F32);
-        let files: Vec<&Gguf> = layers.chain([drafter]).collect();
+        let layers = layers.map(|seed| drawn_alike(EXPERTS, seed, DIM, NumberFormat::IQ1_M));
+        let drafter = drawn_alike(EXPERTS / 2, 1299, DIM, NumberFormat::F32);
+        let files: Vec<&ModelFiles> = layers.chain([drafter]).collect();
         let settings = Settings {
             ram: None,
             ..Settings::default()

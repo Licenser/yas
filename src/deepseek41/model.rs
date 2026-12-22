@@ -16,11 +16,11 @@ use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
-use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
 use crate::matrix::Resident;
+use crate::model_files::ModelFiles;
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::pass::family::{Family, Runs};
@@ -414,14 +414,14 @@ pub type Sequence = sequence::Sequence<Remembered>;
 pub type Saved = sequence::Saved<Lookback>;
 
 impl<'a> Model<'a> {
-    /// The model in `gguf`, which `config` describes, alone on `gpus`, its experts placed by
+    /// The model in `files`, which `config` describes, alone on `gpus`, its experts placed by
     /// `profile`, as [`Model::load_among`].
     ///
     /// # Errors
     ///
     /// As [`Model::load_among`].
     pub fn load(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         config: Config,
         gpus: &'a [Gpu],
         pass: TokenCount,
@@ -432,10 +432,10 @@ impl<'a> Model<'a> {
             ..Settings::default()
         };
         let places = Places::new(gpus, settings)?;
-        Self::load_among(gguf, None, config, pass, places)
+        Self::load_among(files, None, config, pass, places)
     }
 
-    /// The model in `gguf`, which `config` describes, changed by `loras`: the weights it multiplies on
+    /// The model in `files`, which `config` describes, changed by `loras`: the weights it multiplies on
     /// the first of `places`' GPUs where it has a kernel for them, and its experts among `places`,
     /// which it places with those of every network that joined them before. A pass through the blocks
     /// takes at most `pass` tokens, and the first GPU keeps room for one.
@@ -445,26 +445,26 @@ impl<'a> Model<'a> {
     /// [`LoadError`] naming the tensor at fault, or when the weights cannot be read to their
     /// places.
     pub fn load_among(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         loras: Option<&'a Loras>,
         config: Config,
         pass: TokenCount,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
-        mixes_for_sublayers(gguf)?;
+        mixes_for_sublayers(files)?;
         let gpu = places.first();
         let kernels = gpu.map(|gpu| Kernels::for_model(gpu, &config));
         let kernels = kernels.transpose()?;
-        let loader = Loader::new(gguf, config.clone()).with_loras(loras);
+        let loader = Loader::new(files, config.clone()).with_loras(loras);
         let ngrams = loader.ngram_hash()?;
         let mut blocks = (0..config.layers.len())
             .map(|layer| Block::load(&loader, layer, ngrams.as_ref()))
             .collect::<Result<Vec<_>, LoadError>>()?;
         for block in &mut blocks {
-            places.join(gguf, block.layer, &mut block.moe, config.runs(block.layer));
+            places.join(files, block.layer, &mut block.moe, config.runs(block.layer));
         }
         let (norm, mut head) = loader.head()?;
-        let mut plan = Plan::new(gguf);
+        let mut plan = Plan::new(files);
         let embedding = plan.memory(loader.embedding()?);
         loader.check_loras()?;
         let engrams = blocks.iter().filter_map(|block| block.engram.as_ref());
@@ -472,7 +472,7 @@ impl<'a> Model<'a> {
         // The weights every token needs take their GPU memory before the experts measure theirs.
         if let Some(gpu) = gpu {
             let routers = blocks.iter_mut().map(|block| block.moe.router_mut());
-            place_routers(gguf, gpu, routers, Cut::Rows)?;
+            place_routers(files, gpu, routers, Cut::Rows)?;
             for block in &mut blocks {
                 block.mixers_on(gpu)?;
             }
@@ -491,7 +491,7 @@ impl<'a> Model<'a> {
                 unused: lengths.unused(1, LENT_AHEAD),
             }
         });
-        let placing = places.place(gguf, &mut plan, runs)?;
+        let placing = places.place(files, &mut plan, runs)?;
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;

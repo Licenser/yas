@@ -1,10 +1,10 @@
 use super::{FEW, Model, Sequence};
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::gguf::Gguf;
 use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
+use crate::model_files::ModelFiles;
 use crate::nemochonk::config::{ARCHITECTURE, Config};
 use crate::nemochonk::fixture::{
     EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, VOCAB, among, on_each,
@@ -363,7 +363,7 @@ fn a_model_with_a_lora_is_the_model_with_it_merged_in() {
     let (lora, merged) = adapted(gguf, 1, multiplied);
     let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
     for gpu in own_of_each_architecture() {
-        let run = |gguf: &Gguf, loras: Option<&Loras>| {
+        let run = |gguf: &ModelFiles, loras: Option<&Loras>| {
             let config = Config::from_metadata(gguf.metadata()).unwrap();
             let places = Places::new([&*gpu], Settings::default()).unwrap();
             let model = Model::load_among(gguf, loras, config, true, places).unwrap();

@@ -6,9 +6,9 @@ pub mod plan;
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::ModelFiles;
 use crate::products;
 use std::ptr;
 
@@ -35,19 +35,19 @@ pub struct Changed<'a> {
     change: LowRank<'a>,
 }
 
-/// Reads those of `weights` still in `gguf`'s files into one region of memory.
+/// Reads those of `weights` still in `files` into one region of memory.
 ///
 /// # Errors
 ///
 /// As [`plan::Plan::read`].
 pub(crate) fn read_in<'w, 'a: 'w>(
-    gguf: &'a Gguf,
+    files: &'a ModelFiles,
     weights: impl Iterator<Item = &'w mut Weights<'a>>,
 ) -> Result<(), plan::ReadError> {
     let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = weights
         .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
         .collect();
-    let mut plan = plan::Plan::new(gguf);
+    let mut plan = plan::Plan::new(files);
     let planned: Vec<_> = (mapped.iter())
         .map(|(_, matrix)| plan.memory(*matrix))
         .collect();

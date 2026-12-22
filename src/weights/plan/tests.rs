@@ -1,10 +1,10 @@
 use super::cursor::Sizes;
 use super::{CopyTime, Plan, ReadError, Readers, buffers, fits};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, architecture, cuda_in_turn, gpu_of, in_turn};
 use crate::host;
 use crate::matrix::Matrix;
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
 use proptest::prelude::*;
@@ -115,7 +115,7 @@ fn matrices_outside_the_models_files_do_not_read() {
     for gpu in in_turn() {
         let tiny = Reference::open("tiny.gguf");
         let bytes = vec![0; 34];
-        let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
+        let elsewhere = Matrix::new(NumberFormat::Q8_0, &[32, 1], &bytes).unwrap();
         let mut plan = Plan::new(tiny.gguf());
         plan.memory(elsewhere);
         let error = plan.read().err().unwrap();
@@ -197,8 +197,8 @@ proptest! {
         let gpu = gpu_of(architecture);
         let progress = Arc::new(LoadProgress::default());
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
-        let files: Vec<Gguf> = (0..reads)
-            .map(|_| Gguf::open(&path).unwrap().telling(Arc::clone(&progress)))
+        let files: Vec<ModelFiles> = (0..reads)
+            .map(|_| ModelFiles::open(&path).unwrap().telling(Arc::clone(&progress)))
             .collect();
         let names = [
             "blk.0.attn_q_a.weight",
@@ -208,7 +208,7 @@ proptest! {
         ];
         let matrices = |gguf| {
             names.map(|name| {
-                let tensor = Gguf::tensor(gguf, name).unwrap();
+                let tensor = ModelFiles::tensor(gguf, name).unwrap();
                 Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
             })
         };

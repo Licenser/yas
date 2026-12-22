@@ -6,8 +6,8 @@ mod tests;
 
 pub use resident::{Region, Resident, Space};
 
-use crate::gguf::GgmlType;
 use crate::host;
+use crate::model_files::NumberFormat;
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
@@ -91,7 +91,7 @@ fn row_work(matrix: &Matrix, tokens: usize) -> usize {
 /// `rows` rows of `cols` values to decode, each row a run of whole blocks of one type.
 #[derive(Clone, Copy)]
 pub struct Table<'a> {
-    kind: GgmlType,
+    kind: NumberFormat,
     decode: Decode,
     rows: usize,
     cols: usize,
@@ -121,16 +121,16 @@ struct Layout {
 #[derive(Debug, thiserror::Error)]
 pub enum MatrixError {
     #[error("{0} values cannot be decoded")]
-    Unsupported(GgmlType),
+    Unsupported(NumberFormat),
     #[error("{0} values are looked up, not multiplied")]
-    LookedUp(GgmlType),
+    LookedUp(NumberFormat),
     #[error("expected {expected} dimensions, found {found:?}")]
     Dimensions { expected: usize, found: Vec<u64> },
     #[error("rows of {cols} {kind} values are not whole blocks")]
-    Blocks { kind: GgmlType, cols: u64 },
+    Blocks { kind: NumberFormat, cols: u64 },
     #[error("{bytes} bytes do not hold {dims:?} {kind} values")]
     Length {
-        kind: GgmlType,
+        kind: NumberFormat,
         dims: Vec<u64>,
         bytes: usize,
     },
@@ -143,7 +143,7 @@ impl<'a> Table<'a> {
     /// # Errors
     ///
     /// [`MatrixError`] when `kind` has no decoder or `dims` do not describe `bytes`.
-    pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
+    pub fn new(kind: NumberFormat, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
         let (cols, rows) = match *dims {
             [cols] => (cols, 1),
             [cols, rows] => (cols, rows),
@@ -160,7 +160,7 @@ impl<'a> Table<'a> {
     /// `count` tables of `rows` rows as one, checked against the tensor's `dims` and `bytes`;
     /// with the rows of each.
     fn tall(
-        kind: GgmlType,
+        kind: NumberFormat,
         dims: &[u64],
         cols: u64,
         rows: u64,
@@ -168,7 +168,7 @@ impl<'a> Table<'a> {
         bytes: &'a [u8],
     ) -> Result<(Self, usize), MatrixError> {
         let decode = decoder_of(kind).ok_or(MatrixError::Unsupported(kind))?;
-        let layout = kind.layout().ok_or(MatrixError::Unsupported(kind))?;
+        let layout = kind.layout();
         let blocks = usize::try_from(cols)
             .ok()
             .filter(|&cols| cols > 0 && cols.is_multiple_of(layout.block))
@@ -244,7 +244,7 @@ impl<'a> Matrix<'a> {
     /// # Errors
     ///
     /// As [`Table::new`], and [`MatrixError::LookedUp`] for a `kind` that only tables hold.
-    pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
+    pub fn new(kind: NumberFormat, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
         Table::new(kind, dims, bytes).and_then(Self::of)
     }
 
@@ -253,7 +253,11 @@ impl<'a> Matrix<'a> {
     /// # Errors
     ///
     /// As [`Table::new`], and [`MatrixError::LookedUp`] for a `kind` that only tables hold.
-    pub fn stack(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Vec<Self>, MatrixError> {
+    pub fn stack(
+        kind: NumberFormat,
+        dims: &[u64],
+        bytes: &'a [u8],
+    ) -> Result<Vec<Self>, MatrixError> {
         let &[cols, rows, count] = dims else {
             return Err(MatrixError::Dimensions {
                 expected: 3,
@@ -301,7 +305,7 @@ impl<'a> Matrix<'a> {
     #[must_use]
     pub fn table(&self) -> Table<'a> {
         Table {
-            kind: self.layout.kind.ggml(),
+            kind: self.layout.kind.format(),
             decode: self.layout.decode,
             rows: self.layout.rows,
             cols: self.layout.cols,

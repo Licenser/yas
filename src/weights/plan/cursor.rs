@@ -3,7 +3,7 @@
 #[cfg(test)]
 pub mod tests;
 
-use crate::gguf::Location;
+use crate::model_files::Location;
 
 /// Bytes of one of the model's files that go to one place.
 #[derive(Clone, Copy, Debug)]

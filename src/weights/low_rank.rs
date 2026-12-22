@@ -3,9 +3,9 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Function, Gpu, GpuError, Slice, TILE_COLS, Tokens};
 use crate::matrix::{Matrix, Region};
+use crate::model_files::NumberFormat;
 use crate::rows;
 use crate::weights::Weights;
 use std::io;
@@ -130,5 +130,5 @@ impl<'a> LowRank<'a> {
 /// The f32 matrix of `rows` rows of `cols` values that `bytes` holds.
 fn floats(cols: usize, rows: usize, bytes: &[u8]) -> Matrix<'_> {
     let dims = [cols, rows].map(|n| u64::try_from(n).expect("dimensions fit in u64"));
-    Matrix::new(GgmlType::F32, &dims, bytes).expect("rows of f32")
+    Matrix::new(NumberFormat::F32, &dims, bytes).expect("rows of f32")
 }

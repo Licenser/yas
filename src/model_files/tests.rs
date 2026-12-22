@@ -1,6 +1,7 @@
 use super::fixture::{Spec, gguf, spec};
 use super::{
-    GgmlType, Gguf, GgufError, Location, Metadata, MetadataError, Problem, READ_AHEAD, Value,
+    FileError, Location, Metadata, MetadataError, ModelFiles, NumberFormat, Problem, READ_AHEAD,
+    Value,
 };
 use crate::gpu::Bytes;
 use proptest::collection::{hash_map, hash_set, vec};
@@ -16,9 +17,9 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn problem(result: Result<Gguf, GgufError>) -> Problem {
+fn problem(result: Result<ModelFiles, FileError>) -> Problem {
     match result {
-        Err(GgufError::Invalid { problem, .. }) => problem,
+        Err(FileError::Invalid { problem, .. }) => problem,
         Err(other) => panic!("expected an invalid file, got {other}"),
         Ok(_) => panic!("expected an invalid file, got a model"),
     }
@@ -27,44 +28,44 @@ fn problem(result: Result<Gguf, GgufError>) -> Problem {
 #[test]
 fn block_layouts_follow_the_ggml_block_structs() {
     let expected = [
-        (GgmlType::F32, 1, 4),
-        (GgmlType::F16, 1, 2),
-        (GgmlType::BF16, 1, 2),
-        (GgmlType::I32, 1, 4),
-        (GgmlType::I64, 1, 8),
+        (NumberFormat::F32, 1, 4),
+        (NumberFormat::F16, 1, 2),
+        (NumberFormat::BF16, 1, 2),
+        (NumberFormat::I32, 1, 4),
+        (NumberFormat::I64, 1, 8),
         // d, qs[16]
-        (GgmlType::Q4_0, 32, 2 + 16),
+        (NumberFormat::Q4_0, 32, 2 + 16),
         // d, m, qs[16]
-        (GgmlType::Q4_1, 32, 2 + 2 + 16),
+        (NumberFormat::Q4_1, 32, 2 + 2 + 16),
         // d, qh[4], qs[16]
-        (GgmlType::Q5_0, 32, 2 + 4 + 16),
+        (NumberFormat::Q5_0, 32, 2 + 4 + 16),
         // d, m, qh[4], qs[16]
-        (GgmlType::Q5_1, 32, 2 + 2 + 4 + 16),
+        (NumberFormat::Q5_1, 32, 2 + 2 + 4 + 16),
         // d, qs[16]
-        (GgmlType::Q2_0, 64, 2 + 16),
+        (NumberFormat::Q2_0, 64, 2 + 16),
         // d, qs[32]
-        (GgmlType::Q8_0, 32, 2 + 32),
+        (NumberFormat::Q8_0, 32, 2 + 32),
         // d, dmin, scales[12], qs[128]
-        (GgmlType::Q4_K, 256, 2 + 2 + 12 + 128),
+        (NumberFormat::Q4_K, 256, 2 + 2 + 12 + 128),
         // d, dmin, scales[12], qh[32], qs[128]
-        (GgmlType::Q5_K, 256, 2 + 2 + 12 + 32 + 128),
+        (NumberFormat::Q5_K, 256, 2 + 2 + 12 + 32 + 128),
         // ql[128], qh[64], scales[16], d
-        (GgmlType::Q6_K, 256, 128 + 64 + 16 + 2),
+        (NumberFormat::Q6_K, 256, 128 + 64 + 16 + 2),
         // d, qs[32] as u16
-        (GgmlType::IQ2_XXS, 256, 2 + 64),
+        (NumberFormat::IQ2_XXS, 256, 2 + 64),
         // d, qs[32] as u16, scales[8]
-        (GgmlType::IQ2_XS, 256, 2 + 64 + 8),
+        (NumberFormat::IQ2_XS, 256, 2 + 64 + 8),
         // qs[32], qh[16], scales[8]
-        (GgmlType::IQ1_M, 256, 32 + 16 + 8),
+        (NumberFormat::IQ1_M, 256, 32 + 16 + 8),
         // d, qs[16]
-        (GgmlType::IQ4_NL, 32, 2 + 16),
+        (NumberFormat::IQ4_NL, 32, 2 + 16),
         // d, scales_h, scales_l[4], qs[128]
-        (GgmlType::IQ4_XS, 256, 2 + 2 + 4 + 128),
+        (NumberFormat::IQ4_XS, 256, 2 + 2 + 4 + 128),
         // e, qs[16]
-        (GgmlType::MXFP4, 32, 1 + 16),
+        (NumberFormat::MXFP4, 32, 1 + 16),
     ];
     for (kind, block, bytes) in expected {
-        let layout = kind.layout().unwrap();
+        let layout = kind.layout();
         assert_eq!((layout.block, layout.bytes), (block, bytes), "{kind}");
     }
 }
@@ -110,35 +111,35 @@ fn value() -> impl Strategy<Value = Value> {
     ]
 }
 
-const TYPES: [GgmlType; 21] = [
-    GgmlType::F32,
-    GgmlType::F16,
-    GgmlType::BF16,
-    GgmlType::I32,
-    GgmlType::I64,
-    GgmlType::Q8_0,
-    GgmlType::Q4_K,
-    GgmlType::Q5_K,
-    GgmlType::Q6_K,
-    GgmlType::IQ2_XXS,
-    GgmlType::IQ2_XS,
-    GgmlType::IQ1_M,
-    GgmlType::IQ4_NL,
-    GgmlType::IQ4_XS,
-    GgmlType::Q4_0,
-    GgmlType::Q4_1,
-    GgmlType::Q5_0,
-    GgmlType::Q5_1,
-    GgmlType::Q2_0,
-    GgmlType::F8_E4M3,
-    GgmlType::MXFP4,
+const TYPES: [NumberFormat; 21] = [
+    NumberFormat::F32,
+    NumberFormat::F16,
+    NumberFormat::BF16,
+    NumberFormat::I32,
+    NumberFormat::I64,
+    NumberFormat::Q8_0,
+    NumberFormat::Q4_K,
+    NumberFormat::Q5_K,
+    NumberFormat::Q6_K,
+    NumberFormat::IQ2_XXS,
+    NumberFormat::IQ2_XS,
+    NumberFormat::IQ1_M,
+    NumberFormat::IQ4_NL,
+    NumberFormat::IQ4_XS,
+    NumberFormat::Q4_0,
+    NumberFormat::Q4_1,
+    NumberFormat::Q5_0,
+    NumberFormat::Q5_1,
+    NumberFormat::Q2_0,
+    NumberFormat::F8_E4M3,
+    NumberFormat::MXFP4,
 ];
 
 /// A tensor of any known type, whole blocks along its first dimension, filled with any bytes.
 fn tensor(name: String) -> impl Strategy<Value = Spec> {
     (select(TYPES.to_vec()), 1..3_usize, vec(1..4_u64, 0..3)).prop_flat_map(
         move |(kind, blocks, outer)| {
-            let layout = kind.layout().unwrap();
+            let layout = kind.layout();
             let mut dims = vec![u64::try_from(layout.block * blocks).unwrap()];
             dims.extend(outer);
             let rows: u64 = dims[1..].iter().product();
@@ -172,7 +173,7 @@ proptest! {
     #[test]
     fn files_read_as_written((metadata, tensors) in file()) {
         let dir = tempfile::tempdir().unwrap();
-        let model = Gguf::open(&write(dir.path(), "m.gguf", &gguf(&metadata, &tensors))).unwrap();
+        let model = ModelFiles::open(&write(dir.path(), "m.gguf", &gguf(&metadata, &tensors))).unwrap();
         for (key, value) in &metadata {
             prop_assert_eq!(model.metadata().get(key), Some(value));
         }
@@ -192,7 +193,7 @@ proptest! {
         let bytes = gguf(&metadata, &tensors);
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "m.gguf", &bytes[..cut.index(bytes.len())]);
-        prop_assert!(Gguf::open(&path).is_err());
+        prop_assert!(ModelFiles::open(&path).is_err());
     }
 
     /// Damaged files end in an error or a model, never in a panic or a huge allocation.
@@ -207,7 +208,7 @@ proptest! {
             bytes[at] = byte;
         }
         let dir = tempfile::tempdir().unwrap();
-        let _ = Gguf::open(&write(dir.path(), "m.gguf", &bytes));
+        let _ = ModelFiles::open(&write(dir.path(), "m.gguf", &bytes));
     }
 }
 
@@ -218,7 +219,7 @@ fn a_tensor_is_read_ahead_where_half_the_memory_holds_it() {
     let dir = tempfile::tempdir().unwrap();
     let long = vec![1.0; READ_AHEAD / size_of::<f32>() + 1];
     let tensors = [f32_tensor("short", &[2.0]), f32_tensor("long", &long)];
-    let model = Gguf::open(&write(dir.path(), "model.gguf", &gguf(&[], &tensors))).unwrap();
+    let model = ModelFiles::open(&write(dir.path(), "model.gguf", &gguf(&[], &tensors))).unwrap();
     let bytes = long.len() * size_of::<f32>();
     for (name, available, read) in [
         ("long", 2 * bytes, true),
@@ -243,7 +244,7 @@ fn a_layer_is_replaced_as_a_whole_by_another_files() {
     let own = ["blk.1.a", "blk.1.b", "blk.10.a", "output"].map(|name| f32_tensor(name, &[1.0]));
     let new = ["blk.1.a", "blk.1.c", "output"].map(|name| f32_tensor(name, &[2.0]));
     let (own, new) = (file("own.gguf", &own), file("new.gguf", &new));
-    let mut model = Gguf::open(&own).unwrap();
+    let mut model = ModelFiles::open(&own).unwrap();
     model.replace(&new, "blk.1.").unwrap();
     let value =
         |name| (model.tensor(name)).map(|t| f32::from_le_bytes(t.bytes.try_into().unwrap()));
@@ -260,7 +261,7 @@ fn a_file_without_the_layer_replaces_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let file =
         |name: &str, tensor| write(dir.path(), name, &gguf(&[], &[f32_tensor(tensor, &[1.0])]));
-    let mut model = Gguf::open(&file("own.gguf", "blk.1.a")).unwrap();
+    let mut model = ModelFiles::open(&file("own.gguf", "blk.1.a")).unwrap();
     let refused = model
         .replace(&file("new.gguf", "blk.2.a"), "blk.1.")
         .unwrap_err();
@@ -272,21 +273,25 @@ fn a_file_without_the_layer_replaces_nothing() {
 #[test]
 fn malformed_files_are_refused_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let q8 = |dims: &[u64], len| spec("t", GgmlType::Q8_0, dims, vec![0; len]);
+    let q8 = |dims: &[u64], len| spec("t", NumberFormat::Q8_0, dims, vec![0; len]);
     let mut version_1 = gguf(&[], &[]);
     version_1[4] = 1;
     let mut misaligned = q8(&[32], 34);
     misaligned.offset = Some(8);
+
+    let mut unknown = gguf(&[], &[spec("t", NumberFormat::F32, &[4], vec![0; 16])]);
+    // The id follows the 24 bytes of the header, the name, the count of dimensions and the one there is.
+    unknown[45..49].copy_from_slice(&1000_u32.to_le_bytes());
 
     let cases: [(&str, Vec<u8>, Problem); 7] = [
         ("magic", b"GGJT\x03\0\0\0".to_vec(), Problem::Magic),
         ("version", version_1, Problem::Version(1)),
         (
             "unknown type",
-            gguf(&[], &[spec("t", GgmlType(1000), &[4], vec![0; 4])]),
+            unknown,
             Problem::UnknownType {
                 tensor: "t".into(),
-                kind: GgmlType(1000),
+                id: 1000,
             },
         ),
         (
@@ -315,12 +320,12 @@ fn malformed_files_are_refused_with_the_reason() {
     ];
     for (name, bytes, expected) in cases {
         let path = write(dir.path(), "m.gguf", &bytes);
-        assert_eq!(problem(Gguf::open(&path)), expected, "{name}");
+        assert_eq!(problem(ModelFiles::open(&path)), expected, "{name}");
     }
 
     let bad_alignment = [("general.alignment".into(), Value::U32(24))];
     let path = write(dir.path(), "m.gguf", &gguf(&bad_alignment, &[]));
-    assert_eq!(problem(Gguf::open(&path)), Problem::Alignment(24));
+    assert_eq!(problem(ModelFiles::open(&path)), Problem::Alignment(24));
 }
 
 /// Shard `no` (from 0) of a split of `count` shards, as llama.cpp's gguf-split writes them.
@@ -342,7 +347,7 @@ fn f32_tensor(name: &str, values: &[f32]) -> Spec {
     let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     spec(
         name,
-        GgmlType::F32,
+        NumberFormat::F32,
         &[u64::try_from(values.len()).unwrap()],
         data,
     )
@@ -364,7 +369,7 @@ fn three_shards(dir: &Path) -> Vec<PathBuf> {
 fn a_split_model_reads_as_one_from_any_shard() {
     let dir = tempfile::tempdir().unwrap();
     for path in three_shards(dir.path()) {
-        let model = Gguf::open(&path).unwrap();
+        let model = ModelFiles::open(&path).unwrap();
         assert_eq!(model.metadata().str("general.name").unwrap(), "split");
         let mut names: Vec<&str> = model.tensors().map(|(name, _)| name).collect();
         names.sort_unstable();
@@ -389,7 +394,7 @@ fn later_shards_may_be_absent() {
         let kept_paths: Vec<&Path> = kept.iter().map(|&no| paths[no].as_path()).collect();
         let gone_paths: Vec<PathBuf> = gone.iter().map(|&no| paths[no].clone()).collect();
         for &from in &kept {
-            let model = Gguf::open(&paths[from]).unwrap();
+            let model = ModelFiles::open(&paths[from]).unwrap();
             assert_eq!(model.absent().is_some(), !gone.is_empty(), "{gone:?}");
             if let Some(absent) = model.absent() {
                 assert_eq!(absent.paths, gone_paths);
@@ -417,12 +422,20 @@ fn absent_shards_are_told_by_count_tensors_and_name() {
     let paths = three_shards(dir.path());
     fs::remove_file(&paths[2]).unwrap();
     assert_eq!(
-        Gguf::open(&paths[0]).unwrap().absent().unwrap().to_string(),
+        ModelFiles::open(&paths[0])
+            .unwrap()
+            .absent()
+            .unwrap()
+            .to_string(),
         "1 of 3 shards is not on disk, with 1 of the model's 3 tensors: m-00003-of-00003.gguf"
     );
     fs::remove_file(&paths[1]).unwrap();
     assert_eq!(
-        Gguf::open(&paths[0]).unwrap().absent().unwrap().to_string(),
+        ModelFiles::open(&paths[0])
+            .unwrap()
+            .absent()
+            .unwrap()
+            .to_string(),
         "2 of 3 shards are not on disk, with 2 of the model's 3 tensors: \
          m-00002-of-00003.gguf, m-00003-of-00003.gguf"
     );
@@ -433,7 +446,11 @@ fn absent_shards_are_told_by_count_tensors_and_name() {
     ];
     let path = write(dir.path(), "u-00001-of-00002.gguf", &gguf(&untold, &[]));
     assert_eq!(
-        Gguf::open(&path).unwrap().absent().unwrap().to_string(),
+        ModelFiles::open(&path)
+            .unwrap()
+            .absent()
+            .unwrap()
+            .to_string(),
         "1 of 2 shards is not on disk: u-00002-of-00002.gguf"
     );
 }
@@ -443,8 +460,8 @@ fn a_first_shard_not_on_disk_is_named() {
     let dir = tempfile::tempdir().unwrap();
     let paths = three_shards(dir.path());
     fs::remove_file(&paths[0]).unwrap();
-    match Gguf::open(&paths[1]) {
-        Err(GgufError::Io { path, source }) => {
+    match ModelFiles::open(&paths[1]) {
+        Err(FileError::Io { path, source }) => {
             assert_eq!(
                 (path, source.kind()),
                 (paths[0].clone(), ErrorKind::NotFound)
@@ -459,8 +476,8 @@ fn shards_on_disk_that_cannot_be_read_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let paths = three_shards(dir.path());
     fs::write(&paths[1], b"no model").unwrap();
-    match Gguf::open(&paths[0]) {
-        Err(GgufError::Invalid { path, problem }) => {
+    match ModelFiles::open(&paths[0]) {
+        Err(FileError::Invalid { path, problem }) => {
             assert_eq!((path, problem), (paths[1].clone(), Problem::Magic));
         }
         other => panic!("expected an invalid shard, got {:?}", other.err()),
@@ -469,8 +486,8 @@ fn shards_on_disk_that_cannot_be_read_are_refused() {
     let paths = three_shards(dir.path());
     fs::remove_file(&paths[2]).unwrap();
     std::os::unix::fs::symlink(dir.path().join("elsewhere.gguf"), &paths[2]).unwrap();
-    match Gguf::open(&paths[0]) {
-        Err(GgufError::Io { path, source }) => {
+    match ModelFiles::open(&paths[0]) {
+        Err(FileError::Io { path, source }) => {
             assert_eq!(
                 (path, source.kind()),
                 (paths[2].clone(), ErrorKind::NotFound)
@@ -491,12 +508,12 @@ fn shards_on_disk_hold_at_most_the_splits_total() {
         f32_tensor("d", &[5.0]),
     );
     fs::write(&paths[1], shard(1, 3, 3, &[], &[b.clone(), c.clone()])).unwrap();
-    let model = Gguf::open(&paths[0]).unwrap();
+    let model = ModelFiles::open(&paths[0]).unwrap();
     assert_eq!(model.absent().unwrap().present, 3);
 
     fs::write(&paths[1], shard(1, 3, 3, &[], &[b, c, d])).unwrap();
     assert_eq!(
-        problem(Gguf::open(&paths[0])),
+        problem(ModelFiles::open(&paths[0])),
         Problem::Split {
             key: "split.tensors.count",
             expected: 3,
@@ -512,7 +529,7 @@ fn shards_that_disagree_are_refused() {
     let b = f32_tensor("b", &[3.0]);
     fs::write(&paths[1], shard(1, 4, 3, &[], &[b])).unwrap();
     assert_eq!(
-        problem(Gguf::open(&paths[0])),
+        problem(ModelFiles::open(&paths[0])),
         Problem::Split {
             key: "split.count",
             expected: 3,
@@ -524,7 +541,7 @@ fn shards_that_disagree_are_refused() {
     let b = f32_tensor("b", &[3.0]);
     fs::write(&paths[1], shard(2, 3, 3, &[], &[b])).unwrap();
     assert_eq!(
-        problem(Gguf::open(&paths[0])),
+        problem(ModelFiles::open(&paths[0])),
         Problem::Split {
             key: "split.no",
             expected: 1,
@@ -536,7 +553,7 @@ fn shards_that_disagree_are_refused() {
     let a = f32_tensor("a", &[1.0, 2.0]);
     fs::write(&paths[0], shard(0, 3, 4, &[], &[a])).unwrap();
     assert_eq!(
-        problem(Gguf::open(&paths[0])),
+        problem(ModelFiles::open(&paths[0])),
         Problem::Split {
             key: "split.tensors.count",
             expected: 4,
@@ -550,7 +567,7 @@ fn shards_that_disagree_are_refused() {
 fn parts_of_tensors_lie_in_their_files_where_they_are_mapped() {
     let dir = tempfile::tempdir().unwrap();
     let paths = three_shards(dir.path());
-    let model = Gguf::open(&paths[0]).unwrap();
+    let model = ModelFiles::open(&paths[0]).unwrap();
     assert_eq!(model.paths().collect::<Vec<_>>(), paths);
     let files: Vec<Vec<u8>> = paths
         .iter()
@@ -572,7 +589,7 @@ fn parts_of_tensors_lie_in_their_files_where_they_are_mapped() {
 #[test]
 fn bytes_outside_the_models_files_lie_nowhere() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Gguf::open(&three_shards(dir.path())[0]).unwrap();
+    let model = ModelFiles::open(&three_shards(dir.path())[0]).unwrap();
     assert_eq!(model.locate(&[1; 4]), None);
 }
 
@@ -585,7 +602,7 @@ fn add_brings_in_the_tensors_of_another_file() {
         "table-00004-of-00005.gguf",
         &shard(3, 5, 9, &[], &[f32_tensor("table", &[7.0])]),
     );
-    let mut model = Gguf::open(&paths[0]).unwrap();
+    let mut model = ModelFiles::open(&paths[0]).unwrap();
     model.add(&table).unwrap();
     assert_eq!(model.tensors().count(), 4);
     assert!(
@@ -606,7 +623,7 @@ fn add_brings_in_the_tensors_of_another_file() {
         &gguf(&[], &[f32_tensor("a", &[0.0])]),
     );
     match model.add(&again) {
-        Err(GgufError::Duplicate {
+        Err(FileError::Duplicate {
             name,
             first,
             second,

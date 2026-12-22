@@ -21,8 +21,8 @@ use crate::experts::placement::{Cut, place_routers, plan_weights};
 #[cfg(test)]
 use crate::experts::places;
 use crate::experts::places::{Held, Places};
-use crate::gguf::{Gguf, Metadata};
 use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
+use crate::model_files::{Metadata, ModelFiles};
 use crate::ops::{dot, rms_norm};
 use crate::pass::family::{Family, Runs};
 use crate::payoff;
@@ -435,21 +435,21 @@ fn rope(read: &Settings, kind: Kind, backbone: &Config) -> Result<config::Rope, 
     })
 }
 
-/// The vocabulary of the backbone in `gguf`: its head's rows.
+/// The vocabulary of the backbone in `files`: its head's rows.
 ///
 /// # Panics
 ///
 /// When the rows do not fit in `usize`.
 #[must_use]
-pub fn vocabulary(gguf: &Gguf) -> usize {
-    let rows = gguf
+pub fn vocabulary(files: &ModelFiles) -> usize {
+    let rows = files
         .tensor("output.weight")
         .map_or(0, |head| head.shape.dims()[1]);
     usize::try_from(rows).expect("vocabularies fit in usize")
 }
 
 impl<'a> Drafter<'a> {
-    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens, alone
+    /// The drafter in `files` for the backbone `config`, whose vocabulary holds `vocab` tokens, alone
     /// on `card`, or in memory without one.
     ///
     /// # Errors
@@ -457,20 +457,20 @@ impl<'a> Drafter<'a> {
     /// As [`Drafter::load_among`].
     #[cfg(test)]
     pub fn load(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         backbone: &Config,
         vocab: usize,
         card: Option<&'a Gpu>,
     ) -> Result<Self, DraftError> {
         let places = Places::new(card, places::Settings::default())?;
-        let drafter = Self::load_among(gguf, backbone, vocab, card, Arc::clone(&places))?;
-        let mut plan = Plan::new(gguf);
-        let placing = places.place(gguf, &mut plan, None)?;
+        let drafter = Self::load_among(files, backbone, vocab, card, Arc::clone(&places))?;
+        let mut plan = Plan::new(files);
+        let placing = places.place(files, &mut plan, None)?;
         places.settle(placing, &mut plan.read()?)?;
         Ok(drafter)
     }
 
-    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens: its
+    /// The drafter in `files` for the backbone `config`, whose vocabulary holds `vocab` tokens: its
     /// dense weights on `card`, or else on the first GPU of `places`, or in memory without one. Its
     /// experts join `places`, and the drafter drafts once they are placed.
     ///
@@ -479,23 +479,23 @@ impl<'a> Drafter<'a> {
     /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read or
     /// placed.
     pub fn load_among(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         backbone: &Config,
         vocab: usize,
         card: Option<&'a Gpu>,
         places: Arc<Places<'a>>,
     ) -> Result<Self, DraftError> {
         let card = card.or_else(|| places.first());
-        let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
-        mixes_for_sublayers(gguf)?;
-        let loader = Loader::new(gguf, settings.stages.clone());
+        let settings = DraftSettings::from_metadata(files.metadata(), backbone)?;
+        mixes_for_sublayers(files)?;
+        let loader = Loader::new(files, settings.stages.clone());
         let mut stages = (0..settings.stages.layers.len())
             .map(|stage| Block::load(&loader, stage, None))
             .collect::<Result<Vec<_>, LoadError>>()?;
         let row = backbone.layers.len();
         for stage in &mut stages {
             let runs = settings.runs(stage.layer);
-            places.join(gguf, row + stage.layer, &mut stage.moe, runs);
+            places.join(files, row + stage.layer, &mut stage.moe, runs);
         }
         let mut around = match settings.kind {
             Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),
@@ -503,12 +503,12 @@ impl<'a> Drafter<'a> {
         };
         if let Some(card) = card {
             let routers = stages.iter_mut().map(|stage| stage.moe.router_mut());
-            place_routers(gguf, card, routers, Cut::Rows)?;
+            place_routers(files, card, routers, Cut::Rows)?;
             for stage in &mut stages {
                 stage.mixers_on(card)?;
             }
         }
-        let mut plan = Plan::new(gguf);
+        let mut plan = Plan::new(files);
         let (dense, rows) = around.weights_mut();
         let dense = (dense.into_iter()).chain(stages.iter_mut().flat_map(Block::weights_mut));
         let dense = plan_weights(&mut plan, card, dense, Cut::Rows)?;

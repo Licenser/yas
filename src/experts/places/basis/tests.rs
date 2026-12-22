@@ -5,8 +5,8 @@ use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::places::tests::{DIM, laid_by, layer, lend, loaded, one_card, span};
 use crate::experts::places::{Places, State};
 use crate::experts::{ExpertId, Moe, Owner, Picks};
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
+use crate::model_files::{ModelFiles, NumberFormat};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::json;
@@ -25,9 +25,11 @@ pub(in crate::experts::places) const LAYERS: usize = 8;
 /// Layers on `gpu`, every other of larger experts: of each a few in every place and one on the card and in
 /// memory.
 fn laid(gpu: &'static Gpu) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
-    let kinds = [GgmlType::IQ1_M, GgmlType::IQ4_NL].into_iter().cycle();
+    let kinds = [NumberFormat::IQ1_M, NumberFormat::IQ4_NL]
+        .into_iter()
+        .cycle();
     let file = |(seed, kind)| drawn_alike(EXPERTS, seed, DIM, kind);
-    let files: Vec<&Gguf> = (1100..).zip(kinds.take(LAYERS)).map(file).collect();
+    let files: Vec<&ModelFiles> = (1100..).zip(kinds.take(LAYERS)).map(file).collect();
     laid_by(&files, Some(gpu), |(_, ExpertId(id))| match id {
         0 | 1 => on(0),
         2 => both(0),

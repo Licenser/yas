@@ -1,6 +1,6 @@
 use super::{Answer, Form, Marks, Stage};
 use crate::chat::ChatTemplate;
-use crate::gguf::Value;
+use crate::model_files::Value;
 use crate::openai::{Message, Thinking};
 use crate::prompt::{answers, asks};
 use crate::tokenizer::Tokenizer;

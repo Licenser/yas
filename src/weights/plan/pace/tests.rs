@@ -1,5 +1,5 @@
 use super::{Pace, Took, typical};
-use crate::gguf::Location;
+use crate::model_files::Location;
 use crate::progress::ReadSpeed;
 use crate::timings::count;
 use crate::weights::plan::cursor::{Chunk, Cursor, Piece, Sizes};

@@ -18,12 +18,12 @@ use crate::experts;
 use crate::experts::limits::LENT_AHEAD;
 use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places};
-use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, View};
 use crate::index::IndexKernels;
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
 use crate::matrix::Matrix;
+use crate::model_files::ModelFiles;
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::Lengths;
 use crate::pass::reach::{self, Keeps, Reach};
@@ -151,7 +151,7 @@ pub(crate) fn room(config: &Config) -> Bytes {
 }
 
 impl<'a> Model<'a> {
-    /// The model `config` describes in `gguf`, changed by `loras`: its weights read onto the first GPU
+    /// The model `config` describes in `files`, changed by `loras`: its weights read onto the first GPU
     /// of `places`, those of its next-token layer too where `drafts` and the model has one, and its
     /// experts among `places`, which it places with those of every network that joined them before.
     ///
@@ -160,7 +160,7 @@ impl<'a> Model<'a> {
     /// [`LoadError`] when the model's settings or tensors are not what this engine runs, it cannot take
     /// on the LoRAs, or no GPU can hold it.
     pub fn load_among(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         loras: Option<&'a Loras>,
         config: Config,
         drafts: bool,
@@ -168,7 +168,7 @@ impl<'a> Model<'a> {
     ) -> Result<Self, LoadError> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
         let delta = Delta::new(gpu, config.delta, config.delta_rules)?;
-        let tensors = &Tensors::new(gguf).with_loras(loras);
+        let tensors = &Tensors::new(files).with_loras(loras);
         let reader = Reader {
             tensors,
             config: &config,
@@ -199,7 +199,7 @@ impl<'a> Model<'a> {
             config,
         };
         tensors.check_loras()?;
-        model.place(gguf)?;
+        model.place(files)?;
         model.room = gpu.available()?;
         Ok(model)
     }
@@ -230,17 +230,17 @@ impl<'a> Model<'a> {
 
     /// Reads every matrix to its place in one pass over the files: the experts' where the places put
     /// them beside room for a context, the others onto the GPU.
-    fn place(&mut self, gguf: &'a Gguf) -> Result<(), LoadError> {
+    fn place(&mut self, files: &'a ModelFiles) -> Result<(), LoadError> {
         let (gpu, places) = (self.gpu, Arc::clone(&self.places));
         // The next-token layer's row follows the trunk's.
         let rows = 0..self.trunk.blocks.len() + usize::from(self.next.is_some());
         let runs: Vec<Runs> = rows.map(|row| self.runs(row)).collect();
         let next = self.next.iter_mut().map(|next| &mut next.layer);
         for (row, block) in self.trunk.blocks.iter_mut().chain(next).enumerate() {
-            places.join(gguf, row, &mut block.moe.routed, runs[row]);
+            places.join(files, row, &mut block.moe.routed, runs[row]);
         }
         let (config, drafts) = (self.config.clone(), self.next.is_some());
-        let mut plan = Plan::new(gguf);
+        let mut plan = Plan::new(files);
         // The weights every token needs take their memory before the experts measure theirs.
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let lengths = memory::lengths(&config, drafts);
@@ -252,7 +252,7 @@ impl<'a> Model<'a> {
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
         };
-        let placing = places.place(gguf, &mut plan, Some(blocks))?;
+        let placing = places.place(files, &mut plan, Some(blocks))?;
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;

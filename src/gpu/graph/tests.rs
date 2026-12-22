@@ -1,9 +1,9 @@
-use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
     int8_row_bytes, opened, own_of_each_cuda_architecture,
 };
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use cudarc::driver::sys;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -271,7 +271,7 @@ fn another_gpus_work_leaves_a_capture_whole() {
                     let memory = CopyMemory::new(&other, 256).expect("memory");
                     let [slot]: [Slot; 1] = memory.slots([Bytes(256)]).try_into().unwrap();
                     let values = [0; 256];
-                    let matrix = Matrix::new(GgmlType::F32, &[16, 4], &values).unwrap();
+                    let matrix = Matrix::new(NumberFormat::F32, &[16, 4], &values).unwrap();
                     // SAFETY: `values` outlives the copy, done below.
                     unsafe { slot.fill(&other, &[matrix]) }.expect("copied");
                     other.synchronize().expect("done");

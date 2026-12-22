@@ -1,7 +1,7 @@
-use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, cuda_in_turn};
 use crate::host;
 use crate::matrix::{Matrix, Space};
+use crate::model_files::ModelFiles;
 use crate::progress::LoadProgress;
 use crate::shared::{Shared, share};
 use crate::weights::Weights;
@@ -27,7 +27,9 @@ const SHARED: [&str; 4] = [
 /// if `writes`, and gives how many bytes came from disk.
 fn read_shared(path: &Path, memory: &File, gpu: Option<&'static Gpu>, writes: bool) -> Bytes {
     let progress = Arc::new(LoadProgress::default());
-    let mut gguf = Gguf::open(path).unwrap().telling(Arc::clone(&progress));
+    let mut gguf = ModelFiles::open(path)
+        .unwrap()
+        .telling(Arc::clone(&progress));
     gguf.lie_in(&Shared::open(&crate::shared::tests::path(memory)).unwrap())
         .unwrap();
     let matrices = SHARED.map(|name| {
@@ -81,7 +83,7 @@ fn runs_share_weights() {
         let path = dir.path().join("model.gguf");
         fs::copy(&tiny, &path).unwrap();
         let sizes = {
-            let gguf = Gguf::open(&path).unwrap();
+            let gguf = ModelFiles::open(&path).unwrap();
             SHARED.map(|name| gguf.tensor(name).unwrap().bytes.len())
         };
         let joined = Bytes(sizes[..3].iter().sum());
@@ -94,7 +96,7 @@ fn runs_share_weights() {
         assert_eq!(read_shared(&path, &memory, gpu, false), joined);
         assert_eq!(read_shared(&path, &memory, gpu, false), Bytes(0));
         let (at, mut bytes) = {
-            let gguf = Gguf::open(&path).unwrap();
+            let gguf = ModelFiles::open(&path).unwrap();
             let tensor = gguf.tensor(SHARED[0]).unwrap();
             let at = gguf.locate(tensor.bytes).unwrap().at;
             (usize::try_from(at).unwrap(), fs::read(&path).unwrap())
@@ -119,7 +121,9 @@ fn only_loads_from_disk_tell_its_speed() {
         let memory = share().unwrap();
         let tells = [false, true, false].map(|writes| {
             let progress = Arc::new(LoadProgress::default());
-            let mut gguf = Gguf::open(&path).unwrap().telling(Arc::clone(&progress));
+            let mut gguf = ModelFiles::open(&path)
+                .unwrap()
+                .telling(Arc::clone(&progress));
             gguf.lie_in(&Shared::open(&crate::shared::tests::path(&memory)).unwrap())
                 .unwrap();
             let mut plan = Plan::new(&gguf);

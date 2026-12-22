@@ -47,12 +47,12 @@ use crate::experts::{
     Copies, Early, Expert, ExpertBonus, ExpertId, Finished, FirstTokens, Moe, Owner, Picked,
     PickedIn, Picks, PlaceId, Spread,
 };
-use crate::gguf::Gguf;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Ordinal, Slice, Slot, Tokens,
 };
 use crate::host;
 use crate::matrix::Space;
+use crate::model_files::ModelFiles;
 use crate::pass::family::Runs;
 use crate::probes::{self, Refusal};
 #[cfg(feature = "glados-program")]
@@ -150,7 +150,7 @@ pub struct Places<'a> {
 #[derive(Debug)]
 struct Layer<'a> {
     routed: Arc<Routed<'a>>,
-    gguf: &'a Gguf,
+    files: &'a ModelFiles,
     /// How many of its experts each token picks.
     used: usize,
     /// Whether memory holds each expert.
@@ -500,13 +500,13 @@ impl<'a> Places<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes in `moe`, whose experts are still in `gguf`, as the layer of row `row` of a profile, which runs as its
+    /// Takes in `moe`, whose experts are still in `files`, as the layer of row `row` of a profile, which runs as its
     /// family tells by `runs`.
     ///
     /// # Panics
     ///
     /// When a token goes to more experts than fit in `u32`.
-    pub fn join(&self, gguf: &'a Gguf, row: usize, moe: &mut Moe<'a>, runs: Runs) {
+    pub fn join(&self, files: &'a ModelFiles, row: usize, moe: &mut Moe<'a>, runs: Runs) {
         moe.row = row;
         moe.bonus = self.bonus;
         let experts = moe.routed.count();
@@ -540,7 +540,7 @@ impl<'a> Places<'a> {
         }
         state.layers[row] = Some(Layer {
             routed: Arc::clone(&moe.routed),
-            gguf,
+            files,
             used: moe.router.used(),
             backed: vec![Backed::No; experts],
             runs,
@@ -588,7 +588,7 @@ impl<'a> Places<'a> {
         Ok(longest_pass(passes, Bytes(experts), cards, memory))
     }
 
-    /// Places every expert that joined, the hottest in the first place: plans those of `gguf` in
+    /// Places every expert that joined, the hottest in the first place: plans those of `files` in
     /// `plan`, beside what it plans already, and takes the GPU memory of all of them. `blocks` is
     /// what the network whose layers run on a GPU takes of it; the memory that its longest pass
     /// exchanges values in is locked first, so that the experts' comes out of what is left.
@@ -602,7 +602,7 @@ impl<'a> Places<'a> {
     /// When `blocks` run on a GPU that is none of the places.
     pub fn place(
         &self,
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         plan: &mut Plan<'a>,
         blocks: Option<Blocks<'a>>,
     ) -> Result<Placing<'a>, GpuError> {
@@ -677,7 +677,7 @@ impl<'a> Places<'a> {
                 at_once: AT_ONCE,
             });
         }
-        let placing = state.plan(&order, &seated, gguf, plan)?;
+        let placing = state.plan(&order, &seated, files, plan)?;
         if let Some(most) = self.most {
             let before = placing.before.iter().map(|(plan, _)| plan.in_memory().0);
             let over = (before.sum::<usize>() + plan.in_memory().0).saturating_sub(most.0);
@@ -1053,7 +1053,7 @@ impl<'a> State<'a> {
 
     /// The files of every layer's experts.
     fn files(&self) -> Result<Disk<'a>, ReadError> {
-        Disk::open(self.layers.iter().flatten().map(|layer| layer.gguf))
+        Disk::open(self.layers.iter().flatten().map(|layer| layer.files))
     }
 
     /// What `of` gives for each layer, nothing for rows without one.
@@ -1191,7 +1191,7 @@ impl<'a> State<'a> {
                 );
             }
         }
-        let files = self.layers.iter().flatten().map(|layer| layer.gguf);
+        let files = self.layers.iter().flatten().map(|layer| layer.files);
         for file in files {
             self.reads.loaded(file.progress().reads());
         }
@@ -1221,12 +1221,12 @@ impl<'a> State<'a> {
     }
 
     /// Takes the GPU memory of the experts of `order`, each in its place of `seats`, and plans their
-    /// reading: those of `gguf` in `plan`, those of other files in plans of their own.
+    /// reading: those of `files` in `plan`, those of other files in plans of their own.
     fn plan(
         &self,
         order: &[Owner],
         seats: &[Seat],
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         plan: &mut Plan<'a>,
     ) -> Result<Placing<'a>, GpuError> {
         let mut slots = Vec::new();
@@ -1244,21 +1244,21 @@ impl<'a> State<'a> {
             seated: Vec::new(),
             before: Vec::new(),
         };
-        let mut files: Vec<&Gguf> = Vec::new();
+        let mut others: Vec<&ModelFiles> = Vec::new();
         for (&(row, id), seat) in order.iter().zip(seats) {
             let layer = self.layer(row);
-            let (plan, seated) = if ptr::eq(layer.gguf, gguf) {
+            let (plan, seated) = if ptr::eq(layer.files, files) {
                 (&mut *plan, &mut placing.seated)
             } else {
-                let known = files.iter().position(|file| ptr::eq(*file, layer.gguf));
+                let known = others.iter().position(|other| ptr::eq(*other, layer.files));
                 let file = known.unwrap_or_else(|| {
-                    files.push(layer.gguf);
-                    let mut plan = Plan::new(layer.gguf);
+                    others.push(layer.files);
+                    let mut plan = Plan::new(layer.files);
                     if let Some(card) = self.cards.first() {
                         plan.lock_for(card.gpu);
                     }
                     placing.before.push((plan, Vec::new()));
-                    files.len() - 1
+                    others.len() - 1
                 });
                 let (plan, seated) = &mut placing.before[file];
                 (plan, seated)

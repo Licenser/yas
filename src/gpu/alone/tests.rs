@@ -1,8 +1,8 @@
 use super::{Alone, SPREAD};
-use crate::gguf::GgmlType;
 use crate::gpu::fixture::some_of;
 use crate::gpu::{Gpu, GpuMatrix, architecture, each_architecture, gpu_of, opened, spreads_all};
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use proptest::collection::btree_set;
 use proptest::prelude::*;
@@ -17,7 +17,7 @@ use std::time::Duration;
 static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
 
 /// The types of the matrices the property that times draws.
-const KINDS: [GgmlType; 3] = [GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::IQ2_XS];
+const KINDS: [NumberFormat; 3] = [NumberFormat::Q4_K, NumberFormat::Q8_0, NumberFormat::IQ2_XS];
 
 /// More ways than a few counts of tokens have to be timed.
 const MANY: usize = 200;
@@ -25,7 +25,7 @@ const MANY: usize = 200;
 /// `count` matrices of `kind`, each of `rows` rows of `cols` columns, on `gpu`.
 fn matrices(
     gpu: &Gpu,
-    kind: GgmlType,
+    kind: NumberFormat,
     (count, rows, cols): (usize, usize, usize),
     rng: &mut StdRng,
 ) -> Vec<GpuMatrix> {
@@ -99,7 +99,7 @@ proptest! {
         let micros = |way: usize, tokens: usize| ways[way].0 + ways[way].1 * tokens as u64;
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(0);
-        let on = matrices(gpu, GgmlType::Q8_0, (1, 8, 256), &mut rng);
+        let on = matrices(gpu, NumberFormat::Q8_0, (1, 8, 256), &mut rng);
         let mut alone = Alone::default();
         for &tokens in &counts {
             prop_assert_eq!(alone.spreads(&on[0], tokens), None);
@@ -139,7 +139,7 @@ fn freed_matrices_are_forgotten() {
     let gpu = &each_architecture()[0];
     let on = matrices(
         gpu,
-        GgmlType::Q8_0,
+        NumberFormat::Q8_0,
         (1, 8, 256),
         &mut StdRng::seed_from_u64(0),
     );

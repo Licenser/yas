@@ -21,7 +21,7 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
 /// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
 /// exponents of their own, of scales from 2^-8 to 2^7.
 fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
-    let size = kind.ggml().layout().unwrap().bytes;
+    let size = kind.format().layout().bytes;
     for block in bytes.chunks_exact_mut(size) {
         if kind == WeightType::MXFP4 {
             block[0] = 120 + block[0] % 16;
@@ -53,7 +53,7 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
 /// A kind with an integer product, a row of it with a scale within ±1, and tokens as long.
 fn case(tokens: Range<usize>) -> impl Strategy<Value = (WeightType, Vec<u8>, Vec<Q8Token>)> {
     (prop::sample::select(&KINDS[..]), 1_usize..4).prop_flat_map(move |(kind, blocks)| {
-        let layout = kind.ggml().layout().unwrap();
+        let layout = kind.format().layout();
         let size = blocks * BLOCK / layout.block * layout.bytes;
         (
             Just(kind),
@@ -101,7 +101,7 @@ proptest! {
         let mut got = vec![f32::NAN; tokens.len()];
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut weights = vec![0.0; tokens[0].values.len()];
-        dequantize(kind.ggml(), &row, &mut weights).unwrap();
+        dequantize(kind.format(), &row, &mut weights).unwrap();
         for (t, (token, got)) in tokens.iter().zip(got).enumerate() {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();

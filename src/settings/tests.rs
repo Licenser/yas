@@ -1,5 +1,5 @@
 use super::{ConfigError, Settings};
-use crate::gguf::{Metadata, Value};
+use crate::model_files::{Metadata, Value};
 use crate::rows::{Biased, Score};
 
 /// The metadata of a model whose architecture is `kind`, with `settings`.

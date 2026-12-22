@@ -1,7 +1,7 @@
 use super::fixture::{Pair, settings, source};
 use super::{Loras, Source};
-use crate::gguf::fixture::{Spec, spec};
-use crate::gguf::{GgmlType, Value};
+use crate::model_files::fixture::{Spec, spec};
+use crate::model_files::{NumberFormat, Value};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -15,7 +15,7 @@ fn integers(count: usize) -> impl Strategy<Value = Vec<f32>> {
 /// halves, one for each matrix or one for all, its alpha, its scale and the type it is stored in.
 fn file(
     [cols, rows, count]: [usize; 3],
-) -> impl Strategy<Value = (Pair, Option<f32>, f32, GgmlType)> {
+) -> impl Strategy<Value = (Pair, Option<f32>, f32, NumberFormat)> {
     (1_u8..4, any::<bool>()).prop_flat_map(move |(width, each)| {
         let rank = usize::from(width);
         let (down, up) = if each {
@@ -31,7 +31,7 @@ fn file(
         });
         let alphas = [0.5, 1.0, 2.0].map(|alpha| Some(alpha * f32::from(width)));
         let alpha = select([&alphas[..], &[None, Some(0.0)]].concat());
-        let kinds = vec![GgmlType::F32, GgmlType::F16, GgmlType::BF16];
+        let kinds = vec![NumberFormat::F32, NumberFormat::F16, NumberFormat::BF16];
         (
             pair,
             alpha,
@@ -109,8 +109,8 @@ type Refused<'t> = (Vec<(String, Value)>, Vec<Spec>, &'t str);
 #[test]
 fn a_file_that_is_no_whole_lora_for_the_model_is_refused_by_its_fault() {
     let text = |value: &str| Value::String(value.to_owned());
-    let halves = pair().specs(GgmlType::F32);
-    let norm = spec("n.weight", GgmlType::F32, &[3], vec![0; 12]);
+    let halves = pair().specs(NumberFormat::F32);
+    let norm = spec("n.weight", NumberFormat::F32, &[3], vec![0; 12]);
     let plain = || settings("tiny", None);
     let cases: [Refused; 7] = [
         (
@@ -161,7 +161,11 @@ fn a_file_that_is_no_whole_lora_for_the_model_is_refused_by_its_fault() {
 
 #[test]
 fn a_change_of_another_shape_is_refused_with_both_shapes() {
-    let source = source(&settings("tiny", None), &pair().specs(GgmlType::F32), 1.0);
+    let source = source(
+        &settings("tiny", None),
+        &pair().specs(NumberFormat::F32),
+        1.0,
+    );
     let loras = Loras::open(&[source], "tiny").unwrap();
     for matrix in [[3, 3, 1], [2, 2, 1], [3, 2, 2]] {
         let error = loras.changes("m.weight", matrix).unwrap_err().to_string();
@@ -176,7 +180,11 @@ fn a_change_of_another_shape_is_refused_with_both_shapes() {
 #[test]
 fn changes_the_model_does_not_take_on_are_named() {
     let loras = || {
-        let source = source(&settings("tiny", None), &pair().specs(GgmlType::F32), 1.0);
+        let source = source(
+            &settings("tiny", None),
+            &pair().specs(NumberFormat::F32),
+            1.0,
+        );
         Loras::open(&[source], "tiny").unwrap()
     };
     let error = |loras: &Loras, has: bool| loras.check(|_| has).unwrap_err().to_string();

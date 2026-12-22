@@ -1,6 +1,6 @@
 use super::{PromptError, Prompter, PrompterError};
 use crate::chat::ChatTemplate;
-use crate::gguf::Value;
+use crate::model_files::Value;
 use crate::openai::{Content, Message, Thinking};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{VOCABULARY, metadata, strings, tokenizer};

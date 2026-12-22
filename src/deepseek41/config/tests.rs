@@ -1,8 +1,8 @@
 use super::{Attention, Candidates, Config, ConfigError, Indexer};
 use crate::backend::{AttendWide, IndexWide};
 use crate::deepseek41::kernels::Kernels;
-use crate::gguf::{Metadata, Value};
 use crate::gpu::{GpuError, in_turn};
+use crate::model_files::{Metadata, Value};
 use crate::tokens::TokenId;
 
 fn ints(values: &[u32]) -> Value {

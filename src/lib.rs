@@ -17,7 +17,6 @@ pub mod experts;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod generate;
-pub mod gguf;
 pub mod gpu;
 pub mod gui;
 mod host;
@@ -29,6 +28,7 @@ pub mod lora;
 pub mod markdown;
 pub mod matrix;
 pub mod model;
+pub mod model_files;
 pub mod nemochonk;
 pub mod ngram;
 pub mod openai;

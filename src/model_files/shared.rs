@@ -1,10 +1,10 @@
 //! Files whose tensors lie in memory shared with later runs.
 
-use super::Gguf;
+use super::ModelFiles;
 use crate::shared::{Share, Shared, SharedError};
 use std::sync::Arc;
 
-impl Gguf {
+impl ModelFiles {
     /// Has the tensors that loads read lie in `memory`, for the files as they are by now.
     ///
     /// # Errors

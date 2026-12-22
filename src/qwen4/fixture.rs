@@ -3,10 +3,10 @@
 
 use crate::attention::kept::Precision;
 use crate::experts::places::{Places, Settings};
-use crate::gguf::fixture::{Drawing, model, parts, spec};
-use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, Own};
 use crate::matrix::Matrix;
+use crate::model_files::fixture::{Drawing, model, parts, spec};
+use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
 use crate::qwen4::model::Model;
 
@@ -14,25 +14,25 @@ use crate::qwen4::model::Model;
 #[derive(Clone, Copy, Debug)]
 pub struct Kinds {
     /// The projections of the mixers, the shared expert and the per-layer embedding.
-    pub dense: GgmlType,
+    pub dense: NumberFormat,
     /// The hyper-connections' projections, narrower than a K type's block.
-    pub hyper: GgmlType,
+    pub hyper: NumberFormat,
     /// The routed experts' gates and ups, then their downs, the other way round in every other layer.
-    pub experts: [GgmlType; 2],
+    pub experts: [NumberFormat; 2],
 }
 
 /// Types a GPU multiplies in int8, as a served model has them.
 pub const LEVELS: Kinds = Kinds {
-    dense: GgmlType::Q6_K,
-    hyper: GgmlType::Q8_0,
-    experts: [GgmlType::Q5_K, GgmlType::Q4_K],
+    dense: NumberFormat::Q6_K,
+    hyper: NumberFormat::Q8_0,
+    experts: [NumberFormat::Q5_K, NumberFormat::Q4_K],
 };
 
 /// Types whose products are sums of floats everywhere, the CPU included.
 pub const FLOATS: Kinds = Kinds {
-    dense: GgmlType::BF16,
-    hyper: GgmlType::F32,
-    experts: [GgmlType::BF16; 2],
+    dense: NumberFormat::BF16,
+    hyper: NumberFormat::F32,
+    experts: [NumberFormat::BF16; 2],
 };
 
 /// The vocabulary of most tests, and one longer than the ids a draft's head starts from.
@@ -117,7 +117,7 @@ fn metadata() -> Vec<(String, Value)> {
 }
 
 /// The made model of `vocab` tokens with matrices of `kinds`, the same every time.
-pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
+pub fn tiny(kinds: Kinds, vocab: usize) -> ModelFiles {
     let metadata = metadata();
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     // A draw whose attention picks the same blocks of rows however its sums round.
@@ -154,7 +154,7 @@ pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
 
 /// `gguf` with the projections that read the same input in a tensor each, as some files store them:
 /// in the type they share, or the second of each pair `decoded` to f32.
-pub fn apart(gguf: &Gguf, decoded: bool) -> Gguf {
+pub fn apart(gguf: &ModelFiles, decoded: bool) -> ModelFiles {
     let config = Config::from_metadata(gguf.metadata()).unwrap();
     let (rank, delta) = (config.hyper.rank, config.delta);
     let pairs = [
@@ -201,7 +201,7 @@ pub fn apart(gguf: &Gguf, decoded: bool) -> Gguf {
                 matrix.row(row, out);
             }
             let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            spec(&after_name, GgmlType::F32, &shape, bytes)
+            spec(&after_name, NumberFormat::F32, &shape, bytes)
         } else {
             spec(&after_name, tensor.kind, &shape, after.to_vec())
         });
@@ -255,7 +255,7 @@ fn layer(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize, mixer: Mix
     }
     draw.matrix(
         &name("ffn_gate_inp.weight"),
-        GgmlType::F32,
+        NumberFormat::F32,
         [dim, m.experts],
     );
     draw.floats(&name("ffn_gate_inp_shexp.weight"), &[dim], -0.1..0.1);
@@ -313,7 +313,7 @@ fn attention(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
 /// The model in `gguf`, with its next-token layer where it `drafts`, among `gpus`, each with room for
 /// `experts` of its routed experts beside the page tables of the others, `ram` of them in memory too.
 pub fn among<'a>(
-    gguf: &'a Gguf,
+    gguf: &'a ModelFiles,
     gpus: &'a [Own],
     drafts: bool,
     experts: usize,
@@ -333,7 +333,7 @@ pub fn among<'a>(
 }
 
 /// The model of `gguf` on `gpu`, which keeps its keys and values in `kept`.
-pub fn keeping<'a>(gguf: &'a Gguf, gpu: &'a Gpu, kept: Precision) -> Model<'a> {
+pub fn keeping<'a>(gguf: &'a ModelFiles, gpu: &'a Gpu, kept: Precision) -> Model<'a> {
     let mut config = Config::from_metadata(gguf.metadata()).unwrap();
     config.attention.kept = kept;
     let places = Places::new([gpu], Settings::default()).unwrap();

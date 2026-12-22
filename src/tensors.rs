@@ -4,10 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::{GgmlType, Gguf, Shape, TensorRef};
 use crate::gpu::Bytes;
 use crate::lora::{Change, LoraError, Loras};
 use crate::matrix::{Matrix, MatrixError, Table};
+use crate::model_files::{ModelFiles, NumberFormat, Shape, TensorRef};
 use crate::weights::Weights;
 use std::ops::Range;
 
@@ -29,7 +29,7 @@ pub enum TensorError {
         source: MatrixError,
     },
     #[error("tensor {name} holds {found} values, where integers belong")]
-    Integers { name: String, found: GgmlType },
+    Integers { name: String, found: NumberFormat },
     #[error("tensor {name} holds {value} at {index}, where {expected}")]
     Value {
         name: String,
@@ -54,18 +54,18 @@ pub(crate) type Lookup<'a> = dyn Fn(&str) -> Option<TensorRef<'a>> + 'a;
 pub struct Tensors<'a> {
     lookup: Box<Lookup<'a>>,
     /// The files that are told which of their bytes are copied.
-    files: Option<&'a Gguf>,
+    files: Option<&'a ModelFiles>,
     /// The LoRAs the matrices take on.
     loras: Option<&'a Loras>,
 }
 
 impl<'a> Tensors<'a> {
-    /// The tensors in `gguf`.
+    /// The tensors in `files`.
     #[must_use]
-    pub fn new(gguf: &'a Gguf) -> Self {
+    pub fn new(files: &'a ModelFiles) -> Self {
         Self {
-            files: Some(gguf),
-            ..Self::found_by(Box::new(|name| gguf.tensor(name)))
+            files: Some(files),
+            ..Self::found_by(Box::new(|name| files.tensor(name)))
         }
     }
 
@@ -243,7 +243,7 @@ impl<'a> Tensors<'a> {
             let mut values = self.floats(first, &[cols, *above])?;
             values.extend(self.floats(second, &[cols, *below])?);
             let bytes = values.iter().flat_map(|value| value.to_le_bytes());
-            (GgmlType::F32, bytes.collect())
+            (NumberFormat::F32, bytes.collect())
         };
         let dims = [cols, above + below].map(width);
         let matrix = Matrix::new(kind, &dims, &bytes).map_err(undecodable(first))?;
@@ -310,14 +310,14 @@ impl<'a> Tensors<'a> {
     pub(crate) fn integers(&self, name: &str, expected: &[usize]) -> Result<Vec<i64>, TensorError> {
         let tensor = self.shaped(name, expected)?;
         match tensor.kind {
-            GgmlType::I32 => {
+            NumberFormat::I32 => {
                 let (values, _) = tensor.bytes.as_chunks::<4>();
                 Ok(values
                     .iter()
                     .map(|b| i64::from(i32::from_le_bytes(*b)))
                     .collect())
             }
-            GgmlType::I64 => {
+            NumberFormat::I64 => {
                 let (values, _) = tensor.bytes.as_chunks::<8>();
                 Ok(values.iter().map(|b| i64::from_le_bytes(*b)).collect())
             }

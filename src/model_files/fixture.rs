@@ -1,6 +1,6 @@
 //! Makes GGUF files for the tests, and the tensors of small models.
 
-use super::{GgmlType, Gguf, Value};
+use super::{ModelFiles, NumberFormat, Value};
 use crate::quant::fixture::drawn_to_size;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -13,7 +13,7 @@ use std::path::Path;
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub name: String,
-    pub kind: GgmlType,
+    pub kind: NumberFormat,
     pub dims: Vec<u64>,
     pub data: Vec<u8>,
     /// Offset to record in place of the aligned one the writer would choose.
@@ -21,7 +21,7 @@ pub struct Spec {
 }
 
 /// Tensor `name` of `kind` and `dims`, innermost first, over `data`.
-pub fn spec(name: &str, kind: GgmlType, dims: &[u64], data: Vec<u8>) -> Spec {
+pub fn spec(name: &str, kind: NumberFormat, dims: &[u64], data: Vec<u8>) -> Spec {
     Spec {
         name: name.into(),
         kind,
@@ -109,7 +109,10 @@ pub fn gguf(metadata: &[(String, Value)], tensors: &[Spec]) -> Vec<u8> {
         for dim in &tensor.dims {
             out.extend(dim.to_le_bytes());
         }
-        out.extend(tensor.kind.0.to_le_bytes());
+        let (id, _) = (super::gguf::IDS.iter())
+            .find(|(_, format)| *format == tensor.kind)
+            .unwrap();
+        out.extend(id.to_le_bytes());
         let offset = tensor.offset.map_or(next, |o| usize::try_from(o).unwrap());
         put_u64(&mut out, offset);
         offsets.push(offset);
@@ -127,16 +130,16 @@ pub fn gguf(metadata: &[(String, Value)], tensors: &[Spec]) -> Vec<u8> {
 }
 
 /// The model of `metadata` and `tensors`, read from a file that no directory lists.
-pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> Gguf {
+pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> ModelFiles {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&gguf(metadata, tensors)).unwrap();
     // The file stays open for the rest of the process, as a load opens it again by its path.
     let path = format!("/proc/self/fd/{}", file.into_raw_fd());
-    Gguf::open(Path::new(&path)).unwrap()
+    ModelFiles::open(Path::new(&path)).unwrap()
 }
 
 /// The settings and the tensors of `gguf`, to write into another file.
-pub fn parts(gguf: &Gguf) -> (Vec<(String, Value)>, Vec<Spec>) {
+pub fn parts(gguf: &ModelFiles) -> (Vec<(String, Value)>, Vec<Spec>) {
     let settings = (gguf.metadata().0.iter())
         .map(|(key, stated)| (key.clone(), stated.value.clone()))
         .collect();
@@ -169,14 +172,14 @@ impl Drawing {
     }
 
     /// Adds tensor `name`, `count` matrices of `kind` of `rows` rows of `cols` values.
-    pub fn stack(&mut self, name: &str, kind: GgmlType, [cols, rows, count]: [usize; 3]) {
+    pub fn stack(&mut self, name: &str, kind: NumberFormat, [cols, rows, count]: [usize; 3]) {
         let bytes = drawn_to_size(kind, rows * count, cols, &mut self.rng);
         let dims = [cols, rows, count].map(|n| n as u64);
         self.tensors.push(spec(name, kind, &dims, bytes));
     }
 
     /// Adds tensor `name`, a matrix of `kind` of `rows` rows of `cols` values.
-    pub fn matrix(&mut self, name: &str, kind: GgmlType, [cols, rows]: [usize; 2]) {
+    pub fn matrix(&mut self, name: &str, kind: NumberFormat, [cols, rows]: [usize; 2]) {
         let bytes = drawn_to_size(kind, rows, cols, &mut self.rng);
         let dims = [cols, rows].map(|n| n as u64);
         self.tensors.push(spec(name, kind, &dims, bytes));
@@ -189,6 +192,7 @@ impl Drawing {
             .flat_map(|_| self.rng.random_range(range.clone()).to_le_bytes())
             .collect();
         let dims: Vec<u64> = dims.iter().map(|&n| n as u64).collect();
-        self.tensors.push(spec(name, GgmlType::F32, &dims, bytes));
+        self.tensors
+            .push(spec(name, NumberFormat::F32, &dims, bytes));
     }
 }

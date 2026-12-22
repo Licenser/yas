@@ -1,7 +1,7 @@
 use super::{MAGIC, SPAN, Share, Shared, SharedError};
-use crate::gguf::Location;
 use crate::gpu::Bytes;
 use crate::host::page;
+use crate::model_files::Location;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::HashMap;

@@ -1,7 +1,7 @@
 use super::{Place, Readers, Stream};
-use crate::gguf::Location;
 use crate::gpu::Bytes;
 use crate::host;
+use crate::model_files::Location;
 use crate::progress::LoadProgress;
 use crate::weights::plan::ReadError;
 use crate::weights::plan::cursor::tests::{pieces, sizes};

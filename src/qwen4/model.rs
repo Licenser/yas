@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::attention::kept::KeyValues;
-use crate::attention::{AttentionKernels, Gates, HeadsIn, Mask, Picks, Prepare, Stored};
+use crate::attention::{AttentionKernels, Gates, HeadsIn, Mask, Picks, Prepare};
 use crate::delta::{
     Delta, DeltaRules, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
 };
@@ -18,13 +18,13 @@ use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
-use crate::gguf::Gguf;
 use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, Tokens, View};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, LookedUp, Lookup};
 use crate::lora::Loras;
 use crate::matrix::{Matrix, Table};
+use crate::model_files::ModelFiles;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::Lengths;
@@ -336,14 +336,14 @@ pub(crate) fn room(config: &Config) -> Bytes {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `gguf` alone on `gpus`, its experts placed by `profile`, as
+    /// The model in `files` alone on `gpus`, its experts placed by `profile`, as
     /// [`Model::load_among`].
     ///
     /// # Errors
     ///
     /// As [`Model::load_among`].
     pub fn load(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         gpus: &'a [Gpu],
         drafts: bool,
         profile: Option<&Profile>,
@@ -352,11 +352,11 @@ impl<'a> Model<'a> {
             profile,
             ..Settings::default()
         };
-        let config = Config::from_metadata(gguf.metadata())?;
-        Self::load_among(gguf, None, config, drafts, Places::new(gpus, settings)?)
+        let config = Config::from_metadata(files.metadata())?;
+        Self::load_among(files, None, config, drafts, Places::new(gpus, settings)?)
     }
 
-    /// The model `config` describes in `gguf`, changed by `loras`: its weights read onto the first GPU
+    /// The model `config` describes in `files`, changed by `loras`: its weights read onto the first GPU
     /// of `places`, those of its next-token layer too where `drafts` and the model has one, and its
     /// experts among `places`, which it places with those of every network that joined them before.
     ///
@@ -365,7 +365,7 @@ impl<'a> Model<'a> {
     /// [`LoadError`] when the model's settings or tensors are not what this engine runs, it cannot take
     /// on the LoRAs, or no GPU can hold it.
     pub fn load_among(
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         loras: Option<&'a Loras>,
         config: Config,
         drafts: bool,
@@ -380,7 +380,7 @@ impl<'a> Model<'a> {
             least_decay: f32::NEG_INFINITY,
         };
         let delta = Delta::new(gpu, config.delta, rules)?;
-        let tensors = Tensors::new(gguf).with_loras(loras);
+        let tensors = Tensors::new(files).with_loras(loras);
         let few = Arc::new(gpu.upload(&[1.0_f32; FEW])?);
         let layers = (config.layers.iter().enumerate())
             .map(|(l, &mixer)| Self::layer(&tensors, &config, l, mixer, gpu, &few))
@@ -413,7 +413,7 @@ impl<'a> Model<'a> {
             config,
         };
         tensors.check_loras()?;
-        model.place(gguf)?;
+        model.place(files)?;
         model.room = gpu.available()?;
         gpu::tell_general(model.general());
         if model.config.unused > 0 {
@@ -421,7 +421,7 @@ impl<'a> Model<'a> {
             tracing::info!("drafts come from the first next-token layer; {layers} more do nothing");
         }
         // Every token looks up rows all over the table, each a read from disk until it is in memory.
-        if host::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
+        if host::available().is_none_or(|free| files.read_ahead(TABLE, free).is_none()) {
             tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");
             lookup::start_readers();
             model.table_on_disk = true;
@@ -675,21 +675,21 @@ impl<'a> Model<'a> {
 
     /// Reads every matrix to its place in one pass over the files: the experts' where the places put
     /// them beside room for a context, the others onto the GPU.
-    fn place(&mut self, gguf: &'a Gguf) -> Result<(), LoadError> {
+    fn place(&mut self, files: &'a ModelFiles) -> Result<(), LoadError> {
         let (gpu, places) = (self.gpu, Arc::clone(&self.places));
         let runs: Vec<Runs> = (0..=self.layers.len()).map(|row| self.runs(row)).collect();
         let next = self.next.as_mut().map(|next| &mut next.layer);
         for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
-            places.join(gguf, row, &mut layer.moe.routed, runs[row]);
+            places.join(files, row, &mut layer.moe.routed, runs[row]);
         }
         let (config, drafts) = (self.config.clone(), self.next.is_some());
         let looked_up = self.ple.key.cols();
-        let mut plan = Plan::new(gguf);
+        let mut plan = Plan::new(files);
         // The weights every token needs take their memory before the experts measure theirs.
         let next = self.next.iter_mut().map(|next| &mut next.layer);
         let routers =
             (self.layers.iter_mut().chain(next)).map(|layer| layer.moe.routed.router_mut());
-        place_routers(gguf, gpu, routers, Cut::Columns)?;
+        place_routers(files, gpu, routers, Cut::Columns)?;
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafts, pass).room();
         let pass = places.longest_pass(gpu, memory::passes(&config), room, plan.in_memory())?;
@@ -702,7 +702,7 @@ impl<'a> Model<'a> {
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
         };
-        let placing = places.place(gguf, &mut plan, Some(blocks))?;
+        let placing = places.place(files, &mut plan, Some(blocks))?;
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;

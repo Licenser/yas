@@ -5,8 +5,8 @@ mod tests;
 
 use crate::attention::{GROUP_DIM, Heads};
 use crate::delta::{DeltaRules, DeltaSizes, OutputGate};
-use crate::gguf::Metadata;
 use crate::gpu::Bytes;
+use crate::model_files::Metadata;
 use crate::rows::{Biased, Score};
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;

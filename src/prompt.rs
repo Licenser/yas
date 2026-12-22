@@ -5,7 +5,7 @@ pub mod form;
 mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
-use crate::gguf::{Metadata, MetadataError, Value};
+use crate::model_files::{Metadata, MetadataError, Value};
 use crate::openai::{Content, Level, Message, Reasoning, Thinking, ThinkingMenu, Tool};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};

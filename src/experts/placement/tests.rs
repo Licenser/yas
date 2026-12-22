@@ -5,9 +5,9 @@ use super::{
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
-use crate::gguf::{GgmlType, fixture};
 use crate::gpu::{Bytes, Slot, each_architecture};
 use crate::matrix::Matrix;
+use crate::model_files::{NumberFormat, fixture};
 use crate::quant::WeightType;
 use crate::weights::Weights;
 use half::bf16;
@@ -344,11 +344,11 @@ proptest! {
         let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
         let files = [("halved", &halved), ("between", &between)].map(|(name, values)| {
             let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect();
-            fixture::spec(name, GgmlType::F32, &dims, bytes)
+            fixture::spec(name, NumberFormat::F32, &dims, bytes)
         });
         let gguf = fixture::model(&[], &files);
         let stored = ["halved", "between"].map(|name| {
-            Matrix::new(GgmlType::F32, &dims, gguf.tensor(name).unwrap().bytes).unwrap()
+            Matrix::new(NumberFormat::F32, &dims, gguf.tensor(name).unwrap().bytes).unwrap()
         });
         let mut routers = stored.map(Weights::Mapped);
         place_routers(&gguf, gpu, &mut routers, cut).unwrap();

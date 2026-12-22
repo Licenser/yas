@@ -1,5 +1,5 @@
 use super::{Chunk, Cursor, Piece, Sizes};
-use crate::gguf::Location;
+use crate::model_files::Location;
 use proptest::collection::vec;
 use proptest::prelude::*;
 

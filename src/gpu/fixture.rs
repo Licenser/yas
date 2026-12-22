@@ -3,7 +3,7 @@
 
 use super::{Architecture, Bytes, Gpu, Ordinal};
 use crate::backend::Few;
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -174,7 +174,9 @@ pub(crate) fn architecture() -> impl Strategy<Value = Architecture> {
 
 /// The architecture of one of [`each_architecture`] whose kernels spread a few tokens' products
 /// of matrices of each of `kinds`, each as likely; none where none does.
-pub(crate) fn spreading(kinds: &[GgmlType]) -> impl Strategy<Value = Option<Architecture>> + use<> {
+pub(crate) fn spreading(
+    kinds: &[NumberFormat],
+) -> impl Strategy<Value = Option<Architecture>> + use<> {
     let gpus = each_architecture()
         .iter()
         .filter(|gpu| spreads_all(gpu, kinds));
@@ -189,7 +191,7 @@ pub(crate) fn some_of<T: Clone + Debug + 'static>(all: Vec<T>) -> impl Strategy<
 
 /// Whether `gpu`'s kernels spread a few tokens' products of matrices of each of `kinds` over its
 /// multiprocessors.
-pub(crate) fn spreads_all(gpu: &Gpu, kinds: &[GgmlType]) -> bool {
+pub(crate) fn spreads_all(gpu: &Gpu, kinds: &[NumberFormat]) -> bool {
     let spreads = |kind| (WeightType::of(kind)).and_then(|kind| gpu.levels_of(kind));
     (kinds.iter())
         .all(|&kind| spreads(kind).is_some_and(|levels| !matches!(levels.few, Few::Apart)))

@@ -1,9 +1,9 @@
 use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
-use crate::gguf::GgmlType;
 use crate::gpu::{
     FEW_TOKENS, Form, Gpu, GpuMatrix, TokenPicks, each_architecture, gpu_of, spreading,
 };
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
 use proptest::collection::vec;
@@ -60,12 +60,12 @@ proptest! {
 /// `kinds` as matrices of `rows` rows of `cols` columns on `gpu`.
 fn matrices(
     gpu: &Gpu,
-    kinds: &[GgmlType],
+    kinds: &[NumberFormat],
     (rows, cols): (usize, usize),
     rng: &mut StdRng,
 ) -> Vec<GpuMatrix> {
     let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-    let matrix = |&kind: &GgmlType| {
+    let matrix = |&kind: &NumberFormat| {
         let bytes = drawn(kind, rows, cols, rng);
         gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
             .unwrap()
@@ -85,50 +85,54 @@ fn bits(values: &[f32]) -> Vec<u32> {
 }
 
 /// The few-bit types with kernels that spread.
-const FEW_BIT: [GgmlType; 7] = [
-    GgmlType::IQ2_XXS,
-    GgmlType::IQ2_XS,
-    GgmlType::IQ1_M,
-    GgmlType::IQ3_XXS,
-    GgmlType::IQ3_S,
-    GgmlType::IQ2_S,
-    GgmlType::IQ1_S,
+const FEW_BIT: [NumberFormat; 7] = [
+    NumberFormat::IQ2_XXS,
+    NumberFormat::IQ2_XS,
+    NumberFormat::IQ1_M,
+    NumberFormat::IQ3_XXS,
+    NumberFormat::IQ3_S,
+    NumberFormat::IQ2_S,
+    NumberFormat::IQ1_S,
 ];
 
 /// The other types with kernels that spread.
-const DENSE: [GgmlType; 12] = [
-    GgmlType::Q2_K,
-    GgmlType::Q3_K,
-    GgmlType::Q4_K,
-    GgmlType::Q5_K,
-    GgmlType::Q6_K,
-    GgmlType::Q8_0,
-    GgmlType::IQ4_XS,
-    GgmlType::Q4_0,
-    GgmlType::Q5_0,
-    GgmlType::Q2_0,
-    GgmlType::MXFP4,
-    GgmlType::IQ4_NL,
+const DENSE: [NumberFormat; 12] = [
+    NumberFormat::Q2_K,
+    NumberFormat::Q3_K,
+    NumberFormat::Q4_K,
+    NumberFormat::Q5_K,
+    NumberFormat::Q6_K,
+    NumberFormat::Q8_0,
+    NumberFormat::IQ4_XS,
+    NumberFormat::Q4_0,
+    NumberFormat::Q5_0,
+    NumberFormat::Q2_0,
+    NumberFormat::MXFP4,
+    NumberFormat::IQ4_NL,
 ];
 
 /// The types with kernels that spread for the floats of the grouped ones.
-const GROUPED: [GgmlType; 9] = [
-    GgmlType::IQ2_XXS,
-    GgmlType::IQ2_XS,
-    GgmlType::IQ1_M,
-    GgmlType::IQ3_XXS,
-    GgmlType::IQ3_S,
-    GgmlType::IQ2_S,
-    GgmlType::IQ1_S,
-    GgmlType::MXFP4,
-    GgmlType::IQ4_NL,
+const GROUPED: [NumberFormat; 9] = [
+    NumberFormat::IQ2_XXS,
+    NumberFormat::IQ2_XS,
+    NumberFormat::IQ1_M,
+    NumberFormat::IQ3_XXS,
+    NumberFormat::IQ3_S,
+    NumberFormat::IQ2_S,
+    NumberFormat::IQ1_S,
+    NumberFormat::MXFP4,
+    NumberFormat::IQ4_NL,
 ];
 
 /// The types with kernels that spread for the floats of the f16 ones.
-const HALVES: [GgmlType; 3] = [GgmlType::IQ3_XXS, GgmlType::IQ2_S, GgmlType::IQ1_S];
+const HALVES: [NumberFormat; 3] = [
+    NumberFormat::IQ3_XXS,
+    NumberFormat::IQ2_S,
+    NumberFormat::IQ1_S,
+];
 
 /// One of `kinds` and the tokens its matrix reads, up to `tokens`.
-fn each(kinds: &[GgmlType], tokens: usize) -> impl Strategy<Value = (GgmlType, usize)> {
+fn each(kinds: &[NumberFormat], tokens: usize) -> impl Strategy<Value = (NumberFormat, usize)> {
     (select(kinds.to_vec()), 0..=tokens)
 }
 
@@ -274,7 +278,7 @@ proptest! {
 /// spread for `sums` where a launch takes them.
 fn grouped(
     (gpu, sums): (&Gpu, Sums),
-    kinds: &[GgmlType],
+    kinds: &[NumberFormat],
     (rows, cols): (usize, usize),
     picks: &[usize],
     count: usize,

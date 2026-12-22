@@ -1,6 +1,6 @@
 use super::fixture::{TOKENIZER, VOCABULARY, metadata, strings};
 use super::{Tokenizer, TokenizerError};
-use crate::gguf::{MetadataError, Value};
+use crate::model_files::{MetadataError, Value};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;

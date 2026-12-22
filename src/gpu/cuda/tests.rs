@@ -1,11 +1,11 @@
 use super::{Capability, Device, Queue, passes_pool, pooled};
-use crate::gguf::GgmlType;
 use crate::gpu::tests::{WHOLE, copied_within, two_matrices};
 use crate::gpu::{
     self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Ordinal, Slice, Timing,
     cuda_in_turn, on_api, own_of_each_cuda_architecture, retrying,
 };
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use cudarc::driver::sys::{self, CUpointer_attribute};
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, result};
 use proptest::prelude::*;
@@ -243,7 +243,7 @@ fn memory_goes_from_passes_to_copies_and_back_within_their_pool() {
             assert!(unused >= size.0, "the pass left its memory");
 
             let (dims, [bytes, _]) = two_matrices(13);
-            let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+            let matrix = Matrix::new(NumberFormat::BF16, &dims, &bytes).unwrap();
             let mut memory = CopyMemory::lent(gpu, size).unwrap();
             assert_eq!(memory.size(), size);
             assert_eq!(pooled(pool).unwrap(), [held, unused - size.0]);

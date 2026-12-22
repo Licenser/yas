@@ -1,7 +1,7 @@
 //! Rounds weights to coarser types, which loses precision.
 
 use super::{QuantError, WeightType, decoder};
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use crate::threads;
 use half::f16;
 
@@ -21,8 +21,8 @@ const PIECE: usize = 1 << 16;
 /// [`QuantError::Length`] when `bytes` are not whole blocks of both types or `out` does not hold
 /// exactly their values.
 pub fn to_q2_0(from: WeightType, bytes: &[u8], out: &mut [u8]) -> Result<(), QuantError> {
-    let kind = from.ggml();
-    let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
+    let kind = from.format();
+    let layout = kind.layout();
     let values = bytes.len() / layout.bytes * layout.block;
     if !bytes.len().is_multiple_of(layout.bytes) || !values.is_multiple_of(BLOCK) {
         return Err(QuantError::Length {
@@ -33,7 +33,7 @@ pub fn to_q2_0(from: WeightType, bytes: &[u8], out: &mut [u8]) -> Result<(), Qua
     }
     if out.len() != values / BLOCK * BYTES {
         return Err(QuantError::Length {
-            kind: GgmlType::Q2_0,
+            kind: NumberFormat::Q2_0,
             bytes: out.len(),
             values,
         });

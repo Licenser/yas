@@ -2,9 +2,9 @@ use super::plan::Plan;
 use super::{LowRank, Weights, read_in};
 use crate::deepseek41::fixture::Reference;
 use crate::experts::placement::{Cut, plan_weights};
-use crate::gguf::GgmlType;
 use crate::gpu::{Gpu, Ordinal, each_architecture, in_turn};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::NumberFormat;
 use crate::products::of_each;
 use half::bf16;
 use proptest::prelude::*;
@@ -25,7 +25,7 @@ fn weights_on_the_gpu_give_the_hosts_products() {
             .flat_map(|i| bf16::from_f32(integer(i * 5)).to_le_bytes())
             .collect();
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::BF16, &dims, &bytes).unwrap();
         let on_gpu = Weights::Gpu(gpu, gpu.matrix(&matrix).unwrap());
         let host = Weights::Host(Resident::copy(matrix));
         assert_eq!((on_gpu.rows(), on_gpu.cols()), (rows, cols));
@@ -54,7 +54,7 @@ fn tokens_on_a_gpu_are_multiplied_wherever_the_weights_are() {
         let (rows, cols) = (300, 64);
         let bytes = weights(rows, cols, 0);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::BF16, &dims, &bytes).unwrap();
         let devices = Gpu::count().unwrap();
         let this = gpu.ordinal();
         let other = Gpu::new(
@@ -126,7 +126,7 @@ fn mapped_weights_read_in_multiply_as_before_and_others_stay() {
 #[should_panic(expected = "placed")]
 fn mapped_weights_do_not_multiply() {
     let bytes = weights(1, 2, 0);
-    let mapped = Weights::Mapped(Matrix::new(GgmlType::BF16, &[2, 1], &bytes).unwrap());
+    let mapped = Weights::Mapped(Matrix::new(NumberFormat::BF16, &[2, 1], &bytes).unwrap());
     mapped.apply(&[1.0, 2.0], &mut [0.0]);
 }
 
@@ -170,7 +170,7 @@ proptest! {
         }
         let bytes = halves(&base);
         let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
-        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::BF16, &dims, &bytes).unwrap();
         let change = || LowRank::new(rows, cols, &down, &up).unwrap();
         let on_gpu = || Weights::Gpu(gpu, gpu.matrix(&matrix).unwrap());
         let mut whole = on_gpu().changed(change());

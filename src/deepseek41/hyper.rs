@@ -6,12 +6,12 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
-use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats,
     int8_row_bytes,
 };
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::ops::sigmoid;
 use crate::quant::WeightType;
 use crate::rows::THREADS;
@@ -94,7 +94,7 @@ impl<'a> HyperConnection<'a> {
         }
         let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
         let shape = [matrix.cols(), matrix.rows()].map(|n| n as u64);
-        let floats = Matrix::new(GgmlType::F32, &shape, &bytes).expect("rows of floats");
+        let floats = Matrix::new(NumberFormat::F32, &shape, &bytes).expect("rows of floats");
         self.project = Weights::Gpu(gpu, gpu.matrix(&floats)?);
         Ok(())
     }

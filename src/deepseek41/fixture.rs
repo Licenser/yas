@@ -2,22 +2,22 @@
 
 use crate::deepseek41::config::Config;
 pub use crate::fixture::assert_close;
-use crate::gguf::fixture::{Drawing, model, parts};
-use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::Gpu;
 use crate::matrix::Matrix;
+use crate::model_files::fixture::{Drawing, model, parts};
+use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::weights::Weights;
 use std::path::Path;
 
 /// One file of reference results.
-pub struct Reference(Gguf);
+pub struct Reference(ModelFiles);
 
 impl Reference {
     pub fn open(name: &str) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/deepseek41/testdata")
             .join(name);
-        Self(Gguf::open(&path).unwrap())
+        Self(ModelFiles::open(&path).unwrap())
     }
 
     /// The tiny model's drafter with experts drawn anew, twice as wide as the model's and in int8,
@@ -42,8 +42,8 @@ impl Reference {
                 .collect();
             dims[usize::from(!name.contains("_down_"))] = HIDDEN as usize;
             match dims[..] {
-                [cols, rows] => draw.matrix(name, GgmlType::Q8_0, [cols, rows]),
-                [cols, rows, count] => draw.stack(name, GgmlType::Q8_0, [cols, rows, count]),
+                [cols, rows] => draw.matrix(name, NumberFormat::Q8_0, [cols, rows]),
+                [cols, rows, count] => draw.stack(name, NumberFormat::Q8_0, [cols, rows, count]),
                 _ => panic!("a matrix or a stack of them: {name}"),
             }
         }
@@ -54,16 +54,16 @@ impl Reference {
     /// same values in `F32`.
     pub fn of_mixers_in_half(name: &str) -> [Self; 2] {
         let (settings, tensors) = parts(Self::open(name).gguf());
-        [GgmlType::BF16, GgmlType::F32].map(|kind| {
+        [NumberFormat::BF16, NumberFormat::F32].map(|kind| {
             let mut tensors = tensors.clone();
             let mixers = (tensors.iter_mut()).filter(|tensor| tensor.name.ends_with("_fn.weight"));
             for mixer in mixers {
-                assert_eq!(mixer.kind, GgmlType::F32, "{}", mixer.name);
+                assert_eq!(mixer.kind, NumberFormat::F32, "{}", mixer.name);
                 let (values, _) = mixer.data.as_chunks::<4>();
                 // The upper half of an f32 is its value in BF16.
                 let halves = values.iter().map(|&[_, _, low, high]| [low, high]);
                 mixer.data = match kind {
-                    GgmlType::BF16 => halves.flatten().collect(),
+                    NumberFormat::BF16 => halves.flatten().collect(),
                     _ => halves.flat_map(|[low, high]| [0, 0, low, high]).collect(),
                 };
                 mixer.kind = kind;
@@ -73,7 +73,7 @@ impl Reference {
     }
 
     /// The file itself.
-    pub fn gguf(&self) -> &Gguf {
+    pub fn gguf(&self) -> &ModelFiles {
         &self.0
     }
 
@@ -97,7 +97,7 @@ impl Reference {
             .0
             .tensor(name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
-        assert_eq!(tensor.kind, GgmlType::F32, "{name}");
+        assert_eq!(tensor.kind, NumberFormat::F32, "{name}");
         let (values, _) = tensor.bytes.as_chunks::<4>();
         values.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
@@ -108,7 +108,7 @@ impl Reference {
             .0
             .tensor(name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
-        assert_eq!(tensor.kind, GgmlType::I32, "{name}");
+        assert_eq!(tensor.kind, NumberFormat::I32, "{name}");
         let (values, _) = tensor.bytes.as_chunks::<4>();
         values.iter().map(|b| i32::from_le_bytes(*b)).collect()
     }

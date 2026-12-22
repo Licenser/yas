@@ -1,7 +1,7 @@
 use super::{
     CUT, Cuts, Recommended, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut,
 };
-use crate::gguf::{Metadata, Value};
+use crate::model_files::{Metadata, Value};
 use crate::openai::{
     FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK,
     TopP,

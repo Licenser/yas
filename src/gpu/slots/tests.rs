@@ -1,7 +1,7 @@
 use super::{Slot, allocations};
-use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN, own_with_stand_ins};
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use proptest::prelude::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
@@ -15,7 +15,7 @@ fn bytes(from: f32, count: u16) -> Vec<u8> {
 
 /// The matrix of 4 columns in `bytes`.
 fn matrix(bytes: &[u8]) -> Matrix<'_> {
-    Matrix::new(GgmlType::F32, &[4, bytes.len() as u64 / 16], bytes).unwrap()
+    Matrix::new(NumberFormat::F32, &[4, bytes.len() as u64 / 16], bytes).unwrap()
 }
 
 /// The products of `matrix` with a token of ones, queued.

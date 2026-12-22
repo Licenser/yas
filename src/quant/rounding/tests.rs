@@ -1,5 +1,5 @@
 use super::{BLOCK, nearest_q2_0, to_q2_0};
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use crate::quant::{WeightType, dequantize, fixture};
 use half::f16;
 use proptest::array::uniform32;
@@ -9,7 +9,7 @@ use rand::rngs::StdRng;
 
 fn decoded(bytes: &[u8]) -> Vec<f32> {
     let mut values = vec![0.0; bytes.len() / 18 * BLOCK];
-    dequantize(GgmlType::Q2_0, bytes, &mut values).unwrap();
+    dequantize(NumberFormat::Q2_0, bytes, &mut values).unwrap();
     values
 }
 
@@ -68,9 +68,14 @@ fn zeros_stay_zeros() {
 #[test]
 fn a_matrix_rounds_as_its_blocks() {
     let (rows, cols) = (300, 512);
-    let bytes = fixture::drawn(GgmlType::Q8_0, rows, cols, &mut StdRng::seed_from_u64(7));
+    let bytes = fixture::drawn(
+        NumberFormat::Q8_0,
+        rows,
+        cols,
+        &mut StdRng::seed_from_u64(7),
+    );
     let mut values = vec![0.0; rows * cols];
-    dequantize(GgmlType::Q8_0, &bytes, &mut values).unwrap();
+    dequantize(NumberFormat::Q8_0, &bytes, &mut values).unwrap();
     let (blocks, _) = values.as_chunks::<BLOCK>();
     let want: Vec<u8> = blocks.iter().flat_map(nearest_q2_0).collect();
     let mut rounded = vec![0; want.len()];

@@ -6,8 +6,8 @@ use super::{
 };
 use crate::backend::{Grouped, Many};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
+use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
 use half::f16;
@@ -22,10 +22,10 @@ use std::time::Duration;
 use std::{ptr, thread};
 
 /// The types that hold floats, and those that hold int8 levels.
-static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
+static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
     let all = WeightType::ALL.iter().copied();
     let (levels, floats): (Vec<_>, Vec<_>) = all.partition(|&kind| int8::product(kind).is_some());
-    [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::ggml).collect())
+    [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::format).collect())
 });
 
 /// Pieces that take in all there is to copy.
@@ -123,7 +123,7 @@ fn products_on(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
     gpu.download(&out).unwrap()
 }
 
-fn kind() -> impl Strategy<Value = GgmlType> {
+fn kind() -> impl Strategy<Value = NumberFormat> {
     prop_oneof![select(&KINDS[0][..]), int8_kind()]
 }
 
@@ -168,7 +168,7 @@ proptest! {
         tokens in 2..300_usize,
         seed in any::<u64>(),
     ) {
-        let block = kind.layout().unwrap().block;
+        let block = kind.layout().block;
         let cols = wanted.div_ceil(block) * block;
         let mut rng = StdRng::seed_from_u64(seed);
         let bytes = drawn(kind, rows, cols, &mut rng);
@@ -203,7 +203,7 @@ proptest! {
         seed in any::<u64>(),
     ) {
         // Rows round in groups of 128 columns.
-        let step = kind.layout().unwrap().block.max(128);
+        let step = kind.layout().block.max(128);
         let cols = wanted.div_ceil(step) * step;
         let mut rng = StdRng::seed_from_u64(seed);
         let bytes = drawn(kind, rows, cols, &mut rng);
@@ -233,7 +233,7 @@ proptest! {
         tokens in prop_oneof![Just(1_usize), 2..33_usize, 33..160_usize],
         seed in any::<u64>(),
     ) {
-        let block = kind.layout().unwrap().block;
+        let block = kind.layout().block;
         let cols = wanted.div_ceil(block) * block;
         let mut rng = StdRng::seed_from_u64(seed);
         let bytes = drawn(kind, rows, cols, &mut rng);
@@ -374,7 +374,7 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
     }
 }
 
-fn int8_kind() -> impl Strategy<Value = GgmlType> {
+fn int8_kind() -> impl Strategy<Value = NumberFormat> {
     select(&KINDS[1][..])
 }
 
@@ -563,8 +563,8 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
-        let matrix = gpu.matrix(&Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap()).unwrap();
+        let bytes = drawn(NumberFormat::Q8_0, rows, cols, &mut rng);
+        let matrix = gpu.matrix(&Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap()).unwrap();
         let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let token = gpu.upload(&token).unwrap();
         let rounded = gpu.download(&gpu.rounded_to_int8(&token, cols).unwrap()).unwrap();
@@ -621,7 +621,7 @@ proptest! {
     ) {
         let used = used.min(count);
         // The int8 kernels take 128 columns a step, and a row holds whole blocks.
-        let cols = steps * kind.layout().unwrap().block.max(128);
+        let cols = steps * kind.layout().block.max(128);
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
@@ -674,7 +674,7 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let kind = KINDS[1][0];
-        let (rows, cols) = (2, kind.layout().unwrap().block.max(128));
+        let (rows, cols) = (2, kind.layout().block.max(128));
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let bytes = drawn(kind, rows, cols, &mut rng);
         let matrix = || gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
@@ -795,11 +795,11 @@ fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
             gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
                 .unwrap()
         };
-        let q8 = matrix(GgmlType::Q8_0, 4, 256);
-        let taller = matrix(GgmlType::Q8_0, 5, 256);
-        let narrower = matrix(GgmlType::Q8_0, 4, 96);
-        let iq3 = matrix(GgmlType::IQ3_S, 4, 256);
-        let float = matrix(GgmlType::BF16, 4, 256);
+        let q8 = matrix(NumberFormat::Q8_0, 4, 256);
+        let taller = matrix(NumberFormat::Q8_0, 5, 256);
+        let narrower = matrix(NumberFormat::Q8_0, 4, 96);
+        let iq3 = matrix(NumberFormat::IQ3_S, 4, 256);
+        let float = matrix(NumberFormat::BF16, 4, 256);
         assert!(gpu.multiplies_singles(&[&q8; 2 * MOST_MATRICES]));
         assert!(gpu.multiplies_singles(&[&q8, &iq3]));
         assert!(gpu.multiplies_few(&[&iq3; MOST_MATRICES], 3));
@@ -820,10 +820,10 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
     let mut rng = StdRng::seed_from_u64(12);
     let (rows, cols, tokens) = (130, 256, 50);
     let kinds = [
-        GgmlType::IQ1_M,
-        GgmlType::Q5_K,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ1_S,
+        NumberFormat::IQ1_M,
+        NumberFormat::Q5_K,
+        NumberFormat::IQ2_XXS,
+        NumberFormat::IQ1_S,
     ];
     let bytes: Vec<Vec<u8>> = kinds
         .iter()
@@ -873,12 +873,12 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
         // Three blocks a row leave IQ2_XXS rows of 198 bytes.
         let (rows, cols, tokens) = (130, 768, 60);
         let kinds = [
-            GgmlType::IQ2_XXS,
-            GgmlType::IQ2_XS,
-            GgmlType::IQ1_M,
-            GgmlType::IQ3_XXS,
-            GgmlType::IQ1_S,
-            GgmlType::IQ2_S,
+            NumberFormat::IQ2_XXS,
+            NumberFormat::IQ2_XS,
+            NumberFormat::IQ1_M,
+            NumberFormat::IQ3_XXS,
+            NumberFormat::IQ1_S,
+            NumberFormat::IQ2_S,
         ];
         let spans = [
             (0, 33),
@@ -944,15 +944,23 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
     let spans = [(0, 33), (33, 1), (34, 0), (34, 26)];
     let listed: Vec<u32> = (0..60).map(|i| i * 37 % 60).collect();
     let layers = [
-        ([GgmlType::F32; 4], 160, Form::Floats),
-        ([GgmlType::BF16; 4], 256, Form::Floats),
-        ([GgmlType::Q8_0; 4], 160, Form::Floats),
-        ([GgmlType::Q8_0; 4], 256, Form::Int8),
+        ([NumberFormat::F32; 4], 160, Form::Floats),
+        ([NumberFormat::BF16; 4], 256, Form::Floats),
+        ([NumberFormat::Q8_0; 4], 160, Form::Floats),
+        ([NumberFormat::Q8_0; 4], 256, Form::Int8),
     ];
     let of_two = |some, other| [some, other, some, other];
     let mixed = [
-        (of_two(GgmlType::F32, GgmlType::Q5_K), 256, Form::Floats),
-        (of_two(GgmlType::Q8_0, GgmlType::Q5_K), 256, Form::Int8),
+        (
+            of_two(NumberFormat::F32, NumberFormat::Q5_K),
+            256,
+            Form::Floats,
+        ),
+        (
+            of_two(NumberFormat::Q8_0, NumberFormat::Q5_K),
+            256,
+            Form::Int8,
+        ),
     ];
     for (kinds, cols, form) in layers.into_iter().chain(mixed) {
         let bytes = kinds.map(|kind| drawn(kind, rows, cols, &mut rng));
@@ -998,7 +1006,11 @@ fn half_products_are_the_f16_rounded_products() {
     for gpu in in_turn().filter(|gpu| gpu.halves(WeightType::IQ3_XXS)) {
         let mut rng = StdRng::seed_from_u64(7);
         let (rows, cols) = (130, 512);
-        let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
+        let kinds = [
+            NumberFormat::IQ3_XXS,
+            NumberFormat::IQ1_S,
+            NumberFormat::IQ2_S,
+        ];
         let spans = [(0, 20), (20, 130), (150, 33)];
         let tokens = 183;
         let bytes: Vec<Vec<u8>> = (kinds.iter())
@@ -1067,7 +1079,11 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     for gpu in in_turn().filter(|gpu| gpu.halves(WeightType::IQ3_XXS)) {
         let mut rng = StdRng::seed_from_u64(13);
         let (rows, cols, tokens) = (130, 256, 50);
-        let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
+        let kinds = [
+            NumberFormat::IQ3_XXS,
+            NumberFormat::IQ1_S,
+            NumberFormat::IQ2_S,
+        ];
         let bytes: Vec<Vec<u8>> = kinds
             .iter()
             .map(|&k| drawn(k, rows, cols, &mut rng))
@@ -1121,21 +1137,21 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
         let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
         let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
         for kind in [
-            GgmlType::Q2_K,
-            GgmlType::Q3_K,
-            GgmlType::Q4_K,
-            GgmlType::Q5_K,
-            GgmlType::Q6_K,
-            GgmlType::Q8_0,
-            GgmlType::IQ4_XS,
-            GgmlType::Q4_0,
-            GgmlType::Q4_1,
-            GgmlType::Q5_0,
-            GgmlType::Q5_1,
-            GgmlType::Q2_0,
-            GgmlType::F32,
-            GgmlType::F16,
-            GgmlType::BF16,
+            NumberFormat::Q2_K,
+            NumberFormat::Q3_K,
+            NumberFormat::Q4_K,
+            NumberFormat::Q5_K,
+            NumberFormat::Q6_K,
+            NumberFormat::Q8_0,
+            NumberFormat::IQ4_XS,
+            NumberFormat::Q4_0,
+            NumberFormat::Q4_1,
+            NumberFormat::Q5_0,
+            NumberFormat::Q5_1,
+            NumberFormat::Q2_0,
+            NumberFormat::F32,
+            NumberFormat::F16,
+            NumberFormat::BF16,
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -1172,10 +1188,10 @@ fn tokens_for_products_in_f32_multiply_as_a_few_at_a_time() {
         // Rows enough for the tiled kernels to take the few tokens too.
         let (rows, cols, few) = (520, 256, from / 2);
         for (kind, floats) in [
-            (GgmlType::F32, true),
-            (GgmlType::F16, true),
-            (GgmlType::BF16, true),
-            (GgmlType::Q8_0, false),
+            (NumberFormat::F32, true),
+            (NumberFormat::F16, true),
+            (NumberFormat::BF16, true),
+            (NumberFormat::Q8_0, false),
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -1205,8 +1221,8 @@ fn tokens_given_in_f16_multiply_as_their_floats() {
     for (gpu, from) in decoding() {
         let mut rng = StdRng::seed_from_u64(16);
         let (rows, cols, tokens) = (130, 256, from + 6);
-        let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
-        let matrix = Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
+        let bytes = drawn(NumberFormat::Q8_0, rows, cols, &mut rng);
+        let matrix = Matrix::new(NumberFormat::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
         let weights = gpu.matrix(&matrix).unwrap();
         let x: Vec<f32> = (0..tokens * cols)
             .map(|_| rng.random_range(-1.0..1.0))
@@ -1287,7 +1303,11 @@ fn few_tokens_of_many_rows_leave_the_tiles() {
 }
 
 /// The types whose whole blocks add in an order of their own; the others' add as the int8 tiles do.
-const OWN_SUMS: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+const OWN_SUMS: [NumberFormat; 3] = [
+    NumberFormat::IQ2_XXS,
+    NumberFormat::IQ2_XS,
+    NumberFormat::IQ1_M,
+];
 
 /// Matrices of several types multiplied together on `gpu` each give the products they give alone, or the
 /// decoded rows' dot products for the types whose whole blocks add in an order of their own, for spans
@@ -1295,28 +1315,28 @@ const OWN_SUMS: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::
 fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     let (rows, cols) = (130, 768);
     let kinds = [
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ1_M,
-        GgmlType::IQ2_XXS,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::IQ2_XS,
-        GgmlType::MXFP4,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ3_S,
-        GgmlType::IQ2_S,
-        GgmlType::Q4_K,
-        GgmlType::IQ4_NL,
-        GgmlType::Q2_K,
-        GgmlType::Q3_K,
-        GgmlType::IQ4_XS,
-        GgmlType::Q4_0,
-        GgmlType::Q4_1,
-        GgmlType::Q5_0,
-        GgmlType::Q5_1,
-        GgmlType::Q2_0,
+        NumberFormat::IQ2_XXS,
+        NumberFormat::IQ1_M,
+        NumberFormat::IQ2_XXS,
+        NumberFormat::Q5_K,
+        NumberFormat::Q6_K,
+        NumberFormat::Q8_0,
+        NumberFormat::IQ2_XS,
+        NumberFormat::MXFP4,
+        NumberFormat::IQ3_XXS,
+        NumberFormat::IQ1_S,
+        NumberFormat::IQ3_S,
+        NumberFormat::IQ2_S,
+        NumberFormat::Q4_K,
+        NumberFormat::IQ4_NL,
+        NumberFormat::Q2_K,
+        NumberFormat::Q3_K,
+        NumberFormat::IQ4_XS,
+        NumberFormat::Q4_0,
+        NumberFormat::Q4_1,
+        NumberFormat::Q5_0,
+        NumberFormat::Q5_1,
+        NumberFormat::Q2_0,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -1368,7 +1388,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         let span = &x[first * cols..(first + count) * cols];
         let levels = gpu.levels_of(matrix.kind());
         let whole = levels.is_some_and(|of| matches!(of.grouped, Grouped::Whole { .. }));
-        if whole && OWN_SUMS.contains(&matrix.kind().ggml()) {
+        if whole && OWN_SUMS.contains(&matrix.kind().format()) {
             let got = &got[first * rows..(first + count) * rows];
             let off = off_from_decoded(gpu, matrix, span, got);
             assert!(
@@ -1402,16 +1422,16 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         let mut rng = StdRng::seed_from_u64(5);
         let (rows, cols) = (130, 256);
         let kinds = [
-            GgmlType::IQ2_XXS,
-            GgmlType::Q6_K,
-            GgmlType::IQ1_M,
-            GgmlType::Q8_0,
-            GgmlType::IQ1_S,
+            NumberFormat::IQ2_XXS,
+            NumberFormat::Q6_K,
+            NumberFormat::IQ1_M,
+            NumberFormat::Q8_0,
+            NumberFormat::IQ1_S,
         ];
         let (mut span, mut places) = (Vec::new(), Vec::new());
         for &kind in &kinds {
             // The bytes of a matrix the copy has no use for, up to where the next matrix may start.
-            span.extend(drawn(GgmlType::Q8_0, 2, 32, &mut rng));
+            span.extend(drawn(NumberFormat::Q8_0, 2, 32, &mut rng));
             span.resize(span.len().next_multiple_of(MATRIX_ALIGN), 0);
             let bytes = drawn(kind, rows, cols, &mut rng);
             places.push(span.len()..span.len() + bytes.len());
@@ -1470,9 +1490,9 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
 fn matrices_copied_in_pieces_hold_their_bytes() {
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(15);
-        let spans = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
+        let spans = [(); 3].map(|()| drawn(NumberFormat::Q8_0, 4, 256, &mut rng));
         let matrices: Vec<Matrix> = (spans.iter())
-            .map(|bytes| Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap())
+            .map(|bytes| Matrix::new(NumberFormat::Q8_0, &[256, 4], bytes).unwrap())
             .collect();
         let spans = spans.each_ref().map(Vec::as_slice);
         let size = spans[0].len();
@@ -1497,10 +1517,10 @@ fn matrices_copied_in_pieces_hold_their_bytes() {
 fn copies_take_their_memory_again_once_its_matrices_are_gone() {
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(6);
-        let [a, b, c] = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
+        let [a, b, c] = [(); 3].map(|()| drawn(NumberFormat::Q8_0, 4, 256, &mut rng));
         let mut memory = CopyMemory::new(gpu, a.len()).unwrap();
         let mut copy = |bytes: &[u8]| {
-            let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
+            let matrix = Matrix::new(NumberFormat::Q8_0, &[256, 4], bytes).unwrap();
             // SAFETY: the bytes outlive the copy.
             unsafe { copied_within(gpu, &[bytes], &[matrix], &mut memory, WHOLE) }.remove(0)
         };
@@ -1524,10 +1544,11 @@ fn parts_fill_matrices_that_share_their_memory() {
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(14);
         let (rows, cols) = (4, 256);
-        let [a, b] = [(); 2].map(|()| drawn(GgmlType::Q8_0, rows, cols, &mut rng));
+        let [a, b] = [(); 2].map(|()| drawn(NumberFormat::Q8_0, rows, cols, &mut rng));
         let zeros = vec![0_u8; 2 * a.len()];
-        let matrices = [&zeros[..a.len()], &zeros[a.len()..]]
-            .map(|bytes| Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], bytes).unwrap());
+        let matrices = [&zeros[..a.len()], &zeros[a.len()..]].map(|bytes| {
+            Matrix::new(NumberFormat::Q8_0, &[cols as u64, rows as u64], bytes).unwrap()
+        });
         let mut memory = CopyMemory::new(gpu, zeros.len() + SPAN_ALIGN).unwrap();
         // SAFETY: `zeros` outlives the copy, done below.
         let copies = unsafe { copied_within(gpu, &[&zeros], &matrices, &mut memory, WHOLE) };
@@ -1563,7 +1584,7 @@ fn uploads_of_many_pieces_come_back_whole() {
 pub(super) fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
     let (rows, cols) = (48, 256);
     let mut rng = StdRng::seed_from_u64(seed);
-    let bytes = [(); 2].map(|()| drawn(GgmlType::BF16, rows, cols, &mut rng));
+    let bytes = [(); 2].map(|()| drawn(NumberFormat::BF16, rows, cols, &mut rng));
     ([cols as u64, rows as u64], bytes)
 }
 
@@ -1575,10 +1596,10 @@ fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
     for gpu in in_turn() {
         let (dims, [sent, held]) = two_matrices(11);
         let on_gpu = gpu
-            .matrix(&Matrix::new(GgmlType::BF16, &dims, &sent).unwrap())
+            .matrix(&Matrix::new(NumberFormat::BF16, &dims, &sent).unwrap())
             .unwrap();
         let mut region =
-            Region::new(&[Matrix::new(GgmlType::BF16, &dims, &held).unwrap()]).unwrap();
+            Region::new(&[Matrix::new(NumberFormat::BF16, &dims, &held).unwrap()]).unwrap();
         region.bytes_mut().copy_from_slice(&held);
         let locked = gpu.lock(region.bytes_mut()).unwrap();
         let resident = region.seal(Some(locked)).unwrap().remove(0);
@@ -1612,7 +1633,7 @@ fn matrices_of_many_stages_copy_whole() {
         let rows = (5 * STAGE / 2).div_ceil(row);
         let bytes = period.repeat((rows * row).div_ceil(period.len()))[..rows * row].to_vec();
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap();
         let copy = gpu.matrix(&matrix).unwrap();
         let got = gpu.stream.download(&copy.bytes()).unwrap();
         let wrong =

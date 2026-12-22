@@ -9,10 +9,10 @@ use crate::experts::costs::{AtOnce, PerToken, Rate, Worth};
 use crate::experts::heat::{Heat, Heats};
 use crate::experts::routed::Home;
 use crate::experts::{ExpertId, Owner};
-use crate::gguf::{Gguf, Location};
 use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
+use crate::model_files::{Location, ModelFiles};
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::stats::ExpertCount;
@@ -44,7 +44,7 @@ pub(super) const NEAR: usize = 1;
 /// The files that experts are read from, and what their reading waits for.
 #[derive(Debug)]
 pub(super) struct Disk<'a> {
-    files: Vec<(&'a Gguf, Vec<Arc<File>>)>,
+    files: Vec<(&'a ModelFiles, Vec<Arc<File>>)>,
     /// The threads that read ahead, and how many experts they and the crew read now.
     readers: ThreadPool,
     reading: Arc<AtomicUsize>,
@@ -135,7 +135,9 @@ impl<'a> Disk<'a> {
     /// # Panics
     ///
     /// When the system cannot start a thread.
-    pub(super) fn open(models: impl IntoIterator<Item = &'a Gguf>) -> Result<Self, ReadError> {
+    pub(super) fn open(
+        models: impl IntoIterator<Item = &'a ModelFiles>,
+    ) -> Result<Self, ReadError> {
         let open = |path: &Path| match File::open(path) {
             Ok(file) => Ok(Arc::new(file)),
             Err(source) => Err(ReadError::File {
@@ -143,10 +145,10 @@ impl<'a> Disk<'a> {
                 source,
             }),
         };
-        let mut files: Vec<(&Gguf, Vec<Arc<File>>)> = Vec::new();
-        for gguf in models {
-            if !files.iter().any(|(known, _)| ptr::eq(*known, gguf)) {
-                files.push((gguf, gguf.paths().map(open).collect::<Result<_, _>>()?));
+        let mut files: Vec<(&ModelFiles, Vec<Arc<File>>)> = Vec::new();
+        for model in models {
+            if !files.iter().any(|(known, _)| ptr::eq(*known, model)) {
+                files.push((model, model.paths().map(open).collect::<Result<_, _>>()?));
             }
         }
         let readers = ThreadPoolBuilder::new()
@@ -238,12 +240,12 @@ impl<'a> Disk<'a> {
     ) -> io::Result<Vec<Piece>> {
         let mut files = self.files.iter();
         let (_, files) = files
-            .find(|(gguf, _)| ptr::eq(*gguf, layer.gguf))
+            .find(|(model, _)| ptr::eq(*model, layer.files))
             .expect("the files of every layer");
         let (space, mut pieces, mut end) = (layer.routed.at(home), Vec::new(), 0);
         let (region, start) = space.in_region();
         for matrix in layer.routed.file(id).iter() {
-            let from = layer.gguf.locate(matrix.bytes());
+            let from = layer.files.locate(matrix.bytes());
             let Location { file, at } = from.expect("an expert in the model's files");
             for from in (0..matrix.bytes().len()).step_by(most) {
                 let len = most.min(matrix.bytes().len() - from);

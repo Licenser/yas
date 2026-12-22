@@ -5,10 +5,10 @@ use super::matrices::Matrices;
 use super::placement::Seat;
 use super::places::{Blocks, Held, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
-use crate::gguf::fixture::{Spec, model, spec};
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::fixture::{Spec, model, spec};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::family::Runs;
 use crate::quant::fixture::drawn_within;
 use crate::rows::{RowKernels, Score};
@@ -67,13 +67,13 @@ fn drawn_with(
     experts: usize,
     seed: u64,
     dim: usize,
-    kinds: impl Fn(usize) -> [GgmlType; 3],
+    kinds: impl Fn(usize) -> [NumberFormat; 3],
     map: fn(&Spec) -> Spec,
-) -> &'static Gguf {
+) -> &'static ModelFiles {
     let mut rng = StdRng::seed_from_u64(seed);
     let scores = (0..experts * dim).flat_map(|_| rng.random_range(-0.1_f32..0.1).to_le_bytes());
     let dims = [dim as u64, experts as u64];
-    let mut tensors = vec![spec("router", GgmlType::F32, &dims, scores.collect())];
+    let mut tensors = vec![spec("router", NumberFormat::F32, &dims, scores.collect())];
     for e in 0..=experts {
         let shapes = [(HIDDEN, dim), (HIDDEN, dim), (dim, HIDDEN)];
         for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
@@ -89,14 +89,19 @@ fn drawn_with(
 pub(super) fn drawn_as(
     seed: u64,
     dim: usize,
-    kinds: impl Fn(usize) -> [GgmlType; 3],
+    kinds: impl Fn(usize) -> [NumberFormat; 3],
     map: fn(&Spec) -> Spec,
-) -> &'static Gguf {
+) -> &'static ModelFiles {
     drawn_with(EXPERTS, seed, dim, kinds, map)
 }
 
 /// [`drawn_with`] for `experts` experts of one type.
-pub(super) fn drawn_alike(experts: usize, seed: u64, dim: usize, kind: GgmlType) -> &'static Gguf {
+pub(super) fn drawn_alike(
+    experts: usize,
+    seed: u64,
+    dim: usize,
+    kind: NumberFormat,
+) -> &'static ModelFiles {
     drawn_with(experts, seed, dim, |_| [kind; 3], Spec::clone)
 }
 
@@ -104,8 +109,8 @@ pub(super) fn drawn_alike(experts: usize, seed: u64, dim: usize, kind: GgmlType)
 pub(super) fn drawn(
     seed: u64,
     dim: usize,
-    kinds: impl Fn(usize) -> [GgmlType; 3],
-) -> &'static Gguf {
+    kinds: impl Fn(usize) -> [NumberFormat; 3],
+) -> &'static ModelFiles {
     drawn_as(seed, dim, kinds, Spec::clone)
 }
 
@@ -118,17 +123,17 @@ pub(super) fn decoded(tensor: &Spec) -> Spec {
         matrix.row(r, &mut row);
         data.extend(row.iter().flat_map(|v| v.to_le_bytes()));
     }
-    spec(&tensor.name, GgmlType::F32, &tensor.dims, data)
+    spec(&tensor.name, NumberFormat::F32, &tensor.dims, data)
 }
 
 /// The layer in `gguf`, its matrices still there: a token goes to `used` gated experts, whose
 /// activations are clamped to `limit`.
-pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
+pub(super) fn layer_in(gguf: &ModelFiles, used: usize, limit: f32) -> Moe<'_> {
     layer_of(gguf, used, Activation::SwiGlu { limit })
 }
 
 /// As [`layer_in`], the experts of the matrices that `activation` takes.
-pub(super) fn layer_of(gguf: &Gguf, used: usize, activation: Activation) -> Moe<'_> {
+pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -> Moe<'_> {
     let weights = |name: &str| {
         let tensor = gguf.tensor(name).unwrap();
         Weights::Mapped(Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap())
@@ -272,7 +277,7 @@ impl<'a> Laid<'a> {
     /// The layer `moe` of `gguf` on the first of `cards`, or on the host without one, its experts
     /// where `seat` says.
     pub(super) fn new(
-        gguf: &'a Gguf,
+        gguf: &'a ModelFiles,
         mut moe: Moe<'a>,
         cards: impl IntoIterator<Item = &'a Gpu>,
         settings: Settings,
@@ -288,7 +293,7 @@ impl<'a> Laid<'a> {
 
     /// The layer `moe` of `gguf` as a model of passes of up to `pass` tokens loads it.
     pub(super) fn placed(
-        gguf: &'a Gguf,
+        gguf: &'a ModelFiles,
         mut moe: Moe<'a>,
         cards: impl IntoIterator<Item = &'a Gpu>,
         settings: Settings,

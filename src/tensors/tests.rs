@@ -1,10 +1,10 @@
 use super::{TensorError, Tensors};
-use crate::gguf::fixture::{model, spec};
-use crate::gguf::{GgmlType, Gguf, Shape, TensorRef};
 use crate::gpu::Bytes;
 use crate::lora::Loras;
 use crate::lora::fixture::{Pair, settings, source, stored};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::fixture::{model, spec};
+use crate::model_files::{ModelFiles, NumberFormat, Shape, TensorRef};
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -13,7 +13,7 @@ use std::iter;
 /// The tensors that are all the f32 tensor `bytes` of `shape`.
 fn one<'a>(shape: &'a Shape, bytes: &'a [u8]) -> Tensors<'a> {
     let tensor = TensorRef {
-        kind: GgmlType::F32,
+        kind: NumberFormat::F32,
         shape,
         bytes,
     };
@@ -43,7 +43,7 @@ proptest! {
     #[test]
     fn joined_tensors_hold_the_rows_of_both(
         [cols, first, second] in [1..5_usize, 1..5, 1..5],
-        kinds in prop::array::uniform2(prop::sample::select(vec![GgmlType::F32, GgmlType::BF16])),
+        kinds in prop::array::uniform2(prop::sample::select(vec![NumberFormat::F32, NumberFormat::BF16])),
     ) {
         let values = |rows: usize, from: f32| -> Vec<f32> {
             (0..cols * rows).map(|i| from + f32::from(u8::try_from(i).unwrap())).collect()
@@ -51,7 +51,7 @@ proptest! {
         let stored = |kind, values: &[f32]| -> Vec<u8> {
             let bytes = values.iter().flat_map(|v| v.to_le_bytes());
             match kind {
-                GgmlType::F32 => bytes.collect(),
+                NumberFormat::F32 => bytes.collect(),
                 _ => values.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect(),
             }
         };
@@ -70,7 +70,7 @@ proptest! {
         prop_assert_eq!(shape, (cols, first + second));
         let alike = kinds[0] == kinds[1];
         prop_assert_eq!(tensors.alike(["a", "b"]), alike);
-        let kind = if alike { kinds[0] } else { GgmlType::F32 };
+        let kind = if alike { kinds[0] } else { NumberFormat::F32 };
         prop_assert_eq!(joined, stored(kind, &values.concat()));
     }
 
@@ -105,9 +105,9 @@ fn a_table_of_another_width_is_named_with_its_shape() {
 fn joined_tensors_leave_the_files() {
     let values = |count: usize| vec![0; 4 * count];
     let tensors = [
-        spec("a", GgmlType::BF16, &[3, 2], vec![0; 12]),
-        spec("b", GgmlType::F32, &[3, 4], values(12)),
-        spec("c", GgmlType::F32, &[3, 1], values(3)),
+        spec("a", NumberFormat::BF16, &[3, 2], vec![0; 12]),
+        spec("b", NumberFormat::F32, &[3, 4], values(12)),
+        spec("c", NumberFormat::F32, &[3, 1], values(3)),
     ];
     let gguf = model(&[], &tensors);
     let parts = [("a".to_owned(), 2), ("b".to_owned(), 4)];
@@ -153,11 +153,11 @@ proptest! {
                 *want += up * low;
             }
         }
-        let specs: Vec<_> = changed.iter().flat_map(|(pair, _)| pair.specs(GgmlType::F32)).collect();
+        let specs: Vec<_> = changed.iter().flat_map(|(pair, _)| pair.specs(NumberFormat::F32)).collect();
         let loras = Loras::open(&[source(&settings("tiny", None), &specs, 1.0)], "tiny").unwrap();
         let tensors = Tensors::found_by(Box::new(|_| None)).with_loras(Some(&loras));
-        let bytes = stored(GgmlType::F32, &base);
-        let matrix = Matrix::new(GgmlType::F32, &[cols as u64, rows as u64], &bytes).unwrap();
+        let bytes = stored(NumberFormat::F32, &base);
+        let matrix = Matrix::new(NumberFormat::F32, &[cols as u64, rows as u64], &bytes).unwrap();
         let parts = [("whole", 0..rows), ("a", 0..above), ("b", above..rows)];
         let weights = Weights::Host(Resident::copy(matrix));
         let weights = tensors.changed(weights, &parts).unwrap();
@@ -170,7 +170,7 @@ proptest! {
 }
 
 /// The products of a token of ones with `weights`, read into memory from `gguf`.
-fn products<'a>(gguf: &'a Gguf, mut weights: Weights<'a>) -> Vec<f32> {
+fn products<'a>(gguf: &'a ModelFiles, mut weights: Weights<'a>) -> Vec<f32> {
     read_in(gguf, iter::once(weights.place_change(None).unwrap())).unwrap();
     let mut out = vec![f32::NAN; weights.rows()];
     weights.apply(&vec![1.0; weights.cols()], &mut out);
@@ -181,13 +181,13 @@ fn products<'a>(gguf: &'a Gguf, mut weights: Weights<'a>) -> Vec<f32> {
 /// anything else is named as one that cannot.
 #[test]
 fn only_matrices_to_multiply_with_take_on_changes() {
-    let gguf = model(&[], &[spec("m", GgmlType::F32, &[2, 4], vec![0; 32])]);
+    let gguf = model(&[], &[spec("m", NumberFormat::F32, &[2, 4], vec![0; 32])]);
     let pair = Pair {
         name: "m".to_owned(),
         dims: [vec![2, 1], vec![1, 4]],
         values: [vec![1.0, 2.0], vec![1.0, 2.0, 3.0, 4.0]],
     };
-    let source = source(&settings("tiny", None), &pair.specs(GgmlType::F32), 1.0);
+    let source = source(&settings("tiny", None), &pair.specs(NumberFormat::F32), 1.0);
     let with_loras = |read: &dyn Fn(&Tensors)| {
         let loras = Loras::open(std::slice::from_ref(&source), "tiny").unwrap();
         let tensors = Tensors::new(&gguf).with_loras(Some(&loras));

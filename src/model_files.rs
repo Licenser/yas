@@ -1,0 +1,498 @@
+//! A model's files: the settings they state, and their tensors mapped from disk.
+
+#[cfg(test)]
+pub(crate) mod fixture;
+mod format;
+mod gguf;
+mod metadata;
+mod rounded;
+#[cfg(feature = "share-weights")]
+mod shared;
+#[cfg(test)]
+mod tests;
+
+pub use format::{Layout, NumberFormat};
+pub use gguf::Problem;
+pub use metadata::{Metadata, MetadataError, Value};
+pub use rounded::Saved;
+
+use crate::gpu::Bytes;
+use crate::progress::LoadProgress;
+#[cfg(feature = "share-weights")]
+use crate::shared::Share;
+use memmap2::{Advice, Mmap};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+/// The bytes read ahead at a time, between which other threads may change the process's maps.
+const READ_AHEAD: usize = 4 << 20;
+
+/// A model held in one or more files.
+#[derive(Debug)]
+pub struct ModelFiles {
+    metadata: Metadata,
+    tensors: HashMap<String, Placed>,
+    files: Vec<Mapped>,
+    /// The shards of its split that are not on disk, when any are.
+    absent: Option<Absent>,
+    /// The bytes of its tensors that loads copied elsewhere.
+    copied: AtomicUsize,
+    /// Where each read of its tensors tells how far it has come.
+    progress: Arc<LoadProgress>,
+    /// The shared memory its tensors lie in.
+    #[cfg(feature = "share-weights")]
+    share: Option<Share>,
+}
+
+#[derive(Debug)]
+struct Mapped {
+    path: PathBuf,
+    map: Arc<Mmap>,
+    /// Whether a tensor of it was looked up.
+    looked_in: AtomicBool,
+    /// A file of memory, kept open as readers open it by its descriptor.
+    _memory: Option<File>,
+    /// The file that the tensors in memory were rounded from.
+    #[cfg(feature = "share-weights")]
+    rounded_from: Option<PathBuf>,
+}
+
+/// Where bytes of a tensor lie: in which of the model's files, and from which byte of it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Location {
+    pub file: usize,
+    pub at: u64,
+}
+
+/// Where a tensor's bytes are.
+#[derive(Debug)]
+struct Placed {
+    kind: NumberFormat,
+    shape: Shape,
+    file: usize,
+    bytes: Range<usize>,
+}
+
+/// A tensor's type, dimensions and bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct TensorRef<'a> {
+    pub kind: NumberFormat,
+    pub shape: &'a Shape,
+    pub bytes: &'a [u8],
+}
+
+impl ModelFiles {
+    /// Opens the model in `path`, and in the rest of its split when `path` is one shard of one.
+    /// Shards after the first that are not on disk are left out and named by [`ModelFiles::absent`].
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Io`] when a file on disk or the split's first shard cannot be read,
+    /// [`FileError::Invalid`] when one is malformed or its shards disagree.
+    pub fn open(path: &Path) -> Result<Self, FileError> {
+        let first = Mapped::open(path)?;
+        let header = first.parse()?;
+        let count = header.metadata.split_value("split.count").unwrap_or(1);
+        if count <= 1 {
+            let mut model = Self::empty(header.metadata);
+            model.place(first, header.tensors)?;
+            return Ok(model);
+        }
+        let paths = shard_paths(path, count).ok_or_else(|| first.invalid(Problem::SplitName))?;
+        let (head, header) = if paths[0] == first.path {
+            (first, header)
+        } else {
+            let head = Mapped::open(&paths[0])?;
+            let header = head.parse()?;
+            (head, header)
+        };
+        head.expect(&header.metadata, "split.count", count)?;
+        head.expect(&header.metadata, "split.no", 0)?;
+        let total = header.metadata.split_value("split.tensors.count");
+        let mut found = header.tensors.len();
+        let mut model = Self::empty(header.metadata);
+        model.place(head, header.tensors)?;
+        let mut absent = Vec::new();
+        for (no, shard_path) in (1..).zip(&paths[1..]) {
+            // Absent when no entry has its name; a dangling link has one, and fails to open.
+            let entry = fs::symlink_metadata(shard_path);
+            if entry.is_err_and(|err| err.kind() == ErrorKind::NotFound) {
+                absent.push(shard_path.clone());
+                continue;
+            }
+            let shard = Mapped::open(shard_path)?;
+            let header = shard.parse()?;
+            shard.expect(&header.metadata, "split.count", count)?;
+            shard.expect(&header.metadata, "split.no", no)?;
+            found += header.tensors.len();
+            model.place(shard, header.tensors)?;
+        }
+        let found = u64::try_from(found).unwrap_or(u64::MAX);
+        // The shards on disk hold the split's total, or at most that when some are absent.
+        match total {
+            Some(total) if found > total || (found < total && absent.is_empty()) => {
+                Err(FileError::Invalid {
+                    path: paths[0].clone(),
+                    problem: Problem::Split {
+                        key: "split.tensors.count",
+                        expected: total,
+                        found,
+                    },
+                })
+            }
+            _ => {
+                model.absent = (!absent.is_empty()).then_some(Absent {
+                    paths: absent,
+                    shards: count,
+                    total,
+                    present: found,
+                });
+                Ok(model)
+            }
+        }
+    }
+
+    /// The files, whose reads tell `progress` how far they have come; the reads of several models'
+    /// files add up in one.
+    #[must_use]
+    pub fn telling(self, progress: Arc<LoadProgress>) -> Self {
+        Self { progress, ..self }
+    }
+
+    /// Where the reads of the files tell how far they have come.
+    #[must_use]
+    pub fn progress(&self) -> &LoadProgress {
+        &self.progress
+    }
+
+    /// Adds the tensors of the file at `path`, such as a lookup table shipped on its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelFiles::open`], and [`FileError::Duplicate`] when a tensor is already in the model.
+    pub fn add(&mut self, path: &Path) -> Result<(), FileError> {
+        let mapped = Mapped::open(path)?;
+        let header = mapped.parse()?;
+        self.place(mapped, header.tensors)
+    }
+
+    /// Takes every tensor whose name starts with `prefix` from the file at `path`, in place of the
+    /// model's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelFiles::open`], and [`FileError::Invalid`] when the file has no such tensor.
+    pub fn replace(&mut self, path: &Path, prefix: &str) -> Result<(), FileError> {
+        let mapped = Mapped::open(path)?;
+        let mut tensors = mapped.parse()?.tensors;
+        tensors.retain(|tensor| tensor.name.starts_with(prefix));
+        if tensors.is_empty() {
+            return Err(mapped.invalid(Problem::Without(prefix.to_owned())));
+        }
+        self.tensors.retain(|name, _| !name.starts_with(prefix));
+        self.place(mapped, tensors)
+    }
+
+    /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
+    /// back where it runs short; `None` without such a tensor, or where it takes more than half of
+    /// the memory `available`.
+    #[must_use]
+    pub fn read_ahead(&self, name: &str, available: Bytes) -> Option<JoinHandle<io::Result<()>>> {
+        let Placed { file, bytes, .. } = self.tensors.get(name)?;
+        if bytes.len() > available.0 / 2 {
+            return None;
+        }
+        let (map, bytes, name) = (
+            Arc::clone(&self.files[*file].map),
+            bytes.clone(),
+            name.to_owned(),
+        );
+        let read = move || {
+            // SAFETY: setpriority only lowers the calling thread's own priority.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+            let started = Instant::now();
+            let mut pieces = bytes.clone().step_by(READ_AHEAD);
+            let result = pieces.try_for_each(|at| {
+                map.advise_range(Advice::PopulateRead, at, READ_AHEAD.min(bytes.end - at))
+            });
+            let (mib, seconds) = (bytes.len() >> 20, started.elapsed().as_secs_f64());
+            match &result {
+                Ok(()) => tracing::info!("read {name}, {mib} MiB, into memory in {seconds:.1} s"),
+                Err(err) => tracing::warn!("cannot read {name} into memory ahead: {err}"),
+            }
+            result
+        };
+        let thread = thread::Builder::new().name("read-ahead".into());
+        thread.spawn(read).ok()
+    }
+
+    /// The model's metadata, from its first file.
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// The tensor called `name`.
+    #[must_use]
+    pub fn tensor(&self, name: &str) -> Option<TensorRef<'_>> {
+        let placed = self.tensors.get(name)?;
+        self.files[placed.file]
+            .looked_in
+            .store(true, Ordering::Relaxed);
+        Some(self.view(placed))
+    }
+
+    /// Whether [`ModelFiles::tensor`] found a tensor in the file at `path`.
+    #[must_use]
+    pub fn looked_in(&self, path: &Path) -> bool {
+        let mut files = self.files.iter().filter(|mapped| mapped.path == path);
+        files.any(|mapped| mapped.looked_in.load(Ordering::Relaxed))
+    }
+
+    /// Where `part`, bytes of one of the model's tensors, lies in the model's files; none when it
+    /// lies outside them.
+    #[must_use]
+    pub fn locate(&self, part: &[u8]) -> Option<Location> {
+        let part = part.as_ptr_range();
+        self.files.iter().enumerate().find_map(|(file, mapped)| {
+            let map = mapped.map.as_ptr_range();
+            let inside = map.start <= part.start && part.end <= map.end;
+            let at = part.start.addr().wrapping_sub(map.start.addr()) as u64;
+            inside.then_some(Location { file, at })
+        })
+    }
+
+    /// Notes that a load copied `bytes` of its tensors elsewhere.
+    pub(crate) fn copied(&self, bytes: Bytes) {
+        self.copied.fetch_add(bytes.0, Ordering::Relaxed);
+    }
+
+    /// The bytes of its tensors that no load copied elsewhere: the model reads them in the files.
+    #[must_use]
+    pub fn read_in_place(&self) -> Bytes {
+        let all: usize = self.tensors.values().map(|placed| placed.bytes.len()).sum();
+        Bytes(all.saturating_sub(self.copied.load(Ordering::Relaxed)))
+    }
+
+    /// The paths of the model's files, in the order [`Location::file`] counts them.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|mapped| mapped.path.as_path())
+    }
+
+    /// The shards of the model's split that are not on disk; none when every one is.
+    #[must_use]
+    pub fn absent(&self) -> Option<&Absent> {
+        self.absent.as_ref()
+    }
+
+    /// Every tensor, by name, in no particular order.
+    pub fn tensors(&self) -> impl Iterator<Item = (&str, TensorRef<'_>)> {
+        self.tensors
+            .iter()
+            .map(|(name, placed)| (name.as_str(), self.view(placed)))
+    }
+
+    fn empty(metadata: Metadata) -> Self {
+        Self {
+            metadata,
+            tensors: HashMap::new(),
+            files: Vec::new(),
+            absent: None,
+            copied: AtomicUsize::new(0),
+            progress: Arc::default(),
+            #[cfg(feature = "share-weights")]
+            share: None,
+        }
+    }
+
+    fn view<'a>(&'a self, placed: &'a Placed) -> TensorRef<'a> {
+        TensorRef {
+            kind: placed.kind,
+            shape: &placed.shape,
+            bytes: &self.files[placed.file].map[placed.bytes.clone()],
+        }
+    }
+
+    fn place(&mut self, mapped: Mapped, tensors: Vec<Parsed>) -> Result<(), FileError> {
+        let file = self.files.len();
+        for tensor in tensors {
+            match self.tensors.entry(tensor.name) {
+                Entry::Occupied(taken) => {
+                    return Err(FileError::Duplicate {
+                        name: taken.key().clone(),
+                        first: self.files[taken.get().file].path.clone(),
+                        second: mapped.path,
+                    });
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(Placed {
+                        kind: tensor.kind,
+                        shape: tensor.shape,
+                        file,
+                        bytes: tensor.bytes,
+                    });
+                }
+            }
+        }
+        self.files.push(mapped);
+        Ok(())
+    }
+}
+
+impl Mapped {
+    fn open(path: &Path) -> Result<Self, FileError> {
+        let io = |source| FileError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let file = File::open(path).map_err(io)?;
+        // SAFETY: model files are read-only while served; a writer changing one is outside our contract.
+        let map = unsafe { Mmap::map(&file) }.map_err(io)?;
+        Ok(Self {
+            path: path.to_owned(),
+            map: Arc::new(map),
+            looked_in: AtomicBool::new(false),
+            _memory: None,
+            #[cfg(feature = "share-weights")]
+            rounded_from: None,
+        })
+    }
+
+    fn parse(&self) -> Result<Header, FileError> {
+        gguf::parse(&self.map).map_err(|problem| self.invalid(problem))
+    }
+
+    fn invalid(&self, problem: Problem) -> FileError {
+        FileError::Invalid {
+            path: self.path.clone(),
+            problem,
+        }
+    }
+
+    fn expect(
+        &self,
+        metadata: &Metadata,
+        key: &'static str,
+        expected: u64,
+    ) -> Result<(), FileError> {
+        match metadata.split_value(key) {
+            Some(found) if found == expected => Ok(()),
+            found => Err(self.invalid(Problem::Split {
+                key,
+                expected,
+                found: found.unwrap_or(0),
+            })),
+        }
+    }
+}
+
+/// The paths of all `count` shards of the split `path` belongs to, named `<stem>-NNNNN-of-MMMMM.gguf`.
+fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".gguf")?;
+    let (rest, of) = stem.rsplit_once("-of-")?;
+    let (prefix, no) = rest.rsplit_once('-')?;
+    if of.parse::<u64>().ok()? != count || no.parse::<u64>().ok()? == 0 {
+        return None;
+    }
+    Some(
+        (1..=count)
+            .map(|no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.gguf")))
+            .collect(),
+    )
+}
+
+/// The shards of a split that are not on disk, and how many tensors they hold.
+#[derive(Clone, Debug)]
+pub struct Absent {
+    /// Their paths, in the split's order.
+    paths: Vec<PathBuf>,
+    /// How many shards the split has.
+    shards: u64,
+    /// How many tensors the split holds, when its first shard says.
+    total: Option<u64>,
+    /// How many tensors the shards on disk hold, at most `total`.
+    present: u64,
+}
+
+impl fmt::Display for Absent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.paths.len();
+        let verb = if count == 1 { "is" } else { "are" };
+        write!(f, "{count} of {} shards {verb} not on disk", self.shards)?;
+        if let Some(total) = self.total {
+            let held = total - self.present;
+            write!(f, ", with {held} of the model's {total} tensors")?;
+        }
+        for (at, path) in self.paths.iter().enumerate() {
+            let name = path.file_name().map_or(path.as_path(), Path::new);
+            let before = if at == 0 { ": " } else { ", " };
+            write!(f, "{before}{}", name.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a model could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error("cannot read {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("{}: {problem}", path.display())]
+    Invalid { path: PathBuf, problem: Problem },
+    #[error("tensor `{name}` is in both {} and {}", first.display(), second.display())]
+    Duplicate {
+        name: String,
+        first: PathBuf,
+        second: PathBuf,
+    },
+}
+
+/// A tensor's dimensions, innermost first as ggml orders them, up to the last that is not one: to ggml
+/// every tensor has four, those a file leaves out being one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape(Vec<u64>);
+
+impl Shape {
+    /// The dimensions, innermost first.
+    #[must_use]
+    pub fn dims(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// The number of elements.
+    #[must_use]
+    pub fn elements(&self) -> u64 {
+        self.0.iter().product()
+    }
+}
+
+impl From<Vec<u64>> for Shape {
+    fn from(mut dims: Vec<u64>) -> Self {
+        let last = dims.iter().rposition(|dim| *dim != 1).unwrap_or(0);
+        dims.truncate(last + 1);
+        Self(dims)
+    }
+}
+
+/// What a file's header says.
+struct Header {
+    metadata: Metadata,
+    tensors: Vec<Parsed>,
+}
+
+struct Parsed {
+    name: String,
+    kind: NumberFormat,
+    shape: Shape,
+    bytes: Range<usize>,
+}

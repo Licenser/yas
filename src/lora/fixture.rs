@@ -1,9 +1,9 @@
 //! Makes LoRA files for the tests.
 
 use super::{HALVES, Source};
-use crate::gguf::fixture::{Drawing, Spec, model, parts, spec};
-use crate::gguf::{GgmlType, Gguf, Value};
 use crate::matrix::Matrix;
+use crate::model_files::fixture::{Drawing, Spec, model, parts, spec};
+use crate::model_files::{ModelFiles, NumberFormat, Value};
 use half::{bf16, f16};
 
 /// A change to tensor `name`: its halves' dimensions, innermost first, and their values.
@@ -16,7 +16,7 @@ pub struct Pair {
 
 impl Pair {
     /// Its two tensors, of `kind`.
-    pub fn specs(&self, kind: GgmlType) -> [Spec; 2] {
+    pub fn specs(&self, kind: NumberFormat) -> [Spec; 2] {
         [0, 1].map(|half| {
             let dims: Vec<u64> = self.dims[half].iter().map(|&n| n as u64).collect();
             let name = format!("{}{}", self.name, HALVES[half]);
@@ -26,11 +26,11 @@ impl Pair {
 }
 
 /// `values` as a tensor of `kind`, of floats, stores them.
-pub fn stored(kind: GgmlType, values: &[f32]) -> Vec<u8> {
+pub fn stored(kind: NumberFormat, values: &[f32]) -> Vec<u8> {
     let each = |value: &f32| match kind {
-        GgmlType::F32 => value.to_le_bytes().to_vec(),
-        GgmlType::F16 => f16::from_f32(*value).to_le_bytes().to_vec(),
-        GgmlType::BF16 => bf16::from_f32(*value).to_le_bytes().to_vec(),
+        NumberFormat::F32 => value.to_le_bytes().to_vec(),
+        NumberFormat::F16 => f16::from_f32(*value).to_le_bytes().to_vec(),
+        NumberFormat::BF16 => bf16::from_f32(*value).to_le_bytes().to_vec(),
         other => panic!("{other} holds no floats"),
     };
     values.iter().flat_map(each).collect()
@@ -61,7 +61,7 @@ const SCALE: f32 = 0.5;
 
 /// A LoRA drawn from `seed`, which changes the tensors of `gguf` whose names `takes` picks by about
 /// half their size, and the model with these changes merged in, in f32.
-pub fn adapted(gguf: &Gguf, seed: u64, takes: impl Fn(&str) -> bool) -> (Source, Gguf) {
+pub fn adapted(gguf: &ModelFiles, seed: u64, takes: impl Fn(&str) -> bool) -> (Source, ModelFiles) {
     let length = |n: u64| usize::try_from(n).unwrap();
     let rank = usize::from(RANK);
     let (model_settings, mut tensors) = parts(gguf);
@@ -73,8 +73,8 @@ pub fn adapted(gguf: &Gguf, seed: u64, takes: impl Fn(&str) -> bool) -> (Source,
         let mut half = |name: &str, [cols, rows]: [usize; 2]| {
             let name = format!("{}{name}", tensor.name);
             match tensor.dims.get(2) {
-                Some(&count) => draw.stack(&name, GgmlType::F32, [cols, rows, length(count)]),
-                None => draw.matrix(&name, GgmlType::F32, [cols, rows]),
+                Some(&count) => draw.stack(&name, NumberFormat::F32, [cols, rows, length(count)]),
+                None => draw.matrix(&name, NumberFormat::F32, [cols, rows]),
             }
             values(draw.tensors.last().unwrap())
         };
@@ -88,8 +88,8 @@ pub fn adapted(gguf: &Gguf, seed: u64, takes: impl Fn(&str) -> bool) -> (Source,
                 }
             }
         }
-        let data = stored(GgmlType::F32, &merged);
-        *tensor = spec(&tensor.name, GgmlType::F32, &tensor.dims, data);
+        let data = stored(NumberFormat::F32, &merged);
+        *tensor = spec(&tensor.name, NumberFormat::F32, &tensor.dims, data);
     }
     let architecture = gguf.metadata().str("general.architecture").unwrap();
     // An alpha of twice the rank doubles the scale asked for.

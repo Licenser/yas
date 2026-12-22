@@ -16,10 +16,10 @@ use crate::experts::PlaceId;
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
-use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError, Saved};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::lora::{LoraError, Loras};
+use crate::model_files::{Absent, FileError, Metadata, MetadataError, ModelFiles, Saved};
 use crate::nemochonk;
 use crate::progress::LoadProgress;
 use crate::qwen4;
@@ -33,7 +33,7 @@ use std::{error, fs, io, iter};
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error("cannot open the model: {0}")]
-    File(#[from] GgufError),
+    File(#[from] FileError),
     #[error("cannot read the model's metadata: {0}")]
     Metadata(#[from] MetadataError),
     #[error("yas does not run the model's architecture {name}, only {runs}")]
@@ -41,7 +41,7 @@ pub enum LoadError {
     #[error("cannot read the model's configuration: {0}")]
     Config(#[source] Failure),
     #[error("cannot open the drafter: {0}")]
-    DrafterFile(#[source] GgufError),
+    DrafterFile(#[source] FileError),
     #[error(transparent)]
     Lora(#[from] LoraError),
     #[error("cannot read the expert profile {}: {source}", path.display())]
@@ -73,12 +73,12 @@ fn beside(absent: Option<&Absent>) -> String {
 }
 
 impl LoadError {
-    /// `source` as the failure to load `network` from `gguf`, with the shards that are missing.
-    fn weights(network: &'static str, gguf: &Gguf, source: impl Into<Failure>) -> Self {
+    /// `source` as the failure to load `network` from `files`, with the shards that are missing.
+    fn weights(network: &'static str, files: &ModelFiles, source: impl Into<Failure>) -> Self {
         Self::Weights {
             network,
             source: source.into(),
-            absent: gguf.absent().cloned().map(Box::new),
+            absent: files.absent().cloned().map(Box::new),
         }
     }
 }
@@ -105,7 +105,7 @@ fn room_for_weights(kept: Option<Bytes>, free: Bytes) -> Bytes {
 
 /// The bytes of the weights in `gguf` that run on the cards where they fit: all but the tables that
 /// tokens look rows up in.
-fn on_cards(gguf: &Gguf) -> Bytes {
+fn on_cards(gguf: &ModelFiles) -> Bytes {
     let run = gguf
         .tensors()
         .filter(|(name, _)| !name.ends_with("embd.weight"));
@@ -152,7 +152,7 @@ struct Routed {
 #[derive(Clone, Copy)]
 struct Drafting<'a> {
     /// The file of a drafter beside the model, and its card.
-    drafter: Option<(&'a Gguf, &'a Gpu)>,
+    drafter: Option<(&'a ModelFiles, &'a Gpu)>,
     /// Whether the model decodes with the drafts of a network in its own file.
     own: bool,
 }
@@ -171,7 +171,7 @@ impl Architecture {
     }
 
     /// The architecture, its next-token layer that of the file `drafter` where the model has none.
-    fn drafted_by(self, drafter: &Gguf) -> Result<Self, LoadError> {
+    fn drafted_by(self, drafter: &ModelFiles) -> Result<Self, LoadError> {
         match self {
             Self::Qwen4(config) if config.next.is_none() => {
                 (config.with_next_of(drafter.metadata()).map(Self::Qwen4))
@@ -206,11 +206,11 @@ impl Architecture {
     }
 
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any.
-    fn answers(&self, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
+    fn answers(&self, drafter: Option<&ModelFiles>) -> Result<Answers, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
                 drafter
-                    .map(|gguf| drafter_settings(gguf, config))
+                    .map(|files| drafter_settings(files, config))
                     .transpose()?;
                 Answers {
                     drafter: Answer::Acts,
@@ -228,22 +228,31 @@ impl Architecture {
     }
 
     /// The network that drafts from the file at `path`, opened as `drafter`: beside the model, or
-    /// put into the model's own file `gguf` where it is a part of the model.
-    fn join(&self, gguf: &mut Gguf, path: &Path, drafter: Gguf) -> Result<Option<Gguf>, LoadError> {
+    /// put into the model's own file `files` where it is a part of the model.
+    fn join(
+        &self,
+        files: &mut ModelFiles,
+        path: &Path,
+        drafter: ModelFiles,
+    ) -> Result<Option<ModelFiles>, LoadError> {
         let Some(layer) = self.next_layer() else {
             return Ok(Some(drafter));
         };
-        (gguf.replace(path, &format!("blk.{layer}."))).map_err(LoadError::DrafterFile)?;
+        (files.replace(path, &format!("blk.{layer}."))).map_err(LoadError::DrafterFile)?;
         tracing::info!("drafting with the next-token layer of {}", path.display());
         Ok(None)
     }
 
     /// Rounds the experts of the network that drafts: those of `drafter`, or of the model's own
-    /// next-token layer in `gguf`.
-    fn round_drafter(&self, gguf: &mut Gguf, drafter: Option<&mut Gguf>) -> Result<(), LoadError> {
+    /// next-token layer in `files`.
+    fn round_drafter(
+        &self,
+        files: &mut ModelFiles,
+        drafter: Option<&mut ModelFiles>,
+    ) -> Result<(), LoadError> {
         let saved = match (drafter, self.next_layer()) {
             (Some(drafter), _) => drafter.round_experts(""),
-            (None, Some(layer)) => gguf.round_experts(&format!("blk.{layer}.")),
+            (None, Some(layer)) => files.round_experts(&format!("blk.{layer}.")),
             (None, None) => Ok(None),
         };
         if let Some(Saved { before, after }) = saved.map_err(LoadError::DrafterFile)? {
@@ -258,11 +267,11 @@ impl Architecture {
     }
 
     /// The layers of routed experts of the model and of the drafter in `drafter`, if any.
-    fn routed(&self, drafter: Option<&Gguf>) -> Result<Routed, LoadError> {
+    fn routed(&self, drafter: Option<&ModelFiles>) -> Result<Routed, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
                 let settings = drafter
-                    .map(|gguf| drafter_settings(gguf, config))
+                    .map(|files| drafter_settings(files, config))
                     .transpose()?;
                 Routed {
                     layers: config.layers.len(),
@@ -301,11 +310,11 @@ impl Architecture {
         })
     }
 
-    /// Loads the model in `gguf`, changed by `loras`, and what is `drafting` for it, the experts of
+    /// Loads the model in `files`, changed by `loras`, and what is `drafting` for it, the experts of
     /// both among `places`.
     fn load<'a>(
         &self,
-        gguf: &'a Gguf,
+        files: &'a ModelFiles,
         loras: Option<&'a Loras>,
         drafting: Drafting<'a>,
         places: Arc<Places<'a>>,
@@ -315,26 +324,27 @@ impl Architecture {
                 // The drafter loads first, so the model places the experts of both in the room it
                 // leaves.
                 let draft = |(file, card)| {
-                    let (vocab, places) = (vocabulary(gguf), Arc::clone(&places));
+                    let (vocab, places) = (vocabulary(files), Arc::clone(&places));
                     Drafter::load_among(file, config, vocab, Some(card), places)
                         .map_err(|err| LoadError::weights("drafter", file, err))
                 };
                 let drafter = drafting.drafter.map(draft).transpose()?;
                 let config = config.clone();
-                let model = deepseek41::model::Model::load_among(gguf, loras, config, PASS, places);
-                let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
+                let model =
+                    deepseek41::model::Model::load_among(files, loras, config, PASS, places);
+                let model = model.map_err(|err| LoadError::weights("model", files, err))?;
                 Ok((Model::DeepSeek(Box::new(model)), drafter))
             }
             Self::Qwen4(config) => {
                 let (config, own) = (config.clone(), drafting.own);
-                let model = qwen4::model::Model::load_among(gguf, loras, config, own, places)
-                    .map_err(|err| LoadError::weights("model", gguf, err))?;
+                let model = qwen4::model::Model::load_among(files, loras, config, own, places)
+                    .map_err(|err| LoadError::weights("model", files, err))?;
                 Ok((Model::Qwen4(Box::new(model)), None))
             }
             Self::NemoChonk(config) => {
                 let (config, own) = (config.clone(), drafting.own);
-                let model = nemochonk::model::Model::load_among(gguf, loras, config, own, places)
-                    .map_err(|err| LoadError::weights("model", gguf, err))?;
+                let model = nemochonk::model::Model::load_among(files, loras, config, own, places)
+                    .map_err(|err| LoadError::weights("model", files, err))?;
                 Ok((Model::NemoChonk(Box::new(model)), None))
             }
         }
@@ -357,23 +367,23 @@ fn drafting_itself(has: bool, cache_precision: Answer) -> Answers {
     }
 }
 
-/// The settings of the drafter in `gguf` for the model `config` describes.
+/// The settings of the drafter in `files` for the model `config` describes.
 fn drafter_settings(
-    gguf: &Gguf,
+    files: &ModelFiles,
     config: &deepseek41::config::Config,
 ) -> Result<DraftSettings, LoadError> {
-    DraftSettings::from_metadata(gguf.metadata(), config)
-        .map_err(|err| LoadError::weights("drafter", gguf, err))
+    DraftSettings::from_metadata(files.metadata(), config)
+        .map_err(|err| LoadError::weights("drafter", files, err))
 }
 
 /// A model's files, opened, and what it is to load with.
 pub struct Opened {
-    gguf: Gguf,
+    files: ModelFiles,
     /// The LoRAs the model takes on, if any.
     loras: Option<Loras>,
     architecture: Architecture,
     /// The file of a drafter beside the model.
-    drafter: Option<Gguf>,
+    drafter: Option<ModelFiles>,
     /// The profile that places the experts.
     profile: Option<Profile>,
     /// What is asked that the model acts on.
@@ -403,18 +413,18 @@ impl Opened {
         asked: Asked,
         progress: &Arc<LoadProgress>,
     ) -> Result<(Self, Option<Learned>), LoadError> {
-        let mut gguf = Gguf::open(path)?.telling(Arc::clone(progress));
-        if let Some(absent) = gguf.absent() {
+        let mut files = ModelFiles::open(path)?.telling(Arc::clone(progress));
+        if let Some(absent) = files.absent() {
             tracing::warn!("{absent}");
         }
         for tables in &asked.tables {
-            gguf.add(tables)?;
+            files.add(tables)?;
         }
-        let mut architecture = Architecture::of(gguf.metadata())?;
+        let mut architecture = Architecture::of(files.metadata())?;
         let loras = if asked.loras.is_empty() {
             None
         } else {
-            let name = gguf.metadata().str("general.architecture")?;
+            let name = files.metadata().str("general.architecture")?;
             Some(Loras::open(&asked.loras, name)?)
         };
         let drafter = match &asked.drafts {
@@ -422,7 +432,7 @@ impl Opened {
                 from: DraftSource::File(path),
                 ..
             }) => {
-                let file = Gguf::open(path).map_err(LoadError::DrafterFile)?;
+                let file = ModelFiles::open(path).map_err(LoadError::DrafterFile)?;
                 Some(file.telling(Arc::clone(progress)))
             }
             _ => None,
@@ -445,7 +455,7 @@ impl Opened {
                     ..
                 }),
                 Some(drafter),
-            ) => architecture.join(&mut gguf, path, drafter)?,
+            ) => architecture.join(&mut files, path, drafter)?,
             _ => None,
         };
         let (learned, profile) = profiles(&asked, &architecture.routed(drafter.as_ref())?)?;
@@ -457,7 +467,7 @@ impl Opened {
             asked.cards.push(roomiest);
         }
         let opened = Self {
-            gguf,
+            files,
             loras,
             architecture,
             drafter,
@@ -470,7 +480,7 @@ impl Opened {
     /// The model's metadata.
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
-        self.gguf.metadata()
+        self.files.metadata()
     }
 
     /// The most tokens a conversation of the model holds, however much memory there is.
@@ -498,10 +508,10 @@ impl Opened {
     /// memory of the cards, the first running the blocks, unless their full precision is asked for.
     fn round_where_short(&mut self, free: &[Bytes]) -> Result<(), LoadError> {
         let rounds = (self.asked.drafts.as_ref()).is_some_and(|drafts| !drafts.full_precision);
-        let files = iter::once(&self.gguf).chain(&self.drafter);
+        let files = iter::once(&self.files).chain(&self.drafter);
         let weights = Bytes(files.map(|file| on_cards(file).0).sum());
         if rounds && !all_fit(weights, self.architecture.room(), free) {
-            (self.architecture).round_drafter(&mut self.gguf, self.drafter.as_mut())?;
+            (self.architecture).round_drafter(&mut self.files, self.drafter.as_mut())?;
         }
         Ok(())
     }
@@ -518,7 +528,7 @@ impl Opened {
         #[cfg(feature = "share-weights")]
         shared::lie_in(
             self.asked.shared_weights.as_deref(),
-            iter::once(&mut self.gguf).chain(&mut self.drafter),
+            iter::once(&mut self.files).chain(&mut self.drafter),
         )?;
         self.place(cards)
     }
@@ -532,7 +542,7 @@ impl Opened {
             tracing::info!("drafting on GPU {}", card.ordinal());
         }
         let drafting = Drafting {
-            drafter: self.drafter.as_ref().map(|gguf| (gguf, card)),
+            drafter: self.drafter.as_ref().map(|files| (files, card)),
             own: self.asked.drafts.is_some() && self.drafter.is_none(),
         };
         let settings = Settings {
@@ -544,9 +554,9 @@ impl Opened {
         };
         let places = Places::new(cards, settings)?;
         let (model, drafter) =
-            (self.architecture).load(&self.gguf, self.loras.as_ref(), drafting, places)?;
+            (self.architecture).load(&self.files, self.loras.as_ref(), drafting, places)?;
         self.tell_unused(&model);
-        let files = iter::once(&self.gguf).chain(&self.drafter);
+        let files = iter::once(&self.files).chain(&self.drafter);
         let holding = Holding {
             context: model.context(),
             slots: self.asked.slots,
@@ -562,11 +572,11 @@ impl Opened {
 
     /// Says which options the load of `model` made no use of, and which settings of its files.
     fn tell_unused(&self, model: &Model) {
-        for file in iter::once(&self.gguf).chain(&self.drafter) {
+        for file in iter::once(&self.files).chain(&self.drafter) {
             settings::tell_unread(file.metadata());
         }
         for tables in &self.asked.tables {
-            if !self.gguf.looked_in(tables) {
+            if !self.files.looked_in(tables) {
                 let path = tables.display();
                 tracing::warn!("--tables {path} does nothing: the model reads no tensor of it");
             }

@@ -3,7 +3,7 @@
 use super::Places;
 use crate::experts::placement::Seat;
 use crate::experts::{ExpertId, Owner, PlaceId};
-use crate::gguf::Gguf;
+use crate::model_files::ModelFiles;
 use crate::weights::plan::Plan;
 
 impl<'a> Places<'a> {
@@ -54,7 +54,7 @@ impl<'a> Places<'a> {
     }
 
     /// Puts every expert that joined where `seat` says, those of `gguf` read with one plan.
-    pub(in crate::experts) fn lay(&self, gguf: &'a Gguf, seat: impl Fn(Owner) -> Seat) {
+    pub(in crate::experts) fn lay(&self, gguf: &'a ModelFiles, seat: impl Fn(Owner) -> Seat) {
         let mut plan = Plan::new(gguf);
         let placing = {
             let state = self.state();

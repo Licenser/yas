@@ -1,127 +1,127 @@
 use super::{QuantError, WeightType, decoder_of, dequantize};
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 24] = [
+const VECTORS: [(NumberFormat, &[u8], &[u8]); 24] = [
     (
-        GgmlType::F16,
+        NumberFormat::F16,
         include_bytes!("testdata/F16.blocks"),
         include_bytes!("testdata/F16.values"),
     ),
     (
-        GgmlType::BF16,
+        NumberFormat::BF16,
         include_bytes!("testdata/BF16.blocks"),
         include_bytes!("testdata/BF16.values"),
     ),
     (
-        GgmlType::Q8_0,
+        NumberFormat::Q8_0,
         include_bytes!("testdata/Q8_0.blocks"),
         include_bytes!("testdata/Q8_0.values"),
     ),
     (
-        GgmlType::Q5_K,
+        NumberFormat::Q5_K,
         include_bytes!("testdata/Q5_K.blocks"),
         include_bytes!("testdata/Q5_K.values"),
     ),
     (
-        GgmlType::Q6_K,
+        NumberFormat::Q6_K,
         include_bytes!("testdata/Q6_K.blocks"),
         include_bytes!("testdata/Q6_K.values"),
     ),
     (
-        GgmlType::IQ2_XXS,
+        NumberFormat::IQ2_XXS,
         include_bytes!("testdata/IQ2_XXS.blocks"),
         include_bytes!("testdata/IQ2_XXS.values"),
     ),
     (
-        GgmlType::IQ2_XS,
+        NumberFormat::IQ2_XS,
         include_bytes!("testdata/IQ2_XS.blocks"),
         include_bytes!("testdata/IQ2_XS.values"),
     ),
     (
-        GgmlType::IQ1_M,
+        NumberFormat::IQ1_M,
         include_bytes!("testdata/IQ1_M.blocks"),
         include_bytes!("testdata/IQ1_M.values"),
     ),
     (
-        GgmlType::MXFP4,
+        NumberFormat::MXFP4,
         include_bytes!("testdata/MXFP4.blocks"),
         include_bytes!("testdata/MXFP4.values"),
     ),
     (
-        GgmlType::IQ3_XXS,
+        NumberFormat::IQ3_XXS,
         include_bytes!("testdata/IQ3_XXS.blocks"),
         include_bytes!("testdata/IQ3_XXS.values"),
     ),
     (
-        GgmlType::IQ1_S,
+        NumberFormat::IQ1_S,
         include_bytes!("testdata/IQ1_S.blocks"),
         include_bytes!("testdata/IQ1_S.values"),
     ),
     (
-        GgmlType::IQ3_S,
+        NumberFormat::IQ3_S,
         include_bytes!("testdata/IQ3_S.blocks"),
         include_bytes!("testdata/IQ3_S.values"),
     ),
     (
-        GgmlType::IQ2_S,
+        NumberFormat::IQ2_S,
         include_bytes!("testdata/IQ2_S.blocks"),
         include_bytes!("testdata/IQ2_S.values"),
     ),
     (
-        GgmlType::Q2_K,
+        NumberFormat::Q2_K,
         include_bytes!("testdata/Q2_K.blocks"),
         include_bytes!("testdata/Q2_K.values"),
     ),
     (
-        GgmlType::Q3_K,
+        NumberFormat::Q3_K,
         include_bytes!("testdata/Q3_K.blocks"),
         include_bytes!("testdata/Q3_K.values"),
     ),
     (
-        GgmlType::Q4_K,
+        NumberFormat::Q4_K,
         include_bytes!("testdata/Q4_K.blocks"),
         include_bytes!("testdata/Q4_K.values"),
     ),
     (
-        GgmlType::IQ4_NL,
+        NumberFormat::IQ4_NL,
         include_bytes!("testdata/IQ4_NL.blocks"),
         include_bytes!("testdata/IQ4_NL.values"),
     ),
     (
-        GgmlType::IQ4_XS,
+        NumberFormat::IQ4_XS,
         include_bytes!("testdata/IQ4_XS.blocks"),
         include_bytes!("testdata/IQ4_XS.values"),
     ),
     (
-        GgmlType::Q4_0,
+        NumberFormat::Q4_0,
         include_bytes!("testdata/Q4_0.blocks"),
         include_bytes!("testdata/Q4_0.values"),
     ),
     (
-        GgmlType::Q4_1,
+        NumberFormat::Q4_1,
         include_bytes!("testdata/Q4_1.blocks"),
         include_bytes!("testdata/Q4_1.values"),
     ),
     (
-        GgmlType::Q5_0,
+        NumberFormat::Q5_0,
         include_bytes!("testdata/Q5_0.blocks"),
         include_bytes!("testdata/Q5_0.values"),
     ),
     (
-        GgmlType::Q5_1,
+        NumberFormat::Q5_1,
         include_bytes!("testdata/Q5_1.blocks"),
         include_bytes!("testdata/Q5_1.values"),
     ),
     (
-        GgmlType::Q2_0,
+        NumberFormat::Q2_0,
         include_bytes!("testdata/Q2_0.blocks"),
         include_bytes!("testdata/Q2_0.values"),
     ),
     (
-        GgmlType::F8_E4M3,
+        NumberFormat::F8_E4M3,
         include_bytes!("testdata/F8_E4M3.blocks"),
         include_bytes!("testdata/F8_E4M3.values"),
     ),
@@ -136,8 +136,8 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn decode(kind: GgmlType, bytes: &[u8]) -> Vec<f32> {
-    let layout = kind.layout().unwrap();
+fn decode(kind: NumberFormat, bytes: &[u8]) -> Vec<f32> {
+    let layout = kind.layout();
     let mut out = vec![0.0; bytes.len() / layout.bytes * layout.block];
     dequantize(kind, bytes, &mut out).unwrap();
     out
@@ -156,13 +156,13 @@ fn decoders_decode_as_dequantize_does() {
 
 #[test]
 fn e4m3_values_of_all_ones_are_no_numbers() {
-    let decoded = decode(GgmlType::F8_E4M3, &[0x7F, 0xFF]);
+    let decoded = decode(NumberFormat::F8_E4M3, &[0x7F, 0xFF]);
     assert!(decoded.iter().all(|value| value.is_nan()));
 }
 
 #[test]
 fn types_that_no_place_multiplies_are_none_of_weights() {
-    for kind in [GgmlType::Q8_1, GgmlType::I32, GgmlType::F8_E4M3] {
+    for kind in [NumberFormat::Q8_1, NumberFormat::I32, NumberFormat::F8_E4M3] {
         assert_eq!(WeightType::of(kind), None);
     }
 }
@@ -187,40 +187,42 @@ fn blocks_decode_bit_for_bit_as_gguf_py_decodes_them() {
 fn f32_is_copied() {
     let values = [1.5_f32, -0.0, f32::INFINITY, 3.25e-20];
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(decode(GgmlType::F32, &bytes), values);
+    assert_eq!(decode(NumberFormat::F32, &bytes), values);
 }
 
 #[test]
 fn lengths_must_match_whole_blocks() {
     let mut out = vec![0.0; 32];
     assert!(matches!(
-        dequantize(GgmlType::Q8_0, &[0; 33], &mut out),
+        dequantize(NumberFormat::Q8_0, &[0; 33], &mut out),
         Err(QuantError::Length { .. })
     ));
     assert!(matches!(
-        dequantize(GgmlType::Q8_0, &[0; 34], &mut out[..31]),
+        dequantize(NumberFormat::Q8_0, &[0; 34], &mut out[..31]),
         Err(QuantError::Length { .. })
     ));
     assert!(matches!(
-        dequantize(GgmlType::I32, &[0; 4], &mut out[..1]),
-        Err(QuantError::Unsupported(GgmlType::I32))
+        dequantize(NumberFormat::I32, &[0; 4], &mut out[..1]),
+        Err(QuantError::Unsupported(NumberFormat::I32))
     ));
 }
 
 /// Byte offsets of the f16 super-block scales each type multiplies all its values by.
-fn scale_offsets(kind: GgmlType) -> &'static [usize] {
+fn scale_offsets(kind: NumberFormat) -> &'static [usize] {
     match kind {
-        GgmlType::Q2_K => &[80, 82],
-        GgmlType::Q3_K => &[108],
-        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
-        GgmlType::Q6_K => &[208],
+        NumberFormat::Q2_K => &[80, 82],
+        NumberFormat::Q3_K => &[108],
+        NumberFormat::Q4_K | NumberFormat::Q5_K | NumberFormat::Q4_1 | NumberFormat::Q5_1 => {
+            &[0, 2]
+        }
+        NumberFormat::Q6_K => &[208],
         _ => &[0],
     }
 }
 
 /// A block of `kind` whose scales are small powers of two, so doubling them is exact.
-fn scaled_block(kind: GgmlType) -> impl Strategy<Value = Vec<u8>> {
-    let size = kind.layout().unwrap().bytes;
+fn scaled_block(kind: NumberFormat) -> impl Strategy<Value = Vec<u8>> {
+    let size = kind.layout().bytes;
     (vec(any::<u8>(), size), vec(-8_i32..8, 2)).prop_map(move |(mut block, exponents)| {
         for (&at, exponent) in scale_offsets(kind).iter().zip(exponents) {
             let scale = half::f16::from_f32(2.0_f32.powi(exponent));
@@ -230,7 +232,7 @@ fn scaled_block(kind: GgmlType) -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
-fn doubled(kind: GgmlType, mut block: Vec<u8>) -> Vec<u8> {
+fn doubled(kind: NumberFormat, mut block: Vec<u8>) -> Vec<u8> {
     for &at in scale_offsets(kind) {
         let scale = half::f16::from_le_bytes([block[at], block[at + 1]]);
         let twice = half::f16::from_f32(scale.to_f32() * 2.0);
@@ -239,27 +241,27 @@ fn doubled(kind: GgmlType, mut block: Vec<u8>) -> Vec<u8> {
     block
 }
 
-fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
+fn scaled_kind() -> impl Strategy<Value = (NumberFormat, Vec<u8>)> {
     prop_oneof![
-        Just(GgmlType::Q8_0),
-        Just(GgmlType::Q2_K),
-        Just(GgmlType::Q3_K),
-        Just(GgmlType::Q4_K),
-        Just(GgmlType::Q5_K),
-        Just(GgmlType::Q6_K),
-        Just(GgmlType::IQ2_XXS),
-        Just(GgmlType::IQ2_XS),
-        Just(GgmlType::IQ3_XXS),
-        Just(GgmlType::IQ1_S),
-        Just(GgmlType::IQ3_S),
-        Just(GgmlType::IQ2_S),
-        Just(GgmlType::IQ4_NL),
-        Just(GgmlType::IQ4_XS),
-        Just(GgmlType::Q4_0),
-        Just(GgmlType::Q4_1),
-        Just(GgmlType::Q5_0),
-        Just(GgmlType::Q5_1),
-        Just(GgmlType::Q2_0),
+        Just(NumberFormat::Q8_0),
+        Just(NumberFormat::Q2_K),
+        Just(NumberFormat::Q3_K),
+        Just(NumberFormat::Q4_K),
+        Just(NumberFormat::Q5_K),
+        Just(NumberFormat::Q6_K),
+        Just(NumberFormat::IQ2_XXS),
+        Just(NumberFormat::IQ2_XS),
+        Just(NumberFormat::IQ3_XXS),
+        Just(NumberFormat::IQ1_S),
+        Just(NumberFormat::IQ3_S),
+        Just(NumberFormat::IQ2_S),
+        Just(NumberFormat::IQ4_NL),
+        Just(NumberFormat::IQ4_XS),
+        Just(NumberFormat::Q4_0),
+        Just(NumberFormat::Q4_1),
+        Just(NumberFormat::Q5_0),
+        Just(NumberFormat::Q5_1),
+        Just(NumberFormat::Q2_0),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }
@@ -279,8 +281,8 @@ proptest! {
     #[test]
     fn blocks_decode_independently(blocks in vec(vec(any::<u8>(), 56), 1..4)) {
         let joined: Vec<u8> = blocks.concat();
-        let together = decode(GgmlType::IQ1_M, &joined);
-        let alone: Vec<f32> = blocks.iter().flat_map(|b| decode(GgmlType::IQ1_M, b)).collect();
+        let together = decode(NumberFormat::IQ1_M, &joined);
+        let alone: Vec<f32> = blocks.iter().flat_map(|b| decode(NumberFormat::IQ1_M, b)).collect();
         prop_assert_eq!(together.len(), alone.len());
         for (a, b) in together.iter().zip(&alone) {
             prop_assert_eq!(a.to_bits(), b.to_bits());
@@ -292,9 +294,9 @@ proptest! {
     #[test]
     fn mxfp4_values_double_with_the_exponent(mut block in vec(any::<u8>(), 17), e in 0_u8..252) {
         block[0] = e;
-        let once = decode(GgmlType::MXFP4, &block);
+        let once = decode(NumberFormat::MXFP4, &block);
         block[0] = e + 1;
-        let twice = decode(GgmlType::MXFP4, &block);
+        let twice = decode(NumberFormat::MXFP4, &block);
         for (a, b) in once.iter().zip(&twice) {
             prop_assert_eq!((a * 2.0).to_bits(), b.to_bits());
         }

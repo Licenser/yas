@@ -9,10 +9,10 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::Gguf;
 use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Ordinal};
 use crate::host;
 use crate::matrix::{Matrix, Region, Resident};
+use crate::model_files::ModelFiles;
 use crate::progress::Phase;
 use crate::timings::count;
 use crate::weights::Weights;
@@ -27,7 +27,7 @@ use stream::{Place, Readers, Stream};
 
 /// The places of a model's matrices, each taken before any is read.
 pub struct Plan<'a> {
-    gguf: &'a Gguf,
+    files: &'a ModelFiles,
     slots: Vec<Slot<'a>>,
     /// The experts whose matrices lie back to back in shared memory.
     #[cfg(feature = "share-weights")]
@@ -88,11 +88,11 @@ pub enum ReadError {
 }
 
 impl<'a> Plan<'a> {
-    /// A plan for matrices of `gguf`'s files.
+    /// A plan for matrices of `files`.
     #[must_use]
-    pub fn new(gguf: &'a Gguf) -> Self {
+    pub fn new(files: &'a ModelFiles) -> Self {
         Self {
-            gguf,
+            files,
             slots: Vec::new(),
             #[cfg(feature = "share-weights")]
             joined: shared::Joined::default(),
@@ -161,7 +161,7 @@ impl<'a> Plan<'a> {
     fn pieces(&self) -> Result<Vec<Piece>, ReadError> {
         let pieces = self.slots.iter().map(|slot| {
             let bytes = slot.matrix().bytes();
-            let from = self.gguf.locate(bytes).ok_or(ReadError::Outside)?;
+            let from = self.files.locate(bytes).ok_or(ReadError::Outside)?;
             let len = bytes.len();
             Ok(Piece { from, len })
         });
@@ -170,13 +170,16 @@ impl<'a> Plan<'a> {
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         #[cfg(feature = "share-weights")]
-        if let Some(share) = self.gguf.share() {
+        if let Some(share) = self.files.share() {
             return self.read_shared(share, sizes, readers);
         }
         let to_memory = self.in_memory();
         let pieces = self.pieces()?;
         let Self {
-            gguf, slots, locks, ..
+            files,
+            slots,
+            locks,
+            ..
         } = self;
         let free = host::lockable();
         fits(to_memory, free)?;
@@ -193,11 +196,11 @@ impl<'a> Plan<'a> {
                 Slot::Gpu(gpu, _, copy) => Place::Gpu(gpu, copy),
             })
             .collect();
-        let progress = gguf.progress();
+        let progress = files.progress();
         let to_gpus = pieces.iter().map(|piece| piece.len).sum::<usize>() - to_memory.0;
         progress.expect(to_memory, Bytes(to_gpus));
         progress.enter(Phase::Reading);
-        let paths = gguf.paths().collect();
+        let paths = files.paths().collect();
         let how = (
             sizes,
             readers,
@@ -206,7 +209,7 @@ impl<'a> Plan<'a> {
         let copied = distinct(&pieces);
         let (timed, speeds) = Stream::new(paths, pieces, places, how, progress).run()?;
         progress.read_at(speeds);
-        gguf.copied(copied);
+        files.copied(copied);
         let pinning = locks.or_else(|| slots.iter().find_map(Slot::on_gpu));
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))

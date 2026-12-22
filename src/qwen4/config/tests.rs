@@ -1,6 +1,6 @@
 use super::{Config, ConfigError, Mixer};
-use crate::gguf::{Metadata, MetadataError, Value};
 use crate::gpu::{Bytes, GpuError, in_turn};
+use crate::model_files::{Metadata, MetadataError, Value};
 use crate::qwen4::kernels::Kernels;
 use crate::tokens::TokenId;
 

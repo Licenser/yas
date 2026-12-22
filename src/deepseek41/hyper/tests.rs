@@ -3,9 +3,9 @@ use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
 use crate::deepseek41::load::{Loader, Sublayer};
-use crate::gguf::GgmlType;
 use crate::gpu::{Each, Gpu, Slice, architecture};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::NumberFormat;
 use crate::ops::rms_norm;
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
@@ -180,7 +180,7 @@ fn a_zero_stream_mixes_by_the_base_alone() {
         let steps = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
         let weights: Vec<f32> = steps.into_iter().cycle().take(24 * COPIES * DIM).collect();
         let bytes = bytes(&weights);
-        let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
+        let project = Matrix::new(NumberFormat::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
         let base = [vec![-1000.0; COPIES], vec![0.0; 20]].concat();
         let mut hyper = HyperConnection::new(
             Weights::Host(Resident::copy(project)),
@@ -215,7 +215,7 @@ proptest! {
         stream in vec(-10.0_f32..10.0, COPIES * DIM),
     ) {
         let bytes = bytes(&weights);
-        let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
+        let project = Matrix::new(NumberFormat::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
         let hyper = HyperConnection::new(Weights::Host(Resident::copy(project)), base, scale.try_into().unwrap(), &SIZES, 1e-6);
         let [mix] = hyper.mix(&stream).try_into().unwrap();
         let comb = mix.comb();
@@ -340,7 +340,7 @@ proptest! {
             Some((project, base, scale)) => {
                 let bytes = bytes(&project);
                 let shape = [width as u64, COEFFICIENTS as u64];
-                let project = Matrix::new(GgmlType::F32, &shape, &bytes).unwrap();
+                let project = Matrix::new(NumberFormat::F32, &shape, &bytes).unwrap();
                 let project = Weights::Host(Resident::copy(project));
                 let mut hyper = HyperConnection::new(project, base, scale, &SIZES, eps);
                 let want: Vec<f32> =
@@ -375,7 +375,7 @@ fn hyper_on_gpu(
 ) -> HyperConnection<'static> {
     let shape = [width as u64, COEFFICIENTS as u64];
     let bytes = bytes(project);
-    let project = Matrix::new(GgmlType::F32, &shape, &bytes).unwrap();
+    let project = Matrix::new(NumberFormat::F32, &shape, &bytes).unwrap();
     let project = Weights::Host(Resident::copy(project));
     let mut hyper = HyperConnection::new(project, base, scale, &SIZES, 1e-6);
     onto(hyper.weights_mut(), gpu);

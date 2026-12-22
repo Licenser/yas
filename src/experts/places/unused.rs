@@ -9,9 +9,9 @@ use super::{Places, State};
 use crate::experts::costs::After;
 use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
-use crate::gguf::Location;
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::matrix::{Matrix, Region, Space};
+use crate::model_files::Location;
 use crate::stats::ExpertCount;
 use crate::threads::crew;
 use std::fs::File;
@@ -280,9 +280,9 @@ impl State<'_> {
     /// The parts of the files that hold an expert.
     fn parts(&self, (row, id): Owner) -> Vec<Part> {
         let layer = self.layer(row);
-        let paths: Vec<_> = layer.gguf.paths().collect();
+        let paths: Vec<_> = layer.files.paths().collect();
         let part = |matrix: &Matrix| {
-            let (bytes, from) = (matrix.bytes().len(), layer.gguf.locate(matrix.bytes()));
+            let (bytes, from) = (matrix.bytes().len(), layer.files.locate(matrix.bytes()));
             let Location { file, at } = from.expect("an expert in the model's files");
             let path = paths[file].to_owned();
             (0..bytes).step_by(PIECE).map(move |from| Part {

@@ -2,9 +2,9 @@ use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Warned, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
-use crate::gguf::{Metadata, Value as Stated};
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
+use crate::model_files::{Metadata, Value as Stated};
 use crate::openai::{
     Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Logprob, Message,
     ModelId, Temperature, Timings, TokenLogprob, TopK, TopP,

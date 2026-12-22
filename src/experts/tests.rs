@@ -12,9 +12,9 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Each, Gpu, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
 use crate::quant::WeightType;
 use crate::rows::{Biased, RowKernels, Score};
@@ -38,8 +38,8 @@ static KERNELS: LazyLock<Each<RowKernels<'static>>> =
 static TINY: LazyLock<Reference> = LazyLock::new(|| Reference::open("tiny.gguf"));
 
 /// The files of layers 64 wide with experts of floats, in int8 and some of either.
-static LAYER_FILES: LazyLock<[&Gguf; 3]> = LazyLock::new(|| {
-    let (floats, int8) = ([GgmlType::BF16; 3], [GgmlType::Q8_0; 3]);
+static LAYER_FILES: LazyLock<[&ModelFiles; 3]> = LazyLock::new(|| {
+    let (floats, int8) = ([NumberFormat::BF16; 3], [NumberFormat::Q8_0; 3]);
     [
         drawn(26, 64, |_| floats),
         drawn(27, 64, |_| int8),
@@ -70,7 +70,7 @@ fn tiny_on(
 
 /// The layer in `gguf`, whose tokens go to two experts each, on `cards` as [`tiny_on`].
 fn drawn_on(
-    gguf: &'static Gguf,
+    gguf: &'static ModelFiles,
     cards: impl IntoIterator<Item = &'static Gpu>,
     seat: impl Fn(usize) -> Seat,
 ) -> Laid<'static> {
@@ -79,7 +79,7 @@ fn drawn_on(
 
 /// As [`drawn_on`], the experts activated by `activation`.
 fn activated_on(
-    gguf: &'static Gguf,
+    gguf: &'static ModelFiles,
     activation: Activation,
     cards: impl IntoIterator<Item = &'static Gpu>,
     seat: impl Fn(usize) -> Seat,
@@ -197,7 +197,7 @@ fn a_layer_gives_the_references_outputs_wherever_its_experts_lie() {
 fn a_router_reads_rows_of_a_width_of_its_own() {
     let mut rng = StdRng::seed_from_u64(43);
     let (dim, beyond) = (128, 64);
-    let file = drawn(43, dim, |_| [GgmlType::Q8_0; 3]);
+    let file = drawn(43, dim, |_| [NumberFormat::Q8_0; 3]);
     let scores = file.tensor("router").unwrap();
     // Each row of scores, then zeros for the floats past the experts' width.
     let padded = |row: &[u8]| [row, &vec![0; beyond * 4]].concat();
@@ -205,7 +205,7 @@ fn a_router_reads_rows_of_a_width_of_its_own() {
         .flat_map(padded)
         .collect();
     let dims = [(dim + beyond) as u64, EXPERTS as u64];
-    let wide = Matrix::new(GgmlType::F32, &dims, wide.leak()).unwrap();
+    let wide = Matrix::new(NumberFormat::F32, &dims, wide.leak()).unwrap();
     for tokens in [1, 3, 40] {
         let x = evenly(tokens * dim, &mut rng);
         let by: Vec<f32> = (x.chunks_exact(dim))
@@ -232,7 +232,7 @@ fn a_router_reads_rows_of_a_width_of_its_own() {
 fn picks_the_gpu_runs_by_itself_leave_gaps_for_experts_elsewhere() {
     let mut rng = StdRng::seed_from_u64(41);
     let (dim, used) = (256, 4);
-    let files = [GgmlType::Q8_0, GgmlType::IQ1_M].map(|kind| drawn(42, dim, |_| [kind; 3]));
+    let files = [NumberFormat::Q8_0, NumberFormat::IQ1_M].map(|kind| drawn(42, dim, |_| [kind; 3]));
     let layers = [(files[0], GATED), (files[1], GATED), (files[1], SQUARED)];
     for ((file, activation), cards) in layers
         .into_iter()
@@ -289,7 +289,7 @@ fn softmax_routes_are_the_gpus() {
         let gpu = kernels.gpu;
         let mut rng = StdRng::seed_from_u64(17);
         let (experts, used) = (256, 8);
-        let project = Matrix::new(GgmlType::F32, &[1, 256], &[0; 4 * 256]).unwrap();
+        let project = Matrix::new(NumberFormat::F32, &[1, 256], &[0; 4 * 256]).unwrap();
         let picking = Picking {
             score: Score::Softmax,
             used,
@@ -322,7 +322,7 @@ fn softmax_routes_are_the_gpus() {
 #[test]
 fn experts_add_to_the_output_they_are_given() {
     let mut rng = StdRng::seed_from_u64(23);
-    let file = drawn(5, 128, |_| [GgmlType::Q8_0; 3]);
+    let file = drawn(5, 128, |_| [NumberFormat::Q8_0; 3]);
     for cards in cards() {
         let kernels = RowKernels::new(cards[0]).unwrap();
         for (lie, seat) in LIES {
@@ -357,7 +357,7 @@ fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
         let mut rng = StdRng::seed_from_u64(10);
         let (dim, tokens) = (256, 40);
         let x = evenly(tokens * dim, &mut rng);
-        let kinds = |_| [GgmlType::IQ1_M; 3];
+        let kinds = |_| [NumberFormat::IQ1_M; 3];
         let exact = drawn_on(drawn_as(11, dim, kinds, decoded), [], |_| MEMORY);
         let layer = drawn_on(drawn(11, dim, kinds), [gpu], |_| on(0));
         // The routed experts' share: the outputs less the shared expert's, which runs alone.
@@ -397,9 +397,9 @@ fn off_by(got: &[f32], want: &[f32]) -> f64 {
 #[test]
 fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(13);
-    let types = |e: usize| [[GgmlType::Q8_0, GgmlType::F32, GgmlType::BF16][e % 3]; 3];
+    let types = |e: usize| [[NumberFormat::Q8_0, NumberFormat::F32, NumberFormat::BF16][e % 3]; 3];
     let files = [
-        drawn(14, 160, |_| [GgmlType::Q8_0; 3]),
+        drawn(14, 160, |_| [NumberFormat::Q8_0; 3]),
         drawn(14, 128, types),
     ];
     for (dim, file, activation) in [
@@ -435,14 +435,14 @@ struct Copied {
 
 impl Copied {
     /// The layer in `gguf`, with copies of the experts `there` names.
-    fn new(gpu: &'static Gpu, gguf: &'static Gguf, there: impl Fn(usize) -> bool) -> Self {
+    fn new(gpu: &'static Gpu, gguf: &'static ModelFiles, there: impl Fn(usize) -> bool) -> Self {
         Self::activated(gpu, gguf, GATED, there)
     }
 
     /// As [`Copied::new`], the experts activated by `activation`.
     fn activated(
         gpu: &'static Gpu,
-        gguf: &'static Gguf,
+        gguf: &'static ModelFiles,
         activation: Activation,
         there: impl Fn(usize) -> bool,
     ) -> Self {
@@ -491,11 +491,11 @@ fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
         let mut rng = StdRng::seed_from_u64(16);
-        let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
-        let each = |e| [[GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::IQ3_S][e % 3]; 3];
+        let steps = |_| [NumberFormat::Q8_0, NumberFormat::Q8_0, NumberFormat::IQ1_M];
+        let each = |e| [[NumberFormat::Q8_0, NumberFormat::IQ1_M, NumberFormat::IQ3_S][e % 3]; 3];
         let files = [
-            (drawn(17, 128, |_| [GgmlType::Q8_0; 3]), GATED),
-            (drawn(17, 256, |_| [GgmlType::IQ1_M; 3]), GATED),
+            (drawn(17, 128, |_| [NumberFormat::Q8_0; 3]), GATED),
+            (drawn(17, 256, |_| [NumberFormat::IQ1_M; 3]), GATED),
             (drawn(17, 256, steps), GATED),
             (drawn(17, 256, each), GATED),
             (drawn(17, 256, each), SQUARED),
@@ -527,9 +527,9 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         let mut rng = StdRng::seed_from_u64(21);
         let bits = |out: &Slice<f32>| bits(&gpu.download(out).unwrap());
         for (kind, activation) in [
-            (GgmlType::Q8_0, GATED),
-            (GgmlType::IQ1_M, GATED),
-            (GgmlType::IQ1_M, SQUARED),
+            (NumberFormat::Q8_0, GATED),
+            (NumberFormat::IQ1_M, GATED),
+            (NumberFormat::IQ1_M, SQUARED),
         ] {
             let file = drawn(22, 256, |_| [kind; 3]);
             let Copied { moe, copies } = Copied::activated(gpu, file, activation, |_| true);
@@ -576,8 +576,8 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
             }
         }
         let kinds = |e: usize| match e {
-            EXPERTS => [GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::Q8_0],
-            _ => [GgmlType::Q8_0; 3],
+            EXPERTS => [NumberFormat::Q8_0, NumberFormat::IQ1_M, NumberFormat::Q8_0],
+            _ => [NumberFormat::Q8_0; 3],
         };
         let mixed = Copied::new(gpu, drawn(23, 256, kinds), |_| false).moe;
         let x = gpu.upload(&evenly(3 * mixed.width(), &mut rng)).unwrap();
@@ -650,7 +650,9 @@ fn a_bias_steers_what_it_is_added_to() {
 #[test]
 fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(19);
-    let file = drawn(20, 128, |e| [[GgmlType::BF16, GgmlType::F32][e % 2]; 3]);
+    let file = drawn(20, 128, |e| {
+        [[NumberFormat::BF16, NumberFormat::F32][e % 2]; 3]
+    });
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
         for activation in [GATED, Activation::SwiGlu { limit: 0.05 }, SQUARED] {
@@ -680,7 +682,7 @@ fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
 #[test]
 fn an_expert_without_a_gate_squares_its_clamped_products() {
     let dim = 64;
-    let moe = layer_of(drawn(44, dim, |_| [GgmlType::F32; 3]), 2, SQUARED);
+    let moe = layer_of(drawn(44, dim, |_| [NumberFormat::F32; 3]), 2, SQUARED);
     let x = evenly(dim, &mut StdRng::seed_from_u64(45));
     let file = moe.routed.file(ExpertId(0));
     let times = |matrix: &Matrix, x: &[f32]| -> Vec<f32> {
@@ -720,7 +722,7 @@ fn a_failed_step_fails_the_steps_waiting_on_it() {
 #[test]
 fn a_zero_limit_clamps_nothing() {
     let dim = 128;
-    let file = drawn(24, dim, |_| [GgmlType::BF16; 3]);
+    let file = drawn(24, dim, |_| [NumberFormat::BF16; 3]);
     let x = evenly(dim, &mut StdRng::seed_from_u64(25));
     let outputs = |limit| {
         let mut outputs = vec![0.0; dim];
@@ -755,7 +757,7 @@ proptest! {
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
         let picking = Picking { score: Score::SqrtSoftplus, used, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
-        let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
+        let project = Matrix::new(NumberFormat::F32, &[1, experts as u64], &bytes).unwrap();
         let router = Router::new(Weights::Host(Resident::copy(project)), bias, picking);
         let choices = router.choose(&scores, &router.biased(&[], &scores));
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
@@ -784,7 +786,7 @@ fn scoring(score: Score, bias: Vec<f32>, used: usize, normalize: bool) -> Router
         normalize,
     };
     let bytes = vec![0; experts * 4];
-    let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
+    let project = Matrix::new(NumberFormat::F32, &[1, experts as u64], &bytes).unwrap();
     Router::new(Weights::Host(Resident::copy(project)), bias, picking)
 }
 
@@ -889,7 +891,7 @@ proptest! {
 #[test]
 fn a_steered_layer_runs_the_picks_steered_to_its_card() {
     let mut rng = StdRng::seed_from_u64(31);
-    let (dim, file) = (256, drawn(32, 256, |_| [GgmlType::IQ1_M; 3]));
+    let (dim, file) = (256, drawn(32, 256, |_| [NumberFormat::IQ1_M; 3]));
     let x = evenly((STEP_TOKENS + 1) * dim, &mut rng);
     let bonus = ExpertBonus::try_from(1.0).unwrap();
     let host = drawn_on(file, [], |_| MEMORY).moe;
@@ -990,12 +992,12 @@ proptest! {
 thread_local! {
     /// A layer of `IQ1_M` experts, all on a GPU of each architecture.
     static ON_GPU: Each<Copied> =
-        Each::new(|gpu| Copied::new(gpu, drawn(20, 256, |_| [GgmlType::IQ1_M; 3]), |_| true));
+        Each::new(|gpu| Copied::new(gpu, drawn(20, 256, |_| [NumberFormat::IQ1_M; 3]), |_| true));
 
     /// A layer of experts in memory of the types the host multiplies, gate and up of one type or
     /// of two, their activations clamped.
     static IN_MEMORY: Laid<'static> = {
-        let (xxs, xs, m) = (GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M);
+        let (xxs, xs, m) = (NumberFormat::IQ2_XXS, NumberFormat::IQ2_XS, NumberFormat::IQ1_M);
         let mixes = [[xxs; 3], [m; 3], [xs; 3], [xxs, xxs, m], [xxs, xs, m]];
         let file = drawn(22, 256, |e| mixes[e % mixes.len()]);
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)

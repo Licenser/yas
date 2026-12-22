@@ -14,9 +14,9 @@ use crate::experts::limits::{AHEAD_SHARE, AT_ONCE, LENT_PIECE};
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
-use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
@@ -47,22 +47,22 @@ pub(super) const DIM: usize = 256;
 const LONG: usize = 1100;
 
 /// The file of a layer of `IQ1_M` experts drawn from `seed`.
-pub(super) fn layer(seed: u64) -> &'static Gguf {
-    drawn(seed, DIM, |_| [GgmlType::IQ1_M; 3])
+pub(super) fn layer(seed: u64) -> &'static ModelFiles {
+    drawn(seed, DIM, |_| [NumberFormat::IQ1_M; 3])
 }
 
 /// The bytes an expert of the layer takes of a card.
-pub(super) fn span(file: &Gguf) -> Bytes {
+pub(super) fn span(file: &ModelFiles) -> Bytes {
     Slot::span(layer_in(file, 2, 0.0).routed.sizes(ExpertId(0)).each())
 }
 
 /// Room for `experts` experts of the layer, and the page tables of the others.
-fn room(file: &Gguf, experts: usize) -> Bytes {
+fn room(file: &ModelFiles, experts: usize) -> Bytes {
     Bytes(span(file).0 * experts + span(file).0 / 2)
 }
 
 /// The bytes of an expert of the layer.
-fn bytes(file: &Gguf) -> usize {
+fn bytes(file: &ModelFiles) -> usize {
     let sizes = layer_in(file, 2, 0.0).routed.sizes(ExpertId(0));
     sizes.each().map(|size| size.0).sum()
 }
@@ -91,7 +91,7 @@ pub(super) fn assert_within(most: f64, got: &[f32], want: &[f32], what: &str) {
 /// The layer of `file` as a model loads it on the first of `cards`, with at most `experts` experts on
 /// each, and passes of up to [`LONG`] tokens.
 pub(super) fn loaded<'a>(
-    file: &'a Gguf,
+    file: &'a ModelFiles,
     cards: impl IntoIterator<Item = &'a Gpu>,
     experts: usize,
     profile: Option<&Profile>,
@@ -108,13 +108,13 @@ pub(super) fn loaded<'a>(
 /// The layers of `files`, each a network of its own, whose experts lie together among `cards`, the
 /// first of which runs the layers in passes of up to `pass` tokens.
 fn together<'a>(
-    files: &[&'a Gguf],
+    files: &[&'a ModelFiles],
     cards: &[&'a Gpu],
     settings: Settings,
     pass: usize,
 ) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     let places = Places::new(cards.iter().copied(), settings).unwrap();
-    let join = |(row, file): (usize, &&'a Gguf)| {
+    let join = |(row, file): (usize, &&'a ModelFiles)| {
         let mut layer = layer_in(file, 2, 0.0);
         places.join(file, row, &mut layer, Runs::ALL);
         read_dense(&mut layer, Some(cards[0]));
@@ -743,7 +743,7 @@ fn takes(prices: &mut Prices, seconds: f64) {
 fn long_passes_copy_ahead_what_the_link_has_time_for() {
     let mut rng = StdRng::seed_from_u64(63);
     // Experts of more bytes than the rows of the tokens.
-    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    let file = drawn(64, DIM, |_| [NumberFormat::F32; 3]);
     let x = tokens(LONG, &mut rng);
     let moe = layer_in(file, 2, 0.0);
     let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
@@ -773,7 +773,8 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
 fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
     let mut rng = StdRng::seed_from_u64(70);
     let alike = |seed, kind| drawn_alike(8, seed, DIM, kind);
-    let files = [(71, GgmlType::IQ1_M), (72, GgmlType::Q8_0)].map(|(seed, kind)| alike(seed, kind));
+    let files =
+        [(71, NumberFormat::IQ1_M), (72, NumberFormat::Q8_0)].map(|(seed, kind)| alike(seed, kind));
     let x = tokens(LONG, &mut rng);
     let [small, large] = files.map(|file| layer_in(file, 2, 0.0).routed.apart(ExpertId(0)));
     assert!(large > small);
@@ -805,7 +806,7 @@ fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
 #[test]
 fn copies_ahead_go_over_until_a_wait_ends() {
     let mut rng = StdRng::seed_from_u64(66);
-    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    let file = drawn(64, DIM, |_| [NumberFormat::F32; 3]);
     let x = tokens(LONG, &mut rng);
     let moe = layer_in(file, 2, 0.0);
     let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
@@ -847,7 +848,7 @@ fn copies_ahead_go_over_until_a_wait_ends() {
 #[test]
 fn copies_ahead_are_the_hottest_by_the_read_heats() {
     let mut rng = StdRng::seed_from_u64(68);
-    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    let file = drawn(64, DIM, |_| [NumberFormat::F32; 3]);
     for [card, _] in one_card() {
         let laid = loaded(file, [card], 2, None);
         let mut state = laid.places.state();
@@ -901,7 +902,7 @@ fn copies_ahead_are_the_hottest_by_the_read_heats() {
 #[test]
 fn long_passes_copy_ahead_while_a_layer_waits() {
     let mut rng = StdRng::seed_from_u64(67);
-    let files = [64, 65].map(|seed| drawn(seed, DIM, |_| [GgmlType::F32; 3]));
+    let files = [64, 65].map(|seed| drawn(seed, DIM, |_| [NumberFormat::F32; 3]));
     let x = tokens(LONG, &mut rng);
     let want = files.map(|file| {
         let moe = layer_in(file, 2, 0.0);
@@ -973,9 +974,9 @@ fn the_longest_pass_finds_its_memory_locked() {
 #[test]
 fn experts_of_any_layer_make_way_for_those_of_any_other() {
     let mut rng = StdRng::seed_from_u64(60);
-    let small = |experts, seed| drawn_alike(experts, seed, DIM, GgmlType::IQ1_M);
+    let small = |experts, seed| drawn_alike(experts, seed, DIM, NumberFormat::IQ1_M);
     let (first, last) = (small(8, 61), small(6, 62));
-    let (large, middle) = (drawn_alike(5, 63, DIM, GgmlType::Q8_0), small(5, 64));
+    let (large, middle) = (drawn_alike(5, 63, DIM, NumberFormat::Q8_0), small(5, 64));
     let bytes = |file| (layer_in(file, 2, 0.0).routed.sizes(ExpertId(0))).map(|size| size.0);
     let bytes = |file| bytes(file).iter().sum::<usize>();
     let cases = [
@@ -1052,8 +1053,8 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
 /// that gave it up before the copy is queued: here that one is back by then, in a smaller place.
 #[test]
 fn an_expert_gets_the_place_chosen_for_it() {
-    let large = drawn_alike(5, 65, DIM, GgmlType::Q8_0);
-    let small = drawn_alike(8, 66, DIM, GgmlType::IQ1_M);
+    let large = drawn_alike(5, 65, DIM, NumberFormat::Q8_0);
+    let small = drawn_alike(8, 66, DIM, NumberFormat::IQ1_M);
     let [wide, moving, narrow] = [(0, ExpertId(0)), (1, ExpertId(0)), (1, ExpertId(1))];
     for [gpu, _] in one_card() {
         let seat = |expert| if expert == moving { on(0) } else { both(0) };
@@ -1115,7 +1116,7 @@ fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
 /// The layers of as many networks as memory needs to read one's experts from disk, on the first of
 /// `cards`, or on the host without one, each expert where `seat` says.
 pub(super) fn laid_by<'a>(
-    files: &[&'a Gguf],
+    files: &[&'a ModelFiles],
     cards: impl IntoIterator<Item = &'a Gpu>,
     seat: impl Fn(Owner) -> Seat,
 ) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
@@ -1124,7 +1125,7 @@ pub(super) fn laid_by<'a>(
 
 /// As [`laid_by`], with `settings`, the last `looped` layers a drafter's, which steps run once more.
 pub(super) fn laid_in<'a>(
-    files: &[&'a Gguf],
+    files: &[&'a ModelFiles],
     cards: impl IntoIterator<Item = &'a Gpu>,
     settings: Settings,
     seat: impl Fn(Owner) -> Seat,
@@ -1132,7 +1133,7 @@ pub(super) fn laid_in<'a>(
 ) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     let places = Places::new(cards, settings).unwrap();
     let gpu = places.first();
-    let join = |(row, file): (usize, &&'a Gguf)| {
+    let join = |(row, file): (usize, &&'a ModelFiles)| {
         let mut layer = layer_in(file, 2, 0.0);
         if row + looped < files.len() {
             places.join(file, row, &mut layer, Runs::ALL);
@@ -1160,7 +1161,7 @@ fn half_on_disk((_, ExpertId(id)): Owner) -> Seat {
 /// token and for many; those picked are in memory then, and as many others on disk.
 #[test]
 fn experts_on_disk_run_as_those_in_memory() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(900 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(900 + seed)).collect();
     let gpus = iter::once(None).chain(one_card().map(|[gpu, _]| Some(gpu)));
     for gpu in gpus {
         let (memory, expected) = laid_by(&files, gpu, |_| MEMORY);
@@ -1194,7 +1195,7 @@ fn experts_on_disk_run_as_those_in_memory() {
 /// ahead of it, as one that memory holds whole; as many are on disk after a pass, whole or given up.
 #[test]
 fn long_passes_run_experts_on_disk() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(920 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(920 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(18);
     let x = tokens(LONG, &mut rng);
     for [gpu, _] in one_card() {
@@ -1244,10 +1245,10 @@ fn smaller_experts_from_disk_leave_larger_ones_their_places() {
     let x = tokens(LONG, &mut rng);
     for large in [2, 4, 7] {
         let file = |row: usize| {
-            let kind = [GgmlType::IQ1_M, GgmlType::Q8_0][usize::from(row == large)];
+            let kind = [NumberFormat::IQ1_M, NumberFormat::Q8_0][usize::from(row == large)];
             drawn(960 + row as u64, DIM, |_| [kind; 3])
         };
-        let files: Vec<&Gguf> = (0..10).map(file).collect();
+        let files: Vec<&ModelFiles> = (0..10).map(file).collect();
         let settings = Settings {
             card: room(files[0], 6),
             most: Some(Bytes(33 * bytes(files[0]) + EXPERTS * bytes(files[large]))),
@@ -1291,7 +1292,7 @@ fn the_few_places_experts_need_are_taken_all_the_same() {
 /// Reads from disk that a layer waits for are timed where they are of one expert.
 #[test]
 fn reads_of_one_expert_are_timed() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(980 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(980 + seed)).collect();
     let (places, layers) = laid_by(&files, None, half_on_disk);
     let mut rng = StdRng::seed_from_u64(22);
     let mut alone = 0;
@@ -1310,7 +1311,7 @@ fn reads_of_one_expert_are_timed() {
 /// Reads from disk that a layer waits for are timed by how many experts they bring at once.
 #[test]
 fn reads_are_timed_by_how_many_experts_come_at_once() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1060 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(1060 + seed)).collect();
     let (places, layers) = laid_by(&files, None, half_on_disk);
     let mut rng = StdRng::seed_from_u64(26);
     let mut reads = BTreeMap::new();
@@ -1332,7 +1333,7 @@ fn reads_are_timed_by_how_many_experts_come_at_once() {
 /// once it timed both; a host without cards tells of none.
 #[test]
 fn the_host_tells_how_fast_it_read_and_ran_experts() {
-    let files: Vec<&Gguf> = (0..2).map(|seed| layer(990 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..2).map(|seed| layer(990 + seed)).collect();
     let (places, _) = laid_by(&files, None, half_on_disk);
     let lanes = |places: &Places| serde_json::to_value(places.lanes()).unwrap();
     let each = places.state().layer(0).needs(ExpertId(0));
@@ -1419,7 +1420,7 @@ fn held_twice(places: &Places) -> usize {
 /// the host takes a nanosecond and a read from disk `read` seconds a byte, and at most `ram` bytes of
 /// memory hold experts on the GPU too.
 fn tight(
-    files: &[&'static Gguf],
+    files: &[&'static ModelFiles],
     gpu: &'static Gpu,
     seat: impl Fn(usize) -> Seat,
     read: f64,
@@ -1445,7 +1446,7 @@ fn tight(
 /// within the memory for copies; the outputs stay the same, also for tokens that pick every expert.
 #[test]
 fn the_coldest_make_way_for_copies_where_that_saves_time() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1000 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(1000 + seed)).collect();
     let seat = |id| match id {
         0 | 1 => on(0),
         6 | 7 => DISK,
@@ -1499,7 +1500,7 @@ fn the_coldest_make_way_for_copies_where_that_saves_time() {
 /// card and back to memory, by the bytes of an expert.
 #[test]
 fn the_copies_of_swaps_are_timed_each_way() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1040 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(1040 + seed)).collect();
     let seat = |id| match id {
         0 | 1 => on(0),
         6 | 7 => DISK,
@@ -1549,7 +1550,7 @@ fn on_first_card(places: &Places<'static>, gpu: &Gpu) -> BTreeMap<(usize, usize)
 /// expert keeps its place and its bytes.
 #[test]
 fn ways_that_passes_leave_unused_are_timed_between_them() {
-    let files: Vec<&Gguf> = (0..3).map(|seed| layer(1070 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..3).map(|seed| layer(1070 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(27);
     let x = tokens(40, &mut rng);
     let gpus = one_card().map(|[gpu, _]| Some(gpu));
@@ -1588,7 +1589,7 @@ fn ways_that_passes_leave_unused_are_timed_between_them() {
 /// text brings from disk, which leaves fewer there; until then, as many stay as at first.
 #[test]
 fn copies_without_use_give_their_places_to_experts_from_disk() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1020 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(1020 + seed)).collect();
     let seat = |id| match id {
         0..4 => both(0),
         6 | 7 => DISK,
@@ -1615,7 +1616,7 @@ fn copies_without_use_give_their_places_to_experts_from_disk() {
 /// An expert whose file ends early fails its pass, and the next passes run.
 #[test]
 fn a_failed_read_fails_its_pass_alone() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(940 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(940 + seed)).collect();
     let (places, layers) = laid_by(&files, None, half_on_disk);
     let mut rng = StdRng::seed_from_u64(19);
     let x = tokens(40, &mut rng);

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::{Metadata, MetadataError, Value};
+use crate::model_files::{Metadata, MetadataError, Value};
 use crate::rows::Score;
 
 /// The settings that say how experts are scored, by id and by name.

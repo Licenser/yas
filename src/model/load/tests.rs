@@ -6,11 +6,11 @@ use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
 use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
-use crate::gguf::fixture::{model, parts};
-use crate::gguf::{GgmlType, Gguf, Metadata, TensorRef, Value};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::model::asked::tests::nothing;
 use crate::model::{self, Model, Sequence};
+use crate::model_files::fixture::{model, parts};
+use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
 use crate::tokens::TokenId;
@@ -147,7 +147,7 @@ fn a_load_tells_the_drafters_bytes_too() {
 
 /// The model `gguf` as two files: its trunk, and its next-token layer with the settings a drafter's
 /// file gives.
-fn split(gguf: &Gguf) -> [Gguf; 2] {
+fn split(gguf: &ModelFiles) -> [ModelFiles; 2] {
     let (settings, tensors) = parts(gguf);
     let count = |(key, value): &(String, Value)| match value {
         Value::U32(count) if key.ends_with(".block_count") => Some(*count),
@@ -215,7 +215,7 @@ fn a_drafters_file_brings_the_next_token_layer() {
         let itself = Architecture::of(whole.metadata()).unwrap();
         for gpu in own_of_each_architecture() {
             let [joined, own] =
-                [(&opened.architecture, &opened.gguf), (&itself, whole)].map(|(it, gguf)| {
+                [(&opened.architecture, &opened.files), (&itself, whole)].map(|(it, gguf)| {
                     let places = Places::new([&*gpu], Settings::default()).unwrap();
                     let own = Drafting {
                         drafter: None,
@@ -277,7 +277,7 @@ fn drafting_experts_are_rounded_where_memory_is_short() {
     let files = wholes.map(split);
     let of_deepseek = Reference::drafter_of_other_experts();
     let beside = of_deepseek.gguf().paths().next().unwrap().to_owned();
-    let path = |gguf: &Gguf| gguf.paths().next().unwrap().to_owned();
+    let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();
     let mut cases = vec![(file("tiny.gguf"), DraftSource::File(beside))];
     for (whole, [trunk, layer]) in wholes.iter().zip(&files) {
         cases.push((path(trunk), DraftSource::File(path(layer))));
@@ -301,12 +301,13 @@ fn drafting_experts_are_rounded_where_memory_is_short() {
             };
             let (mut opened, _) = Opened::open(&path, asked, &Arc::default()).unwrap();
             opened.round_where_short(&[free]).unwrap();
-            let coarse = |gguf: &Gguf| {
-                let coarse = (gguf.tensors()).filter(|(_, tensor)| tensor.kind == GgmlType::Q2_0);
+            let coarse = |gguf: &ModelFiles| {
+                let coarse =
+                    (gguf.tensors()).filter(|(_, tensor)| tensor.kind == NumberFormat::Q2_0);
                 coarse.map(|(name, _)| name.to_owned()).collect::<Vec<_>>()
             };
-            let (own, drafter) = (&opened.gguf, opened.drafter.as_ref());
-            let experts = |gguf: &Gguf, prefix: &str| {
+            let (own, drafter) = (&opened.files, opened.drafter.as_ref());
+            let experts = |gguf: &ModelFiles, prefix: &str| {
                 let named = |name: &str| name.starts_with(prefix) && name.contains("_exps.");
                 let whole = |tensor: TensorRef| tensor.shape.dims()[0].is_multiple_of(64);
                 let experts = gguf.tensors().filter(|(name, _)| named(name));

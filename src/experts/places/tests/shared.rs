@@ -8,10 +8,10 @@ use std::fs::File;
 use std::time::Instant;
 
 /// The files of `files`, opened anew, whose weights lie in `memory`.
-fn shared(files: &[&Gguf], memory: &File) -> Vec<Gguf> {
+fn shared(files: &[&ModelFiles], memory: &File) -> Vec<ModelFiles> {
     let memory = Shared::open(&crate::shared::tests::path(memory)).unwrap();
-    let open = |file: &&Gguf| {
-        let mut file = Gguf::open(file.paths().next().unwrap()).unwrap();
+    let open = |file: &&ModelFiles| {
+        let mut file = ModelFiles::open(file.paths().next().unwrap()).unwrap();
         file.lie_in(&memory).unwrap();
         file
     };
@@ -20,9 +20,9 @@ fn shared(files: &[&Gguf], memory: &File) -> Vec<Gguf> {
 
 /// Asserts that a run which has every expert of `files` in `memory` finds each as in its file, and gives
 /// how many the runs before left there otherwise.
-fn assert_as_in_files(files: &[&Gguf], memory: &File) -> usize {
+fn assert_as_in_files(files: &[&ModelFiles], memory: &File) -> usize {
     let files = shared(files, memory);
-    let missing = |file: &Gguf| {
+    let missing = |file: &ModelFiles| {
         let layer = layer_in(file, 2, 0.0);
         let groups = (0..layer.routed.count()).map(|id| {
             let matrices = layer.routed.file(ExpertId(id)).iter();
@@ -37,7 +37,7 @@ fn assert_as_in_files(files: &[&Gguf], memory: &File) -> usize {
             .count()
     };
     let missing = files.iter().map(missing).sum();
-    let all: Vec<&Gguf> = files.iter().collect();
+    let all: Vec<&ModelFiles> = files.iter().collect();
     let (_places, layers) = laid_by(&all, None, |_| MEMORY);
     for (row, layer) in layers.iter().enumerate() {
         for id in (0..layer.routed.count()).map(ExpertId) {
@@ -54,12 +54,12 @@ fn assert_as_in_files(files: &[&Gguf], memory: &File) -> usize {
 /// the process; a later run has every one as in the files.
 #[test]
 fn experts_from_disk_leave_shared_memory_whole_for_later_runs() {
-    let files: Vec<&Gguf> = (0..8).map(|seed| layer(940 + seed)).collect();
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(940 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(19);
     let memory = share().unwrap();
     {
         let there = shared(&files, &memory);
-        let there: Vec<&Gguf> = there.iter().collect();
+        let there: Vec<&ModelFiles> = there.iter().collect();
         let (own, expected) = laid_by(&files, None, |_| MEMORY);
         let (disk, layers) = laid_by(&there, None, half_on_disk);
         for _ in 0..3 {
@@ -112,9 +112,11 @@ fn experts_that_trade_places_leave_shared_memory_whole_for_later_runs() {
 /// Experts that a plan moves, in shared memory whose every extent was filled, leave it whole for a later run.
 #[test]
 fn experts_that_a_plan_moves_leave_shared_memory_whole_for_later_runs() {
-    let kinds = [GgmlType::IQ1_M, GgmlType::IQ4_NL].into_iter().cycle();
+    let kinds = [NumberFormat::IQ1_M, NumberFormat::IQ4_NL]
+        .into_iter()
+        .cycle();
     let file = |(seed, kind)| drawn_alike(basis::EXPERTS, seed, DIM, kind);
-    let files: Vec<&Gguf> = (1300..).zip(kinds.take(basis::LAYERS)).map(file).collect();
+    let files: Vec<&ModelFiles> = (1300..).zip(kinds.take(basis::LAYERS)).map(file).collect();
     let mut rng = StdRng::seed_from_u64(21);
     for [card, _] in one_card() {
         let memory = share().unwrap();
@@ -122,7 +124,7 @@ fn experts_that_a_plan_moves_leave_shared_memory_whole_for_later_runs() {
         assert_eq!(assert_as_in_files(&files, &memory), every);
         {
             let there = shared(&files, &memory);
-            let there: Vec<&Gguf> = there.iter().collect();
+            let there: Vec<&ModelFiles> = there.iter().collect();
             let seat = |(_, ExpertId(id)): Owner| match id {
                 0 | 1 => on(0),
                 2 => both(0),

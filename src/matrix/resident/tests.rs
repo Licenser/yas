@@ -1,7 +1,7 @@
 use super::{Region, Space, copied};
-use crate::gguf::GgmlType;
 use crate::host::page;
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::env;
@@ -31,7 +31,7 @@ proptest! {
         let (mut at, mut matrices) = (0, Vec::new());
         for (&(rows, blocks), size) in shapes.iter().zip(&sizes) {
             let dims = [32 * blocks as u64, rows as u64];
-            matrices.push(Matrix::new(GgmlType::Q8_0, &dims, &bytes[at..at + size]).unwrap());
+            matrices.push(Matrix::new(NumberFormat::Q8_0, &dims, &bytes[at..at + size]).unwrap());
             at += size;
         }
         let x: Vec<Vec<f32>> = matrices.iter().map(|m| vec![0.5; m.cols()]).collect();
@@ -61,7 +61,7 @@ fn blocks<const N: usize>(rows: [usize; N], bytes: &[u8]) -> [Matrix<'_>; N] {
     rows.map(|rows| {
         let (bytes, after) = rest.split_at(rows * BLOCK);
         rest = after;
-        Matrix::new(GgmlType::Q8_0, &[32, rows as u64], bytes).unwrap()
+        Matrix::new(NumberFormat::Q8_0, &[32, rows as u64], bytes).unwrap()
     })
 }
 
@@ -131,7 +131,7 @@ fn locked_kb(address: usize) -> usize {
 #[test]
 fn regions_take_ordinary_pages() {
     let bytes = vec![0; 16 * BLOCK];
-    let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
+    let matrix = Matrix::new(NumberFormat::Q8_0, &[32 * 16, 1], &bytes).unwrap();
     let resident = copied(&[matrix]);
     let flags = smaps(resident[0].memory.bytes.as_ptr() as usize, "VmFlags:");
     assert!(!flags.split_whitespace().any(|f| f == "hg"), "{flags}");
@@ -165,7 +165,7 @@ fn alone(name: &str, body: fn()) {
 fn regions_are_locked_in_memory() {
     alone("regions_are_locked_in_memory", || {
         let bytes = vec![0; 16 * BLOCK];
-        let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::Q8_0, &[32 * 16, 1], &bytes).unwrap();
         let resident = copied(&[matrix]);
         let region = &resident[0].memory.bytes;
         assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
@@ -179,7 +179,7 @@ fn regions_are_locked_as_they_are_written() {
         let bytes = vec![0; 4 * page()];
         let blocks = (bytes.len() / BLOCK) as u64;
         let matrix = Matrix::new(
-            GgmlType::Q8_0,
+            NumberFormat::Q8_0,
             &[32 * blocks, 1],
             &bytes[..bytes.len() / BLOCK * BLOCK],
         );
@@ -204,7 +204,7 @@ fn regions_past_the_lock_limit_are_read_in() {
     let bytes: Vec<u8> = (0..rows * BLOCK)
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
-    let matrix = Matrix::new(GgmlType::Q8_0, &[32, rows as u64], &bytes).unwrap();
+    let matrix = Matrix::new(NumberFormat::Q8_0, &[32, rows as u64], &bytes).unwrap();
     let resident = copied(&[matrix]);
     assert_eq!(resident[0].matrix().bytes(), &bytes[..]);
 }

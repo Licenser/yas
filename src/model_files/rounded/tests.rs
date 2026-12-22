@@ -1,11 +1,11 @@
-use crate::gguf::{GgmlType, Gguf};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::quant::{WeightType, rounding};
 use crate::qwen4::fixture::{FLOATS, LEVELS, VOCAB, tiny};
 use std::collections::HashMap;
 use std::fs;
 
 /// Every tensor's type and bytes, by name.
-fn held(gguf: &Gguf) -> HashMap<String, (GgmlType, Vec<u8>)> {
+fn held(gguf: &ModelFiles) -> HashMap<String, (NumberFormat, Vec<u8>)> {
     (gguf.tensors())
         .map(|(name, tensor)| (name.to_owned(), (tensor.kind, tensor.bytes.to_vec())))
         .collect()
@@ -35,7 +35,7 @@ fn the_experts_named_are_rounded_and_read_as_a_file() {
             rounding::to_q2_0(WeightType::of(*kind).unwrap(), bytes, &mut want).unwrap();
             assert_eq!(
                 (tensor.kind, tensor.bytes),
-                (GgmlType::Q2_0, &want[..]),
+                (NumberFormat::Q2_0, &want[..]),
                 "{name}"
             );
             let place = gguf.locate(tensor.bytes).unwrap();

@@ -1,7 +1,7 @@
 use super::{Config, ConfigError, Feed, Layer, Mixer};
 use crate::delta::OutputGate;
-use crate::gguf::{Metadata, Value};
 use crate::gpu::Bytes;
+use crate::model_files::{Metadata, Value};
 use crate::rows::Biased;
 
 type Changes<'a> = &'a [(&'a str, Option<Value>)];

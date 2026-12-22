@@ -3,9 +3,9 @@ use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::fixture::{Reference, onto};
 use crate::deepseek41::kernels::{Kernels, Picked};
 use crate::deepseek41::load::Loader;
-use crate::gguf::GgmlType;
 use crate::gpu::{Each, Gpu, architecture};
 use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::products::Written;
 use crate::sequence::Part;
 use crate::tokens::Position;
@@ -154,7 +154,7 @@ fn int8_groups<'a>(
         }
         let bytes = q8_0(&values);
         let dims = [cols as u64, rows as u64];
-        let copy = gpu.matrix(&Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap());
+        let copy = gpu.matrix(&Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap());
         *weights = Weights::Gpu(gpu, copy.unwrap());
     }
     onto(&mut attention.weights.out_b, gpu);

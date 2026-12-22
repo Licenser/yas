@@ -1,6 +1,6 @@
 //! Text to tokens and back, for the byte-level BPE vocabulary a GGUF file carries.
 
-use crate::gguf::{Metadata, MetadataError, Value};
+use crate::model_files::{Metadata, MetadataError, Value};
 use crate::tokens::TokenId;
 use crate::tools::Syntax;
 use tokenizers::AddedToken;

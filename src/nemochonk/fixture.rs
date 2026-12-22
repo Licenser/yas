@@ -4,9 +4,9 @@
 use super::config::{ARCHITECTURE, Config, Feed, Mixer};
 use super::model::Model;
 use crate::experts::places::{Places, Settings};
-use crate::gguf::fixture::{Drawing, model, parts};
-use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, opened_for_models};
+use crate::model_files::fixture::{Drawing, model, parts};
+use crate::model_files::{ModelFiles, NumberFormat, Value};
 use std::ops::Deref;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -14,25 +14,25 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 #[derive(Clone, Copy)]
 struct Kinds {
     /// The projections of the mixers, and the shared expert, the dense networks and the latents.
-    dense: GgmlType,
+    dense: NumberFormat,
     /// To the gates of the delta nets' states.
-    gates: GgmlType,
+    gates: NumberFormat,
     /// The routed experts' ups, then their downs.
-    experts: [GgmlType; 2],
+    experts: [NumberFormat; 2],
 }
 
 /// Types a GPU multiplies in int8, beside gates it does not, as served models have them.
 const LEVELS: Kinds = Kinds {
-    dense: GgmlType::Q6_K,
-    gates: GgmlType::BF16,
-    experts: [GgmlType::Q5_K, GgmlType::Q4_K],
+    dense: NumberFormat::Q6_K,
+    gates: NumberFormat::BF16,
+    experts: [NumberFormat::Q5_K, NumberFormat::Q4_K],
 };
 
 /// The type every engine multiplies without rounding what it reads.
 const FLOATS: Kinds = Kinds {
-    dense: GgmlType::F32,
-    gates: GgmlType::F32,
-    experts: [GgmlType::F32; 2],
+    dense: NumberFormat::F32,
+    gates: NumberFormat::F32,
+    experts: [NumberFormat::F32; 2],
 };
 
 pub const VOCAB: usize = 512;
@@ -42,10 +42,10 @@ const EXPERTS_NORM: &str = "ffn_pre_exp_norm";
 
 /// The made models, each made once for all tests of a process: of [`FLOATS`] and of [`LEVELS`], each
 /// with the bias of the routers on the scores and on the logits.
-pub static FLOATING: LazyLock<Gguf> = LazyLock::new(|| tiny(FLOATS));
-pub static FLOATING_LOGIT: LazyLock<Gguf> = LazyLock::new(|| on_logits(&FLOATING));
-pub static LEVELLED: LazyLock<Gguf> = LazyLock::new(|| tiny(LEVELS));
-pub static LEVELLED_LOGIT: LazyLock<Gguf> = LazyLock::new(|| on_logits(&LEVELLED));
+pub static FLOATING: LazyLock<ModelFiles> = LazyLock::new(|| tiny(FLOATS));
+pub static FLOATING_LOGIT: LazyLock<ModelFiles> = LazyLock::new(|| on_logits(&FLOATING));
+pub static LEVELLED: LazyLock<ModelFiles> = LazyLock::new(|| tiny(LEVELS));
+pub static LEVELLED_LOGIT: LazyLock<ModelFiles> = LazyLock::new(|| on_logits(&LEVELLED));
 
 /// The model of [`LEVELLED_LOGIT`] with its next-token layer, whole on a GPU of each architecture models
 /// run on, loaded once for all tests of a process. One test at a time runs one, as a model has its GPU
@@ -119,7 +119,7 @@ fn metadata(space: &str) -> Vec<(String, Value)> {
 }
 
 /// The made model with matrices of `kinds`, the bias of its routers on the scores, the same every time.
-fn tiny(kinds: Kinds) -> Gguf {
+fn tiny(kinds: Kinds) -> ModelFiles {
     let metadata = metadata("score");
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     let mut draw = Drawing::new(5);
@@ -166,7 +166,7 @@ fn tiny(kinds: Kinds) -> Gguf {
 
 /// The made model `scores` with the bias of its routers on the logits and one norm before the experts
 /// of its next-token layer, as Flash has them.
-fn on_logits(scores: &Gguf) -> Gguf {
+fn on_logits(scores: &ModelFiles) -> ModelFiles {
     let config = Config::from_metadata(scores.metadata()).unwrap();
     let norm = format!("blk.{}.{EXPERTS_NORM}.weight", config.layers.len());
     let (_, mut tensors) = parts(scores);
@@ -242,7 +242,7 @@ fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     draw.floats(&name("ffn_routed_norm.weight"), &[m.latent], 0.5..1.5);
     draw.floats(&name("exp_probs_b.bias"), &[m.experts], -0.1..0.1);
     let shape = [dim, m.experts];
-    draw.matrix(&name("ffn_gate_inp.weight"), GgmlType::F32, shape);
+    draw.matrix(&name("ffn_gate_inp.weight"), NumberFormat::F32, shape);
     draw.stack(
         &name("ffn_up_exps.weight"),
         up,
@@ -267,7 +267,7 @@ fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
 /// The model in `gguf`, with its next-token layer where it `drafts`, among `gpus`, each with room for
 /// `experts` of its routed experts beside the page tables of the others, `ram` of them in memory too.
 pub fn among<'a>(
-    gguf: &'a Gguf,
+    gguf: &'a ModelFiles,
     gpus: &'a [impl Deref<Target = Gpu>],
     drafts: bool,
     experts: usize,

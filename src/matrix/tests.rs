@@ -1,5 +1,5 @@
 use super::{Matrix, MatrixError, Split};
-use crate::gguf::GgmlType;
+use crate::model_files::NumberFormat;
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::{WeightType, dequantize};
 use half::{bf16, f16};
@@ -14,14 +14,14 @@ const MXFP4_LEVELS: [f32; 16] = [
 
 /// Encodes `values` as `kind`; `Q8_0` blocks take the scale that fits their largest value,
 /// `MXFP4` values the nearest level at a scale of 1.
-fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
+fn encode(kind: NumberFormat, values: &[f32]) -> Vec<u8> {
     match kind {
-        GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        GgmlType::BF16 => values
+        NumberFormat::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        NumberFormat::BF16 => values
             .iter()
             .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
             .collect(),
-        GgmlType::Q8_0 => values
+        NumberFormat::Q8_0 => values
             .as_chunks::<32>()
             .0
             .iter()
@@ -37,7 +37,7 @@ fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
                 d.to_le_bytes().into_iter().chain(qs).collect::<Vec<u8>>()
             })
             .collect(),
-        GgmlType::MXFP4 => values
+        NumberFormat::MXFP4 => values
             .as_chunks::<32>()
             .0
             .iter()
@@ -55,24 +55,24 @@ fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
     }
 }
 
-fn decode(kind: GgmlType, bytes: &[u8], values: usize) -> Vec<f32> {
+fn decode(kind: NumberFormat, bytes: &[u8], values: usize) -> Vec<f32> {
     let mut out = vec![0.0; values];
     dequantize(kind, bytes, &mut out).unwrap();
     out
 }
 
 /// A kind with a column count of whole blocks.
-fn kind_and_cols() -> impl Strategy<Value = (GgmlType, usize)> {
+fn kind_and_cols() -> impl Strategy<Value = (NumberFormat, usize)> {
     prop_oneof![
-        (1_usize..40).prop_map(|cols| (GgmlType::F32, cols)),
-        (1_usize..40).prop_map(|cols| (GgmlType::BF16, cols)),
-        (1_usize..4).prop_map(|blocks| (GgmlType::Q8_0, 32 * blocks)),
-        (1_usize..4).prop_map(|blocks| (GgmlType::MXFP4, 32 * blocks)),
+        (1_usize..40).prop_map(|cols| (NumberFormat::F32, cols)),
+        (1_usize..40).prop_map(|cols| (NumberFormat::BF16, cols)),
+        (1_usize..4).prop_map(|blocks| (NumberFormat::Q8_0, 32 * blocks)),
+        (1_usize..4).prop_map(|blocks| (NumberFormat::MXFP4, 32 * blocks)),
     ]
 }
 
 /// A matrix's kind, rows, columns and bytes, and the activations of some tokens.
-fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
+fn product() -> impl Strategy<Value = (NumberFormat, usize, usize, Vec<u8>, Vec<f32>)> {
     (kind_and_cols(), 1_usize..6, 1_usize..4).prop_flat_map(|((kind, cols), rows, tokens)| {
         (
             vec(-4.0_f32..4.0, rows * cols).prop_map(move |values| encode(kind, &values)),
@@ -83,18 +83,18 @@ fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>
 }
 
 /// A kind with an integer product.
-fn integer_kind() -> impl Strategy<Value = GgmlType> {
+fn integer_kind() -> impl Strategy<Value = NumberFormat> {
     let all = WeightType::ALL.iter().copied();
     let kinds = all.filter(|&kind| int8::product(kind).is_some());
-    select(kinds.map(WeightType::ggml).collect::<Vec<_>>())
+    select(kinds.map(WeightType::format).collect::<Vec<_>>())
 }
 
 /// [`product`] for a kind with an integer product, its bytes any.
-fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
+fn integer_product() -> impl Strategy<Value = (NumberFormat, usize, usize, Vec<u8>, Vec<f32>)> {
     (integer_kind(), 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(
         |(kind, rows, blocks, tokens)| {
             let cols = blocks * BLOCK;
-            let size = rows * cols / kind.layout().unwrap().block * kind.layout().unwrap().bytes;
+            let size = rows * cols / kind.layout().block * kind.layout().bytes;
             (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
                 .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
         },
@@ -125,7 +125,7 @@ proptest! {
         }
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let dims = [cols, halves.len() / cols].map(|n| u64::try_from(n).unwrap());
-        let matrix = Matrix::new(GgmlType::F32, &dims, &bytes).unwrap();
+        let matrix = Matrix::new(NumberFormat::F32, &dims, &bytes).unwrap();
         let want = between.is_none()
             .then(|| halves.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>());
         prop_assert_eq!(matrix.in_bf16(), want);
@@ -205,7 +205,7 @@ proptest! {
         [tokens, other] in [1_usize..40, 1_usize..40],
     ) {
         let matrix = |blocks: usize, bytes| {
-            Matrix::new(GgmlType::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap()
+            Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap()
         };
         let bytes = vec![0; 4 * rows * blocks * 34];
         let narrow = matrix(blocks, &bytes[..rows * blocks * 34]);
@@ -231,7 +231,7 @@ proptest! {
             1_usize..4,
         )
             .prop_flat_map(|(kind, rows, blocks, tokens)| {
-                let layout = kind.layout().unwrap();
+                let layout = kind.layout();
                 let size = rows * blocks * BLOCK / layout.block * layout.bytes;
                 (Just(kind), Just(rows), Just(blocks), vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * blocks * BLOCK))
             }),
@@ -277,50 +277,50 @@ proptest! {
 
 #[test]
 fn shapes_must_fit_the_bytes() {
-    let bytes = encode(GgmlType::Q8_0, &[1.0; 64]);
-    assert!(Matrix::new(GgmlType::Q8_0, &[32, 2], &bytes).is_ok());
+    let bytes = encode(NumberFormat::Q8_0, &[1.0; 64]);
+    assert!(Matrix::new(NumberFormat::Q8_0, &[32, 2], &bytes).is_ok());
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[32, 3], &bytes),
+        Matrix::new(NumberFormat::Q8_0, &[32, 3], &bytes),
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[16, 4], &bytes),
+        Matrix::new(NumberFormat::Q8_0, &[16, 4], &bytes),
         Err(MatrixError::Blocks { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[0, 1], &[]),
+        Matrix::new(NumberFormat::Q8_0, &[0, 1], &[]),
         Err(MatrixError::Blocks { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[32, 2, 2], &bytes),
+        Matrix::new(NumberFormat::Q8_0, &[32, 2, 2], &bytes),
         Err(MatrixError::Dimensions { .. })
     ));
     assert!(matches!(
-        Matrix::stack(GgmlType::Q8_0, &[32, 2], &bytes),
+        Matrix::stack(NumberFormat::Q8_0, &[32, 2], &bytes),
         Err(MatrixError::Dimensions { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[32, 0], &[]),
+        Matrix::new(NumberFormat::Q8_0, &[32, 0], &[]),
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::stack(GgmlType::Q8_0, &[32, 1, 0], &[]),
+        Matrix::stack(NumberFormat::Q8_0, &[32, 1, 0], &[]),
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::stack(GgmlType::Q8_0, &[32, 1 << 40, 1 << 40], &bytes),
+        Matrix::stack(NumberFormat::Q8_0, &[32, 1 << 40, 1 << 40], &bytes),
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_0, &[32, u64::MAX], &bytes),
+        Matrix::new(NumberFormat::Q8_0, &[32, u64::MAX], &bytes),
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q8_1, &[32, 1], &[0; 36]),
-        Err(MatrixError::Unsupported(GgmlType::Q8_1))
+        Matrix::new(NumberFormat::Q8_1, &[32, 1], &[0; 36]),
+        Err(MatrixError::Unsupported(NumberFormat::Q8_1))
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::F8_E4M3, &[32, 1], &[0; 32]),
-        Err(MatrixError::LookedUp(GgmlType::F8_E4M3))
+        Matrix::new(NumberFormat::F8_E4M3, &[32, 1], &[0; 32]),
+        Err(MatrixError::LookedUp(NumberFormat::F8_E4M3))
     ));
 }

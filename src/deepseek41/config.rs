@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::attention::kept::{Form, KeepsRows, KeptRows};
-use crate::gguf::{Metadata, Value};
+use crate::model_files::{Metadata, Value};
 use crate::rows::Score;
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
