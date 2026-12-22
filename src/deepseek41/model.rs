@@ -363,6 +363,12 @@ impl<'a> Block<'a> {
         })
     }
 
+    /// Copies the layer's mixers that the file holds in another type than f32 to `gpu` in f32.
+    fn mixers_on(&mut self, gpu: &'a Gpu) -> Result<(), GpuError> {
+        self.attention_hyper.floats_on(gpu)?;
+        self.moe_hyper.floats_on(gpu)
+    }
+
     /// The matrices the layer multiplies every token with.
     fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
         let engram = self.engram.as_mut().map(Engram::weights_mut);
@@ -467,6 +473,9 @@ impl<'a> Model<'a> {
         if let Some(gpu) = gpu {
             let routers = blocks.iter_mut().map(|block| block.moe.router_mut());
             place_routers(gguf, gpu, routers, Cut::Rows)?;
+            for block in &mut blocks {
+                block.mixers_on(gpu)?;
+            }
         }
         let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));
         let dense = plan_weights(&mut plan, gpu, dense, Cut::Rows)?;

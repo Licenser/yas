@@ -6,11 +6,14 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
+use crate::gguf::GgmlType;
 use crate::gpu::{
-    Buffer, DeviceRepr, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats,
+    Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats,
     int8_row_bytes,
 };
+use crate::matrix::Matrix;
 use crate::ops::sigmoid;
+use crate::quant::WeightType;
 use crate::rows::THREADS;
 use crate::weights::Weights;
 use std::ptr;
@@ -68,6 +71,32 @@ impl<'a> HyperConnection<'a> {
             sizes: sizes.clone(),
             norm_eps,
         }
+    }
+
+    /// Copies a projection still in the model's file to `gpu` in f32, which its kernels read, where the
+    /// file holds it in another type.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    ///
+    /// # Panics
+    ///
+    /// Never, as f32 values of any shape are a matrix.
+    pub fn floats_on(&mut self, gpu: &'a Gpu) -> Result<(), GpuError> {
+        let of_another_type = |matrix: &Matrix| matrix.kind() != WeightType::F32;
+        let Some(matrix) = self.project.mapped().filter(of_another_type) else {
+            return Ok(());
+        };
+        let mut values = vec![0.0; matrix.rows() * matrix.cols()];
+        for (row, out) in values.chunks_exact_mut(matrix.cols()).enumerate() {
+            matrix.row(row, out);
+        }
+        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let shape = [matrix.cols(), matrix.rows()].map(|n| n as u64);
+        let floats = Matrix::new(GgmlType::F32, &shape, &bytes).expect("rows of floats");
+        self.project = Weights::Gpu(gpu, gpu.matrix(&floats)?);
+        Ok(())
     }
 
     /// The matrix that derives the coefficients.

@@ -127,6 +127,24 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     }
 }
 
+/// A drafter on a card drafts the same whatever type its file holds the hyper-connections' mixers in.
+#[test]
+fn a_drafter_with_mixers_of_another_type_drafts_by_their_values() {
+    let tiny_model = Reference::open("tiny.gguf");
+    let files = Reference::of_mixers_in_half("draft.gguf");
+    let config = tiny_model.config();
+    let model = Model::load(tiny_model.gguf(), config.clone(), &[], TokenCount(64), None).unwrap();
+    for gpu in own_of_each_architecture() {
+        let [half, floats] = files.each_ref().map(|draft| {
+            let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), Some(&gpu)).unwrap();
+            let drafts = drafts(&drafter, &model, 0, &WHOLE);
+            let logits = drafts.iter().flat_map(Draft::logits);
+            logits.map(f32::to_bits).collect::<Vec<_>>()
+        });
+        assert_eq!(half, floats);
+    }
+}
+
 /// Whatever a plan reads of a whole block, the block made for it holds those tokens, with their
 /// scores and the next one's.
 fn blocks_end_where_their_plan_stops_reading(drafter: &Drafter, model: &Model) {

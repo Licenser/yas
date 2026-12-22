@@ -504,6 +504,9 @@ impl<'a> Drafter<'a> {
         if let Some(card) = card {
             let routers = stages.iter_mut().map(|stage| stage.moe.router_mut());
             place_routers(gguf, card, routers, Cut::Rows)?;
+            for stage in &mut stages {
+                stage.mixers_on(card)?;
+            }
         }
         let mut plan = Plan::new(gguf);
         let (dense, rows) = around.weights_mut();

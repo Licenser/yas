@@ -50,6 +50,28 @@ impl Reference {
         Self(model(&settings, &draw.tensors))
     }
 
+    /// The file `name` with the matrices that mix its hyper-connections in `BF16`, and again with the
+    /// same values in `F32`.
+    pub fn of_mixers_in_half(name: &str) -> [Self; 2] {
+        let (settings, tensors) = parts(Self::open(name).gguf());
+        [GgmlType::BF16, GgmlType::F32].map(|kind| {
+            let mut tensors = tensors.clone();
+            let mixers = (tensors.iter_mut()).filter(|tensor| tensor.name.ends_with("_fn.weight"));
+            for mixer in mixers {
+                assert_eq!(mixer.kind, GgmlType::F32, "{}", mixer.name);
+                let (values, _) = mixer.data.as_chunks::<4>();
+                // The upper half of an f32 is its value in BF16.
+                let halves = values.iter().map(|&[_, _, low, high]| [low, high]);
+                mixer.data = match kind {
+                    GgmlType::BF16 => halves.flatten().collect(),
+                    _ => halves.flat_map(|[low, high]| [0, 0, low, high]).collect(),
+                };
+                mixer.kind = kind;
+            }
+            Self(model(&settings, &tensors))
+        })
+    }
+
     /// The file itself.
     pub fn gguf(&self) -> &Gguf {
         &self.0
