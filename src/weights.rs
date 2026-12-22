@@ -204,6 +204,12 @@ impl<'a> Weights<'a> {
         (self.matrix_on(gpu)).is_some_and(|matrix| matrix.takes_halves(gpu, tokens))
     }
 
+    /// Whether `gpu` holds the weights and multiplies them as floats.
+    pub(crate) fn holds_floats(&self, gpu: &Gpu) -> bool {
+        let (weights, _) = self.change_on(gpu);
+        (weights.matrix_on(gpu)).is_some_and(|matrix| matrix.holds_floats(gpu))
+    }
+
     /// Whether the weights multiply `tokens` tokens on `gpu` from their int8 rows.
     #[must_use]
     pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {

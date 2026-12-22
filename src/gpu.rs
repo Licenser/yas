@@ -1208,6 +1208,8 @@ impl Deref for Int8Rows<'_> {
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
     Floats(&'a Slice<f32>),
+    /// In f32, for products in f32 with float matrices however many tokens there are.
+    Full(&'a Slice<f32>),
     Halves(&'a Slice<f16>),
     Both(&'a Slice<f32>, &'a Slice<f16>),
     Rounded(&'a Slice<f32>, &'a Slice<u8>),
@@ -1222,7 +1224,7 @@ impl<'a> Tokens<'a> {
     #[must_use]
     pub(crate) fn len(self) -> usize {
         match self {
-            Self::Floats(floats) | Self::Rounded(floats, _) => floats.len(),
+            Self::Floats(floats) | Self::Full(floats) | Self::Rounded(floats, _) => floats.len(),
             Self::Halves(halves) => halves.len(),
             Self::Both(floats, halves) => {
                 assert_eq!(floats.len(), halves.len(), "an f16 a float");
@@ -1235,7 +1237,10 @@ impl<'a> Tokens<'a> {
     #[must_use]
     pub fn floats(self) -> Option<&'a Slice<f32>> {
         match self {
-            Self::Floats(floats) | Self::Both(floats, _) | Self::Rounded(floats, _) => Some(floats),
+            Self::Floats(floats)
+            | Self::Full(floats)
+            | Self::Both(floats, _)
+            | Self::Rounded(floats, _) => Some(floats),
             Self::Halves(_) => None,
         }
     }
@@ -1252,7 +1257,7 @@ impl<'a> Tokens<'a> {
     pub(crate) fn int8_rows(self, gpu: &Gpu, cols: usize) -> Result<Int8Rows<'a>, GpuError> {
         Ok(match self {
             Self::Rounded(_, rounded) => Int8Rows::Given(rounded),
-            Self::Floats(_) | Self::Halves(_) | Self::Both(..) => {
+            Self::Floats(_) | Self::Full(_) | Self::Halves(_) | Self::Both(..) => {
                 let floats = self.floats().expect("tokens in f32 to round");
                 Int8Rows::Own(gpu.rounded_to_int8(floats, cols)?)
             }
@@ -1264,7 +1269,7 @@ impl<'a> Tokens<'a> {
     pub fn halves(self) -> Option<&'a Slice<f16>> {
         match self {
             Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
-            Self::Floats(_) | Self::Rounded(..) => None,
+            Self::Floats(_) | Self::Full(_) | Self::Rounded(..) => None,
         }
     }
 }
@@ -4098,6 +4103,11 @@ impl GpuMatrix {
         self.kind
     }
 
+    /// Whether `gpu` multiplies it as floats.
+    pub(crate) fn holds_floats(&self, gpu: &Gpu) -> bool {
+        gpu.floats_of(self.kind).is_some()
+    }
+
     /// Whether it multiplies `tokens` tokens on `gpu` in f16, reading tokens given in f16 as
     /// they are.
     #[must_use]
@@ -4129,7 +4139,9 @@ impl GpuMatrix {
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
-        if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
+        let in_full = matches!(x, Tokens::Full(_)) && self.holds_floats(gpu);
+        let decode = (!in_full).then(|| gpu.decode_half_for(self.kind, tokens, cols));
+        if let Some(decode) = decode.flatten() {
             return self.apply_in_half(gpu, decode, x, out, tokens);
         }
         if let Some(kernels) = gpu.int8_for(self.kind, cols) {
@@ -4202,7 +4214,7 @@ impl GpuMatrix {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         let converted = match x {
-            Tokens::Floats(floats) | Tokens::Rounded(floats, _) => {
+            Tokens::Floats(floats) | Tokens::Full(floats) | Tokens::Rounded(floats, _) => {
                 Some(gpu.halved(&floats.slice(..), floats.len())?)
             }
             Tokens::Halves(_) | Tokens::Both(..) => None,

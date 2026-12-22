@@ -320,6 +320,14 @@ impl<'a> Router<'a> {
         self.picking.used
     }
 
+    /// The score of every expert for each token of `x`, on `gpu`. Float matrices score in f32 in
+    /// passes of any length, as rounding to f16 changes which experts are picked.
+    fn scores_on_gpu(&self, gpu: &Gpu, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
+        let in_floats = self.project.holds_floats(gpu);
+        let full = x.floats().filter(|_| in_floats).map(GpuTokens::Full);
+        self.project.apply_on_gpu(gpu, full.unwrap_or(x))
+    }
+
     /// The experts each token of `x` goes to and the weights of their outputs, on the GPU of
     /// `kernels`.
     ///
@@ -332,7 +340,7 @@ impl<'a> Router<'a> {
         x: &Slice<f32>,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let gpu = kernels.gpu;
-        let logits = self.project.apply_on_gpu(gpu, x)?;
+        let logits = self.scores_on_gpu(gpu, x.into())?;
         let Picking {
             score,
             used,
@@ -1048,7 +1056,7 @@ impl<'a> Moe<'a> {
         let dim = self.width();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
-        let logits = || self.router.project.apply_on_gpu(gpu, x);
+        let logits = || self.router.scores_on_gpu(gpu, x);
         if tokens > EARLY_TOKENS {
             let logits = logits()?;
             return Ok(Early {

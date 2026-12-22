@@ -1163,6 +1163,41 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
     }
 }
 
+/// Tokens given for products in f32 give, however many there are, what a few of them give at a time
+/// to the bit with float matrices, and the f16 products with the others.
+#[test]
+fn tokens_for_products_in_f32_multiply_as_a_few_at_a_time() {
+    for (gpu, from) in decoding() {
+        let mut rng = StdRng::seed_from_u64(17);
+        // Rows enough for the tiled kernels to take the few tokens too.
+        let (rows, cols, few) = (520, 256, from / 2);
+        for (kind, floats) in [
+            (GgmlType::F32, true),
+            (GgmlType::F16, true),
+            (GgmlType::BF16, true),
+            (GgmlType::Q8_0, false),
+        ] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let x: Vec<f32> = (0..2 * few * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let weights = gpu.matrix(&matrix).unwrap();
+            let mut out = gpu.zeros(2 * few * rows).unwrap();
+            let on = gpu.upload(&x).unwrap();
+            weights.apply(gpu, Tokens::Full(&on), &mut out).unwrap();
+            let want: Vec<f32> = if floats {
+                (x.chunks_exact(few * cols))
+                    .flat_map(|x| on_gpu(gpu, &matrix, x))
+                    .collect()
+            } else {
+                on_gpu(gpu, &matrix, &x)
+            };
+            assert!(gpu.download(&out).unwrap() == want, "{kind:?}");
+        }
+    }
+}
+
 /// Tokens given in f16, alone or beside their floats, give the products of their floats to the
 /// bit where the matrix multiplies them in f16.
 #[test]
