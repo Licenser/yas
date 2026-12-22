@@ -1053,7 +1053,7 @@ impl<'a> Model<'a> {
         // The logits go over while the host readies the experts for the next pass.
         let logits = self.gpu.queue_download(&*logits)?;
         held.end()?;
-        let logits = logits.values()?;
+        let logits = logits.read()?;
         let each = logits.len() / (last.len() / width);
         let logits = logits.chunks_exact(each).map(<[f32]>::to_vec).collect();
         // The pass that reads a step's drafts checks the reads that made them too.
