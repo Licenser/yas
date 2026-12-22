@@ -1,14 +1,19 @@
 use super::{Hash, Logits, Replay, draft_everywhere, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
+use crate::gpu::own_of_each_architecture;
 use crate::model::fixture::{BEGIN, END, drafts_of, ids, on_each, thinker};
 use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
+use crate::qwen4::config::Config;
+use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::slice;
 use std::sync::{Arc, LazyLock};
+use yas_plan::units::StepTokens;
 
 /// A form whose answers may reason, between [`BEGIN`] and [`END`].
 static FORM: LazyLock<Form> = LazyLock::new(|| {
@@ -52,6 +57,27 @@ fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
         assert_eq!(other.greedy, TokenCount(2));
         assert!((2..6).contains(&other.agreed.0), "{:?}", other.agreed);
     });
+}
+
+/// The steps of a replay teach a model on a card what steps take, as those of an answer do.
+#[test]
+fn a_replay_times_the_steps_of_its_model() {
+    let gguf = tiny(LEVELS, VOCAB);
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let experts = config.layers.len() * config.moe.experts;
+    for gpu in own_of_each_architecture() {
+        let model = among(&gguf, slice::from_ref(&gpu), false, experts / 2, 0);
+        let model = Model::Qwen4(Box::new(model));
+        let places = model.places();
+        places.steps_of_up_to(StepTokens::ONE);
+        places.on_trial(|| {
+            let prompt = prompt(&[2]);
+            let answer = greedy(&model, &prompt.tokens, TokenCount(16));
+            assert!(!places.steps_are_timed());
+            replay(&model, None, &prompt, &FORM, &answer, Logits::Skip).unwrap();
+        });
+        assert!(places.steps_are_timed());
+    }
 }
 
 /// Any token but `token`.

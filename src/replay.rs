@@ -137,9 +137,17 @@ pub fn replay(
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
     let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
     let mut stage = form.start(&prompt.tokens);
-    let start = Instant::now();
-    let mut last = conversation.feed(&prompt.tokens, stage.phase(), model, &marks)?;
-    let read = start.elapsed();
+    let mut gave = None;
+    // The model learns what steps take from when their logits came, as it does while it serves.
+    let mut feed = |conversation: &mut Conversation<'_, '_>, tokens: &[TokenId], phase| {
+        model.places().logits_given(gave);
+        let start = Instant::now();
+        let logits = conversation.feed(tokens, phase, model, &marks)?;
+        let end = Instant::now();
+        gave = Some(end);
+        Ok::<_, GpuError>((logits, end - start))
+    };
+    let (mut last, read) = feed(&mut conversation, &prompt.tokens, stage.phase())?;
     note(&last)?;
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
     let mut greedy = None;
@@ -150,9 +158,9 @@ pub fn replay(
             greedy.get_or_insert(steps.len());
         }
         stage = form.after(stage, token);
-        let (phase, start) = (stage.phase(), Instant::now());
-        last = conversation.feed(&[token], phase, model, &marks)?;
-        let time = start.elapsed();
+        let phase = stage.phase();
+        let (logits, time) = feed(&mut conversation, &[token], phase)?;
+        last = logits;
         steps.push(Step { phase, time });
         note(&last)?;
     }
