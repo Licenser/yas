@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare, Stored};
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
@@ -224,14 +225,13 @@ pub struct Model<'a> {
 /// A layer's part of a sequence's state.
 enum LayerState {
     Delta(DeltaState),
-    Attention(Rows),
+    Attention(Box<Rows>),
 }
 
 /// An attention layer's rows: the keys and values of each position, rows of the key heads; the pooled
 /// index key of each whole block of positions, and the index keys of the unfinished one.
 struct Rows {
-    keys: Part<f16>,
-    values: Part<f16>,
+    kept: KeyValues,
     index_keys: Part<f16>,
     blocks: Part<f32>,
 }
@@ -240,15 +240,13 @@ impl LayerState {
     /// The state of a layer of `mixer` in a model of `config`, before the first token.
     fn new(config: &Config, delta: &Delta, mixer: Mixer) -> Self {
         let (a, i) = (&config.attention, &config.indexer);
-        let heads = || Part::rows(a.kv_heads * a.head_dim, 1);
         match mixer {
             Mixer::Delta => Self::Delta(delta.state()),
-            Mixer::Attention => Self::Attention(Rows {
-                keys: heads(),
-                values: heads(),
+            Mixer::Attention => Self::Attention(Box::new(Rows {
+                kept: KeyValues::new(a.kept_heads(), a.kept),
                 index_keys: Part::group(i.head_dim, i.ratio),
                 blocks: Part::rows(i.head_dim, i.ratio),
-            }),
+            })),
         }
     }
 
@@ -257,8 +255,7 @@ impl LayerState {
         match self {
             Self::Delta(state) => state.walk(at, walk),
             Self::Attention(rows) => {
-                walk.part(&mut rows.keys, at)?;
-                walk.part(&mut rows.values, at)?;
+                rows.kept.walk(at, walk)?;
                 walk.part(&mut rows.index_keys, at)?;
                 walk.part(&mut rows.blocks, at)
             }
@@ -1757,12 +1754,10 @@ impl<'a> Model<'a> {
             indexer,
         } = weights;
         let Rows {
-            keys,
-            values,
+            kept,
             index_keys,
             blocks,
         } = rows;
-        let (keys, values) = (keys.on_gpu_mut(), values.on_gpu_mut());
         let blocks = blocks.on_gpu_mut();
         let a = &self.config.attention;
         let hd = a.head_dim;
@@ -1797,29 +1792,12 @@ impl<'a> Model<'a> {
             start,
             tokens,
         )?;
-        let packed = HeadsIn::packed(a.kv_heads, hd);
-        k.attention.prepare_heads(
-            &new_keys,
-            packed,
-            prepare(Some(k_norm), a.rope_dim),
-            keys,
-            hd,
-            start,
-            start,
-            tokens,
-        )?;
-        k.attention.prepare_heads(
-            &new_values,
-            packed,
-            prepare(None, 0),
-            values,
-            hd,
-            start,
-            start,
-            tokens,
-        )?;
+        let new_keys = (&*new_keys, prepare(Some(k_norm), a.rope_dim));
+        let new_values = (&*new_values, prepare(None, 0));
+        (k.attention).keep([new_keys, new_values], kept, start, tokens)?;
+        let stored = kept.stored();
         if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
-            let each = self.attend_alone(&queries, &full, [keys, values], start, index.as_ref())?;
+            let each = self.attend_alone(&queries, &full, stored, start, index.as_ref())?;
             return Ok(Written::Floats(each));
         }
         let gate_layout = HeadsIn {
@@ -1831,7 +1809,7 @@ impl<'a> Model<'a> {
         let kv = a.kv_heads;
         k.attention.attend(
             &queries,
-            Stored::Halves([keys, values]),
+            stored,
             &gates,
             gate_layout,
             kv,
@@ -1847,7 +1825,7 @@ impl<'a> Model<'a> {
         &self,
         queries: &Slice<f16>,
         full: &Slice<f32>,
-        [keys, values]: [&Slice<f16>; 2],
+        stored: Stored,
         start: usize,
         index: Option<&Index>,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -1878,7 +1856,7 @@ impl<'a> Model<'a> {
             let gates = full.slice(2 * t * width..2 * (t + 1) * width);
             let one = self.kernels.attention.attend(
                 &mine,
-                Stored::Halves([keys, values]),
+                stored,
                 &gates,
                 gate_layout,
                 a.kv_heads,

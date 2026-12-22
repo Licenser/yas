@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::kept::{KeepsHeads, KeptHeads, Precision};
 use crate::delta::DeltaSizes;
 use crate::gguf::Metadata;
 use crate::gpu::Bytes;
@@ -10,7 +11,6 @@ use crate::rows::Score;
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
 use crate::tokens::TokenId;
-use half::f16;
 
 /// The `general.architecture` of Qwen4's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "qwen4exp";
@@ -57,6 +57,8 @@ pub struct AttentionSizes {
     /// The leading dimensions of a head that are rotated by position, as halves apart.
     pub rope_dim: usize,
     pub rope_base: f32,
+    /// How the keys and values are kept.
+    pub kept: Precision,
 }
 
 /// The routed experts and the shared expert.
@@ -165,15 +167,38 @@ impl Config {
     }
 
     /// GPU memory a token takes across the attention layers, the next-token layer's too where
-    /// `next`: its keys and values in f16, and its share of its block's pooled index key in f32.
+    /// `next`: its keys and values, and its share of its block's pooled index key in f32.
     #[must_use]
     pub fn row_bytes(&self, next: bool) -> Bytes {
-        let mixers = self.layers.iter().chain(self.next.iter().filter(|_| next));
-        let layers = mixers.filter(|&&mixer| mixer == Mixer::Attention).count();
-        let (a, i) = (&self.attention, &self.indexer);
-        let rows = 2 * a.kv_heads * a.head_dim * size_of::<f16>();
+        let i = &self.indexer;
         let index = i.head_dim * size_of::<f32>() / i.ratio;
-        Bytes(layers * (rows + index))
+        Bytes(self.kept_bytes(next).0 + self.kept(next).count() * index)
+    }
+}
+
+impl KeepsHeads for Config {
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptHeads> {
+        let mixers = self
+            .layers
+            .iter()
+            .chain(self.next.iter().filter(move |_| drafts));
+        let attending = mixers.filter(|&&mixer| mixer == Mixer::Attention);
+        attending.map(|_| self.attention.kept_heads())
+    }
+
+    fn precision(&self) -> Precision {
+        self.attention.kept
+    }
+}
+
+impl AttentionSizes {
+    /// What a layer keeps of each position.
+    #[must_use]
+    pub fn kept_heads(&self) -> KeptHeads {
+        KeptHeads {
+            heads: self.kv_heads,
+            dim: self.head_dim,
+        }
     }
 }
 
@@ -205,6 +230,7 @@ fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
         head_dim,
         rope_dim,
         rope_base: read.float("rope.freq_base")?,
+        kept: Precision::default(),
     })
 }
 

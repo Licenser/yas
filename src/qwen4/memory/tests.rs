@@ -1,6 +1,7 @@
 use super::{state_bytes, token_bytes};
+use crate::attention::kept::Precision;
 use crate::gpu::own_of_each_architecture;
-use crate::qwen4::fixture::{FLOATS, LEVELS, VOCAB, tiny};
+use crate::qwen4::fixture::{FLOATS, LEVELS, VOCAB, keeping, tiny};
 use crate::qwen4::model::Model;
 use crate::qwen4::moe::FEW;
 use crate::sequence::MARKS;
@@ -43,16 +44,18 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
 fn a_sequence_holds_what_is_counted_for_its_states() {
     let gguf = tiny(LEVELS, VOCAB);
     for gpu in own_of_each_architecture() {
-        let model = Model::load(&gguf, std::slice::from_ref(&gpu), true, None).unwrap();
-        let mut sequence = model.sequence();
-        for _ in 0..=MARKS {
-            (model.forward_each(&[TokenId(7); FEW], &mut sequence)).unwrap();
-            assert!(sequence.mark(Some(&gpu)).unwrap());
+        for kept in [Precision::Halves, Precision::Bytes] {
+            let model = keeping(&gguf, &gpu, kept);
+            let mut sequence = model.sequence();
+            for _ in 0..=MARKS {
+                (model.forward_each(&[TokenId(7); FEW], &mut sequence)).unwrap();
+                assert!(sequence.mark(Some(&gpu)).unwrap());
+            }
+            let rows = sequence.room() * model.config().row_bytes(true).0;
+            let (held, counted) = (sequence.bytes().0, state_bytes(model.config(), true) + rows);
+            let what = format!("{:?}, {kept:?}: {held} of {counted}", gpu.architecture());
+            assert!(held <= counted + LISTS, "{what}");
+            assert!(held > counted / 2, "{what}");
         }
-        let rows = sequence.room() * model.config().row_bytes(true).0;
-        let (held, counted) = (sequence.bytes().0, state_bytes(model.config(), true) + rows);
-        let what = format!("{:?}: {held} of {counted}", gpu.architecture());
-        assert!(held <= counted + LISTS, "{what}");
-        assert!(held > counted / 2, "{what}");
     }
 }

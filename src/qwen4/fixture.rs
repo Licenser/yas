@@ -1,10 +1,11 @@
 //! A Qwen4 model made up for the tests: every kind of layer the model has, few and small, with the
 //! sizes its kernels take and random weights.
 
+use crate::attention::kept::Precision;
 use crate::experts::places::{Places, Settings};
 use crate::gguf::fixture::{Drawing, model, parts, spec};
 use crate::gguf::{GgmlType, Gguf, Value};
-use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
+use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, Own};
 use crate::matrix::Matrix;
 use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
 use crate::qwen4::model::Model;
@@ -348,4 +349,12 @@ pub fn among<'a>(
     };
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
     Model::load_among(gguf, None, config, drafts, places).unwrap()
+}
+
+/// The model of `gguf` on `gpu`, which keeps its keys and values in `kept`.
+pub fn keeping<'a>(gguf: &'a Gguf, gpu: &'a Gpu, kept: Precision) -> Model<'a> {
+    let mut config = Config::from_metadata(gguf.metadata()).unwrap();
+    config.attention.kept = kept;
+    let places = Places::new([gpu], Settings::default()).unwrap();
+    Model::load_among(gguf, None, config, true, places).unwrap()
 }

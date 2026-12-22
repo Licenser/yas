@@ -1,4 +1,5 @@
 use super::{FEW, FIRST_IDS, Model, Sequence};
+use crate::attention::kept::Precision;
 use crate::drafting::Drafting;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
@@ -13,7 +14,9 @@ use crate::pass::length::SLACK;
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::qwen4::config::{ARCHITECTURE, Config};
 use crate::qwen4::draft::NextToken;
-use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, apart, tiny};
+use crate::qwen4::fixture::{
+    FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, keeping, tiny,
+};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
@@ -704,7 +707,7 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
 /// one that read only the tokens up to there.
 #[test]
 fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
-    on_one(|model| {
+    let check = |model: &Model| {
         let tokens = text(TOKENS);
         let detour: Vec<TokenId> = (tokens.iter().rev().copied()).take(30).collect();
         let rest = |sequence: &mut Sequence| {
@@ -756,7 +759,44 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             let copy = &mut model.restore(further).unwrap();
             assert!(back(copy) == want, "{what}: a later copy gone back");
         }
-    });
+    };
+    let gguf = tiny(LEVELS, VOCAB);
+    for gpu in one_card() {
+        for kept in [Precision::Halves, Precision::Bytes] {
+            check(&keeping(&gguf, &gpu, kept));
+        }
+    }
+}
+
+/// Keys and values kept in 8 bits give nearly all tokens logits near those of f16, and a token among
+/// a few those it gets alone, bit for bit, past a sequence's first room for rows too.
+#[test]
+fn keys_and_values_in_8_bits_give_logits_near_those_of_f16() {
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(1036));
+    let few = [1000, 20, 8, 8];
+    let alone: Vec<usize> = few[..2].iter().copied().chain([1; 16]).collect();
+    for gpu in own_of_each_architecture() {
+        let [halves, bytes] =
+            [Precision::Halves, Precision::Bytes].map(|kept| keeping(&gguf, &gpu, kept));
+        let (want, got) = (each(&halves, &tokens, &few), each(&bytes, &tokens, &few));
+        let what = format!("{:?}", gpu.architecture());
+        assert!(
+            bits(&got) == bits(&each(&bytes, &tokens, &alone)),
+            "{what}: alone"
+        );
+        assert!(got != want, "{what}: in 8 bits");
+        // Other rounding may turn a token's picks of experts, which moves its logits further.
+        let near = |(got, want): &(&[f32], &[f32])| {
+            let mut pairs = got.iter().zip(*want);
+            pairs.all(|(g, w)| (g - w).abs() <= STEPS * w.abs().max(1.0))
+        };
+        let rows = got.chunks(VOCAB).zip(want.chunks(VOCAB));
+        let count = rows.filter(near).count();
+        assert!(
+            count * 20 >= tokens.len() * 19,
+            "{what}: {count} tokens near"
+        );
+    }
 }
 
 /// A vocabulary past the ids that each draft's head reads is drafted from as far as the sequence
