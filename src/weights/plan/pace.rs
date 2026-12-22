@@ -192,7 +192,7 @@ impl Pace {
             .into_iter()
             .filter(fits)
             .find(|beside| {
-                let speed = self.speeds.get(beside).and_then(Rate::typical);
+                let speed = self.speeds.get(beside).and_then(Rate::cautious);
                 speed.is_none_or(|speed| {
                     let behind = (speed / quickest - 1.0).max(GAIN);
                     count(self.settled) * SPENT >= behind
@@ -217,13 +217,13 @@ impl Pace {
     fn best(&self) -> Option<(usize, f64)> {
         let most = self.least()? * (1.0 + GAIN);
         let speeds = self.speeds.iter();
-        let mut speeds = speeds.filter_map(|(&readers, times)| Some((readers, times.typical()?)));
+        let mut speeds = speeds.filter_map(|(&readers, times)| Some((readers, times.cautious()?)));
         speeds.find(|(_, speed)| *speed <= most)
     }
 
     /// The least that a byte took with any number of readers.
     fn least(&self) -> Option<f64> {
-        (self.speeds.values().filter_map(Rate::typical)).min_by(f64::total_cmp)
+        (self.speeds.values().filter_map(Rate::cautious)).min_by(f64::total_cmp)
     }
 }
 

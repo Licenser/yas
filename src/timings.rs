@@ -35,6 +35,18 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
         sorted.get(sorted.len().checked_sub(1)? / 2).copied()
     }
 
+    /// Their median, the slower of the middle two of an even number, once there are enough: for choices that a single
+    /// quick time must not sway.
+    #[must_use]
+    pub fn cautious(&self) -> Option<f64> {
+        if self.0.len() < ENOUGH {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.0.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        sorted.get(sorted.len() / 2).copied()
+    }
+
     /// How many there are.
     #[must_use]
     pub fn held(&self) -> usize {
@@ -66,6 +78,12 @@ impl<const ENOUGH: usize, const HELD: usize> Rate<ENOUGH, HELD> {
     #[must_use]
     pub fn typical(&self) -> Option<f64> {
         self.times.typical()
+    }
+
+    /// Their median as [`Timings::cautious`] tells it.
+    #[must_use]
+    pub fn cautious(&self) -> Option<f64> {
+        self.times.cautious()
     }
 
     /// When the last was taken.
