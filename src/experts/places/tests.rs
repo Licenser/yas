@@ -1,3 +1,6 @@
+#[cfg(feature = "share-weights")]
+mod shared;
+
 use super::unused::{Unused, blank};
 use super::{Beside, Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
@@ -132,7 +135,7 @@ fn together<'a>(
 }
 
 /// The outputs of `layer`, of row `row` in `places`, for the tokens of `x` in one pass.
-fn run(places: &Places<'static>, row: usize, layer: &Moe<'static>, x: &[f32]) -> Vec<f32> {
+fn run<'a>(places: &Places<'a>, row: usize, layer: &Moe<'a>, x: &[f32]) -> Vec<f32> {
     let gpu = places.first();
     let mut held = places.pass(gpu, row..row + 1, x.len() / DIM, None).unwrap();
     let mut out = vec![0.0; x.len()];
@@ -1108,25 +1111,25 @@ fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
 
 /// The layers of as many networks as memory needs to read one's experts from disk, on the first of
 /// `cards`, or on the host without one, each expert where `seat` says.
-pub(super) fn laid_by(
-    files: &[&'static Gguf],
-    cards: impl IntoIterator<Item = &'static Gpu>,
+pub(super) fn laid_by<'a>(
+    files: &[&'a Gguf],
+    cards: impl IntoIterator<Item = &'a Gpu>,
     seat: impl Fn(Owner) -> Seat,
-) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
+) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     laid_in(files, cards, Settings::default(), seat, 0)
 }
 
 /// As [`laid_by`], with `settings`, the last `looped` layers a drafter's, which steps run once more.
-pub(super) fn laid_in(
-    files: &[&'static Gguf],
-    cards: impl IntoIterator<Item = &'static Gpu>,
+pub(super) fn laid_in<'a>(
+    files: &[&'a Gguf],
+    cards: impl IntoIterator<Item = &'a Gpu>,
     settings: Settings,
     seat: impl Fn(Owner) -> Seat,
     looped: usize,
-) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
+) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     let places = Places::new(cards, settings).unwrap();
     let gpu = places.first();
-    let join = |(row, file): (usize, &&'static Gguf)| {
+    let join = |(row, file): (usize, &&'a Gguf)| {
         let mut layer = layer_in(file, 2, 0.0);
         if row + looped < files.len() {
             places.join(file, row, &mut layer);

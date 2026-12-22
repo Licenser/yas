@@ -37,6 +37,9 @@ pub struct Asked {
     pub slots: Slots,
     /// The most host memory for conversations that left the cards, as much as they leave free if none.
     pub cache_ram: Option<Bytes>,
+    /// The memory of a running `share-weights` that keeps the weights.
+    #[cfg(feature = "share-weights")]
+    pub shared_weights: Option<PathBuf>,
 }
 
 /// The drafts a model is asked to decode with.

@@ -1201,6 +1201,8 @@ impl<'a> State<'a> {
                 (plan, seated)
             };
             let matrices = layer.routed.file(id);
+            #[cfg(feature = "share-weights")]
+            plan.join(matrices);
             let card = seat.card.map(|c| {
                 let slot = slots[c].next().expect("a slot for each expert on the card");
                 let gpu = self.cards[c].gpu;

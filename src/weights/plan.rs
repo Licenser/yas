@@ -3,6 +3,8 @@
 
 mod cursor;
 mod pace;
+#[cfg(feature = "share-weights")]
+mod shared;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -10,7 +12,7 @@ mod tests;
 use crate::gguf::Gguf;
 use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Ordinal};
 use crate::host;
-use crate::matrix::{Matrix, Region};
+use crate::matrix::{Matrix, Region, Resident};
 use crate::progress::Phase;
 use crate::timings::count;
 use crate::weights::Weights;
@@ -27,6 +29,9 @@ use stream::{Place, Readers, Stream};
 pub struct Plan<'a> {
     gguf: &'a Gguf,
     slots: Vec<Slot<'a>>,
+    /// The experts whose matrices lie back to back in shared memory.
+    #[cfg(feature = "share-weights")]
+    joined: shared::Joined,
     /// A GPU the memory is locked for, besides those that matrices are placed on.
     locks: Option<&'a Gpu>,
 }
@@ -75,6 +80,9 @@ pub enum ReadError {
     Room { needed: Bytes, free: Bytes },
     #[error("cannot map memory for the weights: {0}")]
     Memory(#[source] io::Error),
+    #[cfg(feature = "share-weights")]
+    #[error(transparent)]
+    Shared(#[from] crate::shared::SharedError),
     #[error("cannot copy the weights onto the GPU: {0}")]
     Gpu(#[source] GpuError),
 }
@@ -86,6 +94,8 @@ impl<'a> Plan<'a> {
         Self {
             gguf,
             slots: Vec::new(),
+            #[cfg(feature = "share-weights")]
+            joined: shared::Joined::default(),
             locks: None,
         }
     }
@@ -147,17 +157,27 @@ impl<'a> Plan<'a> {
         self.read_with(Sizes::FIRST, Readers::FIRST)
     }
 
+    /// Where the bytes of each slot's matrix lie in the model's files.
+    fn pieces(&self) -> Result<Vec<Piece>, ReadError> {
+        let pieces = self.slots.iter().map(|slot| {
+            let bytes = slot.matrix().bytes();
+            let from = self.gguf.locate(bytes).ok_or(ReadError::Outside)?;
+            let len = bytes.len();
+            Ok(Piece { from, len })
+        });
+        pieces.collect()
+    }
+
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
+        #[cfg(feature = "share-weights")]
+        if let Some(share) = self.gguf.share() {
+            return self.read_shared(share, sizes, readers);
+        }
         let to_memory = self.in_memory();
-        let Self { gguf, slots, locks } = self;
-        let pieces = (slots.iter())
-            .map(|slot| {
-                let bytes = slot.matrix().bytes();
-                let from = gguf.locate(bytes).ok_or(ReadError::Outside)?;
-                let len = bytes.len();
-                Ok(Piece { from, len })
-            })
-            .collect::<Result<Vec<_>, ReadError>>()?;
+        let pieces = self.pieces()?;
+        let Self {
+            gguf, slots, locks, ..
+        } = self;
         let free = host::lockable();
         fits(to_memory, free)?;
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
@@ -183,13 +203,10 @@ impl<'a> Plan<'a> {
             readers,
             buffers(Bytes(to_memory.0 + to_gpus), to_memory, free),
         );
-        // A matrix that goes to two places is one of the files.
-        let copied: BTreeMap<_, _> = (pieces.iter())
-            .map(|piece| (piece.from, piece.len))
-            .collect();
+        let copied = distinct(&pieces);
         let (timed, speeds) = Stream::new(paths, pieces, places, how, progress).run()?;
         progress.read_at(speeds);
-        gguf.copied(Bytes(copied.values().sum()));
+        gguf.copied(copied);
         let pinning = locks.or_else(|| slots.iter().find_map(Slot::on_gpu));
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))
@@ -199,21 +216,15 @@ impl<'a> Plan<'a> {
             })
             .transpose()
             .map_err(ReadError::Gpu)?;
-        let mut residents = (region.seal(locked).map_err(ReadError::Memory)?).into_iter();
-        let weights = (slots.into_iter())
-            .map(|slot| match slot {
-                Slot::Memory(_) => residents.next().map(Weights::Host),
-                Slot::Gpu(gpu, _, copy) => {
-                    let copy = copy.into_inner().unwrap_or_else(PoisonError::into_inner);
-                    Some(Weights::Gpu(gpu, copy))
-                }
-            })
-            .collect();
-        Ok(Placed {
-            weights,
-            copies: timed,
-        })
+        let residents = region.seal(locked).map_err(ReadError::Memory)?;
+        Ok(Placed::of(slots, residents, timed))
     }
+}
+
+/// The bytes of the files that `pieces` hold, one that goes to two places counted once.
+fn distinct(pieces: &[Piece]) -> Bytes {
+    let once: BTreeMap<_, _> = pieces.iter().map(|piece| (piece.from, piece.len)).collect();
+    Bytes(once.values().sum())
 }
 
 /// Whether the weights for memory, which are not to be swapped out, fit in what is `free`, where the
@@ -260,6 +271,21 @@ impl<'a> Slot<'a> {
 }
 
 impl<'a> Placed<'a> {
+    /// The weights read to `slots`, those in memory being `residents` in turn, and what `copies` took.
+    fn of(slots: Vec<Slot<'a>>, residents: Vec<Resident>, copies: Vec<CopyTime>) -> Self {
+        let mut residents = residents.into_iter();
+        let weights = (slots.into_iter())
+            .map(|slot| match slot {
+                Slot::Memory(_) => residents.next().map(Weights::Host),
+                Slot::Gpu(gpu, _, copy) => {
+                    let copy = copy.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    Some(Weights::Gpu(gpu, copy))
+                }
+            })
+            .collect();
+        Self { weights, copies }
+    }
+
     /// What some of the matrices' copies to GPUs took, one of each read at most, in their order.
     #[must_use]
     pub fn copies(&self) -> &[CopyTime] {

@@ -46,6 +46,8 @@ pub mod sampler;
 pub mod sequence;
 pub mod server;
 pub mod settings;
+#[cfg(feature = "share-weights")]
+pub mod shared;
 pub mod stats;
 pub mod stop;
 pub mod tensors;

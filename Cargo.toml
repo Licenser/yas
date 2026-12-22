@@ -43,6 +43,13 @@ cuda = ["dep:cudarc"]
 arc = []
 # Static probes for tracers such as bpftrace; see tools/trace/lanes.bt.
 probes = ["dep:probe"]
+# Keeps weights in memory from one run to the next, for repeated tests; see `share-weights --help`.
+share-weights = []
+
+[[bin]]
+name = "share-weights"
+path = "src/bin/share-weights/main.rs"
+required-features = ["share-weights"]
 
 [profile.release]
 lto = "fat"

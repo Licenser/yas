@@ -1,5 +1,7 @@
 //! Matrices read into memory the process owns: read from the disk once, multiplied from memory.
 
+#[cfg(feature = "share-weights")]
+mod shared;
 #[cfg(test)]
 mod tests;
 

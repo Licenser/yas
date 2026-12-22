@@ -1030,6 +1030,15 @@ pub struct Locked {
 }
 
 impl Locked {
+    /// All of `parts` as one.
+    #[cfg(feature = "share-weights")]
+    pub(crate) fn all(parts: Vec<Self>) -> Self {
+        let pins = parts.iter().any(Self::pins);
+        Self {
+            registered: pins.then(|| Box::new(parts) as Box<dyn Send + Sync>),
+        }
+    }
+
     /// Whether a GPU's driver keeps the memory in place, which the process otherwise locks itself.
     #[must_use]
     pub fn pins(&self) -> bool {
@@ -3449,6 +3458,8 @@ impl Gpu {
         if !self.is_locked(to) {
             return Err(GpuError::Unlocked);
         }
+        #[cfg(feature = "share-weights")]
+        crate::shared::changes(to);
         // OpenCL's drivers write the bytes from host threads of their own, as the process.
         if self.copies.writes_as_process() {
             host::make_writable(to).map_err(GpuError::HostWrites)?;

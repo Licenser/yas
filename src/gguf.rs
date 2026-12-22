@@ -2,6 +2,8 @@
 
 use crate::gpu::Bytes;
 use crate::progress::LoadProgress;
+#[cfg(feature = "share-weights")]
+use crate::shared::Share;
 use memmap2::{Advice, Mmap};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -30,6 +32,9 @@ pub struct Gguf {
     copied: AtomicUsize,
     /// Where each read of its tensors tells how far it has come.
     progress: Arc<LoadProgress>,
+    /// The shared memory its tensors lie in.
+    #[cfg(feature = "share-weights")]
+    share: Option<Share>,
 }
 
 #[derive(Debug)]
@@ -283,6 +288,8 @@ impl Gguf {
             absent: None,
             copied: AtomicUsize::new(0),
             progress: Arc::default(),
+            #[cfg(feature = "share-weights")]
+            share: None,
         }
     }
 
@@ -995,5 +1002,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 pub(crate) mod fixture;
+#[cfg(feature = "share-weights")]
+mod shared;
 #[cfg(test)]
 mod tests;

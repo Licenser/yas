@@ -81,3 +81,12 @@ fn loras_are_files_with_scales() {
         two
     );
 }
+
+/// Shared weights are named by where `share-weights` says they are.
+#[cfg(feature = "share-weights")]
+#[test]
+fn shared_weights_are_named_by_their_path() {
+    let asked = |args: &[&str]| Cli::try_parse_from(args).unwrap().asked().shared_weights;
+    let given = asked(&["yas", "--shared-weights", "/proc/7/fd/3"]);
+    assert_eq!(given, Some("/proc/7/fd/3".into()));
+}

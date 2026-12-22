@@ -56,6 +56,8 @@ pub(crate) fn make_writable(bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
+    #[cfg(feature = "share-weights")]
+    crate::shared::changes(bytes);
     let at = bytes.as_ptr().cast_mut();
     let first = at.wrapping_sub(at.addr() % page());
     let len = (at.addr() + bytes.len()).next_multiple_of(page()) - first.addr();
@@ -131,7 +133,10 @@ pub(crate) fn available() -> Option<Bytes> {
 /// keeps for what it can move.
 pub(crate) fn lockable() -> Option<Bytes> {
     let zones = fs::read_to_string("/proc/zoneinfo").unwrap_or_default();
-    available_beside(movable(&zones))
+    let free = available_beside(movable(&zones));
+    #[cfg(feature = "share-weights")]
+    let free = free.map(|free| Bytes(free.0 + crate::shared::held().0));
+    free
 }
 
 /// What is [`available`] beside `apart` bytes of the machine's.

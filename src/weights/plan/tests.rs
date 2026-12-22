@@ -24,7 +24,7 @@ fn integers(len: usize) -> Vec<f32> {
 }
 
 /// `weights`' products with two tokens of small integers.
-fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
+pub(super) fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
     let mut out = vec![f32::NAN; 2 * rows];
     weights.apply(&integers(2 * cols), &mut out);
     out

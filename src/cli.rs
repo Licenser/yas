@@ -120,6 +120,13 @@ pub struct ModelOptions {
     /// one, each read into memory once a token picks it. Unless set, 5% of what is free at the load.
     #[arg(long, env = "YAS_FREE_MEMORY")]
     free_memory: Option<Gibibytes>,
+
+    /// Memory that a running `share-weights` holds, as it prints it, for runs one after another: the
+    /// weights stay there, so that only the first run reads them from disk. It takes all of the
+    /// model's weights, those on the GPUs too.
+    #[cfg(feature = "share-weights")]
+    #[arg(long, env = "YAS_SHARED_WEIGHTS")]
+    shared_weights: Option<PathBuf>,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
@@ -187,6 +194,8 @@ impl ModelOptions {
             }),
             slots: Slots(self.slots),
             cache_ram: self.cache_ram.map(|ram| ram.0),
+            #[cfg(feature = "share-weights")]
+            shared_weights: self.shared_weights.clone(),
         }
     }
 

@@ -1,5 +1,7 @@
 //! Loads the model a file names, with everything the command line asks of it in one value.
 
+#[cfg(feature = "share-weights")]
+mod shared;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +47,9 @@ pub enum LoadError {
     Profile { path: PathBuf, source: ProfileError },
     #[error(transparent)]
     Learned(#[from] LearnedError),
+    #[cfg(feature = "share-weights")]
+    #[error(transparent)]
+    Shared(#[from] crate::shared::SharedError),
     #[error("cannot open the GPU: {0}")]
     Gpu(#[from] GpuError),
     #[error("cannot load the {network}: {source}{}", beside(absent.as_deref()))]
@@ -348,6 +353,8 @@ impl Opened {
             }
             asked.cards.push(roomiest);
         }
+        #[cfg(feature = "share-weights")]
+        let (gguf, drafter) = shared::lie_in(asked.shared_weights.as_deref(), gguf, drafter)?;
         let opened = Self {
             gguf,
             loras,

@@ -18,6 +18,8 @@ pub fn nothing() -> Asked {
         drafts: None,
         slots: Slots(NonZeroUsize::MIN),
         cache_ram: None,
+        #[cfg(feature = "share-weights")]
+        shared_weights: None,
     }
 }
 
