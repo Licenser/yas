@@ -1,0 +1,42 @@
+#!/bin/bash
+# Checks the proofs of how plans choose experts: `plan/src/planner/fill.rs` with Verus, and `lean/` with Lean.
+#   tools/proofs/check [verus|lean]
+# Verus: the release of the date that `vstd` has in plan/Cargo.toml, from https://github.com/verus-lang/verus/releases ,
+#   in $PATH or named by $VERUS. Lean: https://github.com/leanprover/elan ; the first run downloads some GB of Mathlib.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+PATH=$PATH:$HOME/.elan/bin
+
+verus() {
+    local verus version date out
+    verus=$(command -v "${VERUS:-verus}") || { echo "verus: not found, see $0" >&2; return 1; }
+    date=$(sed -n 's/^vstd = "=0\.0\.0-\([0-9-]*\)-[0-9]*"$/\1/p' plan/Cargo.toml)
+    version=$("$verus" --version) || return 1
+    if [[ -z $date || $version != *"${date//-/.}"* ]]; then
+        echo "verus: plan/Cargo.toml asks for the release of $date, $verus is another" >&2
+        return 1
+    fi
+    out=$(mktemp -d)
+    "$verus" --crate-type lib --out-dir "$out" plan/src/planner/fill.rs || { rm -r "$out"; return 1; }
+    rm -r "$out"
+}
+
+lean() {
+    command -v lake > /dev/null || { echo "lean: lake not found, see $0" >&2; return 1; }
+    cd tools/proofs/lean
+    [ -d .lake/packages/mathlib/.lake/build ] || lake exe cache get || return 1
+    lake build Choose Rest
+}
+
+case ${1:-all} in
+    verus | lean) "$1" ;;
+    all)
+        lean & lean=$!
+        failed=0
+        verus || failed=1
+        wait $lean || failed=1
+        [ $failed = 0 ] && echo "all proofs hold"
+        exit $failed
+        ;;
+    *) echo "usage: $0 [verus|lean]" >&2; exit 2 ;;
+esac
