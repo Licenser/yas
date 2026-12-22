@@ -5,6 +5,7 @@ mod tests;
 
 use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
+use crate::threads::crew;
 use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
 use std::iter;
@@ -167,13 +168,13 @@ fn planned<'h>(
     experts: Experts,
 ) -> Vec<yas_plan::heat::Heat> {
     let each = experts.0 as usize;
-    let mut all = Vec::with_capacity(layers.len() * each);
-    for (layer, (heats, halvings)) in layers.enumerate() {
-        let heats = heats.iter().take(each);
-        all.extend(heats.map(|heat| yas_plan::heat::Heat::of(heat.0 - halvings)));
-        let cold = yas_plan::heat::Heat::of(Heat::NONE.0 - halvings);
-        all.resize((layer + 1) * each, cold);
-    }
+    let mut all = vec![yas_plan::heat::Heat::of(Heat::NONE.0); layers.len() * each];
+    let rows = all.chunks_mut(each.max(1)).zip(layers);
+    crew().for_each(rows.collect(), |(all, (heats, halvings))| {
+        for (one, heat) in all.iter_mut().zip(heats) {
+            *one = yas_plan::heat::Heat::of(heat.0 - halvings);
+        }
+    });
     all
 }
 

@@ -19,6 +19,7 @@ use crate::experts::routed::Home;
 use crate::experts::{Expert, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError, Marker, Ordinal, Slot};
 use crate::probes;
+use crate::threads::crew;
 use crate::tokens::TokenCount;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
@@ -199,13 +200,14 @@ impl<'a> State<'a> {
     /// those that the moves to come of `executor` copy to the card that memory is lent to, as they may land in it.
     fn lent(&self, rows: &[usize], experts: Experts, executor: &Executor) -> ExpertSet {
         let mut lent = ExpertSet::none(experts);
-        for (layer, &row) in rows.iter().enumerate() {
-            for id in (0..self.layer(row).routed.count()).map(ExpertId) {
-                if self.runs_lent((row, id)) {
-                    let (layer, index) = (u32::try_from(layer), u32::try_from(id.0));
-                    let (layer, index) = (layer.expect("a layer"), index.expect("an expert"));
-                    lent.insert(units::ExpertId::new(layer, index));
-                }
+        let cards = &self.cards;
+        let of_row =
+            |row| -> Vec<ExpertId> { cards.iter().flat_map(|card| card.lent(row)).collect() };
+        for (layer, its) in crew().map(rows.to_vec(), of_row).into_iter().enumerate() {
+            for id in its {
+                let (layer, index) = (u32::try_from(layer), u32::try_from(id.0));
+                let (layer, index) = (layer.expect("a layer"), index.expect("an expert"));
+                lent.insert(units::ExpertId::new(layer, index));
             }
         }
         if let Some(streaming) = &self.streaming {

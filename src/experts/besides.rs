@@ -6,6 +6,7 @@ mod tests;
 
 use crate::gpu::{Bytes, GpuError, Reached, TimedWork};
 use crate::stats::{Milliseconds, Took};
+use crate::threads::crew;
 use crate::timings::Timings;
 use crate::tokens::TokenCount;
 use serde::Serialize;
@@ -228,25 +229,28 @@ impl Besides {
     /// a pass's tokens and bytes, by the tokens of the passes, then in their order.
     fn times(
         &self,
-        price: impl Fn(usize, TokenCount, Bytes) -> Option<Duration>,
+        of: impl Fn(Part) -> bool,
+        price: impl Fn(usize, TokenCount, Bytes) -> Option<Duration> + Sync,
     ) -> impl Iterator<Item = (TokenCount, Part, Took)> {
         let parts = self.passes.iter().flat_map(|(&tokens, turns)| {
             (turns.parts.iter()).map(move |(&part, times)| (tokens, part, times))
         });
-        parts.filter_map(move |(tokens, part, times)| {
+        let parts = parts.filter(move |&(_, part, _)| of(part));
+        let took = |(tokens, part, times): (_, _, &Times)| {
             let took = times.besides(|card, bytes| price(card, tokens, bytes))?;
             Some((tokens, part, took))
-        })
+        };
+        crew().map(parts.collect(), took).into_iter().flatten()
     }
 
     /// Each layer's time besides its experts, which take what `price` gives for a card, a pass's tokens and
     /// bytes, by the tokens of the passes, then by the rows.
     pub(super) fn layers(
         &self,
-        price: impl Fn(usize, TokenCount, Bytes) -> Option<Duration>,
+        price: impl Fn(usize, TokenCount, Bytes) -> Option<Duration> + Sync,
     ) -> Vec<LayerTime> {
         let layers = self
-            .times(price)
+            .times(|part| matches!(part, Part::Layer(_)), price)
             .filter_map(|(tokens, part, took)| match part {
                 Part::Layer(row) => Some(LayerTime { row, tokens, took }),
                 Part::Begin | Part::Head => None,
@@ -266,9 +270,7 @@ impl Besides {
 
     /// The time of `part`, by the tokens of the passes.
     fn of(&self, part: Part) -> Vec<PassTime> {
-        let its = self
-            .times(|_, _, _| None)
-            .filter(|(_, other, _)| *other == part);
+        let its = self.times(move |other| other == part, |_, _, _| None);
         its.map(|(tokens, _, took)| PassTime { tokens, took })
             .collect()
     }

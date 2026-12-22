@@ -991,7 +991,8 @@ impl<'a> Places<'a> {
 impl<'a> State<'a> {
     /// What each layer takes besides its experts, which take what each card's runs did of late.
     fn layer_times(&self) -> Vec<LayerTime> {
-        (self.besides).layers(|c, tokens, bytes| self.cards[c].takes(tokens.0 as usize, bytes))
+        let cards = &self.cards;
+        (self.besides).layers(|c, tokens, bytes| cards[c].takes(tokens.0 as usize, bytes))
     }
 
     /// How many layers have waited for the disk.

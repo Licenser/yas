@@ -362,6 +362,16 @@ impl<'a> Card<'a> {
         (self.kept[row][id.0].as_ref()).is_some_and(|kept| kept.place.lasts && !kept.arriving)
     }
 
+    /// The experts of the layer of row `row` that run here from memory lent to the card.
+    pub(super) fn lent(&self, row: usize) -> impl Iterator<Item = ExpertId> {
+        let slots = self.kept[row].iter().zip(&self.layers[row].experts);
+        let lent = slots.enumerate().filter(|(_, (kept, copy))| {
+            let lasts = |kept: &Kept| kept.place.lasts && !kept.arriving;
+            copy.is_some() && !kept.as_ref().is_some_and(lasts)
+        });
+        lent.map(|(id, _)| ExpertId(id))
+    }
+
     /// An expert that runs here, if any does.
     pub(super) fn any(&self) -> Option<Owner> {
         let mut layers = self.layers.iter().enumerate();
