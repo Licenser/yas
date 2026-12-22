@@ -7,6 +7,7 @@
 //! to memory, for the places of experts that the cards hold too and that are hotter. Where there are
 //! none, the coldest that only memory holds makes way, if reading it again costs less than the hotter
 //! expert saves on the card. What only the disk holds takes the place in memory of something colder.
+//! Beside steps, an expert moves to a card only where it saves them more than its copies add, until its heat halved.
 //! A place in memory changes hands only where a prompt's read still finds each layer places for its experts
 //! that only the disk holds: free ones, or those of experts of layers that are not near it.
 //!
@@ -19,12 +20,13 @@ mod tests;
 
 use crate::executor::Holdings;
 use crate::heat::{Heat, Heats};
-use crate::machine::{Alike, Lane, Machine, MachineError};
+use crate::machine::{Adds, Alike, Lane, Machine, MachineError};
 use crate::model::{Model, ModelError};
 use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
 use crate::units::{
     Bytes, Cycles, DeviceId, ExpertId, ExpertSet, LaneId, Layer, PoolId, Seconds, StepTokens,
+    Tokens,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -71,6 +73,8 @@ pub struct Hottest<'a> {
     reads: Option<Bytes>,
     /// The layers whose experts stay in memory while a prompt's read brings those of each layer.
     near: Near,
+    /// What copies add to the steps beside them, where experts move to cards only as that pays.
+    adds: Option<Adds>,
 }
 
 /// For each layer, those whose experts stay in memory while a prompt's read brings its own: the layers whose
@@ -135,6 +139,7 @@ impl<'a> Hottest<'a> {
             lent: ExpertSet::none(model.experts),
             reads: None,
             near: Near::new(0..model.layers.0 as usize, 0),
+            adds: None,
         })
     }
 
@@ -172,6 +177,13 @@ impl<'a> Hottest<'a> {
     /// its own; each layer is near itself alone otherwise.
     pub fn near(self, near: Near) -> Self {
         Self { near, ..self }
+    }
+
+    /// The same, but that an expert moves to a card only where that pays, for moves made beside steps; any hotter one
+    /// does until the machine tells what copies add to steps.
+    pub fn beside_steps(self) -> Self {
+        let adds = self.machine.adds;
+        Self { adds, ..self }
     }
 
     /// The layout to begin with and the transition to it from a cold start: the hottest experts on the
@@ -733,13 +745,20 @@ impl<'a, 'p> Draft<'a, 'p> {
             if !self.time(up, bytes) {
                 break;
             }
+            if !self.pays(c, expert, None) {
+                continue;
+            }
             if let Some(place) = free.take(bytes, 1) {
                 self.up(up, expert, place);
-            } else if let Some((over, place)) = coldest(&kept[0], bytes, heat) {
+            } else if let Some((over, place)) =
+                coldest(&kept[0], bytes, heat).filter(|&(over, _)| self.pays(c, expert, Some(over)))
+            {
                 kept[0].get_mut(&place).and_then(Vec::pop);
                 self.leave(pool, over, Leaves::AtOnce);
                 self.up(up, expert, place);
-            } else if let Some((over, place)) = coldest(&kept[1], bytes, heat) {
+            } else if let Some((over, place)) =
+                coldest(&kept[1], bytes, heat).filter(|&(over, _)| self.pays(c, expert, Some(over)))
+            {
                 kept[1].get_mut(&place).and_then(Vec::pop);
                 let card = c;
                 blocked.push(Blocked { card, expert, over });
@@ -934,6 +953,30 @@ impl<'a, 'p> Draft<'a, 'p> {
         {
             self.bring(room, down, expert, gives, goes);
         }
+    }
+
+    /// Whether steps save more by card `c` running `expert`, and no longer `over`, until its heat halved than the
+    /// copies for it add to them.
+    fn pays(&self, c: usize, expert: ExpertId, over: Option<ExpertId>) -> bool {
+        let of = self.of;
+        let Some(adds) = of.adds else {
+            return true;
+        };
+        let bytes = of.model.bytes(expert);
+        let device = |device| of.machine.device(device);
+        let pick = match self.card(expert) {
+            Some(later) => {
+                let takes = |card: usize| device(of.cards[card].device).takes(bytes).0;
+                takes(later) - takes(c)
+            }
+            None => adds.on_cpu.0 * device(of.cpu).over(bytes, Tokens(1)).0 as f64,
+        };
+        // One that a card before holds too runs there all the same.
+        let over = over.filter(|&over| self.card(over) == Some(c));
+        let more = self.heats.rate(expert) - over.map_or(0.0, |over| self.heats.rate(over));
+        let back = over.filter(|&over| !self.in_memory(over));
+        let copied = bytes + back.map_or(Bytes(0), |over| of.model.bytes(over));
+        more * self.heats.fades(expert.layer).0 * pick > adds.copied.0 * copied.0 as f64
     }
 
     /// What each token saves where card `c` runs `expert` and no longer `over`.

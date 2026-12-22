@@ -23,6 +23,8 @@ pub(super) struct Ask {
     /// Where the experts lie once every move given so far is done.
     pub(super) held: Holdings,
     pub(super) heats: Heats,
+    /// Whether steps run while the moves are made.
+    pub(super) beside_steps: bool,
     /// The experts that cards run from memory lent to them.
     pub(super) lent: ExpertSet,
     /// The most tokens of a step.
@@ -165,6 +167,11 @@ fn planned(model: &Model, (twice, reads): (Option<Bytes>, Bytes), ask: &Ask) -> 
                 .reading(reads)
                 .lent(ask.lent.clone())
                 .near(near);
+            let planner = if ask.beside_steps {
+                planner.beside_steps()
+            } else {
+                planner
+            };
             planner.next(&ask.held, &ask.heats)
         }
         Err(err) => {

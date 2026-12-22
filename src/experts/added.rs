@@ -19,6 +19,9 @@ const BATCH: usize = 64;
 /// How many times as long as usual a step may take to count: one that took longer stalled.
 const STALLED: f64 = 2.0;
 
+/// How many batches in a row may tell nothing before what those before told is forgotten, so that it is learned anew.
+const SILENT: usize = 3;
+
 /// The share of the differences in one kind of work that the other must leave unexplained.
 const APART: f64 = 1e-3;
 
@@ -37,6 +40,8 @@ pub(super) struct Stepped {
 #[derive(Debug, Default)]
 pub(super) struct Added {
     batch: Vec<Stepped>,
+    /// How many batches told nothing since one did.
+    silent: usize,
     copied: Rate,
     on_host: Rate,
 }
@@ -45,11 +50,18 @@ impl Added {
     /// Learns from a step.
     pub(super) fn push(&mut self, step: Stepped) {
         self.batch.push(step);
-        if self.batch.len() == BATCH
-            && let Some([copied, on_host]) = added(&mem::take(&mut self.batch))
-        {
+        if self.batch.len() < BATCH {
+            return;
+        }
+        if let Some([copied, on_host]) = added(&mem::take(&mut self.batch)) {
             self.copied.push(copied);
             self.on_host.push(on_host);
+            self.silent = 0;
+        } else {
+            self.silent += 1;
+            if self.silent == SILENT {
+                *self = Self::default();
+            }
         }
     }
 

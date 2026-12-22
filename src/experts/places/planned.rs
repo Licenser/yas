@@ -701,6 +701,7 @@ impl<'a> Planned<'a> {
             sampling: state.sampled(),
             held: executor.ahead(),
             heats,
+            beside_steps: matches!(self.by, HeatsOf::Steps),
             lent: state.lent(rows, self.experts, executor),
             most: state.most_step,
         });

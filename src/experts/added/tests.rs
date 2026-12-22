@@ -1,4 +1,4 @@
-use super::{Added, BATCH, Stepped};
+use super::{Added, BATCH, SILENT, Stepped};
 use crate::gpu::Bytes;
 use crate::timings::count;
 use crate::tokens::TokenCount;
@@ -96,4 +96,18 @@ fn nothing_adds_less_than_no_time() {
     }
     let [copy, host] = told(&added);
     assert!(near(copy, 0.0) && near(host, 20.0), "{copy:?} {host:?}");
+}
+
+/// What copies add is forgotten once too few come to tell, so that a cost that kept experts from moving ends.
+#[test]
+fn steps_without_copies_forget_what_copies_added() {
+    let mut added = Added::default();
+    for at in 0..3 * BATCH {
+        added.push(stepped(1, 10_000.0 + count(at % 7), at % 7, at % 3));
+    }
+    for _ in 0..SILENT * BATCH {
+        assert!(told(&added).iter().all(Option::is_some));
+        added.push(stepped(1, 10_000.0, 0, 5));
+    }
+    assert_eq!(told(&added), [None; 2]);
 }

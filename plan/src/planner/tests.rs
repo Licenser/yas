@@ -1,8 +1,8 @@
 use super::{Hottest, Near};
 use crate::example::{Skew, machines, model as example_model};
 use crate::executor::Holdings;
-use crate::heat::Heats;
-use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
+use crate::heat::{HalvedOver, Heats};
+use crate::machine::{Adds, Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
 use crate::model::Model;
 use crate::plan::{Entry, Plan, Target, Transition};
 use crate::sim::{Start, Workload, simulate_by};
@@ -147,6 +147,76 @@ fn a_hotter_expert_takes_the_coldest_place_on_the_card() {
     base.clear(CARD, ExpertId::new(0, 1));
     base.put(CARD, ExpertId::new(1, 1), mb(1));
     assert_eq!(next(&machine, &model, &base), None);
+}
+
+/// What the hotter expert of [`a_hotter_expert_takes_the_coldest_place_on_the_card`] and a colder one on the card do
+/// beside steps, whose heats halve over 64 tokens, where a megabyte copied adds `copied` and one run by the CPU 1 ms.
+fn beside_steps(machine: &Machine, copied: f64, memory: bool, rates: [f64; 2]) -> Vec<Told> {
+    let adds = Some(Adds {
+        copied: Seconds(copied * 1e-9),
+        on_cpu: Seconds(1e-9),
+    });
+    let machine = Machine {
+        adds,
+        ..machine.clone()
+    };
+    let model = model([1, 1], [0.0; 4]);
+    let mut held = vec![(HOST, 1, 0, 1), (HOST, 1, 1, 1), (CARD, 0, 0, 1)];
+    held.extend(memory.then_some((HOST, 0, 0, 1)));
+    let base = holdings(&machine, &model, &held);
+    let heats = Heats::at_rates(Experts(2), [rates[0], 0.0, rates[1], 0.0]);
+    let heats = heats.fading(vec![HalvedOver(64.0); 2]);
+    let planner = Hottest::new(&machine, &model).unwrap().beside_steps();
+    let next = planner.next(&base, &heats);
+    next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves))
+}
+
+/// A hotter expert takes a colder one's place beside steps just where the picks it gets more until its heat halved
+/// cost the CPU more than its copy adds, or both copies where the colder one has to come back first.
+#[test]
+fn an_expert_moves_beside_steps_where_that_pays() {
+    let mut rng = StdRng::seed_from_u64(91);
+    let machine = machine(&[(1, 4)], &[&[(1, 1)]], 10.0);
+    let mut paid = [0; 2];
+    for _ in 0..400 {
+        let (colder, more) = (rng.random_range(0.0..0.5), rng.random_range(0.01..0.5));
+        let (copied, memory) = (rng.random_range(0.0..40.0), rng.random());
+        let moves = beside_steps(&machine, copied, memory, [colder, colder + more]);
+        let copies = if memory { 1.0 } else { 2.0 };
+        let pays = more * 64.0 > copied * copies;
+        // Where memory lacks the colder one, that one comes back first and the hotter one goes up later.
+        let up = moves.contains(&(1, 0, vec![(CARD, Some(1))]));
+        assert_eq!(
+            up,
+            memory && pays,
+            "{copied} for {more}, {memory}: {moves:?}"
+        );
+        paid[usize::from(pays)] += 1;
+    }
+    assert!(paid.iter().all(|&cases| cases > 50), "{paid:?}");
+}
+
+/// An expert takes even a free place beside steps only where that pays, and any place while nothing tells what
+/// copies add.
+#[test]
+fn a_free_place_on_a_card_waits_for_an_expert_that_pays() {
+    let machine = machine(&[(1, 4)], &[&[(1, 2)]], 10.0);
+    let up = |copied, rate| {
+        let moves = beside_steps(&machine, copied, true, [0.5, rate]);
+        moves.contains(&(1, 0, vec![(CARD, Some(1))]))
+    };
+    assert!(up(10.0, 0.2));
+    assert!(!up(10.0, 0.1));
+    let model = model([1, 1], [0.5, 0.0, 0.1, 0.0]);
+    let base = holdings(
+        &machine,
+        &model,
+        &[(CARD, 0, 0, 1), (HOST, 0, 0, 1), (HOST, 1, 0, 1)],
+    );
+    let heats = Heats::at_rates(Experts(2), [0.5, 0.0, 0.001, 0.0]);
+    let planner = Hottest::new(&machine, &model).unwrap().beside_steps();
+    let (transition, _) = planner.next(&base, &heats).unwrap();
+    assert!(told(&transition.moves).contains(&(1, 0, vec![(CARD, Some(1))])));
 }
 
 /// Where memory lacks the coldest on the card, that one is brought back first, for the place of a hotter
