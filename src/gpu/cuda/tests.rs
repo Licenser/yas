@@ -1,4 +1,4 @@
-use super::{Capability, Device, Queue, pooled};
+use super::{Capability, Device, Queue, passes_pool, pooled};
 use crate::gguf::GgmlType;
 use crate::gpu::tests::{WHOLE, copied_within, two_matrices};
 use crate::gpu::{
@@ -226,28 +226,43 @@ fn device(gpu: &Gpu) -> &Device {
     on_api!(Api = &gpu.api => Cuda(device) { device } OpenCl(_) { unreachable!("a CUDA GPU") })
 }
 
-/// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
+/// Copies are lent the memory a pass left, and the next pass takes it once the matrices copied into
+/// it are gone: the passes' pool grows for neither.
 #[test]
-fn lent_memory_goes_back_whole() {
-    for gpu in cuda_in_turn() {
-        let lent = &device(gpu).lent;
-        let (dims, [bytes, _]) = two_matrices(13);
-        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
-        let mut memory = CopyMemory::lent(gpu, Bytes::mib(8)).unwrap();
-        let [all, unused] = pooled(lent.0).unwrap();
-        assert!(all - unused >= 8 << 20, "the memory is in use");
-        // SAFETY: `bytes` outlives the copy.
-        let copies = unsafe { copied_within(gpu, &[&bytes], &[matrix], &mut memory, WHOLE) };
-        assert_eq!(memory.size(), Bytes::mib(8));
-        drop(memory);
-        let held = gpu.stream.download(&copies[0].bytes()).unwrap();
-        assert_eq!(held, bytes);
-        gpu.take_back().unwrap();
-        assert!(pooled(lent.0).unwrap()[0] > 0, "a copy holds it");
-        drop(copies);
-        gpu.take_back().unwrap();
-        assert_eq!(pooled(lent.0).unwrap(), [0, 0]);
-    }
+fn memory_goes_from_passes_to_copies_and_back_within_their_pool() {
+    let size = Bytes::mib(64);
+    alone(|| {
+        for own in own_of_each_cuda_architecture() {
+            let gpu: &Gpu = &own;
+            let pool = passes_pool(&device(gpu).context).unwrap();
+            // SAFETY: nothing reads the memory.
+            let pass = || unsafe { gpu.unwritten::<u8>(size.0) }.unwrap();
+            drop(pass());
+            gpu.synchronize().unwrap();
+            let [held, unused] = pooled(pool).unwrap();
+            assert!(unused >= size.0, "the pass left its memory");
+
+            let (dims, [bytes, _]) = two_matrices(13);
+            let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+            let mut memory = CopyMemory::lent(gpu, size).unwrap();
+            assert_eq!(memory.size(), size);
+            assert_eq!(pooled(pool).unwrap(), [held, unused - size.0]);
+            // SAFETY: `bytes` outlives the copy.
+            let copies = unsafe { copied_within(gpu, &[&bytes], &[matrix], &mut memory, WHOLE) };
+            drop(memory);
+            gpu.synchronize().unwrap();
+            assert_eq!(pooled(pool).unwrap()[1], unused - size.0, "a copy holds it");
+            let kept = gpu.stream.download(&copies[0].bytes()).unwrap();
+            assert_eq!(kept, bytes);
+
+            drop(copies);
+            gpu.synchronize().unwrap();
+            assert_eq!(pooled(pool).unwrap(), [held, unused]);
+            let next = pass();
+            assert_eq!(pooled(pool).unwrap()[0], held);
+            drop(next);
+        }
+    });
 }
 
 /// The pool the memory of `values` comes from.

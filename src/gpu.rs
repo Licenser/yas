@@ -452,25 +452,17 @@ impl CopyMemory {
     }
 
     /// `bytes` of the memory the passes leave unused on `gpu`, or the most one allocation may hold,
-    /// which [`Gpu::take_back`] gives them back whole once this and the matrices copied into it are
-    /// dropped.
+    /// for passes to take again once this and the matrices copied into it are dropped and
+    /// [`Gpu::synchronize`] waited for the work that used them.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn lent(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
-        gpu.hand_back()?;
-        let bytes = bytes.min(gpu.largest_allocation());
-        let memory = on_api!(Api = &gpu.api =>
-            Cuda(device) {
-                let at = device.lent_memory(gpu.copies.cuda(), bytes.0)?;
-                // SAFETY: the memory is the queue's, and a copy writes what its matrices read.
-                unsafe { gpu.copies.upgrade(at, bytes.0) }
-            }
-            // SAFETY: a copy writes what its matrices read of the memory.
-            OpenCl(_) { unsafe { gpu.copies.alloc::<u8>(bytes.0) }? }
-        );
-        Ok(Self(Some(Arc::new(memory))))
+        // Memory whose frees are still queued comes in pieces, too small for the copies.
+        gpu.free_spare();
+        gpu.wait_for_streams()?;
+        retrying(|| Self::new(gpu, bytes.0), || Ok(()), || gpu.hand_back())
     }
 
     /// How many bytes it holds.
@@ -3105,18 +3097,6 @@ impl Gpu {
         self.free_spare();
         self.wait_for_streams()?;
         on_api!(Api = &self.api => Cuda(device) { device.trim_passes()? } OpenCl(_) {});
-        Ok(())
-    }
-
-    /// Gives the memory of each dropped [`CopyMemory::lent`] back to the GPU, for passes to take,
-    /// once the work that used it is done.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when work queued before fails.
-    pub fn take_back(&self) -> Result<(), GpuError> {
-        self.synchronize()?;
-        on_api!(Api = &self.api => Cuda(device) { device.trim_lent()? } OpenCl(_) {});
         Ok(())
     }
 

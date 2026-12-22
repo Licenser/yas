@@ -1382,7 +1382,7 @@ impl<'a> State<'a> {
         }
         let left = card.leave(&back.iter().collect::<Vec<_>>());
         drop(back);
-        card.gpu.take_back()?;
+        card.gpu.synchronize()?;
         self.tell_left(c, &left);
         Ok(true)
     }
@@ -1402,7 +1402,7 @@ impl<'a> State<'a> {
         let pieces = streaming.loan.pieces.len();
         streaming.loan.pieces.retain(|piece| holds(piece));
         if streaming.loan.pieces.len() < pieces {
-            card.gpu.take_back()?;
+            card.gpu.synchronize()?;
         }
         Ok(())
     }

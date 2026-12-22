@@ -120,7 +120,6 @@ fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
         multiprocessors: multiprocessors.unsigned_abs(),
         api: Api::Cuda(Device {
             lasting: Pool::new(ordinal)?,
-            lent: Pool::new(ordinal)?,
             context,
         }),
     })
@@ -131,8 +130,6 @@ pub(super) struct Device {
     context: Arc<CudaContext>,
     /// The memory of buffers that outlast passes.
     pub(super) lasting: Pool,
-    /// Holds the memory the passes leave unused while it is lent to copies.
-    pub(super) lent: Pool,
 }
 
 impl Device {
@@ -163,22 +160,11 @@ impl Device {
         self.lasting.alloc(queue, bytes)
     }
 
-    /// `bytes` of the memory lent to copies, for work queued on `queue`.
-    pub(super) fn lent_memory(&self, queue: &Queue, bytes: usize) -> Result<u64, DriverError> {
-        self.lent.alloc(queue, bytes)
-    }
-
     /// Hands the memory the passes' pool holds unused back to the GPU.
     pub(super) fn trim_passes(&self) -> Result<(), DriverError> {
         let pool = passes_pool(&self.context)?;
         // SAFETY: trimming releases only memory no buffer holds.
         unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()
-    }
-
-    /// Hands the memory lent to copies that none holds any more back to the GPU.
-    pub(super) fn trim_lent(&self) -> Result<(), DriverError> {
-        // SAFETY: trimming releases only memory no copy holds.
-        unsafe { sys::cuMemPoolTrimTo(self.lent.0, 0) }.result()
     }
 
     /// Whether work waits for the copies it reads by itself.
