@@ -35,7 +35,7 @@ impl Backend for Blackwell {
         Ampere.attention()
     }
 
-    fn attend_eight(&self) -> Option<Entry> {
+    fn attend_eight(&self) -> Option<[Entry; 2]> {
         Ampere.attend_eight()
     }
 

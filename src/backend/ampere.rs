@@ -149,8 +149,8 @@ impl Backend for Ampere {
         Attention::AMPERE
     }
 
-    fn attend_eight(&self) -> Option<Entry> {
-        Some(attention::ATTEND_GROUPS_8)
+    fn attend_eight(&self) -> Option<[Entry; 2]> {
+        Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
     }
 
     fn delta(&self) -> Delta {

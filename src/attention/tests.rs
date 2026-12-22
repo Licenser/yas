@@ -1,4 +1,6 @@
-use super::{AttentionKernels, GROUP_KEYS, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare};
+use super::{
+    AttentionKernels, GROUP_KEYS, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Stored, bytes,
+};
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
 use crate::gpu::{Buffer, Each, Gpu};
 use half::f16;
@@ -21,6 +23,26 @@ fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: 
         #[allow(clippy::cast_possible_truncation)]
         let turned = [(a * cos - b * sin) as f32, (a * sin + b * cos) as f32];
         [out[i], out[i + half]] = turned;
+    }
+    out
+}
+
+/// Heads of `dim` in 8 bits, one after the other, written by the host.
+fn in_bytes(heads: &[f32], dim: usize) -> Vec<u8> {
+    let width = bytes::head_bytes(dim);
+    let mut out = vec![0; heads.len() / dim * width];
+    for (head, out) in heads.chunks(dim).zip(out.chunks_mut(width)) {
+        bytes::write(head, out);
+    }
+    out
+}
+
+/// The values of heads of `dim` in 8 bits, read by the host.
+fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
+    let width = bytes::head_bytes(dim);
+    let mut out = vec![0.0; stored.len() / width * dim];
+    for (head, out) in stored.chunks(width).zip(out.chunks_mut(dim)) {
+        bytes::read(head, out);
     }
     out
 }
@@ -89,6 +111,29 @@ fn heads_are_normed_and_turned_into_their_rows() {
             1e-4,
             "prepared heads in f32",
         );
+        let mut got = gpu.upload(&in_bytes(&vec![0.0; want.len()], dim)).unwrap();
+        kernels
+            .prepare_heads_bytes(
+                &gpu.upload(&from).unwrap(),
+                layout,
+                prepare,
+                &mut got,
+                dim,
+                start,
+                start,
+                tokens,
+            )
+            .unwrap();
+        // A level apart at most, where a value lies between two.
+        let got = of_bytes(&gpu.download(&got).unwrap(), dim);
+        let kept = of_bytes(&in_bytes(&want, dim), dim);
+        let largest = want.iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+        for (got, want) in got.iter().zip(&kept) {
+            assert!(
+                (got - want).abs() <= 1.01 * largest / 127.0,
+                "{got} for {want} in 8 bits"
+            );
+        }
     }
 }
 
@@ -290,6 +335,9 @@ fn attends_in_groups(
         offset: dim,
         heads,
     };
+    let packed = [&keys, &cache].map(|x| gpu.upload(&in_bytes(x, dim)).unwrap());
+    let unpacked =
+        [&keys, &cache].map(|x| (gpu.upload(&halves(&of_bytes(&in_bytes(x, dim), dim)))).unwrap());
     let [queries, keys, cache] = [queries, keys, cache].map(|x| gpu.upload(&halves(&x)).unwrap());
     // A single token's blocks before its unfinished one, in key order.
     let gathered = (0..(start + 1) / ratio)
@@ -306,10 +354,10 @@ fn attends_in_groups(
         Over::Masked => Some(Picks::Mask(&mask)),
     };
     let gates = gpu.upload(&gates).unwrap();
-    let attended = |in_halves| {
+    let attended = |stored, in_halves| {
         kernels
             .attend_split(
-                (&queries.slice(..), [&keys, &cache]),
+                (&queries.slice(..), stored),
                 &gates.slice(..),
                 layout,
                 kv_heads,
@@ -325,11 +373,20 @@ fn attends_in_groups(
         "{group} heads a key head, {tokens} tokens after {start} rows in parts of {part:?}, over {over:?}"
     );
     let floats = |x: &Buffer<f32>| gpu.download(x).unwrap();
-    let (got, rounded) = (floats(&attended(false).into_floats()), attended(true));
+    let stored = Stored::Halves([&keys, &cache]);
+    let got = floats(&attended(stored, false).into_floats());
+    let rounded = attended(stored, true);
     assert_close(&got, &want, 2e-3, &what);
     let rounded = rounded.tokens().halves().unwrap();
     let own = gpu.download(rounded).unwrap();
     assert!(own == halves(&got), "{what}, in f16");
+    // Rows in 8 bits give the bits of the same values in f16.
+    let [from_bytes, from_halves] = [
+        Stored::Bytes([&packed[0], &packed[1]]),
+        Stored::Halves([&unpacked[0], &unpacked[1]]),
+    ]
+    .map(|stored| floats(&attended(stored, false).into_floats()));
+    assert!(from_bytes == from_halves, "{what}, over rows in 8 bits");
 }
 
 /// The mask of the blocks [`picked`] gives `tokens` tokens after `start` rows.

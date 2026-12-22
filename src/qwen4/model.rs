@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare};
+use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare, Stored};
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
@@ -1831,8 +1831,7 @@ impl<'a> Model<'a> {
         let kv = a.kv_heads;
         k.attention.attend(
             &queries,
-            keys,
-            values,
+            Stored::Halves([keys, values]),
             &gates,
             gate_layout,
             kv,
@@ -1879,8 +1878,7 @@ impl<'a> Model<'a> {
             let gates = full.slice(2 * t * width..2 * (t + 1) * width);
             let one = self.kernels.attention.attend(
                 &mine,
-                keys,
-                values,
+                Stored::Halves([keys, values]),
                 &gates,
                 gate_layout,
                 a.kv_heads,

@@ -22,10 +22,26 @@ inline float head_in(HeadIn in, int d) {
     return sum * (1.0f / in.ratio);
 }
 
-// A warp: writes the head of `head_dim` values `in` gives to `out`, f16 where `is_half`, scaled to a root mean
-// square of one and by `weight` unless it is null, its first `rope_dim` values turned by `position` as halves
+// The values of a head in 8 bits that share a scale, and the bytes of a head of `dim` values: a signed byte each, then
+// the f16 scale of every SCALED of them.
+#define SCALED 32
+#define HEAD_BYTES(dim) ((dim) + (dim) / SCALED * 2)
+
+// A warp, whose lanes put the SCALED values of a group: writes `v` as value `d` of the head of `dim` in 8 bits at `at`.
+inline void put_byte(ulong at, int dim, int d, float v) {
+    const ushort scale = f2h(warp_max(fabs(v)) / 127.0f);
+    const float step = from_f16(scale);
+    const int level = step == 0.0f ? 0 : clamp(float2int_rn(v / step), -127, 127);
+    ((__global char*)at)[d] = (char)level;
+    if (d % SCALED == 0) {
+        ((__global ushort*)(at + dim))[d / SCALED] = scale;
+    }
+}
+
+// A warp: writes the head of `head_dim` values `in` gives to `out`, in 8 bits where `bytes`, else f16 where
+// `is_half`, scaled to a root mean square of one and by `weight` unless it is null, its first `rope_dim` values turned by `position` as halves
 // `rope_dim / 2` apart.
-inline void prepare_head(HeadIn in, Written out, __global const float* weight, int head_dim, int rope_dim, float base,
+inline void prepare_head(HeadIn in, Written out, bool bytes, __global const float* weight, int head_dim, int rope_dim, float base,
                          float position, float eps) {
     const int lane = LANE, each = head_dim / 32;
     float scale = 1.0f;
@@ -51,7 +67,11 @@ inline void prepare_head(HeadIn in, Written out, __global const float* weight, i
         } else {
             v = head_in(in, d) * scale * (weight != 0 ? weight[d] : 1.0f);
         }
-        put(out, d, v);
+        if (bytes) {
+            put_byte(out.at, head_dim, d, v);
+        } else {
+            put(out, d, v);
+        }
     }
 }
 
@@ -59,15 +79,15 @@ inline void prepare_head(HeadIn in, Written out, __global const float* weight, i
 // every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
 // `first_row + token` on, prepared as prepare_head says for the position `start + token`.
 inline void prepare_heads_into(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
-                               __global const float* restrict weight, Written to, int heads, int head_dim,
+                               __global const float* restrict weight, Written to, bool bytes, int heads, int head_dim,
                                int rope_dim, float base, int first_row, int start, float eps) {
     const int token = blockIdx_x, warp = threadIdx_x / 32;
-    const size_t width = to.is_half ? 2 : 4;
+    const size_t width = bytes ? HEAD_BYTES(head_dim) : head_dim * (to.is_half ? 2 : 4);
     for (int head = warp; head < heads; head += blockDim_x / 32) {
         const HeadIn in = {from + (size_t)token * from_heads * from_stride + head * from_stride + from_offset, 0, 1,
                            head_dim};
-        const Written out = {to.at + ((size_t)(first_row + token) * heads + head) * head_dim * width, to.is_half};
-        prepare_head(in, out, weight, head_dim, rope_dim, base, (float)(start + token), eps);
+        const Written out = {to.at + ((size_t)(first_row + token) * heads + head) * width, to.is_half};
+        prepare_head(in, out, bytes, weight, head_dim, rope_dim, base, (float)(start + token), eps);
     }
 }
 
@@ -75,7 +95,7 @@ KERNEL void prepare_heads(__global const float* restrict from, int from_stride, 
                           __global const float* restrict weight, __global ushort* restrict to, int heads,
                           int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
     const Written out = {(ulong)to, 1};
-    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, heads, head_dim, rope_dim, base,
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, heads, head_dim, rope_dim, base,
                        first_row, start, eps);
 }
 
@@ -83,7 +103,15 @@ KERNEL void prepare_heads_f32(__global const float* restrict from, int from_stri
                               __global const float* restrict weight, __global float* restrict to, int heads,
                               int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
     const Written out = {(ulong)to, 0};
-    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, heads, head_dim, rope_dim, base,
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, heads, head_dim, rope_dim, base,
+                       first_row, start, eps);
+}
+
+KERNEL void prepare_heads_bytes(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
+                                __global const float* restrict weight, __global uchar* restrict to, int heads,
+                                int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
+    const Written out = {(ulong)to, 0};
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, true, heads, head_dim, rope_dim, base,
                        first_row, start, eps);
 }
 
@@ -96,7 +124,7 @@ KERNEL void pool_blocks(__global const ushort* restrict raw, __global const floa
     const int block = first + blockIdx_x;
     const HeadIn in = {0, raw + (size_t)blockIdx_x * ratio * head_dim, ratio, head_dim};
     const Written to = {(ulong)(out + (size_t)block * head_dim), 0};
-    prepare_head(in, to, weight, head_dim, rope_dim, base, (float)(block * ratio), eps);
+    prepare_head(in, to, false, weight, head_dim, rope_dim, base, (float)(block * ratio), eps);
 }
 
 // The width of the heads attend_groups takes, and a block's keys a tile, warps and queries.
@@ -145,8 +173,20 @@ KERNEL void pick_mask(__global const uint* restrict picks, __global const int* r
     }
 }
 
+// Values `2 * pair` and the one after it, as f16, of head `head` GROUP_DIM wide of `heads`, in 8 bits where `bytes`,
+// else f16.
+inline uint pair_of(__global const uchar* heads, bool bytes, size_t head, int pair) {
+    if (!bytes) {
+        return ((__global const uint*)heads)[head * (GROUP_DIM / 2) + pair];
+    }
+    __global const uchar* from = heads + head * HEAD_BYTES(GROUP_DIM);
+    const float step = from_f16(((__global const ushort*)(from + GROUP_DIM))[2 * pair / SCALED]);
+    const char2 levels = vload2(pair, (__global const char*)from);
+    return f2h(levels.x * step) | (uint)f2h(levels.y * step) << 16;
+}
+
 // Block (GROUP_QUERIES queries, key head, split) of 4 warps, the last tokens first: attention in f32 from f16
-// queries, keys and values, the weights rounded to f16 before they take the values. A key head's queries are those
+// queries, and keys and values in 8 bits where `bytes`, else f16, each a tile at a time in `ks` and `vs`, the weights rounded to f16 before they take the values. A key head's queries are those
 // of its `heads / kv_heads` query heads, token by token, so a block may start and end between two of a token. Each
 // query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,
 // those of the blocks its bits of `mask` set where there is one (as pick_mask lays it out, `mask_stride` tokens a
@@ -156,17 +196,16 @@ KERNEL void pick_mask(__global const uint* restrict picks, __global const int* r
 // every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves
 // each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Two neighbouring
 // threads take a query, each half its dims.
-KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const ushort* keys,
-                                  __global const ushort* values, __global const float* gates, int gate_stride,
-                                  int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
-                                  float scale, __global float* parts, int part, __global const uchar* mask,
-                                  int mask_stride, __global const uint* blocks, int block_count, int block_rows,
-                                  int own) {
+inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort (*vs)[GROUP_DIM], bool bytes,
+                                __global const ushort* queries, __global const uchar* keys,
+                                __global const uchar* values, __global const float* gates, int gate_stride,
+                                int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
+                                float scale, __global float* parts, int part, __global const uchar* mask,
+                                int mask_stride, __global const uint* blocks, int block_count, int block_rows,
+                                int own) {
 #define D GROUP_DIM
 #define T GROUP_KEYS
 #define HALF_D (GROUP_DIM / 2)
-    // Aligned for the wide loads that the compilers make of a row's words.
-    __local ushort ks[T][D] __attribute__((aligned(16))), vs[T][D] __attribute__((aligned(16)));
     const int tid = threadIdx_x, side = tid % 2;
     // The query heads that share the key head, the block's first query, and the tokens of its first and its last.
     const int group = heads / kv_heads, kv = blockIdx_y, query = (gridDim_x - 1 - blockIdx_x) * GROUP_QUERIES;
@@ -220,9 +259,9 @@ KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const
                                         : own + key_row - gathered;
             }
             const bool in = key_row < end;
-            const size_t from = ((size_t)(in ? at : 0) * kv_heads + kv) * D / 2 + c;
-            ((__local uint*)ks[k])[c] = in ? ((__global const uint*)keys)[from] : 0u;
-            ((__local uint*)vs[k])[c] = in ? ((__global const uint*)values)[from] : 0u;
+            const size_t from = (size_t)(in ? at : 0) * kv_heads + kv;
+            ((__local uint*)ks[k])[c] = in ? pair_of(keys, bytes, from, c) : 0u;
+            ((__local uint*)vs[k])[c] = in ? pair_of(values, bytes, from, c) : 0u;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float s[T];
@@ -290,6 +329,25 @@ KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const
 #undef T
 #undef HALF_D
 }
+
+// attend_groups_block over rows in f16, and in 8 bits.
+#define ATTEND_GROUPS(name, bytes)                                                                                 \
+    KERNEL_HOLDING void name(__global const ushort* queries, __global const uchar* keys,                           \
+                             __global const uchar* values, __global const float* gates, int gate_stride,           \
+                             int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,         \
+                             float scale, __global float* parts, int part, __global const uchar* mask,             \
+                             int mask_stride, __global const uint* blocks, int block_count, int block_rows,        \
+                             int own) {                                                                            \
+        /* Aligned for the wide loads that the compilers make of a row's words. */                                 \
+        __local ushort ks[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
+        __local ushort vs[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
+        attend_groups_block(ks, vs, bytes, queries, keys, values, gates, gate_stride, gate_offset, out, heads,     \
+                            kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks, block_count,   \
+                            block_rows, own);                                                                      \
+    }
+
+ATTEND_GROUPS(attend_groups, false)
+ATTEND_GROUPS(attend_groups_bytes, true)
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to
 // `part` rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates

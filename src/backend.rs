@@ -47,9 +47,9 @@ pub(crate) trait Backend: Sync {
     /// The attention over grouped heads that any model runs.
     fn attention(&self) -> Attention;
 
-    /// [`Attention::attend_groups`] for eight query heads to a key head, where a kernel of that
-    /// number outruns it.
-    fn attend_eight(&self) -> Option<Entry>;
+    /// [`Attention::attend_groups`] and [`Attention::attend_groups_bytes`] for eight query heads to a
+    /// key head, where kernels of that number outrun them.
+    fn attend_eight(&self) -> Option<[Entry; 2]>;
 
     /// The delta net a token at a time.
     fn delta(&self) -> Delta;
@@ -207,9 +207,11 @@ group! {
     Attention in attention {
         prepare_heads,
         prepare_heads_f32,
+        prepare_heads_bytes,
         pool_blocks,
         pick_mask,
         attend_groups,
+        attend_groups_bytes,
         merge_groups,
     }
 }

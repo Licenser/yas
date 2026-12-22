@@ -11,10 +11,47 @@
 #include "halves.cuh"
 #include "reduce.cuh"
 
+// The values of a head in 8 bits that share a scale.
+constexpr int SCALED = 32;
+
+// The bytes of a head of `dim` values in 8 bits: a signed byte each, then the f16 scale of every SCALED of them.
+__device__ constexpr size_t head_bytes(int dim) { return dim + dim / SCALED * sizeof(__half); }
+
+// Where a head goes in f16 or f32, value by value.
+template <typename T>
+struct HeadOut {
+    T* at;
+
+    __device__ __forceinline__ void put(int, int d, float v) const {
+        if constexpr (sizeof(T) == 2) {
+            at[d] = __float2half_rn(v);
+        } else {
+            at[d] = v;
+        }
+    }
+};
+
+// Where a head goes in 8 bits, as head_bytes lays it out.
+template <>
+struct HeadOut<uint8_t> {
+    uint8_t* at;
+
+    // A warp, whose lanes put the SCALED values of a group: writes `v` as value `d` of `dim`.
+    __device__ __forceinline__ void put(int dim, int d, float v) const {
+        const __half scale = __float2half_rn(warp_max(fabsf(v)) / 127.0f);
+        const float step = __half2float(scale);
+        const int level = step == 0.0f ? 0 : max(-127, min(127, __float2int_rn(v / step)));
+        at[d] = static_cast<uint8_t>(level);
+        if (d % SCALED == 0) {
+            reinterpret_cast<__half*>(at + dim)[d / SCALED] = scale;
+        }
+    }
+};
+
 // A warp: writes the head of `head_dim` values `in` gives to `out`, scaled to a root mean square of one and by
 // `weight` unless it is null, its first `rope_dim` values turned by `position` as halves `rope_dim / 2` apart.
 template <typename Out, typename In>
-__device__ __forceinline__ void prepare_head(In in, Out* out, const float* weight, int head_dim, int rope_dim,
+__device__ __forceinline__ void prepare_head(In in, HeadOut<Out> out, const float* weight, int head_dim, int rope_dim,
                                              float base, float position, float eps) {
     const int lane = threadIdx.x % 32, each = head_dim / 32;
     float scale = 1.0f;
@@ -40,11 +77,7 @@ __device__ __forceinline__ void prepare_head(In in, Out* out, const float* weigh
         } else {
             v = value(d);
         }
-        if constexpr (sizeof(Out) == 2) {
-            out[d] = __float2half_rn(v);
-        } else {
-            out[d] = v;
-        }
+        out.put(head_dim, d, v);
     }
 }
 
@@ -60,7 +93,8 @@ __device__ __forceinline__ void prepare_heads_into(const float* __restrict__ fro
     for (int head = warp; head < heads; head += blockDim.x / 32) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
-        Out* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
+        const size_t width = sizeof(Out) == 1 ? head_bytes(head_dim) : head_dim;
+        const HeadOut<Out> out{to + (static_cast<size_t>(first_row + token) * heads + head) * width};
         prepare_head(
             [&](int d) { return in[d]; }, out, weight, head_dim, rope_dim, base, static_cast<float>(start + token),
             eps);
@@ -83,6 +117,14 @@ extern "C" __global__ void prepare_heads_f32(const float* __restrict__ from, int
                        first_row, start, eps);
 }
 
+extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, int from_stride, int from_offset,
+                                               int from_heads, const float* __restrict__ weight,
+                                               uint8_t* __restrict__ to, int heads, int head_dim, int rope_dim,
+                                               float base, int first_row, int start, float eps) {
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
+                       first_row, start, eps);
+}
+
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
 // its `ratio` rows of `head_dim` f16 in `raw`, which starts with block `first`, prepared as prepare_head says for the
 // block's first position.
@@ -99,7 +141,7 @@ extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const flo
         }
         return sum * share;
     };
-    prepare_head(mean, out + static_cast<size_t>(block) * head_dim, weight, head_dim, rope_dim, base,
+    prepare_head(mean, HeadOut<float>{out + static_cast<size_t>(block) * head_dim}, weight, head_dim, rope_dim, base,
                  static_cast<float>(block * ratio), eps);
 }
 
@@ -151,8 +193,44 @@ extern "C" __global__ void pick_mask(const unsigned* __restrict__ picks, const i
 // banks.
 __device__ __forceinline__ int chunk_at(int r, int c) { return r * GROUP_DIM + 8 * (c ^ (r & 7)); }
 
+// Heads GROUP_DIM wide in f16, copied to shared memory while the block works on.
+struct HalfHeads {
+    using Stored = __half;
+    const __half* at;
+
+    // Starts to copy chunk `c` of 8 values of head `head` to `to`, zeros unless `in`.
+    template <Architecture Arch>
+    __device__ __forceinline__ void copy(void* to, size_t head, int c, bool in) const {
+        Arch::copy_16(to, at + head * GROUP_DIM + 8 * c, in ? 16 : 0);
+    }
+};
+
+// Heads GROUP_DIM wide in 8 bits, as head_bytes lays them out, brought to f16 on the way to shared memory.
+struct ByteHeads {
+    using Stored = uint8_t;
+    const uint8_t* at;
+
+    // Writes chunk `c` of 8 values of head `head` to `to`, zeros unless `in`.
+    template <Architecture Arch>
+    __device__ __forceinline__ void copy(void* to, size_t head, int c, bool in) const {
+        const uint8_t* from = at + head * head_bytes(GROUP_DIM);
+        const uint2 levels = *reinterpret_cast<const uint2*>(from + 8 * c);
+        const __half scale = reinterpret_cast<const __half*>(from + GROUP_DIM)[8 * c / SCALED];
+        const __half2 step = __half2half2(in ? scale : __ushort_as_half(0));
+        // Two bytes at once: each, 128 up, is the low byte of a half from 1024 on.
+        const auto pair = [&](uint32_t word, uint32_t bytes) {
+            const uint32_t raised = __byte_perm(word ^ 0x80808080u, 0x64u, bytes);
+            const __half2 levels = __hsub2(*reinterpret_cast<const __half2*>(&raised), __floats2half2_rn(1152.0f, 1152.0f));
+            const __half2 values = __hmul2(levels, step);
+            return *reinterpret_cast<const uint32_t*>(&values);
+        };
+        *static_cast<uint4*>(to) = make_uint4(pair(levels.x, 0x4140), pair(levels.x, 0x4342),
+                                              pair(levels.y, 0x4140), pair(levels.y, 0x4342));
+    }
+};
+
 // Block (GROUP_QUERIES queries, key head, split) of 4 warps, the last tokens first: attention on the tensor cores, f16
-// in, f32 sums. A key head's queries are those of its `group` query heads, token by token, so a block may start and
+// in, f32 sums, over keys and values as `Heads` holds them. A key head's queries are those of its `group` query heads, token by token, so a block may start and
 // end between two of a token. Each query head of the key head attends over the rows from `split * part` on up to its
 // token's own, `start + token`, those of the blocks its bits of `mask` set where there is one (as pick_mask lays it
 // out, `mask_stride` tokens a tile), scaled by `scale`; tiles no token of the block picks are passed over. Where
@@ -160,9 +238,9 @@ __device__ __forceinline__ int chunk_at(int r, int c) { return r * GROUP_DIM + 8
 // blocks of `block_rows` rows in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of
 // its gate (a head every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the
 // block leaves each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups.
-template <Architecture Arch>
-__device__ __forceinline__ void attend_groups_block(int group, const __half* queries, const __half* keys,
-                                                    const __half* values, const float* gates, int gate_stride,
+template <Architecture Arch, typename Heads>
+__device__ __forceinline__ void attend_groups_block(int group, const __half* queries, Heads keys, Heads values,
+                                                    const float* gates, int gate_stride,
                                                     int gate_offset, Written out, int heads, int kv_heads, int tokens,
                                                     int start, float scale, float* parts, int part, const uint8_t* mask,
                                                     int mask_stride, const unsigned* blocks, int block_count,
@@ -192,7 +270,7 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
         Arch::copy_16(qs + chunk_at(r, c), from, in ? 16 : 0);
     }
     // Starts to copy the tile of rows from `first` of `rows`, zeros past the block's last.
-    const auto load = [&](uint16_t* to, const __half* rows, int first) {
+    const auto load = [&](uint16_t* to, Heads rows, int first) {
 #pragma unroll
         for (int k = 0; k < T * CHUNKS / THREADS; k++) {
             const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS, row = first + r;
@@ -205,8 +283,8 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
                 at = row < gathered ? block_rows * (static_cast<int>(blocks[block]) - block) + row
                                     : own + row - gathered;
             }
-            const __half* from = rows + (static_cast<size_t>(in ? at : 0) * kv_heads + kv) * D + 8 * c;
-            Arch::copy_16(to + chunk_at(r, c), from, in ? 16 : 0);
+            const size_t head = static_cast<size_t>(in ? at : 0) * kv_heads + kv;
+            rows.template copy<Arch>(to + chunk_at(r, c), head, c, in);
         }
     };
     // The mask's byte of token `token` for the tile of rows from `first`, and the bytes after it.
@@ -369,21 +447,23 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     }
 }
 
-#define ATTEND_GROUPS_OF(Arch, name, group)                                                                       \
+#define ATTEND_GROUPS_OF(Arch, name, group, Heads)                                                                \
     extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 1)                                             \
-        name(const __half* queries, const __half* keys, const __half* values, const float* gates, int gate_stride, \
-             int gate_offset, Written out, int heads, int kv_heads, int tokens, int start, float scale,           \
+        name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
+             int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start, float scale,           \
              float* parts, int part, const uint8_t* mask, int mask_stride, const unsigned* blocks,                \
              int block_count, int block_rows, int own) {                                                          \
-        attend_groups_block<Arch>(group, queries, keys, values, gates, gate_stride, gate_offset, out, heads,      \
+        attend_groups_block<Arch>(group, queries, Heads{keys}, Heads{values}, gates, gate_stride, gate_offset, out, heads,      \
                                   kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks,         \
                                   block_count, block_rows, own);                                                  \
     }
 
-// attend_groups, and attend_groups_8 for eight query heads a key head: the constant saves registers.
+// attend_groups over rows in f16 and in 8 bits, and each for eight query heads a key head: the constant saves registers.
 #define ATTEND_GROUPS(Arch)                                                                                       \
-    ATTEND_GROUPS_OF(Arch, attend_groups, heads / kv_heads)                                                       \
-    ATTEND_GROUPS_OF(Arch, attend_groups_8, 8)
+    ATTEND_GROUPS_OF(Arch, attend_groups, heads / kv_heads, HalfHeads)                                            \
+    ATTEND_GROUPS_OF(Arch, attend_groups_8, 8, HalfHeads)                                                         \
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes, heads / kv_heads, ByteHeads)                                      \
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes_8, 8, ByteHeads)
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to `part`
 // rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates it, goes

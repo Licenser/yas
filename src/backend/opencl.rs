@@ -109,7 +109,7 @@ macro_rules! opencl_backend {
                 Attention::$groups
             }
 
-            fn attend_eight(&self) -> Option<Entry> {
+            fn attend_eight(&self) -> Option<[Entry; 2]> {
                 None
             }
 

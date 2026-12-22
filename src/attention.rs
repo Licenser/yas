@@ -1,11 +1,12 @@
 //! Attention over grouped heads that any model runs: its heads made ready, the blocks of rows each
 //! token picks, and the attention of the queries over their keys and values.
 
+pub mod bytes;
 #[cfg(test)]
 mod tests;
 
 use crate::backend::Attention;
-use crate::gpu::{Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Slice, View};
+use crate::gpu::{Buffer, DeviceRepr, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View};
 use crate::products::{Written, WrittenAt};
 use crate::rows::{blocks, int};
 use half::f16;
@@ -72,6 +73,35 @@ impl HeadsIn {
     }
 }
 
+/// The keys and values attention reads, a head after the other, a token's key heads a row.
+#[derive(Clone, Copy, Debug)]
+pub enum Stored<'a> {
+    Halves([&'a Slice<f16>; 2]),
+    /// As [`bytes`] lays heads out.
+    Bytes([&'a Slice<u8>; 2]),
+}
+
+impl<'a> Stored<'a> {
+    /// How many whole heads of `dim` values both hold.
+    fn heads(self, dim: usize) -> usize {
+        match self {
+            Self::Halves(both) => both.map(Slice::len).into_iter().min().map(|len| len / dim),
+            Self::Bytes(both) => {
+                (both.map(Slice::len).into_iter().min()).map(|len| len / bytes::head_bytes(dim))
+            }
+        }
+        .expect("keys and values")
+    }
+
+    /// Adds the keys, then the values, to the arguments of `launch`.
+    fn add_to<'l>(self, launch: &'l mut Launch<'a>) -> &'l mut Launch<'a> {
+        match self {
+            Self::Halves([keys, values]) => launch.arg(keys).arg(values),
+            Self::Bytes([keys, values]) => launch.arg(keys).arg(values),
+        }
+    }
+}
+
 /// How heads are prepared for attention: normed by a weight, and their leading dimensions turned
 /// by position.
 #[derive(Clone, Copy, Debug)]
@@ -87,8 +117,9 @@ pub struct Prepare<'w> {
 pub struct AttentionKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Attention<Function>,
-    /// The attention of eight query heads to a key head, where it has a kernel of its own.
-    attend_eight: Option<Function>,
+    /// The attention of eight query heads to a key head over rows in f16 and in 8 bits, where it has
+    /// kernels of its own.
+    attend_eight: Option<[Function; 2]>,
 }
 
 impl<'g> AttentionKernels<'g> {
@@ -100,10 +131,13 @@ impl<'g> AttentionKernels<'g> {
     pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let entries = gpu.backend().attention();
         let mut functions = entries.load(|entry| gpu.function(entry))?;
-        functions.attend_groups = gpu.function_sharing(entries.attend_groups, GROUP_BYTES)?;
-        let attend_eight = (gpu.backend().attend_eight())
-            .map(|entry| gpu.function_sharing(entry, GROUP_BYTES))
-            .transpose()?;
+        let sharing = |entry| gpu.function_sharing(entry, GROUP_BYTES);
+        functions.attend_groups = sharing(entries.attend_groups)?;
+        functions.attend_groups_bytes = sharing(entries.attend_groups_bytes)?;
+        let attend_eight = match gpu.backend().attend_eight() {
+            Some([halves, bytes]) => Some([sharing(halves)?, sharing(bytes)?]),
+            None => None,
+        };
         Ok(Self {
             gpu,
             functions,
@@ -135,6 +169,33 @@ impl<'g> AttentionKernels<'g> {
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads;
         let rows = [head_dim, first_row, start, tokens];
+        self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
+    }
+
+    /// [`Self::prepare_heads`] in 8 bits, as [`bytes`] lays heads out.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `to` holds too few rows, or heads are not whole warps of at most 256 values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_heads_bytes(
+        &self,
+        from: &Slice<f32>,
+        layout: HeadsIn,
+        prepare: Prepare,
+        to: &mut Slice<u8>,
+        head_dim: usize,
+        first_row: usize,
+        start: usize,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let function = &self.functions.prepare_heads_bytes;
+        let rows = [head_dim, first_row, start, tokens];
+        let to = (to, bytes::head_bytes(head_dim));
         self.prepare_into(function, from, layout, prepare, to, rows)
     }
 
@@ -161,18 +222,18 @@ impl<'g> AttentionKernels<'g> {
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads_f32;
         let rows = [head_dim, first_row, start, tokens];
-        self.prepare_into(function, from, layout, prepare, to, rows)
+        self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
     }
 
     /// Launches `function`, a kernel of `prepare_heads_into`, with `[head_dim, first_row, start,
-    /// tokens]`.
+    /// tokens]`, into a buffer in which a head takes `width` elements.
     fn prepare_into<T: DeviceRepr>(
         &self,
         function: &Function,
         from: &Slice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        to: &mut Slice<T>,
+        (to, width): (&mut Slice<T>, usize),
         [head_dim, first_row, start, tokens]: [usize; 4],
     ) -> Result<(), GpuError> {
         assert!(
@@ -181,7 +242,7 @@ impl<'g> AttentionKernels<'g> {
         );
         let heads = layout.heads;
         assert!(
-            to.len() >= (first_row + tokens) * heads * head_dim,
+            to.len() >= (first_row + tokens) * heads * width,
             "rows for the tokens"
         );
         let [
@@ -340,7 +401,7 @@ impl<'g> AttentionKernels<'g> {
     }
 
     /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
-    /// `keys` and `values` up to its own, `start + token`, those of the blocks it picks where
+    /// `stored` up to its own, `start + token`, those of the blocks it picks where
     /// `picked` is given; its output gated by the sigmoid of its gate, laid out in `gates` as
     /// `gate_layout` says, and in f16 where `halves`.
     ///
@@ -357,8 +418,7 @@ impl<'g> AttentionKernels<'g> {
     pub fn attend(
         &self,
         queries: &View<f16>,
-        keys: &Slice<f16>,
-        values: &Slice<f16>,
+        stored: Stored,
         gates: &View<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
@@ -380,7 +440,7 @@ impl<'g> AttentionKernels<'g> {
                 .next_multiple_of(GROUP_KEYS)
         });
         self.attend_split(
-            (queries, [keys, values]),
+            (queries, stored),
             gates,
             gate_layout,
             kv_heads,
@@ -409,19 +469,21 @@ impl<'g> AttentionKernels<'g> {
         }
     }
 
-    /// The kernel for `heads` query heads over `kv_heads` key heads.
-    fn attention(&self, heads: usize, kv_heads: usize) -> &Function {
-        let eight = self.attend_eight.as_ref();
-        eight
-            .filter(|_| heads == 8 * kv_heads)
-            .unwrap_or(&self.functions.attend_groups)
+    /// The kernel for `heads` query heads over `kv_heads` key heads of `stored`.
+    fn attention(&self, stored: Stored, heads: usize, kv_heads: usize) -> &Function {
+        let eight = (self.attend_eight.as_ref()).filter(|_| heads == 8 * kv_heads);
+        let any = &self.functions;
+        match stored {
+            Stored::Halves(_) => eight.map_or(&any.attend_groups, |[halves, _]| halves),
+            Stored::Bytes(_) => eight.map_or(&any.attend_groups_bytes, |[_, bytes]| bytes),
+        }
     }
 
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
     #[allow(clippy::too_many_arguments)]
     fn attend_split(
         &self,
-        (queries, [keys, values]): (&View<f16>, [&Slice<f16>; 2]),
+        (queries, stored): (&View<f16>, Stored),
         gates: &View<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
@@ -437,9 +499,8 @@ impl<'g> AttentionKernels<'g> {
             "heads of 256, as many to each key head"
         );
         let tokens = queries.len() / (heads * head_dim);
-        let width = kv_heads * head_dim;
         assert!(
-            keys.len().min(values.len()) >= (start + tokens) * width,
+            stored.heads(head_dim) >= (start + tokens) * kv_heads,
             "rows up to the last token's"
         );
         let (rows, gathered) = Self::attended(tokens, start, picked);
@@ -490,8 +551,9 @@ impl<'g> AttentionKernels<'g> {
         .map(int);
         let queue = out.queue();
         let (out_at, written) = out.argument(&queue);
-        let mut launch = self.gpu.launcher(self.attention(heads, kv_heads));
-        launch.arg(queries).arg(keys).arg(values).arg(gates);
+        let mut launch = (self.gpu).launcher(self.attention(stored, heads, kv_heads));
+        launch.arg(queries);
+        stored.add_to(&mut launch).arg(gates);
         launch.arg(&stride).arg(&offset).arg(&out_at);
         launch.arg(&heads_arg).arg(&kv).arg(&count);
         launch.arg(&start).arg(&scale);
