@@ -187,7 +187,8 @@ impl<'a> Plan<'a> {
         let copied: BTreeMap<_, _> = (pieces.iter())
             .map(|piece| (piece.from, piece.len))
             .collect();
-        let timed = Stream::new(paths, pieces, places, how, progress).run()?;
+        let (timed, speeds) = Stream::new(paths, pieces, places, how, progress).run()?;
+        progress.read_at(speeds);
         gguf.copied(Bytes(copied.values().sum()));
         let pinning = locks.or_else(|| slots.iter().find_map(Slot::on_gpu));
         let bytes = region.bytes_mut();

@@ -10,7 +10,7 @@ use super::pace::{Pace, Took};
 use super::{CopyTime, ReadError};
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Lane, Ordinal, Pinned, TimedWork};
 use crate::host;
-use crate::progress::LoadProgress;
+use crate::progress::{LoadProgress, ReadSpeed};
 use crate::threads::crew;
 use memmap2::MmapMut;
 use std::fs::{File, OpenOptions};
@@ -133,19 +133,18 @@ impl<'s> Stream<'s> {
         }
     }
 
-    /// Reads every piece to its place, and tells the progress how fast each number of readers read; gives
-    /// what the copies to GPUs that were timed took.
+    /// Reads every piece to its place; gives what the copies to GPUs that were timed took, and how fast each
+    /// number of readers read.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when a file cannot be read or a GPU cannot take its bytes.
-    pub fn run(self) -> Result<Vec<CopyTime>, ReadError> {
+    pub fn run(self) -> Result<(Vec<CopyTime>, Vec<ReadSpeed>), ReadError> {
         thread::scope(|scope| self.read(scope));
-        let progress = self.progress;
         let state = self.state.into_inner();
         let state = state.unwrap_or_else(PoisonError::into_inner);
-        progress.read_at(state.pace.speeds());
-        state.failed.map_or(Ok(state.copies), Err)
+        let speeds = state.pace.speeds();
+        state.failed.map_or(Ok((state.copies, speeds)), Err)
     }
 
     /// A thread's part: one read after another to its places, until none is left or one fails.
