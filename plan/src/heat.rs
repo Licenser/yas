@@ -44,6 +44,17 @@ impl Heat {
         Self(log)
     }
 
+    /// A number that orders as heats do.
+    pub(crate) fn rank(self) -> u64 {
+        let bits = self.0.to_bits();
+        // Negative ones order backwards by their bits, and below all others.
+        if self.0.is_sign_negative() {
+            !bits
+        } else {
+            bits | 1 << 63
+        }
+    }
+
     /// That of an expert that got `picks` of every token before the first.
     fn steady(picks: f64) -> Self {
         Self((picks * steady()).log2()).max(Self::NONE)

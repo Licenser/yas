@@ -39,6 +39,11 @@ impl Free {
         Self(machine.pool(pool).places().to_vec())
     }
 
+    /// The places left of each size.
+    pub(crate) fn sizes(&self) -> &[Alike] {
+        &self.0
+    }
+
     /// Takes `count` places of the smallest size of which there are as many and that hold `bytes`; gives
     /// the size.
     pub(crate) fn take(&mut self, bytes: Bytes, count: u32) -> Option<Bytes> {

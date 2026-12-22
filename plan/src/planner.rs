@@ -15,6 +15,7 @@
 //! measured, and each is due by the first run of its layer at which it can be done. An expert leaves a pool
 //! at once, or after the copy that reads it from there, and whatever gets its place waits for that.
 
+mod fill;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ use crate::units::{
     Bytes, Cycles, DeviceId, ExpertId, ExpertSet, LaneId, Layer, PoolId, Seconds, StepTokens,
     Tokens,
 };
+use fill::{Held, Move, Place, Places, Waiting};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -414,10 +416,6 @@ fn first<T: Ord>(mut all: Vec<T>, most: usize) -> Vec<T> {
 /// Experts by the size of their places in a pool, each size's next to take last.
 type BySize<T> = BTreeMap<Bytes, Vec<T>>;
 
-/// How hot the expert in a place on a card is; none where a card before holds it too, as it is the first
-/// to leave.
-type Stays = Option<Heat>;
-
 /// An expert hotter than one on a card, which memory has to hold before it can leave.
 struct Blocked {
     card: usize,
@@ -719,51 +717,68 @@ impl<'a, 'p> Draft<'a, 'p> {
         let later = wanted.iter().map(|Reverse((_, expert))| *expert);
         let later: Vec<_> = later.filter(|&one| self.card(one).is_some()).collect();
         self.keep.extend(later);
-        // Those that may leave, by whether a place of theirs stays.
-        let mut kept: [BySize<(Stays, ExpertId)>; 2] = Default::default();
-        for expert in of.model.every() {
-            if let Some(place) = self.after.place(pool, expert) {
-                let moved = before(self, expert);
-                let stays = (!moved).then(|| self.heats.of(expert));
-                let alone = usize::from(!moved && !self.in_memory(expert));
-                (kept[alone].entry(place).or_default()).push((stays, expert));
-            }
-        }
-        for coldest in kept.iter_mut().flat_map(BTreeMap::values_mut) {
-            *coldest = first(std::mem::take(coldest), wanted.len());
-            coldest.reverse();
-        }
-        let coldest = |kept: &BySize<(Stays, ExpertId)>, bytes: Bytes, than: Heat| {
-            let next = kept.range(bytes..);
-            let next = next.filter_map(|(&place, alike)| Some((*alike.last()?, place)));
-            let next = next.min().filter(|((stays, _), _)| *stays < Some(than));
-            next.map(|((_, expert), place)| (expert, place))
+        let free = self.free(pool);
+        let places = self.places(c, &free, wanted.len());
+        let waiting = wanted.iter().map(|&Reverse((heat, expert))| Waiting {
+            bytes: of.model.bytes(expert).0,
+            heat: heat.rank(),
+        });
+        let waiting: Vec<Waiting> = waiting.collect();
+        let wanted: Vec<ExpertId> = wanted.iter().map(|Reverse((_, one))| *one).collect();
+        let pays = |one: usize, over| self.pays(c, wanted[one], over);
+        let busy = self.busy[usize::from(of.machine.queue(up).0)];
+        let time = |moves: &[Move], one: usize| {
+            let takes = |one: usize| of.takes(up, of.model.bytes(wanted[one]));
+            let copied = moves.iter().filter(|one| one.goes());
+            let busy = copied.fold(busy, |busy, one| busy + takes(one.waiting));
+            busy.0 == 0.0 || busy + takes(one) <= of.cycle
         };
-        let mut free = self.free(pool);
-        for Reverse((heat, expert)) in wanted {
-            let bytes = of.model.bytes(expert);
-            if !self.time(up, bytes) {
-                break;
-            }
-            if !self.pays(c, expert, None) {
-                continue;
-            }
-            if let Some(place) = free.take(bytes, 1) {
-                self.up(up, expert, place);
-            } else if let Some((over, place)) =
-                coldest(&kept[0], bytes, heat).filter(|&(over, _)| self.pays(c, expert, Some(over)))
-            {
-                kept[0].get_mut(&place).and_then(Vec::pop);
-                self.leave(pool, over, Leaves::AtOnce);
-                self.up(up, expert, place);
-            } else if let Some((over, place)) =
-                coldest(&kept[1], bytes, heat).filter(|&(over, _)| self.pays(c, expert, Some(over)))
-            {
-                kept[1].get_mut(&place).and_then(Vec::pop);
-                let card = c;
-                blocked.push(Blocked { card, expert, over });
+        for Move { waiting, place } in fill::fill(&places, &waiting, pays, time) {
+            let expert = wanted[waiting];
+            match place {
+                Place::Free { size } => self.up(up, expert, Bytes(places.bytes[size])),
+                Place::Swap { size, at } => {
+                    self.leave(pool, places.twice[size][at].expert, Leaves::AtOnce);
+                    self.up(up, expert, Bytes(places.bytes[size]));
+                }
+                Place::Wait { size, at } => blocked.push(Blocked {
+                    card: c,
+                    expert,
+                    over: places.alone[size][at].expert,
+                }),
             }
         }
+    }
+
+    /// The places of card `c`, of which `free` hold no expert, and of each size and kind the `most` coldest
+    /// experts there.
+    fn places(&self, c: usize, free: &Free, most: usize) -> Places<ExpertId> {
+        let sizes = free.sizes();
+        let mut places = Places {
+            bytes: sizes.iter().map(|alike| alike.bytes.0).collect(),
+            free: sizes.iter().map(|alike| alike.count.0).collect(),
+            twice: vec![Vec::new(); sizes.len()],
+            alone: vec![Vec::new(); sizes.len()],
+        };
+        for expert in self.of.model.every() {
+            if let Some(place) = self.after.place(self.of.cards[c].pool, expert) {
+                let size = sizes.iter().position(|alike| alike.bytes == place);
+                let size = size.expect("a size of the card's places");
+                let moved = self.card(expert).is_some_and(|card| card < c);
+                let heat = (!moved).then(|| self.heats.of(expert).rank());
+                let held = if moved || self.in_memory(expert) {
+                    &mut places.twice[size]
+                } else {
+                    &mut places.alone[size]
+                };
+                held.push(Held { heat, expert });
+            }
+        }
+        for held in places.twice.iter_mut().chain(&mut places.alone) {
+            *held = first(std::mem::take(held), most);
+            held.reverse();
+        }
+        places
     }
 
     /// Has `lane` copy `expert` from memory to a card's place of `place` bytes. Where cards run experts from lent

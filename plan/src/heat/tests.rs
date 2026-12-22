@@ -77,3 +77,10 @@ fn heats_tell_how_fast_each_layer_fades() {
         [64.0, 8.0]
     );
 }
+
+#[test]
+fn ranks_order_as_heats_do() {
+    let logs = [f64::MIN, -7.5, -0.25, 0.0, 0.25, 3.0, 1e300];
+    let ranks = logs.map(|log| super::Heat::of(log).rank());
+    assert!(ranks.is_sorted_by(|a, b| a < b), "{ranks:?}");
+}
