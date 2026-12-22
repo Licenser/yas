@@ -8,6 +8,7 @@ mod tests;
 use super::{Layout, Matrix};
 use crate::gpu::{Bytes, Locked};
 use crate::host;
+use crate::model_files::Order;
 use crate::probes;
 use memmap2::{Mmap, MmapMut};
 use std::ops::Range;
@@ -46,6 +47,7 @@ impl Resident {
         Matrix {
             layout: self.layout,
             bytes: &self.memory.bytes[self.at()],
+            order: Order::Blocks,
         }
     }
 
@@ -114,6 +116,7 @@ impl Space {
             Matrix {
                 layout: matrix.layout,
                 bytes,
+                order: Order::Blocks,
             }
         })
     }
@@ -231,7 +234,7 @@ fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
     let mut region = Region::new(matrices).expect("memory for matrices");
     for (index, matrix) in matrices.iter().enumerate() {
         let start = region.start(index);
-        region.bytes_mut()[start..start + matrix.bytes.len()].copy_from_slice(matrix.bytes);
+        matrix.write_blocks(&mut region.bytes_mut()[start..start + matrix.bytes.len()]);
     }
     region.seal(None).expect("memory for matrices")
 }

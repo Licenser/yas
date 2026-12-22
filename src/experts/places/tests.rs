@@ -16,6 +16,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
+use crate::model_files::fixture::in_planes;
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
@@ -1188,6 +1189,34 @@ fn experts_on_disk_run_as_those_in_memory() {
             }
         }
         assert_ne!(disk.on_disk(), there);
+    }
+}
+
+/// Experts that a file holds in planes give the outputs of the same experts in blocks, whether the load
+/// brings them to memory or to a card, or a pass that picks them from disk.
+#[test]
+fn experts_in_planes_run_as_those_in_blocks() {
+    let kinds = |_| [NumberFormat::MXFP4; 3];
+    let blocks: Vec<&ModelFiles> = (0..8).map(|seed| drawn(940 + seed, DIM, kinds)).collect();
+    let planes: Vec<ModelFiles> = blocks.iter().map(|file| in_planes(file)).collect();
+    let planes: Vec<&ModelFiles> = planes.iter().collect();
+    let mut rng = StdRng::seed_from_u64(19);
+    let x = tokens(40, &mut rng);
+    let everywhere = |(_, ExpertId(id)): Owner| [on(0), MEMORY, DISK][id % 3];
+    let gpus = iter::once(None).chain(one_card().map(|[gpu, _]| Some(gpu)));
+    for gpu in gpus {
+        let seat = if gpu.is_some() {
+            everywhere
+        } else {
+            half_on_disk
+        };
+        let (whole, expected) = laid_by(&blocks, gpu, seat);
+        let (woven, layers) = laid_by(&planes, gpu, seat);
+        for row in 0..blocks.len() {
+            let want = run(&whole, row, &expected[row], &x);
+            let got = run(&woven, row, &layers[row], &x);
+            assert_near(&got, &want, &format!("layer {row}, GPU {}", gpu.is_some()));
+        }
     }
 }
 

@@ -6,7 +6,8 @@ mod rotation;
 pub mod rounding;
 
 use crate::model_files::NumberFormat;
-use grids::{E8P_GRID, IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+pub(crate) use grids::E8P_GRID;
+use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 pub use rotation::{Rounding, TURNED, rotate};
 use std::fmt;
@@ -520,6 +521,37 @@ fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
     for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[1..]) {
         *low = f32::from(MXFP4_LEVELS[usize::from(q & 0xF)]) * d;
         *high = f32::from(MXFP4_LEVELS[usize::from(q >> 4)]) * d;
+    }
+}
+
+/// Writes the `MXFP4` blocks of a tensor in [`Order::Planar`], whose bytes are `planes`, into `out`.
+///
+/// # Panics
+///
+/// When `planes` are not those of whole blocks or `out` is not as long.
+pub(crate) fn weave(planes: &[u8], out: &mut [u8]) {
+    assert_eq!(planes.len(), out.len(), "as many bytes woven");
+    let (codes, exponents) = planes.split_at(planes.len() / 17 * 16);
+    let (blocks, rest) = out.as_chunks_mut::<17>();
+    assert!(rest.is_empty(), "whole blocks");
+    let codes = codes.as_chunks::<16>().0;
+    for ((block, codes), &exponent) in blocks.iter_mut().zip(codes).zip(exponents) {
+        // An exponent of all ones stands for a block of zeros.
+        if exponent == u8::MAX {
+            *block = [0; 17];
+            continue;
+        }
+        block[0] = exponent;
+        let (low, high) = codes.split_at(8);
+        for ((two, low), high) in block[1..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(low)
+            .zip(high)
+        {
+            *two = [low & 0xF | high << 4, low >> 4 | high & 0xF0];
+        }
     }
 }
 

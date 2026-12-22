@@ -118,7 +118,7 @@ impl Slot {
         gpu.copies.join(&gpu.stream)?;
         let (memory, _read) = self.memory.device_ptr(&gpu.copies);
         for (matrix, copy) in matrices.into_iter().zip(&copies) {
-            let (bytes, to) = (matrix.bytes(), memory + copy.at.start as u64);
+            let (bytes, to) = (matrix.placed_bytes(), memory + copy.at.start as u64);
             timed_on(
                 &gpu.copy_timing,
                 &gpu.copies,

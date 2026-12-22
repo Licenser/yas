@@ -1,5 +1,6 @@
 //! Makes GGUF files for the tests, and the tensors of small models.
 
+use super::listing::From;
 use super::{ModelFiles, NumberFormat, Shape, Value};
 use crate::quant::fixture::drawn_to_size;
 use rand::rngs::StdRng;
@@ -153,6 +154,31 @@ pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> ModelFiles {
     for tensor in tensors.iter().filter(|tensor| !in_gguf(tensor.kind)) {
         let placed = model.tensors.0.get_mut(&tensor.name).unwrap();
         (placed.kind, placed.shape) = (tensor.kind, Shape::from(tensor.dims.clone()));
+    }
+    model
+}
+
+/// `tensor` with its bytes in [`Order::Planar`] where it is in `MXFP4`.
+pub fn planes(mut tensor: Spec) -> Spec {
+    if tensor.kind == NumberFormat::MXFP4 {
+        let blocks = tensor.data.as_chunks::<17>().0;
+        let code = |block: &[u8; 17], value: usize| block[1 + value % 16] >> (value / 16 * 4) & 0xF;
+        let two = |block, at: usize| code(block, 2 * at) | code(block, 2 * at + 1) << 4;
+        let codes = (blocks.iter()).flat_map(|block| (0..16).map(move |at| two(block, at)));
+        tensor.data = codes.chain(blocks.iter().map(|block| block[0])).collect();
+    }
+    tensor
+}
+
+/// [`model`] of the tensors of `gguf` in a file that holds those in `MXFP4` in [`Order::Planar`].
+pub fn in_planes(gguf: &ModelFiles) -> ModelFiles {
+    let (settings, tensors) = parts(gguf);
+    let tensors: Vec<Spec> = tensors.into_iter().map(planes).collect();
+    let mut model = model(&settings, &tensors);
+    for placed in model.tensors.0.values_mut() {
+        if let (NumberFormat::MXFP4, From::File(span)) = (placed.kind, &placed.from) {
+            placed.from = From::Planar(span.clone());
+        }
     }
     model
 }

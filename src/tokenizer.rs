@@ -373,6 +373,17 @@ fn byte_alphabet() -> [Option<u8>; 324] {
     alphabet
 }
 
+/// `bytes` written in GPT-2's byte-level alphabet.
+pub(crate) fn byte_level(bytes: &[u8]) -> String {
+    let mut chars = ['\0'; 256];
+    for (c, byte) in ('\0'..).zip(byte_alphabet()) {
+        if let Some(byte) = byte {
+            chars[usize::from(byte)] = c;
+        }
+    }
+    bytes.iter().map(|&byte| chars[usize::from(byte)]).collect()
+}
+
 /// Appends the bytes `token` stands for: its chars read through the byte-level alphabet when
 /// all of them are in it, as the library's decoder does, else its own UTF-8.
 fn push_bytes(text: &mut Vec<u8>, token: &str, alphabet: &[Option<u8>; 324]) {

@@ -7,13 +7,14 @@ mod tests;
 pub use resident::{Region, Resident, Space};
 
 use crate::host;
-use crate::model_files::NumberFormat;
+use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
-use crate::quant::{Decode, WeightType, decoder_of};
+use crate::quant::{Decode, WeightType, decoder_of, weave};
 use crate::quickest::Quickest;
 use crate::threads::crew;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
@@ -104,6 +105,7 @@ pub struct Table<'a> {
 pub struct Matrix<'a> {
     layout: Layout,
     bytes: &'a [u8],
+    order: Order,
 }
 
 /// How a matrix's rows are laid out in its bytes, and how they multiply.
@@ -248,6 +250,54 @@ impl<'a> Matrix<'a> {
         Table::new(kind, dims, bytes).and_then(Self::of)
     }
 
+    /// The matrix whose bytes in a file are `planes`, in [`Order::Planar`], which multiplies once it is
+    /// placed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Matrix::new`].
+    pub fn planar(kind: NumberFormat, dims: &[u64], planes: &'a [u8]) -> Result<Self, MatrixError> {
+        let matrix = Self::new(kind, dims, planes)?;
+        let order = Order::Planar;
+        Ok(Self { order, ..matrix })
+    }
+
+    /// How the blocks of its rows lie in its bytes.
+    #[must_use]
+    pub fn order(&self) -> Order {
+        self.order
+    }
+
+    /// Its bytes, its blocks one after another.
+    pub(crate) fn blocks(&self) -> Cow<'a, [u8]> {
+        match self.order {
+            Order::Blocks => Cow::Borrowed(self.bytes),
+            Order::Planar => {
+                let mut blocks = vec![0; self.bytes.len()];
+                weave(self.bytes, &mut blocks);
+                Cow::Owned(blocks)
+            }
+        }
+    }
+
+    /// The bytes of a matrix that was placed, whose blocks lie one after another.
+    ///
+    /// # Panics
+    ///
+    /// When they do not.
+    pub(crate) fn placed_bytes(&self) -> &'a [u8] {
+        assert_eq!(self.order, Order::Blocks, "a matrix that was placed");
+        self.bytes
+    }
+
+    /// Writes its blocks, one after another, into `out`, which is as long.
+    pub(crate) fn write_blocks(&self, out: &mut [u8]) {
+        match self.order {
+            Order::Blocks => out.copy_from_slice(self.bytes),
+            Order::Planar => weave(self.bytes, out),
+        }
+    }
+
     /// The matrices of a 3-D tensor of `kind`, one per index of ggml's outermost dimension.
     ///
     /// # Errors
@@ -272,6 +322,7 @@ impl<'a> Matrix<'a> {
             .map(|bytes| Self {
                 layout: Layout { rows, ..all.layout },
                 bytes,
+                order: Order::Blocks,
             })
             .collect())
     }
@@ -298,12 +349,14 @@ impl<'a> Matrix<'a> {
                 row_bytes,
             },
             bytes,
+            order: Order::Blocks,
         })
     }
 
     /// The matrix's rows, to decode.
     #[must_use]
     pub fn table(&self) -> Table<'a> {
+        debug_assert_eq!(self.order, Order::Blocks, "rows of blocks");
         Table {
             kind: self.layout.kind.format(),
             decode: self.layout.decode,

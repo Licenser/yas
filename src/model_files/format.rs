@@ -9,6 +9,16 @@ pub struct Layout {
     pub bytes: usize,
 }
 
+/// How a tensor's blocks lie in its bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    /// One after another.
+    #[default]
+    Blocks,
+    /// The codes of all `MXFP4` blocks, two neighbouring values a byte, then the exponents of all.
+    Planar,
+}
+
 /// Declares the formats, each with its elements per block and bytes per block.
 macro_rules! number_formats {
     ($($name:ident $block:literal $bytes:literal,)+) => {

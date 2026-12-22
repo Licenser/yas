@@ -163,7 +163,8 @@ impl<'a> Plan<'a> {
             let bytes = slot.matrix().bytes();
             let from = self.files.locate(bytes).ok_or(ReadError::Outside)?;
             let len = bytes.len();
-            Ok(Piece { from, len })
+            let order = slot.matrix().order();
+            Ok(Piece { from, len, order })
         });
         pieces.collect()
     }

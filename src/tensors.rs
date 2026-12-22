@@ -153,6 +153,18 @@ impl<'a> Tensors<'a> {
         Matrix::new(tensor.kind, tensor.shape.dims(), bytes).map_err(undecodable(name))
     }
 
+    /// The matrix `name` of `rows` rows of `cols` values, in the order its file holds it in, to be placed
+    /// before it multiplies.
+    fn to_place(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, TensorError> {
+        let tensor = self.shaped(name, &[cols, rows])?;
+        match tensor.source {
+            Source::Planar(planes) => {
+                Matrix::planar(tensor.kind, tensor.shape.dims(), planes).map_err(undecodable(name))
+            }
+            Source::Mapped(_) | Source::Made(_) => self.matrix(name, cols, rows),
+        }
+    }
+
     /// The table `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.
     pub(crate) fn table(
         &self,
@@ -197,7 +209,9 @@ impl<'a> Tensors<'a> {
     ) -> Result<Weights<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
         let weights = match tensor.source {
-            Source::Mapped(_) => Weights::Mapped(self.matrix(name, cols, rows)?),
+            Source::Mapped(_) | Source::Planar(_) => {
+                Weights::Mapped(self.to_place(name, cols, rows)?)
+            }
             Source::Made(unmade) => {
                 let made = Made::new(tensor.kind, [cols, rows], unmade);
                 Weights::Made(made.map_err(undecodable(name))?)
@@ -266,8 +280,8 @@ impl<'a> Tensors<'a> {
         Ok(read)
     }
 
-    /// The `count` matrices of `rows` rows in `name`: stacked, or one after another in one matrix
-    /// of all their rows.
+    /// The `count` matrices of `rows` rows in `name`: stacked, one after another in one matrix of all
+    /// their rows, or each in a tensor of its own that has its number in place of `_exps`.
     pub(crate) fn stack(
         &self,
         name: &str,
@@ -275,6 +289,13 @@ impl<'a> Tensors<'a> {
         rows: usize,
         count: usize,
     ) -> Result<Vec<Matrix<'a>>, TensorError> {
+        if let Some((before, after)) = name.split_once("_exps.") {
+            let own = |number: usize| format!("{before}.{number}.{after}");
+            if !self.has(name) && self.has(&own(0)) {
+                let each = (0..count).map(|number| self.to_place(&own(number), cols, rows));
+                return each.collect();
+            }
+        }
         let tensor = match self.get(name)?.shape.dims().len() {
             2 => self.shaped(name, &[cols, rows * count])?,
             _ => self.shaped(name, &[cols, rows, count])?,

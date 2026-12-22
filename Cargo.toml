@@ -10,6 +10,7 @@ description = "An LLM inference server with an OpenAI-compatible API"
 
 [dependencies]
 axum = "0.8.9"
+base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 core_affinity = "0.8.3"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-13040", "dynamic-loading", "f16"] }
@@ -25,6 +26,7 @@ probe = { version = "0.5.2", optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 rand = { version = "0.10.5", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 rayon = "1.12.0"
+ruzstd = { version = "0.9.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 subtle = "2.6.1"

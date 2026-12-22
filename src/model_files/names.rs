@@ -1,7 +1,8 @@
 //! The schemes by which makers of files name tensors and settings, each translated to the names yas reads.
 
 mod mistral;
-mod tekken;
+mod strata;
+pub(super) mod tekken;
 
 use super::{Listing, MakeError, Metadata};
 
@@ -17,10 +18,17 @@ struct Scheme {
 }
 
 /// The schemes besides yas's own names, which are those of llama.cpp.
-const SCHEMES: [Scheme; 1] = [Scheme {
-    names: mistral::names,
-    translate: mistral::translate,
-}];
+/// The first that fits is taken, so one that adds to another's names goes before it.
+const SCHEMES: [Scheme; 2] = [
+    Scheme {
+        names: strata::names,
+        translate: strata::translate,
+    },
+    Scheme {
+        names: mistral::names,
+        translate: mistral::translate,
+    },
+];
 
 /// Why names cannot be translated.
 #[derive(Debug, thiserror::Error)]

@@ -3461,7 +3461,7 @@ impl Gpu {
             || self.hand_back(),
         )?;
         timed_on(&self.copy_timing, &self.copies, c"upload", len, || {
-            (self.copies).upload(matrix.bytes(), &mut bytes.slice_mut(..))
+            (self.copies).upload(matrix.placed_bytes(), &mut bytes.slice_mut(..))
         })?;
         Ok(GpuMatrix {
             kind: matrix.kind(),
@@ -3501,7 +3501,7 @@ impl Gpu {
             end = starts.last().expect("a start for each span") + span.len();
         }
         let place = |matrix: &Matrix| {
-            let bytes = matrix.bytes().as_ptr_range();
+            let bytes = matrix.placed_bytes().as_ptr_range();
             let (span, start) = (spans.iter().zip(&starts))
                 .find(|(span, _)| span.as_ptr_range().contains(&bytes.start))
                 .expect("a matrix within a span");
@@ -3762,7 +3762,7 @@ impl Gpu {
     /// As [`Gpu::reserve`].
     pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let mut copy = self.reserve(matrix)?;
-        self.staged(matrix.bytes(), &mut copy)?;
+        self.staged(&matrix.blocks(), &mut copy)?;
         Ok(copy)
     }
 

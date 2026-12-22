@@ -3,13 +3,14 @@
 #[cfg(test)]
 pub mod tests;
 
-use crate::model_files::Location;
+use crate::model_files::{Location, Order};
 
 /// Bytes of one of the model's files that go to one place.
 #[derive(Clone, Copy, Debug)]
 pub struct Piece {
     pub from: Location,
     pub len: usize,
+    pub order: Order,
 }
 
 /// How the files are read: in reads of up to `chunk` bytes, through gaps of up to `gap` bytes

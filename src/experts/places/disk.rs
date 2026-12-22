@@ -12,9 +12,10 @@ use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
-use crate::model_files::{Location, ModelFiles};
+use crate::model_files::{Location, ModelFiles, Order};
 #[cfg(feature = "glados-program")]
 use crate::program;
+use crate::quant::weave;
 use crate::stats::ExpertCount;
 use crate::threads::{self, crew};
 use crate::timings;
@@ -125,6 +126,34 @@ impl Piece {
     }
 }
 
+/// An expert's bytes to read into its place, and the parts of the place to weave once they are there.
+struct Bringing {
+    pieces: Vec<Piece>,
+    planar: Vec<Planar>,
+}
+
+/// The part of a place in memory that a matrix read in [`Order::Planar`] takes.
+struct Planar {
+    space: Space,
+    at: Range<usize>,
+}
+
+impl Planar {
+    /// Weaves its blocks where they lie.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Piece::read`].
+    unsafe fn weave(&self) {
+        let (region, start) = self.space.in_region();
+        let at = &region[start + self.at.start..start + self.at.end];
+        let mut blocks = vec![0; at.len()];
+        weave(at, &mut blocks);
+        // SAFETY: the bytes are writable, and the caller leaves them to this call.
+        unsafe { ptr::copy_nonoverlapping(blocks.as_ptr(), at.as_ptr().cast_mut(), at.len()) };
+    }
+}
+
 impl<'a> Disk<'a> {
     /// The files of `models`, each opened once, and the threads that read ahead beside the engine's.
     ///
@@ -194,7 +223,7 @@ impl<'a> Disk<'a> {
         home: &Home,
         taken: Arc<AtomicBool>,
     ) -> io::Result<mpsc::Receiver<io::Result<Took>>> {
-        let pieces = self.pieces(layer, id, home, usize::MAX)?;
+        let Bringing { pieces, planar } = self.pieces(layer, id, home, usize::MAX)?;
         let (done, read) = mpsc::channel();
         let reading = Arc::clone(&self.reading);
         self.readers.spawn_fifo(move || {
@@ -202,6 +231,8 @@ impl<'a> Disk<'a> {
                 let (began, others) = (Instant::now(), reading.fetch_add(1, Ordering::Relaxed));
                 // SAFETY: the place was made writable and is no expert's until it is settled.
                 let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
+                // SAFETY: as above.
+                planar.iter().for_each(|planar| unsafe { planar.weave() });
                 let same = reading.fetch_sub(1, Ordering::Relaxed) == others + 1;
                 let took = same.then(|| (ExpertCount(others + 1), began.elapsed()));
                 // Nobody asks any more once the model is dropped.
@@ -237,16 +268,21 @@ impl<'a> Disk<'a> {
         id: ExpertId,
         home: &Home,
         most: usize,
-    ) -> io::Result<Vec<Piece>> {
+    ) -> io::Result<Bringing> {
         let mut files = self.files.iter();
         let (_, files) = files
             .find(|(model, _)| ptr::eq(*model, layer.files))
             .expect("the files of every layer");
-        let (space, mut pieces, mut end) = (layer.routed.at(home), Vec::new(), 0);
+        let (space, mut end) = (layer.routed.at(home), 0);
+        let (mut pieces, mut planar) = (Vec::new(), Vec::new());
         let (region, start) = space.in_region();
         for matrix in layer.routed.file(id).iter() {
             let from = layer.files.locate(matrix.bytes());
             let Location { file, at } = from.expect("an expert in the model's files");
+            if matrix.order() == Order::Planar {
+                let (space, at) = (space.clone(), end..end + matrix.bytes().len());
+                planar.push(Planar { space, at });
+            }
             for from in (0..matrix.bytes().len()).step_by(most) {
                 let len = most.min(matrix.bytes().len() - from);
                 pieces.push(Piece {
@@ -259,7 +295,7 @@ impl<'a> Disk<'a> {
             }
         }
         host::make_writable(&region[start..start + end])?;
-        Ok(pieces)
+        Ok(Bringing { pieces, planar })
     }
 }
 
@@ -576,13 +612,19 @@ impl<'a> Fetch<'_, 'a> {
     fn read(&self, row: usize, coming: &[Coming]) -> io::Result<()> {
         let layer = self.layer(row);
         let pieces = |Coming { id, home, .. }: &Coming| self.disk.pieces(layer, *id, home, PIECE);
-        let pieces: Vec<Vec<Piece>> = coming.iter().map(pieces).collect::<io::Result<_>>()?;
+        let each: Vec<Bringing> = coming.iter().map(pieces).collect::<io::Result<_>>()?;
+        let (pieces, planar): (Vec<_>, Vec<_>) =
+            each.into_iter().map(|one| (one.pieces, one.planar)).unzip();
+        let planar: Vec<Planar> = planar.into_iter().flatten().collect();
         let reading = &self.disk.reading;
         reading.fetch_add(coming.len(), Ordering::Relaxed);
         // SAFETY: the places were made writable and are no expert's until they are settled.
         let read = crew().map(pieces.concat(), |piece| unsafe { piece.read() });
         reading.fetch_sub(coming.len(), Ordering::Relaxed);
-        read.into_iter().collect()
+        read.into_iter().collect::<io::Result<()>>()?;
+        // SAFETY: as above, and every read is done.
+        crew().map(planar, |planar| unsafe { planar.weave() });
+        Ok(())
     }
 
     /// Begins to read the experts of the layer of row `row` that lie on disk alone, the hottest first,

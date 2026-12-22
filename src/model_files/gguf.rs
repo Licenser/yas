@@ -1,7 +1,7 @@
 //! Reads GGUF, llama.cpp's container: a header of settings and tensors, then the tensors' bytes.
 
 use super::metadata::integer;
-use super::{Header, Metadata, NumberFormat, Parsed, Part, Shape, Value};
+use super::{Header, Metadata, NumberFormat, Order, Parsed, Part, Shape, Value};
 
 /// The formats by the ids GGUF gives them.
 pub(super) const IDS: [(u32, NumberFormat); 32] = [
@@ -148,6 +148,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
             kind,
             shape,
             bytes: range,
+            order: Order::Blocks,
         });
     }
     let part = metadata.split_value("split.count").map(|of| Part {

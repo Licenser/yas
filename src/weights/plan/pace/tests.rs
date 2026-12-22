@@ -1,5 +1,5 @@
 use super::{Pace, Took, typical};
-use crate::model_files::Location;
+use crate::model_files::{Location, Order};
 use crate::progress::ReadSpeed;
 use crate::timings::count;
 use crate::weights::plan::cursor::{Chunk, Cursor, Piece, Sizes};
@@ -66,7 +66,8 @@ fn model(layers: usize, seed: u64) -> Vec<Piece> {
             let len = [64 << 10, 4 * MIB, 40 * MIB][rng.random_range(0..3)];
             if rng.random_range(0..5) > 0 {
                 let from = Location { file: 0, at };
-                pieces.push(Piece { from, len });
+                let order = Order::Blocks;
+                pieces.push(Piece { from, len, order });
             }
             at += len as u64;
         }

@@ -1,7 +1,7 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
-use super::{Mapped, NumberFormat, Shape};
-use crate::quant::decoder_of;
+use super::{Mapped, NumberFormat, Order, Shape};
+use crate::quant::{decoder_of, weave};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -27,6 +27,8 @@ pub(super) struct Placed {
 #[derive(Clone, Debug)]
 pub(super) enum From {
     File(Span),
+    /// Bytes of a file in [`Order::Planar`].
+    Planar(Span),
     Made(Recipe),
 }
 
@@ -59,6 +61,8 @@ impl fmt::Debug for Recipe {
 pub enum Source<'a> {
     /// As a file holds them.
     Mapped(&'a [u8]),
+    /// As a file holds them in [`Order::Planar`].
+    Planar(&'a [u8]),
     /// Made anew each time they are asked for.
     Made(Unmade<'a>),
 }
@@ -96,16 +100,21 @@ impl<'a> TensorRef<'a> {
     pub fn bytes(&self) -> Cow<'a, [u8]> {
         match self.source {
             Source::Mapped(bytes) => Cow::Borrowed(bytes),
+            Source::Planar(planes) => {
+                let mut bytes = vec![0; planes.len()];
+                weave(planes, &mut bytes);
+                Cow::Owned(bytes)
+            }
             Source::Made(unmade) => Cow::Owned(unmade.bytes()),
         }
     }
 
-    /// The tensor's bytes where a file holds them.
+    /// The tensor's bytes where a file holds them block after block.
     #[must_use]
     pub fn mapped(&self) -> Option<&'a [u8]> {
         match self.source {
             Source::Mapped(bytes) => Some(bytes),
-            Source::Made(_) => None,
+            Source::Planar(_) | Source::Made(_) => None,
         }
     }
 }
@@ -141,10 +150,18 @@ impl Unmade<'_> {
 }
 
 impl From {
+    /// The bytes of `span`, whose blocks lie in `order`.
+    pub(super) fn file(span: Span, order: Order) -> Self {
+        match order {
+            Order::Blocks => Self::File(span),
+            Order::Planar => Self::Planar(span),
+        }
+    }
+
     /// The same bytes once `files` others go before the files they are in.
     fn shift(&mut self, files: usize) {
         match self {
-            Self::File(span) => span.file += files,
+            Self::File(span) | Self::Planar(span) => span.file += files,
             Self::Made(Recipe::Joined(spans)) => {
                 for span in spans {
                     span.file += files;
@@ -161,7 +178,7 @@ impl From {
     /// The spans of the files it reads.
     pub(super) fn spans(&self) -> Vec<&Span> {
         match self {
-            Self::File(span) => vec![span],
+            Self::File(span) | Self::Planar(span) => vec![span],
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
         }

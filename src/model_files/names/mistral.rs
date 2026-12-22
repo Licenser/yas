@@ -11,11 +11,11 @@ use std::sync::Arc;
 const PARAMETERS: &str = "nemochonk.params_json";
 
 /// How often a token updates a delta net's state.
-const UPDATES: usize = 3;
+pub(super) const UPDATES: usize = 3;
 
 /// The settings of `params.json` that yas reads.
 #[derive(Deserialize)]
-struct Parameters {
+pub(super) struct Parameters {
     dim: u32,
     n_heads: u32,
     n_kv_heads: u32,
@@ -29,8 +29,8 @@ struct Parameters {
     squared_relu_tanh_clamp_scale: f32,
     nope: String,
     dsa: Indexing,
-    gdp: DeltaNet,
-    moe: Experts,
+    pub(super) gdp: DeltaNet,
+    pub(super) moe: Experts,
     residual: Residual,
 }
 
@@ -43,15 +43,15 @@ struct Indexing {
 }
 
 #[derive(Deserialize)]
-struct DeltaNet {
+pub(super) struct DeltaNet {
     conv_kernel_size: u32,
     decay: Decay,
-    n_qk_heads: usize,
-    n_v_heads: usize,
+    pub(super) n_qk_heads: usize,
+    pub(super) n_v_heads: usize,
     num_householder: usize,
     output_gate: String,
-    qk_head_dim: usize,
-    v_head_dim: usize,
+    pub(super) qk_head_dim: usize,
+    pub(super) v_head_dim: usize,
 }
 
 #[derive(Deserialize)]
@@ -61,9 +61,9 @@ struct Decay {
 }
 
 #[derive(Deserialize)]
-struct Experts {
+pub(super) struct Experts {
     expert_hidden_dim: u32,
-    expert_latent_dim: u32,
+    pub(super) expert_latent_dim: u32,
     #[serde(rename = "num_experts")]
     count: u32,
     num_experts_per_tok: u32,
@@ -113,9 +113,7 @@ pub(super) fn translate(
     metadata: &Metadata,
     tensors: &Listing,
 ) -> Result<(Metadata, Listing), NamesError> {
-    let text = metadata.str(PARAMETERS).unwrap_or_default();
-    let parameters: Parameters = serde_json::from_str(text)?;
-    parameters.check()?;
+    let parameters = Parameters::of(metadata)?;
     let layers = layers(&parameters.hybrid_layer_pattern)?;
     let drafts = tensors.has("mtp_linear.weight");
     let kept = metadata.pairs().filter(|(key, _)| {
@@ -194,6 +192,14 @@ fn layers(pattern: &str) -> Result<Vec<Layer>, NamesError> {
 }
 
 impl Parameters {
+    /// Those that `metadata` holds, of a model that yas runs.
+    pub(super) fn of(metadata: &Metadata) -> Result<Self, NamesError> {
+        let text = metadata.str(PARAMETERS).unwrap_or_default();
+        let parameters: Self = serde_json::from_str(text)?;
+        parameters.check()?;
+        Ok(parameters)
+    }
+
     /// Checks what yas takes as given.
     fn check(&self) -> Result<(), NamesError> {
         let (gdp, moe) = (&self.gdp, &self.moe);
@@ -535,6 +541,15 @@ impl Names<'_> {
         for (part, own) in parts {
             self.take(format!("{to}.{part}"), &format!("{from}.{own}"));
         }
+        // Files whose experts differ in format hold each by itself.
+        for expert in 0..self.parameters.moe.count {
+            for (part, own) in [("ffn_up", "w1"), ("ffn_down", "w2")] {
+                self.take(
+                    format!("{to}.{part}.{expert}.weight"),
+                    &format!("{from}.experts.{expert}.{own}.weight"),
+                );
+            }
+        }
         self.read(
             format!("{to}.hc_moe_read.weight"),
             &format!("{from}.shortcut_moe_reader.read_logit"),
@@ -543,4 +558,4 @@ impl Names<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

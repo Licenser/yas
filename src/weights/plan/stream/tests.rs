@@ -1,8 +1,9 @@
 use super::{Place, Readers, Stream};
 use crate::gpu::Bytes;
 use crate::host;
-use crate::model_files::Location;
+use crate::model_files::{Location, Order};
 use crate::progress::LoadProgress;
+use crate::quant::weave;
 use crate::weights::plan::ReadError;
 use crate::weights::plan::cursor::tests::{pieces, sizes};
 use crate::weights::plan::cursor::{Piece, Sizes};
@@ -34,7 +35,7 @@ fn read(
 }
 
 proptest! {
-    /// Every piece comes to its place as the files hold it, however many reads are
+    /// Every piece comes to its place as the files hold it, or woven where that is in planes, however many reads are
     /// made at once and however few bytes the buffers may take.
     #[test]
     fn pieces_hold_the_bytes_of_their_files(
@@ -47,7 +48,12 @@ proptest! {
         let got = read(&[path.as_path(); 3], &pieces, sizes, readers, most).unwrap();
         for (index, (piece, got)) in pieces.iter().zip(&got).enumerate() {
             let at = usize::try_from(piece.from.at).unwrap();
-            prop_assert_eq!(got.as_slice(), &bytes[at..at + piece.len], "piece {}", index);
+            let held = &bytes[at..at + piece.len];
+            let mut want = held.to_vec();
+            if piece.order == Order::Planar {
+                weave(held, &mut want);
+            }
+            prop_assert_eq!(got, &want, "piece {}", index);
         }
     }
 }
@@ -64,7 +70,8 @@ fn files_that_cannot_be_read_are_named() {
     ] {
         let from = Location { file: 0, at: 0 };
         for readers in [1, 3] {
-            let pieces = [Piece { from, len }];
+            let order = Order::Blocks;
+            let pieces = [Piece { from, len, order }];
             let error = read(&[path.as_path()], &pieces, Sizes::FIRST, readers, 0).unwrap_err();
             assert!(
                 matches!(&error, ReadError::File { path: at, source } if at == path && source.kind() == kind),

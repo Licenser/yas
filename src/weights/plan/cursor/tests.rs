@@ -1,5 +1,5 @@
 use super::{Chunk, Cursor, Piece, Sizes};
-use crate::model_files::Location;
+use crate::model_files::{Location, Order};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -12,9 +12,10 @@ const FILE: u64 = 40_000;
 pub fn pieces(size: u64) -> impl Strategy<Value = Vec<Piece>> {
     let piece = (0_usize..3, 0..size).prop_flat_map(move |(file, at)| {
         let room = usize::try_from(size - at).unwrap();
-        (0..=room.min(3 * ALIGN)).prop_map(move |len| Piece {
+        (0..=room.min(3 * ALIGN), any::<bool>()).prop_map(move |(len, planar)| Piece {
             from: Location { file, at },
-            len,
+            len: if planar { len / 17 * 17 } else { len },
+            order: if planar { Order::Planar } else { Order::Blocks },
         })
     });
     vec(piece, 0..40)
@@ -43,7 +44,8 @@ fn reads(pieces: &[Piece], sizes: &[Sizes]) -> Vec<(Chunk, Sizes)> {
 
 fn piece(file: usize, at: u64, len: usize) -> Piece {
     let from = Location { file, at };
-    Piece { from, len }
+    let order = Order::Blocks;
+    Piece { from, len, order }
 }
 
 proptest! {

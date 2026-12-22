@@ -24,7 +24,7 @@ const LOGS: [f32; 4] = [0.0, -5.3125, 2.0, 1.0];
 const DECAYS: [f32; 4] = [-1.0, -0.004_929_7, -7.389_056, -std::f32::consts::E];
 
 /// Mistral's parameters of the made model.
-fn parameters() -> String {
+pub fn parameters() -> String {
     serde_json::json!({
         "dim": 512, "n_heads": 4, "n_kv_heads": 1, "head_dim": 256, "hidden_dim": 768,
         "norm_eps": 1e-5, "vocab_size": 512, "max_position_embeddings": 8192,

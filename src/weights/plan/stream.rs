@@ -10,7 +10,9 @@ use super::pace::{Pace, Took};
 use super::{CopyTime, ReadError};
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Lane, Ordinal, Pinned, TimedWork};
 use crate::host;
+use crate::model_files::Order;
 use crate::progress::{LoadProgress, ReadSpeed};
+use crate::quant::weave;
 use crate::threads::crew;
 use memmap2::MmapMut;
 use std::fs::{File, OpenOptions};
@@ -18,7 +20,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
 use std::time::Instant;
 use std::{io, mem, ptr};
@@ -36,6 +38,51 @@ impl Readers {
 pub enum Place<'s> {
     Memory(&'s mut [u8]),
     Gpu(&'s Gpu, &'s Mutex<GpuMatrix>),
+    /// Host memory where a piece in [`Order::Planar`] gathers, to be woven once it is whole.
+    Gathered(Arc<Gathered<'s>>),
+}
+
+/// A piece in [`Order::Planar`] on its way to its place.
+pub struct Gathered<'s> {
+    planes: Mutex<Planes>,
+    to: Mutex<Option<Place<'s>>>,
+}
+
+/// What was read of a piece, and how many of its bytes are yet to come.
+#[derive(Default)]
+struct Planes {
+    bytes: Vec<u8>,
+    left: usize,
+}
+
+impl<'s> Gathered<'s> {
+    /// A piece of `len` bytes that goes to `to`.
+    fn new(len: usize, to: Place<'s>) -> Self {
+        let bytes = Vec::new();
+        Self {
+            planes: Mutex::new(Planes { bytes, left: len }),
+            to: Mutex::new(Some(to)),
+        }
+    }
+
+    /// Takes `bytes` of the piece, from its byte `at` on; gives all of them and their place with the last.
+    fn take(&self, bytes: &[u8], at: usize) -> Option<(Vec<u8>, Place<'s>)> {
+        let mut planes = self.planes.lock().unwrap_or_else(PoisonError::into_inner);
+        if planes.bytes.is_empty() {
+            planes.bytes = vec![0; planes.left];
+        }
+        planes.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        planes.left -= bytes.len();
+        if planes.left > 0 {
+            return None;
+        }
+        let to = self
+            .to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        to.map(|to| (mem::take(&mut planes.bytes), to))
+    }
 }
 
 impl Place<'_> {
@@ -48,6 +95,7 @@ impl Place<'_> {
                 Self::Memory(next)
             }
             Self::Gpu(gpu, copy) => Self::Gpu(gpu, copy),
+            Self::Gathered(gathered) => Self::Gathered(Arc::clone(gathered)),
         }
     }
 }
@@ -107,8 +155,14 @@ impl<'s> Stream<'s> {
     ) -> Self {
         let pinning = places.iter().find_map(|place| match place {
             Place::Gpu(gpu, _) => Some(*gpu),
-            Place::Memory(_) => None,
+            Place::Memory(_) | Place::Gathered(_) => None,
         });
+        let places = (pieces.iter().zip(places))
+            .map(|(piece, place)| match piece.order {
+                Order::Blocks => place,
+                Order::Planar => Place::Gathered(Arc::new(Gathered::new(piece.len, place))),
+            })
+            .collect();
         let align = paths.iter().map(|path| host::block(path)).max();
         let align = align.unwrap_or_else(host::page);
         Self {
@@ -253,22 +307,41 @@ impl<'s> Stream<'s> {
         places: Vec<Place<'_>>,
         bytes: &[u8],
     ) -> Option<Result<(), ReadError>> {
-        let (mut copying, mut copies) = (Copying::default(), Vec::new());
-        let (mut in_memory, mut on_gpus) = (0, 0);
+        let mut brought = Vec::with_capacity(places.len());
+        let mut woven = Vec::new();
         for (part, place) in chunk.parts.iter().zip(places) {
             let bytes = bytes.get(part.from..part.from + part.len)?;
             match place {
+                Place::Gathered(gathered) => woven.extend(gathered.take(bytes, part.at)),
+                place => brought.push((part.at, bytes, place)),
+            }
+        }
+        let woven = crew().map(woven, |(planes, place)| {
+            let mut blocks = vec![0; planes.len()];
+            weave(&planes, &mut blocks);
+            (blocks, place)
+        });
+        let (blocks, places): (Vec<Vec<u8>>, Vec<Place>) = woven.into_iter().unzip();
+        let woven = blocks
+            .iter()
+            .zip(places)
+            .map(|(blocks, place)| (0, &blocks[..], place));
+        let (mut copying, mut copies) = (Copying::default(), Vec::new());
+        let (mut in_memory, mut on_gpus) = (0, 0);
+        for (at, bytes, place) in brought.into_iter().chain(woven) {
+            match place {
                 Place::Memory(to) => {
                     copies.push((to, bytes));
-                    in_memory += part.len;
+                    in_memory += bytes.len();
                 }
                 Place::Gpu(gpu, copy) => {
-                    let queued = copying.queue(gpu, copy, bytes, part.at, &self.queueing);
+                    let queued = copying.queue(gpu, copy, bytes, at, &self.queueing);
                     if let Err(error) = queued {
                         return Some(Err(ReadError::Gpu(error)));
                     }
-                    on_gpus += part.len;
+                    on_gpus += bytes.len();
                 }
+                Place::Gathered(_) => unreachable!("pieces gather once"),
             }
         }
         crew().copy(copies);

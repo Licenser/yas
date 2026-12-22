@@ -9,6 +9,7 @@ use super::{Placed, Plan, ReadError, Slot, buffers, distinct};
 use crate::gpu::{Bytes, Locked};
 use crate::host;
 use crate::matrix::{Matrix, Region};
+use crate::model_files::Order;
 use crate::progress::Phase;
 use crate::shared::{self, Extent, Share};
 use std::collections::{BTreeMap, HashMap};
@@ -97,7 +98,8 @@ impl<'a> Plan<'a> {
                 Slot::Gpu(gpu, _, copy) => {
                     let from = Share::locate(start);
                     let len = piece.len;
-                    Some((Piece { from, len }, Place::Gpu(gpu, copy)))
+                    let order = Order::Blocks;
+                    Some((Piece { from, len, order }, Place::Gpu(gpu, copy)))
                 }
                 Slot::Memory(_) => None,
             })

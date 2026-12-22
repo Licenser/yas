@@ -10,16 +10,18 @@ mod names;
 mod rounded;
 #[cfg(feature = "share-weights")]
 mod shared;
+mod strata;
 #[cfg(test)]
 mod tests;
 
-pub use format::{Layout, NumberFormat};
+pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
 use listing::{From as Origin, Placed, Span};
 pub use listing::{Listing, MakeError, Source, TensorRef, Unmade};
 pub use metadata::{Metadata, MetadataError, Value};
 pub use names::NamesError;
 pub use rounded::Saved;
+pub use strata::StrataProblem;
 
 use crate::gpu::Bytes;
 use crate::progress::LoadProgress;
@@ -288,7 +290,7 @@ impl ModelFiles {
     #[must_use]
     pub fn read_in_place(&self) -> Bytes {
         let held = |placed: &Placed| match &placed.from {
-            Origin::File(span) => span.bytes.len(),
+            Origin::File(span) | Origin::Planar(span) => span.bytes.len(),
             Origin::Made(_) => 0,
         };
         let all: usize = self.tensors.0.values().map(held).sum();
@@ -335,6 +337,9 @@ impl ModelFiles {
                 Origin::File(span) => {
                     Source::Mapped(&self.files[span.file].map[span.bytes.clone()])
                 }
+                Origin::Planar(span) => {
+                    Source::Planar(&self.files[span.file].map[span.bytes.clone()])
+                }
                 Origin::Made(recipe) => Source::Made(Unmade {
                     recipe,
                     files: &self.files,
@@ -358,10 +363,13 @@ impl ModelFiles {
                     slot.insert(Placed {
                         kind: tensor.kind,
                         shape: tensor.shape,
-                        from: Origin::File(Span {
-                            file,
-                            bytes: tensor.bytes,
-                        }),
+                        from: Origin::file(
+                            Span {
+                                file,
+                                bytes: tensor.bytes,
+                            },
+                            tensor.order,
+                        ),
                     });
                 }
             }
@@ -493,6 +501,8 @@ pub enum Problem {
     Container,
     #[error(transparent)]
     Gguf(#[from] GgufProblem),
+    #[error(transparent)]
+    Strata(#[from] StrataProblem),
     #[error("no tensor's name starts with `{0}`")]
     Without(String),
     #[error("the file name does not end in `-NNNNN-of-MMMMM` before its extension, as for a split")]
@@ -515,11 +525,18 @@ struct Container {
 }
 
 /// The containers yas reads.
-const CONTAINERS: [Container; 1] = [Container {
-    name: "GGUF",
-    magic: b"GGUF",
-    read: |_, file| Ok(gguf::parse(file)?),
-}];
+const CONTAINERS: [Container; 2] = [
+    Container {
+        name: "GGUF",
+        magic: b"GGUF",
+        read: |_, file| Ok(gguf::parse(file)?),
+    },
+    Container {
+        name: "Strata",
+        magic: b"STRATA\0\x01",
+        read: |path, file| Ok(strata::parse(path, file)?),
+    },
+];
 
 /// A tensor's dimensions, innermost first as ggml orders them, up to the last that is not one: to ggml
 /// every tensor has four, those a file leaves out being one.
@@ -573,4 +590,5 @@ struct Parsed {
     kind: NumberFormat,
     shape: Shape,
     bytes: Range<usize>,
+    order: Order,
 }

@@ -1,4 +1,4 @@
-use super::{QuantError, TURNED, WeightType, decoder_of, dequantize, rotate};
+use super::{QuantError, TURNED, WeightType, decoder_of, dequantize, rotate, weave};
 use crate::model_files::NumberFormat;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -370,6 +370,31 @@ proptest! {
         for (a, b) in together.iter().zip(&alone) {
             prop_assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    /// `MXFP4` codes that lie two neighbours a byte before every exponent weave into blocks of the same
+    /// values, zeros where the exponent is all ones.
+    #[test]
+    fn planes_weave_into_blocks_of_their_values(
+        codes in vec(0_usize..16, 32..=128),
+        exponents in vec(prop_oneof![Just(u8::MAX), 100_u8..150], 4),
+    ) {
+        let codes = &codes[..codes.len() / 32 * 32];
+        let exponents = &exponents[..codes.len() / 32];
+        let pair = |two: &[usize]| u8::try_from(two[0] | two[1] << 4).unwrap();
+        let planes: Vec<u8> = codes.chunks(2).map(pair).chain(exponents.iter().copied()).collect();
+        let mut blocks = vec![0xFF; planes.len()];
+        weave(&planes, &mut blocks);
+        let levels = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0_f32];
+        let value = |(at, &code): (usize, &usize)| match exponents[at / 32] {
+            u8::MAX => 0.0,
+            exponent => {
+                let size = levels[code % 8] * 2_f32.powi(i32::from(exponent) - 127);
+                if code < 8 { size } else { -size }
+            }
+        };
+        let want: Vec<f32> = codes.iter().enumerate().map(value).collect();
+        prop_assert_eq!(decode(NumberFormat::MXFP4, &blocks), want);
     }
 
     /// An `MXFP4` block's exponent is a power of two: one more doubles every value, from the
