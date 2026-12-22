@@ -15,6 +15,7 @@ mod pool;
 mod tests;
 pub mod unused;
 
+use crate::experts::added::{Added, Stepped};
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
@@ -321,6 +322,12 @@ struct State<'a> {
     /// What a step takes from its logits to the next step's start, in seconds: sampling, and drafts where made.
     sampling: Rate,
     after_head: AfterHead,
+    /// What copies beside steps and experts run by the host add to them.
+    added: Added,
+    /// The step of a plan under way, until its logits.
+    stepping: Option<Stepping>,
+    /// The bytes that plans had copied to cards and back since the last step's logits.
+    copied: Bytes,
     /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
     worth: Worth,
     ram: Option<Bytes>,
@@ -357,6 +364,17 @@ enum AfterHead {
     Stepped,
     /// The step's logits went to the sampler at this instant.
     Since(Instant),
+}
+
+/// A step of a plan under way.
+#[derive(Debug)]
+struct Stepping {
+    began: Instant,
+    tokens: TokenCount,
+    /// How many layers had waited for the disk by then.
+    waited: usize,
+    /// The bytes the host went over so far to run its experts.
+    on_host: Bytes,
 }
 
 /// What moves experts between places in steps.
@@ -416,6 +434,9 @@ impl<'a> Places<'a> {
                 besides: Besides::default(),
                 long: LongPasses::default(),
                 sampling: Rate::default(),
+                added: Added::default(),
+                stepping: None,
+                copied: Bytes(0),
                 foreseen: None,
                 after_head: AfterHead::default(),
                 worth: Worth::default(),
@@ -715,6 +736,7 @@ impl<'a> Places<'a> {
         tokens: usize,
         lending: Option<Lending>,
     ) -> Result<Held<'p, 'a>, GpuError> {
+        let began = Instant::now();
         let mut state = self.state();
         state.stop_readying();
         let step = state.is_step(tokens);
@@ -739,6 +761,14 @@ impl<'a> Places<'a> {
             state.by_plan(ByPlan::begin)?;
         } else if way != Way::Beside {
             state.end_plan()?;
+        }
+        if way != Way::Beside {
+            state.stepping = state.planned.is_some().then(|| Stepping {
+                began,
+                tokens: TokenCount::of(tokens),
+                waited: state.waited(),
+                on_host: Bytes(0),
+            });
         }
         let mut turn = (gpu.filter(|_| step && !looped_alone))
             .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
@@ -856,6 +886,7 @@ impl<'a> Places<'a> {
     /// step to the next step's start is what follows the step's head.
     pub fn logits_given(&self, at: Option<Instant>) {
         let mut state = self.state();
+        state.stepped(at);
         state.after_head = match (state.after_head, at) {
             (AfterHead::Stepped, Some(at)) => AfterHead::Since(at),
             (after, Some(_)) => after,
@@ -988,6 +1019,8 @@ impl<'a> Places<'a> {
             begins: state.besides.begins(),
             layers: state.layer_times(),
             heads: state.besides.heads(),
+            mib_copied_adds: state.added.copied(),
+            mib_on_host_adds: state.added.on_host(),
             experts: experts.collect(),
         }
     }
@@ -1632,6 +1665,22 @@ impl<'a> State<'a> {
             && step
         {
             self.sampling.push(gave.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Learns from the step under way, if a plan's, what it copied and ran on the host, now that its logits were
+    /// given `at` an instant; one that waited for the disk teaches nothing.
+    fn stepped(&mut self, at: Option<Instant>) {
+        let copied = mem::take(&mut self.copied);
+        if let Some((step, at)) = self.stepping.take().zip(at)
+            && step.waited == self.waited()
+        {
+            self.added.push(Stepped {
+                tokens: step.tokens,
+                took: at.saturating_duration_since(step.began),
+                copied,
+                on_host: step.on_host,
+            });
         }
     }
 
@@ -2516,6 +2565,11 @@ impl<'a> Held<'_, 'a> {
         picked: &[Picked],
         host: Option<(Bytes, Duration)>,
     ) {
+        if self.way == Way::Plan
+            && let Some((step, (bytes, _))) = self.state.stepping.as_mut().zip(host)
+        {
+            step.on_host.0 += bytes.0;
+        }
         let its = |turn: &&mut Turn| turn.times(Part::Layer(row));
         let Some(turn) = self.turn.as_mut().filter(its) else {
             return;

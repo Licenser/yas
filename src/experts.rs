@@ -1,6 +1,7 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+mod added;
 mod ahead;
 mod besides;
 mod card;

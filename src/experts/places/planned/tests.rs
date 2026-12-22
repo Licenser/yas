@@ -417,6 +417,40 @@ fn a_drafters_fewer_larger_experts_leave_steps_their_plan() {
     }
 }
 
+/// Each step by a plan tells its tokens, what was copied since the last and what the host ran, once its logits are
+/// given; one whose logits go to no sampler tells nothing.
+#[test]
+fn steps_by_a_plan_tell_what_they_copied_and_ran_on_the_host() {
+    let mut rng = StdRng::seed_from_u64(82);
+    for [gpu, _] in one_card() {
+        let [(places, layers), _] = laid(&[gpu]);
+        plan(&places, &layers, &mut rng);
+        places.logits_given(None);
+        let x = tokens(1, &mut rng);
+        for _ in 0..16 {
+            step(&places, &layers, &x);
+            places.logits_given(Some(Instant::now()));
+            wait_for_copies(gpu);
+        }
+        let told = places.state().added.batch().to_vec();
+        assert!(
+            !told.is_empty() && told.iter().all(|step| step.tokens.0 == 1),
+            "{told:?}"
+        );
+        assert!(
+            told.iter().any(|step| step.copied.0 > 0),
+            "no copies: {told:?}"
+        );
+        assert!(
+            told.iter().any(|step| step.on_host.0 > 0),
+            "none on the host: {told:?}"
+        );
+        step(&places, &layers, &x);
+        places.logits_given(None);
+        assert_eq!(places.state().added.batch().len(), told.len());
+    }
+}
+
 /// The experts that tokens pick over and over come to the card, from the disk too, and make way for those
 /// picked after them.
 #[test]

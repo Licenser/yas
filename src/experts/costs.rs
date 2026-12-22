@@ -778,6 +778,9 @@ pub struct Lanes {
     pub(super) layers: Vec<LayerTime>,
     /// What steps take after their last layer.
     pub(super) heads: Vec<PassTime>,
+    /// What each MiB of experts copied beside a step adds to it, and each that the host goes over to run them.
+    pub(super) mib_copied_adds: Option<Took>,
+    pub(super) mib_on_host_adds: Option<Took>,
     /// The experts each layer picks among.
     pub(super) experts: Vec<LayerExperts>,
 }

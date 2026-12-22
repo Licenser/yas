@@ -353,6 +353,8 @@ fn the_lanes_are_what_was_told_last() {
         "begins": [],
         "layers": [],
         "heads": [],
+        "mib_copied_adds": null,
+        "mib_on_host_adds": null,
         "experts": [],
     });
     assert_eq!(said(&board)["lanes"], expected);

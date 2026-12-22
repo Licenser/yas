@@ -106,7 +106,6 @@ impl Later {
         }
     }
 
-    #[cfg(feature = "glados-program")]
     fn expert(&self) -> Owner {
         match self {
             Self::Up { expert, .. } | Self::Down { expert, .. } => *expert,
@@ -907,8 +906,10 @@ impl<'a> Planned<'a> {
                 }
                 Some(_) | None => {}
             }
+            let bytes = state.needs(later.expert());
+            state.copied.0 += bytes.0;
             #[cfg(feature = "glados-program")]
-            let (way, bytes) = (later.way(), state.needs(later.expert()));
+            let way = later.way();
             let queue = || match later {
                 Later::Up { card, expert, slot } => {
                     let copy = Box::new(state.queue_in(card, expert, &slot, After::Queued)?);

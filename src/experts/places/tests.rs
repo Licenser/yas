@@ -1346,6 +1346,8 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
         "begins": [],
         "layers": [],
         "heads": [],
+        "mib_copied_adds": null,
+        "mib_on_host_adds": null,
         "experts": [experts(0), experts(1)],
     });
     assert_eq!(lanes(&places), untimed);
