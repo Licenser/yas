@@ -1,7 +1,7 @@
 //! Reads GGUF, llama.cpp's container: a header of settings and tensors, then the tensors' bytes.
 
 use super::metadata::integer;
-use super::{Header, Metadata, NumberFormat, Parsed, Shape, Value};
+use super::{Header, Metadata, NumberFormat, Parsed, Part, Shape, Value};
 
 /// The formats by the ids GGUF gives them.
 pub(super) const IDS: [(u32, NumberFormat); 32] = [
@@ -41,9 +41,7 @@ pub(super) const IDS: [(u32, NumberFormat); 32] = [
 
 /// What is wrong with a GGUF file.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Problem {
-    #[error("not a GGUF file")]
-    Magic,
+pub enum GgufProblem {
     #[error("GGUF version {0} is unsupported")]
     Version(u32),
     #[error("the file ends inside its header")]
@@ -68,29 +66,17 @@ pub enum Problem {
     Bounds { tensor: String },
     #[error("tensor `{tensor}` appears twice")]
     Repeated { tensor: String },
-    #[error("no tensor's name starts with `{0}`")]
-    Without(String),
-    #[error("the file name does not follow `<name>-NNNNN-of-MMMMM.gguf` for a split")]
-    SplitName,
-    #[error("`{key}` is {found}, expected {expected}")]
-    Split {
-        key: &'static str,
-        expected: u64,
-        found: u64,
-    },
 }
 
 /// How deep metadata arrays may nest; real files nest at most once.
 const MAX_NESTING: usize = 8;
 
-pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
+pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
     let mut at = Cursor { file, at: 0 };
-    if at.take(4).map_err(|_| Problem::Magic)? != b"GGUF" {
-        return Err(Problem::Magic);
-    }
+    at.take(4)?;
     let version = at.u32()?;
     if !(2..=3).contains(&version) {
-        return Err(Problem::Version(version));
+        return Err(GgufProblem::Version(version));
     }
     let tensor_count = at.u64()?;
     let value_count = at.u64()?;
@@ -106,7 +92,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
             .and_then(|n| u64::try_from(n).ok())
             .filter(|n| n.is_power_of_two())
             .ok_or_else(|| {
-                Problem::Alignment(
+                GgufProblem::Alignment(
                     integer(value)
                         .and_then(|n| u64::try_from(n).ok())
                         .unwrap_or(0),
@@ -114,14 +100,14 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
             })?,
         None => 32,
     };
-    let alignment = usize::try_from(alignment).map_err(|_| Problem::Alignment(alignment))?;
+    let alignment = usize::try_from(alignment).map_err(|_| GgufProblem::Alignment(alignment))?;
 
     let mut infos = Vec::new();
     for _ in 0..tensor_count {
         let name = at.string()?;
         let count = at.u32()?;
         if count > 4 {
-            return Err(Problem::Dims {
+            return Err(GgufProblem::Dims {
                 tensor: name,
                 count,
             });
@@ -131,7 +117,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
             .collect::<Result<Vec<_>, _>>()?;
         let id = at.u32()?;
         let Some(&(_, kind)) = IDS.iter().find(|(known, _)| *known == id) else {
-            return Err(Problem::UnknownType { tensor: name, id });
+            return Err(GgufProblem::UnknownType { tensor: name, id });
         };
         let offset = at.u64()?;
         infos.push((name, Shape::from(dims), kind, offset));
@@ -143,7 +129,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
     for (name, shape, kind, offset) in infos {
         let bytes = tensor_bytes(&shape, kind, &name)?;
         if offset % alignment as u64 != 0 {
-            return Err(Problem::Misaligned { tensor: name });
+            return Err(GgufProblem::Misaligned { tensor: name });
         }
         let start = usize::try_from(offset)
             .ok()
@@ -151,11 +137,11 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
         let range = start
             .and_then(|start| Some(start..start.checked_add(bytes)?))
             .filter(|range| range.end <= file.len())
-            .ok_or_else(|| Problem::Bounds {
+            .ok_or_else(|| GgufProblem::Bounds {
                 tensor: name.clone(),
             })?;
         if !names.insert(name.clone()) {
-            return Err(Problem::Repeated { tensor: name });
+            return Err(GgufProblem::Repeated { tensor: name });
         }
         tensors.push(Parsed {
             name,
@@ -164,13 +150,22 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, Problem> {
             bytes: range,
         });
     }
-    Ok(Header { metadata, tensors })
+    let part = metadata.split_value("split.count").map(|of| Part {
+        no: metadata.split_value("split.no").unwrap_or(0),
+        of,
+        tensors: metadata.split_value("split.tensors.count"),
+    });
+    Ok(Header {
+        metadata,
+        tensors,
+        part,
+    })
 }
 
 /// The size in bytes of a tensor of `kind` and `shape`.
-fn tensor_bytes(shape: &Shape, kind: NumberFormat, name: &str) -> Result<usize, Problem> {
+fn tensor_bytes(shape: &Shape, kind: NumberFormat, name: &str) -> Result<usize, GgufProblem> {
     let layout = kind.layout();
-    let shape_error = || Problem::Shape {
+    let shape_error = || GgufProblem::Shape {
         tensor: name.into(),
     };
     let block = u64::try_from(layout.block).map_err(|_| shape_error())?;
@@ -186,7 +181,7 @@ fn tensor_bytes(shape: &Shape, kind: NumberFormat, name: &str) -> Result<usize, 
     (elements / block)
         .checked_mul(u64::try_from(layout.bytes).map_err(|_| shape_error())?)
         .and_then(|bytes| usize::try_from(bytes).ok())
-        .ok_or_else(|| Problem::Bounds {
+        .ok_or_else(|| GgufProblem::Bounds {
             tensor: name.into(),
         })
 }
@@ -198,36 +193,36 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Problem> {
-        let end = self.at.checked_add(n).ok_or(Problem::Truncated)?;
-        let bytes = self.file.get(self.at..end).ok_or(Problem::Truncated)?;
+    fn take(&mut self, n: usize) -> Result<&'a [u8], GgufProblem> {
+        let end = self.at.checked_add(n).ok_or(GgufProblem::Truncated)?;
+        let bytes = self.file.get(self.at..end).ok_or(GgufProblem::Truncated)?;
         self.at = end;
         Ok(bytes)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Problem> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], GgufProblem> {
         Ok(self.take(N)?.try_into().expect("take returns N bytes"))
     }
 
-    fn u32(&mut self) -> Result<u32, Problem> {
+    fn u32(&mut self) -> Result<u32, GgufProblem> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn u64(&mut self) -> Result<u64, Problem> {
+    fn u64(&mut self) -> Result<u64, GgufProblem> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
-    fn len(&mut self) -> Result<usize, Problem> {
-        usize::try_from(self.u64()?).map_err(|_| Problem::Truncated)
+    fn len(&mut self) -> Result<usize, GgufProblem> {
+        usize::try_from(self.u64()?).map_err(|_| GgufProblem::Truncated)
     }
 
-    fn string(&mut self) -> Result<String, Problem> {
+    fn string(&mut self) -> Result<String, GgufProblem> {
         let len = self.len()?;
         let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| Problem::Utf8)
+        String::from_utf8(bytes.to_vec()).map_err(|_| GgufProblem::Utf8)
     }
 
-    fn value(&mut self, kind: u32, depth: usize) -> Result<Value, Problem> {
+    fn value(&mut self, kind: u32, depth: usize) -> Result<Value, GgufProblem> {
         Ok(match kind {
             0 => Value::U8(u8::from_le_bytes(self.array()?)),
             1 => Value::I8(i8::from_le_bytes(self.array()?)),
@@ -240,13 +235,13 @@ impl<'a> Cursor<'a> {
             8 => Value::String(self.string()?),
             9 => {
                 if depth >= MAX_NESTING {
-                    return Err(Problem::Nesting);
+                    return Err(GgufProblem::Nesting);
                 }
                 let inner = self.u32()?;
                 let count = self.len()?;
                 // Every element takes at least one byte, which bounds what a damaged count can claim.
                 if count > self.file.len() - self.at {
-                    return Err(Problem::Truncated);
+                    return Err(GgufProblem::Truncated);
                 }
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -257,7 +252,7 @@ impl<'a> Cursor<'a> {
             10 => Value::U64(self.u64()?),
             11 => Value::I64(i64::from_le_bytes(self.array()?)),
             12 => Value::F64(f64::from_le_bytes(self.array()?)),
-            other => return Err(Problem::ValueType(other)),
+            other => return Err(GgufProblem::ValueType(other)),
         })
     }
 }

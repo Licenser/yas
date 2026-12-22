@@ -1,7 +1,7 @@
 use super::fixture::{Spec, gguf, spec};
 use super::{
-    FileError, Location, Metadata, MetadataError, ModelFiles, NumberFormat, Problem, READ_AHEAD,
-    Value,
+    FileError, GgufProblem, Location, Metadata, MetadataError, ModelFiles, NumberFormat, Problem,
+    READ_AHEAD, Value,
 };
 use crate::gpu::Bytes;
 use proptest::collection::{hash_map, hash_set, vec};
@@ -284,38 +284,40 @@ fn malformed_files_are_refused_with_the_reason() {
     unknown[45..49].copy_from_slice(&1000_u32.to_le_bytes());
 
     let cases: [(&str, Vec<u8>, Problem); 7] = [
-        ("magic", b"GGJT\x03\0\0\0".to_vec(), Problem::Magic),
-        ("version", version_1, Problem::Version(1)),
+        ("magic", b"GGJT\x03\0\0\0".to_vec(), Problem::Container),
+        ("version", version_1, GgufProblem::Version(1).into()),
         (
             "unknown type",
             unknown,
-            Problem::UnknownType {
+            GgufProblem::UnknownType {
                 tensor: "t".into(),
                 id: 1000,
-            },
+            }
+            .into(),
         ),
         (
             "partial block",
             gguf(&[], &[q8(&[16], 17)]),
-            Problem::Shape { tensor: "t".into() },
+            GgufProblem::Shape { tensor: "t".into() }.into(),
         ),
         (
             "five dimensions",
             gguf(&[], &[q8(&[32, 1, 1, 1, 1], 34)]),
-            Problem::Dims {
+            GgufProblem::Dims {
                 tensor: "t".into(),
                 count: 5,
-            },
+            }
+            .into(),
         ),
         (
             "misaligned",
             gguf(&[], &[misaligned]),
-            Problem::Misaligned { tensor: "t".into() },
+            GgufProblem::Misaligned { tensor: "t".into() }.into(),
         ),
         (
             "repeated name",
             gguf(&[], &[q8(&[32], 34), q8(&[32], 34)]),
-            Problem::Repeated { tensor: "t".into() },
+            GgufProblem::Repeated { tensor: "t".into() }.into(),
         ),
     ];
     for (name, bytes, expected) in cases {
@@ -325,7 +327,10 @@ fn malformed_files_are_refused_with_the_reason() {
 
     let bad_alignment = [("general.alignment".into(), Value::U32(24))];
     let path = write(dir.path(), "m.gguf", &gguf(&bad_alignment, &[]));
-    assert_eq!(problem(ModelFiles::open(&path)), Problem::Alignment(24));
+    assert_eq!(
+        problem(ModelFiles::open(&path)),
+        GgufProblem::Alignment(24).into()
+    );
 }
 
 /// Shard `no` (from 0) of a split of `count` shards, as llama.cpp's gguf-split writes them.
@@ -478,7 +483,7 @@ fn shards_on_disk_that_cannot_be_read_are_refused() {
     fs::write(&paths[1], b"no model").unwrap();
     match ModelFiles::open(&paths[0]) {
         Err(FileError::Invalid { path, problem }) => {
-            assert_eq!((path, problem), (paths[1].clone(), Problem::Magic));
+            assert_eq!((path, problem), (paths[1].clone(), Problem::Container));
         }
         other => panic!("expected an invalid shard, got {:?}", other.err()),
     }
@@ -515,7 +520,7 @@ fn shards_on_disk_hold_at_most_the_splits_total() {
     assert_eq!(
         problem(ModelFiles::open(&paths[0])),
         Problem::Split {
-            key: "split.tensors.count",
+            what: "tensors",
             expected: 3,
             found: 4
         }
@@ -531,7 +536,7 @@ fn shards_that_disagree_are_refused() {
     assert_eq!(
         problem(ModelFiles::open(&paths[0])),
         Problem::Split {
-            key: "split.count",
+            what: "shards",
             expected: 3,
             found: 4
         }
@@ -543,7 +548,7 @@ fn shards_that_disagree_are_refused() {
     assert_eq!(
         problem(ModelFiles::open(&paths[0])),
         Problem::Split {
-            key: "split.no",
+            what: "shard number",
             expected: 1,
             found: 2
         }
@@ -555,7 +560,7 @@ fn shards_that_disagree_are_refused() {
     assert_eq!(
         problem(ModelFiles::open(&paths[0])),
         Problem::Split {
-            key: "split.tensors.count",
+            what: "tensors",
             expected: 4,
             found: 3
         }

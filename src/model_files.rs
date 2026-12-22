@@ -12,7 +12,7 @@ mod shared;
 mod tests;
 
 pub use format::{Layout, NumberFormat};
-pub use gguf::Problem;
+pub use gguf::GgufProblem;
 pub use metadata::{Metadata, MetadataError, Value};
 pub use rounded::Saved;
 
@@ -101,12 +101,11 @@ impl ModelFiles {
     pub fn open(path: &Path) -> Result<Self, FileError> {
         let first = Mapped::open(path)?;
         let header = first.parse()?;
-        let count = header.metadata.split_value("split.count").unwrap_or(1);
-        if count <= 1 {
+        let Some(Part { of: count, .. }) = header.part.filter(|part| part.of > 1) else {
             let mut model = Self::empty(header.metadata);
             model.place(first, header.tensors)?;
             return Ok(model);
-        }
+        };
         let paths = shard_paths(path, count).ok_or_else(|| first.invalid(Problem::SplitName))?;
         let (head, header) = if paths[0] == first.path {
             (first, header)
@@ -115,9 +114,8 @@ impl ModelFiles {
             let header = head.parse()?;
             (head, header)
         };
-        head.expect(&header.metadata, "split.count", count)?;
-        head.expect(&header.metadata, "split.no", 0)?;
-        let total = header.metadata.split_value("split.tensors.count");
+        head.expect(&header, 0, count)?;
+        let total = header.part.and_then(|part| part.tensors);
         let mut found = header.tensors.len();
         let mut model = Self::empty(header.metadata);
         model.place(head, header.tensors)?;
@@ -131,8 +129,7 @@ impl ModelFiles {
             }
             let shard = Mapped::open(shard_path)?;
             let header = shard.parse()?;
-            shard.expect(&header.metadata, "split.count", count)?;
-            shard.expect(&header.metadata, "split.no", no)?;
+            shard.expect(&header, no, count)?;
             found += header.tensors.len();
             model.place(shard, header.tensors)?;
         }
@@ -143,7 +140,7 @@ impl ModelFiles {
                 Err(FileError::Invalid {
                     path: paths[0].clone(),
                     problem: Problem::Split {
-                        key: "split.tensors.count",
+                        what: "tensors",
                         expected: total,
                         found,
                     },
@@ -368,7 +365,11 @@ impl Mapped {
     }
 
     fn parse(&self) -> Result<Header, FileError> {
-        gguf::parse(&self.map).map_err(|problem| self.invalid(problem))
+        let container = CONTAINERS
+            .iter()
+            .find(|container| self.map.starts_with(container.magic))
+            .ok_or_else(|| self.invalid(Problem::Container))?;
+        (container.read)(&self.path, &self.map).map_err(|problem| self.invalid(problem))
     }
 
     fn invalid(&self, problem: Problem) -> FileError {
@@ -378,27 +379,27 @@ impl Mapped {
         }
     }
 
-    fn expect(
-        &self,
-        metadata: &Metadata,
-        key: &'static str,
-        expected: u64,
-    ) -> Result<(), FileError> {
-        match metadata.split_value(key) {
-            Some(found) if found == expected => Ok(()),
-            found => Err(self.invalid(Problem::Split {
-                key,
-                expected,
-                found: found.unwrap_or(0),
-            })),
+    /// Checks that `header`, its own, is of shard `no` of a split into `of`.
+    fn expect(&self, header: &Header, no: u64, of: u64) -> Result<(), FileError> {
+        let part = header.part.unwrap_or_default();
+        for (what, expected, found) in [("shards", of, part.of), ("shard number", no, part.no)] {
+            if found != expected {
+                return Err(self.invalid(Problem::Split {
+                    what,
+                    expected,
+                    found,
+                }));
+            }
         }
+        Ok(())
     }
 }
 
-/// The paths of all `count` shards of the split `path` belongs to, named `<stem>-NNNNN-of-MMMMM.gguf`.
+/// The paths of all `count` shards of the split `path` belongs to, named
+/// `<stem>-NNNNN-of-MMMMM` before their extension.
 fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".gguf")?;
+    let stem = path.file_stem()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
     let (rest, of) = stem.rsplit_once("-of-")?;
     let (prefix, no) = rest.rsplit_once('-')?;
     if of.parse::<u64>().ok()? != count || no.parse::<u64>().ok()? == 0 {
@@ -406,7 +407,7 @@ fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
     }
     Some(
         (1..=count)
-            .map(|no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.gguf")))
+            .map(|no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.{extension}")))
             .collect(),
     )
 }
@@ -457,6 +458,41 @@ pub enum FileError {
     },
 }
 
+/// What is wrong with a file.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Problem {
+    #[error("not in a container yas reads: {}", CONTAINERS.map(|container| container.name).join(", "))]
+    Container,
+    #[error(transparent)]
+    Gguf(#[from] GgufProblem),
+    #[error("no tensor's name starts with `{0}`")]
+    Without(String),
+    #[error("the file name does not end in `-NNNNN-of-MMMMM` before its extension, as for a split")]
+    SplitName,
+    #[error("the split's {what}: {found}, expected {expected}")]
+    Split {
+        what: &'static str,
+        expected: u64,
+        found: u64,
+    },
+}
+
+/// A container that files hold models in.
+struct Container {
+    name: &'static str,
+    /// The bytes a file of it starts with.
+    magic: &'static [u8],
+    /// Reads the header of the file at a path out of its bytes.
+    read: fn(&Path, &[u8]) -> Result<Header, Problem>,
+}
+
+/// The containers yas reads.
+const CONTAINERS: [Container; 1] = [Container {
+    name: "GGUF",
+    magic: b"GGUF",
+    read: |_, file| Ok(gguf::parse(file)?),
+}];
+
 /// A tensor's dimensions, innermost first as ggml orders them, up to the last that is not one: to ggml
 /// every tensor has four, those a file leaves out being one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,8 +524,22 @@ impl From<Vec<u64>> for Shape {
 struct Header {
     metadata: Metadata,
     tensors: Vec<Parsed>,
+    /// Which shard of a split it is, where it is one.
+    part: Option<Part>,
 }
 
+/// A shard's place in its split.
+#[derive(Clone, Copy, Debug, Default)]
+struct Part {
+    /// Its number, from 0 on.
+    no: u64,
+    /// How many shards there are.
+    of: u64,
+    /// How many tensors the whole split holds, where the shard says.
+    tensors: Option<u64>,
+}
+
+/// A tensor that a header lists.
 struct Parsed {
     name: String,
     kind: NumberFormat,
