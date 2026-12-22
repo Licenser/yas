@@ -242,9 +242,9 @@ pub(super) fn beside_copies<S>(
     }
 }
 
-/// The longest of `passes`, by their tokens, for which none of the `experts`' bytes leave the cards,
-/// where `cards` hold all of them beside the shortest; else as long as those that leave take at most
-/// half of what memory has `free` beside the others, and no more than its `limit` leaves them.
+/// The longest of `passes`, by their tokens, for which the `experts`' bytes that leave the `cards` take at
+/// most half of what memory has `free` beside those off them anyway, and no more than its `limit` leaves
+/// them. They come back between long passes, into the memory these leave unused.
 pub(super) fn longest_pass(
     passes: RangeInclusive<usize>,
     experts: Bytes,
@@ -255,13 +255,9 @@ pub(super) fn longest_pass(
     let off = |tokens| experts.0.saturating_sub(cards(tokens).0);
     let anyway = off(least);
     let beside = |of: Bytes| Bytes(of.0.saturating_sub(anyway));
-    let leave = if anyway == 0 {
-        Bytes(0)
-    } else {
-        let wanted = beside(Bytes(off(most)));
-        let wanted = limit.map_or(wanted, |limit| wanted.min(beside(limit)));
-        host::room(Bytes(0), free.map(beside), Some(wanted))
-    };
+    let wanted = beside(Bytes(off(most)));
+    let wanted = limit.map_or(wanted, |limit| wanted.min(beside(limit)));
+    let leave = host::room(Bytes(0), free.map(beside), Some(wanted));
     least + largest(most - least, |more| off(least + more) <= anyway + leave.0)
 }
 

@@ -13,7 +13,7 @@ use crate::sequence::MARKS;
 use half::f16;
 use std::ops::RangeInclusive;
 
-/// The context a GPU without room for every expert keeps room for.
+/// The context a GPU keeps room for beside the experts it holds for good.
 const LEAST_CONTEXT: usize = 32_768;
 
 /// The passes that read such a context: each copies experts over, but longer ones leave fewer experts

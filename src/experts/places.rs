@@ -541,8 +541,7 @@ impl<'a> Places<'a> {
     }
 
     /// The most tokens of a pass on `gpu`, among `passes`, whose `room` there leaves every expert that
-    /// joined a place: one on the GPUs where these hold all beside the shortest, else in memory, which
-    /// holds `in_memory` bytes of other weights.
+    /// joined a place on the GPUs or in memory, which holds `in_memory` bytes of other weights.
     ///
     /// # Errors
     ///

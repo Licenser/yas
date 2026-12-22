@@ -286,9 +286,8 @@ proptest! {
 }
 
 proptest! {
-    /// A pass grows as long as no expert leaves the cards for it, where they hold all beside the
-    /// shortest; else as long as memory holds those that leave in half of what it has left beside the
-    /// others, and within its limit.
+    /// A pass grows as long as memory holds the experts that leave the cards for it in half of what it
+    /// has left beside the others, and within its limit.
     #[test]
     fn passes_are_as_long_as_the_experts_find_places(
         experts in 0_usize..3000,
@@ -307,8 +306,7 @@ proptest! {
             let leave = off(tokens) - off(least);
             let beside = |of: usize| of.saturating_sub(off(least));
             leave == 0
-                || off(least) > 0
-                    && free.is_none_or(|free| leave <= beside(free) / 2)
+                || free.is_none_or(|free| leave <= beside(free) / 2)
                     && limit.is_none_or(|limit| leave <= beside(limit))
         };
         prop_assert!(holds(tokens));
