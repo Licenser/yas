@@ -1,10 +1,44 @@
-use super::{Besides, Part};
+use super::{Besides, Part, Ran};
+use crate::gpu::Bytes;
 use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// The price of a card that has none.
+fn unpriced(_: usize, _: TokenCount, _: Bytes) -> Option<Duration> {
+    None
+}
+
 proptest! {
+    /// A layer's time leaves out what the slowest place takes for its experts at the prices known when it is
+    /// told, so that one timed before its size had a price is as right as one timed after.
+    #[test]
+    fn a_layers_time_leaves_out_its_experts_at_the_latest_prices(
+        besides_them in 0_u64..1000,
+        host in 0_u64..1000,
+        cards in prop::collection::vec(1_usize..1000, 0..3),
+        (first, latest) in (1_u32..5, 1_u32..5),
+    ) {
+        let priced = |price: u32| {
+            move |_: usize, _: TokenCount, bytes: Bytes| Some(Duration::from_micros(bytes.0 as u64) * price)
+        };
+        let on_cards = cards.iter().max().map_or(0, |&bytes| bytes as u64 * u64::from(latest));
+        let took = Duration::from_micros(besides_them + host.max(on_cards));
+        let mut besides = Besides::default();
+        for _ in 0..3 {
+            let cards = cards.iter().enumerate().map(|(card, &bytes)| (card, Bytes(bytes)));
+            let ran = Ran { host: Duration::from_micros(host), cards: cards.collect() };
+            besides.push(TokenCount(2), Part::Layer(0), took, ran);
+            besides.layers(priced(first));
+        }
+        let layers = besides.layers(priced(latest));
+        prop_assert_eq!(layers.len(), 1);
+        let told = layers[0].took.milliseconds.0;
+        prop_assert!((told - Duration::from_micros(besides_them).as_secs_f64() * 1e3).abs() < 1e-6, "{told}");
+        prop_assert_eq!(besides.layers(unpriced).is_empty(), !cards.is_empty());
+    }
+
     /// Passes of each number of tokens time every layer, what comes before the first and what comes after
     /// the last as often, whatever passes come between.
     #[test]
@@ -37,11 +71,11 @@ fn a_parts_time_is_told_once_known() {
     for (part, least) in parts {
         for (tokens, took) in [(1, least - 1), (1, least + 6), (2, least)] {
             let took = Duration::from_millis(took);
-            besides.push(TokenCount(tokens), part, took, Duration::ZERO);
+            besides.push(TokenCount(tokens), part, took, Ran::default());
         }
     }
     assert_eq!(
-        (besides.layers(), besides.begins(), besides.heads()),
+        (besides.layers(unpriced), besides.begins(), besides.heads()),
         Default::default()
     );
     for (part, least) in parts {
@@ -49,10 +83,10 @@ fn a_parts_time_is_told_once_known() {
             TokenCount(1),
             part,
             Duration::from_millis(least),
-            Duration::ZERO,
+            Ran::default(),
         );
     }
-    let layers = besides.layers();
+    let layers = besides.layers(unpriced);
     let layers: Vec<_> = (layers.iter())
         .map(|time| (time.row, time.tokens, time.took.milliseconds.0))
         .collect();
@@ -75,10 +109,14 @@ fn a_layer_quicker_than_its_experts_usually_are_has_a_time() {
     for (took, left) in [(5, 2.0), (3, 0.0), (1, 0.0)] {
         let mut besides = Besides::default();
         for _ in 0..3 {
-            let [took, experts] = [took, 3].map(Duration::from_millis);
-            besides.push(TokenCount(1), Part::Layer(0), took, experts);
+            let [took, host] = [took, 3].map(Duration::from_millis);
+            let ran = Ran {
+                host,
+                ..Ran::default()
+            };
+            besides.push(TokenCount(1), Part::Layer(0), took, ran);
         }
-        let layers = besides.layers();
+        let layers = besides.layers(unpriced);
         let times: Vec<f64> = (layers.iter())
             .map(|time| time.took.milliseconds.0)
             .collect();

@@ -327,7 +327,7 @@ impl State<'_> {
             cards: cards.map(|(card, places)| card.told(places)).collect(),
             host: told::host(memory, (&self.reads, READERS), &self.steps),
             begins: self.besides.begins().into_iter().map(Into::into).collect(),
-            layers: self.besides.layers().into_iter().map(Into::into).collect(),
+            layers: self.layer_times().into_iter().map(Into::into).collect(),
             heads: self.besides.heads().into_iter().map(Into::into).collect(),
             experts: experts.collect(),
             step: self.step_heats.tokens(),

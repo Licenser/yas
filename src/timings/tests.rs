@@ -20,10 +20,11 @@ fn a_speed_is_as_old_as_its_last_time() {
 }
 
 proptest! {
-    /// A minority of slow times among the latest leaves what is typical within the usual ones.
+    /// Slow times that are at most half of the latest leave what is typical within the usual ones.
     #[test]
-    fn a_minority_of_slow_times_does_not_show(
-        times in (vec(1.0..2.0_f64, 4), vec(5.0..100.0_f64, 3))
+    fn slow_times_up_to_half_do_not_show(
+        times in (2_usize..4, 0_usize..2)
+            .prop_flat_map(|(slow, more)| (vec(1.0..2.0_f64, slow + more), vec(5.0..100.0_f64, slow)))
             .prop_flat_map(|(usual, slow)| Just([usual, slow].concat()).prop_shuffle()),
     ) {
         let mut timings = Timings::<3, 7>::default();
@@ -61,7 +62,7 @@ fn only_the_latest_times_count_and_only_once_there_are_enough() {
         timings.push(time);
         timings.typical()
     });
-    let want = [0.0, 0.0, 9.0, 9.0, 1.0, 1.0, 1.0, 4.0].map(|t| (t > 0.0).then_some(t));
+    let want = [0.0, 0.0, 9.0, 1.0, 1.0, 1.0, 1.0, 4.0].map(|t| (t > 0.0).then_some(t));
     assert_eq!(typical, want);
 }
 

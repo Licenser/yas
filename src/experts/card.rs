@@ -233,6 +233,11 @@ impl<'a> Card<'a> {
         self.timings(tokens).prices.takes(bytes)
     }
 
+    /// Whether its runs of `bytes` of experts in passes of `tokens` tokens have a price of their own.
+    pub(super) fn prices(&self, tokens: usize, bytes: Bytes) -> bool {
+        self.timings(tokens).prices.has(bytes)
+    }
+
     /// Whether its runs of experts in steps have a price.
     pub(super) fn times_steps(&self) -> bool {
         self.steps.prices.any()

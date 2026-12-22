@@ -101,6 +101,18 @@ impl Prices {
         (self.sizes.get(&size)).is_none_or(|price| price.latest.stale(since))
     }
 
+    /// Whether work of about `bytes` has a price of its own.
+    pub(super) fn has(&self, bytes: Bytes) -> bool {
+        let size = bytes.0.max(1).ilog2();
+        (self.sizes.get(&size)).is_some_and(|price| price.typical.is_some())
+    }
+
+    /// Whether work of `bytes` is to be timed while that of `timing` bytes is: only the first of a size
+    /// without a price takes the turn of one that has a price.
+    fn times_next(&self, timing: Option<Bytes>, bytes: Bytes) -> bool {
+        timing.is_none_or(|timing| self.has(timing) && !self.has(bytes))
+    }
+
     /// Whether work of any size was timed at `since` or later.
     pub(super) fn timed_since(&self, since: Instant) -> bool {
         (self.sizes.values()).any(|price| price.latest.last() >= Some(since))
@@ -231,7 +243,7 @@ impl Runs {
     }
 
     /// Runs `queue`, which queues work on `lane` of `gpu` that goes over `bytes` of experts, and times
-    /// it unless other such work still is or a capture takes it.
+    /// it unless other such work keeps its turn or a capture takes it.
     pub(super) fn time<R>(
         &self,
         gpu: &Gpu,
@@ -239,7 +251,7 @@ impl Runs {
         bytes: Bytes,
         queue: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
-        if self.busy() || gpu.is_capturing() {
+        if !self.times_next(bytes) || gpu.is_capturing() {
             return queue();
         }
         let (queued, timed) = gpu.time(lane, queue)?;
@@ -255,7 +267,7 @@ impl Runs {
         bytes: Bytes,
         queue: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
-        if after == After::WorkWhenTimed && !self.busy() {
+        if after == After::WorkWhenTimed && self.times_next(bytes) {
             gpu.copies_wait_for_work()?;
         }
         self.time(gpu, Lane::Copies, bytes, queue)
@@ -277,8 +289,10 @@ impl Runs {
         self.timing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn busy(&self) -> bool {
-        self.timing().is_some()
+    /// Whether work of `bytes` queued now is to be timed.
+    fn times_next(&self, bytes: Bytes) -> bool {
+        let timing = self.timing().as_ref().map(|run| run.bytes);
+        self.prices.times_next(timing, bytes)
     }
 }
 

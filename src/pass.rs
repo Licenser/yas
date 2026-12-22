@@ -128,7 +128,8 @@ pub fn run<'a, L: Layers<'a>>(
             None => layers.start(layer, None, held)?,
         };
         // A layer whose experts still move is queued once they are there.
-        let ahead = layer + 1 < layers.count() && held.captures(layers.moe(layer + 1));
+        let ahead = layer + 1 < layers.count()
+            && held.captures(layers.moe(layer + 1), layers.reach(layer + 1).experts);
         if let Some(graph) = graphs.next().filter(|_| ahead) {
             // Its copies go on other queues, which a capture does not take in.
             held.keep_up()?;

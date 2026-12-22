@@ -181,6 +181,27 @@ fn the_host_works_at_the_price_of_the_nearest_size() {
     assert!(near(costs.host(Bytes(1 << 28)), 0.025 / 1e-10));
 }
 
+proptest! {
+    /// Runs of every size get a price however often one that has a price is queued before them, and a run
+    /// under way gives its turn to another only for that.
+    #[test]
+    fn every_size_run_gets_a_price(sizes in vec(10_u32..30, 1..5)) {
+        let mut prices = Prices::default();
+        let passes = 3 * sizes.len();
+        for _ in 0..passes {
+            let mut timing = None;
+            for bytes in sizes.iter().map(|size| Bytes(1 << size)) {
+                if prices.times_next(timing, bytes) {
+                    prop_assert!(timing.is_none_or(|timed| prices.has(timed)));
+                    timing = Some(bytes);
+                }
+            }
+            prices.push(timing.expect("a run timed"), Duration::from_micros(1));
+        }
+        prop_assert!(sizes.iter().all(|size| prices.has(Bytes(1 << size))));
+    }
+}
+
 /// A size has a price of its own from three times on, so one slow time neither sets it nor keeps
 /// the split from the work that would time it again.
 #[test]

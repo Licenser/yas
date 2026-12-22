@@ -10,8 +10,8 @@ use std::time::Instant;
 /// The share of the time that may be lost to one kind of measuring.
 pub const SPENT: f64 = 0.01;
 
-/// The latest times of work alike, in seconds, at most `HELD`: slow ones come in runs, which are a
-/// minority of as many. They have a median from `ENOUGH` on.
+/// The latest times of work alike, in seconds, at most `HELD`: slow ones come in runs, which are at most half
+/// of as many. They have a median from `ENOUGH` on, the quicker of the middle two of an even number.
 #[derive(Clone, Debug, Default)]
 pub struct Timings<const ENOUGH: usize, const HELD: usize>(VecDeque<f64>);
 
@@ -32,7 +32,7 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
         }
         let mut sorted: Vec<f64> = self.0.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
-        sorted.get(sorted.len() / 2).copied()
+        sorted.get(sorted.len().checked_sub(1)? / 2).copied()
     }
 
     /// How many there are.

@@ -36,7 +36,8 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
             Sampler::new(Settings::default(), &[first]),
         );
         let (mut token, mut steps, mut fed) = (first, 0, 0);
-        for tokens in 1..=most {
+        // The largest first, as the first steps after a load are slower and one of a token is the most common.
+        for tokens in (1..=most).rev() {
             for _ in 0..MOST {
                 if fed + tokens > context {
                     break;

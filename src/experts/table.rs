@@ -83,6 +83,11 @@ impl Table {
         self.downs.let_go(id.0);
     }
 
+    /// The bytes the GPU goes over for `used` picks of each of `tokens` tokens.
+    pub(super) fn over(&self, tokens: usize, used: usize) -> Bytes {
+        Bytes(tokens * used * self.each.0)
+    }
+
     /// Whether it has the copies in use of every expert.
     pub(super) fn is_whole(&self) -> bool {
         self.downs.is_whole()
@@ -235,7 +240,7 @@ impl<'a> Moe<'a> {
         };
         let rows = (&*rounded, int8_row_bytes(dim));
         let table = card.table(self.row).expect("a layer with a table");
-        let bytes = Bytes(tokens * used * table.each.0);
+        let bytes = table.over(tokens, used);
         let products = || table.products(&card.kernels, rows, picks, weights);
         Ok(Picking {
             products: (card.timings(tokens)).time(gpu, Lane::Work, bytes, products)?,

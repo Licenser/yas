@@ -15,7 +15,7 @@ mod tests;
 pub mod unused;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
-use crate::experts::besides::{Besides, Part, Turn};
+use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
     Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
@@ -972,7 +972,7 @@ impl<'a> Places<'a> {
                 ..HostLanes::default()
             },
             begins: state.besides.begins(),
-            layers: state.besides.layers(),
+            layers: state.layer_times(),
             heads: state.besides.heads(),
             experts: experts.collect(),
         }
@@ -980,6 +980,11 @@ impl<'a> Places<'a> {
 }
 
 impl<'a> State<'a> {
+    /// What each layer takes besides its experts, which take what each card's runs did of late.
+    fn layer_times(&self) -> Vec<LayerTime> {
+        (self.besides).layers(|c, tokens, bytes| self.cards[c].takes(tokens.0 as usize, bytes))
+    }
+
     /// How many layers have waited for the disk.
     fn waited(&self) -> usize {
         self.disk.as_ref().map_or(0, |disk| disk.waited)
@@ -2187,13 +2192,15 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Whether the work of the layer of `moe` may be captured ahead: its experts stay where they are until the
-    /// pass has run it, and where any may move, the pass's card has a time for its runs, which a capture does
-    /// not take.
+    /// Whether the work of the layer of `moe` for `tokens` tokens may be captured ahead: its experts stay where
+    /// they are until the pass has run it, and where any may move, the pass's card has a price for a run of
+    /// that size, which a capture does not time.
     #[must_use]
-    pub fn captures(&self, moe: &Moe) -> bool {
+    pub fn captures(&self, moe: &Moe, tokens: usize) -> bool {
         let (planned, card) = (self.state.planned.as_ref(), &self.state.cards[self.here]);
-        let timed = card.times_steps() || card.copies(moe.row).count() == 0;
+        let table = card.table(moe.row);
+        let timed =
+            table.is_none_or(|table| card.prices(tokens, table.over(tokens, moe.router.used())));
         (self.settled || timed) && planned.is_none_or(|planned| planned.still(moe.row))
     }
 
@@ -2447,9 +2454,8 @@ impl<'a> Held<'_, 'a> {
         Ok(out)
     }
 
-    /// Notes what the experts of the layer of row `row` took, where that is to be timed: the longest of
-    /// the host's run `host` and the cards' of the `picked` ones each holds, the pass's of `here` bytes
-    /// where told.
+    /// Notes what ran the experts of the layer of row `row`, where that is to be timed: the host as `host`
+    /// says, and each card the `picked` ones it holds, the pass's `here` bytes where told.
     fn ran(
         &mut self,
         row: usize,
@@ -2479,13 +2485,12 @@ impl<'a> Held<'_, 'a> {
                 |bytes| bytes.0,
             )
         };
-        let cards = state.cards.iter().enumerate();
-        let mut took = cards
-            .map(|(c, card)| (over(c), card))
-            .filter(|(bytes, _)| *bytes > 0)
-            .map(|(bytes, card)| card.takes(self.tokens, Bytes(bytes)));
-        let host = host.map_or(Duration::ZERO, |(_, took)| took);
-        turn.ran(row, took.try_fold(host, |most, took| Some(most.max(took?))));
+        let cards = (0..state.cards.len()).map(|c| (c, Bytes(over(c))));
+        let ran = Ran {
+            host: host.map_or(Duration::ZERO, |(_, took)| took),
+            cards: cards.filter(|(_, bytes)| bytes.0 > 0).collect(),
+        };
+        turn.ran(row, ran);
     }
 
     /// Goes on to the layer of `moe`, or past the last: a part that this pass times ends there, and the
