@@ -5,17 +5,16 @@ use crate::gguf::Gguf;
 use crate::shared::Shared;
 use std::path::Path;
 
-/// `gguf` and `drafter` with their weights in the memory shared at `path`, if one is given.
-pub(super) fn lie_in(
+/// Lays the weights of `files` in the memory shared at `path`, if one is given.
+pub(super) fn lie_in<'f>(
     path: Option<&Path>,
-    mut gguf: Gguf,
-    mut drafter: Option<Gguf>,
-) -> Result<(Gguf, Option<Gguf>), LoadError> {
+    files: impl Iterator<Item = &'f mut Gguf>,
+) -> Result<(), LoadError> {
     if let Some(path) = path {
         let memory = Shared::open(path)?;
-        for file in [&mut gguf].into_iter().chain(&mut drafter) {
+        for file in files {
             file.lie_in(&memory)?;
         }
     }
-    Ok((gguf, drafter))
+    Ok(())
 }

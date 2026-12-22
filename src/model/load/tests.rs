@@ -1,5 +1,6 @@
 use super::{
-    Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, room_for_weights,
+    Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, all_fit,
+    room_for_weights,
 };
 use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
@@ -126,10 +127,10 @@ fn a_load_tells_the_drafters_bytes_too() {
             drafts,
             ..nothing()
         };
-        let (opened, _) = Opened::open(&file("tiny.gguf"), asked, &progress).unwrap();
-        let cards = opened.cards().unwrap();
+        let (mut opened, _) = Opened::open(&file("tiny.gguf"), asked, &progress).unwrap();
+        let (cards, drafted) = (opened.cards().unwrap(), opened.drafter.is_some());
         let loaded = opened.load(&cards).unwrap();
-        assert_eq!(loaded.drafter.is_some(), opened.drafter.is_some());
+        assert_eq!(loaded.drafter.is_some(), drafted);
         let told = progress.snapshot();
         assert_eq!(told.memory.done, told.memory.total);
         assert_eq!(told.gpus.done, told.gpus.total);
@@ -216,11 +217,28 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
     }
 }
 
-/// The experts of the network that drafts are 2-bit unless its full precision is asked for, whether it is a
-/// file beside the model, a layer from another file or the model's own; the model's experts stay, and
+/// The weights fit up to the last byte that the pass on the first card and the spare memory of the others
+/// leave, and a card with less than that takes nothing from what the others hold.
+#[test]
+fn weights_fit_beside_what_the_cards_keep() {
+    let gib = Bytes::gib;
+    let room = gib(6);
+    for (free, holds) in [
+        (vec![gib(48)], gib(42)),
+        (vec![gib(48), gib(24)], gib(64)),
+        (vec![gib(4), gib(24)], gib(22)),
+        (vec![gib(4)], Bytes(0)),
+    ] {
+        assert!(all_fit(holds, room, &free), "{free:?}");
+        assert!(!all_fit(Bytes(holds.0 + 1), room, &free), "{free:?}");
+    }
+}
+
+/// The experts of the network that drafts are 2-bit where the cards are short of memory, unless its full
+/// precision is asked for, whether it is a file beside the model, a layer from another file or the model's own; the model's experts stay, and
 /// those whose rows are no whole blocks of 64.
 #[test]
-fn drafting_experts_are_rounded_unless_asked_otherwise() {
+fn drafting_experts_are_rounded_where_memory_is_short() {
     let whole = tiny(LEVELS, VOCAB);
     let files = split(&whole);
     let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
@@ -232,7 +250,12 @@ fn drafting_experts_are_rounded_unless_asked_otherwise() {
         (file("tiny.gguf"), DraftSource::File(beside)),
     ];
     for (path, from) in cases {
-        for full_precision in [false, true] {
+        let (short, plenty) = (Bytes(0), Bytes::gib(1 << 10));
+        for (full_precision, free, rounds) in [
+            (false, short, true),
+            (false, plenty, false),
+            (true, short, false),
+        ] {
             let drafts = Drafts {
                 from: from.clone(),
                 full_precision,
@@ -242,7 +265,8 @@ fn drafting_experts_are_rounded_unless_asked_otherwise() {
                 drafts: Some(drafts),
                 ..nothing()
             };
-            let (opened, _) = Opened::open(&path, asked, &Arc::default()).unwrap();
+            let (mut opened, _) = Opened::open(&path, asked, &Arc::default()).unwrap();
+            opened.round_where_short(&[free]).unwrap();
             let coarse = |gguf: &Gguf| {
                 let coarse = (gguf.tensors()).filter(|(_, tensor)| tensor.kind == GgmlType::Q2_0);
                 coarse.map(|(name, _)| name.to_owned()).collect::<Vec<_>>()
@@ -268,11 +292,7 @@ fn drafting_experts_are_rounded_unless_asked_otherwise() {
                 _ => unreachable!("a drafter's file stands beside the model"),
             };
             assert!(all > 0);
-            assert_eq!(
-                rounded.len(),
-                if full_precision { 0 } else { all },
-                "{from:?}"
-            );
+            assert_eq!(rounded.len(), if rounds { all } else { 0 }, "{from:?}");
         }
     }
 }

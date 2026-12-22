@@ -13,6 +13,7 @@ use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
 use crate::engine::{Holding, Learned, LearnedError};
 use crate::experts::PlaceId;
+use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
 use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError, Saved};
@@ -98,6 +99,26 @@ const PARTS: usize = 20;
 fn room_for_weights(kept: Option<Bytes>, free: Bytes) -> Bytes {
     let kept = kept.unwrap_or(Bytes(free.0 / PARTS));
     Bytes(free.0.saturating_sub(kept.0))
+}
+
+/// The bytes of the weights in `gguf` that run on the cards where they fit: all but the tables that
+/// tokens look rows up in.
+fn on_cards(gguf: &Gguf) -> Bytes {
+    let run = gguf
+        .tensors()
+        .filter(|(name, _)| !name.ends_with("embd.weight"));
+    Bytes(run.map(|(_, tensor)| tensor.bytes.len()).sum())
+}
+
+/// Whether `weights` fit in the `free` memory of the cards, beside the `room` of the longest pass on the
+/// first and what experts leave free on the others.
+fn all_fit(weights: Bytes, room: Bytes, free: &[Bytes]) -> bool {
+    let beside = iter::once(room).chain(iter::repeat(SPARE));
+    let left = free
+        .iter()
+        .zip(beside)
+        .map(|(free, beside)| free.0.saturating_sub(beside.0));
+    weights.0 <= left.sum()
 }
 
 /// The architectures yas runs, each by the name files give it.
@@ -250,6 +271,14 @@ impl Architecture {
         })
     }
 
+    /// What the longest pass of the model and its conversation take of the card that runs the blocks.
+    fn room(&self) -> Bytes {
+        match self {
+            Self::DeepSeek(config) => deepseek41::model::room(config, PASS),
+            Self::Qwen4(config) => qwen4::model::room(config),
+        }
+    }
+
     /// The most tokens a conversation of the model holds, however much memory there is.
     fn context(&self) -> TokenCount {
         TokenCount::of(match self {
@@ -373,7 +402,7 @@ impl Opened {
         if let Some(precision) = asked.cache_precision {
             architecture = architecture.keeping(precision);
         }
-        let mut drafter = match (&asked.drafts, drafter) {
+        let drafter = match (&asked.drafts, drafter) {
             (
                 Some(Drafts {
                     from: DraftSource::File(path),
@@ -383,11 +412,6 @@ impl Opened {
             ) => architecture.join(&mut gguf, path, drafter)?,
             _ => None,
         };
-        if let Some(drafts) = &asked.drafts
-            && !drafts.full_precision
-        {
-            architecture.round_drafter(&mut gguf, drafter.as_mut())?;
-        }
         let (learned, profile) = profiles(&asked, &architecture.routed(drafter.as_ref())?)?;
         if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);
@@ -396,8 +420,6 @@ impl Opened {
             }
             asked.cards.push(roomiest);
         }
-        #[cfg(feature = "share-weights")]
-        let (gguf, drafter) = shared::lie_in(asked.shared_weights.as_deref(), gguf, drafter)?;
         let opened = Self {
             gguf,
             loras,
@@ -436,13 +458,37 @@ impl Opened {
         Ok(Cards(cards))
     }
 
+    /// Rounds the experts of the network that drafts where the weights do not all fit in the `free`
+    /// memory of the cards, the first running the blocks, unless their full precision is asked for.
+    fn round_where_short(&mut self, free: &[Bytes]) -> Result<(), LoadError> {
+        let rounds = (self.asked.drafts.as_ref()).is_some_and(|drafts| !drafts.full_precision);
+        let files = iter::once(&self.gguf).chain(&self.drafter);
+        let weights = Bytes(files.map(|file| on_cards(file).0).sum());
+        if rounds && !all_fit(weights, self.architecture.room(), free) {
+            (self.architecture).round_drafter(&mut self.gguf, self.drafter.as_mut())?;
+        }
+        Ok(())
+    }
+
     /// Loads the model onto `cards`.
     ///
     /// # Errors
     ///
     /// [`LoadError::Weights`] when its weights are not what its settings say, or cannot be read or
     /// placed.
-    pub fn load<'a>(&'a self, Cards(cards): &'a Cards) -> Result<Loaded<'a>, LoadError> {
+    pub fn load<'a>(&'a mut self, Cards(cards): &'a Cards) -> Result<Loaded<'a>, LoadError> {
+        let free = cards.iter().map(Gpu::free).collect::<Result<Vec<_>, _>>()?;
+        self.round_where_short(&free)?;
+        #[cfg(feature = "share-weights")]
+        shared::lie_in(
+            self.asked.shared_weights.as_deref(),
+            iter::once(&mut self.gguf).chain(&mut self.drafter),
+        )?;
+        self.place(cards)
+    }
+
+    /// Loads the model, its files as they are to be read, onto `cards`.
+    fn place<'a>(&'a self, cards: &'a [Gpu]) -> Result<Loaded<'a>, LoadError> {
         let named = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
         let card = (cards.iter()).find(|card| Some(card.ordinal()) == named);
         let card = card.unwrap_or(&cards[0]);

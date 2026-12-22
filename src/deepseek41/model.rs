@@ -317,6 +317,11 @@ fn lengths(
     Lengths::new(most, LEAST_KEPT, pass, |held| key_bytes(config, held))
 }
 
+/// The GPU memory that a pass of `most` tokens of the model `config` describes and its sequence take.
+pub(crate) fn room(config: &Config, most: TokenCount) -> Bytes {
+    lengths(config, most.0 as usize).room()
+}
+
 /// The most tokens a pass through the model's blocks takes, as the server runs it.
 pub const PASS: TokenCount = TokenCount(8192);
 

@@ -122,7 +122,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     threads::start()?;
     let progress = Arc::new(LoadProgress::default());
     let asked = cli.options.asked();
-    let (opened, _) = Opened::open(&cli.model, asked, &progress)?;
+    let (mut opened, _) = Opened::open(&cli.model, asked, &progress)?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let template = cli.options.chat_template();

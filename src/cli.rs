@@ -91,9 +91,9 @@ pub struct ModelOptions {
     drafter: Option<PathBuf>,
 
     /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file
-    /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where they are larger: that leaves
-    /// room for the model's experts, but the drafts may be kept less often. The model picks every
-    /// token itself either way.
+    /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where the GPUs do not hold all
+    /// experts: that leaves room for the model's, but the drafts may be kept less often. The model
+    /// picks every token itself either way.
     #[arg(long, env = "YAS_FULL_DRAFTER_PRECISION", requires = "drafting")]
     full_drafter_precision: bool,
 

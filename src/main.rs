@@ -236,7 +236,7 @@ impl Loading {
     /// Opens the GPUs and loads the model on this thread, so their contexts are current here;
     /// tells `loaded` how that went, then answers the jobs of `queue` while it holds `alive`.
     fn run(
-        self,
+        mut self,
         queue: Queue<Job>,
         loaded: &SyncSender<Result<TokenCount, StartError>>,
         alive: oneshot::Sender<()>,

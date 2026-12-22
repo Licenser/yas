@@ -49,7 +49,8 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drafts {
     pub from: DraftSource,
-    /// Whether the experts of the network that drafts keep the precision of its file.
+    /// Whether the experts of the network that drafts keep the precision of its file on cards that
+    /// do not hold all weights too.
     pub full_precision: bool,
     /// The card of the network that drafts.
     pub card: Option<Ordinal>,

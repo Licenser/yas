@@ -336,6 +336,12 @@ pub type Saved = sequence::Saved<Notes>;
 
 const TABLE: &str = "per_layer_token_embd.weight";
 
+/// The GPU memory that the longest pass of the model `config` describes and its sequence take, with
+/// drafts.
+pub(crate) fn room(config: &Config) -> Bytes {
+    memory::lengths(config, true, *memory::passes(config).end()).room()
+}
+
 impl<'a> Model<'a> {
     /// The model in `gguf` alone on `gpus`, its experts placed by `profile`, as
     /// [`Model::load_among`].
