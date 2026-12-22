@@ -1050,8 +1050,12 @@ impl<'a> Model<'a> {
         let int8 = self.output.takes_int8(self.gpu, rows);
         let Read { x, .. } = self.read(&last, &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
+        // The logits go over while the host readies the experts for the next pass.
+        let logits = self.gpu.queue_download(&*logits)?;
         held.end()?;
-        let logits = self.gpu.download_rows(&logits, last.len() / width)?;
+        let logits = logits.values()?;
+        let each = logits.len() / (last.len() / width);
+        let logits = logits.chunks_exact(each).map(<[f32]>::to_vec).collect();
         // The pass that reads a step's drafts checks the reads that made them too.
         self.kernels.check_reads()?;
         probes::head_done();
