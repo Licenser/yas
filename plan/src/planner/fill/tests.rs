@@ -1,11 +1,11 @@
 use super::*;
 
 /// Places of sizes 1 and 2 that hold experts of these heats, the coldest last, each numbered by its heat.
-fn places(free: [u32; 2], twice: [&[u64]; 2], alone: [&[u64]; 2]) -> Places<u64> {
+fn places(free: [u32; 2], twice: [&[u64]; 2], alone: [&[u64]; 2]) -> Places {
     let held = |sizes: [&[u64]; 2]| {
         let held = |&heat: &u64| Held {
             heat: Some(heat),
-            expert: heat,
+            expert: heat as u32,
         };
         let held = sizes.map(|heats| heats.iter().map(held).collect());
         held.to_vec()
@@ -31,7 +31,7 @@ fn given(moves: &[Move]) -> Vec<(usize, Place)> {
 fn free_places_go_first_then_swaps_then_those_that_wait() {
     let places = places([1, 0], [&[4], &[]], [&[], &[6, 3]]);
     let waiting = waiting(&[(1, 9), (1, 8), (1, 7), (1, 5)]);
-    let moves = fill(&places, &waiting, 8, |_, _| true, |_, _| true);
+    let moves = moves(&places, &waiting, 8, |_, _| true, |_, _| true);
     let expected = [
         (0, Place::Free { size: 0 }),
         (1, Place::Swap { size: 0, at: 0 }),
@@ -44,7 +44,7 @@ fn free_places_go_first_then_swaps_then_those_that_wait() {
 fn only_colder_experts_in_places_large_enough_make_way() {
     let places = places([0, 0], [&[1], &[5]], [&[], &[]]);
     let waiting = waiting(&[(2, 5), (2, 6)]);
-    let moves = fill(&places, &waiting, 8, |_, _| true, |_, _| true);
+    let moves = moves(&places, &waiting, 8, |_, _| true, |_, _| true);
     assert_eq!(given(&moves), [(1, Place::Swap { size: 1, at: 0 })]);
 }
 
@@ -52,8 +52,8 @@ fn only_colder_experts_in_places_large_enough_make_way() {
 fn what_does_not_pay_leaves_the_place_to_the_next() {
     let places = places([0, 0], [&[1], &[]], [&[], &[]]);
     let waiting = waiting(&[(1, 9), (1, 8)]);
-    let pays = |one: usize, over: Option<u64>| one != 0 || over.is_none();
-    let moves = fill(&places, &waiting, 8, pays, |_, _| true);
+    let pays = |one: usize, over: Option<u32>| one != 0 || over.is_none();
+    let moves = moves(&places, &waiting, 8, pays, |_, _| true);
     assert_eq!(given(&moves), [(1, Place::Swap { size: 0, at: 0 })]);
 }
 
@@ -61,7 +61,7 @@ fn what_does_not_pay_leaves_the_place_to_the_next() {
 fn moves_end_where_the_time_does() {
     let places = places([3, 0], [&[], &[]], [&[], &[]]);
     let waiting = waiting(&[(1, 9), (1, 8), (1, 7)]);
-    let moves = fill(
+    let moves = moves(
         &places,
         &waiting,
         8,
@@ -75,7 +75,7 @@ fn moves_end_where_the_time_does() {
 fn one_without_a_use_for_a_place_hides_no_other() {
     let places = places([0, 0], [&[1], &[8]], [&[], &[]]);
     let waiting = waiting(&[(2, 7), (1, 5)]);
-    let moves = fill(&places, &waiting, 1, |_, _| true, |_, _| true);
+    let moves = moves(&places, &waiting, 1, |_, _| true, |_, _| true);
     assert_eq!(given(&moves), [(1, Place::Swap { size: 0, at: 0 })]);
 }
 
@@ -83,7 +83,7 @@ fn one_without_a_use_for_a_place_hides_no_other() {
 fn those_that_wait_hide_none_that_goes_at_once() {
     let places = places([0, 0], [&[1], &[]], [&[], &[6]]);
     let waiting = waiting(&[(1, 5), (2, 9), (2, 7)]);
-    let moves = fill(&places, &waiting, 1, |_, _| true, |_, _| true);
+    let moves = moves(&places, &waiting, 1, |_, _| true, |_, _| true);
     let expected = [
         (1, Place::Wait { size: 1, at: 0 }),
         (0, Place::Swap { size: 0, at: 0 }),

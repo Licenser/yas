@@ -720,31 +720,34 @@ impl<'a, 'p> Draft<'a, 'p> {
         let most = of.most(up);
         // One that goes at once may find its place taken and wait too, so twice as many may make way.
         let places = self.places(c, &self.free(pool), 2 * most);
-        let pays = |one: usize, over| self.pays(c, wanted[one], over);
+        let experts = of.model.experts;
+        let expert = |number: u32| ExpertId::new(number / experts.0, number % experts.0);
+        let pays = |one: usize, over: Option<u32>| self.pays(c, wanted[one], over.map(expert));
         let busy = self.busy[usize::from(of.machine.queue(up).0)];
-        let time = |moves: &[Move], one: usize| {
+        let time = |moves: &Vec<Move>, one: usize| {
             let takes = |one: usize| of.takes(up, of.model.bytes(wanted[one]));
             let copied = moves.iter().filter(|one| one.goes());
             let busy = copied.fold(busy, |busy, one| busy + takes(one.waiting));
             busy.0 == 0.0 || busy + takes(one) <= of.cycle
         };
-        let moves = fill::fill(&places, &waiting, most, pays, time);
+        let moves = fill::moves(&places, &waiting, most, pays, time);
         // One that a later card holds comes here from its place in memory.
         let later = moves.iter().map(|one| wanted[one.waiting]);
         let later: Vec<_> = later.filter(|&one| self.card(one).is_some()).collect();
         self.keep.extend(later);
         for Move { waiting, place } in moves {
-            let expert = wanted[waiting];
+            let came = wanted[waiting];
             match place {
-                Place::Free { size } => self.up(up, expert, Bytes(places.bytes[size])),
+                Place::Free { size } => self.up(up, came, Bytes(places.bytes[size])),
                 Place::Swap { size, at } => {
-                    self.leave(pool, places.twice[size][at].expert, Leaves::AtOnce);
-                    self.up(up, expert, Bytes(places.bytes[size]));
+                    let over = expert(places.twice[size][at].expert);
+                    self.leave(pool, over, Leaves::AtOnce);
+                    self.up(up, came, Bytes(places.bytes[size]));
                 }
                 Place::Wait { size, at } => blocked.push(Blocked {
                     card: c,
-                    expert,
-                    over: places.alone[size][at].expert,
+                    expert: came,
+                    over: expert(places.alone[size][at].expert),
                 }),
             }
         }
@@ -752,7 +755,7 @@ impl<'a, 'p> Draft<'a, 'p> {
 
     /// The places of card `c`, of which `free` hold no expert, and of each size and kind the `most` coldest
     /// experts there.
-    fn places(&self, c: usize, free: &Free, most: usize) -> Places<ExpertId> {
+    fn places(&self, c: usize, free: &Free, most: usize) -> Places {
         let sizes = free.sizes();
         let mut places = Places {
             bytes: sizes.iter().map(|alike| alike.bytes.0).collect(),
@@ -771,6 +774,7 @@ impl<'a, 'p> Draft<'a, 'p> {
                 } else {
                     &mut places.alone[size]
                 };
+                let expert = expert.flat(self.of.model.experts) as u32;
                 held.push(Held { heat, expert });
             }
         }
