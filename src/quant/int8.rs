@@ -887,6 +887,103 @@ unsafe fn q8_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { small_blocks::<S, 34>(row, tokens, out, scale, levels) }
 }
 
+/// The scale of sub-block `ib` of a block that starts `d: f16, scales: [u8; 4]`, a scale in steps of `d`
+/// times `step` to each 64 values.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn quarter_scale<S: Simd>(block: &[u8], ib: usize, step: f32) -> f32 {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let d = unsafe { S::half(u16_at(block, 0)) };
+    d * (f32::from(block[2 + ib / 2]) * step)
+}
+
+/// Products of `S8_K` rows: per 256 values, an f16 scale, 8 bits of it to each 64, and 8-bit signed levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn s8_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale =
+        |[block]: &[[u8; 262]; 1], ib: usize| unsafe { quarter_scale::<S>(block, ib, 1.0 / 255.0) };
+    let levels = |[block]: &[[u8; 262]; 1], ib: usize| {
+        let (words, _) = block[6 + SUB * ib..].as_chunks::<8>();
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, 262, 1>(row, tokens, out, scale, levels) }
+}
+
+/// The nibbles of `x`, a byte each.
+const fn nibbles(x: u32) -> u64 {
+    let x = x as u64;
+    let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+    let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+    (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F
+}
+
+/// The pairs of bits of `x`, a byte each.
+const fn bit_pairs(x: u16) -> u64 {
+    let x = nibbles_apart(x);
+    (x | x << 6) & 0x0303_0303_0303_0303
+}
+
+/// The nibbles of `x`, 16 bits each.
+const fn nibbles_apart(x: u16) -> u64 {
+    let x = x as u64;
+    let x = (x | x << 24) & 0x0000_00FF_0000_00FF;
+    (x | x << 12) & 0x000F_000F_000F_000F
+}
+
+/// Twice each byte of `levels`, at most 63, less `less`, at most 127.
+const fn doubled_less(levels: u64, less: u8) -> u64 {
+    // The top bit set in each byte keeps its subtraction within it.
+    const TOPS: u64 = 0x8080_8080_8080_8080;
+    ((levels << 1 | TOPS) - u64::from_ne_bytes([less; 8])) ^ TOPS
+}
+
+/// Products of `S6_K` rows: those of [`s8_k`] with 6-bit levels 31.5 above their weights', their low nibbles
+/// in `ql` and two bits in `qh`, taken twice under half the scale.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn s6_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale =
+        |[block]: &[[u8; 198]; 1], ib: usize| unsafe { quarter_scale::<S>(block, ib, 0.5 / 255.0) };
+    let levels = |[block]: &[[u8; 198]; 1], ib: usize| {
+        let (low, _) = block[6 + 16 * ib..].as_chunks::<4>();
+        let eight = |w: usize| {
+            let low = nibbles(u32::from_le_bytes(low[w]));
+            let high = bit_pairs(u16_at(block, 134 + 8 * ib + 2 * w));
+            doubled_less(low | high << 4, 63)
+        };
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::words(std::array::from_fn(eight)) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, 198, 1>(row, tokens, out, scale, levels) }
+}
+
 /// [`IQ3XXS_GRID`](super::grids::IQ3XXS_GRID) doubled, so that `IQ3_XXS` weights count eighths
 /// of the block scale as `IQ2_XXS` weights do.
 static IQ3XXS_DOUBLED: [u32; 256] = {
@@ -1394,7 +1491,7 @@ macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         products_in!(#[$features] $simd:
             IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0
-            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0);
+            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K);
     };
     (#[$features:meta] $simd:ident: $($kind:ident)*) => {
         pastey::paste! {

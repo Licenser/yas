@@ -61,6 +61,19 @@ typedef struct {
 } Block_q4_k;
 
 typedef struct {
+    ushort d;
+    uchar scales[4];
+    char qs[256];
+} Block_s8_k;
+
+typedef struct {
+    ushort d;
+    uchar scales[4];
+    uchar ql[128];
+    uchar qh[64];
+} Block_s6_k;
+
+typedef struct {
     uchar ql[128];
     uchar qh[64];
     char scales[16];
@@ -467,6 +480,74 @@ inline void decode_q8_0(__global const Block_q8_0* blocks, int col, int* q, floa
     unpack_q8_0(w, col, q, d, m);
 }
 
+// The `n` words of bytes from `at`, 2-byte aligned, which may end their allocation: no word past them is read.
+inline void closing_words(__global const uchar* at, uint* out, int n) {
+    const uint misaligned = (uint)((size_t)at & 2);
+    __global const uint* words = (__global const uint*)(at - misaligned);
+    uint w = words[0];
+    for (int k = 0; k < n; ++k) {
+        const uint next = words[k + 1 < n ? k + 1 : n - 1 + misaligned / 2];
+        out[k] = (uint)(upsample(next, w) >> (misaligned * 8));
+        w = next;
+    }
+}
+
+// The scale of the 64 values `quarter` of a block that starts with the scale `d` and four parts of it, `scales`, in
+// steps of `step`.
+inline float quarter_scale(ushort d, __global const uchar* scales, int quarter, float step) {
+    return from_f16(d) * ((float)scales[quarter] * step);
+}
+
+// The four nibbles of 16 bits, a byte each.
+inline uint nibble_bytes(uint x) {
+    x = (x | x << 8) & 0x00FF00FFu;
+    return (x | x << 4) & 0x0F0F0F0Fu;
+}
+
+// The four pairs of bits of a byte, a byte each.
+inline uint pair_bytes(uint x) {
+    x = (x | x << 12) & 0x000F000Fu;
+    return (x | x << 6) & 0x03030303u;
+}
+
+// Twice each byte of `levels`, at most 63, less the byte of `less`, at most 127: the top bits keep each subtraction
+// within its byte.
+inline int doubled_less(uint levels, uint less) {
+    return (int)(((levels << 1 | 0x80808080u) - less) ^ 0x80808080u);
+}
+
+#define S8_K_VALUES 256
+#define S8_K_SCALE 32
+#define S8_K_MINIMUMS 0
+#define S8_K_ROWS 1
+#define S8_K_DOTS 0
+inline void decode_s8_k(__global const Block_s8_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_s8_k* block = blocks + col / 256;
+    const int quarter = (col % 256) / 64;
+    d[0] = d[1] = quarter_scale(block->d, block->scales, quarter, 1.0f / 255.0f);
+    closing_words((__global const uchar*)block->qs + 64 * quarter, (uint*)q, 16);
+}
+
+#define S6_K_VALUES 256
+#define S6_K_SCALE 32
+#define S6_K_MINIMUMS 0
+#define S6_K_ROWS 1
+#define S6_K_DOTS 0
+// S6_K's levels less 31.5, taken twice under half the scale to be whole.
+inline void decode_s6_k(__global const Block_s6_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_s6_k* block = blocks + col / 256;
+    const int quarter = (col % 256) / 64;
+    d[0] = d[1] = quarter_scale(block->d, block->scales, quarter, 0.5f / 255.0f);
+    uint lows[8], highs[4];
+    closing_words(block->ql + 32 * quarter, lows, 8);
+    closing_words(block->qh + 16 * quarter, highs, 4);
+    for (int k = 0; k < 16; ++k) {
+        const uint low = nibble_bytes(lows[k / 2] >> (16 * (k % 2)) & 0xFFFFu);
+        const uint high = pair_bytes(highs[k / 4] >> (8 * (k % 4)) & 0xFFu);
+        q[k] = doubled_less(low | high << 4, 0x3F3F3F3Fu);
+    }
+}
+
 // The widest token row the single-token int8 kernels stage in local memory.
 #define STAGED_COLS 8192
 
@@ -749,6 +830,8 @@ inline int reversed(int n, int count) {
 #define DOTS_Q5_0 dots_by_decode_q5_0
 #define DOTS_Q5_1 dots_by_decode_q5_1
 #define DOTS_Q2_0 dots_by_decode_q2_0
+#define DOTS_S8_K dots_by_decode_s8_k
+#define DOTS_S6_K dots_by_decode_s6_k
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q3_k, Q3_K)
@@ -761,3 +844,5 @@ LEVEL_PRODUCTS(q4_1, Q4_1)
 LEVEL_PRODUCTS(q5_0, Q5_0)
 LEVEL_PRODUCTS(q5_1, Q5_1)
 LEVEL_PRODUCTS(q2_0, Q2_0)
+LEVEL_PRODUCTS(s8_k, S8_K)
+LEVEL_PRODUCTS(s6_k, S6_K)

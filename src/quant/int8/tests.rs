@@ -1,5 +1,5 @@
 use super::{BLOCK, GROUP, Q8Token, native, product, quantized};
-use crate::quant::{Minimums, WeightType, dequantize};
+use crate::quant::{Minimums, Rounding, WeightType, dequantize, rotate};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -102,6 +102,10 @@ proptest! {
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut weights = vec![0.0; tokens[0].values.len()];
         dequantize(kind.format(), &row, &mut weights).unwrap();
+        let rotated = kind.rounding() == Rounding::Rotated;
+        if rotated {
+            rotate(&mut weights);
+        }
         for (t, (token, got)) in tokens.iter().zip(got).enumerate() {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();
@@ -111,6 +115,11 @@ proptest! {
                 let at = if kind == WeightType::Q2_K { 80 } else { 0 };
                 let unit = f64::from(f16::from_le_bytes([row[at], row[at + 1]]).to_f32()).abs();
                 magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * unit * 63.0 * 32.0;
+            }
+            if rotated {
+                // Each weight was rotated back and forth, so it is off by roundings of its run's largest.
+                let largest = weights.iter().fold(0.0_f32, |m, w| m.max(w.abs()));
+                magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * f64::from(largest) * 8.0;
             }
             let off = (f64::from(got) - exact).abs();
             prop_assert!(off <= 8.0 * f64::from(f32::EPSILON) * magnitude, "{kind} token {t}: {got} vs {exact}");

@@ -67,6 +67,23 @@ struct BlockQ6_K {
 };
 static_assert(sizeof(BlockQ6_K) == 210, "a Q6_K block is 210 bytes");
 
+// 256 values in 4 quarters of 64, rotated: each quarter's scale in 255ths of `d`, and the levels.
+struct BlockS8_K {
+    __half d;
+    uint8_t scales[4];
+    int8_t qs[256];
+};
+static_assert(sizeof(BlockS8_K) == 262, "an S8_K block is 262 bytes");
+
+// As S8_K's, each level's low 4 bits and its high 2.
+struct BlockS6_K {
+    __half d;
+    uint8_t scales[4];
+    uint8_t ql[128];
+    uint8_t qh[64];
+};
+static_assert(sizeof(BlockS6_K) == 198, "an S6_K block is 198 bytes");
+
 // Whether `Levels` gives a single token's dot products itself, from its grid's values.
 template <typename Levels, typename = void>
 struct HasDots : std::false_type {};
@@ -379,6 +396,90 @@ struct Q8_0Levels {
         Words w;
         load(blocks, col, w);
         unpack(w, col, q, d, m);
+    }
+};
+
+// As `aligned_words` for bytes that may end their allocation: no word past them is read.
+template <int N>
+__device__ __forceinline__ void closing_words(const uint8_t* at, uint32_t (&out)[N]) {
+    const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 2);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(at - misaligned);
+    uint32_t w[N + 1];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        w[k] = words[k];
+    }
+    w[N] = words[N - 1 + misaligned / 2];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        out[k] = __funnelshift_r(w[k], w[k + 1], misaligned * 8);
+    }
+}
+
+// The scale of the 64 values `quarter` of a block that starts with a scale and four parts of it, in steps of `step`.
+template <typename Block>
+__device__ __forceinline__ float quarter_scale(const Block& block, int quarter, float step) {
+    return __half2float(block.d) * (static_cast<float>(block.scales[quarter]) * step);
+}
+
+// The four nibbles of 16 bits, a byte each.
+__device__ __forceinline__ uint32_t nibble_bytes(uint32_t x) {
+    x = (x | x << 8) & 0x00FF00FFu;
+    return (x | x << 4) & 0x0F0F0F0Fu;
+}
+
+// The four pairs of bits of a byte, a byte each.
+__device__ __forceinline__ uint32_t pair_bytes(uint32_t x) {
+    x = (x | x << 12) & 0x000F000Fu;
+    return (x | x << 6) & 0x03030303u;
+}
+
+// Twice each byte of `levels`, at most 63, less the byte of `less`, at most 127: the top bits keep each subtraction
+// within its byte.
+__device__ __forceinline__ int doubled_less(uint32_t levels, uint32_t less) {
+    return static_cast<int>(((levels << 1 | 0x80808080u) - less) ^ 0x80808080u);
+}
+
+// S8_K's levels are its bytes, with a scale to each 64.
+struct S8KLevels {
+    using Block = BlockS8_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const int quarter = (col % 256) / 64;
+        d[0] = d[1] = quarter_scale(block, quarter, 1.0f / 255.0f);
+        uint32_t words[16];
+        closing_words(reinterpret_cast<const uint8_t*>(block.qs) + 64 * quarter, words);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            q[k] = static_cast<int>(words[k]);
+        }
+    }
+};
+
+// S6_K's levels less 31.5, taken twice under half the scale to be whole.
+struct S6KLevels {
+    using Block = BlockS6_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const int quarter = (col % 256) / 64;
+        d[0] = d[1] = quarter_scale(block, quarter, 0.5f / 255.0f);
+        uint32_t lows[8], highs[4];
+        aligned_words(block.ql + 32 * quarter, lows);
+        closing_words(block.qh + 16 * quarter, highs);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint32_t low = nibble_bytes(lows[k / 2] >> (16 * (k % 2)) & 0xFFFFu);
+            const uint32_t high = pair_bytes(highs[k / 4] >> (8 * (k % 4)) & 0xFFu);
+            q[k] = doubled_less(low | high << 4, 0x3F3F3F3Fu);
+        }
     }
 };
 

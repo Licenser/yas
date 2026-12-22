@@ -1531,7 +1531,9 @@ impl Gpu {
     fn matrix_kernel(&self, kind: WeightType) -> &Kernel {
         match &self.products[kind as usize] {
             Product::Floats(floats) => &floats.rows,
-            Product::Levels(levels) => &levels.int8.floats,
+            Product::Levels(levels) => {
+                (levels.int8.floats.as_ref()).expect("rows of a width the int8 kernels take")
+            }
         }
     }
 

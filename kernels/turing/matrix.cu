@@ -27,6 +27,8 @@ INT8_PRODUCTS(Turing, q4_1, Q4_1Levels)
 INT8_PRODUCTS(Turing, q5_0, Q5_0Levels)
 INT8_PRODUCTS(Turing, q5_1, Q5_1Levels)
 INT8_PRODUCTS(Turing, q2_0, Q2_0Levels)
+INT8_PRODUCTS(Turing, s8_k, S8KLevels)
+INT8_PRODUCTS(Turing, s6_k, S6KLevels)
 
 FLOATS_TO_HALF(f32, float)
 FLOATS_TO_HALF(f16, __half)

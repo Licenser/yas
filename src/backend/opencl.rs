@@ -5,7 +5,7 @@
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
     Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels,
-    reads,
+    reads, rotated,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -87,6 +87,8 @@ macro_rules! opencl_backend {
                     WeightType::Q2_0 => {
                         apart(levels!(matrix, Q2_0, Many::Tiles, Grouped::Tiles, Few::Apart))
                     }
+                    WeightType::S8_K => apart(rotated!(matrix, S8_K, Few::Apart)),
+                    WeightType::S6_K => apart(rotated!(matrix, S6_K, Few::Apart)),
                 }
             }
 

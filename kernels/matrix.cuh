@@ -2359,6 +2359,8 @@ FEW_PRODUCTS(q4_1, Q4_1Levels)
 FEW_PRODUCTS(q5_0, Q5_0Levels)
 FEW_PRODUCTS(q5_1, Q5_1Levels)
 FEW_PRODUCTS(q2_0, Q2_0Levels)
+FEW_PRODUCTS(s8_k, S8KLevels)
+FEW_PRODUCTS(s6_k, S6KLevels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -2381,6 +2383,8 @@ SINGLE_PRODUCTS(q4_1, Q4_1Levels)
 SINGLE_PRODUCTS(q5_0, Q5_0Levels)
 SINGLE_PRODUCTS(q5_1, Q5_1Levels)
 SINGLE_PRODUCTS(q2_0, Q2_0Levels)
+SINGLE_PRODUCTS(s8_k, S8KLevels)
+SINGLE_PRODUCTS(s6_k, S6KLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`

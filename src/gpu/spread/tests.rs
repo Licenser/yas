@@ -1,11 +1,12 @@
 use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
+use crate::gpu::tests::rounded_alike;
 use crate::gpu::{
     FEW_TOKENS, Form, Gpu, GpuMatrix, TokenPicks, each_architecture, gpu_of, spreading,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
+use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
-use crate::quant::{Rounding, WeightType};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -96,7 +97,7 @@ const FEW_BIT: [NumberFormat; 7] = [
 ];
 
 /// The other types with kernels that spread.
-const DENSE: [NumberFormat; 12] = [
+const DENSE: [NumberFormat; 14] = [
     NumberFormat::Q2_K,
     NumberFormat::Q3_K,
     NumberFormat::Q4_K,
@@ -107,12 +108,14 @@ const DENSE: [NumberFormat; 12] = [
     NumberFormat::Q4_0,
     NumberFormat::Q5_0,
     NumberFormat::Q2_0,
+    NumberFormat::S8_K,
+    NumberFormat::S6_K,
     NumberFormat::MXFP4,
     NumberFormat::IQ4_NL,
 ];
 
 /// The types with kernels that spread for the floats of the grouped ones.
-const GROUPED: [NumberFormat; 9] = [
+const GROUPED: [NumberFormat; 11] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ2_XS,
     NumberFormat::IQ1_M,
@@ -122,6 +125,8 @@ const GROUPED: [NumberFormat; 9] = [
     NumberFormat::IQ1_S,
     NumberFormat::MXFP4,
     NumberFormat::IQ4_NL,
+    NumberFormat::S8_K,
+    NumberFormat::S6_K,
 ];
 
 /// The types with kernels that spread for the floats of the f16 ones.
@@ -157,6 +162,7 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
+        let kinds = rounded_alike(kinds);
         let on = matrices(gpu, &kinds, (rows, cols), &mut rng);
         let on: Vec<&GpuMatrix> = on.iter().collect();
         prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Single, m, 2)));
@@ -165,7 +171,7 @@ proptest! {
         let spans: Vec<(usize, usize)> = (0..).step_by(each).zip(picks).collect();
         let listed: Vec<usize> = (0..each * on.len()).map(|_| rng.random_range(0..count)).collect();
         let x = tokens(count, cols, &mut rng);
-        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let rounded = gpu.rounded(on[0].rounding(), &gpu.upload(&x).unwrap(), cols).unwrap();
         let mut out = gpu.zeros(listed.len() * rows).unwrap();
         let to = &mut out.slice_mut(..);
         gpu.spread_products(Sums::Single, &on, (&spans, step), |i| listed[i], &rounded, to)
@@ -243,6 +249,7 @@ proptest! {
         let Some(architecture) = architecture else { return Ok(()) };
         let gpu = gpu_of(architecture);
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
+        let kinds = rounded_alike(kinds);
         let of = |picks: &[usize]| {
             grouped((gpu, Sums::Grouped), &kinds, (rows, cols), picks, FEW + 1, seed)
         };
@@ -291,7 +298,7 @@ fn grouped(
     let x = gpu.upload(&tokens(count, cols, &mut rng)).unwrap();
     let form = match sums {
         Sums::Halves => Form::Half,
-        Sums::Single | Sums::Grouped => Form::Int8(Rounding::Plain),
+        Sums::Single | Sums::Grouped => Form::Int8(on[0].rounding()),
     };
     let x = gpu.token_rows(&x.slice(..), cols, count, form).unwrap();
     let spans: Vec<(usize, usize)> = (0..).step_by(count).zip(picks.iter().copied()).collect();

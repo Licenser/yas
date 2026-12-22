@@ -473,8 +473,8 @@ pub(crate) struct Levels<K = Entry> {
 /// tiles of 128 tokens and of 32, and those of a single token and a few, a warp a row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Int8<K = Entry> {
-    /// Any tokens in f32, for columns the int8 kernels do not take.
-    pub(crate) floats: K,
+    /// Any tokens in f32, for columns the int8 kernels do not take, where the type's rows can have them.
+    pub(crate) floats: Option<K>,
     /// Tiles of 128 tokens, and of 32.
     pub(crate) wide: K,
     pub(crate) narrow: K,
@@ -503,7 +503,7 @@ impl Int8 {
     /// The kernels with what `load` makes of each.
     pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Int8<L>, E> {
         Ok(Int8 {
-            floats: load(self.floats)?,
+            floats: self.floats.map(&load).transpose()?,
             wide: load(self.wide)?,
             narrow: load(self.narrow)?,
             grouped_wide: load(self.grouped_wide)?,
@@ -694,9 +694,16 @@ use floats;
 macro_rules! levels {
     ($matrix:ident, $kind:ident, $many:expr, $grouped:expr, $few:expr) => {
         pastey::paste! {
+            crate::backend::levels!(
+                $matrix, $kind, Some($matrix::[<MATRIX_ $kind>]), $many, $grouped, $few
+            )
+        }
+    };
+    ($matrix:ident, $kind:ident, $floats:expr, $many:expr, $grouped:expr, $few:expr) => {
+        pastey::paste! {
             crate::backend::Product::Levels(Box::new(crate::backend::Levels {
                 int8: crate::backend::Int8 {
-                    floats: $matrix::[<MATRIX_ $kind>],
+                    floats: $floats,
                     wide: $matrix::[<INT8_ $kind>],
                     narrow: $matrix::[<INT8_ $kind _32>],
                     grouped_wide: $matrix::[<INT8_GROUPED_ $kind _128>],
@@ -719,3 +726,19 @@ macro_rules! levels {
     };
 }
 use levels;
+
+/// The product of `$kind`, rotated int8 levels, whose tokens are rotated as they are rounded: the tiles of
+/// [`Int8`] beside `$few`.
+macro_rules! rotated {
+    ($matrix:ident, $kind:ident, $few:expr) => {
+        crate::backend::levels!(
+            $matrix,
+            $kind,
+            None,
+            crate::backend::Many::Tiles,
+            crate::backend::Grouped::Tiles,
+            $few
+        )
+    };
+}
+use rotated;

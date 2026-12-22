@@ -3,7 +3,7 @@
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
     Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats,
-    levels, reads, row_and_tiles,
+    levels, reads, rotated, row_and_tiles,
 };
 use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4};
@@ -129,6 +129,8 @@ impl Backend for Ampere {
             WeightType::Q5_0 => by_row!(Q5_0),
             WeightType::Q5_1 => levels!(matrix, Q5_1, decoded!(Q5_1), Grouped::Tiles, Few::Apart),
             WeightType::Q2_0 => by_row!(Q2_0),
+            WeightType::S8_K => rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
+            WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
         }
     }
 

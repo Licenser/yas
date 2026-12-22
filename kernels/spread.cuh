@@ -893,6 +893,8 @@ SPREAD_ROW(q5_0, Q5_0Levels)
 SPREAD_ROW(q2_0, Q2_0Levels)
 SPREAD_ROW(mxfp4, Mxfp4Levels)
 SPREAD_ROW(iq4_nl, Iq4NlLevels)
+SPREAD_ROW(s8_k, S8KLevels)
+SPREAD_ROW(s6_k, S6KLevels)
 
 // The products of the kernels INT8_WHOLE gives.
 #define SPREAD_WHOLE(name, Decoder) \
@@ -908,6 +910,8 @@ SPREAD_WHOLE(iq1_m, Iq1MSpread)
 
 SPREAD_TILES(mxfp4, NoTables<Mxfp4Levels>)
 SPREAD_TILES(iq4_nl, NoTables<Iq4NlLevels>)
+SPREAD_TILES(s8_k, NoTables<S8KLevels>)
+SPREAD_TILES(s6_k, NoTables<S6KLevels>)
 SPREAD_TILES(iq3_xxs, Scaled<Iq3XxsSpread>)
 SPREAD_TILES(iq3_s, Scaled<Iq3SSpread>)
 SPREAD_TILES(iq2_s, Scaled<Iq2SSpread>)

@@ -27,11 +27,11 @@ pub enum QuantError {
 /// Decodes `bytes`, whole blocks of one type, into `out`, which holds exactly their values.
 pub type Decode = fn(&[u8], &mut [f32]);
 
-/// Declares the types of weights, named as ggml names them.
+/// Declares the types of weights, named as their makers name them.
 macro_rules! weight_types {
     ($($kind:ident)+) => {
         /// A type that the CPU and every GPU multiply matrices of.
-        #[expect(non_camel_case_types, reason = "named as ggml names them")]
+        #[expect(non_camel_case_types, reason = "named as their makers name them")]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum WeightType {
             $($kind,)+
@@ -55,7 +55,7 @@ macro_rules! weight_types {
 weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
-    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0
+    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K
 }
 
 impl WeightType {
@@ -93,6 +93,7 @@ impl WeightType {
             | Self::Q5_0
             | Self::Q5_1
             | Self::Q2_0 => Rounding::Plain,
+            Self::S8_K | Self::S6_K => Rounding::Rotated,
         }
     }
 
@@ -119,7 +120,9 @@ impl WeightType {
             | Self::IQ4_XS
             | Self::Q4_0
             | Self::Q5_0
-            | Self::Q2_0 => Minimums::None,
+            | Self::Q2_0
+            | Self::S8_K
+            | Self::S6_K => Minimums::None,
         }
     }
 }
@@ -178,6 +181,8 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::Q5_0 => |bytes, out| each(bytes, out, q5_0),
         WeightType::Q5_1 => |bytes, out| each(bytes, out, q5_1),
         WeightType::Q2_0 => |bytes, out| each(bytes, out, q2_0),
+        WeightType::S8_K => |bytes, out| rotated(bytes, out, s8_k),
+        WeightType::S6_K => |bytes, out| rotated(bytes, out, s6_k),
     }
 }
 
@@ -226,6 +231,40 @@ fn each<const B: usize, const N: usize>(
     let (values, _) = out.as_chunks_mut::<N>();
     for (block, values) in blocks.iter().zip(values) {
         decode(block, values);
+    }
+}
+
+/// [`each`] for blocks of rotated values, which it rotates back.
+fn rotated<const B: usize>(
+    bytes: &[u8],
+    out: &mut [f32],
+    decode: impl Fn(&[u8; B], &mut [f32; 256]),
+) {
+    each(bytes, out, decode);
+    rotate(out);
+}
+
+/// The scale of the 64 values `quarter` of a block that starts `d: f16, scales: [u8; 4]`, each scale in
+/// 255ths of `d`.
+fn quarter_scale(block: &[u8], quarter: usize) -> f32 {
+    f16_at(block, 0) * f32::from(block[2 + quarter]) / 255.0
+}
+
+/// `d: f16, scales: [u8; 4], qs: [i8; 256]`, rotated.
+fn s8_k(block: &[u8; 262], out: &mut [f32; 256]) {
+    for (i, (value, &q)) in out.iter_mut().zip(&block[6..]).enumerate() {
+        *value = quarter_scale(block, i / 64) * f32::from(q.cast_signed());
+    }
+}
+
+/// `d: f16, scales: [u8; 4], ql: [u8; 128], qh: [u8; 64]`, rotated: a 6-bit level to each value, 31.5 above
+/// its weight's, four bits in `ql` and two in `qh`, the lowest bits of a byte for its first value.
+fn s6_k(block: &[u8; 198], out: &mut [f32; 256]) {
+    let (low, high) = block[6..].split_at(128);
+    for (i, value) in out.iter_mut().enumerate() {
+        let low = low[i / 2] >> (4 * (i % 2)) & 0xF;
+        let high = high[i / 4] >> (2 * (i % 4)) & 3;
+        *value = quarter_scale(block, i / 64) * (f32::from(low | high << 4) - 31.5);
     }
 }
 

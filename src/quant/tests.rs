@@ -127,6 +127,36 @@ const VECTORS: [(NumberFormat, &[u8], &[u8]); 24] = [
     ),
 ];
 
+/// Blocks of rotated values and the f16 each stands for before it is rotated back, from the self-check that a
+/// Strata file holds of its own formats.
+const ROTATED: [(NumberFormat, &[u8], &[u8]); 2] = [
+    (
+        NumberFormat::S8_K,
+        include_bytes!("testdata/S8_K.blocks"),
+        include_bytes!("testdata/S8_K.halves"),
+    ),
+    (
+        NumberFormat::S6_K,
+        include_bytes!("testdata/S6_K.blocks"),
+        include_bytes!("testdata/S6_K.halves"),
+    ),
+];
+
+#[test]
+fn rotated_blocks_decode_as_strata_decodes_them() {
+    for (kind, blocks, halves) in ROTATED {
+        let mut decoded = decode(kind, blocks);
+        rotate(&mut decoded);
+        let (halves, _) = halves.as_chunks::<2>();
+        assert_eq!(decoded.len(), halves.len(), "{kind}");
+        for (i, (got, want)) in decoded.iter().zip(halves).enumerate() {
+            let want = half::f16::from_le_bytes(*want).to_f32();
+            let off = (got - want).abs();
+            assert!(off <= 1e-4, "{kind} value {i}: got {got}, want {want}");
+        }
+    }
+}
+
 fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -262,6 +292,8 @@ fn scaled_kind() -> impl Strategy<Value = (NumberFormat, Vec<u8>)> {
         Just(NumberFormat::Q5_0),
         Just(NumberFormat::Q5_1),
         Just(NumberFormat::Q2_0),
+        Just(NumberFormat::S8_K),
+        Just(NumberFormat::S6_K),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

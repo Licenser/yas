@@ -406,7 +406,9 @@ impl<'g> Kernels<'g> {
             | WeightType::Q4_1
             | WeightType::Q5_0
             | WeightType::Q5_1
-            | WeightType::Q2_0 => None,
+            | WeightType::Q2_0
+            | WeightType::S8_K
+            | WeightType::S6_K => None,
         }
     }
 
@@ -993,7 +995,9 @@ impl<'g> Kernels<'g> {
             | WeightType::Q4_1
             | WeightType::Q5_0
             | WeightType::Q5_1
-            | WeightType::Q2_0 => None,
+            | WeightType::Q2_0
+            | WeightType::S8_K
+            | WeightType::S6_K => None,
         }
     }
 
