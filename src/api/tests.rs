@@ -2,14 +2,16 @@ use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Warned, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
+use crate::gguf::{Metadata, Value as Stated};
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{
     Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Logprob, Message,
-    ModelId, Timings, TokenLogprob,
+    ModelId, Temperature, Timings, TokenLogprob, TopK, TopP,
 };
 use crate::progress::Phase;
 use crate::prompt::Prompter;
+use crate::sampler::Recommended;
 use crate::server::runtime;
 use crate::stats::Stretch;
 use crate::stats::fixture::placement;
@@ -43,9 +45,19 @@ const TEMPLATE: [&str; 3] = [
 
 /// An engine handle for a model that reads `context` tokens.
 fn handle(context: u32, depth: usize) -> (Engine, Queue<Job>) {
+    recommending(Recommended::default(), context, depth)
+}
+
+/// An engine handle for a model that reads `context` tokens and comes with `recommended` sampling.
+fn recommending(recommended: Recommended, context: u32, depth: usize) -> (Engine, Queue<Job>) {
     let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(context));
-    Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
+    Engine::new(
+        ModelId(MODEL.into()),
+        prompter,
+        recommended,
+        QueueDepth(depth),
+    )
 }
 
 /// The finish of an answer to `prompt` tokens, `kept` of them held by the model, that took a
@@ -119,6 +131,13 @@ fn asking(extra: &Value) -> Value {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     body
+}
+
+/// The fields of `extra`, and that the answer is streamed.
+fn asking_streamed(extra: &Value) -> Value {
+    let mut fields = extra.clone();
+    fields["stream"] = json!(true);
+    fields
 }
 
 fn post(body: &str) -> Request<Body> {
@@ -797,6 +816,46 @@ async fn engine_stopping_mid_answer_is_a_server_error() {
     let data = sse_data(&body);
     let last = json_of(data.last().unwrap());
     assert_eq!(last["error"]["type"], "server_error");
+}
+
+/// A job is picked by what its request sets, and by what the model's file recommends for the rest.
+#[tokio::test]
+async fn a_request_that_sets_no_sampling_gets_the_models() {
+    let stated = [
+        ("general.sampling.temp", Stated::F32(0.7)),
+        ("general.sampling.top_p", Stated::F32(0.95)),
+        ("general.sampling.top_k", Stated::I32(20)),
+    ];
+    let metadata: Metadata = (stated.into_iter())
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    for (asked, want) in [
+        (json!({}), (Some(0.7), Some(0.95), Some(20))),
+        (json!({"temperature": 0}), (Some(0.0), Some(0.95), Some(20))),
+        (
+            json!({"top_p": 1, "top_k": 0}),
+            (Some(0.7), Some(1.0), Some(0)),
+        ),
+    ] {
+        let recommended = Recommended::from_metadata(&metadata);
+        let (engine, jobs) = recommending(recommended, 1000, 1);
+        let request = chat(&asking_streamed(&asked));
+        let response = router(Some(loaded(engine)), None).oneshot(request);
+        let _response = response.await.unwrap();
+        let ChatCompletionRequest {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            ..
+        } = jobs.recv().unwrap().request;
+        let got = (
+            temperature.map(Temperature::get),
+            top_p.map(TopP::get),
+            top_k.map(|TopK(count)| count),
+        );
+        assert_eq!((got, min_p), (want, None), "{asked}");
+    }
 }
 
 #[tokio::test]

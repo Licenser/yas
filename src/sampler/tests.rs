@@ -1,4 +1,7 @@
-use super::{CUT, Cuts, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut};
+use super::{
+    CUT, Cuts, Recommended, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut,
+};
+use crate::gguf::{Metadata, Value};
 use crate::openai::{
     FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK,
     TopP,
@@ -19,6 +22,33 @@ fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
         ..Settings::default()
     };
     Sampler::new(settings, &[])
+}
+
+/// A file's values out of their range or of another type are left out, the others kept.
+#[test]
+fn a_file_recommends_only_values_that_can_be_asked_for() {
+    let of = |temp: Value, top_k: Value| -> Recommended {
+        let stated = [
+            ("temp", temp),
+            ("top_k", top_k),
+            ("min_p", Value::F32(0.05)),
+        ];
+        let stated = stated.map(|(name, value)| (format!("general.sampling.{name}"), value));
+        Recommended::from_metadata(&stated.into_iter().collect::<Metadata>())
+    };
+    let min_p = MinP::try_from(0.05).ok();
+    let kept = Recommended {
+        min_p,
+        ..Recommended::default()
+    };
+    assert_eq!(of(Value::F32(2.5), Value::I32(-2)), kept);
+    assert_eq!(of(Value::String("hot".into()), Value::F32(20.0)), kept);
+    let every = Recommended {
+        temperature: Temperature::try_from(0.6).ok(),
+        top_k: Some(TopK(0)),
+        ..kept
+    };
+    assert_eq!(of(Value::F32(0.6), Value::I32(-1)), every);
 }
 
 fn id(index: usize) -> TokenId {

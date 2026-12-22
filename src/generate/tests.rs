@@ -6,6 +6,7 @@ use crate::openai::{
 };
 use crate::payoff::Phase;
 use crate::prompt::Prompter;
+use crate::sampler::Recommended;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
@@ -114,7 +115,12 @@ fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
 fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
     let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::clone(&SHARED), TokenCount(context));
-    let (engine, jobs) = Engine::new(ModelId("test".into()), prompter, QueueDepth(1));
+    let (engine, jobs) = Engine::new(
+        ModelId("test".into()),
+        prompter,
+        Recommended::default(),
+        QueueDepth(1),
+    );
     let mut request = json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0});
     request
         .as_object_mut()

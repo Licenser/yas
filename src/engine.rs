@@ -32,6 +32,7 @@ use crate::payoff::Phase;
 use crate::probes;
 use crate::prompt::form::{Answer, Form};
 use crate::prompt::{PromptError, Prompter};
+use crate::sampler::Recommended;
 use crate::sequence::MARKS;
 use crate::stats::{Board, ConversationCount, Conversations, Experts, Heat, Stats};
 use crate::tokenizer::Tokenizer;
@@ -160,19 +161,28 @@ pub enum SubmitError {
 pub struct Engine {
     model: ModelId,
     prompter: Prompter,
+    /// How the model's file says its tokens are best picked.
+    recommended: Recommended,
     jobs: Entry<Job>,
     board: Arc<Board>,
 }
 
 impl Engine {
-    /// A handle on the engine serving `model`, whose conversations `prompter` turns into tokens,
-    /// and the queue the engine thread takes jobs from.
+    /// A handle on the engine serving `model`, whose conversations `prompter` turns into tokens and
+    /// whose tokens are picked as `recommended` where a request does not say, and the queue the
+    /// engine thread takes jobs from.
     #[must_use]
-    pub fn new(model: ModelId, prompter: Prompter, depth: QueueDepth) -> (Self, Queue<Job>) {
+    pub fn new(
+        model: ModelId,
+        prompter: Prompter,
+        recommended: Recommended,
+        depth: QueueDepth,
+    ) -> (Self, Queue<Job>) {
         let (jobs, queue) = queue(depth.0);
         let engine = Self {
             model,
             prompter,
+            recommended,
             jobs,
             board: Arc::new(Board::new()),
         };
@@ -227,9 +237,9 @@ impl Engine {
         }
     }
 
-    /// Turns `request` into a job and queues it without waiting, and gives the receiver for its
-    /// events and what of the request has no effect. The board counts the job as taken, or as
-    /// turned away by a full queue.
+    /// Turns `request`, completed by what the model's file recommends, into a job and queues it
+    /// without waiting, and gives the receiver for its events and what of the request has no
+    /// effect. The board counts the job as taken, or as turned away by a full queue.
     ///
     /// # Errors
     ///
@@ -237,7 +247,8 @@ impl Engine {
     /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
-    pub fn submit(&self, request: ChatCompletionRequest) -> Result<Taken, SubmitError> {
+    pub fn submit(&self, mut request: ChatCompletionRequest) -> Result<Taken, SubmitError> {
+        self.recommended.complete(&mut request);
         let mut biased = request.logit_bias.iter().flatten().map(|(&token, _)| token);
         if let Some(token) = biased.find(|&token| !self.prompter.holds(token)) {
             return Err(SubmitError::UnknownToken(token));

@@ -2,6 +2,7 @@
 //! in front of it: the likeliest at temperature 0, else a draw from the tempered softmax, cut to
 //! the likeliest tokens.
 
+use crate::gguf::{Metadata, MetadataError};
 use crate::openai::{
     ChatCompletionRequest, FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty,
     Seed, Temperature, TopK, TopP,
@@ -11,6 +12,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt;
 
 /// How many of the likeliest tokens the nucleus is first looked for in; doubled until it fits.
 const FIRST_CANDIDATES: usize = 64;
@@ -40,6 +42,55 @@ pub struct Settings {
     pub logit_bias: HashMap<TokenId, LogitBias>,
     /// The sequence the draws follow, a fresh one without it.
     pub seed: Option<Seed>,
+}
+
+/// How a model's file says its tokens are best picked, where a request does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Recommended {
+    temperature: Option<Temperature>,
+    top_p: Option<TopP>,
+    top_k: Option<TopK>,
+    min_p: Option<MinP>,
+}
+
+impl Recommended {
+    /// What `metadata` states under `general.sampling`; says in the log which of it has no effect.
+    #[must_use]
+    pub fn from_metadata(metadata: &Metadata) -> Self {
+        const PREFIX: &str = "general.sampling.";
+        fn stated<V, T: TryFrom<V, Error: fmt::Display>>(
+            metadata: &Metadata,
+            name: &str,
+            read: impl Fn(&str) -> Result<V, MetadataError>,
+        ) -> Option<T> {
+            let key = format!("{PREFIX}{name}");
+            metadata.get(&key)?;
+            let value = read(&key).map_err(|err| err.to_string());
+            let value = value.and_then(|value| T::try_from(value).map_err(|err| err.to_string()));
+            value
+                .inspect_err(|err| tracing::warn!("the model's {key} has no effect: {err}"))
+                .ok()
+        }
+        let recommended = Self {
+            temperature: stated(metadata, "temp", |key| metadata.f32(key)),
+            top_p: stated(metadata, "top_p", |key| metadata.f32(key)),
+            top_k: stated(metadata, "top_k", |key| metadata.i64(key)),
+            min_p: stated(metadata, "min_p", |key| metadata.f32(key)),
+        };
+        let unread = metadata.unread(PREFIX);
+        if !unread.is_empty() {
+            tracing::info!("settings yas does not act on: {}", unread.join(", "));
+        }
+        recommended
+    }
+
+    /// Sets what `request` leaves open.
+    pub fn complete(&self, request: &mut ChatCompletionRequest) {
+        request.temperature = request.temperature.or(self.temperature);
+        request.top_p = request.top_p.or(self.top_p);
+        request.top_k = request.top_k.or(self.top_k);
+        request.min_p = request.min_p.or(self.min_p);
+    }
 }
 
 /// What a request asks for, OpenAI's defaults for the rest.

@@ -700,6 +700,16 @@ impl Metadata {
             .ok_or_else(|| wrong(key, "a non-negative integer"))
     }
 
+    /// An integer of any width or sign.
+    ///
+    /// # Errors
+    ///
+    /// When the key is missing or holds anything else, or one past an `i64`.
+    pub fn i64(&self, key: &str) -> Result<i64, MetadataError> {
+        let value = integer(self.require(key)?).and_then(|n| i64::try_from(n).ok());
+        value.ok_or_else(|| wrong(key, "an integer"))
+    }
+
     /// A float of either width.
     ///
     /// # Errors

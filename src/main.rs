@@ -22,6 +22,7 @@ use yas::openai::ModelId;
 use yas::payoff::Chooser;
 use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
+use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
 use yas::stats::Board;
 use yas::threads::{self, ThreadsError};
@@ -158,7 +159,8 @@ fn start(
         .transpose()?;
     let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), opened.context())?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let (mut engine, queue) = Engine::new(id, prompter, WAITING);
+    let (mut engine, queue) =
+        Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
     let loading = Loading {
         board: Arc::clone(engine.board()),
         opened,
