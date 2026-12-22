@@ -94,7 +94,7 @@ fn one_card() -> impl Iterator<Item = Own> {
 
 /// Runs `check` with the model on the first card, as [`one_card`] does.
 fn on_one(check: impl Fn(&Model)) {
-    on_each(&QWEN4[..1], check);
+    on_each(QWEN4.get(..1).unwrap_or_default(), check);
 }
 
 /// However few tokens a pass takes, each of them gets the logits it gets alone, bit for bit, also
@@ -828,15 +828,16 @@ fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
 fn a_lora_the_model_cannot_take_on_is_refused_by_the_tensor() {
     let gguf = tiny(LEVELS, VOCAB);
     let config = Config::from_metadata(gguf.metadata()).unwrap();
-    let own = own_of_each_architecture().next().unwrap();
-    let gpu: &Gpu = &own;
-    for name in ["token_embd.weight", "blk.0.ffn_up_exps.weight"] {
-        let (lora, _) = adapted(&gguf, 1, |tensor| tensor == name);
-        let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
-        let places = Places::new([gpu], Settings::default()).unwrap();
-        let model = Model::load_among(&gguf, Some(&loras), config.clone(), false, places);
-        let error = model.map(drop).unwrap_err().to_string();
-        let fault = format!("changes {name}, which yas cannot change");
-        assert!(error.contains(&fault), "{error}, not {fault}");
+    for own in one_card() {
+        let gpu: &Gpu = &own;
+        for name in ["token_embd.weight", "blk.0.ffn_up_exps.weight"] {
+            let (lora, _) = adapted(&gguf, 1, |tensor| tensor == name);
+            let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
+            let places = Places::new([gpu], Settings::default()).unwrap();
+            let model = Model::load_among(&gguf, Some(&loras), config.clone(), false, places);
+            let error = model.map(drop).unwrap_err().to_string();
+            let fault = format!("changes {name}, which yas cannot change");
+            assert!(error.contains(&fault), "{error}, not {fault}");
+        }
     }
 }

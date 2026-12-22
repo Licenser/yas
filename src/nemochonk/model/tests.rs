@@ -1,7 +1,7 @@
 use super::{FEW, Model, Sequence};
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
+use crate::gpu::{Bytes, Own, own_of_each_architecture, several_of_each_architecture};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::model_files::ModelFiles;
@@ -244,28 +244,34 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
     }
 }
 
+/// The first card, as how layers run and steps go by a plan is the same on any card.
+fn one_card() -> impl Iterator<Item = Own> {
+    own_of_each_architecture().take(1)
+}
+
 /// A step runs the experts of the trunk's layers once and those of the next-token layer for each draft, and a
 /// prompt runs as many of its last tokens through each as its passes do.
 #[test]
 fn the_layers_run_as_told() {
-    let gpu = own_of_each_architecture().next().unwrap();
-    for drafts in [false, true] {
-        let model = among(&LEVELLED, slice::from_ref(&gpu), drafts, EVERY, 0);
-        for tokens in [1, TOKENS] {
-            let reaches = model.reaches(false, tokens, 0);
-            for (row, block) in model.trunk.blocks.iter().enumerate() {
-                let Runs { steps, reads } = model.runs(row);
-                assert_eq!(steps, LayerType::Once);
-                let experts = reaches[block.mixed.number].experts;
-                assert_eq!(reads.min(TokenCount::of(tokens)), TokenCount::of(experts));
+    for gpu in one_card() {
+        for drafts in [false, true] {
+            let model = among(&LEVELLED, slice::from_ref(&gpu), drafts, EVERY, 0);
+            for tokens in [1, TOKENS] {
+                let reaches = model.reaches(false, tokens, 0);
+                for (row, block) in model.trunk.blocks.iter().enumerate() {
+                    let Runs { steps, reads } = model.runs(row);
+                    assert_eq!(steps, LayerType::Once);
+                    let experts = reaches[block.mixed.number].experts;
+                    assert_eq!(reads.min(TokenCount::of(tokens)), TokenCount::of(experts));
+                }
             }
-        }
-        if drafts {
-            let next = model.runs(model.trunk.blocks.len());
-            assert_eq!(
-                (next.steps, next.reads),
-                (LayerType::Looped, Runs::ALL.reads)
-            );
+            if drafts {
+                let next = model.runs(model.trunk.blocks.len());
+                assert_eq!(
+                    (next.steps, next.reads),
+                    (LayerType::Looped, Runs::ALL.reads)
+                );
+            }
         }
     }
 }
@@ -276,43 +282,44 @@ fn the_layers_run_as_told() {
 fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
     const STEPS: usize = 20;
     let tokens = text(STEPS);
-    let gpu = own_of_each_architecture().next().unwrap();
-    let one = slice::from_ref(&gpu);
-    let whole = among(&LEVELLED, one, false, EVERY, 0);
-    // Few experts on the card, or as many as let a layer start whole there.
-    for experts in [4, EXPERTS] {
-        let mut part = among(&LEVELLED, one, false, experts, 6);
-        // Without memory lent, where every expert would lie.
-        let pass = part.lengths().pass_bytes(1).0 - SLACK.0;
-        part.room = Bytes(pass + part.config.row_bytes(false).0 * STEPS);
-        let places = part.places();
-        let mut sequence = part.sequence();
-        let timed = places.on_trial(|| {
-            tokens.chunks(1).any(|token| {
-                part.forward_each(token, &mut sequence).unwrap();
+    for gpu in one_card() {
+        let one = slice::from_ref(&gpu);
+        let whole = among(&LEVELLED, one, false, EVERY, 0);
+        // Few experts on the card, or as many as let a layer start whole there.
+        for experts in [4, EXPERTS] {
+            let mut part = among(&LEVELLED, one, false, experts, 6);
+            // Without memory lent, where every expert would lie.
+            let pass = part.lengths().pass_bytes(1).0 - SLACK.0;
+            part.room = Bytes(pass + part.config.row_bytes(false).0 * STEPS);
+            let places = part.places();
+            let mut sequence = part.sequence();
+            let timed = places.on_trial(|| {
+                tokens.chunks(1).any(|token| {
+                    part.forward_each(token, &mut sequence).unwrap();
+                    places.logits_given(Some(Instant::now()));
+                    places.steps_are_timed()
+                })
+            });
+            assert!(timed, "steps time every part");
+            places.time_links().unwrap();
+            places.answers();
+            let mut sequences = [&part, &whole].map(Model::sequence);
+            let (mut off, mut planned) = (Vec::new(), 0);
+            for token in tokens.chunks(1) {
+                let [by_plan, with_all] = &mut sequences;
+                let got = part.forward_each(token, by_plan).unwrap().remove(0);
+                let want = whole.forward_each(token, with_all).unwrap().remove(0);
                 places.logits_given(Some(Instant::now()));
-                places.steps_are_timed()
-            })
-        });
-        assert!(timed, "steps time every part");
-        places.time_links().unwrap();
-        places.answers();
-        let mut sequences = [&part, &whole].map(Model::sequence);
-        let (mut off, mut planned) = (Vec::new(), 0);
-        for token in tokens.chunks(1) {
-            let [by_plan, with_all] = &mut sequences;
-            let got = part.forward_each(token, by_plan).unwrap().remove(0);
-            let want = whole.forward_each(token, with_all).unwrap().remove(0);
-            places.logits_given(Some(Instant::now()));
-            planned += usize::from(places.by_plan());
-            let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let apart: Vec<f32> = got.iter().zip(&want).map(|(g, w)| g - w).collect();
-            off.push(norm(&apart) / norm(&want));
+                planned += usize::from(places.by_plan());
+                let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let apart: Vec<f32> = got.iter().zip(&want).map(|(g, w)| g - w).collect();
+                off.push(norm(&apart) / norm(&want));
+            }
+            off.sort_by(f32::total_cmp);
+            let what = format!("{experts} on the card");
+            assert_eq!(planned, STEPS, "{what}: steps by a plan");
+            assert!(off[STEPS / 2] < 0.06, "{what}: off by {off:?}");
         }
-        off.sort_by(f32::total_cmp);
-        let what = format!("{experts} on the card");
-        assert_eq!(planned, STEPS, "{what}: steps by a plan");
-        assert!(off[STEPS / 2] < 0.06, "{what}: off by {off:?}");
     }
 }
 
