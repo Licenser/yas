@@ -8,6 +8,7 @@ use crate::gpu::{
     Access, Beside, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Slice, Tokens,
     int8_row_bytes,
 };
+use crate::quant::Rounding;
 use crate::weights::{LowRank, Weights};
 use half::f16;
 
@@ -96,9 +97,17 @@ impl Written {
 }
 
 /// Whether each of `matrices`, which read the same tokens, multiplies `tokens` of them on `gpu`
-/// from their int8 rows.
+/// from their plain int8 rows.
 pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {
     matrices.iter().all(|matrix| matrix.takes_int8(gpu, tokens))
+}
+
+/// The rounding of the int8 rows that each of `matrices` multiplies `tokens` tokens from on `gpu`,
+/// where it is one.
+fn rounding_of(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Option<Rounding> {
+    let first = matrices.first()?.rounding_on(gpu, tokens)?;
+    let same = |matrix: &&Weights| matrix.rounding_on(gpu, tokens) == Some(first);
+    matrices.iter().all(same).then_some(first)
 }
 
 /// Room on `gpu` for the int8 rows of `tokens` tokens of `cols` values, where `wanted`.
@@ -157,11 +166,12 @@ pub(crate) fn of_all(
 ) -> Result<Vec<Buffer<f32>>, GpuError> {
     let cols = matrices.first().map_or(1, |matrix| matrix.cols());
     let tokens = x.len() / cols;
-    let rounded = (matrices.len() > 1 && read_int8(gpu, matrices, tokens))
-        .then(|| x.int8_rows(gpu, cols))
+    let rounding = rounding_of(gpu, matrices, tokens).filter(|_| matrices.len() > 1);
+    let rounded = rounding
+        .map(|rounding| x.int8_rows(gpu, cols, rounding))
         .transpose()?;
-    let x = match (&rounded, x.floats()) {
-        (Some(rounded), Some(floats)) => Tokens::Rounded(floats, rounded),
+    let x = match (rounding, &rounded, x.floats()) {
+        (Some(rounding), Some(rows), Some(floats)) => Tokens::with_rows(floats, rows, rounding),
         _ => x,
     };
     let each: Vec<_> = matrices.iter().map(|w| w.change_on(gpu)).collect();

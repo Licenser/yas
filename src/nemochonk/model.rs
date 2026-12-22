@@ -508,22 +508,17 @@ impl<'a> Model<'a> {
     /// By layer, how many of a pass of `tokens` tokens, `ahead` more of the forward after them, run
     /// through it to give the logits after the last token, or after `each` one.
     fn reaches(&self, each: bool, tokens: usize, ahead: usize) -> Vec<Reach> {
-        reach::reaches(&self.keeps(), self.read_after(each), tokens, ahead)
+        let rows = if each {
+            reach::Rows::Each
+        } else {
+            reach::Rows::Last
+        };
+        reach::reaches(&self.keeps(), rows, tokens, ahead)
     }
 
     /// What each layer leaves for later tokens, which read every token's state or rows.
     fn keeps(&self) -> Vec<Keeps> {
         vec![Keeps::All; self.config.layers.len()]
-    }
-
-    /// The tokens whose streams are read after the last layer, `each` one's logits asked for or not: the next-token
-    /// layer reads every one's.
-    const fn read_after(&self, each: bool) -> reach::Rows {
-        if each || self.next.is_some() {
-            reach::Rows::Each
-        } else {
-            reach::Rows::Last
-        }
     }
 
     /// Runs one pass of `tokens`, at least one, as `reaches` says by layer, which can be taken `back`
@@ -878,7 +873,7 @@ impl Family for Model<'_> {
                 ..Runs::ALL
             };
         };
-        Runs::of(&self.keeps(), self.read_after(false), block.mixed.number)
+        Runs::of(&self.keeps(), reach::Rows::Last, block.mixed.number)
     }
 }
 

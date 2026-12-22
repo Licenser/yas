@@ -10,7 +10,7 @@ use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, MatrixError, Resident};
 use crate::model_files::{ModelFiles, NumberFormat, Unmade};
 use crate::products;
-use crate::quant::WeightType;
+use crate::quant::{Rounding, WeightType};
 use std::ptr;
 
 pub use low_rank::LowRank;
@@ -266,11 +266,17 @@ impl<'a> Weights<'a> {
         (weights.matrix_on(gpu)).is_some_and(|matrix| matrix.holds_floats(gpu))
     }
 
-    /// Whether the weights multiply `tokens` tokens on `gpu` from their int8 rows.
+    /// Whether the weights multiply `tokens` tokens on `gpu` from their plain int8 rows.
     #[must_use]
     pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
-        let (weights, _) = self.change_on(gpu);
-        (weights.matrix_on(gpu)).is_some_and(|matrix| gpu.takes_int8(matrix, tokens))
+        self.rounding_on(gpu, tokens) == Some(Rounding::Plain)
+    }
+
+    /// The rounding of the int8 rows that the weights multiply `tokens` tokens from on `gpu`, where
+    /// they do so.
+    pub(crate) fn rounding_on(&self, gpu: &Gpu, tokens: usize) -> Option<Rounding> {
+        let matrix = self.change_on(gpu).0.matrix_on(gpu)?;
+        gpu.rounding_of(matrix.kind(), matrix.cols(), tokens)
     }
 
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the

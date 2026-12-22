@@ -4,8 +4,8 @@ use crate::gpu::{
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
-use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
+use crate::quant::{Rounding, WeightType};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -291,7 +291,7 @@ fn grouped(
     let x = gpu.upload(&tokens(count, cols, &mut rng)).unwrap();
     let form = match sums {
         Sums::Halves => Form::Half,
-        Sums::Single | Sums::Grouped => Form::Int8,
+        Sums::Single | Sums::Grouped => Form::Int8(Rounding::Plain),
     };
     let x = gpu.token_rows(&x.slice(..), cols, count, form).unwrap();
     let spans: Vec<(usize, usize)> = (0..).step_by(count).zip(picks.iter().copied()).collect();

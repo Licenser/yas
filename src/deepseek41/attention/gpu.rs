@@ -624,7 +624,9 @@ impl Attention<'_> {
             let [Written::Floats(heads)] = parts else {
                 panic!("a few tokens' heads in one part, in f32");
             };
-            let (rounded, row) = (gpu.rounded_to_int8(heads, width)?, int8_row_bytes(width));
+            let rounding = matrices[0].rounding();
+            let rounded = gpu.rounded(rounding, heads, width)?;
+            let row = int8_row_bytes(width);
             let out = &mut grouped.slice_mut(..);
             gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
         } else {

@@ -5,6 +5,7 @@ use crate::experts::places::Held;
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
 use crate::gpu::{Buffer, Gpu, GpuError, TokenFloats, Tokens};
+use crate::quant::Rounding;
 use crate::qwen4::kernels::{Kernels, Route};
 use crate::weights::Weights;
 use std::sync::Arc;
@@ -102,7 +103,7 @@ impl<'a> Moe<'a> {
     ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
         let tokens = x.tokens().len() / dim;
-        let rounded = &*x.tokens().int8_rows(gpu, dim)?;
+        let rounded = &*x.tokens().int8_rows(gpu, dim, Rounding::Plain)?;
         let read = || Tokens::Rounded(x.floats(), rounded);
         let ones = self.ones.slice(..tokens);
         // The shared expert reads the tokens alone, so it runs beside the routing and the picks.

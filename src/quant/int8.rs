@@ -1,7 +1,7 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
-use super::{MXFP4_LEVELS, Minimums, WeightType, e8m0_half, u16_at};
+use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, u16_at};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -42,7 +42,14 @@ impl Q8Token {
     /// When `x` is not whole blocks.
     #[must_use]
     pub fn of(kind: WeightType, x: &[f32]) -> Self {
-        let mut token = Self::new(x);
+        let mut token = match kind.rounding() {
+            Rounding::Plain => Self::new(x),
+            Rounding::Rotated => {
+                let mut rotated = x.to_vec();
+                rotate(&mut rotated);
+                Self::new(&rotated)
+            }
+        };
         match kind.minimums() {
             Minimums::None => {}
             Minimums::Of16 => token.sums = sums::<16>(&token.values),

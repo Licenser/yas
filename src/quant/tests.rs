@@ -1,4 +1,4 @@
-use super::{QuantError, WeightType, decoder_of, dequantize};
+use super::{QuantError, TURNED, WeightType, decoder_of, dequantize, rotate};
 use crate::model_files::NumberFormat;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -264,6 +264,45 @@ fn scaled_kind() -> impl Strategy<Value = (NumberFormat, Vec<u8>)> {
         Just(NumberFormat::Q2_0),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
+}
+
+/// `x` times the normalised Walsh-Hadamard matrix, run by run: entry (i, j) is negative where i and j share an
+/// odd number of set bits.
+fn turned(x: &[f32]) -> Vec<f32> {
+    let entry = |i: usize, j: usize| {
+        if (i & j).count_ones().is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let run = |run: &[f32; TURNED]| {
+        let run = *run;
+        (0..TURNED).map(move |i| {
+            let sum: f64 = run
+                .iter()
+                .enumerate()
+                .map(|(j, x)| entry(i, j) * f64::from(*x))
+                .sum();
+            #[expect(clippy::cast_possible_truncation, reason = "a sum of few f32")]
+            let value = (sum / 128.0_f64.sqrt()) as f32;
+            value
+        })
+    };
+    x.as_chunks().0.iter().flat_map(run).collect()
+}
+
+proptest! {
+    /// A rotation is the product with the matrix it is named for, and a second one undoes it.
+    #[test]
+    fn a_rotation_is_its_own_inverse(x in (1_usize..4).prop_flat_map(|runs| vec(-1.0_f32..1.0, runs * TURNED))) {
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let mut values = x.clone();
+        rotate(&mut values);
+        prop_assert!(near(&values, &turned(&x)));
+        rotate(&mut values);
+        prop_assert!(near(&values, &x));
+    }
 }
 
 proptest! {

@@ -2,11 +2,13 @@
 
 pub(crate) mod grids;
 pub mod int8;
+mod rotation;
 pub mod rounding;
 
 use crate::model_files::NumberFormat;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
+pub use rotation::{Rounding, TURNED, rotate};
 use std::fmt;
 
 /// Why values could not be decoded.
@@ -61,6 +63,37 @@ impl WeightType {
     #[must_use]
     pub fn of(kind: NumberFormat) -> Option<Self> {
         (Self::ALL.iter().copied()).find(|weights| weights.format() == kind)
+    }
+
+    /// How tokens are rounded to int8 for its weights.
+    #[must_use]
+    pub const fn rounding(self) -> Rounding {
+        match self {
+            Self::F32
+            | Self::F16
+            | Self::BF16
+            | Self::IQ2_XXS
+            | Self::IQ2_XS
+            | Self::IQ1_M
+            | Self::Q2_K
+            | Self::Q3_K
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q6_K
+            | Self::Q8_0
+            | Self::MXFP4
+            | Self::IQ3_XXS
+            | Self::IQ1_S
+            | Self::IQ3_S
+            | Self::IQ2_S
+            | Self::IQ4_NL
+            | Self::IQ4_XS
+            | Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q2_0 => Rounding::Plain,
+        }
     }
 
     /// The minimums its weights are stored above.

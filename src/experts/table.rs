@@ -5,7 +5,7 @@ use crate::experts::activation::Activation;
 use crate::experts::card::Card;
 use crate::experts::matrices::Matrices;
 use crate::experts::{
-    Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, activate_steps, picked_of,
+    Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, activate_to_int8, picked_of,
 };
 use crate::gpu::{
     Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, Lane, MatrixTable, Slice, TokenPicks,
@@ -159,7 +159,8 @@ impl Table {
         let mut activated = unsafe { gpu.unwritten::<u8>(count * stride) }?;
         let (weights, rows) = (weights.slice(..), &mut activated.slice_mut(..));
         let by = self.activation;
-        activate_steps(kernels, &mut hiddens, hidden, &weights, by, Some(rows))?;
+        let rounding = self.downs.rounding();
+        activate_to_int8(kernels, &mut hiddens, hidden, &weights, by, rounding, rows)?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
         let picks = TokenPicks {
@@ -241,14 +242,14 @@ impl<'a> Moe<'a> {
             })
         };
         let back = learns.then(back).transpose()?;
-        let rounded = x.int8_rows(gpu, dim)?;
+        let table = card.table(self.row).expect("a layer with a table");
+        let rounded = x.int8_rows(gpu, dim, table.inner.rounding())?;
         let picks = TokenPicks {
             ids,
             tokens,
             per_row: used,
         };
         let rows = (&*rounded, int8_row_bytes(dim));
-        let table = card.table(self.row).expect("a layer with a table");
         let bytes = table.over(tokens, used);
         let products = || table.products(&card.kernels, rows, picks, weights);
         Ok(Picking {

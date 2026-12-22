@@ -949,6 +949,36 @@ extern "C" __global__ void __launch_bounds__(256) round_to_int8(uint8_t* out, co
     round_group(value, out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols), cols, group, lane);
 }
 
+// One over the root of 128, which scales the sums of a rotation.
+constexpr float TURNED_SCALE = 0.08838834764831845f;
+
+// Value `i` of a run of 128 rotated by the normalised Walsh-Hadamard matrix, each of the run's threads holding a
+// `value` of it; `run` holds the run in shared memory.
+__device__ __forceinline__ float rotated(float value, float* run, int i) {
+#pragma unroll
+    for (int half = 1; half < 32; half *= 2) {
+        const float other = __shfl_xor_sync(0xffffffffu, value, half);
+        value = (i & half) != 0 ? other - value : value + other;
+    }
+    run[i] = value;
+    __syncthreads();
+    const int lane = i % 32;
+    const float a = run[lane], b = run[32 + lane], c = run[64 + lane], d = run[96 + lane];
+    const float low = (i & 32) != 0 ? a - b : a + b, high = (i & 32) != 0 ? c - d : c + d;
+    return ((i & 64) != 0 ? low - high : low + high) * TURNED_SCALE;
+}
+
+// As `round_to_int8` for the rows rotated, each run of 128 values of its own; `cols` are whole runs.
+extern "C" __global__ void __launch_bounds__(256) round_to_int8_rotated(uint8_t* out, const float* x, int cols) {
+    __shared__ float runs[256];
+    const int at = blockIdx.y * 256 + threadIdx.x;
+    float value = at < cols ? x[static_cast<size_t>(blockIdx.x) * cols + at] : 0.0f;
+    value = rotated(value, runs + threadIdx.x / 128 * 128, threadIdx.x % 128);
+    if (at < cols) {
+        round_group(value, out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols), cols, at / 32, at % 32);
+    }
+}
+
 // The four bytes of `grid` negated where their bits of `signs` are set.
 __device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
     const uint32_t mask = ((signs * 0x00204081u) & 0x01010101u) * 0xFFu;

@@ -136,6 +136,7 @@ group! {
     /// The kernels of `kernels/matrix.cuh` that round and convert tokens, and gather rows.
     Common in matrix {
         round_to_int8,
+        round_to_int8_rotated,
         sum_parts,
         to_half,
         gather_row_bytes,

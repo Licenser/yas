@@ -508,6 +508,35 @@ KERNEL void round_to_int8(__global uchar* out, __global const float* x, int cols
     round_group(value, out + (size_t)blockIdx_x * int8_row_bytes(cols), cols, group, lane);
 }
 
+// One over the root of 128, which scales the sums of a rotation.
+#define TURNED_SCALE 0.08838834764831845f
+
+// Value `i` of a run of 128 rotated by the normalised Walsh-Hadamard matrix, each of the run's threads holding a
+// `value` of it; `run` holds the run in local memory.
+inline float rotated(float value, __local float* run, int i) {
+    for (int half_run = 1; half_run < 32; half_run *= 2) {
+        const float other = shfl_xor_f(value, half_run);
+        value = (i & half_run) != 0 ? other - value : value + other;
+    }
+    run[i] = value;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int lane = i % 32;
+    const float a = run[lane], b = run[32 + lane], c = run[64 + lane], d = run[96 + lane];
+    const float low = (i & 32) != 0 ? a - b : a + b, high = (i & 32) != 0 ? c - d : c + d;
+    return ((i & 64) != 0 ? low - high : low + high) * TURNED_SCALE;
+}
+
+// As `round_to_int8` for the rows rotated, each run of 128 values of its own; `cols` are whole runs.
+KERNEL void round_to_int8_rotated(__global uchar* out, __global const float* x, int cols) {
+    __local float runs[256];
+    const int at = blockIdx_y * 256 + threadIdx_x;
+    float value = at < cols ? x[(size_t)blockIdx_x * cols + at] : 0.0f;
+    value = rotated(value, runs + threadIdx_x / 128 * 128, threadIdx_x % 128);
+    if (at < cols) {
+        round_group(value, out + (size_t)blockIdx_x * int8_row_bytes(cols), cols, at / 32, at % 32);
+    }
+}
+
 // Copies the `count` rows of `from` that `rows` names, `width` bytes each, into `to` in the list's order. A
 // thread a byte.
 KERNEL void gather_row_bytes(__global const uchar* from, __global const uint* rows, __global uchar* to, int count,

@@ -1,15 +1,15 @@
 use super::{
     Buffer, Bytes, CopyMemory, Download, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
-    INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
-    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn,
-    int8_row_bytes, monotonic_ns, own_with_stand_ins,
+    INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice,
+    TILED_FROM, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of,
+    in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins,
 };
 use crate::backend::{Grouped, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
-use crate::quant::{WeightType, int8};
+use crate::quant::{Rounding, WeightType, int8, rotate};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -934,6 +934,53 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
     }
 }
 
+/// On each architecture, tokens rounded after a rotation have the levels of the rotated tokens, whatever
+/// whole runs a row has.
+#[test]
+fn tokens_round_rotated_as_their_rotation_rounds() {
+    let mut rng = StdRng::seed_from_u64(16);
+    let tokens = 5;
+    for cols in [128, 256, 384, 3072] {
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let mut turned = x.clone();
+        rotate(&mut turned);
+        for gpu in each_architecture() {
+            let rows = |rounding, x: &[f32]| {
+                let rounded = gpu
+                    .rounded(rounding, &gpu.upload(x).unwrap(), cols)
+                    .unwrap();
+                gpu.download(&rounded).unwrap()
+            };
+            let (got, want) = (rows(Rounding::Rotated, &x), rows(Rounding::Plain, &turned));
+            for (got, want) in got
+                .chunks(int8_row_bytes(cols))
+                .zip(want.chunks(int8_row_bytes(cols)))
+            {
+                let ((levels, scales), (want, its)) = (got.split_at(cols), want.split_at(cols));
+                let near = |(a, b): (&u8, &u8)| a.cast_signed().abs_diff(b.cast_signed()) <= 1;
+                assert!(levels.iter().zip(want).all(near), "{cols} wide, on {gpu:?}");
+                let groups = cols / INT8_GROUP;
+                let floats = |bytes: &[u8]| -> Vec<f32> {
+                    bytes
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect()
+                };
+                let (scales, its) = (floats(scales), floats(its));
+                let near = |(a, b): (&f32, &f32)| (a - b).abs() <= 1e-5 * b.abs();
+                assert!(
+                    scales[..groups].iter().zip(&its[..groups]).all(near),
+                    "{cols} wide, on {gpu:?}"
+                );
+            }
+        }
+    }
+}
+
 /// On each architecture, matrices of any types and widths multiplied together in the form they
 /// share each give the decoded rows' dot products with the tokens a list names, or with its span of
 /// them without one.
@@ -947,7 +994,7 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
         ([NumberFormat::F32; 4], 160, Form::Floats),
         ([NumberFormat::BF16; 4], 256, Form::Floats),
         ([NumberFormat::Q8_0; 4], 160, Form::Floats),
-        ([NumberFormat::Q8_0; 4], 256, Form::Int8),
+        ([NumberFormat::Q8_0; 4], 256, Form::Int8(Rounding::Plain)),
     ];
     let of_two = |some, other| [some, other, some, other];
     let mixed = [
@@ -959,7 +1006,7 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
         (
             of_two(NumberFormat::Q8_0, NumberFormat::Q5_K),
             256,
-            Form::Int8,
+            Form::Int8(Rounding::Plain),
         ),
     ];
     for (kinds, cols, form) in layers.into_iter().chain(mixed) {

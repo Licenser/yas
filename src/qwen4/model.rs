@@ -33,6 +33,7 @@ use crate::pass::{self, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
+use crate::quant::Rounding;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{Kernels, MoeParts, Projections, Route, RoutedRead, Write};
 use crate::qwen4::memory;
@@ -1739,7 +1740,7 @@ impl<'a> Model<'a> {
         let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
         let single = y.len() == out.cols();
         if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
-            let y = y.int8_rows(gpu, out.cols())?;
+            let y = y.int8_rows(gpu, out.cols(), Rounding::Plain)?;
             return k.hyper_write_out(streams, matrix, &y, rows, *from, copies);
         }
         let products = out.apply_on_gpu(gpu, y)?;
