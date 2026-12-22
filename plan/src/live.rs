@@ -343,6 +343,26 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         },
         pool("host", &told.host.places),
     ];
+    let StepTokens(tokens) = told.step;
+    let (step, steps) = if tokens == 1 {
+        ("a token".to_owned(), String::new())
+    } else {
+        (
+            format!("a step of {tokens} tokens"),
+            format!(" in steps of {tokens} tokens"),
+        )
+    };
+    let layer_fixed = told.experts.iter().map(|layer| {
+        let name = format!("what layer {} takes besides its experts{steps}", layer.row);
+        let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, tokens));
+        match (time, layer.layer_type) {
+            // Steps that pass a looped layer by run it only once more, beside their items.
+            (None, LayerType::Looped) => Ok(Seconds(0.0)),
+            (time, _) => ages.time(&name, time.map(|time| time.took)),
+        }
+    });
+    let layer_fixed = layer_fixed.collect::<Result<Vec<_>, LiveError>>()?;
+    let longest = layer_fixed.iter().copied().fold(Seconds(0.0), Seconds::max);
     let reads = told.host.from_disk.iter();
     let reads = reads.map(|read| (read.experts, read.speed));
     let reads = ages.rates("reads of experts from disk while answering", reads)?;
@@ -375,12 +395,13 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         ];
         for (name, way, from, to, speeds, over) in ways {
             let rates = ages.rates(&format!("copies {way} GPU {n}"), sized(speeds))?;
+            let rate = rates.at(mean);
             lanes.push(Lane {
                 name: format!("{name}{n}"),
                 from,
                 to,
-                rates: Rates::flat(rates.at(mean)),
-                slots: Slots(card.copies_at_once),
+                rates: Rates::flat(rate),
+                slots: Slots(card.copies_at_once + copies_in(longest, Bytes(mean).at(rate))),
                 over,
             });
         }
@@ -400,25 +421,6 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
             row,
         });
     }
-    let StepTokens(tokens) = told.step;
-    let (step, steps) = if tokens == 1 {
-        ("a token".to_owned(), String::new())
-    } else {
-        (
-            format!("a step of {tokens} tokens"),
-            format!(" in steps of {tokens} tokens"),
-        )
-    };
-    let layer_fixed = told.experts.iter().map(|layer| {
-        let name = format!("what layer {} takes besides its experts{steps}", layer.row);
-        let time = (told.layers.iter()).find(|time| (time.row, time.tokens) == (layer.row, tokens));
-        match (time, layer.layer_type) {
-            // Steps that pass a looped layer by run it only once more, beside their items.
-            (None, LayerType::Looped) => Ok(Seconds(0.0)),
-            (time, _) => ages.time(&name, time.map(|time| time.took)),
-        }
-    });
-    let layer_fixed = layer_fixed.collect::<Result<_, LiveError>>()?;
     let of_step = |times: &[PassTime]| {
         times
             .iter()
@@ -446,6 +448,11 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         sizes: sizes(told),
         drafter: None,
     })
+}
+
+/// How many copies that take `each` keep a lane busy for `time`, as the host queues more only between layers.
+fn copies_in(time: Seconds, each: Seconds) -> u32 {
+    (time.0 / each.0).ceil() as u32
 }
 
 /// What steps took by their tokens, of each size whose every part was timed.

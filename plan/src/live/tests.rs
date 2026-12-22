@@ -100,10 +100,11 @@ fn a_setup_is_what_yas_told() {
         .iter()
         .map(|lane| (lane.slots, lane.over))
         .collect();
-    let one = Slots(1);
+    // Copies of 1.5 MB, one under way and as many as the longest layer of 0.35 ms has time for.
+    let six = Slots(6);
     assert_eq!(
         slots,
-        [(Slots(8), None), (one, None), (one, Some(LaneId(1)))]
+        [(Slots(8), None), (six, None), (six, Some(LaneId(1)))]
     );
     // The host goes over each byte twice.
     let ms: Vec<f64> = (machine.devices.iter())

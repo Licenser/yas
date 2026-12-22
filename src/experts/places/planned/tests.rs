@@ -267,9 +267,13 @@ fn work_captured_ahead_of_a_plans_moves_picks_the_experts_they_leave() {
         let [(places, layers), (all, whole)] = laid(&[gpu]);
         plan(&places, &layers, &mut rng);
         let mut ahead = 0;
-        for at in 0..40 {
-            // The picks change now and then, and the plan brings the new ones.
-            let mut picks = StdRng::seed_from_u64(at / 10);
+        // When moves come depends on how fast the card is, so steps go on until some met a layer captured ahead.
+        for at in 0..1000 {
+            if at >= 40 && ahead > 0 {
+                break;
+            }
+            // The picks change every few steps, and the plan brings the new ones.
+            let mut picks = StdRng::seed_from_u64(at / 3);
             let x = tokens(1, &mut picks);
             let want = step(&all, &whole, &x);
             // SAFETY: a step's work reads a copy only once it is there, as in a model's pass.
