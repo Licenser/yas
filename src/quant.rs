@@ -2,6 +2,7 @@
 
 pub(crate) mod grids;
 pub mod int8;
+pub mod rounding;
 
 use crate::gguf::GgmlType;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
