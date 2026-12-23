@@ -12,6 +12,7 @@ use crate::installed::{Entry, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use clap::{Args, Parser, Subcommand};
+use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -105,9 +106,9 @@ pub struct Parts {
     tables: Vec<PathBuf>,
 
     /// LoRAs whose changes to the model apply to every request, each a GGUF file or an installed one's name, with
-    /// :<scale> after it to apply them that many times over; several add up.
+    /// :<scale> after it to apply them that many times over in place of the installed scale; several add up.
     #[arg(long, env = "YAS_LORA", value_delimiter = ',')]
-    lora: Vec<lora::Source>,
+    lora: Vec<LoraArg>,
 
     /// A Jinja file to write prompts with, in place of the model's own chat template.
     #[arg(long, env = "YAS_CHAT_TEMPLATE")]
@@ -121,6 +122,53 @@ pub struct Parts {
     /// Drafts with the model's own next-token layer (Qwen4, Mistral 5), which takes room on the GPU.
     #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
     own_drafts: bool,
+}
+
+/// A LoRA on the command line.
+#[derive(Clone, Debug, PartialEq)]
+struct LoraArg {
+    /// Its file, or the name of an installed one.
+    path: PathBuf,
+    scale: Option<f32>,
+}
+
+impl FromStr for LoraArg {
+    type Err = Infallible;
+
+    /// A path, or one with `:` and a scale after it.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let scaled = text.rsplit_once(':').and_then(|(path, scale)| {
+            let scale = scale.parse().ok().filter(|scale: &f32| scale.is_finite())?;
+            (!path.is_empty()).then_some((path, scale))
+        });
+        Ok(Self {
+            path: scaled.map_or(text, |(path, _)| path).into(),
+            scale: scaled.map(|(_, scale)| scale),
+        })
+    }
+}
+
+impl From<lora::Source> for LoraArg {
+    fn from(lora::Source { path, scale }: lora::Source) -> Self {
+        Self {
+            path,
+            scale: Some(scale),
+        }
+    }
+}
+
+impl From<LoraArg> for lora::Source {
+    fn from(LoraArg { path, scale }: LoraArg) -> Self {
+        Self {
+            path,
+            scale: scale.unwrap_or_else(lora::once),
+        }
+    }
+}
+
+/// The LoRAs of the command line that `loras` stand for.
+fn args(loras: Vec<lora::Source>) -> Vec<LoraArg> {
+    loras.into_iter().map(LoraArg::from).collect()
 }
 
 /// What a model is loaded with and how it runs, for every program that loads one.
@@ -245,15 +293,20 @@ fn data_folder(named: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf
 }
 
 impl Parts {
+    /// The files and scales of the LoRAs, once none goes by a name.
+    fn loras(&self) -> Vec<lora::Source> {
+        self.lora.iter().cloned().map(lora::Source::from).collect()
+    }
+
     /// The parts of the model in `file` as an installed one's.
     #[must_use]
     pub fn entry(self, model: PathBuf) -> Entry {
         Entry {
             model,
+            lora: self.loras(),
             drafter: self.drafter,
             own_drafts: self.own_drafts,
             tables: self.tables,
-            lora: self.lora,
             chat_template: self.chat_template,
         }
     }
@@ -263,8 +316,8 @@ impl Parts {
     /// # Errors
     ///
     /// [`ChosenError::OneLora`] when these have another number of LoRAs.
-    pub fn lora_entry(self, models: Vec<ModelName>) -> Result<LoraEntry, ChosenError> {
-        let one = <[lora::Source; 1]>::try_from(self.lora);
+    pub fn lora_entry(&self, models: Vec<ModelName>) -> Result<LoraEntry, ChosenError> {
+        let one = <[lora::Source; 1]>::try_from(self.loras());
         let [lora] = one.map_err(|_| ChosenError::OneLora)?;
         Ok(LoraEntry {
             lora: lora.path,
@@ -293,9 +346,9 @@ impl Parts {
         installed: &Installed,
         model: Option<&ModelName>,
     ) -> Result<Self, InstalledError> {
-        let loras = self.lora.into_iter();
-        let found = loras.map(|lora| installed.lora(lora, model));
-        self.lora = found.collect::<Result<_, _>>()?;
+        let loras = self.lora.iter();
+        let found = loras.map(|lora| installed.lora(&lora.path, lora.scale, model));
+        self.lora = args(found.collect::<Result<_, _>>()?);
         Ok(self)
     }
 
@@ -304,7 +357,7 @@ impl Parts {
     pub fn opening(&self) -> Asked {
         Asked {
             tables: self.tables.clone(),
-            loras: self.lora.clone(),
+            loras: self.loras(),
             cards: vec![Ordinal(0)],
             expert_profile: None,
             profiles: None,
@@ -346,7 +399,7 @@ impl Parts {
         };
         Self {
             tables: given(self.tables, entry.tables),
-            lora: given(self.lora, entry.lora),
+            lora: given(self.lora, args(entry.lora)),
             chat_template: self.chat_template.or(entry.chat_template),
             drafter,
             own_drafts,
@@ -396,7 +449,7 @@ impl ModelOptions {
         let drafts = entry.own_drafts || entry.drafter.is_some();
         let options = Self {
             parts: Parts {
-                lora: loras,
+                lora: args(loras),
                 ..Parts::default()
             },
             expert_profile: None,
@@ -468,7 +521,7 @@ impl ModelOptions {
     pub fn asked(&self) -> Asked {
         Asked {
             tables: self.parts.tables.clone(),
-            loras: self.parts.lora.clone(),
+            loras: self.parts.loras(),
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             profiles: None,
@@ -518,15 +571,15 @@ impl Chosen {
             _ => None,
         };
         let mut chosen = self.clone();
-        chosen.options.parts.lora = entry.map_or(loras, |entry| entry.lora);
+        chosen.options.parts.lora = args(entry.map_or(loras, |entry| entry.lora));
         chosen.options.parts = chosen.options.parts.found(installed, self.name.as_ref())?;
         Ok(chosen)
     }
 
     /// The LoRAs it is loaded with.
     #[must_use]
-    pub fn loras(&self) -> &[lora::Source] {
-        &self.options.parts.lora
+    pub fn loras(&self) -> Vec<lora::Source> {
+        self.options.parts.loras()
     }
 
     /// Everything asked of the model, which the server learns from its answers.

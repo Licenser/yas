@@ -465,7 +465,7 @@ impl Host {
         tracing::info!(
             "loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation"
         );
-        self.load.ready(engine, chosen.loras().to_vec());
+        self.load.ready(engine, chosen.loras());
         let running = Running {
             chosen,
             engine: thread,

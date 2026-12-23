@@ -1,7 +1,10 @@
-use super::{Chosen, ChosenError, Cli, Command, Manage, ModelOptions, Serving, data_folder};
+use super::{
+    Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Serving, data_folder,
+};
 use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal};
-use crate::installed::{Entry, Installed, LoraEntry};
+use crate::installed::{Entry, Installed};
+use crate::lora::Source;
 use crate::model::asked::DraftSource;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -188,18 +191,16 @@ fn a_lora_is_chosen_by_its_name() {
 fn a_model_changes_its_loras_alone() {
     let dir = tempfile::tempdir().unwrap();
     let installed = Installed(dir.path().to_owned());
+    let source = |path: &str| Source {
+        path: path.into(),
+        scale: 0.5,
+    };
     let entry = Entry {
         model: "/m.gguf".into(),
-        lora: vec!["/own.gguf".to_owned().into()],
+        lora: vec![source("/own.gguf")],
         ..Entry::default()
     };
     installed.add(&"tiny".parse().unwrap(), entry).unwrap();
-    let pi = LoraEntry {
-        lora: "/pi.gguf".into(),
-        scale: 0.5,
-        models: vec!["tiny".parse().unwrap()],
-    };
-    installed.add_lora(&"pi".parse().unwrap(), pi).unwrap();
     let args = [
         "yas",
         "run",
@@ -210,16 +211,32 @@ fn a_model_changes_its_loras_alone() {
         "/d.gguf",
     ];
     let first = choose(&args, &installed).unwrap();
-    let with = |loras: &[&str]| {
-        let loras = loras.iter().map(|&lora| lora.to_owned().into()).collect();
-        first.with_loras(loras, &installed)
-    };
-    for (loras, want) in [(&[][..], "/own.gguf"), (&["pi:2"], "/pi.gguf")] {
-        let next = with(loras).unwrap();
-        assert_eq!(next.loras(), [want.to_owned().into()]);
+    for (loras, want) in [
+        (vec![], "/own.gguf"),
+        (vec![source("/pi.gguf")], "/pi.gguf"),
+    ] {
+        let next = first.with_loras(loras, &installed).unwrap();
+        assert_eq!(next.loras(), [source(want)]);
         assert_eq!(next.options.asked().drafts, first.options.asked().drafts);
     }
-    assert!(with(&["tau"]).is_err());
+}
+
+/// A scale is what follows the last `:`, where that is a number; a path may hold one.
+#[test]
+fn a_lora_is_given_with_or_without_a_scale() {
+    let cases = [
+        ("/a/b.gguf", "/a/b.gguf", None),
+        ("/a/b.gguf:0.5", "/a/b.gguf", Some(0.5)),
+        ("b:-2", "b", Some(-2.0)),
+        ("a:b.gguf", "a:b.gguf", None),
+        ("a:2:3", "a:2", Some(3.0)),
+        ("a:nan", "a:nan", None),
+        (":2", ":2", None),
+    ];
+    for (text, path, scale) in cases {
+        let path = path.into();
+        assert_eq!(text.parse(), Ok(LoraArg { path, scale }), "{text}");
+    }
 }
 
 /// The next model takes over what was asked of the machine, but no file of the model before, nor what only a drafter

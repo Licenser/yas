@@ -11,10 +11,8 @@ use crate::model_files::{FileError, MetadataError, ModelFiles, TensorRef};
 use crate::weights::LowRank;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the name of a matrix ends with in a LoRA file, for the two halves of the change to it: from
@@ -23,41 +21,17 @@ const HALVES: [&str; 2] = [".lora_a", ".lora_b"];
 
 /// A LoRA file, and how many times over its changes apply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(from = "String", into = "String")]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     pub path: PathBuf,
+    #[serde(default = "once")]
     pub scale: f32,
 }
 
-impl FromStr for Source {
-    type Err = Infallible;
-
-    /// A path, or one with `:` and a scale after it.
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let scaled = text.rsplit_once(':').and_then(|(path, scale)| {
-            let scale = scale.parse().ok().filter(|scale: &f32| scale.is_finite())?;
-            (!path.is_empty()).then_some((path, scale))
-        });
-        let (path, scale) = scaled.unwrap_or((text, 1.0));
-        Ok(Self {
-            path: path.into(),
-            scale,
-        })
-    }
-}
-
-impl From<String> for Source {
-    fn from(text: String) -> Self {
-        let Ok(source) = text.parse();
-        source
-    }
-}
-
-impl From<Source> for String {
-    /// The text it is read from, its scale always with it, as a path may end like one.
-    fn from(Source { path, scale }: Source) -> Self {
-        format!("{}:{scale}", path.display())
-    }
+/// The scale of a LoRA that applies as it was trained.
+#[must_use]
+pub fn once() -> f32 {
+    1.0
 }
 
 /// Why a model cannot take on a LoRA.

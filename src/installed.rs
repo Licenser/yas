@@ -96,11 +96,21 @@ impl Entry {
 pub struct LoraEntry {
     pub lora: PathBuf,
     /// How many times over its changes apply.
-    #[serde(default = "once")]
+    #[serde(default = "lora::once")]
     pub scale: f32,
     /// The installed models it was made for.
     #[serde(rename = "for")]
     pub models: Vec<ModelName>,
+}
+
+impl LoraEntry {
+    /// Its file at `scale`, or without one at its own.
+    fn at(self, scale: Option<f32>) -> lora::Source {
+        lora::Source {
+            path: self.lora,
+            scale: scale.unwrap_or(self.scale),
+        }
+    }
 }
 
 /// An installed LoRA that a client asks for.
@@ -110,11 +120,6 @@ pub struct AskedLora {
     pub id: ModelName,
     /// How many times over its changes apply; none for the scale it was installed with.
     pub scale: Option<f32>,
-}
-
-/// The scale of a LoRA that applies as it was trained.
-fn once() -> f32 {
-    1.0
 }
 
 /// Why the installed models and LoRAs cannot be read or changed.
@@ -239,31 +244,37 @@ impl Installed {
         Ok(entry)
     }
 
-    /// The file `asked` stands for: an installed LoRA's where it is the name of one, whose scale multiplies the asked
-    /// one, or else itself. An installed LoRA goes only with the installed models it is for.
+    /// The LoRA that `path` stands for: an installed one where it is the name of one, or else a file. It applies at
+    /// `scale`, or without one as it was installed or trained. An installed LoRA goes only with the installed models it
+    /// is for.
     ///
     /// # Errors
     ///
-    /// [`InstalledError`] when `asked` is neither, or not for `model`.
+    /// [`InstalledError`] when `path` is neither, or not for `model`.
     pub fn lora(
         &self,
-        asked: lora::Source,
+        path: &Path,
+        scale: Option<f32>,
         model: Option<&ModelName>,
     ) -> Result<lora::Source, InstalledError> {
-        let Some(name) = asked.path.to_str().and_then(|text| text.parse().ok()) else {
-            return Ok(asked);
+        let name = path.to_str().and_then(|text| text.parse().ok());
+        let found = match &name {
+            Some(name) => self.find_lora(name)?,
+            None => None,
         };
-        let Some(entry) = self.find_lora(&name)? else {
-            let there = asked.path.exists();
-            return (there.then_some(asked)).ok_or(InstalledError::UnknownLora(name));
-        };
-        if let Some(model) = model {
-            self.check_for(&name, &entry, model)?;
+        match (name, found) {
+            (Some(name), Some(entry)) => {
+                if let Some(model) = model {
+                    self.check_for(&name, &entry, model)?;
+                }
+                Ok(entry.at(scale))
+            }
+            (Some(name), None) if !path.exists() => Err(InstalledError::UnknownLora(name)),
+            _ => Ok(lora::Source {
+                path: path.to_owned(),
+                scale: scale.unwrap_or_else(lora::once),
+            }),
         }
-        Ok(lora::Source {
-            path: entry.lora,
-            scale: entry.scale * asked.scale,
-        })
     }
 
     /// The file and scale of the installed LoRA `asked`, for the installed `model`.
@@ -279,10 +290,7 @@ impl Installed {
         let entry = (self.find_lora(&asked.id)?)
             .ok_or_else(|| InstalledError::UnknownLora(asked.id.clone()))?;
         self.check_for(&asked.id, &entry, model)?;
-        Ok(lora::Source {
-            path: entry.lora,
-            scale: asked.scale.unwrap_or(entry.scale),
-        })
+        Ok(entry.at(asked.scale))
     }
 
     /// Checks that the LoRA `name`, installed as `entry`, is for `model`.

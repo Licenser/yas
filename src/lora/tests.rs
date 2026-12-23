@@ -1,5 +1,5 @@
+use super::Loras;
 use super::fixture::{Pair, settings, source};
-use super::{Loras, Source};
 use crate::model_files::fixture::{Spec, model, spec};
 use crate::model_files::{NumberFormat, Value};
 use proptest::collection::vec;
@@ -247,24 +247,4 @@ fn changes_the_model_does_not_take_on_are_named() {
     read.changes("m.weight", [3, 2, 1]).unwrap();
     read.check(|_| true).unwrap();
     read.check(|_| false).unwrap();
-}
-
-#[test]
-fn a_source_is_a_path_with_or_without_a_scale() {
-    let cases = [
-        ("/a/b.gguf", "/a/b.gguf", 1.0),
-        ("/a/b.gguf:0.5", "/a/b.gguf", 0.5),
-        ("b:-2", "b", -2.0),
-        ("a:b.gguf", "a:b.gguf", 1.0),
-        ("a:2:3", "a:2", 3.0),
-        ("a:nan", "a:nan", 1.0),
-        (":2", ":2", 1.0),
-    ];
-    for (text, path, scale) in cases {
-        let want = Source {
-            path: path.into(),
-            scale,
-        };
-        assert_eq!(text.parse(), Ok(want), "{text}");
-    }
 }

@@ -4,6 +4,7 @@ use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
 use crate::gpu::Bytes;
 use crate::installed::{AskedLora, Entry, Installed, LoraEntry};
+use crate::lora::Source;
 use crate::markdown::to_html;
 use crate::model_files::{Metadata, Value as Stated};
 use crate::openai::{
@@ -311,7 +312,10 @@ async fn clients_choose_among_the_loras_for_a_model() {
     }
     let load = Arc::new(Load::default());
     load.begin(Arc::default(), None);
-    let on = ["/on.gguf:2", "/given.gguf"].map(|lora| lora.parse().unwrap());
+    let on = [("/on.gguf", 2.0), ("/given.gguf", 1.0)].map(|(path, scale)| Source {
+        path: path.into(),
+        scale,
+    });
     load.ready(handle(1000, 1).0, on.to_vec());
     let (models, mut switches) = Models::new(Some(installed));
     let app = router(load, models, None);

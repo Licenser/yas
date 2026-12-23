@@ -14,11 +14,10 @@ fn whole(root: &Path) -> Entry {
         drafter: Some(root.join("d.gguf")),
         own_drafts: false,
         tables: vec![root.join("t1.gguf"), root.join("t2.gguf")],
-        lora: vec![
-            format!("{}:0.5", root.join("l.gguf").display())
-                .parse()
-                .unwrap(),
-        ],
+        lora: vec![Source {
+            path: root.join("l.gguf"),
+            scale: 0.5,
+        }],
         chat_template: Some(root.join("c.jinja")),
     }
 }
@@ -54,7 +53,9 @@ fn a_model_may_be_written_by_hand() {
     let folder = dir.path().join("models");
     fs::create_dir(&folder).unwrap();
     let write = |text: &str| fs::write(installed.path(&name("mine")), text).unwrap();
-    write("# the small one\nmodel = \"m.gguf\"\nown-drafts = true\nlora = [\"l.gguf:2\"]\n");
+    write(
+        "# the small one\nmodel = \"m.gguf\"\nown-drafts = true\n[[lora]]\npath = \"l.gguf\"\nscale = 2\n",
+    );
     let found = installed.find(&name("mine")).unwrap().unwrap();
     assert_eq!(found.model, folder.join("m.gguf"));
     assert!(found.own_drafts);
@@ -90,8 +91,7 @@ fn a_lora_and_a_model_never_share_a_name() {
     assert_eq!(installed.names().unwrap(), [name("m")]);
 }
 
-/// A LoRA written by hand applies once over unless it says otherwise, its scale multiplies the command line's but gives way
-/// to a client's, and it goes only with its models; what is no name is a file.
+/// A LoRA written by hand applies once over unless it says otherwise, its scale gives way to the asked one, and it goes only with its models; what is no name is a file.
 #[test]
 fn a_lora_is_asked_for_by_name_or_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -101,18 +101,18 @@ fn a_lora_is_asked_for_by_name_or_file() {
         let text = format!("lora = \"l.gguf\"\nfor = [\"m\"]\n{scale}");
         fs::write(installed.lora_path(&name("pi")), text).unwrap();
     };
-    let ask = |text: &str, model: Option<&str>| {
-        let Ok(source) = text.parse::<Source>();
-        installed.lora(source, model.map(name).as_ref())
+    let ask = |path: &str, scale, model: Option<&str>| {
+        installed.lora(path.as_ref(), scale, model.map(name).as_ref())
     };
     let file = |scale| Source {
         path: dir.path().join("loras/l.gguf"),
         scale,
     };
     write("");
-    assert_eq!(ask("pi", Some("m")).unwrap(), file(1.0));
+    assert_eq!(ask("pi", None, Some("m")).unwrap(), file(1.0));
     write("scale = 0.5");
-    assert_eq!(ask("pi:3", None).unwrap(), file(1.5));
+    assert_eq!(ask("pi", None, None).unwrap(), file(0.5));
+    assert_eq!(ask("pi", Some(3.0), None).unwrap(), file(3.0));
     let client = |scale, model: &str| {
         let id = name("pi");
         installed.asked_lora(&AskedLora { id, scale }, &name(model))
@@ -121,11 +121,11 @@ fn a_lora_is_asked_for_by_name_or_file() {
     assert_eq!(client(Some(3.0), "m").unwrap(), file(3.0));
     let other = client(None, "n");
     assert!(matches!(other, Err(InstalledError::NotFor { .. })));
-    let other = ask("pi", Some("n"));
+    let other = ask("pi", None, Some("n"));
     assert!(matches!(other, Err(InstalledError::NotFor { .. })));
-    let unknown = ask("tau", Some("m"));
+    let unknown = ask("tau", None, Some("m"));
     assert!(matches!(unknown, Err(InstalledError::UnknownLora(_))));
-    let given = ask("/x.gguf:2", Some("n")).unwrap();
+    let given = ask("/x.gguf", Some(2.0), Some("n")).unwrap();
     assert_eq!(
         (given.path.as_path(), given.scale),
         (Path::new("/x.gguf"), 2.0)
