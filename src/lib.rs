@@ -9,6 +9,7 @@ pub mod calls;
 pub mod catalog;
 pub mod chat;
 pub mod cli;
+pub mod config;
 pub mod console;
 pub mod deepseek41;
 pub mod delta;

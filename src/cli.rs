@@ -11,7 +11,7 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{About, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
@@ -28,9 +28,21 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Where a command's settings come from beside the command line.
+#[derive(Clone, Debug, Args)]
+pub struct Settings {
+    /// A TOML file of options by their names, such as `port = 8080`, for what neither the command line nor the
+    /// environment sets; by default `~/.config/yas/config.toml`, if it is there.
+    #[arg(long, env = "YAS_CONFIG", value_name = "FILE")]
+    config: Option<PathBuf>,
+}
+
 /// How the server listens, and the model it runs.
 #[derive(Debug, Args)]
 pub struct Serving {
+    #[command(flatten)]
+    settings: Settings,
+
     /// The name of an installed model, or a model's file in GGUF or Strata's container, its first part
     /// when it is split; the server answers with a model only when one is given.
     #[arg(env = "YAS_MODEL")]
@@ -109,6 +121,8 @@ pub enum Manage {
         /// `~/.cache/huggingface`
         #[arg(long, env = "HF_HUB_CACHE", value_name = "FOLDER")]
         hub_cache: Option<PathBuf>,
+        #[command(flatten)]
+        settings: Settings,
     },
 }
 
@@ -211,7 +225,16 @@ pub struct ModelOptions {
     /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where the GPUs do not hold all
     /// experts: that leaves room for the model's, but the drafts may be kept less often. The model
     /// picks every token itself either way.
-    #[arg(long, env = "YAS_FULL_DRAFTER_PRECISION")]
+    #[arg(
+        long,
+        env = "YAS_FULL_DRAFTER_PRECISION",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
     full_drafter_precision: bool,
 
     /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none

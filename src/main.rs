@@ -1,6 +1,5 @@
 #![deny(clippy::pedantic)]
 
-use clap::Parser;
 use indicatif::DecimalBytes;
 use semver::Version;
 use std::collections::BTreeMap;
@@ -17,7 +16,8 @@ use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
 use yas::catalog::{self, Catalog, CatalogError, Item, Key};
-use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
+use yas::cli::{self, Chosen, ChosenError, Command, Manage, Parts, Serving};
+use yas::config::{self, ConfigError};
 use yas::console::Console;
 use yas::download::{DownloadError, Hub};
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
@@ -49,7 +49,6 @@ const WAITING: QueueDepth = QueueDepth(16);
 const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
     let console = Console::stderr();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -57,6 +56,14 @@ fn main() -> ExitCode {
         )
         .with_writer(console.clone())
         .init();
+    let cli = match config::parse() {
+        Ok(cli) => cli,
+        Err(ConfigError::Args(err)) => err.exit(),
+        Err(err) => {
+            tracing::error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let done = match cli.command {
         Command::Run(serving) => run(&Arc::from(serving), &console),
         Command::Manage(asked) => manage(asked, &console),
@@ -159,7 +166,9 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
         }
         Manage::Models => list(&installed)?,
         Manage::Catalog => list_catalog(&Catalog::built_in()?),
-        Manage::Install { name, hub_cache } => {
+        Manage::Install {
+            name, hub_cache, ..
+        } => {
             let hub = Hub::of_user(hub_cache).ok_or(StartError::NoHome)?;
             let path = install(&installed, &name, &hub, console)?;
             println!("installed {name} in {}", path.display());
