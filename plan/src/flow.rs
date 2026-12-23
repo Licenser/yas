@@ -9,7 +9,7 @@ use crate::plan::Item;
 use crate::scene::DOTS;
 use crate::units::{
     Bytes, DeviceId, ExpertId, LaneId, MoveCount, PlaceCount, PoolId, Rates, RunCount, Seconds,
-    StepCount,
+    StepCount, TokenCount,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -127,6 +127,10 @@ pub struct Flows {
     pub time: Seconds,
     /// The time the passes waited for moves.
     pub waited: Seconds,
+    /// The tokens that answers went on from after their prompts.
+    pub written: TokenCount,
+    /// The time those tokens took, what lies between the passes included.
+    pub writing: Seconds,
     /// By `LaneId`.
     pub lanes: Vec<LaneFlow>,
     /// The experts dropped from each pool, by `PoolId`.
@@ -148,6 +152,12 @@ impl Flows {
     pub fn passed(&mut self, time: Seconds, waited: Seconds) {
         self.time += time;
         self.waited += waited;
+    }
+
+    /// Counts `tokens` that an answer went on from, which took `time` from the ones before.
+    pub fn wrote(&mut self, tokens: TokenCount, time: Seconds) {
+        self.written.0 += tokens.0;
+        self.writing += time;
     }
 
     /// Counts a move of `bytes` over `lane` that `by` made.
@@ -198,6 +208,7 @@ impl AddAssign<&Self> for Flows {
         self.steps.0 += other.steps.0;
         self.time += other.time;
         self.waited += other.waited;
+        self.wrote(other.written, other.writing);
         add_each(&mut self.lanes, &other.lanes, |ours, theirs| {
             *ours += theirs
         });

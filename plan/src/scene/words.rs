@@ -72,15 +72,19 @@ pub(super) fn rate(rate: Rate) -> String {
     }
 }
 
-/// The steps a second and the share of their time they waited for moves, or that none were timed.
-pub(super) fn summary(steps: Option<PerSecond>, waited: Option<Share>) -> String {
-    match (steps, waited) {
-        (Some(steps), Some(waited)) => format!(
-            "steps {} · waited for moves {:.0}% of the time",
-            each(steps),
-            waited.0 * 100.0
-        ),
-        _ => "no steps timed".to_owned(),
+/// What the answer under way does, `tokens` a second where it writes, and the share of the passes' time `waited`.
+pub(super) fn summary(reading: bool, tokens: Option<PerSecond>, waited: Option<Share>) -> String {
+    let does = match tokens {
+        _ if reading => "reading the prompt".to_owned(),
+        Some(tokens) => format!("{} tok/s", figure(tokens)),
+        None => return "idle".to_owned(),
+    };
+    match waited {
+        Some(waited) => {
+            let percent = waited.0 * 100.0;
+            format!("{does} · waited for moves {percent:.0}% of the time")
+        }
+        None => does,
     }
 }
 
@@ -89,9 +93,13 @@ fn gib(bytes: Bytes) -> String {
 }
 
 fn each(per: PerSecond) -> String {
+    format!("{}/s", figure(per))
+}
+
+fn figure(per: PerSecond) -> String {
     match per.0 {
-        many if many >= 10.0 => format!("{many:.0}/s"),
-        few => format!("{few:.1}/s"),
+        many if many >= 10.0 => format!("{many:.0}"),
+        few => format!("{few:.1}"),
     }
 }
 

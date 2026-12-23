@@ -3,7 +3,7 @@ use crate::machine::Device;
 use crate::plan::Item;
 use crate::scene::DOTS;
 use crate::units::{
-    Bytes, DeviceId, ExpertId, LaneId, Layer, Measured, PoolId, Rate, Rates, Seconds,
+    Bytes, DeviceId, ExpertId, LaneId, Layer, Measured, PoolId, Rate, Rates, Seconds, TokenCount,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -13,6 +13,7 @@ use proptest::prelude::*;
 enum Event {
     Stepped(Seconds, Seconds),
     Passed(Seconds, Seconds),
+    Wrote(TokenCount, Seconds),
     Moved(LaneId, By, Bytes),
     Arrived(Shown),
     WaitedForSlot(LaneId),
@@ -26,6 +27,7 @@ fn record(flows: &mut Flows, event: &Event) {
     match *event {
         Event::Stepped(time, waited) => flows.stepped(time, waited),
         Event::Passed(time, waited) => flows.passed(time, waited),
+        Event::Wrote(tokens, time) => flows.wrote(tokens, time),
         Event::Moved(lane, by, bytes) => flows.moved(lane, by, bytes),
         Event::Arrived(shown) => flows.arrived(shown),
         Event::WaitedForSlot(lane) => flows.waited_for_slot(lane),
@@ -62,6 +64,7 @@ fn events() -> impl Strategy<Value = Vec<Event>> {
     let event = prop_oneof![
         (seconds(), seconds()).prop_map(|(time, waited)| Event::Stepped(time, waited)),
         (seconds(), seconds()).prop_map(|(time, waited)| Event::Passed(time, waited)),
+        (0_u64..64, seconds()).prop_map(|(tokens, time)| Event::Wrote(TokenCount(tokens), time)),
         (lane.clone(), by, bytes.clone()).prop_map(|(lane, by, b)| Event::Moved(lane, by, b)),
         arrived.prop_map(Event::Arrived),
         lane.prop_map(Event::WaitedForSlot),

@@ -57,7 +57,7 @@ proptest! {
         }
         flows.stepped(Seconds(f64::from(ticks) / 1024.0), Seconds(0.0));
         let now = Now { taken: Vec::new(), running: Vec::new(), reading: MoveCount(0) };
-        let scene = scene(&machine, &names, &flows, &now);
+        let scene = scene(&machine, &names, &flows, &now, false);
 
         let labels = labels(&scene);
         let pictures: Vec<Frame> = scene.components.iter().map(|part| part.picture).collect();

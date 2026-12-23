@@ -82,6 +82,8 @@ impl Shared {
 pub struct Watch {
     /// Set while a page asks, so that the engine records only then.
     watched: AtomicBool,
+    /// Whether the answer under way still reads its prompt.
+    reading: AtomicBool,
     shared: Mutex<Shared>,
 }
 
@@ -105,6 +107,16 @@ impl Watch {
     /// Takes `machine` as GLADOS's, with what the view calls its parts.
     pub fn machine(&self, machine: Arc<Machine>, names: Names) {
         self.shared().machine = Some((machine, names));
+    }
+
+    /// Takes whether the answer under way still reads its prompt.
+    pub fn reads(&self, reading: bool) {
+        self.reading.store(reading, Ordering::Relaxed);
+    }
+
+    /// Whether the answer under way still reads its prompt.
+    pub(crate) fn reading(&self) -> bool {
+        self.reading.load(Ordering::Relaxed)
     }
 
     /// Takes `now` as where things stand between answers, which a page is shown until a pass it watches tells.
@@ -187,11 +199,12 @@ impl Watch {
     /// What a page that asks at `at`, and again every `every`, is shown: the scene of the cut that
     /// [`Watch::ready`] has, drawn once for every page that shares it.
     pub fn asked(&self, at: Instant, every: Duration) -> Glados {
+        let reading = self.reading();
         self.ready(at, every, |cut, machine| {
             let draw = || {
                 let known = machine.zip(cut.now.as_ref());
-                let drawn =
-                    known.map(|((machine, names), now)| scene(machine, names, &cut.flows, now));
+                let drawn = known
+                    .map(|((machine, names), now)| scene(machine, names, &cut.flows, now, reading));
                 Glados { scene: drawn }
             };
             cut.shown.get_or_insert_with(draw).clone()

@@ -6,7 +6,7 @@ use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::plan::Item;
 use crate::units::{
     Bytes, DeviceId, LaneId, Layer, MoveCount, PlaceCount, PoolId, Rate, Rates, Saturation,
-    Seconds, Slots,
+    Seconds, Slots, TokenCount,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -67,7 +67,7 @@ fn quiet() -> Now {
 }
 
 fn shown(machine: &Machine, flows: &Flows, now: &Now) -> Scene {
-    scene(machine, &Names::of(machine), flows, now)
+    scene(machine, &Names::of(machine), flows, now, false)
 }
 
 fn what(scene: &Scene, id: ComponentId) -> What {
@@ -357,38 +357,42 @@ fn without_time_there_is_no_saturation() {
     );
 }
 
-/// The summary gives the steps a second and the share of their time waited, and says when none were timed.
+/// The summary tells an answer's tokens a second by its own time, a read of its prompt, or that there is no answer.
 #[test]
-fn the_summary_tells_the_steps_and_the_wait_or_that_none_were_timed() {
+fn the_summary_tells_how_fast_an_answer_goes() {
     let machine = live(1);
+    let summary = |flows: &Flows, reading| {
+        scene(&machine, &Names::of(&machine), flows, &quiet(), reading).summary
+    };
     let mut flows = Flows::default();
-    for _ in 0..30 {
-        flows.stepped(Seconds(2.0 / 30.0), Seconds(0.5 / 30.0));
+    assert_eq!(summary(&flows, false), "idle");
+    assert_eq!(summary(&flows, true), "reading the prompt");
+    flows.passed(Seconds(3.0), Seconds(0.0));
+    for _ in 0..20 {
+        flows.stepped(Seconds(0.05), Seconds(0.05));
+        flows.wrote(TokenCount(3), Seconds(0.05));
     }
-    let summary = |flows: &Flows| shown(&machine, flows, &quiet()).summary;
+    let waited = "waited for moves 25% of the time";
+    assert_eq!(summary(&flows, false), format!("60 tok/s · {waited}"));
     assert_eq!(
-        summary(&flows),
-        "steps 15/s · waited for moves 25% of the time"
+        summary(&flows, true),
+        format!("reading the prompt · {waited}")
     );
-    let mut untimed = Flows::default();
-    untimed.stepped(Seconds(0.0), Seconds(0.0));
-    assert_eq!(summary(&untimed), "no steps timed");
-    assert_eq!(summary(&Flows::default()), "no steps timed");
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Whatever the steps and their time, the least there is included, the summary reads in figures.
+    /// Whatever the tokens and the times, the least there is included, the summary reads in figures.
     #[test]
     fn the_summary_is_never_a_figure_that_is_none(
-        steps in 0_u32..1 << 20,
+        tokens in 0_u64..1 << 20,
         time in prop_oneof![Just(0.0), Just(f64::MIN_POSITIVE), 0.0..1e4],
         waited in 0.0..1.0,
     ) {
         let mut flows = Flows::default();
-        flows.steps.0 = u64::from(steps);
         flows.stepped(Seconds(time), Seconds(time * waited));
+        flows.wrote(TokenCount(tokens), Seconds(time));
         let summary = shown(&live(1), &flows, &quiet()).summary;
         prop_assert!(!summary.contains("NaN") && !summary.contains("inf"), "{}", summary);
     }

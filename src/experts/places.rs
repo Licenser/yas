@@ -484,7 +484,9 @@ impl<'a> Places<'a> {
 
     /// Ends the read under way with its answer, so that the next prompt's read is scored apart.
     pub fn end_read(&self) {
-        self.state().end_read();
+        let mut state = self.state();
+        state.watched.answered();
+        state.end_read();
     }
 
     /// Readies the places the cards hold for good for a read, between answers: the memory lent to experts goes back,
@@ -903,6 +905,11 @@ impl<'a> Places<'a> {
     #[must_use]
     pub fn most_of_a_step(&self) -> StepTokens {
         self.state().most_step
+    }
+
+    /// Counts `tokens` that the answer under way went on from, which took `time` from the ones before.
+    pub fn wrote(&self, tokens: TokenCount, time: Duration) {
+        self.state().watched.wrote(tokens, time);
     }
 
     /// Notes when the sampler got the logits of the last pass, none at an answer's start: from the first after a

@@ -231,9 +231,11 @@ pub struct Scene {
     pub steps: StepCount,
     /// The steps a second of the passes' time.
     pub steps_per_second: Option<PerSecond>,
+    /// The tokens a second of the time that answers took to write them.
+    pub tokens_per_second: Option<PerSecond>,
     /// The share of the passes' time they waited for moves.
     pub waited: Option<Share>,
-    /// The steps a second and the share waited, or how far a load has come, in words.
+    /// What the answer under way does and how fast, or how far a load has come, in words.
     pub summary: String,
     /// What the drawing shows, for who cannot see it.
     pub about: &'static str,
@@ -260,14 +262,15 @@ pub struct Scene {
 /// # Panics
 ///
 /// When a device of `machine` runs from a pool it does not have, as no checked machine does.
-pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene {
+pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now, reading: bool) -> Scene {
     let mut scene = undrawn(machine, names, flows, now);
+    scene.summary = words::summary(reading, scene.tokens_per_second, scene.waited);
     let words = words::tell(&mut scene);
     drawing::draw(machine, &mut scene, &words);
     scene
 }
 
-/// As [`scene`], with nothing in its place yet and no words but the names and the summary.
+/// As [`scene`], with nothing in its place yet and no words but the names.
 fn undrawn(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene {
     let time = flows.time;
     let (pool_cells, device_cells, columns, rows) = cells(machine);
@@ -418,12 +421,15 @@ fn undrawn(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene 
     }
 
     let steps_per_second = per(flows.steps.0 as f64, time).map(PerSecond);
+    let written = (flows.written.0 > 0).then_some(flows.written.0 as f64);
+    let tokens_per_second = written.and_then(|tokens| per(tokens, flows.writing));
     let waited = per(flows.waited.0, time).map(Share);
     Scene {
         steps: flows.steps,
         steps_per_second,
+        tokens_per_second: tokens_per_second.map(PerSecond),
         waited,
-        summary: words::summary(steps_per_second, waited),
+        summary: String::new(),
         about: "The machine's parts and links, each coloured by how busy it was",
         columns,
         rows,

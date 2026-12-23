@@ -12,6 +12,7 @@ use crate::experts::{Copies, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError};
 use crate::matrix::Space;
 use crate::stats::glados::Watch;
+use crate::tokens::TokenCount;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,9 +71,30 @@ impl Watched {
         self.watch.as_deref().is_some_and(Watch::watched)
     }
 
-    /// Begins an answer, whose first pass counts from its own start.
+    /// Begins an answer, whose first pass counts from its own start and reads its prompt.
     pub(super) fn answers(&mut self) {
         self.span = Span::Quiet;
+        self.reads(true);
+    }
+
+    /// Ends the answer under way.
+    pub(super) fn answered(&self) {
+        self.reads(false);
+    }
+
+    fn reads(&self, reading: bool) {
+        if let Some(watch) = &self.watch {
+            watch.reads(reading);
+        }
+    }
+
+    /// Counts `tokens` that the answer under way went on from, which took `time` from the ones before.
+    pub(super) fn wrote(&mut self, tokens: TokenCount, time: Duration) {
+        self.reads(false);
+        if self.watched() {
+            let tokens = units::TokenCount(u64::from(tokens.0));
+            self.flows.wrote(tokens, Seconds(time.as_secs_f64()));
+        }
     }
 
     /// Begins a pass or a poll between answers, which counts what it comes to where a page watches: from where the

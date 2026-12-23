@@ -1,10 +1,11 @@
 use super::{Span, Watched};
 use crate::stats::glados::Watch;
+use crate::tokens::TokenCount;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yas_plan::flow::Flows;
 use yas_plan::live::HOST;
-use yas_plan::units::MoveCount;
+use yas_plan::units::{self, MoveCount, Seconds};
 
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -33,6 +34,27 @@ fn an_unwatched_pass_counts_and_tells_nothing() {
     assert!(!asked);
     assert_eq!(watched.flows, Flows::default());
     assert_eq!(watched.waited, Duration::ZERO);
+}
+
+/// The tokens of an answer count with their time while a page watches, and end the read of its prompt either way.
+#[test]
+fn an_answers_tokens_count_while_a_page_watches() {
+    let (mut watched, watch) = watched();
+    let took = Duration::from_millis(500);
+    for (page, counted) in [(false, 0), (true, 3)] {
+        if page {
+            watch.cut(Instant::now(), EVERY);
+        }
+        watched.answers();
+        assert!(watch.reading());
+        watched.wrote(TokenCount(3), took);
+        assert!(!watch.reading());
+        assert_eq!(watched.flows.written, units::TokenCount(counted));
+    }
+    assert_eq!(watched.flows.writing, Seconds(0.5));
+    watched.answers();
+    watched.answered();
+    assert!(!watch.reading());
 }
 
 /// Passes that begin while a page watches tell it their time and what they counted; a step counts as one,

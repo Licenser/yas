@@ -112,7 +112,7 @@ proptest! {
     fn a_load_is_drawn_where_the_work_is_drawn_after_it(load in load()) {
         let machine = live(load.cards.len());
         let now = Now { taken: Vec::new(), running: Vec::new(), reading: MoveCount(0) };
-        let work = scene(&machine, &Names::of(&machine), &Flows::default(), &now);
+        let work = scene(&machine, &Names::of(&machine), &Flows::default(), &now, false);
         let drawn = loading(&load);
         let parts = |scene: &Scene| -> Vec<_> {
             scene.components.iter().map(|part| (part.look, part.picture)).collect()

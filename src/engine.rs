@@ -1168,7 +1168,13 @@ fn answer<'d, 'a>(
             logits = feed(conversation, &again);
         }
         let logits = logits.unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
-        gave = Some(Instant::now());
+        let now = Instant::now();
+        if let Some(before) = gave {
+            model
+                .places()
+                .wrote(TokenCount::of(tokens.len()), now - before);
+        }
+        gave = Some(now);
         logits
     });
     let drafts = (conversation.settle(model, before))
