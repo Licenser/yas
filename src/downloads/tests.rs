@@ -1,4 +1,7 @@
-use super::{AGAIN, Action, Arrived, Downloads, LOOK, Now, RENEW, Row, Unfit, fetch, in_words};
+use super::{
+    AGAIN, Action, Arrived, Downloads, LOOK, Now, RENEW, Row, Shown, Unfit, fetch, in_bytes,
+    in_words,
+};
 use crate::catalog::{Hex, RepoPath, Sources};
 use crate::download::DownloadError;
 use crate::download::tests::{Fixture, Manner};
@@ -57,11 +60,25 @@ fn name(text: &str) -> ModelName {
     text.parse().unwrap()
 }
 
-/// The row of what is called `id`.
+/// The row of what is called `id`, among the models or the LoRAs.
 fn row(downloads: &Downloads, id: &str) -> Row {
     let shown = downloads.shown().unwrap();
-    let mut rows = shown.families.into_iter().flat_map(|family| family.offers);
+    let models = shown.families.into_iter().flat_map(|its| its.offers);
+    let loras = shown.loras.into_iter().flat_map(|its| its.offers);
+    let mut rows = models.map(|its| its.row).chain(loras.map(|its| its.row));
     rows.find(|row| row.id == name(id)).unwrap()
+}
+
+/// Installs the user's own copy of the small model, under a name and in a family of the user's.
+fn add_own(server: &Fixture, downloads: &Downloads) {
+    let own = server.dir.path().join("small.gguf");
+    fs::write(&own, CONTENT).unwrap();
+    let entry = Entry {
+        model: own,
+        family: Some("M".parse().unwrap()),
+        ..Entry::default()
+    };
+    downloads.installed.add(&name("mine"), entry).unwrap();
 }
 
 /// How `id` stands, and what can be done with it.
@@ -105,7 +122,7 @@ fn what_is_asked_for_gets_installed() {
         downloads.order(&small, Action::Download).unwrap();
         assert_eq!(
             stand(&downloads, "m.small"),
-            ("0.0 GB".into(), Some(Action::Stop))
+            ("0.0 MB".into(), Some(Action::Stop))
         );
         install(&downloads, "m.small", "m.small");
         Ok::<_, Infallible>(())
@@ -137,7 +154,7 @@ fn a_stopped_download_goes_on_later() {
     let (told, action) = stand(&downloads, "m.small");
     assert_eq!(
         (told.as_str(), action),
-        ("0.0 GB downloaded", Some(Action::Continue))
+        ("0.0 MB downloaded", Some(Action::Continue))
     );
     // It may be asked for again before the thread that downloads has noticed.
     downloads.order(&small, Action::Continue).unwrap();
@@ -166,7 +183,7 @@ fn what_cannot_run_is_not_offered() {
         ("m.late", "needs yas 99.0.0"),
         ("m.late-l", "needs yas 99.0.0"),
         ("m.huge", "no room for 1152921.5 TB"),
-        ("m.l", "needs a M model"),
+        ("m.l", ""),
     ] {
         assert_eq!(stand(&downloads, id), (told.into(), None));
         assert!(
@@ -178,21 +195,46 @@ fn what_cannot_run_is_not_offered() {
     assert!(matches!(absent, Err(Unfit::NotInCatalog(_))));
     assert!(downloads.state().waiting.is_empty());
 
-    // The user's own copy, under a name and in a family of the user's.
-    let own = server.dir.path().join("small.gguf");
-    fs::write(&own, CONTENT).unwrap();
-    let entry = Entry {
-        model: own,
-        family: Some("M".parse().unwrap()),
-        ..Entry::default()
-    };
-    downloads.installed.add(&name("mine"), entry).unwrap();
+    add_own(&server, &downloads);
     assert_eq!(stand(&downloads, "m.small"), ("installed".into(), None));
-    let lora = row(&downloads, "m.l");
-    assert_eq!(lora.action, Some(Action::Download));
-    let told = lora.lora.map(|its| (its.does, its.license));
-    assert_eq!(told, Some(("rhymes".into(), "BSD".into())));
-    assert!(row(&downloads, "m.small").lora.is_none());
+    assert_eq!(stand(&downloads, "m.l").1, Some(Action::Download));
+}
+
+/// LoRAs are listed apart from the models, with what they do, and with what is missing while there is no model for them.
+#[test]
+fn loras_have_a_list_of_their_own() {
+    let (server, downloads) = downloads();
+    let ids = |shown: &Shown| -> [Vec<String>; 2] {
+        let models = shown.families.iter().flat_map(|its| &its.offers);
+        let loras = shown.loras.iter().flat_map(|its| &its.offers);
+        [
+            models.map(|its| its.row.id.to_string()).collect(),
+            loras.map(|its| its.row.id.to_string()).collect(),
+        ]
+    };
+    let shown = downloads.shown().unwrap();
+    let [models, loras] = ids(&shown);
+    assert_eq!(models, ["m.small", "m.late", "m.huge"]);
+    assert_eq!(loras, ["m.l", "m.late-l"]);
+    let its = &shown.loras[0];
+    let first = &its.offers[0];
+    assert_eq!((&*first.does, &*first.license), ("rhymes", "BSD"));
+    assert!(its.lacks.is_some());
+    add_own(&server, &downloads);
+    assert!(downloads.shown().unwrap().loras[0].lacks.is_none());
+}
+
+/// A size has a digit after the point in the largest unit that it fills.
+#[test]
+fn sizes_are_told_in_units_that_fit() {
+    for (bytes, told) in [
+        (205_792, "0.2 MB"),
+        (13_768_288, "13.8 MB"),
+        (38_245_170_000, "38.2 GB"),
+        (1_500_000_000_000, "1.5 TB"),
+    ] {
+        assert_eq!(in_bytes(Bytes(bytes)), told);
+    }
 }
 
 /// A page has the catalogs as they were last read, with a note on each that could not be.
@@ -203,7 +245,7 @@ fn a_page_shows_the_catalogs_as_they_are() {
     let text = fs::read_to_string(&file).unwrap();
     let shown = || {
         let shown = downloads.shown().unwrap();
-        let id = shown.families[0].offers[0].id.to_string();
+        let id = shown.families[0].offers[0].row.id.to_string();
         (id, shown.notes.len())
     };
     assert_eq!(shown(), ("m.small".into(), 0));

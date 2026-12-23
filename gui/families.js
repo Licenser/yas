@@ -7,8 +7,8 @@ const COUNT = new Intl.NumberFormat("en");
 // How far a pointer may move in a click, in pixels.
 const SLIP = 4;
 
-// The section of the family `name`, which stands open while `open` has it, and its body for the rows. What `about`
-// tells holds for the whole family.
+// The section called `name`, which stands open while `open` has it, with its head and its body for the rows. What
+// `about` tells holds for the whole family.
 export function section(name, about, open) {
   const whole = html("details", "family");
   whole.open = open.has(name);
@@ -24,10 +24,10 @@ export function section(name, about, open) {
   });
   const body = html("div", "family__body");
   const { "trained-by": by, context, license } = about;
-  const facts = [by, context && `context up to ${COUNT.format(context)} tokens`, license];
-  body.append(html("p", "family__facts", facts.filter(Boolean).join(" · ")));
+  const facts = [by, context && `context up to ${COUNT.format(context)} tokens`, license].filter(Boolean);
+  if (facts.length) body.append(html("p", "family__facts", facts.join(" · ")));
   whole.append(head, body);
-  return { whole, body };
+  return { whole, head, body };
 }
 
 // The row of a version called `name`, made by `by` and of `bytes`, with `action` last.

@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::catalog::{Catalogs, Key, Lack, Offer, RepoPath, Sources, size, version};
+use crate::catalog::{Catalogs, Item, Key, Lack, Offer, RepoPath, Sources, size, version};
 use crate::download::{DownloadError, Hub};
 use crate::gpu::Bytes;
 use crate::installed::{Family, Installed, InstalledError, ModelName};
@@ -55,9 +55,8 @@ impl Unfit {
             Self::NeedsYas { min, .. } => format!("needs yas {min}"),
             Self::NoRoom { missing, .. } => format!("no room for {}", in_bytes(*missing)),
             Self::Installed(InstalledError::There(_)) => "installed".into(),
-            Self::Installed(InstalledError::UnknownFamily(family)) => {
-                format!("needs a {family} model")
-            }
+            // Told once, of all LoRAs of the family.
+            Self::Installed(InstalledError::UnknownFamily(_)) => String::new(),
             other => other.to_string(),
         }
     }
@@ -174,7 +173,10 @@ pub struct Shown {
     folder: PathBuf,
     /// What is free there, in words; none where that is not told.
     free: Option<String>,
+    /// The families of the models.
     families: Vec<ShownFamily>,
+    /// The LoRAs, by the family that they are for.
+    loras: Vec<ShownLoras>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,36 +186,52 @@ struct ShownFamily {
     trained_by: String,
     license: String,
     context: TokenCount,
-    /// Its models, the smallest first, then its LoRAs.
-    offers: Vec<Row>,
+    /// Its models, the smallest first.
+    offers: Vec<ModelRow>,
 }
 
-/// Something that a catalog offers.
+/// The LoRAs for one family.
+#[derive(Debug, Serialize)]
+struct ShownLoras {
+    family: Family,
+    /// What is missing for any of them to be of use, in words.
+    lacks: Option<&'static str>,
+    offers: Vec<LoraRow>,
+}
+
+/// A model that a catalog offers.
+#[derive(Debug, Serialize)]
+struct ModelRow {
+    #[serde(flatten)]
+    row: Row,
+    /// The size of all it runs with.
+    bytes: Bytes,
+}
+
+/// A LoRA that a catalog offers.
+#[derive(Debug, Serialize)]
+struct LoraRow {
+    #[serde(flatten)]
+    row: Row,
+    does: String,
+    license: String,
+}
+
+/// What there is to tell of a model and of a LoRA alike.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Row {
     id: ModelName,
     /// The catalog that has it, unless that is yas's own.
     from: Option<Key>,
-    version: String,
+    name: String,
     made_by: String,
-    /// The size of all it runs with.
-    bytes: Bytes,
-    /// What there is to tell of a LoRA, if it is one.
-    lora: Option<LoraRow>,
     /// How it stands, in words.
     told: String,
     /// What can be done with it, if anything.
     action: Option<Action>,
     /// Why the last download of it failed.
     failure: Option<String>,
-}
-
-/// What there is to tell of a LoRA besides what every offer has.
-#[derive(Debug, PartialEq, Serialize)]
-struct LoraRow {
-    does: String,
-    license: String,
 }
 
 /// How a download, or something that may be one, stands: in words, and what can be done.
@@ -296,7 +314,8 @@ fn ratio(whole: usize, part: usize) -> f64 {
 fn in_bytes(bytes: Bytes) -> String {
     match ratio(bytes.0, 1_000_000_000) {
         more if more >= 1000.0 => format!("{:.1} TB", more / 1000.0),
-        few => format!("{few:.1} GB"),
+        few if few < 1.0 => format!("{:.1} MB", few * 1000.0),
+        some => format!("{some:.1} GB"),
     }
 }
 
@@ -521,39 +540,58 @@ impl Downloads {
         let models = entries.iter().map(|(_, entry)| &entry.model);
         let there = models.flat_map(|model| catalogs.of(model).map(|offer| offer.name));
         let there: BTreeSet<_> = there.collect();
-        let families = stands.into_iter().map(|(family, offers, stands)| {
-            let rows = offers.iter().zip(stands).map(|(offer, (stand, failure))| {
+        let (mut families, mut loras) = (Vec::new(), Vec::new());
+        for (family, offers, stands) in stands {
+            let (mut models, mut its) = (Vec::new(), Vec::new());
+            for (offer, (stand, failure)) in offers.iter().zip(stands) {
                 let own = offer.own();
                 let (told, action) = stand.unwrap_or_else(|| self.stand(offer, &there));
-                Row {
+                let row = Row {
                     id: offer.name.clone(),
                     from: offer.catalog.cloned(),
-                    version: own.name.clone(),
+                    name: own.name.clone(),
                     made_by: own.made_by.clone(),
-                    bytes: size(offer.parts()),
-                    lora: offer.lora().map(|lora| LoraRow {
-                        does: lora.does.clone(),
-                        license: lora.license.clone(),
-                    }),
                     told,
                     action,
                     failure,
+                };
+                match offer.item {
+                    Item::Model(_) => models.push(ModelRow {
+                        row,
+                        bytes: size(offer.parts()),
+                    }),
+                    Item::Lora(lora) => its.push(LoraRow {
+                        row,
+                        does: lora.does.clone(),
+                        license: lora.license.clone(),
+                    }),
                 }
-            });
-            ShownFamily {
-                family: family.name.clone(),
-                trained_by: family.trained_by.clone(),
-                license: family.license.clone(),
-                context: family.context,
-                offers: rows.collect(),
             }
-        });
+            if !models.is_empty() {
+                families.push(ShownFamily {
+                    family: family.name.clone(),
+                    trained_by: family.trained_by.clone(),
+                    license: family.license.clone(),
+                    context: family.context,
+                    offers: models,
+                });
+            }
+            if !its.is_empty() {
+                let known = self.installed.family(&family.name)?.is_some();
+                loras.push(ShownLoras {
+                    family: family.name.clone(),
+                    lacks: (!known).then_some("you have no model of this family yet"),
+                    offers: its,
+                });
+            }
+        }
         let notes = self.held().lacks.iter().map(Lack::to_string).collect();
         Ok(Shown {
             notes,
             folder: self.hub.cache().to_owned(),
             free: self.hub.room().ok().map(in_bytes),
-            families: families.collect(),
+            families,
+            loras,
         })
     }
 

@@ -76,10 +76,19 @@
     <div id="families"></div>
   </section>
   <section id="catalog" class="view models" aria-label="Catalog" hidden>
+    <nav class="parts" id="loras" aria-label="What to look for">
+      <a class="part" href="#catalog" target="_self">Models</a>
+      <a class="part" href="#loras" target="_self">LoRAs</a>
+    </nav>
     <p class="models__failure" id="catalog-failure" role="alert" hidden></p>
     <p class="models__place" id="catalog-place"></p>
     <div class="models__notes" id="catalog-notes" role="status"></div>
     <div id="catalog-families"></div>
+    <div id="catalog-loras" hidden>
+      <p class="loras__about">A LoRA adapts a model you have to one kind of work. Once downloaded, it can be switched on for its family on the <a href="#models" target="_self">Models page</a>.</p>
+      <p id="loras-none" hidden>The catalog has no LoRAs yet.</p>
+      <div id="loras-families"></div>
+    </div>
   </section>
   <section id="glados" class="view glados" aria-label="GLADOS" hidden>
     <p class="notice" id="glados-notice" role="status" hidden></p>

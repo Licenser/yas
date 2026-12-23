@@ -1,4 +1,5 @@
-// The catalog page: what can be downloaded, by its families, and how far each download is.
+// The catalog page: the models and, apart from them, the LoRAs that can be downloaded, by their families, and how far
+// each download is.
 import { fill, html, tell } from "./charts.js";
 import { row, rowButton, section } from "./families.js";
 import { KEY, Refused, Server } from "./server.js";
@@ -18,10 +19,16 @@ const place = document.getElementById("catalog-place");
 const noted = document.getElementById("catalog-notes");
 const failure = document.getElementById("catalog-failure");
 const list = document.getElementById("catalog-families");
+const loras = document.getElementById("catalog-loras");
+const none = document.getElementById("loras-none");
+const loraList = document.getElementById("loras-families");
+const parts = [...document.querySelectorAll(".part")];
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
-// The families that stand open, the rows by what they offer, and the families that they were drawn for.
+// The sections that stand open, those of LoRAs that were ever drawn, the rows by what they offer, and what they were
+// drawn for.
 const open = new Set();
+const met = new Set();
 const rows = new Map();
 let drawn = "";
 // How often the server was asked: an answer that a later one has overtaken is not drawn.
@@ -34,41 +41,71 @@ function fail(text) {
   failure.hidden = !text;
 }
 
-// The row of `offer`, and what tells in it how the offer stands.
-function add(offer) {
+// What tells how `offer` stands, for the end of its row, and why its download failed, for below that.
+function stand(offer) {
   const its = { action: null };
   its.told = html("span", "offer__told");
   its.button = rowButton(() => press(offer.id));
   its.failure = html("p", "offer__failure");
   const last = html("span", "offer__last");
   last.append(its.told, its.button);
-  const name = `${offer.version}${offer.lora ? " (LoRA)" : ""}${offer.from ? ` · from ${offer.from}` : ""}`;
-  const line = row(name, offer["made-by"], offer.bytes, last);
-  line.classList.add("offer");
   rows.set(offer.id, its);
-  return [line, its.failure];
+  return { last, failure: its.failure };
 }
 
-// Draws the sections of `families`. Those with a download begun stand open, or all where there is none.
-function build(families) {
+const from = (offer) => offer.from && `from ${offer.from}`;
+
+// The row of the model `offer`.
+function addModel(offer) {
+  const { last, failure } = stand(offer);
+  const name = [offer.name, from(offer)].filter(Boolean).join(" · ");
+  const line = row(name, offer["made-by"], offer.bytes, last);
+  line.classList.add("offer");
+  return [line, failure];
+}
+
+// The row of the LoRA `offer`, which leads with what it does.
+function addLora(offer) {
+  const { last, failure } = stand(offer);
+  const facts = [offer["made-by"], offer.license, from(offer)].filter(Boolean).join(" · ");
+  const what = html("div", "lora__what");
+  what.append(html("p", "lora__does", offer.does), html("p", "lora__facts", facts));
+  const line = html("div", "lora");
+  line.append(html("span", "lora__name", offer.name), what, last);
+  return [line, failure];
+}
+
+// Draws the sections of `families` and `adapters`. Of the families, those with a download begun stand open, or all
+// where there is none.
+function build(families, adapters) {
   const begun = families.filter(({ offers }) =>
     offers.some(({ action, failure }) => failure || action === "stop" || action === "continue"));
   if (!drawn) for (const { family } of begun.length ? begun : families) open.add(family);
   rows.clear();
   list.replaceChildren(...families.map((its) => {
     const { whole, body } = section(its.family, its, open);
-    body.append(...its.offers.flatMap(add));
+    body.append(...its.offers.flatMap(addModel));
+    return whole;
+  }));
+  none.hidden = adapters.length > 0;
+  loraList.replaceChildren(...adapters.map(({ family, lacks, offers }) => {
+    const name = `For ${family}`;
+    if (!met.has(name)) open.add(name);
+    met.add(name);
+    const { whole, head, body } = section(name, {}, open);
+    if (lacks) head.append(html("span", "family__lacks", lacks));
+    body.append(...offers.flatMap(addLora));
     return whole;
   }));
 }
 
 // Draws the catalogs as told.
-function draw({ folder, free, notes, families }) {
+function draw({ folder, free, notes, families, loras: adapters }) {
   tell(place, `Downloads go to ${folder}${free ? `, ${free} free` : ""}`);
   fill(noted, ...notes.map((note) => html("p", "", note)));
-  const offers = families.flatMap((family) => family.offers);
-  const lasting = JSON.stringify(families, (key, value) => (PASSING.has(key) ? undefined : value));
-  if (lasting !== drawn) build(families);
+  const offers = [...families, ...adapters].flatMap((its) => its.offers);
+  const lasting = JSON.stringify([families, adapters], (key, value) => (PASSING.has(key) ? undefined : value));
+  if (lasting !== drawn) build(families, adapters);
   drawn = lasting;
   for (const { id, told, action, failure } of offers) {
     const its = rows.get(id);
@@ -127,6 +164,18 @@ function wake() {
   if (next === null) look();
 }
 
-addEventListener("hashchange", wake);
+// Shows the part of the catalog that the address names, the models where it names none.
+function turn() {
+  const adapters = location.hash === "#loras";
+  list.hidden = adapters;
+  loras.hidden = !adapters;
+  for (const part of parts) {
+    if ((part.hash === "#loras") === adapters) part.setAttribute("aria-current", "page");
+    else part.removeAttribute("aria-current");
+  }
+  wake();
+}
+
+addEventListener("hashchange", turn);
 document.addEventListener("visibilitychange", wake);
-wake();
+turn();
