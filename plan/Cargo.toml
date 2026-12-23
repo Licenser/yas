@@ -28,3 +28,7 @@ vstd = "=0.0.0-2026-12-20-0236"
 
 [dev-dependencies]
 proptest = "1.12.0"
+
+# Verus sets it where it checks the proofs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

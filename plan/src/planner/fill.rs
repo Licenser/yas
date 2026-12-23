@@ -7,7 +7,12 @@
 //! what that means: no free place and no swap with an expert that memory holds too would pay, as long as
 //! the lists are in order and a swap pays the more the colder the expert that leaves. [`rests_alone`] says the same
 //! of those that would have to come back to memory first.
+//! `priced` shows that prices as the planner reckons them meet what both ask for.
 //! It takes as given what `pays` and `time` say, and [`hottest`].
+// Verus checks this file as a crate of its own, whose modules it looks for beside it.
+#[cfg(verus_only)]
+#[path = "fill/priced.rs"]
+mod priced;
 #[cfg(test)]
 mod tests;
 
@@ -1074,11 +1079,15 @@ pub proof fn rests(all: Places, start: Left, w: int, one: Waiting, p: Pays)
                 <= j < all.twice[t].len() && before(
                 #[trigger] all.twice[s][i],
                 #[trigger] all.twice[t][j],
-            ) && p(w as usize, Some(all.twice[t][j].expert)) ==> p(
+            ) && colder(all.twice[t][j].heat, one.heat) && p(
                 w as usize,
-                Some(all.twice[s][i].expert),
-            ),
-        forall|e: u32| #[trigger] p(w as usize, Some(e)) ==> p(w as usize, None),
+                Some(all.twice[t][j].expert),
+            ) ==> p(w as usize, Some(all.twice[s][i].expert)),
+        forall|s: int, i: int|
+            0 <= s < all.bytes.len() && 0 <= i < all.twice[s].len() && colder(
+                (#[trigger] all.twice[s][i]).heat,
+                one.heat,
+            ) && p(w as usize, Some(all.twice[s][i].expert)) ==> p(w as usize, None),
     ensures
         forall|s: int|
             0 <= s < all.bytes.len() && all.bytes[s] >= one.bytes && #[trigger] all.free[s] > 0
@@ -1147,11 +1156,15 @@ pub proof fn rests_alone(all: Places, start: Left, w: int, one: Waiting, p: Pays
                 < all.alone[s].len() && before(
                 #[trigger] all.alone[s][j],
                 #[trigger] all.alone[s][i],
-            ) && p(w as usize, Some(all.alone[s][i].expert)) ==> p(
+            ) && colder(all.alone[s][i].heat, one.heat) && p(
                 w as usize,
-                Some(all.alone[s][j].expert),
-            ),
-        forall|e: u32| #[trigger] p(w as usize, Some(e)) ==> p(w as usize, None),
+                Some(all.alone[s][i].expert),
+            ) ==> p(w as usize, Some(all.alone[s][j].expert)),
+        forall|s: int, i: int|
+            0 <= s < all.alone_bytes.len() && 0 <= i < all.alone[s].len() && colder(
+                (#[trigger] all.alone[s][i]).heat,
+                one.heat,
+            ) && p(w as usize, Some(all.alone[s][i].expert)) ==> p(w as usize, None),
     ensures
         forall|s: int, i: int|
             0 <= s < all.alone_bytes.len() && all.alone_bytes[s] >= one.bytes && 0 <= i
