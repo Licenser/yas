@@ -185,7 +185,7 @@ proptest! {
 
     /// However the reads split the matrices and whichever go where, the reads of a load tell its
     /// progress each byte once it is in place, those in memory and those on the GPU apart, and that
-    /// they lock the memory for the GPU last.
+    /// they lock the memory for the GPU last. Told ahead or not, what a read is to bring is told once.
     #[test]
     fn a_read_tells_each_byte_it_places(
         architecture in architecture(),
@@ -194,6 +194,7 @@ proptest! {
         readers in 1..=3usize,
         on_gpu in proptest::array::uniform4(any::<bool>()),
         reads in 1..=2usize,
+        ahead: bool,
     ) {
         let gpu = gpu_of(architecture);
         let progress = Arc::new(LoadProgress::default());
@@ -220,12 +221,17 @@ proptest! {
         let readers = Readers(readers.try_into().unwrap());
         for gguf in &files {
             let mut plan = Plan::new(gguf);
+            let before = progress.snapshot().read.total;
             for (m, &on) in matrices(gguf).iter().zip(&on_gpu) {
                 if on {
                     plan.gpu(gpu, *m).unwrap();
                 } else {
                     plan.memory(*m);
                 }
+            }
+            if ahead {
+                plan.expect();
+                prop_assert!(progress.snapshot().read.total > before);
             }
             plan.read_with(sizes, readers).unwrap();
         }
@@ -239,8 +245,13 @@ proptest! {
                 total: bytes,
             }
         };
+        let both = |one: Tally, other: Tally| Tally {
+            done: Bytes(one.done.0 + other.done.0),
+            total: Bytes(one.total.0 + other.total.0),
+        };
         let told = progress.snapshot();
         prop_assert_eq!(told.memory, placed(false));
+        prop_assert_eq!(told.read, both(placed(false), placed(true)));
         prop_assert_eq!(told.on_gpus(), placed(true));
         prop_assert!(told.gpus.keys().all(|&to| to == gpu.ordinal()));
         let locks = on_gpu.contains(&true) && on_gpu.contains(&false);

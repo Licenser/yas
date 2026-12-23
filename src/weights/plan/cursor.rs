@@ -53,6 +53,19 @@ impl Chunk {
     pub fn bytes(&self) -> usize {
         self.parts.iter().map(|part| part.len).sum()
     }
+
+    /// The bytes of the file that it holds pieces of, those of several counted once.
+    #[must_use]
+    pub fn distinct(&self) -> usize {
+        // The parts lie by where they begin.
+        let mut to = 0;
+        let new = self.parts.iter().map(|part| {
+            let (from, end) = (part.from.max(to), part.from + part.len);
+            to = to.max(end);
+            end.saturating_sub(from)
+        });
+        new.sum()
+    }
 }
 
 /// How far the pieces have been read: one pass through each file, every piece front to back.

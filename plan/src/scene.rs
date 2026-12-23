@@ -2,11 +2,13 @@
 //! was over some steps, laid out on a grid for a page to draw.
 
 mod drawing;
+mod loading;
 #[cfg(test)]
 mod tests;
 mod words;
 
 pub use drawing::{DOT, DOTS, Frame, LETTERING, Label, Lettering, Look, Point};
+pub use loading::{Coming, Load, loading};
 
 use crate::flow::{DeviceWork, Flows, Moves, Now, Shown};
 use crate::machine::Machine;
@@ -82,12 +84,15 @@ pub const SHADES: [&str; LEAST.len() + 2] = [
     "100% and up",
 ];
 
-/// A step of the scale saturation is drawn on, by its place in [`SHADES`].
+/// A step of the scale saturation is drawn on, by its place in [`SHADES`], or the shade after them all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Shade(usize);
 
 impl Shade {
+    /// That of weights a load brings.
+    pub const COMING: Self = Self(SHADES.len());
+
     /// The shade of `saturation`, where there is one.
     pub fn of(saturation: Option<Saturation>) -> Self {
         let reached = |saturation: Saturation| {
@@ -95,6 +100,24 @@ impl Shade {
             Self(1 + reached.count())
         };
         saturation.map_or(Self(0), reached)
+    }
+}
+
+/// The bar under a part's picture.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Bar {
+    /// How long it is, 1 being all of its track; more where the part was busier than it can be.
+    pub share: f64,
+    pub shade: Shade,
+}
+
+impl Bar {
+    /// That of a part of `saturation`.
+    fn of(saturation: Option<Saturation>) -> Self {
+        Self {
+            share: saturation.map_or(0.0, |saturation| saturation.0),
+            shade: Shade::of(saturation),
+        }
     }
 }
 
@@ -125,6 +148,7 @@ pub struct Component {
     pub saturation: Option<Saturation>,
     pub shade: Shade,
     pub source: Source,
+    pub bar: Option<Bar>,
     pub look: Look,
     /// Where its picture is drawn.
     pub picture: Frame,
@@ -179,6 +203,8 @@ pub enum Linked {
     },
     /// A device that runs the experts its pool holds; its saturation is of those runs alone.
     Runs,
+    /// The way of a load's weights, as fast as they come, with so many dots under way.
+    Weights { rate: Option<Rate>, dots: usize },
 }
 
 /// A link between two components, and how busy it was.
@@ -207,8 +233,10 @@ pub struct Scene {
     pub steps_per_second: Option<PerSecond>,
     /// The share of the passes' time they waited for moves.
     pub waited: Option<Share>,
-    /// The steps a second and the share waited, in words.
+    /// The steps a second and the share waited, or how far a load has come, in words.
     pub summary: String,
+    /// What the drawing shows, for who cannot see it.
+    pub about: &'static str,
     /// How many columns and rows the cells take.
     pub columns: Column,
     pub rows: Row,
@@ -218,7 +246,8 @@ pub struct Scene {
     pub cards: Vec<Frame>,
     /// The queues by the `LaneId` of their own lane, then the devices' runs by `DeviceId`.
     pub links: Vec<Link>,
-    pub shades: [&'static str; SHADES.len()],
+    /// What each shade stands for, where the drawing goes by saturation.
+    pub shades: &'static [&'static str],
     /// The width and height of the drawing.
     pub size: Point,
     pub lettering: Lettering,
@@ -232,6 +261,14 @@ pub struct Scene {
 ///
 /// When a device of `machine` runs from a pool it does not have, as no checked machine does.
 pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene {
+    let mut scene = undrawn(machine, names, flows, now);
+    let words = words::tell(&mut scene);
+    drawing::draw(machine, &mut scene, &words);
+    scene
+}
+
+/// As [`scene`], with nothing in its place yet and no words but the names and the summary.
+fn undrawn(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene {
     let time = flows.time;
     let (pool_cells, device_cells, columns, rows) = cells(machine);
     let pool = |pool: PoolId| ComponentId(u32::from(pool.0));
@@ -270,6 +307,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
             saturation,
             shade: Shade::of(saturation),
             source,
+            bar: Some(Bar::of(saturation)),
             look: Look::default(),
             picture: Frame::default(),
             label: Label::default(),
@@ -307,6 +345,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
             } else {
                 Source::Modelled
             },
+            bar: Some(Bar::of(saturation)),
             look: Look::default(),
             picture: Frame::default(),
             label: Label::default(),
@@ -380,23 +419,22 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
 
     let steps_per_second = per(flows.steps.0 as f64, time).map(PerSecond);
     let waited = per(flows.waited.0, time).map(Share);
-    let mut scene = Scene {
+    Scene {
         steps: flows.steps,
         steps_per_second,
         waited,
         summary: words::summary(steps_per_second, waited),
+        about: "The machine's parts and links, each coloured by how busy it was",
         columns,
         rows,
         components,
         cards: Vec::new(),
         links,
-        shades: SHADES,
+        shades: &SHADES,
         size: Point::default(),
         lettering: LETTERING,
         dot: DOT,
-    };
-    drawing::draw(machine, &mut scene);
-    scene
+    }
 }
 
 /// So much a second of `time`, where any passed.

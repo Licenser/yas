@@ -41,7 +41,7 @@ proptest! {
             gpus.iter().map(|&(gpu, bytes)| (Ordinal(gpu), Bytes(bytes))).collect()
         };
         for (memory, gpus) in &reads {
-            progress.expect(Bytes(*memory), named(gpus));
+            progress.expect(Bytes(0), Bytes(*memory), named(gpus));
         }
         let came = &reads[..done.min(reads.len())];
         for (memory, gpus) in came {

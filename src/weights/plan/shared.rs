@@ -71,6 +71,7 @@ impl<'a> Plan<'a> {
             files,
             slots,
             locks,
+            apart,
             ..
         } = self;
         // New weights need memory beside what is held, which counts as free.
@@ -109,8 +110,8 @@ impl<'a> Plan<'a> {
             Bytes(lacks.values().map(|(extent, _)| extent.at.len()).sum()),
             bytes(&from_there),
         );
-        let progress = files.progress();
-        progress.expect(read, slots.iter().filter_map(Slot::to_gpu));
+        let progress = apart.as_ref().unwrap_or(files.progress());
+        progress.expect(read, read, slots.iter().filter_map(Slot::to_gpu));
         progress.enter(Phase::Reading);
         let mut memory = share.map().map_err(ReadError::Memory)?;
         let anew = !extents.iter().any(|extent| share.is_filled(extent));
@@ -131,8 +132,9 @@ impl<'a> Plan<'a> {
         if !copies.is_empty() {
             let path = share.path();
             let how = (sizes, readers, buffers(to_gpus, read, free));
-            (timed, _) =
-                Stream::new(vec![path.as_path()], from_there, copies, how, progress).run()?;
+            (timed, _) = Stream::new(vec![path.as_path()], from_there, copies, how, progress)
+                .kept_in_memory()
+                .run()?;
         }
         files.copied(distinct(&pieces));
         let (matrices, starts): (Vec<Matrix<'a>>, Vec<usize>) = (slots.iter().zip(starts))

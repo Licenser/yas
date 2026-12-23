@@ -22,16 +22,22 @@ fn load(memory: usize, gpus: usize, steps: &[(u16, u16)]) -> Vec<Snapshot> {
     to_gpus.sort_unstable();
     let reading = to_memory.into_iter().zip(to_gpus).map(|(m, g)| Snapshot {
         phase: Phase::Reading,
+        cards: Vec::new(),
+        read: Tally::default(),
         memory: at(memory, m),
         gpus: [(Ordinal(0), at(gpus, g))].into(),
     });
     let opening = Snapshot {
         phase: Phase::Opening,
+        cards: Vec::new(),
+        read: Tally::default(),
         memory: at(0, 0),
         gpus: BTreeMap::new(),
     };
     let locking = Snapshot {
         phase: Phase::Locking,
+        cards: Vec::new(),
+        read: Tally::default(),
         memory: at(memory, 1000),
         gpus: [(Ordinal(0), at(gpus, 1000))].into(),
     };

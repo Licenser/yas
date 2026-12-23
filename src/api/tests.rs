@@ -5,7 +5,7 @@ use crate::download::Hub;
 use crate::downloads::Downloads;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{AskedLora, Entry, Installed, LoraEntry};
 use crate::lora::Source;
 use crate::markdown::to_html;
@@ -1033,7 +1033,8 @@ async fn a_page_is_told_of_glados_and_the_stats_while_it_is_open() {
     assert_eq!(start.elapsed(), Duration::from_secs(2));
 }
 
-/// A page stays open through a load, and is told once why there is no model; the end of the server ends it.
+/// A page stays open through a load, which it is told of once it is known where the model goes, and is told once why
+/// there is no model; the end of the server ends it.
 #[tokio::test(start_paused = true)]
 async fn a_page_is_told_on_through_a_load_until_the_server_ends() {
     let load = Arc::new(Load::default());
@@ -1041,11 +1042,23 @@ async fn a_page_is_told_on_through_a_load_until_the_server_ends() {
     let mut live = response.into_body().into_data_stream();
     let away = |why: &str| ("away".to_owned(), json!(why));
     assert_eq!(told(&mut live).await, away("no model is loaded"));
-    load.begin(None, Vec::new(), Arc::default(), None);
+    let progress = Arc::<LoadProgress>::default();
+    load.begin(None, Vec::new(), Arc::clone(&progress), None);
     assert_eq!(told(&mut live).await, away("the model is loading"));
+    progress.onto(vec![Ordinal(0)]);
+    let step = |told: (String, Value)| (told.0, told.1["summary"].clone());
+    let summary = |words: &str| ("load".to_owned(), json!(words));
+    assert_eq!(step(told(&mut live).await), summary("opening the model"));
+    progress.expect(Bytes(4_000_000), Bytes(0), [(Ordinal(0), Bytes(4_000_000))]);
+    progress.enter(Phase::Reading);
+    progress.read(Bytes(1_000_000));
+    let reading = "reading the weights · 1 of 4 MB · 2 MB/s";
+    assert_eq!(step(told(&mut live).await), summary(reading));
     let (engine, _jobs) = handle(1000, 1);
     load.ready(engine);
-    assert_eq!(told(&mut live).await.0, "scene");
+    // The load stays drawn until the next stats, as this engine tells of no machine.
+    assert_eq!(told(&mut live).await.0, "stats");
+    assert_eq!(told(&mut live).await, ("scene".into(), Value::Null));
     assert_eq!(told(&mut live).await.0, "stats");
     load.end();
     assert!(live.next().await.is_none());
@@ -1105,7 +1118,7 @@ async fn loading_tells_the_step_and_the_bytes_placed() {
     let load = Arc::new(Load::default());
     let progress = Arc::<LoadProgress>::default();
     load.begin(None, Vec::new(), Arc::clone(&progress), None);
-    progress.expect(Bytes(4 << 30), []);
+    progress.expect(Bytes(4 << 30), Bytes(4 << 30), []);
     progress.enter(Phase::Reading);
     progress.in_memory(Bytes(1 << 30));
     let (status, body) = call(app(load), loading()).await;

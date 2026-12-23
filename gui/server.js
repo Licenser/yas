@@ -68,8 +68,8 @@ export class Server {
     return (await this.ask(`/api/experts${by}`)).json();
   }
 
-  // What the GLADOS page shows, as it changes: GLADOS's `scene` of its work, the `stats` of the answers, or why there
-  // is no model to tell of, `away`.
+  // What the GLADOS page shows, as it changes: GLADOS's `scene` of its work, the `stats` of the answers, how far the
+  // model's `load` has come, or why there is no model to tell of, `away`.
   async *live(signal) {
     const response = await this.ask("/api/glados", undefined, signal);
     for await (const data of events(response.body)) yield JSON.parse(data);

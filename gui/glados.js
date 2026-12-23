@@ -24,8 +24,8 @@ const RAISED = colour("--raised");
 const BORDER = colour("--border");
 const ACCENT = colour("--accent-ink");
 const MONO = colour("--mono");
-// Each shade of saturation by the heat colours, the brightest for 100% and up.
-const SHADE = ["--heat-0", "--heat-1", "--heat-2", "--heat-3", "--heat-4", "--heat-6"].map(colour);
+// Each shade of saturation by the heat colours, the brightest for 100% and up, then that of weights a load brings.
+const SHADE = ["--heat-0", "--heat-1", "--heat-2", "--heat-3", "--heat-4", "--heat-6", "--accent"].map(colour);
 const GOLD = "#c9a646";
 const METAL = "#9aa0aa";
 const DARK = "#16171b";
@@ -115,11 +115,11 @@ function drawCard(layer, { x, y, width, height }) {
 
 const PICTURES = { drive, dimms, chips, package: package_, die };
 
-// How busy a part was, as a bar under its picture on a track as long as 100%; past its end where above that.
-function meter(group, w, h, saturation, body) {
+// The bar under a part's picture on a track as long as 100%; past its end where above that.
+function meter(group, w, h, { share, shade }) {
   rect(group, 0, h - 5, w, 5, BORDER, { rx: 2 });
-  rect(group, 0, h - 5, Math.min(saturation ?? 0, 1) * w, 5, body, { rx: 2 });
-  if (saturation > 1) rect(group, w - 4, h - 8, 4, 11, ACCENT);
+  rect(group, 0, h - 5, Math.min(share, 1) * w, 5, SHADE[shade], { rx: 2 });
+  if (share > 1) rect(group, w - 4, h - 8, 4, 11, ACCENT);
 }
 
 // What each part and link's hover panel says, by its key, as of the latest scene.
@@ -153,10 +153,9 @@ map.addEventListener("pointerleave", () => {
 
 function drawPart(layer, part, key) {
   const { x, y, width, height } = part.picture;
-  const body = SHADE[part.shade];
   const group = element("g", { transform: `translate(${x},${y})`, "data-hover": key }, layer);
-  PICTURES[part.look](group, width, height - 8, body);
-  meter(group, width, height, part.saturation, body);
+  PICTURES[part.look](group, width, height - 8, SHADE[part.shade]);
+  if (part.bar) meter(group, width, height, part.bar);
 }
 
 // The label's lines in the scene's lettering, on a plate.
@@ -177,12 +176,12 @@ const GOLDEN = 0.618;
 
 const curve = ([a, b, c, d]) => `M${a.x},${a.y} C${b.x},${b.y} ${c.x},${c.y} ${d.x},${d.y}`;
 
-// Dots `width` wide that run along the link for each of the latest moves of `way`, forwards where it goes as drawn,
-// each in a place of its own however many there are.
-function drawMoves(layer, id, way, forward, width) {
-  way.recent.forEach((move, at) => {
-    const fill = move.by === "plan" ? INK : ACCENT;
-    const dot = element("circle", { r: width / 2, fill, stroke: DARK }, layer);
+// Dots `width` wide that run along the link, one of each of `colours`, forwards where they go as it is drawn, each in a
+// place of its own however many there are. A group for them alone keeps each dot's run as others come and go.
+function drawDots(layer, id, colours, forward, width) {
+  const group = element("g", {}, layer);
+  colours.forEach((fill, at) => {
+    const dot = element("circle", { r: width / 2, fill, stroke: DARK }, group);
     const motion = element("animateMotion", {
       dur: `${RUN}ms`,
       begin: `-${Math.round(((at * GOLDEN) % 1) * RUN)}ms`,
@@ -206,7 +205,11 @@ function drawLink(lines, moving, link, key, dot) {
     element("path", { id, d, fill: "none", stroke: body, "stroke-width": 10, "stroke-linecap": "round" }, lines);
     element("path", { d, fill: "none", stroke: DARK, "stroke-width": 1.5, "stroke-dasharray": "6 4" }, lines);
     // A queue's curve runs from its first end to its second.
-    for (const way of link.what.ways) drawMoves(moving, id, way, way.from === link.ends[0], dot);
+    for (const way of link.what.ways ?? []) {
+      const colours = way.recent.map((move) => (move.by === "plan" ? INK : ACCENT));
+      drawDots(moving, id, colours, way.from === link.ends[0], dot);
+    }
+    if (link.what.kind === "weights") drawDots(moving, id, Array(link.what.dots).fill(INK), true, dot);
   }
   element("path", { d, fill: "none", stroke: "transparent", "stroke-width": 18, "data-hover": key }, lines);
 }
@@ -229,6 +232,7 @@ function morph(shown, made) {
 
 function draw(scene) {
   say(summary, scene.summary);
+  map.setAttribute("aria-label", scene.about);
   fill(
     legend,
     ...scene.shades.map((name, shade) => {

@@ -90,6 +90,11 @@ impl Load {
         }
     }
 
+    /// What tells of the load under way or done last, once there is one.
+    pub(super) fn progress(&self) -> Option<Arc<LoadProgress>> {
+        self.current().progress.clone()
+    }
+
     /// The name of the model that answers or is being loaded, if it is an installed one, and its LoRAs.
     pub(super) fn model(&self) -> (Option<ModelName>, Vec<lora::Source>) {
         let current = self.current();

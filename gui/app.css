@@ -1477,6 +1477,11 @@ select {
   overflow-x: auto;
 }
 
+/* Its line stays while a load is drawn, which has no legend, so that the drawing does not move once the model is ready. */
+.glados .heat__legend {
+  min-height: 1lh;
+}
+
 .glados__summary {
   margin: 0 0 8px;
   font: 600 16px/1.4 var(--display);

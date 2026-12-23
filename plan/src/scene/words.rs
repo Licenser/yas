@@ -1,7 +1,45 @@
 //! The words and figures of the scene's labels and hover panels.
 
-use super::{Component, Link, Linked, Source, What};
+use super::drawing::Words;
+use super::{Component, Link, Linked, Scene, Source, What};
 use crate::units::{Bytes, PerSecond, Rate, Saturation, Share};
+
+/// Gives each part and link of `scene`, of GLADOS's work, what its hover panel says; gives the words of the labels.
+pub(super) fn tell(scene: &mut Scene) -> Words {
+    let timed = scene.steps_per_second.is_some();
+    let parts = scene.components.iter();
+    let names: Vec<String> = parts.map(|part| part.name.clone()).collect();
+    for part in &mut scene.components {
+        part.hover = component_hover(part, &names, timed);
+    }
+    for link in &mut scene.links {
+        link.hover = link_hover(link, &names, timed);
+    }
+    let parts = scene.components.iter();
+    let links = scene.links.iter();
+    Words {
+        parts: parts
+            .map(|part| [part.name.clone(), state(part, timed)])
+            .collect(),
+        links: links.map(|link| link_lines(link, timed)).collect(),
+    }
+}
+
+/// The lines of a queue's label: its name and how busy it was, and what moved over it.
+fn link_lines(link: &Link, timed: bool) -> Vec<[String; 2]> {
+    let Linked::Queue { name, ways, .. } = &link.what else {
+        return Vec::new();
+    };
+    let flows = ways.iter().flat_map(|way| [way.plan, way.picks]).flatten();
+    let moved = flows
+        .map(|flow| flow.bytes.0)
+        .reduce(|all, bytes| all + bytes);
+    let moved = moved.map_or("no steps".to_owned(), |bytes| rate(Rate(bytes)));
+    vec![
+        [name.clone(), busy(link.saturation, timed)],
+        [String::new(), moved],
+    ]
+}
 
 /// A saturation as a percentage, or that there is none.
 fn percent(saturation: Option<Saturation>) -> String {
@@ -11,7 +49,7 @@ fn percent(saturation: Option<Saturation>) -> String {
 }
 
 /// How busy something was, as `saturation` tells: without one, whether that is as no time was `timed`.
-pub(super) fn busy(saturation: Option<Saturation>, timed: bool) -> String {
+fn busy(saturation: Option<Saturation>, timed: bool) -> String {
     match saturation {
         None if timed => "not measured".to_owned(),
         saturation => percent(saturation),
@@ -19,7 +57,7 @@ pub(super) fn busy(saturation: Option<Saturation>, timed: bool) -> String {
 }
 
 /// How busy `part` was, or how full; a memory without places for experts is unused.
-pub(super) fn state(part: &Component, timed: bool) -> String {
+fn state(part: &Component, timed: bool) -> String {
     match part.what {
         What::Memory { .. } if part.saturation.is_none() => "unused".to_owned(),
         _ => busy(part.saturation, timed),
@@ -58,7 +96,7 @@ fn each(per: PerSecond) -> String {
 }
 
 /// What a part's hover panel says, `names` naming every component; `timed` tells whether any time passed.
-pub(super) fn component_hover(part: &Component, names: &[String], timed: bool) -> Vec<String> {
+fn component_hover(part: &Component, names: &[String], timed: bool) -> Vec<String> {
     let of = match part.source {
         Source::Timed => "as timed",
         Source::Modelled => "by GLADOS's model",
@@ -86,10 +124,11 @@ pub(super) fn component_hover(part: &Component, names: &[String], timed: bool) -
     lines
 }
 
-/// What a link's hover panel says, as [`component_hover`].
-pub(super) fn link_hover(link: &Link, names: &[String], timed: bool) -> Vec<String> {
+/// What the hover panel of a link of GLADOS's work says, as [`component_hover`].
+fn link_hover(link: &Link, names: &[String], timed: bool) -> Vec<String> {
     let name = |id: super::ComponentId| names.get(id.0 as usize).map_or("?", String::as_str);
     match &link.what {
+        Linked::Weights { .. } => Vec::new(),
         Linked::Runs => {
             let [device, pool] = link.ends.map(name);
             vec![format!(

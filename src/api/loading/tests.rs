@@ -21,6 +21,8 @@ proptest! {
     fn a_side_shows_the_share_placed(memory in tally(), gpus in tally()) {
         let snapshot = Snapshot {
             phase: Phase::Reading,
+            cards: Vec::new(),
+            read: Tally::default(),
             memory,
             gpus: [(Ordinal(0), gpus)].into(),
         };

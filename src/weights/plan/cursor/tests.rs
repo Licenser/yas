@@ -50,7 +50,8 @@ fn piece(file: usize, at: u64, len: usize) -> Piece {
 
 proptest! {
     /// Whatever sizes suit along the way, the reads go once through each file, front to back,
-    /// aligned and no longer than asked, and bring each byte of every piece once and in order.
+    /// aligned and no longer than asked, and bring each byte of every piece once and in order. A read counts a byte of
+    /// several pieces once.
     #[test]
     fn reads_bring_every_piece_once_in_one_aligned_pass(
         pieces in pieces(FILE),
@@ -67,6 +68,12 @@ proptest! {
             prop_assert!(chunk.at.is_multiple_of(ALIGN as u64) && chunk.len.is_multiple_of(ALIGN));
             prop_assert!(chunk.len > 0 && chunk.len <= sizes.chunk, "{:?}", chunk);
             prop_assert!(!chunk.parts.is_empty(), "{:?}", chunk);
+            let mut held = vec![false; chunk.len];
+            for part in &chunk.parts {
+                held[part.from..part.from + part.len].fill(true);
+            }
+            let distinct = held.iter().filter(|&&held| held).count();
+            prop_assert_eq!(chunk.distinct(), distinct, "{:?}", chunk);
             for part in &chunk.parts {
                 let Piece { from, .. } = pieces[part.piece];
                 prop_assert_eq!(part.at, brought[part.piece], "{:?}", part);

@@ -89,7 +89,7 @@ pub struct Changed<'a> {
     change: LowRank<'a>,
 }
 
-/// Reads those of `weights` still in `files` into one region of memory.
+/// Reads those of `weights` still in `files` into one region of memory, for what is made of them.
 ///
 /// # Errors
 ///
@@ -102,6 +102,7 @@ pub(crate) fn read_in<'w, 'a: 'w>(
         .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
         .collect();
     let mut plan = plan::Plan::new(files);
+    plan.apart();
     let planned: Vec<_> = (mapped.iter())
         .map(|(_, matrix)| plan.memory(*matrix))
         .collect();

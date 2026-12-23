@@ -108,6 +108,8 @@ pub struct Stream<'s> {
     /// The GPU whose driver pins the buffers, which every GPU copies straight out of.
     pinning: Option<&'s Gpu>,
     progress: &'s LoadProgress,
+    /// Whether the files are the model's own, whose reads the progress counts.
+    own: bool,
     since: Instant,
     state: Mutex<State<'s>>,
     /// Told when a thread without a read may find one, or find that none is left.
@@ -170,6 +172,7 @@ impl<'s> Stream<'s> {
             align,
             pinning,
             progress,
+            own: true,
             since: Instant::now(),
             state: Mutex::new(State {
                 cursor: Cursor::new(pieces, align),
@@ -185,6 +188,12 @@ impl<'s> Stream<'s> {
             changed: Condvar::new(),
             queueing: Mutex::new(()),
         }
+    }
+
+    /// The same pass over files that hold weights read before.
+    #[cfg(feature = "share-weights")]
+    pub fn kept_in_memory(self) -> Self {
+        Self { own: false, ..self }
     }
 
     /// Reads every piece to its place; gives what the copies to GPUs that were timed took, and how fast each
@@ -293,6 +302,9 @@ impl<'s> Stream<'s> {
         };
         let now = self.since.elapsed().as_secs_f64();
         self.state().pace.learn(took, now);
+        if self.own {
+            self.progress.read(Bytes(chunk.distinct()));
+        }
         drop(reading);
         self.enlist(&mut self.state(), scope);
         self.bring(&chunk, places, &buffer[..read])

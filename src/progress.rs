@@ -1,7 +1,10 @@
 //! How far a model's load has come, told by the thread that loads it to any thread that watches.
 
+mod past;
 #[cfg(test)]
 mod tests;
+
+pub use past::Past;
 
 use crate::gpu::{Bytes, Ordinal};
 use crate::stats::Speed;
@@ -58,6 +61,10 @@ pub struct Tally {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub phase: Phase,
+    /// The GPUs that the model goes to, in the order asked for; none before that is known.
+    pub cards: Vec<Ordinal>,
+    /// The weights read from the model's files.
+    pub read: Tally,
     /// The weights read into memory.
     pub memory: Tally,
     /// The weights copied onto each GPU that the load places some on.
@@ -65,6 +72,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The weights copied onto the GPU of place `card`.
+    fn on_card(&self, card: usize) -> Tally {
+        let its = self.cards.get(card).and_then(|gpu| self.gpus.get(gpu));
+        its.copied().unwrap_or_default()
+    }
+
     /// The weights copied onto the GPUs, all together.
     #[must_use]
     pub fn on_gpus(&self) -> Tally {
@@ -93,9 +106,11 @@ pub struct LoadProgress {
     reads: Mutex<Vec<ReadSpeed>>,
 }
 
-/// The weights placed on each side.
+/// The weights read, and those placed on each side.
 #[derive(Debug, Default)]
 struct Placed {
+    cards: Vec<Ordinal>,
+    read: Tally,
     memory: Tally,
     gpus: BTreeMap<Ordinal, Tally>,
 }
@@ -106,13 +121,30 @@ impl LoadProgress {
         self.phase.store(phase as u8, Ordering::Release);
     }
 
-    /// Counts the bytes that one more read of the load puts into memory and onto the GPUs, each named as often as suits.
-    pub fn expect(&self, memory: Bytes, gpus: impl IntoIterator<Item = (Ordinal, Bytes)>) {
+    /// Tells that the model goes to `cards`, in the order asked for.
+    pub fn onto(&self, cards: Vec<Ordinal>) {
+        self.placed().cards = cards;
+    }
+
+    /// Counts the bytes that one more pass of the load reads from the model's files, and those that it puts into memory
+    /// and onto the GPUs, each named as often as suits.
+    pub fn expect(
+        &self,
+        read: Bytes,
+        memory: Bytes,
+        gpus: impl IntoIterator<Item = (Ordinal, Bytes)>,
+    ) {
         let mut placed = self.placed();
+        placed.read.total.0 += read.0;
         placed.memory.total.0 += memory.0;
         for (gpu, bytes) in gpus {
             placed.gpus.entry(gpu).or_default().total.0 += bytes.0;
         }
+    }
+
+    /// Counts `bytes` more read from the model's files.
+    pub fn read(&self, bytes: Bytes) {
+        self.placed().read.done.0 += bytes.0;
     }
 
     /// Counts `bytes` more read into memory.
@@ -159,6 +191,8 @@ impl LoadProgress {
         let placed = self.placed();
         Snapshot {
             phase,
+            cards: placed.cards.clone(),
+            read: placed.read,
             memory: placed.memory,
             gpus: placed.gpus.clone(),
         }

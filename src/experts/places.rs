@@ -688,7 +688,10 @@ impl<'a> Places<'a> {
                 at_once: AT_ONCE,
             });
         }
-        let placing = state.plan(&order, &seated, files, plan)?;
+        let mut placing = state.plan(&order, &seated, files, plan)?;
+        for (plan, _) in &mut placing.before {
+            plan.expect();
+        }
         if let Some(most) = self.most {
             let before = placing.before.iter().map(|(plan, _)| plan.in_memory().0);
             let over = (before.sum::<usize>() + plan.in_memory().0).saturating_sub(most.0);

@@ -15,7 +15,7 @@ use crate::engine::{Counted, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::host;
 use crate::lora::{LoraError, Loras};
 use crate::model_files::{Absent, FileError, Metadata, MetadataError, ModelFiles, Saved};
@@ -475,6 +475,7 @@ impl Opened {
             profile,
             asked,
         };
+        progress.onto(opened.ordinals().collect());
         Ok((opened, learned))
     }
 
@@ -495,16 +496,21 @@ impl Opened {
         self.architecture.context()
     }
 
+    /// The GPUs the model goes to, as [`Cards`] has them.
+    fn ordinals(&self) -> impl Iterator<Item = Ordinal> {
+        let own = (self.asked.drafts.as_ref())
+            .and_then(|drafts| drafts.card)
+            .filter(|ordinal| !self.asked.cards.contains(ordinal));
+        self.asked.cards.iter().copied().chain(own)
+    }
+
     /// Opens the GPUs on this thread, where their contexts are then current.
     ///
     /// # Errors
     ///
     /// [`LoadError::Gpu`] when one cannot be opened.
     pub fn cards(&self) -> Result<Cards, LoadError> {
-        let own = (self.asked.drafts.as_ref())
-            .and_then(|drafts| drafts.card)
-            .filter(|ordinal| !self.asked.cards.contains(ordinal));
-        let cards = (self.asked.cards.iter().copied().chain(own))
+        let cards = (self.ordinals())
             .map(Gpu::new)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Cards(cards))

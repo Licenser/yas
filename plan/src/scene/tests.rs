@@ -49,7 +49,7 @@ fn told(cards: usize) -> Told {
 }
 
 /// The machine yas plans for with `cards` cards.
-fn live(cards: usize) -> Machine {
+pub(super) fn live(cards: usize) -> Machine {
     let sampling = Took {
         milliseconds: 0.05,
         age_seconds: 1.0,
@@ -92,7 +92,7 @@ fn queues(scene: &Scene) -> impl Iterator<Item = (&Link, Vec<[PoolId; 2]>)> {
                 ways.map(|ends| ends.map(|id| pool(scene, id))).collect(),
             ))
         }
-        Linked::Runs => None,
+        Linked::Runs | Linked::Weights { .. } => None,
     })
 }
 

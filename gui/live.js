@@ -25,9 +25,13 @@ async function follow() {
   telling = new AbortController();
   const { signal } = telling;
   try {
-    for await (const { scene, stats, away: reason } of server.live(signal)) {
+    for await (const { scene, stats, load, away: reason } of server.live(signal)) {
       if (scene !== undefined) showScene(scene, scene ? "" : "GLADOS has no machine to show yet.");
       if (stats) showStats(stats);
+      if (load) {
+        showScene(load, "");
+        showStats(null);
+      }
       if (reason) away(reason);
     }
   } catch (error) {

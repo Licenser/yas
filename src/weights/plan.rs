@@ -13,7 +13,7 @@ use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Ordinal};
 use crate::host;
 use crate::matrix::{Matrix, Region, Resident};
 use crate::model_files::ModelFiles;
-use crate::progress::Phase;
+use crate::progress::{LoadProgress, Phase};
 use crate::timings::count;
 use crate::weights::Weights;
 use std::collections::BTreeMap;
@@ -34,6 +34,10 @@ pub struct Plan<'a> {
     joined: shared::Joined,
     /// A GPU the memory is locked for, besides those that matrices are placed on.
     locks: Option<&'a Gpu>,
+    /// What counts the read in place of the load's progress, where that is not to.
+    apart: Option<LoadProgress>,
+    /// Whether the progress was told what the read brings.
+    expected: bool,
 }
 
 /// A matrix of the model's files and the place it is read to.
@@ -97,7 +101,14 @@ impl<'a> Plan<'a> {
             #[cfg(feature = "share-weights")]
             joined: shared::Joined::default(),
             locks: None,
+            apart: None,
+            expected: false,
         }
+    }
+
+    /// Has the read stay out of the load's progress, as one of weights that go elsewhere from their places.
+    pub fn apart(&mut self) {
+        self.apart = Some(LoadProgress::default());
     }
 
     /// Has the memory locked for `gpu`, which is to copy matrices from it and to it.
@@ -157,6 +168,26 @@ impl<'a> Plan<'a> {
         self.read_with(Sizes::FIRST, Readers::FIRST)
     }
 
+    /// Tells the files' progress what the read is to bring, for one that others come before. A read that is to fail for
+    /// what it brings tells so itself.
+    pub fn expect(&mut self) {
+        // By way of shared memory, only the read finds what that lacks.
+        #[cfg(feature = "share-weights")]
+        if self.files.share().is_some() {
+            return;
+        }
+        if let (false, Ok(pieces)) = (self.expected, self.pieces()) {
+            self.expected = true;
+            let to_gpus = self.slots.iter().filter_map(Slot::to_gpu);
+            let read = distinct(&pieces);
+            self.progress().expect(read, self.in_memory(), to_gpus);
+        }
+    }
+
+    fn progress(&self) -> &LoadProgress {
+        self.apart.as_ref().unwrap_or(self.files.progress())
+    }
+
     /// Where the bytes of each slot's matrix lie in the model's files.
     fn pieces(&self) -> Result<Vec<Piece>, ReadError> {
         let pieces = self.slots.iter().map(|slot| {
@@ -169,17 +200,19 @@ impl<'a> Plan<'a> {
         pieces.collect()
     }
 
-    fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
+    fn read_with(mut self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         #[cfg(feature = "share-weights")]
         if let Some(share) = self.files.share() {
             return self.read_shared(share, sizes, readers);
         }
+        self.expect();
         let to_memory = self.in_memory();
         let pieces = self.pieces()?;
         let Self {
             files,
             slots,
             locks,
+            apart,
             ..
         } = self;
         let free = host::lockable();
@@ -197,14 +230,12 @@ impl<'a> Plan<'a> {
                 Slot::Gpu(gpu, _, copy) => Place::Gpu(gpu, copy),
             })
             .collect();
-        let progress = files.progress();
-        let to_gpus: Vec<_> = slots.iter().filter_map(Slot::to_gpu).collect();
+        let progress = apart.as_ref().unwrap_or(files.progress());
         let all = pieces.iter().map(|piece| piece.len).sum();
-        progress.expect(to_memory, to_gpus);
+        let copied = distinct(&pieces);
         progress.enter(Phase::Reading);
         let paths = files.paths().collect();
         let how = (sizes, readers, buffers(Bytes(all), to_memory, free));
-        let copied = distinct(&pieces);
         let (timed, speeds) = Stream::new(paths, pieces, places, how, progress).run()?;
         progress.read_at(speeds);
         files.copied(copied);

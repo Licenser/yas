@@ -381,10 +381,13 @@ pub fn setup_of(
 
 /// What a view of GLADOS calls the pools, lanes and devices of `machine`, made of what yas `told`.
 pub fn names(machine: &Machine, told: &Told) -> Names {
-    let gpu = |pool: PoolId| {
-        let card = card_of(pool).and_then(|card| told.cards.get(card));
-        card.map(|card| card.ordinal)
-    };
+    let cards: Vec<u32> = told.cards.iter().map(|card| card.ordinal).collect();
+    named(machine, &cards)
+}
+
+/// As [`names`], where yas runs on `cards`, by their numbers in their order as places.
+pub(crate) fn named(machine: &Machine, cards: &[u32]) -> Names {
+    let gpu = |pool: PoolId| card_of(pool).and_then(|card| cards.get(card));
     let pools = machine.pool_ids().map(|(id, pool)| match (id, gpu(id)) {
         (DISK, _) => "Disk".to_owned(),
         (HOST, _) => "RAM".to_owned(),
@@ -412,6 +415,53 @@ pub fn names(machine: &Machine, told: &Told) -> Names {
         pools: pools.collect(),
         lanes: lanes.collect(),
         devices: devices.collect(),
+    }
+}
+
+/// The pools, lanes and devices of a yas on so many `cards`, as [`machine_of`] has them, with nothing told of them.
+pub(crate) fn outline(cards: usize) -> Machine {
+    let pool = |capacity| Pool {
+        name: String::new(),
+        capacity,
+    };
+    let lane = |from, to, over| Lane {
+        name: String::new(),
+        from,
+        to,
+        rates: Rates::default(),
+        slots: Slots(1),
+        over,
+    };
+    let device = |pool| Device {
+        name: String::new(),
+        pool,
+        rates: Rates::default(),
+        times: 1,
+        row: None,
+    };
+    let memories = iter::once(HOST).chain((0..cards).map(pool_of));
+    let ways = |card| {
+        let (its, up) = (pool_of(card), up_of(card));
+        [lane(HOST, its, None), lane(its, HOST, Some(up))]
+    };
+    let room = memories.clone().map(|_| Capacity::Places(Vec::new()));
+    Machine {
+        name: String::new(),
+        pools: iter::once(Capacity::Everything)
+            .chain(room)
+            .map(pool)
+            .collect(),
+        lanes: iter::once(lane(DISK, HOST, None))
+            .chain((0..cards).flat_map(ways))
+            .collect(),
+        devices: memories.map(device).collect(),
+        begin: Seconds(0.0),
+        layer_fixed: Vec::new(),
+        head: Seconds(0.0),
+        sampling: Seconds(0.0),
+        sizes: Vec::new(),
+        adds: None,
+        drafter: None,
     }
 }
 

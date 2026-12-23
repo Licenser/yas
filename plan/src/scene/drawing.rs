@@ -4,7 +4,6 @@
 #[cfg(test)]
 mod tests;
 
-use super::words::{busy, component_hover, link_hover, rate, state};
 use super::{Component, Link, Linked, Scene, What};
 use crate::machine::Machine;
 use serde::Serialize;
@@ -103,6 +102,14 @@ pub enum Look {
     Die,
 }
 
+/// The words of a drawing's labels, each a name and a figure on one line, either of which may be empty.
+pub(super) struct Words {
+    /// By `ComponentId`.
+    pub parts: Vec<[String; 2]>,
+    /// The lines of each link, none where it has no label.
+    pub links: Vec<Vec<[String; 2]>>,
+}
+
 /// A part's picture.
 const PICTURE: Point = Point { x: 220.0, y: 92.0 };
 /// The room left of a part's label, for the links to the devices under it.
@@ -154,7 +161,10 @@ fn fit(text: &str, most: usize) -> String {
 }
 
 /// `name` and `figure` on one line of at most `most` characters, the name cut first.
-fn line(name: &str, figure: &str, most: usize) -> String {
+fn line([name, figure]: &[String; 2], most: usize) -> String {
+    if name.is_empty() || figure.is_empty() {
+        return fit(&format!("{name}{figure}"), most);
+    }
     let room = most.saturating_sub(figure.chars().count() + 2);
     fit(&format!("{}  {figure}", fit(name, room)), most)
 }
@@ -258,18 +268,13 @@ fn clear(wanted: Frame, taken: &[Frame]) -> Frame {
     })
 }
 
-/// Places the parts, links and labels of `scene` on `machine`, and gives each its hover text.
-pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
+/// Places the parts, links and labels of `scene` on `machine`, the labels with `words`.
+pub(super) fn draw(machine: &Machine, scene: &mut Scene, words: &Words) {
     let (pool_looks, device_looks) = looks(machine);
     let looks = pool_looks.into_iter().chain(device_looks);
-    let names: Vec<String> = scene
-        .components
-        .iter()
-        .map(|part| part.name.clone())
-        .collect();
-    let timed = scene.steps_per_second.is_some();
     let part_most = most(PICTURE.x - LANE);
-    for (part, look) in scene.components.iter_mut().zip(looks) {
+    let parts = scene.components.iter_mut().zip(looks);
+    for ((part, look), words) in parts.zip(&words.parts) {
         let at = Point {
             x: MARGIN + f64::from(part.cell.column.0) * (PICTURE.x + GUTTER),
             y: MARGIN + f64::from(part.cell.row.0) * cell(),
@@ -285,11 +290,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
             x: at.x + LANE,
             y: at.y + PICTURE.y + GAP,
         };
-        part.label = label(
-            vec![line(&part.name, &state(part, timed), part_most)],
-            below,
-        );
-        part.hover = component_hover(part, &names, timed);
+        part.label = label(vec![line(words, part_most)], below);
     }
     scene.cards = cards(&scene.components);
 
@@ -331,7 +332,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
                     [top, top, low, low]
                 }
             }
-            Linked::Queue { .. } => {
+            Linked::Queue { .. } | Linked::Weights { .. } => {
                 let count = f64::from(tracks[&pair(link)]);
                 let shift = (f64::from(link.track) - (count - 1.0) / 2.0) * TRACK;
                 let level = |frame: &Frame| frame.y + frame.height / 2.0 + shift;
@@ -360,7 +361,6 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
                 }
             }
         };
-        link.hover = link_hover(link, &names, timed);
     }
 
     let mut taken: Vec<Frame> = parts
@@ -369,24 +369,11 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
         .chain(scene.cards.iter().copied())
         .collect();
     let link_most = most(GUTTER - 2.0 * GAP);
-    for link in &mut scene.links {
-        let Linked::Queue { name, ways, .. } = &link.what else {
+    for (link, lines) in scene.links.iter_mut().zip(&words.links) {
+        if lines.is_empty() {
             continue;
-        };
-        let moved: Vec<_> = (ways.iter())
-            .flat_map(|way| [way.plan, way.picks])
-            .flatten()
-            .collect();
-        let flow = match moved.is_empty() {
-            true => "no steps".to_owned(),
-            false => rate(crate::units::Rate(
-                moved.iter().map(|flow| flow.bytes.0).sum(),
-            )),
-        };
-        let lines = vec![
-            line(name, &busy(link.saturation, timed), link_most),
-            fit(&flow, link_most),
-        ];
+        }
+        let lines = lines.iter().map(|words| line(words, link_most)).collect();
         let mut placed = label(lines, Point::default());
         let centre = middle(&link.curve);
         placed.frame.x = centre.x - placed.frame.width / 2.0;
