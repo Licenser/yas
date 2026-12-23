@@ -977,17 +977,20 @@ pub struct ModelList {
     pub data: Vec<Model>,
 }
 
-/// A model the server answers with.
+/// A model the server answers with, or can be switched to.
 #[derive(Debug, Serialize)]
 #[serde(tag = "object", rename = "model")]
 pub struct Model {
     pub id: ModelId,
     pub created: UnixSeconds,
     pub owned_by: String,
-    /// The reasoning efforts the model tells apart, from the least up.
+    /// Whether it is the one that answers.
+    pub loaded: bool,
+    /// The reasoning efforts the loaded model tells apart, from the least up.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffort>,
-    pub thinking: ThinkingMenu,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingMenu>,
 }
 
 /// The body of an error response.

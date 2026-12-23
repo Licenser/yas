@@ -2,14 +2,16 @@
 
 use clap::Parser;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{self, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{io, thread};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
-use yas::api::{self, Load};
+use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
 use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Serving};
 use yas::console::Console;
@@ -21,7 +23,7 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
-use yas::progress::{LoadProgress, Phase};
+use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
 use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
@@ -146,19 +148,20 @@ fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
     }
     let runtime = server::runtime()?;
     let listener = runtime.block_on(server::bind(serving.addr()))?;
-    let (load, loading) = match serving.chosen()? {
-        Some(chosen) => {
-            threads::start()?;
-            let load = Arc::new(Load::default());
-            let loading = spawn_load(serving, chosen, console, &load)?;
-            (Some(load), Some(loading))
-        }
-        None => (None, None),
-    };
+    let first = serving.chosen()?;
+    threads::start()?;
+    let host = Arc::new(Host {
+        serving: Arc::clone(serving),
+        console: console.clone(),
+        load: Arc::default(),
+    });
     tracing::info!("listening on {}", serving.addr());
-    let routes = api::router(load, serving.api_key().cloned()).merge(gui::router(files));
+    let (models, switches) = Models::new(cli::installed());
+    let routes = api::router(Arc::clone(&host.load), models, serving.api_key().cloned())
+        .merge(gui::router(files));
     let (report, mut reported) = oneshot::channel();
-    runtime.block_on(server::serve(listener, routes, stopped(loading, report)))?;
+    let stopped = stopped(host, first, switches, report);
+    runtime.block_on(server::serve(listener, routes, stopped))?;
     match reported.try_recv() {
         Ok(Ended::Failed(error)) => Err(error),
         Ok(Ended::Asked(Some(gone))) => {
@@ -179,93 +182,270 @@ fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
 enum Ended {
     Failed(StartError),
     /// On Ctrl-C, with the receiver that completes once the engine thread is done, where a model is loaded.
-    Asked(Option<oneshot::Receiver<()>>),
+    Asked(Option<Gone>),
 }
 
-/// How a model's load ended: with the receiver that completes once its engine thread has ended,
-/// or with why it failed.
-type Started = Result<oneshot::Receiver<()>, StartError>;
+/// Completes once the engine thread has written its files.
+type Gone = oneshot::Receiver<()>;
 
-/// Loads the model `chosen` into `load` on a thread of its own; the receiver tells how that went.
-fn spawn_load(
-    serving: &Arc<Serving>,
+/// What loads the models that answer, one after another.
+struct Host {
+    serving: Arc<Serving>,
+    console: Console,
+    load: Arc<Load>,
+}
+
+/// A model whose files are open and found fit, to be loaded.
+struct Fit {
     chosen: Chosen,
-    console: &Console,
-    load: &Arc<Load>,
-) -> Result<oneshot::Receiver<Started>, StartError> {
-    let (told, loaded) = oneshot::channel();
-    let serving = Arc::clone(serving);
-    let (console, load) = (console.clone(), Arc::clone(load));
+    engine: Engine,
+    queue: Queue<Job>,
+    loading: Loading,
+    progress: Arc<LoadProgress>,
+    /// How long opening the files took.
+    took: Duration,
+}
+
+/// A model that answers.
+struct Running {
+    chosen: Chosen,
+    /// The engine thread, which ends once the model's memory is free.
+    engine: JoinHandle<()>,
+}
+
+impl Host {
+    /// Loads `first`, if any, then the models that `switches` ask for, each once the one before has gone; `gone` holds
+    /// the receiver of the one that runs. Gives why no model can answer any more.
+    async fn run(
+        self: &Arc<Self>,
+        first: Option<Chosen>,
+        mut switches: mpsc::Receiver<Switch>,
+        gone: &mut Option<Gone>,
+    ) -> StartError {
+        let mut running = None;
+        if let Some(chosen) = first {
+            match refusing(&mut switches, self.start(chosen, None, gone)).await {
+                Ok(first) => running = Some(first),
+                Err(error) => return error,
+            }
+        }
+        loop {
+            let switch = tokio::select! {
+                Some(switch) = switches.recv() => switch,
+                () = ended(gone) => return StartError::EngineStopped,
+            };
+            running = refusing(&mut switches, self.switch(switch, running, gone)).await;
+        }
+    }
+
+    /// Loads the model `switch` names in place of `running`, or that again where the load fails. Gives the model that
+    /// answers then, if any.
+    async fn switch(
+        self: &Arc<Self>,
+        switch: Switch,
+        running: Option<Running>,
+        gone: &mut Option<Gone>,
+    ) -> Option<Running> {
+        let name = switch.name.clone();
+        if (running.as_ref()).is_some_and(|model| model.chosen.name.as_ref() == Some(&name)) {
+            switch.answer(Ok(()));
+            return running;
+        }
+        // The model that runs answers on until the next one's files are found fit.
+        let (host, next) = (Arc::clone(self), name.clone());
+        let opened = aside(move || {
+            let installed = cli::installed().ok_or(StartError::NoHome)?;
+            let chosen = host.serving.switched(&next, &installed)?;
+            host.open(chosen, Arc::default())
+        });
+        let fit = match opened.await {
+            Ok(fit) => fit,
+            Err(error) => {
+                switch.answer(Err(Refusal::Unfit(error.to_string())));
+                return running;
+            }
+        };
+        self.load.begin(Arc::clone(&fit.progress), None);
+        switch.answer(Ok(()));
+        let before = match running {
+            Some(model) => Some(end(model, gone).await),
+            None => None,
+        };
+        let error = match self.fill(fit, gone).await {
+            Ok(running) => return Some(running),
+            Err(error) => format!("cannot load {name}: {error}"),
+        };
+        tracing::error!("{error}");
+        let Some(before) = before else {
+            self.load.failed(error);
+            return None;
+        };
+        match self.start(before, Some(error.clone()), gone).await {
+            Ok(running) => Some(running),
+            Err(again) => {
+                tracing::error!("cannot load the model before again: {again}");
+                self.load.failed(error);
+                None
+            }
+        }
+    }
+
+    /// Opens and loads the model `chosen`, after the load of another failed where there is a `failure`.
+    async fn start(
+        self: &Arc<Self>,
+        chosen: Chosen,
+        failure: Option<String>,
+        gone: &mut Option<Gone>,
+    ) -> Result<Running, StartError> {
+        let progress = Arc::<LoadProgress>::default();
+        self.load.begin(Arc::clone(&progress), failure);
+        let host = Arc::clone(self);
+        let started = match aside(move || host.open(chosen, progress)).await {
+            Ok(fit) => self.fill(fit, gone).await,
+            Err(error) => Err(error),
+        };
+        started.inspect_err(|error| self.load.failed(error.to_string()))
+    }
+
+    /// Loads the model `fit`, whose engine then answers.
+    async fn fill(
+        self: &Arc<Self>,
+        fit: Fit,
+        gone: &mut Option<Gone>,
+    ) -> Result<Running, StartError> {
+        let host = Arc::clone(self);
+        let (running, its) = aside(move || host.load(fit)).await?;
+        *gone = Some(its);
+        Ok(running)
+    }
+
+    /// Opens the files of the model `chosen`, whose load `progress` tells of.
+    fn open(&self, chosen: Chosen, progress: Arc<LoadProgress>) -> Result<Fit, StartError> {
+        let started = Instant::now();
+        tracing::info!("loading {}", chosen.path.display());
+        let (opened, learned) = Opened::open(&chosen.path, chosen.asked(), &progress)?;
+        let metadata = opened.metadata();
+        let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
+        let log = (self.serving.log())
+            .map(|path| {
+                CallLog::open(path, Arc::clone(&tokenizer)).map_err(|source| StartError::Log {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+            .transpose()?;
+        let prompter = prompter(
+            chosen.options.chat_template(),
+            metadata,
+            Arc::clone(&tokenizer),
+            opened.context(),
+        )?;
+        let id = ModelId(match &chosen.name {
+            Some(name) => name.to_string(),
+            None => metadata.str("general.name")?.to_owned(),
+        });
+        let (engine, queue) =
+            Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
+        let loading = Loading {
+            board: Arc::clone(engine.board()),
+            watch: Arc::clone(engine.watch()),
+            opened,
+            learned,
+            log,
+            tokenizer,
+        };
+        Ok(Fit {
+            chosen,
+            engine,
+            queue,
+            loading,
+            progress,
+            took: started.elapsed(),
+        })
+    }
+
+    /// Loads the model `fit` on a thread of its own that then answers its jobs, and hands its engine to the API. Where
+    /// that fails, the thread has ended and the model's memory is free.
+    fn load(&self, fit: Fit) -> Result<(Running, Gone), StartError> {
+        let started = Instant::now();
+        let Fit {
+            chosen,
+            mut engine,
+            queue,
+            loading,
+            progress,
+            took,
+        } = fit;
+        let (loaded, outcome) = sync::mpsc::sync_channel(1);
+        let (alive, gone) = oneshot::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("engine".into())
+            .spawn(move || loading.run(queue, &loaded, alive))
+            .map_err(StartError::Spawn)?;
+        let context = match wait(&outcome, &progress, &self.console) {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+        };
+        engine.limit(context);
+        engine.board().disk_reads(progress.reads());
+        let seconds = (took + started.elapsed()).as_secs_f64();
+        let (model, context) = (&engine.model().0, context.0);
+        tracing::info!(
+            "loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation"
+        );
+        self.load.ready(engine);
+        let running = Running {
+            chosen,
+            engine: thread,
+        };
+        Ok((running, gone))
+    }
+}
+
+/// Waits until `model`, which gets no more requests, has answered those it has and its memory is free.
+async fn end(model: Running, gone: &mut Option<Gone>) -> Chosen {
+    if let Some(gone) = gone {
+        let _ = gone.await;
+    }
+    *gone = None;
+    let Running { chosen, engine } = model;
+    let joined = aside(move || Ok(engine.join().is_ok())).await;
+    if !matches!(joined, Ok(true)) {
+        tracing::warn!("the engine thread of the model before did not end as it should");
+    }
+    chosen
+}
+
+/// What `work` gives, on a thread of its own, which a server that ends does not wait for.
+async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, StartError> + Send + 'static,
+) -> Result<T, StartError> {
+    let (told, done) = oneshot::channel();
     thread::Builder::new()
         .name("load".into())
         .spawn(move || {
-            let started = start(&serving, &chosen, &console, &load);
-            if started.is_err() {
-                load.progress().enter(Phase::Failed);
-            }
             // A send that fails finds the server gone, with no one left to tell.
-            let _ = told.send(started);
+            let _ = told.send(work());
         })
         .map_err(StartError::Spawn)?;
-    Ok(loaded)
+    done.await.unwrap_or(Err(StartError::Stopped))
 }
 
-/// Loads the model `chosen` on a thread of its own that then answers its jobs, and hands its
-/// engine to `load`; the receiver completes once that thread has ended.
-fn start(
-    serving: &Serving,
-    chosen: &Chosen,
-    console: &Console,
-    load: &Load,
-) -> Result<oneshot::Receiver<()>, StartError> {
-    let started = Instant::now();
-    tracing::info!("loading {}", chosen.path.display());
-    let progress = load.begin();
-    let (opened, learned) = Opened::open(&chosen.path, chosen.asked(), &progress)?;
-    let metadata = opened.metadata();
-    let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
-    let log = (serving.log())
-        .map(|path| {
-            CallLog::open(path, Arc::clone(&tokenizer)).map_err(|source| StartError::Log {
-                path: path.to_owned(),
-                source,
-            })
-        })
-        .transpose()?;
-    let prompter = prompter(
-        chosen.options.chat_template(),
-        metadata,
-        Arc::clone(&tokenizer),
-        opened.context(),
-    )?;
-    let id = ModelId(match &chosen.name {
-        Some(name) => name.to_string(),
-        None => metadata.str("general.name")?.to_owned(),
-    });
-    let (mut engine, queue) =
-        Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
-    let loading = Loading {
-        board: Arc::clone(engine.board()),
-        watch: Arc::clone(engine.watch()),
-        opened,
-        learned,
-        log,
-        tokenizer,
-    };
-    let (loaded, outcome) = mpsc::sync_channel(1);
-    let (alive, gone) = oneshot::channel::<()>();
-    thread::Builder::new()
-        .name("engine".into())
-        .spawn(move || loading.run(queue, &loaded, alive))
-        .map_err(StartError::Spawn)?;
-    let context = wait(&outcome, &progress, console)?;
-    engine.limit(context);
-    engine.board().disk_reads(progress.reads());
-    let seconds = started.elapsed().as_secs_f64();
-    let (model, context) = (&engine.model().0, context.0);
-    tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
-    load.ready(engine);
-    Ok(gone)
+/// What `work` gives, while every one of `switches` is refused.
+async fn refusing<T>(
+    switches: &mut mpsc::Receiver<Switch>,
+    work: impl Future<Output = T> + Send,
+) -> T {
+    let mut work = pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            Some(switch) = switches.recv() => switch.answer(Err(Refusal::Busy)),
+        }
+    }
 }
 
 /// The prompter of the model whose metadata is `metadata`, with the chat `template` in place of the
@@ -393,33 +573,28 @@ impl Loading {
     }
 }
 
-/// Completes on Ctrl-C, or once the model of `loading` failed to load or its engine thread has
-/// ended, and tells `report` which.
-async fn stopped(loading: Option<oneshot::Receiver<Started>>, report: oneshot::Sender<Ended>) {
-    let mut engine = None;
+/// Completes on Ctrl-C, or once `host` has no model that can answer, and tells `report` which.
+async fn stopped(
+    host: Arc<Host>,
+    first: Option<Chosen>,
+    switches: mpsc::Receiver<Switch>,
+    report: oneshot::Sender<Ended>,
+) {
+    let mut gone = None;
     let ended = tokio::select! {
         () = ctrl_c() => None,
-        error = ended(loading, &mut engine) => Some(error),
+        error = host.run(first, switches, &mut gone) => Some(error),
     };
-    let _ = report.send(ended.map_or(Ended::Asked(engine), Ended::Failed));
+    let _ = report.send(ended.map_or(Ended::Asked(gone), Ended::Failed));
 }
 
-/// Why the model of `loading` cannot answer: its load failed, or its engine thread, whose receiver `engine`
-/// holds once it runs, has ended. Never completes without a model.
-async fn ended(
-    loading: Option<oneshot::Receiver<Started>>,
-    engine: &mut Option<oneshot::Receiver<()>>,
-) -> StartError {
-    let Some(loading) = loading else {
-        return std::future::pending().await;
-    };
-    match loading.await {
-        Ok(Ok(gone)) => {
-            let _ = engine.insert(gone).await;
-            StartError::EngineStopped
+/// Completes once the engine thread that `gone` tells of has written its files; never without one.
+async fn ended(gone: &mut Option<Gone>) {
+    match gone {
+        Some(gone) => {
+            let _ = gone.await;
         }
-        Ok(Err(error)) => error,
-        Err(_) => StartError::Stopped,
+        None => std::future::pending().await,
     }
 }
 

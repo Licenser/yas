@@ -1,11 +1,11 @@
-use super::{Chosen, Cli, Command, Manage, ModelOptions, Serving, data_folder};
+use super::{Chosen, ChosenError, Cli, Command, Manage, ModelOptions, Serving, data_folder};
 use crate::attention::kept::Precision;
-use crate::gpu::Bytes;
-use crate::installed::Installed;
+use crate::gpu::{Bytes, Ordinal};
+use crate::installed::{Entry, Installed};
 use crate::model::asked::DraftSource;
 use clap::Parser;
 use clap::error::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How `cli` serves.
 fn serving(cli: Cli) -> Serving {
@@ -133,6 +133,55 @@ fn a_model_is_chosen_by_its_name() {
 
     let error = choose(&["yas", "run", "small"], &installed).unwrap_err();
     assert!(error.contains("no model called small"), "{error}");
+}
+
+/// The next model takes over what was asked of the machine, but no file of the model before, nor what only a drafter
+/// it lacks could use; a file is no installed model.
+#[test]
+fn the_next_model_keeps_what_was_asked_of_the_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let add = |name: &str, drafter: Option<PathBuf>| {
+        let entry = Entry {
+            model: "/m.gguf".into(),
+            drafter,
+            ..Entry::default()
+        };
+        installed.add(&name.parse().unwrap(), entry).unwrap();
+    };
+    add("plain", None);
+    add("drafted", Some("/n.gguf".into()));
+    let first = [
+        "yas",
+        "run",
+        "/first.gguf",
+        "--drafter",
+        "/d.gguf",
+        "--tables",
+        "/t.gguf",
+        "--expert-profile",
+        "/p.bin",
+        "--full-drafter-precision",
+        "--draft-card",
+        "1",
+        "--gpu",
+        "2",
+    ];
+    let first = serving(Cli::try_parse_from(first).unwrap());
+    let next = |name: &str| {
+        let chosen = first.switched(&name.parse().unwrap(), &installed)?;
+        Ok::<_, ChosenError>(chosen.options.asked())
+    };
+    let plain = next("plain").unwrap();
+    assert_eq!((plain.cards, plain.drafts), (vec![Ordinal(2)], None));
+    assert_eq!((plain.tables, plain.expert_profile), (vec![], None));
+    let drafts = next("drafted").unwrap().drafts.unwrap();
+    assert_eq!(drafts.from, DraftSource::File("/n.gguf".into()));
+    assert_eq!(
+        (drafts.full_precision, drafts.card),
+        (true, Some(Ordinal(1)))
+    );
+    assert!(next("absent").is_err());
 }
 
 /// Memory is given in the option's unit; more than can be addressed is turned down.

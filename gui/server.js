@@ -39,7 +39,7 @@ export class Server {
   // loaded.
   async model() {
     const list = await (await this.ask("/v1/models")).json();
-    return list.data[0];
+    return list.data.find((model) => model.loaded);
   }
 
   // How far the model's load has come: its step, and the share placed in memory and on the GPUs.

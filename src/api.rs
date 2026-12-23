@@ -1,6 +1,7 @@
 //! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
 use crate::engine::{Engine, Event, SubmitError, Taken};
+use crate::installed::{Installed, ModelName, NameError};
 use crate::markdown::to_html;
 use crate::openai::{
     AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
@@ -35,38 +36,43 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 mod loading;
+mod switching;
 
 pub use loading::Load;
 use loading::Shown;
+pub use switching::{Models, Refusal, Switch};
 
 /// The owner `/v1/models` names for the loaded model.
 const OWNER: &str = "yas";
 
 /// What every request handler shares.
 struct Api {
-    load: Option<Arc<Load>>,
+    load: Arc<Load>,
+    models: Models,
     started: UnixSeconds,
     completions: AtomicU64,
     warned: Warned,
 }
 
 /// The API's routes, answered by the model of `load` once it is loaded (503 until then, and
-/// without one), and guarded by `key` if set.
-pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
+/// without one), which clients may switch to another of `models`, and guarded by `key` if set.
+pub fn router(load: Arc<Load>, models: Models, key: Option<ApiKey>) -> Router {
     let api = Api {
         load,
+        models,
         started: now(),
         completions: AtomicU64::new(0),
         warned: Warned::default(),
     };
     let routes = Router::new()
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(list))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/api/markdown", post(markdown))
         .route("/api/stats", get(stats))
         .route("/api/experts", get(experts))
         .route("/api/glados", get(glados))
         .route("/api/loading", get(loading))
+        .route("/api/model", post(switch))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
@@ -77,8 +83,7 @@ pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
 impl Api {
     /// The engine that answers, once the model is loaded.
     fn engine(&self) -> Result<Arc<Engine>, ApiError> {
-        let load = self.load.as_ref().ok_or(ApiError::NoModel)?;
-        load.engine().ok_or(ApiError::Loading)
+        self.load.engine()
     }
 }
 
@@ -164,19 +169,63 @@ fn bearer_token(authorization: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
-    let data = (api.engine().ok().into_iter())
-        .map(|engine| Model {
-            id: engine.model().clone(),
-            created: api.started,
-            owned_by: OWNER.into(),
-            reasoning_efforts: (engine.prompter().levels().iter())
-                .map(|level| level.effort)
-                .collect(),
-            thinking: engine.prompter().menu(),
-        })
-        .collect();
+/// The model that answers, then the others that are installed.
+async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
+    let model = |id| Model {
+        id,
+        created: api.started,
+        owned_by: OWNER.into(),
+        loaded: false,
+        reasoning_efforts: Vec::new(),
+        thinking: None,
+    };
+    let loaded = api.engine().ok().map(|engine| Model {
+        loaded: true,
+        reasoning_efforts: (engine.prompter().levels().iter())
+            .map(|level| level.effort)
+            .collect(),
+        thinking: Some(engine.prompter().menu()),
+        ..model(engine.model().clone())
+    });
+    let names = api.models.installed.as_ref().map(Installed::names);
+    let names = names.transpose().unwrap_or_else(|err| {
+        tracing::warn!("cannot list the installed models: {err}");
+        None
+    });
+    let mut data: Vec<Model> = loaded.into_iter().collect();
+    for name in names.into_iter().flatten() {
+        let id = ModelId(name.to_string());
+        if data.first().is_none_or(|loaded| loaded.id != id) {
+            data.push(model(id));
+        }
+    }
     Json(ModelList { data })
+}
+
+/// The installed model that is to answer.
+#[derive(Deserialize)]
+struct Wanted {
+    model: String,
+}
+
+/// Has another installed model answer in place of the loaded one: told as soon as its files are found fit, its load
+/// is then told of as any.
+async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>, ApiError> {
+    let Wanted { model } =
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let name: ModelName =
+        (model.parse()).map_err(|err: NameError| ApiError::BadRequest(err.to_string()))?;
+    let found = api.models.installed.as_ref().map(|all| all.find(&name));
+    match found.transpose() {
+        Ok(Some(Some(_))) => {}
+        Ok(_) => return Err(ApiError::Unknown(name)),
+        Err(err) => return Err(ApiError::BadRequest(err.to_string())),
+    }
+    match api.models.switch(name).await {
+        Some(begins) => begins?,
+        None => return Err(ApiError::Ending),
+    }
+    api.load.shown().map(Json).ok_or(ApiError::NoModel)
 }
 
 async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Response, ApiError> {
@@ -219,8 +268,7 @@ async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
 
 /// How far the model's load has come.
 async fn loading(State(api): State<Arc<Api>>) -> Result<Json<Shown>, ApiError> {
-    let load = api.load.as_ref().ok_or(ApiError::NoModel)?;
-    Ok(Json(load.progress().snapshot().into()))
+    api.load.shown().map(Json).ok_or(ApiError::NoModel)
 }
 
 /// What the experts are asked by.
@@ -511,6 +559,12 @@ enum ApiError {
     NoModel,
     #[error("the model is loading")]
     Loading,
+    #[error("no model called {0} is installed")]
+    Unknown(ModelName),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("the server is shutting down")]
+    Ending,
     #[error(transparent)]
     Submit(#[from] SubmitError),
     #[error("the engine stopped before the answer was complete")]
@@ -521,11 +575,14 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_)
+            | Self::Refused(Refusal::Unfit(_))
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 StatusCode::BAD_REQUEST
             }
+            Self::Unknown(_) => StatusCode::NOT_FOUND,
+            Self::Refused(Refusal::Busy) => StatusCode::CONFLICT,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NoModel | Self::Loading | Self::Submit(SubmitError::Full) => {
+            Self::NoModel | Self::Loading | Self::Ending | Self::Submit(SubmitError::Full) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::Submit(SubmitError::Stopped) | Self::Interrupted => {
@@ -537,11 +594,13 @@ impl ApiError {
     fn body(&self) -> ErrorResponse {
         let (kind, code) = match self {
             Self::BadRequest(_)
+            | Self::Unknown(_)
+            | Self::Refused(_)
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 (ErrorKind::InvalidRequestError, None)
             }
             Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),
-            Self::NoModel | Self::Loading | Self::Submit(_) | Self::Interrupted => {
+            Self::NoModel | Self::Loading | Self::Ending | Self::Submit(_) | Self::Interrupted => {
                 (ErrorKind::ServerError, None)
             }
         };

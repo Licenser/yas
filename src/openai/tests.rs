@@ -793,7 +793,8 @@ proptest! {
                     created: UnixSeconds(*created),
                     owned_by: owned_by.clone(),
                     reasoning_efforts: Vec::new(),
-                    thinking: ThinkingMenu::new(&[], TokenCount(0)),
+                    loaded: true,
+                    thinking: Some(ThinkingMenu::new(&[], TokenCount(0))),
                 })
                 .collect(),
         };
@@ -802,6 +803,7 @@ proptest! {
             .map(|(id, created, owned_by)| {
                 let thinking = written(&ThinkingMenu::new(&[], TokenCount(0)));
                 json!({"id": id, "object": "model", "created": created, "owned_by": owned_by,
+                    "loaded": true,
                     "thinking": thinking})
             })
             .collect();

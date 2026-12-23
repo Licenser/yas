@@ -1,15 +1,16 @@
-use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Warned, router};
+use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Models, Refusal, Warned, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
 use crate::gpu::Bytes;
+use crate::installed::{Entry, Installed};
 use crate::markdown::to_html;
 use crate::model_files::{Metadata, Value as Stated};
 use crate::openai::{
     Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Logprob, Message,
     ModelId, Temperature, Timings, TokenLogprob, TopK, TopP,
 };
-use crate::progress::Phase;
+use crate::progress::{LoadProgress, Phase};
 use crate::prompt::Prompter;
 use crate::sampler::Recommended;
 use crate::server::runtime;
@@ -113,9 +114,15 @@ fn engine(
     (engine, requests)
 }
 
+/// The API's routes, answered by the model of `load`, with no other installed.
+fn app(load: Arc<Load>) -> Router {
+    router(load, Models::new(None).0, None)
+}
+
 /// A load that has handed the API `engine`.
 fn loaded(engine: Engine) -> Arc<Load> {
     let load = Arc::new(Load::default());
+    load.begin(Arc::default(), None);
     load.ready(engine);
     load
 }
@@ -197,7 +204,7 @@ fn json_of(text: &str) -> Value {
 async fn models_lists_the_loaded_model() {
     let (engine, _jobs) = handle(1000, 1);
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
-    let (status, body) = call(router(Some(loaded(engine)), None), models).await;
+    let (status, body) = call(app(loaded(engine)), models).await;
     assert_eq!(status, StatusCode::OK);
     let list = json_of(&body);
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
@@ -213,9 +220,97 @@ async fn models_lists_the_loaded_model() {
 #[tokio::test]
 async fn models_is_empty_without_a_model() {
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
-    let (status, body) = call(router(None, None), models).await;
+    let (status, body) = call(app(Arc::default()), models).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_of(&body)["data"], json!([]));
+}
+
+/// The list holds the loaded model first, then the others installed, each once; a switch reaches the server by an
+/// installed name alone, and its client hears why it does not begin.
+#[tokio::test]
+async fn clients_switch_between_the_installed_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().join("models"));
+    for name in ["another", MODEL] {
+        let entry = Entry {
+            model: "m.gguf".into(),
+            ..Entry::default()
+        };
+        installed.add(&name.parse().unwrap(), entry).unwrap();
+    }
+    let (engine, _jobs) = handle(1000, 1);
+    let (models, mut switches) = Models::new(Some(installed));
+    let app = router(loaded(engine), models, None);
+    let list = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let list = json_of(&call(app.clone(), list).await.1);
+    let shown = |at: usize| {
+        (
+            list["data"][at]["id"].clone(),
+            list["data"][at]["loaded"].clone(),
+        )
+    };
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    assert_eq!(shown(0), (json!(MODEL), json!(true)));
+    assert_eq!(shown(1), (json!("another"), json!(false)));
+
+    let asked = |name: &str| {
+        let body = json!({"model": name}).to_string();
+        Request::post("/api/model").body(Body::from(body)).unwrap()
+    };
+    assert_eq!(
+        call(app.clone(), asked("absent")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(app.clone(), asked("../m")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let replies = [
+        (Ok(()), StatusCode::OK),
+        (Err(Refusal::Busy), StatusCode::CONFLICT),
+        (Err(Refusal::Unfit("torn".into())), StatusCode::BAD_REQUEST),
+    ];
+    for (reply, status) in replies {
+        let answers = async {
+            let switch = switches.recv().await.unwrap();
+            assert_eq!(switch.name.to_string(), "another");
+            switch.answer(reply);
+        };
+        let (told, ()) = tokio::join!(call(app.clone(), asked("another")), answers);
+        assert_eq!(told.0, status);
+    }
+    drop(switches);
+    let ending = call(app, asked("another")).await.0;
+    assert_eq!(ending, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Why a model asked for does not answer is told beside the one loaded in its place, and until the next load; a
+/// load that fails for good leaves no model.
+#[tokio::test]
+async fn a_failed_load_is_told_of() {
+    let (engine, _jobs) = handle(1000, 1);
+    let load = Arc::new(Load::default());
+    let app = app(Arc::clone(&load));
+    load.begin(Arc::default(), Some("torn".into()));
+    load.ready(engine);
+    let shown = json_of(&call(app.clone(), loading()).await.1);
+    assert_eq!(
+        (&shown["phase"], &shown["failure"]),
+        (&json!("ready"), &json!("torn"))
+    );
+    load.begin(Arc::default(), None);
+    assert_eq!(
+        json_of(&call(app.clone(), loading()).await.1)["failure"],
+        Value::Null
+    );
+    load.failed("worn".into());
+    let shown = json_of(&call(app.clone(), loading()).await.1);
+    assert_eq!(
+        (&shown["phase"], &shown["failure"]),
+        (&json!("failed"), &json!("worn"))
+    );
+    let (_, error) = call(app, chat(&json!({}))).await;
+    assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
 
 #[tokio::test]
@@ -225,11 +320,7 @@ async fn completion_joins_the_engines_text() {
         Event::Text("lo".into()),
         finish(FinishReason::Length, 3, 1, 2),
     ]);
-    let (status, body) = call(
-        router(Some(loaded(engine)), None),
-        chat(&json!({"max_tokens": 2})),
-    )
-    .await;
+    let (status, body) = call(app(loaded(engine)), chat(&json!({"max_tokens": 2}))).await;
     assert_eq!(status, StatusCode::OK);
     let completion = json_of(&body);
     assert_eq!(completion["model"], MODEL);
@@ -269,7 +360,7 @@ async fn completion_joins_the_engines_text() {
 #[tokio::test]
 async fn the_tools_a_request_offers_reach_the_prompt_unless_it_chooses_none() {
     let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let tools = json!([{"type": "function", "function": {"name": "ls"}}]);
     for (choice, expected) in [("auto", "[ls]Hi"), ("none", "Hi")] {
         let request = chat(&json!({"tools": tools, "tool_choice": choice}));
@@ -288,7 +379,7 @@ async fn the_tools_a_request_offers_reach_the_prompt_unless_it_chooses_none() {
 async fn the_effort_a_request_asks_for_reaches_the_prompt() {
     let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
     let request = chat(&json!({"reasoning_effort": "low"}));
-    let (status, _) = call(router(Some(loaded(engine)), None), request).await;
+    let (status, _) = call(app(loaded(engine)), request).await;
     assert_eq!(status, StatusCode::OK);
     let (_, text, _) = requests.recv().unwrap();
     assert_eq!(text, "<｜begin▁of▁sentence｜>(low)Hi");
@@ -297,7 +388,7 @@ async fn the_effort_a_request_asks_for_reaches_the_prompt() {
 #[tokio::test]
 async fn completions_get_distinct_ids() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let (_, first) = call(app.clone(), chat(&json!({}))).await;
     let (_, second) = call(app, chat(&json!({}))).await;
     let (first, second) = (json_of(&first), json_of(&second));
@@ -313,7 +404,7 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
         finish(FinishReason::Stop, 3, 1, 2),
     ]);
     let request = chat(&json!({"stream": true, "stream_options": {"include_usage": true}}));
-    let (status, body) = call(router(Some(loaded(engine)), None), request).await;
+    let (status, body) = call(app(loaded(engine)), request).await;
     assert_eq!(status, StatusCode::OK);
 
     let data = sse_data(&body);
@@ -363,17 +454,17 @@ async fn log_probabilities_come_with_their_text() {
         Event::Scored("lo!".into(), vec![scored("!", -1.5)]),
         finish(FinishReason::Stop, 3, 1, 2),
     ]);
-    let app = router(Some(loaded(answering)), None);
+    let scoring = app(loaded(answering));
     let hello = json!({"token": "Hello", "logprob": -0.5, "bytes": b"Hello", "top_logprobs": []});
     let mark = json!({"token": "!", "logprob": -1.5, "bytes": b"!", "top_logprobs": []});
 
-    let (_, plain) = call(app.clone(), chat(&json!({"logprobs": true}))).await;
+    let (_, plain) = call(scoring.clone(), chat(&json!({"logprobs": true}))).await;
     let choice = json_of(&plain)["choices"][0].clone();
     assert_eq!(choice["message"]["content"], "Hello!");
     assert_eq!(choice["logprobs"], json!({"content": [hello, mark]}));
 
     let request = chat(&json!({"logprobs": true, "stream": true}));
-    let (_, streamed) = call(app, request).await;
+    let (_, streamed) = call(scoring, request).await;
     let data = sse_data(&streamed);
     let choices: Vec<Value> = (data[1..data.len() - 1].iter())
         .map(|data| json_of(data)["choices"][0].clone())
@@ -389,7 +480,7 @@ async fn log_probabilities_come_with_their_text() {
 
     let (silent, _requests) = engine(vec![finish(FinishReason::Stop, 3, 1, 0)]);
     let request = chat(&json!({"logprobs": true}));
-    let (_, plain) = call(router(Some(loaded(silent)), None), request).await;
+    let (_, plain) = call(app(loaded(silent)), request).await;
     assert_eq!(
         json_of(&plain)["choices"][0]["logprobs"],
         json!({"content": []})
@@ -401,7 +492,7 @@ async fn log_probabilities_come_with_their_text() {
 async fn no_top_logprobs_need_no_logprobs() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
     let request = chat(&json!({"top_logprobs": 0}));
-    let (status, body) = call(router(Some(loaded(engine)), None), request).await;
+    let (status, body) = call(app(loaded(engine)), request).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_of(&body)["choices"][0].get("logprobs").is_none());
 }
@@ -428,7 +519,7 @@ async fn a_completion_gives_the_calls_of_the_answer() {
         ls("b"),
         finish(FinishReason::ToolCalls, 3, 1, 2),
     ]);
-    let (_, body) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let (_, body) = call(app(loaded(engine)), chat(&json!({}))).await;
     let mut choice = json_of(&body)["choices"][0].clone();
     assert_eq!(choice["finish_reason"], "tool_calls");
     let calls = choice["message"]["tool_calls"].as_array_mut().unwrap();
@@ -453,7 +544,7 @@ async fn a_stream_gives_each_call_whole_with_its_place() {
         finish(FinishReason::ToolCalls, 3, 1, 2),
     ]);
     let request = chat(&json!({"stream": true}));
-    let (_, body) = call(router(Some(loaded(engine)), None), request).await;
+    let (_, body) = call(app(loaded(engine)), request).await;
     let data = sse_data(&body);
     let mut choices: Vec<Value> = (data[1..data.len() - 1].iter())
         .map(|data| json_of(data)["choices"][0].clone())
@@ -481,7 +572,7 @@ async fn a_stream_gives_each_call_whole_with_its_place() {
 #[tokio::test]
 async fn an_answer_with_calls_reads_back_in_the_next_request() {
     let (engine, _requests) = engine(vec![ls("a"), finish(FinishReason::ToolCalls, 3, 1, 2)]);
-    let (_, body) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let (_, body) = call(app(loaded(engine)), chat(&json!({}))).await;
     let message = json_of(&body)["choices"][0]["message"].clone();
     let Message::Assistant { tool_calls, .. } = serde_json::from_value(message).unwrap() else {
         panic!("the assistant's message");
@@ -502,7 +593,7 @@ async fn bad_requests_are_refused_with_the_reason() {
             "temperature",
         ),
     ] {
-        let (status, error) = call(router(None, None), post(body)).await;
+        let (status, error) = call(app(Arc::default()), post(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let error = json_of(&error);
         assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
@@ -519,7 +610,7 @@ async fn fields_without_an_effect_are_told_beside_the_answer() {
         Event::Text("Hi".into()),
         finish(FinishReason::Stop, 1, 0, 1),
     ]);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let mut asked = json!({"top_logprobs": 2, "n": 3});
     let warnings = json!([
         {"param": "n", "message": "yas does not read this field"},
@@ -603,7 +694,7 @@ fn the_log_names_a_bounded_number_of_unread_fields() {
 async fn markdown_comes_back_as_the_translators_html() {
     let text = "**bold** <script>alert(1)</script>";
     let request = markdown(&json!({"text": text}).to_string());
-    let (status, body) = call(router(None, None), request).await;
+    let (status, body) = call(app(Arc::default()), request).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_of(&body), json!({"html": to_html(text).into_string()}));
 }
@@ -611,7 +702,7 @@ async fn markdown_comes_back_as_the_translators_html() {
 #[tokio::test]
 async fn markdown_that_is_no_request_is_refused_with_the_reason() {
     for (body, reason) in [("{", "EOF"), ("{}", "text"), (r#"{"text": 1}"#, "string")] {
-        let (status, error) = call(router(None, None), markdown(body)).await;
+        let (status, error) = call(app(Arc::default()), markdown(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let error = json_of(&error);
         assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
@@ -625,7 +716,7 @@ async fn markdown_that_is_no_request_is_refused_with_the_reason() {
 #[tokio::test]
 async fn stats_count_the_jobs_the_queue_took_and_turned_away() {
     let (engine, _jobs) = handle(1000, 1);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let taken = chat(&json!({"stream": true}));
     let taken = app.clone().oneshot(taken).await.unwrap();
     assert_eq!(taken.status(), StatusCode::OK);
@@ -640,7 +731,7 @@ async fn stats_count_the_jobs_the_queue_took_and_turned_away() {
 
 #[tokio::test]
 async fn stats_without_a_model_are_unavailable() {
-    let (status, error) = call(router(None, None), stats()).await;
+    let (status, error) = call(app(Arc::default()), stats()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
@@ -651,7 +742,7 @@ async fn stats_without_a_model_are_unavailable() {
 async fn experts_are_given_by_the_heat_asked_for() {
     let (engine, _jobs) = handle(1000, 1);
     let board = Arc::clone(engine.board());
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let untold = json!({"version": 0, "heat": "session", "heats": [], "scale": NAMES, "places": [], "layers": []});
     let (status, body) = call(app.clone(), experts("")).await;
     assert_eq!((status, json_of(&body)), (StatusCode::OK, untold));
@@ -685,7 +776,7 @@ async fn a_look_wakes_an_engine_only_for_what_it_has_not_told() {
                 engine.board().plan(None);
             }
             assert!(jobs.waiting().unwrap().is_none());
-            let (status, _) = call(router(Some(loaded(engine)), None), look).await;
+            let (status, _) = call(app(loaded(engine)), look).await;
             assert_eq!(status, StatusCode::OK);
             // With the engine's handle gone a queue without a look ends.
             assert_eq!(jobs.wait().is_err(), told);
@@ -696,7 +787,7 @@ async fn a_look_wakes_an_engine_only_for_what_it_has_not_told() {
 #[tokio::test]
 async fn experts_by_an_unknown_heat_are_a_bad_request() {
     let (engine, _jobs) = handle(1000, 1);
-    let (status, error) = call(router(Some(loaded(engine)), None), experts("?heat=lava")).await;
+    let (status, error) = call(app(loaded(engine)), experts("?heat=lava")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = json_of(&error);
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -706,7 +797,7 @@ async fn experts_by_an_unknown_heat_are_a_bad_request() {
 
 #[tokio::test]
 async fn experts_without_a_model_are_unavailable() {
-    let (status, error) = call(router(None, None), experts("")).await;
+    let (status, error) = call(app(Arc::default()), experts("")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
@@ -716,7 +807,7 @@ async fn experts_without_a_model_are_unavailable() {
 async fn an_ask_for_glados_turns_the_watch_on() {
     let (engine, _jobs) = handle(1000, 1);
     let watch = Arc::clone(engine.watch());
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     assert!(!watch.watched());
     let (status, body) = call(app, glados("?every_ms=1000")).await;
     assert_eq!(
@@ -730,15 +821,15 @@ async fn an_ask_for_glados_turns_the_watch_on() {
 #[tokio::test]
 async fn glados_needs_the_period_and_a_model() {
     let (engine, _jobs) = handle(1000, 1);
-    let (status, _) = call(router(Some(loaded(engine)), None), glados("")).await;
+    let (status, _) = call(app(loaded(engine)), glados("")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = call(router(None, None), glados("?every_ms=1000")).await;
+    let (status, _) = call(app(Arc::default()), glados("?every_ms=1000")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
 async fn completion_without_a_model_is_unavailable() {
-    let (status, error) = call(router(None, None), chat(&json!({}))).await;
+    let (status, error) = call(app(Arc::default()), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -747,7 +838,8 @@ async fn completion_without_a_model_is_unavailable() {
 async fn completion_waits_until_the_model_is_loaded() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 3, 3, 0)]);
     let load = Arc::new(Load::default());
-    let app = router(Some(Arc::clone(&load)), None);
+    load.begin(Arc::default(), None);
+    let app = app(Arc::clone(&load));
     let (status, error) = call(app.clone(), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["message"], "the model is loading");
@@ -762,14 +854,13 @@ async fn completion_waits_until_the_model_is_loaded() {
 }
 
 /// Once the next model's load begins, the engine before gets no more jobs and requests are told of the load, whose
-/// progress starts anew; then the next engine answers.
+/// progress it shows; then the next engine answers.
 #[tokio::test]
 async fn a_model_gives_way_to_the_next() {
     let (first, jobs) = handle(1000, 1);
     let load = loaded(first);
-    load.progress().expect(Bytes(4 << 30), Bytes(0));
-    let app = router(Some(Arc::clone(&load)), None);
-    let _ = load.begin();
+    let app = app(Arc::clone(&load));
+    load.begin(Arc::default(), None);
     assert!(jobs.recv().is_none());
     assert_eq!(
         call(app.clone(), chat(&json!({}))).await.0,
@@ -788,11 +879,12 @@ async fn a_model_gives_way_to_the_next() {
 #[tokio::test]
 async fn loading_tells_the_step_and_the_bytes_placed() {
     let load = Arc::new(Load::default());
-    let progress = load.progress();
+    let progress = Arc::<LoadProgress>::default();
+    load.begin(Arc::clone(&progress), None);
     progress.expect(Bytes(4 << 30), Bytes(0));
     progress.enter(Phase::Reading);
     progress.in_memory(Bytes(1 << 30));
-    let (status, body) = call(router(Some(load), None), loading()).await;
+    let (status, body) = call(app(load), loading()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         json_of(&body),
@@ -807,7 +899,7 @@ async fn loading_tells_the_step_and_the_bytes_placed() {
 
 #[tokio::test]
 async fn loading_without_a_model_is_unavailable() {
-    let (status, error) = call(router(None, None), loading()).await;
+    let (status, error) = call(app(Arc::default()), loading()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
@@ -815,7 +907,7 @@ async fn loading_without_a_model_is_unavailable() {
 #[tokio::test]
 async fn completion_with_a_full_queue_is_unavailable() {
     let (engine, _jobs) = handle(1000, 0);
-    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let (status, error) = call(app(loaded(engine)), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -824,7 +916,7 @@ async fn completion_with_a_full_queue_is_unavailable() {
 async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
     // With no room in the queue, only a refusal before queueing answers 400.
     let (engine, _jobs) = handle(2, 0);
-    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let (status, error) = call(app(loaded(engine)), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = json_of(&error);
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -836,7 +928,7 @@ async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
 #[tokio::test]
 async fn a_bias_for_a_token_the_model_does_not_know_is_a_bad_request() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
     let biased = |token: &str| chat(&json!({"logit_bias": {"3": 1, token: -100}}));
     let (status, _) = call(app.clone(), biased("742")).await;
     assert_eq!(status, StatusCode::OK);
@@ -852,7 +944,7 @@ async fn a_bias_for_a_token_the_model_does_not_know_is_a_bad_request() {
 async fn completion_from_a_stopped_engine_is_a_server_error() {
     let (engine, jobs) = handle(1000, 1);
     drop(jobs);
-    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let (status, error) = call(app(loaded(engine)), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -860,7 +952,7 @@ async fn completion_from_a_stopped_engine_is_a_server_error() {
 #[tokio::test]
 async fn engine_stopping_mid_answer_is_a_server_error() {
     let (engine, _requests) = engine(vec![Event::Text("Hel".into())]);
-    let app = router(Some(loaded(engine)), None);
+    let app = app(loaded(engine));
 
     let (status, error) = call(app.clone(), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -895,7 +987,7 @@ async fn a_request_that_sets_no_sampling_gets_the_models() {
         let recommended = Recommended::from_metadata(&metadata);
         let (engine, jobs) = recommending(recommended, 1000, 1);
         let request = chat(&asking_streamed(&asked));
-        let response = router(Some(loaded(engine)), None).oneshot(request);
+        let response = app(loaded(engine)).oneshot(request);
         let _response = response.await.unwrap();
         let ChatCompletionRequest {
             temperature,
@@ -916,7 +1008,7 @@ async fn a_request_that_sets_no_sampling_gets_the_models() {
 #[tokio::test]
 async fn engine_learns_when_a_streaming_client_goes() {
     let (engine, jobs) = handle(1000, 1);
-    let response = router(Some(loaded(engine)), None)
+    let response = app(loaded(engine))
         .oneshot(chat(&json!({"stream": true})))
         .await
         .unwrap();
@@ -953,7 +1045,7 @@ proptest! {
         events.push(finish(reason, prompt, kept, completion));
         let (plain, streamed) = runtime().unwrap().block_on(async {
             let (engine, _requests) = engine(events);
-            let app = router(Some(loaded(engine)), None);
+            let app = app(loaded(engine));
             let (_, plain) = call(app.clone(), chat(&json!({}))).await;
             let stream = json!({"stream": true, "stream_options": {"include_usage": include_usage}});
             let (_, streamed) = call(app, chat(&stream)).await;
@@ -1015,7 +1107,7 @@ fn models_with(authorization: Option<&str>) -> Request<Body> {
 
 #[tokio::test]
 async fn requests_without_the_key_are_unauthorized() {
-    let app = router(None, Some(api_key(KEY)));
+    let app = router(Arc::default(), Models::new(None).0, Some(api_key(KEY)));
     let mut requests: Vec<(String, Request<Body>)> = [
         None,
         Some("Bearer wrong"),
@@ -1047,7 +1139,7 @@ async fn requests_without_the_key_are_unauthorized() {
 
 #[tokio::test]
 async fn requests_with_the_key_are_served() {
-    let app = router(None, Some(api_key(KEY)));
+    let app = router(Arc::default(), Models::new(None).0, Some(api_key(KEY)));
     for authorization in [
         "Bearer sk-test-key",
         "bearer sk-test-key",
@@ -1089,7 +1181,7 @@ proptest! {
         (key, token) in "[!-~]{1,40}".prop_flat_map(|key| (Just(key.clone()), presented(key))),
     ) {
         let status = runtime().unwrap().block_on(async {
-            let app = router(None, Some(api_key(&key)));
+            let app = router(Arc::default(), Models::new(None).0, Some(api_key(&key)));
             call(app, models_with(Some(&format!("Bearer {token}")))).await.0
         });
         prop_assert_eq!(status == StatusCode::OK, token == key, "{}", status);

@@ -327,6 +327,27 @@ pub struct Chosen {
 }
 
 impl ModelOptions {
+    /// The installed model `name`, with these options but those of the files of another model, and those of a drafter
+    /// where it has none.
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError`] when it is not installed, or cannot be loaded as asked.
+    pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
+        let entry = (installed.find(name)?).ok_or_else(|| InstalledError::Unknown(name.clone()))?;
+        let drafts = entry.own_drafts || entry.drafter.is_some();
+        let options = Self {
+            parts: Parts::default(),
+            expert_profile: None,
+            full_drafter_precision: self.full_drafter_precision && drafts,
+            draft_card: self.draft_card.filter(|_| entry.drafter.is_some()),
+            #[cfg(feature = "share-weights")]
+            shared_weights: None,
+            ..self.clone()
+        };
+        options.choose(name.to_string().as_ref(), Some(installed))
+    }
+
     /// The model `model` with these options: one of `installed` where it is the name of one, whose files stand in
     /// for the options not given, or else a file.
     ///
@@ -454,6 +475,15 @@ impl Serving {
         let installed = installed();
         let choose = |model: &PathBuf| self.options.choose(model, installed.as_ref());
         self.model.as_ref().map(choose).transpose()
+    }
+
+    /// The installed model `name`, to be loaded after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelOptions::switched`].
+    pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
+        self.options.switched(name, installed)
     }
 
     /// The directory to serve the GUI's files from, if one is given.
