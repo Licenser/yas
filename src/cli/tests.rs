@@ -355,13 +355,7 @@ fn loras_are_files_with_scales() {
 #[cfg(feature = "share-weights")]
 #[test]
 fn shared_weights_are_named_by_their_path() {
-    let asked = |args: &[&str]| {
-        Cli::try_parse_from(args)
-            .unwrap()
-            .options
-            .asked()
-            .shared_weights
-    };
-    let given = asked(&["yas", "run", "--shared-weights", "/proc/7/fd/3"]);
-    assert_eq!(given, Some("/proc/7/fd/3".into()));
+    let args = ["yas", "run", "--shared-weights", "/proc/7/fd/3"];
+    let asked = options(Cli::try_parse_from(args).unwrap()).asked();
+    assert_eq!(asked.shared_weights, Some("/proc/7/fd/3".into()));
 }

@@ -502,7 +502,8 @@ impl Host {
                 Some(switch) = switches.recv() => switch,
                 () = ended(gone) => return StartError::EngineStopped,
             };
-            running = refusing(&mut switches, self.switch(switch, running, gone)).await;
+            let next = Box::pin(self.switch(switch, running, gone));
+            running = refusing(&mut switches, next).await;
         }
     }
 
