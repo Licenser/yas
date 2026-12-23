@@ -20,7 +20,7 @@ use crate::host;
 use crate::lora::{LoraError, Loras};
 use crate::model_files::{Absent, FileError, Metadata, MetadataError, ModelFiles, Saved};
 use crate::nemochonk;
-use crate::progress::LoadProgress;
+use crate::progress::{LoadProgress, Phase};
 use crate::qwen4;
 use crate::settings;
 use crate::tokens::TokenCount;
@@ -523,7 +523,9 @@ impl Opened {
         let files = iter::once(&self.files).chain(&self.drafter);
         let weights = Bytes(files.map(|file| on_cards(file).0).sum());
         if rounds && !all_fit(weights, self.architecture.room(), free) {
+            self.files.progress().enter(Phase::Rounding);
             (self.architecture).round_drafter(&mut self.files, self.drafter.as_mut())?;
+            self.files.progress().enter(Phase::Opening);
         }
         Ok(())
     }

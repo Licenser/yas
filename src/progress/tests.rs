@@ -1,9 +1,20 @@
-use super::{LoadProgress, ReadSpeed, Tally};
+use super::{LoadProgress, Phase, ReadSpeed, Tally};
 use crate::gpu::{Bytes, Ordinal};
 use crate::stats::{BytesPerSecond, Speed};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::time::Instant;
+
+/// The step told is the one the load entered last.
+#[test]
+fn a_load_is_at_the_step_it_entered() {
+    let progress = LoadProgress::default();
+    assert_eq!(progress.snapshot().phase, Phase::Opening);
+    for phase in Phase::ALL {
+        progress.enter(phase);
+        assert_eq!(progress.snapshot().phase, phase);
+    }
+}
 
 /// The speeds of the load's reads are those the latest read found of each number of readers, the
 /// fewest first.

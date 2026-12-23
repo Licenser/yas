@@ -20,19 +20,25 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub enum Phase {
     /// Opening the model's files and the GPUs, and placing the weights.
     Opening,
+    /// Rounding the experts that draft, where the GPUs do not hold all.
+    Rounding,
     /// Reading the weights into memory and onto the GPUs.
     Reading,
     /// Locking the weights in memory for the GPUs to copy from.
     Locking,
+    /// Running the first steps, to time them.
+    Timing,
     Ready,
     Failed,
 }
 
 impl Phase {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Opening,
+        Self::Rounding,
         Self::Reading,
         Self::Locking,
+        Self::Timing,
         Self::Ready,
         Self::Failed,
     ];
@@ -42,8 +48,10 @@ impl Phase {
     pub fn words(self) -> &'static str {
         match self {
             Self::Opening => "opening the model",
+            Self::Rounding => "rounding the drafting experts to 2 bits",
             Self::Reading => "reading the weights",
             Self::Locking => "locking the weights in memory",
+            Self::Timing => "timing the first steps",
             Self::Ready => "ready",
             Self::Failed => "failed",
         }

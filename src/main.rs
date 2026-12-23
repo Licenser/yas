@@ -33,7 +33,7 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
-use yas::progress::LoadProgress;
+use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
 use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
@@ -635,6 +635,7 @@ impl Host {
         let loading = Loading {
             board: Arc::clone(engine.board()),
             watch: Arc::clone(engine.watch()),
+            progress: Arc::clone(&progress),
             opened,
             learned,
             log,
@@ -779,6 +780,8 @@ struct Loading {
     board: Arc<Board>,
     /// Where it tells a page that watches GLADOS's work what the passes come to.
     watch: Arc<Watch>,
+    /// Where it tells the step the load is at.
+    progress: Arc<LoadProgress>,
     opened: Opened,
     learned: Option<Learned>,
     /// Where the engine thread logs each answered request.
@@ -838,6 +841,7 @@ impl Loading {
             }
             Err(err) => tracing::warn!("cannot fill the cards' unused memory with experts: {err}"),
         }
+        self.progress.enter(Phase::Timing);
         // After the fill, as a card may run experts from lent memory alone.
         let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
         if let Err(err) = engine::trial::run(&model, first) {
