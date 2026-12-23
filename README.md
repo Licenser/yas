@@ -134,8 +134,8 @@ Its README is the reference: take the download and start commands from its Insta
 4. Download the model and its drafter with the README's commands, and start yas with the README's
    options for it. Add no others, yas tunes itself. It listens on the whole network without a
    password: ask me whether to keep that, add --api-key, or use --host 127.0.0.1.
-5. Wait until http://localhost:8080/v1/models lists the model, then send a short question to
-   http://localhost:8080/v1/chat/completions and show me the answer.
+5. Wait until http://localhost:4242/v1/models lists the model, then send a short question to
+   http://localhost:4242/v1/chat/completions and show me the answer.
 6. Tell me the command that starts yas again, and how to stop it.
 
 Ask me before you use sudo, download a model or stop a running program. If a step fails, show me
@@ -193,7 +193,7 @@ target/release/yas run models/ds4.1/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2
   --drafter models/ds4.1/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf
 ```
 
-Then open <http://localhost:8080>, or point any OpenAI client at `http://localhost:8080/v1`.
+Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
 
 ### Start a model by its name
 

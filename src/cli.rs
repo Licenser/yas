@@ -31,7 +31,7 @@ pub struct Cli {
 /// Where a command's settings come from beside the command line.
 #[derive(Clone, Debug, Args)]
 pub struct Settings {
-    /// A TOML file of options by their names, such as `port = 8080`, for what neither the command line nor the
+    /// A TOML file of options by their names, such as `port = 4242`, for what neither the command line nor the
     /// environment sets; by default `~/.config/yas/config.toml`, if it is there.
     #[arg(long, env = "YAS_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
@@ -53,7 +53,7 @@ pub struct Serving {
     host: IpAddr,
 
     /// Port to listen on.
-    #[arg(long, env = "YAS_PORT", default_value_t = 8080)]
+    #[arg(long, env = "YAS_PORT", default_value_t = 4242)]
     port: u16,
 
     /// API key clients must send as a Bearer token; when unset, every request is served.
