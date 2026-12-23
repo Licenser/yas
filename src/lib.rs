@@ -21,6 +21,7 @@ pub mod gpu;
 pub mod gui;
 mod host;
 pub mod index;
+pub mod installed;
 mod kernels;
 pub mod logprobs;
 pub mod lookup;

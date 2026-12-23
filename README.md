@@ -148,8 +148,7 @@ the error instead of working around it.
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models/qwen4
 hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir models/qwen4
 
-target/release/yas \
-  --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+target/release/yas run models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
@@ -158,8 +157,7 @@ target/release/yas \
 ```sh
 hf download peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF --include "Maya-S/*" --local-dir models/nano
 
-target/release/yas \
-  --model models/nano/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf \
+target/release/yas run models/nano/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf \
   --own-drafts
 ```
 
@@ -168,8 +166,7 @@ Strata's files work too:
 ```sh
 hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata --include "*Compact.strata" --include "*DMTP5.strata" --include "tokenizer/*" --local-dir models/nano-strata
 
-target/release/yas \
-  --model models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
+target/release/yas run models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
   --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
 ```
 
@@ -179,10 +176,8 @@ target/release/yas \
 hf download unsloth/Qwen3.8-Flash-Next-GGUF --include "UD-IQ2_XS/*" --local-dir models/flash-next
 hf download unsloth/Qwen3.8-Flash-Next-GGUF MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf --local-dir models/flash-next
 
-target/release/yas \
-  --model models/flash-next/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  --drafter models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf \
-  --learned-profile models/flash-next/profile.bin
+target/release/yas run models/flash-next/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
+  --drafter models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf
 ```
 
 ### DS4.1-Flash
@@ -193,11 +188,23 @@ hf download peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF --include "Maya-XS/*
 hf download MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf --local-dir models/ds4.1
 
 T=models/ds4.1/Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S
-target/release/yas \
-  --model models/ds4.1/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+target/release/yas run models/ds4.1/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
   --tables $T-00004-of-00005.gguf,$T-00005-of-00005.gguf \
-  --drafter models/ds4.1/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf \
-  --learned-profile models/ds4.1/profile.bin
+  --drafter models/ds4.1/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf
 ```
 
 Then open <http://localhost:8080>, or point any OpenAI client at `http://localhost:8080/v1`.
+
+### Start a model by its name
+
+`yas add` remembers a model's files under a name, so you give them only once:
+
+```sh
+target/release/yas add qwen4 \
+  --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+
+target/release/yas run qwen4
+```
+
+`yas models` lists the models you added, and `yas remove qwen4` forgets one without deleting its files.

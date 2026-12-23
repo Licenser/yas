@@ -9,6 +9,7 @@ mod tests;
 use crate::matrix::{Matrix, MatrixError};
 use crate::model_files::{FileError, MetadataError, ModelFiles, TensorRef};
 use crate::weights::LowRank;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
@@ -21,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const HALVES: [&str; 2] = [".lora_a", ".lora_b"];
 
 /// A LoRA file, and how many times over its changes apply.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub struct Source {
     pub path: PathBuf,
     pub scale: f32,
@@ -41,6 +43,20 @@ impl FromStr for Source {
             path: path.into(),
             scale,
         })
+    }
+}
+
+impl From<String> for Source {
+    fn from(text: String) -> Self {
+        let Ok(source) = text.parse();
+        source
+    }
+}
+
+impl From<Source> for String {
+    /// The text it is read from, its scale always with it, as a path may end like one.
+    fn from(Source { path, scale }: Source) -> Self {
+        format!("{}:{scale}", path.display())
     }
 }
 

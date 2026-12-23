@@ -1,13 +1,28 @@
-use super::{Cli, data_folder};
+use super::{Chosen, Cli, Command, Manage, ModelOptions, Serving, data_folder};
 use crate::attention::kept::Precision;
 use crate::gpu::Bytes;
+use crate::installed::Installed;
 use crate::model::asked::DraftSource;
 use clap::Parser;
 use clap::error::ErrorKind;
+use std::path::Path;
+
+/// How `cli` serves.
+fn serving(cli: Cli) -> Serving {
+    match cli.command {
+        Command::Run(serving) => *serving,
+        Command::Manage(asked) => panic!("{asked:?} serves nothing"),
+    }
+}
+
+/// What `cli` serves a model with.
+fn options(cli: Cli) -> ModelOptions {
+    serving(cli).options
+}
 
 #[test]
 fn an_expert_bonus_is_a_share() {
-    let high = ["yas", "--expert-bonus", "1.5"];
+    let high = ["yas", "run", "--expert-bonus", "1.5"];
     let kind = Cli::try_parse_from(high).unwrap_err().kind();
     assert_eq!(kind, ErrorKind::ValueValidation);
 }
@@ -34,55 +49,119 @@ fn data_is_kept_in_the_users_folder() {
 #[test]
 fn own_drafts_are_asked_for_and_stand_without_a_drafter() {
     let from = |args: &[&str]| {
-        let drafts = Cli::try_parse_from(args).unwrap().asked().drafts;
+        let drafts = options(Cli::try_parse_from(args).unwrap()).asked().drafts;
         drafts.map(|drafts| drafts.from)
     };
-    assert_eq!(from(&["yas"]), None);
-    assert_eq!(from(&["yas", "--own-drafts"]), Some(DraftSource::Own));
+    assert_eq!(from(&["yas", "run"]), None);
+    assert_eq!(
+        from(&["yas", "run", "--own-drafts"]),
+        Some(DraftSource::Own)
+    );
     let file = DraftSource::File("d.gguf".into());
-    assert_eq!(from(&["yas", "--drafter", "d.gguf"]), Some(file));
-    let both = ["yas", "--own-drafts", "--drafter", "d.gguf"];
+    assert_eq!(from(&["yas", "run", "--drafter", "d.gguf"]), Some(file));
+    let both = ["yas", "run", "--own-drafts", "--drafter", "d.gguf"];
     let kind = Cli::try_parse_from(both).unwrap_err().kind();
     assert_eq!(kind, ErrorKind::ArgumentConflict);
 }
 
-/// The network that drafts, whichever it is, keeps its file's precision only when asked, and the option is
-/// turned down where nothing drafts.
+/// What `args` choose among `installed`.
+fn choose(args: &[&str], installed: &Installed) -> Result<Chosen, String> {
+    let serving = serving(Cli::try_parse_from(args).unwrap());
+    let chosen = (serving.options).choose(&serving.model.unwrap(), Some(installed));
+    chosen.map_err(|err| err.to_string())
+}
+
+/// The network that drafts, whichever it is, keeps its file's precision only when asked, and the options of a
+/// drafter are turned down where nothing drafts.
 #[test]
-fn a_drafter_keeps_its_precision_when_asked() {
-    let full = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked().drafts);
-    let option = "--full-drafter-precision";
+fn a_drafters_options_need_a_drafter() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf").display().to_string();
+    let drafts = |args: &[&str]| {
+        let args = [&["yas", "run", &model], args].concat();
+        let chosen = choose(&args, &Installed(dir.path().to_owned()));
+        chosen.map(|chosen| chosen.options.asked().drafts)
+    };
+    let full = "--full-drafter-precision";
     for source in [&["--own-drafts"][..], &["--drafter", "d.gguf"]] {
-        let plain = [&["yas"], source].concat();
-        assert!(!full(&plain).unwrap().unwrap().full_precision);
-        let asked = [&plain[..], &[option]].concat();
-        assert!(full(&asked).unwrap().unwrap().full_precision);
+        assert!(!drafts(source).unwrap().unwrap().full_precision);
+        let asked = [source, &[full]].concat();
+        assert!(drafts(&asked).unwrap().unwrap().full_precision);
     }
-    let kind = full(&["yas", option]).unwrap_err().kind();
-    assert_eq!(kind, ErrorKind::MissingRequiredArgument);
+    assert!(drafts(&[full]).unwrap_err().starts_with(full));
+    let card = ["--own-drafts", "--draft-card", "1"];
+    assert!(drafts(&card).unwrap_err().starts_with("--draft-card"));
+}
+
+/// A model starts by its name with the files it was installed with, but for those the command line gives.
+#[test]
+fn a_model_is_chosen_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let add = [
+        "yas",
+        "add",
+        "tiny",
+        "--model",
+        "/m.gguf",
+        "--drafter",
+        "/d.gguf",
+        "--tables",
+        "/t.gguf",
+    ];
+    let Command::Manage(Manage::Add { name, model, parts }) =
+        Cli::try_parse_from(add).unwrap().command
+    else {
+        panic!("no model is added");
+    };
+    installed.add(&name, parts.entry(model)).unwrap();
+
+    let by_name = |more: &[&str]| {
+        let args = [&["yas", "run", "tiny"], more].concat();
+        let chosen = choose(&args, &installed).unwrap();
+        assert_eq!(chosen.name, Some(name.clone()));
+        assert_eq!(chosen.path, Path::new("/m.gguf"));
+        let asked = chosen.options.asked();
+        (asked.drafts.map(|drafts| drafts.from), asked.tables)
+    };
+    let (drafter, tables) = (DraftSource::File("/d.gguf".into()), vec!["/t.gguf".into()]);
+    assert_eq!(by_name(&[]), (Some(drafter), tables.clone()));
+    let own = by_name(&["--own-drafts"]);
+    assert_eq!(own, (Some(DraftSource::Own), tables));
+    let full = ["yas", "run", "tiny", "--full-drafter-precision"];
+    assert!(choose(&full, &installed).is_ok());
+
+    let error = choose(&["yas", "run", "small"], &installed).unwrap_err();
+    assert!(error.contains("no model called small"), "{error}");
 }
 
 /// Memory is given in the option's unit; more than can be addressed is turned down.
 #[test]
 fn memory_is_given_in_units() {
-    let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked());
+    let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| options(cli).asked());
     let saved = |args: &[&str]| asked(args).map(|asked| asked.cache_ram);
-    assert_eq!(saved(&["yas"]).unwrap(), None);
-    let three = saved(&["yas", "--cache-ram", "3"]).unwrap();
+    assert_eq!(saved(&["yas", "run"]).unwrap(), None);
+    let three = saved(&["yas", "run", "--cache-ram", "3"]).unwrap();
     assert_eq!(three, Some(Bytes::mib(3)));
     let ram = |args: &[&str]| asked(args).unwrap().expert_ram;
-    assert_eq!(ram(&["yas"]), None);
-    assert_eq!(ram(&["yas", "--expert-ram", "32"]), Some(Bytes::gib(32)));
+    assert_eq!(ram(&["yas", "run"]), None);
+    assert_eq!(
+        ram(&["yas", "run", "--expert-ram", "32"]),
+        Some(Bytes::gib(32))
+    );
     let free = |args: &[&str]| asked(args).unwrap().free_memory;
-    assert_eq!(free(&["yas"]), None);
-    assert_eq!(free(&["yas", "--free-memory", "5"]), Some(Bytes::gib(5)));
+    assert_eq!(free(&["yas", "run"]), None);
+    assert_eq!(
+        free(&["yas", "run", "--free-memory", "5"]),
+        Some(Bytes::gib(5))
+    );
     for (option, most) in [
         ("--cache-ram", usize::MAX >> 20),
         ("--expert-ram", usize::MAX >> 30),
         ("--free-memory", usize::MAX >> 30),
     ] {
-        assert!(saved(&["yas", option, &most.to_string()]).is_ok());
-        let error = saved(&["yas", option, &(most + 1).to_string()]).unwrap_err();
+        assert!(saved(&["yas", "run", option, &most.to_string()]).is_ok());
+        let error = saved(&["yas", "run", option, &(most + 1).to_string()]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 }
@@ -90,9 +169,10 @@ fn memory_is_given_in_units() {
 /// Keys and values are kept as the model does by default unless a precision is named.
 #[test]
 fn a_cache_precision_is_named() {
-    let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked().cache_precision);
-    assert_eq!(asked(&["yas"]).unwrap(), None);
-    let named = |name| asked(&["yas", "--cache-precision", name]);
+    let asked =
+        |args: &[&str]| Cli::try_parse_from(args).map(|cli| options(cli).asked().cache_precision);
+    assert_eq!(asked(&["yas", "run"]).unwrap(), None);
+    let named = |name| asked(&["yas", "run", "--cache-precision", name]);
     assert_eq!(named("f16").unwrap(), Some(Precision::Halves));
     assert_eq!(named("q8").unwrap(), Some(Precision::Bytes));
     assert_eq!(named("q4").unwrap_err().kind(), ErrorKind::InvalidValue);
@@ -102,17 +182,17 @@ fn a_cache_precision_is_named() {
 #[test]
 fn loras_are_files_with_scales() {
     let asked = |args: &[&str]| -> Vec<(String, f32)> {
-        let loras = Cli::try_parse_from(args).unwrap().asked().loras;
+        let loras = options(Cli::try_parse_from(args).unwrap()).asked().loras;
         let each = loras
             .iter()
             .map(|lora| (lora.path.display().to_string(), lora.scale));
         each.collect()
     };
-    assert_eq!(asked(&["yas"]), []);
+    assert_eq!(asked(&["yas", "run"]), []);
     let two = [("a.gguf".to_owned(), 1.0), ("b.gguf".to_owned(), 0.5)];
-    assert_eq!(asked(&["yas", "--lora", "a.gguf,b.gguf:0.5"]), two);
+    assert_eq!(asked(&["yas", "run", "--lora", "a.gguf,b.gguf:0.5"]), two);
     assert_eq!(
-        asked(&["yas", "--lora", "a.gguf", "--lora", "b.gguf:0.5"]),
+        asked(&["yas", "run", "--lora", "a.gguf", "--lora", "b.gguf:0.5"]),
         two
     );
 }
@@ -121,7 +201,13 @@ fn loras_are_files_with_scales() {
 #[cfg(feature = "share-weights")]
 #[test]
 fn shared_weights_are_named_by_their_path() {
-    let asked = |args: &[&str]| Cli::try_parse_from(args).unwrap().asked().shared_weights;
-    let given = asked(&["yas", "--shared-weights", "/proc/7/fd/3"]);
+    let asked = |args: &[&str]| {
+        Cli::try_parse_from(args)
+            .unwrap()
+            .options
+            .asked()
+            .shared_weights
+    };
+    let given = asked(&["yas", "run", "--shared-weights", "/proc/7/fd/3"]);
     assert_eq!(given, Some("/proc/7/fd/3".into()));
 }

@@ -11,10 +11,11 @@ use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load};
 use yas::calls::CallLog;
-use yas::cli::Cli;
+use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Serving};
 use yas::console::Console;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gui::{self, Files, NoPage};
+use yas::installed::{Installed, InstalledError};
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
@@ -37,7 +38,7 @@ const WAITING: QueueDepth = QueueDepth(16);
 const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
-    let cli = Arc::new(Cli::parse());
+    let cli = Cli::parse();
     let console = Console::stderr();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -45,7 +46,11 @@ fn main() -> ExitCode {
         )
         .with_writer(console.clone())
         .init();
-    match run(&cli, &console) {
+    let done = match cli.command {
+        Command::Run(serving) => run(&Arc::from(serving), &console),
+        Command::Manage(asked) => manage(asked),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
@@ -64,6 +69,12 @@ enum StartError {
     #[error("cannot start the engine's threads: {0}")]
     Threads(#[from] ThreadsError),
     #[error(transparent)]
+    Chosen(#[from] ChosenError),
+    #[error(transparent)]
+    Installed(#[from] InstalledError),
+    #[error("there is no home folder to keep the installed models in")]
+    NoHome,
+    #[error(transparent)]
     Model(#[from] LoadError),
     #[error("cannot read the model's metadata: {0}")]
     Metadata(#[from] MetadataError),
@@ -81,25 +92,70 @@ enum StartError {
     EngineStopped,
 }
 
-/// Serves the API until Ctrl-C, while the model `cli` names loads and `console` shows how far, then
+/// Does what is `asked` with the installed models.
+fn manage(asked: Manage) -> Result<(), StartError> {
+    let installed = cli::installed().ok_or(StartError::NoHome)?;
+    match asked {
+        Manage::Add { name, model, parts } => {
+            // Tells files that yas cannot run together before the model is started by its name.
+            Opened::open(&model, parts.opening(), &Arc::default())?;
+            let path = installed.add(&name, parts.entry(model))?;
+            println!("installed {name} in {}", path.display());
+        }
+        Manage::Remove { name } => {
+            installed.remove(&name)?;
+            println!("forgot {name}; its files are where they were");
+        }
+        Manage::Models => list(&installed)?,
+    }
+    Ok(())
+}
+
+/// Prints each of the `installed` models with its file, and what is wrong with it, if anything.
+fn list(installed: &Installed) -> Result<(), StartError> {
+    let names = installed.names()?;
+    if names.is_empty() {
+        println!("no model is installed; `yas add <name> --model <file>` installs one");
+    }
+    let width = names.iter().map(|name| name.to_string().len()).max();
+    for name in names {
+        let told = match installed.find(&name) {
+            Ok(Some(entry)) => {
+                let missing = entry.missing().into_iter();
+                let missing = missing.map(|file| format!("\n  missing: {}", file.display()));
+                format!("{}{}", entry.model.display(), missing.collect::<String>())
+            }
+            Ok(None) => continue,
+            Err(err) => err.to_string(),
+        };
+        println!(
+            "{:width$}  {told}",
+            name.to_string(),
+            width = width.unwrap_or(0)
+        );
+    }
+    Ok(())
+}
+
+/// Serves the API until Ctrl-C, while the model `serving` names loads and `console` shows how far, then
 /// with that model.
-fn run(cli: &Arc<Cli>, console: &Console) -> Result<(), StartError> {
-    let files = Files::new(cli.gui())?;
+fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
+    let files = Files::new(serving.gui())?;
     if let Files::Dir(dir) = &files {
         tracing::info!("serving the GUI from {}", dir.display());
     }
     let runtime = server::runtime()?;
-    let listener = runtime.block_on(server::bind(cli.addr()))?;
-    let (load, loading) = match cli.model() {
-        Some(path) => {
+    let listener = runtime.block_on(server::bind(serving.addr()))?;
+    let (load, loading) = match serving.chosen()? {
+        Some(chosen) => {
             let load = Arc::new(Load::default());
-            let loading = spawn_load(cli, path, console, &load)?;
+            let loading = spawn_load(serving, chosen, console, &load)?;
             (Some(load), Some(loading))
         }
         None => (None, None),
     };
-    tracing::info!("listening on {}", cli.addr());
-    let routes = api::router(load, cli.api_key().cloned()).merge(gui::router(files));
+    tracing::info!("listening on {}", serving.addr());
+    let routes = api::router(load, serving.api_key().cloned()).merge(gui::router(files));
     let (report, mut reported) = oneshot::channel();
     runtime.block_on(server::serve(listener, routes, stopped(loading, report)))?;
     match reported.try_recv() {
@@ -129,20 +185,20 @@ enum Ended {
 /// or with why it failed.
 type Started = Result<oneshot::Receiver<()>, StartError>;
 
-/// Loads the model at `path` into `load` on a thread of its own; the receiver tells how that went.
+/// Loads the model `chosen` into `load` on a thread of its own; the receiver tells how that went.
 fn spawn_load(
-    cli: &Arc<Cli>,
-    path: &Path,
+    serving: &Arc<Serving>,
+    chosen: Chosen,
     console: &Console,
     load: &Arc<Load>,
 ) -> Result<oneshot::Receiver<Started>, StartError> {
     let (told, loaded) = oneshot::channel();
-    let (cli, path) = (Arc::clone(cli), path.to_owned());
+    let serving = Arc::clone(serving);
     let (console, load) = (console.clone(), Arc::clone(load));
     thread::Builder::new()
         .name("load".into())
         .spawn(move || {
-            let started = start(&cli, &path, &console, &load);
+            let started = start(&serving, &chosen, &console, &load);
             if started.is_err() {
                 load.progress().enter(Phase::Failed);
             }
@@ -153,21 +209,21 @@ fn spawn_load(
     Ok(loaded)
 }
 
-/// Loads the model at `path` on a thread of its own that then answers its jobs, and hands its
+/// Loads the model `chosen` on a thread of its own that then answers its jobs, and hands its
 /// engine to `load`; the receiver completes once that thread has ended.
 fn start(
-    cli: &Cli,
-    path: &Path,
+    serving: &Serving,
+    chosen: &Chosen,
     console: &Console,
     load: &Load,
 ) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
-    tracing::info!("loading {}", path.display());
+    tracing::info!("loading {}", chosen.path.display());
     threads::start()?;
-    let (opened, learned) = Opened::open(path, cli.asked(), load.progress())?;
+    let (opened, learned) = Opened::open(&chosen.path, chosen.asked(), load.progress())?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
-    let log = (cli.log())
+    let log = (serving.log())
         .map(|path| {
             CallLog::open(path, Arc::clone(&tokenizer)).map_err(|source| StartError::Log {
                 path: path.to_owned(),
@@ -175,8 +231,16 @@ fn start(
             })
         })
         .transpose()?;
-    let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), opened.context())?;
-    let id = ModelId(metadata.str("general.name")?.to_owned());
+    let prompter = prompter(
+        chosen.options.chat_template(),
+        metadata,
+        Arc::clone(&tokenizer),
+        opened.context(),
+    )?;
+    let id = ModelId(match &chosen.name {
+        Some(name) => name.to_string(),
+        None => metadata.str("general.name")?.to_owned(),
+    });
     let (mut engine, queue) =
         Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
     let loading = Loading {
@@ -203,15 +267,15 @@ fn start(
     Ok(gone)
 }
 
-/// The prompter of the model whose metadata is `metadata`, with the chat template `cli` names in
-/// place of the model's, if any. Tells what of the model's answers yas cannot read.
+/// The prompter of the model whose metadata is `metadata`, with the chat `template` in place of the
+/// model's, if one is given. Tells what of the model's answers yas cannot read.
 fn prompter(
-    cli: &Cli,
+    template: Option<&Path>,
     metadata: &Metadata,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 ) -> Result<Prompter, StartError> {
-    let prompter = Prompter::open(cli.chat_template(), metadata, tokenizer, context)?;
+    let prompter = Prompter::open(template, metadata, tokenizer, context)?;
     if prompter.form().calls().is_none() {
         tracing::warn!(
             "yas cannot read tool calls as the chat template writes them: requests with tools are \

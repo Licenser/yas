@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
-use yas::cli::ModelOptions;
+use yas::cli::{self, ChosenError, ModelOptions};
 use yas::gpu::{Gpu, GpuError};
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model::{Drafting, Model};
@@ -32,7 +32,7 @@ use yas::variant::{self, Variant};
 /// Times a model decoding one fixed answer to a prompt, loaded and run as the server does.
 #[derive(Debug, Parser)]
 struct Cli {
-    /// The model's GGUF file, its first part when it is split.
+    /// The name of an installed model, or a model's file, its first part when it is split.
     #[arg(long, env = "YAS_MODEL")]
     model: PathBuf,
     #[command(flatten)]
@@ -70,6 +70,8 @@ struct Cli {
 enum BenchError {
     #[error("cannot start the engine's threads: {0}")]
     Threads(#[from] ThreadsError),
+    #[error(transparent)]
+    Chosen(#[from] ChosenError),
     #[error(transparent)]
     Model(#[from] LoadError),
     #[error("cannot read the model's tokenizer: {0}")]
@@ -121,11 +123,11 @@ struct Bench<'m, 'a> {
 fn run(cli: &Cli) -> Result<(), BenchError> {
     threads::start()?;
     let progress = Arc::new(LoadProgress::default());
-    let asked = cli.options.asked();
-    let (mut opened, _) = Opened::open(&cli.model, asked, &progress)?;
+    let chosen = (cli.options).choose(&cli.model, cli::installed().as_ref())?;
+    let (mut opened, _) = Opened::open(&chosen.path, chosen.options.asked(), &progress)?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
-    let template = cli.options.chat_template();
+    let template = chosen.options.chat_template();
     let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
     let asking = Message::User {

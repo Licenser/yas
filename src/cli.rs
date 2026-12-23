@@ -8,9 +8,10 @@ use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
+use crate::installed::{Entry, Installed, InstalledError, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand};
 use std::env;
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,6 +23,18 @@ use std::str::FromStr;
 #[derive(Debug, Parser)]
 #[command(version)]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// How the server listens, and the model it runs.
+#[derive(Debug, Args)]
+pub struct Serving {
+    /// The name of an installed model, or a model's file in GGUF or Strata's container, its first part
+    /// when it is split; the server answers with a model only when one is given.
+    #[arg(env = "YAS_MODEL")]
+    model: Option<PathBuf>,
+
     /// IP address to listen on.
     #[arg(long, env = "YAS_HOST", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
     host: IpAddr,
@@ -33,11 +46,6 @@ pub struct Cli {
     /// API key clients must send as a Bearer token; when unset, every request is served.
     #[arg(long, env = "YAS_API_KEY", hide_env_values = true)]
     api_key: Option<ApiKey>,
-
-    /// The model's file, in GGUF or Strata's container, its first part when it is split; the server
-    /// answers with a model only when one is given.
-    #[arg(long, env = "YAS_MODEL")]
-    model: Option<PathBuf>,
 
     #[command(flatten)]
     options: ModelOptions,
@@ -52,9 +60,36 @@ pub struct Cli {
     log: Option<PathBuf>,
 }
 
-/// What a model is loaded with and how it runs, for every program that loads one.
-#[derive(Debug, Args)]
-pub struct ModelOptions {
+/// What to do.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serves a model.
+    Run(Box<Serving>),
+    #[command(flatten)]
+    Manage(Manage),
+}
+
+/// What to do with the installed models.
+#[derive(Clone, Debug, Subcommand)]
+pub enum Manage {
+    /// Installs a model on this machine under a name, by which `yas run` starts it.
+    Add {
+        name: ModelName,
+        /// The model's file, in GGUF or Strata's container, its first part when it is split.
+        #[arg(long)]
+        model: PathBuf,
+        #[command(flatten)]
+        parts: Parts,
+    },
+    /// Forgets an installed model, whose files stay.
+    Remove { name: ModelName },
+    /// Lists the installed models.
+    Models,
+}
+
+/// The files a model runs with beside its own, which an installed model has by its name.
+#[derive(Clone, Debug, Default, Args)]
+pub struct Parts {
     /// GGUF files that add to the model's, such as its Engram tables.
     #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
     tables: Vec<PathBuf>,
@@ -67,6 +102,22 @@ pub struct ModelOptions {
     /// A Jinja file to write prompts with, in place of the model's own chat template.
     #[arg(long, env = "YAS_CHAT_TEMPLATE")]
     chat_template: Option<PathBuf>,
+
+    /// A drafter's file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
+    /// Mistral 5 one with the model's next-token layer, read in place of the model's own.
+    #[arg(long, env = "YAS_DRAFTER")]
+    drafter: Option<PathBuf>,
+
+    /// Drafts with the model's own next-token layer (Qwen4, Mistral 5), which takes room on the GPU.
+    #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
+    own_drafts: bool,
+}
+
+/// What a model is loaded with and how it runs, for every program that loads one.
+#[derive(Clone, Debug, Args)]
+pub struct ModelOptions {
+    #[command(flatten)]
+    parts: Parts,
 
     /// How often each expert was picked, which decides the experts the GPUs keep until yas has learned
     /// that from its own answers.
@@ -84,31 +135,17 @@ pub struct ModelOptions {
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
     gpus: Vec<Ordinal>,
 
-    /// A drafter's file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
-    /// Mistral 5 one with the model's next-token layer, read in place of the model's own.
-    #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
-    drafter: Option<PathBuf>,
-
     /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file
     /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where the GPUs do not hold all
     /// experts: that leaves room for the model's, but the drafts may be kept less often. The model
     /// picks every token itself either way.
-    #[arg(long, env = "YAS_FULL_DRAFTER_PRECISION", requires = "drafting")]
+    #[arg(long, env = "YAS_FULL_DRAFTER_PRECISION")]
     full_drafter_precision: bool,
 
     /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none
     /// is given. One outside `--gpu` is the last of the GPUs for experts, the model's among them.
-    #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
+    #[arg(long, env = "YAS_DRAFT_CARD")]
     draft_card: Option<Ordinal>,
-
-    /// Drafts with the model's own next-token layer (Qwen4, Mistral 5), which takes room on the GPU.
-    #[arg(
-        long,
-        env = "YAS_OWN_DRAFTS",
-        conflicts_with = "drafter",
-        group = "drafting"
-    )]
-    own_drafts: bool,
 
     /// How many conversations the GPU keeps at once, for clients that take turns to go on in their
     /// own; those not answering leave the GPU as an answer needs its memory.
@@ -197,28 +234,163 @@ fn data_folder(named: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf
     Some(all.join("yas"))
 }
 
-impl ModelOptions {
-    /// Everything asked of the model.
+impl Parts {
+    /// The parts of the model in `file` as an installed one's.
     #[must_use]
-    pub fn asked(&self) -> Asked {
+    pub fn entry(self, model: PathBuf) -> Entry {
+        Entry {
+            model,
+            drafter: self.drafter,
+            own_drafts: self.own_drafts,
+            tables: self.tables,
+            lora: self.lora,
+            chat_template: self.chat_template,
+        }
+    }
+
+    /// What to ask of a model with these to open its files alone, which takes no GPU.
+    #[must_use]
+    pub fn opening(&self) -> Asked {
+        Asked {
+            tables: self.tables.clone(),
+            loras: self.lora.clone(),
+            cards: vec![Ordinal(0)],
+            expert_profile: None,
+            profiles: None,
+            expert_ram: None,
+            free_memory: None,
+            expert_bonus: None,
+            drafts: self.drafts(false, None),
+            slots: Slots(SLOTS),
+            cache_ram: None,
+            cache_precision: None,
+            #[cfg(feature = "share-weights")]
+            shared_weights: None,
+        }
+    }
+
+    /// The drafts these ask for, in `full_precision` or not and on `card`.
+    fn drafts(&self, full_precision: bool, card: Option<Ordinal>) -> Option<Drafts> {
         let from = match &self.drafter {
             Some(path) => Some(DraftSource::File(path.clone())),
             None => self.own_drafts.then_some(DraftSource::Own),
         };
+        from.map(|from| Drafts {
+            from,
+            full_precision,
+            card,
+        })
+    }
+
+    /// These, and those of `entry` for the options that are not given.
+    fn or(self, entry: Entry) -> Self {
+        fn given<T>(own: Vec<T>, other: Vec<T>) -> Vec<T> {
+            if own.is_empty() { other } else { own }
+        }
+        let drafts = self.drafter.is_some() || self.own_drafts;
+        let (drafter, own_drafts) = if drafts {
+            (self.drafter, self.own_drafts)
+        } else {
+            (entry.drafter, entry.own_drafts)
+        };
+        Self {
+            tables: given(self.tables, entry.tables),
+            lora: given(self.lora, entry.lora),
+            chat_template: self.chat_template.or(entry.chat_template),
+            drafter,
+            own_drafts,
+        }
+    }
+}
+
+/// Why the model named on the command line cannot be loaded as asked.
+#[derive(Debug, thiserror::Error)]
+pub enum ChosenError {
+    #[error(transparent)]
+    Installed(#[from] InstalledError),
+    #[error("--own-drafts and --drafter exclude each other, and {0} has both")]
+    Both(ModelName),
+    #[error("{option} needs {needs}")]
+    Alone {
+        option: &'static str,
+        needs: &'static str,
+    },
+}
+
+/// A model to load.
+#[derive(Clone, Debug)]
+pub struct Chosen {
+    /// Its name, where it is an installed one.
+    pub name: Option<ModelName>,
+    pub path: PathBuf,
+    pub options: ModelOptions,
+}
+
+impl ModelOptions {
+    /// The model `model` with these options: one of `installed` where it is the name of one, whose files stand in
+    /// for the options not given, or else a file.
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError`] when `model` is neither, or an option needs a drafter and there is none.
+    pub fn choose(
+        &self,
+        model: &Path,
+        installed: Option<&Installed>,
+    ) -> Result<Chosen, ChosenError> {
+        let named = model.to_str().and_then(|text| text.parse().ok());
+        let found = match (&named, installed) {
+            (Some(name), Some(installed)) => installed.find(name)?,
+            _ => None,
+        };
+        let mut options = self.clone();
+        let (name, path) = match (named, found) {
+            (Some(name), Some(entry)) => {
+                if entry.own_drafts && entry.drafter.is_some() {
+                    return Err(ChosenError::Both(name));
+                }
+                let path = entry.model.clone();
+                options.parts = options.parts.or(entry);
+                (Some(name), path)
+            }
+            (Some(name), None) if !model.exists() => {
+                return Err(InstalledError::Unknown(name).into());
+            }
+            _ => (None, model.to_owned()),
+        };
+        let drafts = options.parts.drafter.is_some() || options.parts.own_drafts;
+        if options.full_drafter_precision && !drafts {
+            return Err(ChosenError::Alone {
+                option: "--full-drafter-precision",
+                needs: "--drafter or --own-drafts",
+            });
+        }
+        if options.draft_card.is_some() && options.parts.drafter.is_none() {
+            return Err(ChosenError::Alone {
+                option: "--draft-card",
+                needs: "--drafter",
+            });
+        }
+        Ok(Chosen {
+            name,
+            path,
+            options,
+        })
+    }
+
+    /// Everything asked of the model.
+    #[must_use]
+    pub fn asked(&self) -> Asked {
         Asked {
-            tables: self.tables.clone(),
-            loras: self.lora.clone(),
+            tables: self.parts.tables.clone(),
+            loras: self.parts.lora.clone(),
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             profiles: None,
             expert_ram: self.expert_ram.map(|ram| ram.0),
             free_memory: self.free_memory.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
-            drafts: from.map(|from| Drafts {
-                from,
-                full_precision: self.full_drafter_precision,
-                card: self.draft_card,
-            }),
+            drafts: (self.parts).drafts(self.full_drafter_precision, self.draft_card),
             slots: Slots(self.slots),
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
@@ -230,11 +402,37 @@ impl ModelOptions {
     /// The file of the chat template that replaces the model's, if one is given.
     #[must_use]
     pub fn chat_template(&self) -> Option<&Path> {
-        self.chat_template.as_deref()
+        self.parts.chat_template.as_deref()
     }
 }
 
-impl Cli {
+/// The folder yas keeps its data in, where the user has one.
+fn data() -> Option<PathBuf> {
+    data_folder(env::var_os("XDG_DATA_HOME"), env::home_dir())
+}
+
+/// The installed models, where the user has a folder for them.
+#[must_use]
+pub fn installed() -> Option<Installed> {
+    data().map(|data| Installed(data.join("models")))
+}
+
+impl Chosen {
+    /// Everything asked of the model, which the server learns from its answers.
+    #[must_use]
+    pub fn asked(&self) -> Asked {
+        let data = data();
+        if data.is_none() {
+            tracing::warn!("there is no home folder to keep what yas learns of the model in");
+        }
+        Asked {
+            profiles: data.map(|data| data.join("profiles")),
+            ..self.options.asked()
+        }
+    }
+}
+
+impl Serving {
     /// The key requests must carry, if one is set.
     #[must_use]
     pub fn api_key(&self) -> Option<&ApiKey> {
@@ -248,28 +446,14 @@ impl Cli {
     }
 
     /// The model to load, if any.
-    #[must_use]
-    pub fn model(&self) -> Option<&Path> {
-        self.model.as_deref()
-    }
-
-    /// Everything asked of the model, which the server learns from its answers.
-    #[must_use]
-    pub fn asked(&self) -> Asked {
-        let data = data_folder(env::var_os("XDG_DATA_HOME"), env::home_dir());
-        if data.is_none() {
-            tracing::warn!("there is no home folder to keep what yas learns of the model in");
-        }
-        Asked {
-            profiles: data.map(|data| data.join("profiles")),
-            ..self.options.asked()
-        }
-    }
-
-    /// The file of the chat template that replaces the model's, if one is given.
-    #[must_use]
-    pub fn chat_template(&self) -> Option<&Path> {
-        self.options.chat_template()
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError`] when it is not there, or cannot be loaded as asked.
+    pub fn chosen(&self) -> Result<Option<Chosen>, ChosenError> {
+        let installed = installed();
+        let choose = |model: &PathBuf| self.options.choose(model, installed.as_ref());
+        self.model.as_ref().map(choose).transpose()
     }
 
     /// The directory to serve the GUI's files from, if one is given.
