@@ -4,7 +4,6 @@ use super::{
 };
 use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
-use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::model::asked::tests::nothing;
@@ -67,7 +66,7 @@ fn profile(layers: usize, experts: usize) -> Vec<u8> {
 }
 
 /// A profile is taken when it counts the model's layers, with or without those of its drafter, and
-/// refused as another model's when it counts others, whichever option names it.
+/// refused as another model's when it counts others.
 #[test]
 fn a_profile_of_another_model_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,24 +95,37 @@ fn a_profile_of_another_model_is_refused() {
         let what = format!("{layers} layers of {experts}");
         let shipped = open(Asked {
             expert_profile: Some(path.clone()),
-            drafts: drafts.clone(),
-            ..nothing()
-        });
-        let learned = open(Asked {
-            learned_profile: Some(path.clone()),
             drafts,
             ..nothing()
         });
-        assert_eq!((shipped.is_ok(), learned.is_ok()), (fits, fits), "{what}");
-        if let (Err(shipped), Err(learned)) = (shipped, learned) {
-            assert!(matches!(shipped, LoadError::Profile { .. }), "{what}");
-            let unfit = matches!(learned, LoadError::Learned(LearnedError::Profile(_)));
-            assert!(unfit, "{what}");
-            for error in [shipped, learned] {
-                assert!(error.to_string().ends_with("of another model"), "{error}");
-            }
+        assert_eq!(shipped.is_ok(), fits, "{what}");
+        if let Err(error) = shipped {
+            assert!(matches!(error, LoadError::Profile { .. }), "{what}");
+            assert!(error.to_string().ends_with("of another model"), "{error}");
         }
     }
+}
+
+/// A model is learned in a file of its own name, but not while its picks are steered, and one whose file is
+/// damaged loads without it and leaves it as it is.
+#[test]
+fn a_model_is_learned_in_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let learns = |expert_bonus| {
+        let asked = Asked {
+            profiles: Some(dir.path().to_owned()),
+            expert_bonus,
+            ..nothing()
+        };
+        let opened = Opened::open(&file("tiny.gguf"), asked, &Arc::default());
+        opened.unwrap().1.is_some()
+    };
+    assert!(learns(None));
+    assert!(!learns("0.2".parse().ok()));
+    let path = dir.path().join("tiny-8x8.json");
+    fs::write(&path, "{").unwrap();
+    assert!(!learns(None));
+    assert_eq!(fs::read(&path).unwrap(), b"{");
 }
 
 /// The load of a model with a drafter counts the bytes of both, each once it is in its place.

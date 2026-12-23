@@ -1,25 +1,32 @@
-use super::Cli;
+use super::{Cli, data_folder};
 use crate::attention::kept::Precision;
 use crate::gpu::Bytes;
 use crate::model::asked::DraftSource;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-/// An expert bonus is a share from 0 to 1, and is turned down beside a learned profile, whose
-/// counts would hold the steered picks.
 #[test]
-fn an_expert_bonus_is_a_share_given_without_a_learned_profile() {
-    let kind = |args: &[&str]| Cli::try_parse_from(args).unwrap_err().kind();
+fn an_expert_bonus_is_a_share() {
     let high = ["yas", "--expert-bonus", "1.5"];
-    assert_eq!(kind(&high), ErrorKind::ValueValidation);
-    let learning = [
-        "yas",
-        "--expert-bonus",
-        "0.2",
-        "--learned-profile",
-        "learned",
-    ];
-    assert_eq!(kind(&learning), ErrorKind::ArgumentConflict);
+    let kind = Cli::try_parse_from(high).unwrap_err().kind();
+    assert_eq!(kind, ErrorKind::ValueValidation);
+}
+
+/// Data goes where the user's applications keep theirs, by a path that does not depend on where yas starts.
+#[test]
+fn data_is_kept_in_the_users_folder() {
+    let folder = |named: Option<&str>, home: Option<&str>| {
+        data_folder(named.map(Into::into), home.map(Into::into))
+    };
+    let own = Some("/home/me/.local/share/yas".into());
+    assert_eq!(
+        folder(Some("/data"), Some("/home/me")),
+        Some("/data/yas".into())
+    );
+    assert_eq!(folder(None, Some("/home/me")), own);
+    assert_eq!(folder(Some("data"), Some("/home/me")), own);
+    assert_eq!(folder(None, Some("")), None);
+    assert_eq!(folder(None, None), None);
 }
 
 /// A server drafts with the model's own next-token layer only when asked, and never beside a drafter, whose

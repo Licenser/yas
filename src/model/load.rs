@@ -11,8 +11,7 @@ use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
-use crate::engine::{Holding, Learned, LearnedError};
-use crate::experts::PlaceId;
+use crate::engine::{Counted, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
@@ -48,8 +47,6 @@ pub enum LoadError {
     ProfileFile { path: PathBuf, source: io::Error },
     #[error("the expert profile {} does not fit the model: {source}", path.display())]
     Profile { path: PathBuf, source: ProfileError },
-    #[error(transparent)]
-    Learned(#[from] LearnedError),
     #[cfg(feature = "share-weights")]
     #[error(transparent)]
     Shared(#[from] crate::shared::SharedError),
@@ -459,7 +456,7 @@ impl Opened {
             ) => architecture.join(&mut files, path, drafter)?,
             _ => None,
         };
-        let (learned, profile) = profiles(&asked, &architecture.routed(drafter.as_ref())?)?;
+        let (learned, profile) = profiles(path, &asked, &architecture.routed(drafter.as_ref())?)?;
         if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);
             if all > 1 {
@@ -556,7 +553,7 @@ impl Opened {
         let places = Places::new(cards, settings)?;
         let (model, drafter) =
             (self.architecture).load(&self.files, self.loras.as_ref(), drafting, places)?;
-        self.tell_unused(&model);
+        self.tell_unused();
         let files = iter::once(&self.files).chain(&self.drafter);
         let holding = Holding {
             context: model.context(),
@@ -571,8 +568,8 @@ impl Opened {
         })
     }
 
-    /// Says which options the load of `model` made no use of, and which settings of its files.
-    fn tell_unused(&self, model: &Model) {
+    /// Says which options the load made no use of, and which settings of its files.
+    fn tell_unused(&self) {
         for file in iter::once(&self.files).chain(&self.drafter) {
             settings::tell_unread(file.metadata());
         }
@@ -582,17 +579,13 @@ impl Opened {
                 tracing::warn!("--tables {path} does nothing: the model reads no tensor of it");
             }
         }
-        let places = model.places().places();
-        let first = places.iter().flatten().all(|place| *place == PlaceId(0));
-        if self.asked.learned_profile.is_some() && first {
-            tracing::warn!("--learned-profile does nothing: every expert is on the GPU");
-        }
     }
 }
 
 /// The profile to learn and the profile that places the experts, as `asked`, for the experts of
-/// `routed`.
+/// `routed` of the model at `path`.
 fn profiles(
+    path: &Path,
     asked: &Asked,
     routed: &Routed,
 ) -> Result<(Option<Learned>, Option<Profile>), LoadError> {
@@ -622,12 +615,26 @@ fn profiles(
         }
         None => None,
     };
-    let Some(path) = &asked.learned_profile else {
+    let Some(folder) = &asked.profiles else {
         return Ok((None, shipped));
     };
-    let (learned, profile) = Learned::open(path, shipped, routed.experts)?;
-    if let Some(profile) = &profile {
-        fits(profile).map_err(LearnedError::Profile)?;
-    }
-    Ok((Some(learned), profile))
+    let drafter = asked.drafts.as_ref().map(|drafts| match &drafts.from {
+        DraftSource::File(path) => name(path),
+        DraftSource::Own => "own".to_owned(),
+    });
+    let of = Counted {
+        model: name(path),
+        layers: routed.layers,
+        experts: routed.experts,
+        drafter: drafter.zip(routed.beside),
+    };
+    Ok(match Learned::open(folder, of, shipped.clone()) {
+        // Steered picks are no measure of what the model picks by itself.
+        Ok((_, profile)) if asked.expert_bonus.is_some() => (None, profile),
+        Ok((learned, profile)) => (Some(learned), profile),
+        Err(err) => {
+            tracing::warn!("yas learns nothing in this run: {err}");
+            (None, shipped)
+        }
+    })
 }

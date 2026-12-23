@@ -23,8 +23,8 @@ pub struct Asked {
     pub cards: Vec<Ordinal>,
     /// A profile to place the experts by.
     pub expert_profile: Option<PathBuf>,
-    /// The file a profile is learned in, which places the experts once it is there.
-    pub learned_profile: Option<PathBuf>,
+    /// The folder of the files in which yas keeps what it learns of each model; it learns nothing if none.
+    pub profiles: Option<PathBuf>,
     /// The most host memory for experts that are on a card as well, which make way for hotter ones;
     /// as much as a few passes need if none.
     pub expert_ram: Option<Bytes>,

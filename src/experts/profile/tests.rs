@@ -2,7 +2,6 @@ use super::{Profile, ProfileError, REMEMBERED};
 use crate::experts::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
-use std::fs;
 
 /// `picks` as a profile's bytes.
 fn bytes(picks: &[u32]) -> Vec<u8> {
@@ -89,7 +88,7 @@ fn a_layer_of_fewer_experts_fills_the_start_of_its_row() {
     let mut profile = Profile::from_bytes(&bytes(&[1, 2, 3, 4, 5, 6]), 3).unwrap();
     profile.add(2, &[Picks(7)]);
     profile.add(1, &[Picks(1), Picks(2)]);
-    assert_eq!(profile.to_bytes(), bytes(&[1, 2, 3, 5, 7, 6, 7, 0, 0]));
+    assert_eq!(profile.picks, [1, 2, 3, 5, 7, 6, 7, 0, 0]);
 }
 
 /// A count, small or as large as it gets.
@@ -166,27 +165,4 @@ proptest! {
             halved_to(&before, after, u64::from(most))?;
         }
     }
-
-    /// A profile's bytes are those it was read from.
-    #[test]
-    fn a_profiles_bytes_are_those_it_was_read_from((experts, counts) in counted_layers()) {
-        let read = bytes(&counts);
-        prop_assert_eq!(Profile::from_bytes(&read, experts).unwrap().to_bytes(), read);
-    }
-}
-
-/// A written profile takes the place of the one in its file, the only file it leaves.
-#[test]
-fn a_written_profile_takes_the_place_of_the_one_in_its_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("learned.bin");
-    for counts in [&[1, 2, 3, 4][..], &[5, 6]] {
-        let profile = Profile::from_bytes(&bytes(counts), 2).unwrap();
-        profile.write(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), bytes(counts));
-    }
-    let files = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|file| file.unwrap().file_name());
-    assert_eq!(files.collect::<Vec<_>>(), ["learned.bin"]);
 }

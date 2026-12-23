@@ -11,6 +11,8 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use clap::{Args, Parser};
+use std::env;
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -66,18 +68,15 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_CHAT_TEMPLATE")]
     chat_template: Option<PathBuf>,
 
-    /// How often each expert was picked, which decides the experts the GPUs keep.
+    /// How often each expert was picked, which decides the experts the GPUs keep until yas has learned
+    /// that from its own answers.
     #[arg(long, env = "YAS_EXPERT_PROFILE")]
     expert_profile: Option<PathBuf>,
 
-    /// A file that counts how often the answers pick each expert; when it exists at the start, it
-    /// decides the experts the GPUs keep in place of the expert profile.
-    #[arg(long, env = "YAS_LEARNED_PROFILE")]
-    learned_profile: Option<PathBuf>,
-
     /// Steers the experts an answer's tokens pick toward those on the first GPU: their scores
-    /// gain this share, from 0 to 1, of the range of a token's scores.
-    #[arg(long, env = "YAS_EXPERT_BONUS", conflicts_with = "learned_profile")]
+    /// gain this share, from 0 to 1, of the range of a token's scores. yas learns nothing from
+    /// steered picks.
+    #[arg(long, env = "YAS_EXPERT_BONUS")]
     expert_bonus: Option<ExpertBonus>,
 
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
@@ -189,6 +188,15 @@ impl FromStr for Gibibytes {
     }
 }
 
+/// The folder yas keeps its data in: that of the user's applications in `named`, where it is a whole path, or
+/// else in `home`.
+fn data_folder(named: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let named = named.map(PathBuf::from).filter(|path| path.is_absolute());
+    let home = home.filter(|path| path.is_absolute());
+    let all = named.or_else(|| Some(home?.join(".local/share")))?;
+    Some(all.join("yas"))
+}
+
 impl ModelOptions {
     /// Everything asked of the model.
     #[must_use]
@@ -202,7 +210,7 @@ impl ModelOptions {
             loras: self.lora.clone(),
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
-            learned_profile: self.learned_profile.clone(),
+            profiles: None,
             expert_ram: self.expert_ram.map(|ram| ram.0),
             free_memory: self.free_memory.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
@@ -245,10 +253,17 @@ impl Cli {
         self.model.as_deref()
     }
 
-    /// Everything asked of the model.
+    /// Everything asked of the model, which the server learns from its answers.
     #[must_use]
     pub fn asked(&self) -> Asked {
-        self.options.asked()
+        let data = data_folder(env::var_os("XDG_DATA_HOME"), env::home_dir());
+        if data.is_none() {
+            tracing::warn!("there is no home folder to keep what yas learns of the model in");
+        }
+        Asked {
+            profiles: data.map(|data| data.join("profiles")),
+            ..self.options.asked()
+        }
     }
 
     /// The file of the chat template that replaces the model's, if one is given.

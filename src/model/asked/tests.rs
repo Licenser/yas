@@ -12,7 +12,7 @@ pub fn nothing() -> Asked {
         loras: Vec::new(),
         cards: vec![Ordinal(0)],
         expert_profile: None,
-        learned_profile: None,
+        profiles: None,
         expert_ram: None,
         free_memory: None,
         expert_bonus: None,

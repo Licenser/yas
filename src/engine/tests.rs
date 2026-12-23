@@ -4,9 +4,8 @@ use super::learned::START;
 use super::queue::queue;
 use super::unused::Unused;
 use super::{
-    Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
-    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
-    trial,
+    Conversation, Counted, Desk, ENDS, Event, Holding, Idle, Job, Learned, Offer, Queue, Reply,
+    SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve, trial,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -1613,33 +1612,27 @@ fn profile(picks: &[u32], experts: usize) -> Profile {
     Profile::from_bytes(&bytes, experts).unwrap()
 }
 
-/// A learned profile starts from its file and places the experts; without a file the shipped
-/// profile places them, and its counts within `START` start the learned one.
-#[test]
-fn a_learned_profile_starts_from_its_file_or_else_the_shipped_profile() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("learned.bin");
-    let (learned, placing) = Learned::open(&path, None, 2).unwrap();
-    assert_eq!((learned.profile, placing), (profile(&[], 2), None));
-
-    let shipped = profile(&[3 * START.0, START.0, 5, 7], 2);
-    let (learned, placing) = Learned::open(&path, Some(shipped.clone()), 2).unwrap();
-    let start = profile(&[3 * START.0 / 4, START.0 / 4, 5, 7], 2);
-    assert_eq!((learned.profile, placing), (start, Some(shipped.clone())));
-
-    let found = profile(&[1, 2], 2);
-    found.write(&path).unwrap();
-    let (learned, placing) = Learned::open(&path, Some(shipped), 2).unwrap();
-    assert_eq!((learned.profile, placing), (found.clone(), Some(found)));
+/// The picks of `layers` layers of `experts` experts of a model without a drafter.
+fn counted(layers: usize, experts: usize) -> Counted {
+    Counted {
+        model: "model".into(),
+        layers,
+        experts,
+        drafter: None,
+    }
 }
 
+/// Without a file the shipped profile places the experts, and its counts within `START` start the learned one.
 #[test]
-fn a_learned_profiles_file_of_part_of_a_layer_is_refused() {
+fn a_learned_profile_starts_from_the_shipped_one() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("learned.bin");
-    fs::write(&path, [0; 7]).unwrap();
-    let opened = Learned::open(&path, None, 2);
-    assert!(matches!(opened, Err(LearnedError::Profile(_))));
+    let open = |shipped| Learned::open(dir.path(), counted(2, 2), shipped).unwrap();
+    let (learned, placing) = open(None);
+    assert_eq!((learned.profile, placing), (profile(&[], 2), None));
+    let shipped = profile(&[3 * START.0, START.0, 5, 7], 2);
+    let (learned, placing) = open(Some(shipped.clone()));
+    let start = profile(&[3 * START.0 / 4, START.0 / 4, 5, 7], 2);
+    assert_eq!((learned.profile, placing), (start, Some(shipped)));
 }
 
 /// A job whose answer has up to six tokens, and the receiver of its events.
@@ -1655,9 +1648,10 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
         let Tiny { model, drafter, .. } = tiny;
         let experts = model.places().places()[0].len();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("learned.bin");
+        let layers = model.places().places().len();
+        let open = |shipped| Learned::open(dir.path(), counted(layers, experts), shipped).unwrap();
         for count in [1, 2] {
-            let (learned, _) = Learned::open(&path, None, experts).unwrap();
+            let (learned, _) = open(None);
             let (jobs, _events): (_, Vec<_>) = (0..count).map(|_| job()).unzip();
             let drafting = Drafting::of(model, drafter.as_ref(), ALL, CONTEXT).unwrap();
             serve(
@@ -1674,7 +1668,8 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
             let places = model.places();
             let left = places.take_picks();
             assert!(left.iter().flatten().all(|picks| *picks == Picks(0)));
-            let written = Profile::from_bytes(&fs::read(&path).unwrap(), experts).unwrap();
+            // The file places the experts, whatever profile is shipped.
+            let written = open(Some(profile(&[], experts))).1.unwrap();
             for (layer, mut picked) in places.picked().into_iter().enumerate() {
                 assert!(picked.iter().sum::<f64>() > 0.0, "picks in layer {layer}");
                 // A row of the file has a count for each expert of the model's layers.

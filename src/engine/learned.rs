@@ -1,14 +1,18 @@
 //! The profile of experts the engine learns from its answers.
 
+mod file;
+
 use super::Desk;
 use super::between::Work;
 use crate::aside::Aside;
 use crate::experts::Picks;
-use crate::experts::profile::{Profile, ProfileError};
+use crate::experts::profile::Profile;
 use crate::probes;
-use std::path::Path;
+use file::File;
+pub use file::{Counted, FileError, name};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::{fs, io, mem};
+use std::{io, mem};
 
 /// The most picks a shipped layer starts a learned profile with, those of about 1,000 tokens.
 pub(super) const START: Picks = Picks(1 << 13);
@@ -24,46 +28,42 @@ pub struct Learned {
 /// Why a learned profile was not opened.
 #[derive(Debug, thiserror::Error)]
 pub enum LearnedError {
-    #[error("cannot read the learned profile: {0}")]
-    File(#[source] io::Error),
-    #[error("the learned profile does not fit the model: {0}")]
-    Profile(#[from] ProfileError),
+    #[error("cannot use what was learned in {}: {source}", path.display())]
+    File { path: PathBuf, source: FileError },
     #[error("cannot start the thread that writes the learned profile: {0}")]
     Thread(#[source] io::Error),
 }
 
 impl Learned {
-    /// Opens the profile learned in the file at `path`, and gives the profile that places the
+    /// Opens the profile learned in the file of `of` in `folder`, and gives the profile that places the
     /// experts: the file's, or `shipped` when a new file starts from its counts within `START`.
     ///
     /// # Errors
     ///
-    /// [`LearnedError::File`] when the file cannot be read, [`LearnedError::Profile`] when it
-    /// holds no profile of layers of `experts` experts, [`LearnedError::Thread`] when the thread
-    /// that writes it cannot start.
+    /// [`LearnedError::File`] when there is a file that cannot be used or the folder cannot be made,
+    /// [`LearnedError::Thread`] when the thread that writes the file cannot start.
     pub fn open(
-        path: &Path,
+        folder: &Path,
+        of: Counted,
         shipped: Option<Profile>,
-        experts: usize,
     ) -> Result<(Self, Option<Profile>), LearnedError> {
-        let (profile, placing) = match fs::read(path) {
-            Ok(bytes) => {
-                let found = Profile::from_bytes(&bytes, experts)?;
-                tracing::info!("the learned profile {} places the experts", path.display());
-                (found.clone(), Some(found))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                tracing::info!("learning a new profile in {}", path.display());
-                let start = match &shipped {
-                    Some(shipped) => shipped.clone().within(START),
-                    None => Profile::from_bytes(&[], experts)?,
-                };
-                (start, shipped)
-            }
-            Err(err) => return Err(LearnedError::File(err)),
+        let experts = of.experts;
+        let path = of.path(folder);
+        let (file, found) =
+            File::open(folder, of).map_err(|source| LearnedError::File { path, source })?;
+        let path = file.path().display();
+        let (profile, placing) = if let Some(found) = found {
+            tracing::info!("what was learned in {path} places the experts");
+            (found.clone(), Some(found))
+        } else {
+            tracing::info!("keeping what yas learns of the model in {path}");
+            let start = match &shipped {
+                Some(shipped) => shipped.clone().within(START),
+                None => Profile::of_rows(experts, []),
+            };
+            (start, shipped)
         };
-        let path = path.to_owned();
-        let keep = move |profiles| keep(&path, &profiles);
+        let keep = move |profiles| keep(file, &profiles);
         let learned = Self {
             profile,
             file: Aside::start("profile", keep).map_err(LearnedError::Thread)?,
@@ -100,13 +100,13 @@ impl Work<Desk<'_, '_, '_, '_>> for Learned {
     fn give_way(&mut self) {}
 }
 
-/// Writes the latest of `profiles` to the file at `path` whenever one comes.
-fn keep(path: &Path, profiles: &Receiver<Profile>) {
+/// Writes the latest of `profiles` to `file` whenever one comes.
+fn keep(mut file: File, profiles: &Receiver<Profile>) {
     while let Ok(profile) = profiles.recv() {
         let latest = profiles.try_iter().last().unwrap_or(profile);
-        if let Err(err) = latest.write(path) {
-            let path = path.display();
-            tracing::warn!("cannot write the learned profile {path}: {err}");
+        if let Err(err) = file.write(&latest) {
+            let path = file.path().display();
+            tracing::warn!("cannot write what was learned to {path}: {err}");
         }
     }
 }

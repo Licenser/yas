@@ -4,10 +4,7 @@
 mod tests;
 
 use crate::experts::{ExpertId, Picks};
-use std::fs::{self, File};
-use std::io::{self, Write};
 use std::iter;
-use std::path::Path;
 
 /// The most picks a layer's counts sum to: those of about 175,000 single tokens.
 const REMEMBERED: Picks = Picks(1 << 24);
@@ -63,6 +60,18 @@ impl Profile {
         Ok(Self { experts, picks })
     }
 
+    /// The profile of `rows`, each a layer's picks of each of its `experts`.
+    pub(crate) fn of_rows<'r>(experts: usize, rows: impl IntoIterator<Item = &'r [u32]>) -> Self {
+        let picks: Vec<u32> = rows.into_iter().flatten().copied().collect();
+        debug_assert!(experts > 0 && picks.len().is_multiple_of(experts));
+        Self { experts, picks }
+    }
+
+    /// Each layer's picks of each of its experts.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &[u32]> {
+        self.picks.chunks_exact(self.experts)
+    }
+
     /// How many layers it counts the picks of.
     #[must_use]
     pub fn layers(&self) -> usize {
@@ -114,26 +123,6 @@ impl Profile {
             halve(&sums, most, counts);
         }
         self
-    }
-
-    /// The profile's bytes, as [`Profile::from_bytes`] reads them.
-    fn to_bytes(&self) -> Vec<u8> {
-        let bytes = |picks: &u32| picks.to_le_bytes();
-        self.picks.iter().flat_map(bytes).collect()
-    }
-
-    /// Replaces the file at `path` with the profile, written whole to a file beside it first.
-    ///
-    /// # Errors
-    ///
-    /// When the file beside `path` cannot be written or take its place.
-    pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut beside = path.as_os_str().to_owned();
-        beside.push(".tmp");
-        let mut file = File::create(&beside)?;
-        file.write_all(&self.to_bytes())?;
-        file.sync_all()?;
-        fs::rename(&beside, path)
     }
 
     /// `expert`'s share of the picks of `layer`, none in a layer without picks.

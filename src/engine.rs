@@ -14,7 +14,7 @@ mod tests;
 pub mod trial;
 mod unused;
 
-pub use learned::{Learned, LearnedError};
+pub use learned::{Counted, Learned, LearnedError, name};
 pub use queue::Queue;
 pub use teller::Teller;
 
