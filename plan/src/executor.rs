@@ -18,7 +18,8 @@
 //! plan's, each in the planner's order, and moves each on as far as it goes:
 //!
 //! - A step whose target already holds is done at once.
-//! - A drop happens once its gate is open; it only frees space, as weights never change.
+//! - A drop happens once its gate is open and its expert's layer does not run; it only frees space, as weights never
+//!   change.
 //! - A copy starts once its gate is open, its source holds the expert, its destination's allocator
 //!   gives it space, and its lane has a free slot.
 //! - An expert brought to a pool by way of another takes space in both before its first copy starts,
@@ -89,6 +90,8 @@ pub struct Executor {
     seen: Option<Event>,
     /// The event that waits for the steps due by it, if any.
     due: Option<Event>,
+    /// Whether a drop waits for the layer computed.
+    kept: bool,
     counts: Counts,
 }
 
@@ -232,7 +235,7 @@ pub enum Wait {
     Space { pool: PoolId, place: Bytes },
     /// Every slot of its lane is busy.
     Lane { lane: LaneId },
-    /// Its layer runs once more.
+    /// The expert's layer runs.
     Running,
 }
 
@@ -652,6 +655,7 @@ impl Executor {
             place: Place::default(),
             seen: None,
             due: None,
+            kept: false,
             counts: Counts::default(),
         })
     }
@@ -679,6 +683,10 @@ impl Executor {
                 }
                 self.place.computing = false;
                 self.fall_due(Edge::End, out);
+                // The layer's end may wait for a place that such a drop frees.
+                if mem::take(&mut self.kept) {
+                    self.walk(out);
+                }
             }
             Input::Copied(instance) => {
                 self.copied(instance, out)?;
@@ -1275,6 +1283,11 @@ impl Executor {
         let Some(seen) = self.seen else {
             return;
         };
+        let computed = self.computing().and_then(|computing| match computing.item {
+            Item::Layer(layer) => Some(layer),
+            _ => None,
+        });
+        let runs = [computed, self.runs_again()];
         loop {
             for room in self.state.rooms.iter_mut().flatten() {
                 (room.claimed, room.awaited) = (0, false);
@@ -1283,7 +1296,8 @@ impl Executor {
                 machine: &self.machine,
                 sizes: &self.sizes,
                 seen,
-                again: self.runs_again(),
+                runs,
+                kept: &mut self.kept,
                 state: &mut self.state,
                 rows: &mut self.rows,
                 counts: &mut self.counts,
@@ -1322,8 +1336,9 @@ struct Walk<'a> {
     /// The bytes of each expert.
     sizes: &'a Sizes,
     seen: Event,
-    /// The looped layer that runs once more, if one does.
-    again: Option<Layer>,
+    /// The layer computed and the looped one that runs once more, if they do.
+    runs: [Option<Layer>; 2],
+    kept: &'a mut bool,
     state: &'a mut State,
     rows: &'a mut Rows,
     counts: &'a mut Counts,
@@ -1440,7 +1455,8 @@ impl Walk<'_> {
                         next(instance, entry, cursor, &mut self.state.layout, self.out);
                         continue;
                     }
-                    if self.again == Some(expert.layer) {
+                    if self.runs.contains(&Some(expert.layer)) {
+                        *self.kept = true;
                         wait(instance, expert, cursor, Some(Wait::Running), self.out);
                         return again;
                     }

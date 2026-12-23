@@ -1034,6 +1034,49 @@ fn a_layer_goes_on_without_a_late_copy_of_an_expert_the_host_holds() {
     }
 }
 
+/// The entry of an expert of the first layer that goes to the card and leaves the host then, both due before its layer
+/// runs.
+fn goes_up() -> Entry {
+    let leaves = Action {
+        expiry: Expiry::within(start(0)),
+        ..dropped(HOST, Moment::FIRST)
+    };
+    entry(0, vec![at_first(CARD, UP), leaves])
+}
+
+/// An expert whose late copy comes while its layer runs leaves the host only once the layer ran.
+#[test]
+fn an_expert_stays_where_its_layer_runs_it() {
+    let mut executor = moving(machine(4, 4, 1), vec![goes_up()], Vec::new(), &[(HOST, 0)]);
+    let copy = go_on(&mut executor);
+    let out = reach(&mut executor, 0, start(0));
+    assert_eq!(started(&out), Some(Item::Layer(Layer(0))));
+    assert_eq!(drops(&finish(&mut executor, &copy)), []);
+    assert_eq!(executor.run(expert(0)).unwrap().0.from, HOST);
+    assert_eq!(drops(&go_on(&mut executor)), [(0, HOST)]);
+}
+
+/// A copy due by the end of that layer gets the place, as the expert leaves once the layer is computed.
+#[test]
+fn the_end_of_a_layer_waits_for_no_place_that_its_own_run_holds() {
+    let due = Action {
+        expiry: Expiry::within(end(0)),
+        ..at_first(HOST, READ)
+    };
+    let moves = vec![goes_up(), entry(1, vec![due])];
+    let mut executor = moving(machine(1, 4, 1), moves, Vec::new(), &[(HOST, 0)]);
+    let copy = go_on(&mut executor);
+    reach(&mut executor, 0, start(0));
+    finish(&mut executor, &copy);
+    let out = go_on(&mut executor);
+    assert_eq!(
+        (drops(&out), copied(&out)),
+        (vec![(0, HOST)], vec![(1, HOST)])
+    );
+    let out = finish(&mut executor, &out);
+    assert_eq!(started(&out), Some(Item::Layer(Layer(1))));
+}
+
 /// The plan finds an expert where the transition took it, so its layer waits for that however late it is.
 #[test]
 fn a_layer_waits_for_a_copy_that_the_plan_goes_on_from() {
