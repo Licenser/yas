@@ -16,6 +16,7 @@
 //! at once, or after the copy that reads it from there, and whatever gets its place waits for that.
 
 mod fill;
+mod reads;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ use crate::units::{
     Tokens,
 };
 use fill::{Held, Move, Place, Places, Waiting};
+use reads::{Goes, Layout, Lies, Reads};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -73,8 +75,8 @@ pub struct Hottest<'a> {
     lent: ExpertSet,
     /// The largest experts that may lie on the disk alone, where not all may.
     reads: Option<Bytes>,
-    /// The layers whose experts stay in memory while a prompt's read brings those of each layer.
-    near: Near,
+    /// What a prompt's read of each layer finds memory to be like.
+    layout: Layout,
     /// What copies add to the steps beside them, where experts move to cards only as that pays.
     adds: Option<Adds>,
 }
@@ -82,7 +84,7 @@ pub struct Hottest<'a> {
 /// For each layer, those whose experts stay in memory while a prompt's read brings its own: the layers whose
 /// rows lie within a reach of its row, itself among them.
 #[derive(Clone, Debug)]
-pub struct Near(Vec<Vec<Layer>>);
+pub struct Near(Vec<Vec<usize>>);
 
 impl Near {
     /// That of the layers at `rows`, one each in the model's order, near where they lie within `reach` rows.
@@ -92,14 +94,9 @@ impl Near {
             let layers = (0..)
                 .zip(&rows)
                 .filter(|(_, other)| row.abs_diff(**other) <= reach);
-            layers.map(|(layer, _)| Layer(layer)).collect()
+            layers.map(|(layer, _)| layer).collect()
         };
         Self(rows.iter().map(near).collect())
-    }
-
-    /// The layers near `layer`.
-    fn of(&self, layer: Layer) -> &[Layer] {
-        &self.0[layer.0 as usize]
     }
 }
 
@@ -140,7 +137,13 @@ impl<'a> Hottest<'a> {
             twice: None,
             lent: ExpertSet::none(model.experts),
             reads: None,
-            near: Near::new(0..model.layers.0 as usize, 0),
+            layout: Layout {
+                places: (machine.pool(host).places().iter())
+                    .map(|alike| (alike.bytes.0, alike.count.0))
+                    .collect(),
+                bytes: model.expert_bytes.iter().map(|bytes| bytes.0).collect(),
+                near: Near::new(0..model.layers.0 as usize, 0).0,
+            },
             adds: None,
         })
     }
@@ -177,8 +180,9 @@ impl<'a> Hottest<'a> {
 
     /// The same, but that the experts of the layers `near` a layer stay in memory while a prompt's read brings
     /// its own; each layer is near itself alone otherwise.
-    pub fn near(self, near: Near) -> Self {
-        Self { near, ..self }
+    pub fn near(mut self, near: Near) -> Self {
+        self.layout.near = near.0;
+        self
     }
 
     /// The same, but that an expert moves to a card only where that pays, for moves made beside steps; any hotter one
@@ -352,11 +356,29 @@ impl<'a> Hottest<'a> {
         bytes.at(lane.rates.at(u64::from(lane.slots.0)))
     }
 
-    /// Which of memory's sizes of places `place` is.
-    fn size(&self, place: Bytes) -> usize {
-        let mut sizes = self.machine.pool(self.host).places().iter();
-        let size = sizes.position(|alike| alike.bytes == place);
-        size.expect("a size of memory's places")
+    /// Where an expert lies in one of memory's places of `place` bytes.
+    fn in_place(&self, place: Bytes) -> Lies {
+        let mut sizes = self.layout.places.iter();
+        let size = sizes.position(|&(bytes, _)| bytes == place.0);
+        let size = size.and_then(|size| u16::try_from(size).ok());
+        Lies::Memory(size.expect("a size of memory's places"))
+    }
+
+    /// Where `expert` lies for a prompt's read, where `held` tells what lies where.
+    fn lies(&self, held: &Holdings, expert: ExpertId) -> Lies {
+        match held.place(self.host, expert) {
+            Some(place) => self.in_place(place),
+            None => self.out_of_memory(held, expert),
+        }
+    }
+
+    /// The same once memory does not hold it.
+    fn out_of_memory(&self, held: &Holdings, expert: ExpertId) -> Lies {
+        if self.cards.iter().any(|card| held.holds(card.pool, expert)) {
+            Lies::Card
+        } else {
+            Lies::Disk
+        }
     }
 
     /// The most copies that `lane` does in a cycle, one at least.
@@ -439,20 +461,13 @@ struct Room {
     once: BySize<Reverse<InMemory>>,
 }
 
-/// What a prompt's read of the experts that only the disk holds needs and finds, layer by layer.
-struct Reads {
-    /// The experts of each layer that neither memory nor a card holds.
-    alone: Vec<i64>,
-    /// The places in memory that the experts of each layer hold, by their size as memory lists them.
-    held: Vec<Vec<i64>>,
-}
-
-/// An expert that gets a place in memory, and the one that gives it up, if any.
-#[derive(Clone, Copy)]
-struct Change {
-    place: Bytes,
-    came: ExpertId,
-    went: Option<ExpertId>,
+/// `expert` , as [`Reads`] numbers it, going `to` there.
+fn goes(expert: ExpertId, to: Lies) -> Goes {
+    Goes {
+        layer: expert.layer.0 as usize,
+        index: expert.index.0 as usize,
+        to,
+    }
 }
 
 /// When an expert leaves a pool.
@@ -496,8 +511,12 @@ struct Draft<'a, 'p> {
 
 impl<'a, 'p> Draft<'a, 'p> {
     fn new(of: &'a Hottest<'p>, base: &Holdings, heats: &'a Heats) -> Self {
-        let sizes = of.machine.pool(of.host).places().len();
-        let mut draft = Self {
+        let layers = (0..of.model.layers.0).map(|layer| {
+            let its = of.model.experts_of(Layer(layer));
+            its.map(|expert| of.lies(base, expert)).collect()
+        });
+        let reads = Reads::new(&of.layout, layers.collect());
+        Self {
             of,
             heats,
             after: base.clone(),
@@ -506,71 +525,22 @@ impl<'a, 'p> Draft<'a, 'p> {
             busy: vec![Seconds(0.0); of.machine.lanes.len()],
             read: HashMap::new(),
             keep: HashSet::new(),
-            reads: Reads {
-                alone: vec![0; of.model.layers.0 as usize],
-                held: vec![vec![0; sizes]; of.model.layers.0 as usize],
-            },
-        };
-        for expert in of.model.every() {
-            draft.count(expert, 1);
-        }
-        draft
-    }
-
-    /// Adds `by` to the count in [`Draft::reads`] of where `expert` lies: its place in memory, or the disk alone.
-    fn count(&mut self, expert: ExpertId, by: i64) {
-        let layer = expert.layer.0 as usize;
-        match self.after.place(self.of.host, expert) {
-            Some(place) => {
-                let size = self.of.size(place);
-                self.reads.held[layer][size] += by;
-            }
-            None if self.card(expert).is_none() => self.reads.alone[layer] += by,
-            None => {}
+            reads,
         }
     }
 
-    /// How many more experts of `layer` only the disk holds than a prompt's read finds places for, once
-    /// `change`, if any, is made: places that fit them and that are free or that layers not near it hold.
-    fn short(&self, layer: Layer, change: Option<Change>) -> i64 {
-        let of = self.of;
-        let (near, bytes) = (of.near.of(layer), of.model.expert_bytes[layer.0 as usize]);
-        let places = of.machine.pool(of.host).places().iter().enumerate();
-        let mut room = 0;
-        for (size, alike) in places.filter(|(_, alike)| alike.bytes >= bytes) {
-            let held: i64 = near
-                .iter()
-                .map(|other| self.reads.held[other.0 as usize][size])
-                .sum();
-            room += i64::from(alike.count.0) - held;
-        }
-        let mut alone = self.reads.alone[layer.0 as usize];
-        if let Some(Change { place, came, went }) = change {
-            let fits = place >= bytes;
-            if fits && near.contains(&came.layer) {
-                room -= 1;
-            }
-            if came.layer == layer && !self.in_memory(came) && self.card(came).is_none() {
-                alone -= 1;
-            }
-            if let Some(went) = went {
-                if fits && near.contains(&went.layer) {
-                    room += 1;
-                }
-                if went.layer == layer && self.card(went).is_none() {
-                    alone += 1;
-                }
-            }
-        }
-        alone - room
+    /// Notes in [`Draft::reads`] where `expert` lies now.
+    fn note(&mut self, expert: ExpertId) {
+        let lies = self.of.lies(&self.after, expert);
+        self.reads.note(goes(expert, lies));
     }
 
-    /// Whether, once `change` is made, a prompt's read finds each layer places for all its experts that only
-    /// the disk holds, or for no fewer than before.
-    fn keeps_reads(&self, change: Change) -> bool {
-        let moved = [Some(change.came), change.went].into_iter().flatten();
-        let mut near = moved.flat_map(|expert| self.of.near.of(expert.layer));
-        near.all(|&layer| self.short(layer, Some(change)) <= self.short(layer, None).max(0))
+    /// Whether a prompt's read finds each layer places for all its experts that only the disk holds, or for no fewer
+    /// than before, once `came` has a place of `place` bytes in memory, that of `went` if any.
+    fn keeps_reads(&self, place: Bytes, came: ExpertId, went: Option<ExpertId>) -> bool {
+        let came = goes(came, self.of.in_place(place));
+        let went = went.map(|went| goes(went, self.of.out_of_memory(&self.after, went)));
+        self.reads.keeps(&self.of.layout, came, went)
     }
 
     /// The first card that holds `expert`.
@@ -649,9 +619,8 @@ impl<'a, 'p> Draft<'a, 'p> {
 
     /// Has `expert` leave `pool` as `leaves` says.
     fn leave(&mut self, pool: PoolId, expert: ExpertId, leaves: Leaves) {
-        self.count(expert, -1);
         self.after.clear(pool, expert);
-        self.count(expert, 1);
+        self.note(expert);
         let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
         let (gate, expiry) = match leaves {
             Leaves::AtOnce | Leaves::Before(_) => (Moment::FIRST, Expiry::within(starts)),
@@ -685,9 +654,8 @@ impl<'a, 'p> Draft<'a, 'p> {
         } = of.machine.lane(lane);
         // The copies beside it in the lane's slots may take the rate it would have had alone.
         let done = *busy + Seconds(took.0 * f64::from(slots.0 - 1));
-        self.count(expert, -1);
         self.after.put(*to, expert, place);
-        self.count(expert, 1);
+        self.note(expert);
         self.read.insert((*from, expert), done);
         let pool = *to;
         let expiry = of.due(expert.layer, done);
@@ -896,10 +864,9 @@ impl<'a, 'p> Draft<'a, 'p> {
         goes: impl Fn(&Self, InMemory) -> bool,
     ) -> Option<(Bytes, Seconds)> {
         let bytes = self.of.model.bytes(came);
-        let change = |place, went| Change { place, came, went };
         let mut least = bytes;
         while let Some(place) = room.free.clone().take(least, 1) {
-            if self.keeps_reads(change(place, None)) {
+            if self.keeps_reads(place, came, None) {
                 room.free.take(place, 1);
                 return Some((place, Seconds(0.0)));
             }
@@ -919,7 +886,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         let keeps = |place: Bytes| {
             let mut layers = HashMap::new();
             move |draft: &Self, went: ExpertId| {
-                let keeps = || draft.keeps_reads(change(place, Some(went)));
+                let keeps = || draft.keeps_reads(place, came, Some(went));
                 *layers.entry(went.layer).or_insert_with(keeps)
             }
         };
