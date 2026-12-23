@@ -347,6 +347,18 @@ impl Installed {
         self.loras().join(format!("{name}.toml"))
     }
 
+    /// Checks that nothing is installed as `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError::There`] when something is.
+    pub fn free(&self, name: &ModelName) -> Result<(), InstalledError> {
+        if self.path(name).exists() || self.lora_path(name).exists() {
+            return Err(InstalledError::There(name.clone()));
+        }
+        Ok(())
+    }
+
     /// The model `name`, if it is installed; paths in its file go from the folder it is in.
     ///
     /// # Errors
@@ -536,9 +548,7 @@ impl Installed {
         path: PathBuf,
         entry: &T,
     ) -> Result<PathBuf, InstalledError> {
-        if self.path(name).exists() || self.lora_path(name).exists() {
-            return Err(InstalledError::There(name.clone()));
-        }
+        self.free(name)?;
         let failed = |source| InstalledError::Io {
             path: path.clone(),
             source,

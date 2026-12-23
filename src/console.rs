@@ -8,6 +8,9 @@ use tracing_subscriber::fmt::MakeWriter;
 
 /// The look of the top line, which names the load's step.
 const STEP: &str = "{spinner} {msg} {elapsed}";
+/// The look of a download's bar.
+const DOWNLOAD: &str =
+    "{msg}\n  {wide_bar} {decimal_bytes:>10} / {decimal_total_bytes} {decimal_bytes_per_sec} {eta}";
 /// The look of a side's bar.
 const SIDE: &str = "  {prefix:<6} {wide_bar} {bytes:>10} / {total_bytes}";
 
@@ -20,6 +23,13 @@ impl Console {
     #[must_use]
     pub fn stderr() -> Self {
         Self(MultiProgress::new())
+    }
+
+    /// The bar of a download of `total` bytes, which is taken down when dropped.
+    #[must_use]
+    pub fn download(&self, total: Bytes) -> ProgressBar {
+        let bar = ProgressBar::new(total.0 as u64).with_style(style(DOWNLOAD));
+        self.0.add(bar.with_finish(ProgressFinish::AndClear))
     }
 
     /// The bars of a model's load, which are taken down when dropped.

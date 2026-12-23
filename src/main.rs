@@ -16,9 +16,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
-use yas::catalog::{self, Catalog, CatalogError, Key};
+use yas::catalog::{self, Catalog, CatalogError, Item, Key};
 use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
 use yas::console::Console;
+use yas::download::{DownloadError, Hub};
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gpu::Bytes;
 use yas::gui::{self, Files, NoPage};
@@ -58,7 +59,7 @@ fn main() -> ExitCode {
         .init();
     let done = match cli.command {
         Command::Run(serving) => run(&Arc::from(serving), &console),
-        Command::Manage(asked) => manage(asked),
+        Command::Manage(asked) => manage(asked, &console),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -84,6 +85,18 @@ enum StartError {
     Installed(#[from] InstalledError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error("the catalog has no {0}; `yas catalog` lists what it has")]
+    NotInCatalog(ModelName),
+    #[error("{name} needs yas {min}, and this is {}", version())]
+    NeedsYas { name: ModelName, min: Version },
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error("{} are missing, and {} has room for {}", DecimalBytes(missing.0 as u64), cache.display(), DecimalBytes(room.0 as u64))]
+    NoRoom {
+        missing: Bytes,
+        room: Bytes,
+        cache: PathBuf,
+    },
     #[error("there is no home folder to keep the installed models in")]
     NoHome,
     #[error(transparent)]
@@ -115,8 +128,8 @@ enum StartError {
     EngineStopped,
 }
 
-/// Does what is `asked` with the installed models and LoRAs.
-fn manage(asked: Manage) -> Result<(), StartError> {
+/// Does what is `asked` with the installed models and LoRAs, with downloads shown on `console`.
+fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
     let installed = cli::installed().ok_or(StartError::NoHome)?;
     match asked {
         Manage::Add {
@@ -146,6 +159,11 @@ fn manage(asked: Manage) -> Result<(), StartError> {
         }
         Manage::Models => list(&installed)?,
         Manage::Catalog => list_catalog(&Catalog::built_in()?),
+        Manage::Install { name, hub_cache } => {
+            let hub = Hub::of_user(hub_cache).ok_or(StartError::NoHome)?;
+            let path = install(&installed, &name, &hub, console)?;
+            println!("installed {name} in {}", path.display());
+        }
     }
     Ok(())
 }
@@ -253,10 +271,92 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
+/// The version of this yas.
+fn version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo takes no other")
+}
+
+/// Installs what the catalog has as `name`, once `hub` has all it runs with.
+fn install(
+    installed: &Installed,
+    name: &ModelName,
+    hub: &Hub,
+    console: &Console,
+) -> Result<PathBuf, StartError> {
+    let catalog = Catalog::built_in()?;
+    let found = catalog.named(name);
+    let (family, item) = found.ok_or_else(|| StartError::NotInCatalog(name.clone()))?;
+    installed.free(name)?;
+    let place = |files: &catalog::Files| hub.place(files, &files.files[0].path);
+    match item {
+        Item::Model(model) => {
+            let min = &model.yas.min;
+            if *min > version() {
+                let (name, min) = (name.clone(), min.clone());
+                return Err(StartError::NeedsYas { name, min });
+            }
+            download(hub, &family.parts(model).collect::<Vec<_>>(), console)?;
+            let tables = family.tables(model).into_iter();
+            let tables =
+                tables.flat_map(|its| its.files.iter().map(|file| hub.place(its, &file.path)));
+            let entry = Entry {
+                model: place(&model.own),
+                drafter: family.drafter(model).map(place),
+                own_drafts: model.own_drafts,
+                tables: tables.collect(),
+                ..Entry::default()
+            };
+            add(installed, name, entry, Some(family.name.clone()))
+        }
+        Item::Lora(lora) => {
+            let known = installed.family(&family.name)?;
+            known.ok_or_else(|| InstalledError::UnknownFamily(family.name.clone()))?;
+            download(hub, &[lora], console)?;
+            let entry = LoraEntry {
+                lora: place(lora),
+                scale: lora::once(),
+                family: family.name.clone(),
+            };
+            add_lora(installed, name, entry)
+        }
+    }
+}
+
+/// Downloads all `parts` that are not here yet, and checks those that are.
+fn download(hub: &Hub, parts: &[&catalog::Files], console: &Console) -> Result<(), StartError> {
+    let missing = Bytes(parts.iter().map(|files| hub.missing(files).0).sum());
+    let room = hub.room()?;
+    let cache = hub.cache();
+    if missing > room {
+        let cache = cache.to_owned();
+        return Err(StartError::NoRoom {
+            missing,
+            room,
+            cache,
+        });
+    }
+    if missing > Bytes(0) {
+        let size = DecimalBytes(missing.0 as u64);
+        println!("downloading {size} to {}", cache.display());
+    }
+    let bar = console.download(catalog::size(parts.iter().copied()));
+    let mut before = 0;
+    for files in parts {
+        for file in &files.files {
+            bar.set_message(file.path.to_string());
+            hub.fetch(files, file, |here| {
+                bar.set_position((before + here.0) as u64);
+            })?;
+            before += file.bytes.0;
+        }
+    }
+    Ok(())
+}
+
 /// Prints the models of the `catalog` by their families, the smallest first, then the LoRAs, each with its name, who
 /// made it and the size of all it runs with.
 fn list_catalog(catalog: &Catalog) {
-    let yas = Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo takes no other");
+    let yas = version();
     let mut families = Vec::new();
     for (key, family) in &catalog.families {
         let row = |name: &Key, files: &catalog::Files, size: Bytes, note| {

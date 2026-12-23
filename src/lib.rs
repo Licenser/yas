@@ -12,6 +12,7 @@ pub mod cli;
 pub mod console;
 pub mod deepseek41;
 pub mod delta;
+pub mod download;
 pub mod drafting;
 pub mod engine;
 pub mod experts;

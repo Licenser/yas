@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::gpu::Bytes;
-use crate::installed::{self, About};
+use crate::installed::{self, About, ModelName};
 use crate::tokens::TokenCount;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -223,14 +223,22 @@ pub struct Family {
 }
 
 impl Family {
+    /// The drafter of `model`, if it has one.
+    #[must_use]
+    pub fn drafter(&self, model: &Model) -> Option<&Files> {
+        self.drafters.get(model.drafter.as_ref()?)
+    }
+
+    /// The tables of `model`, if it has any.
+    #[must_use]
+    pub fn tables(&self, model: &Model) -> Option<&Files> {
+        self.tables.get(model.tables.as_ref()?)
+    }
+
     /// All that `model` runs with: its own files, its drafter's and its tables'.
     pub fn parts<'a>(&'a self, model: &'a Model) -> impl Iterator<Item = &'a Files> {
-        let drafter = model
-            .drafter
-            .as_ref()
-            .and_then(|key| self.drafters.get(key));
-        let tables = model.tables.as_ref().and_then(|key| self.tables.get(key));
-        [Some(&model.own), drafter, tables].into_iter().flatten()
+        let others = [self.drafter(model), self.tables(model)];
+        [&model.own].into_iter().chain(others.into_iter().flatten())
     }
 
     /// Puts what the catalog has on its `model` in place of what the model's files tell `about` it.
@@ -269,6 +277,13 @@ impl Family {
             None => Ok(()),
         }
     }
+}
+
+/// What the catalog has under a name.
+#[derive(Clone, Copy, Debug)]
+pub enum Item<'a> {
+    Model(&'a Model),
+    Lora(&'a Files),
 }
 
 /// The bytes of all `files`.
@@ -315,6 +330,18 @@ impl Catalog {
     /// [`CatalogError`] when it is wrong, which a test rules out.
     pub fn built_in() -> Result<Self, CatalogError> {
         BUILT_IN.parse()
+    }
+
+    /// What `name`, a <family>.<model or LoRA>, stands for, with its family.
+    #[must_use]
+    pub fn named(&self, name: &ModelName) -> Option<(&Family, Item<'_>)> {
+        let name = name.to_string();
+        let (family, item) = name.split_once('.')?;
+        let key = |text: &str| Key::try_from(text.to_owned()).ok();
+        let (family, item) = (self.families.get(&key(family)?)?, key(item)?);
+        let model = family.models.get(&item).map(Item::Model);
+        let item = model.or_else(|| family.loras.get(&item).map(Item::Lora))?;
+        Some((family, item))
     }
 
     /// The model that yas opens `file` for, with its family, going by the file's name and size. Another release of

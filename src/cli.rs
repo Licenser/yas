@@ -99,8 +99,17 @@ pub enum Manage {
     Remove { name: ModelName },
     /// Lists the installed models and LoRAs.
     Models,
-    /// Lists the models and LoRAs that were tested with yas.
+    /// Lists the models and LoRAs that were tested with yas, by the names that `yas install` takes.
     Catalog,
+    /// Downloads a model or LoRA of the catalog, with all it runs with, and installs it under its name there.
+    Install {
+        /// Its name in `yas catalog`, such as mistral-5-nano.compact
+        name: ModelName,
+        /// The folder to download to, which Hugging Face's tools share; by default theirs, `hub` in `HF_HOME` or in
+        /// `~/.cache/huggingface`
+        #[arg(long, env = "HF_HUB_CACHE", value_name = "FOLDER")]
+        hub_cache: Option<PathBuf>,
+    },
 }
 
 /// The files a model runs with beside its own, which an installed model has by its name.

@@ -1,4 +1,4 @@
-use super::{Catalog, CatalogError, Fault, File, Hex, Key, Repo, RepoPath, Sha256, size};
+use super::{Catalog, CatalogError, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size};
 use crate::installed::About;
 use proptest::prelude::*;
 use semver::Version;
@@ -107,6 +107,26 @@ fn a_model_is_known_by_its_first_file() {
     };
     family.tell(model, &mut about);
     assert_eq!(about, expected);
+}
+
+/// A name leads to the model or the LoRA that the catalog has by it, and any other to nothing.
+#[test]
+fn what_is_installed_goes_by_its_family_and_key() {
+    let catalog: Catalog = one_of_each("").parse().unwrap();
+    let named = |text: &str| catalog.named(&text.parse().unwrap()).map(|(_, item)| item);
+    assert!(matches!(named("m.small"), Some(Item::Model(model)) if model.own.name == "S"));
+    assert!(matches!(named("m.l"), Some(Item::Lora(lora)) if lora.name == "L"));
+    for text in [
+        "m",
+        "small",
+        "m.d",
+        "m.t",
+        "m.large",
+        "n.small",
+        "m.small.x",
+    ] {
+        assert!(named(text).is_none(), "{text}");
+    }
 }
 
 #[test]
