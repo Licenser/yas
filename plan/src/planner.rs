@@ -9,7 +9,8 @@
 //! expert saves on the card. What only the disk holds takes the place in memory of something colder.
 //! Beside steps, an expert moves to a card only where it saves them more than its copies add, until its heat halved.
 //! A place in memory changes hands only where a prompt's read still finds each layer places for its experts
-//! that only the disk holds: free ones, or those of experts of layers that are not near it.
+//! that only the disk holds: free ones, or those of experts of layers that are not near it; and that wherever the
+//! transition ends, as a request may break it off.
 //!
 //! A transition has no more copies than each lane does while a cycle runs its layers, going by the rates
 //! measured, and each is due by the first run of its layer at which it can be done. An expert leaves a pool
@@ -31,7 +32,7 @@ use crate::units::{
     Tokens,
 };
 use fill::{Held, Move, Place, Places, Waiting};
-use reads::{Goes, Layout, Lies, Reads};
+use reads::{Change, Goes, Layout, Lies, Reads};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -505,7 +506,7 @@ struct Draft<'a, 'p> {
     read: HashMap<(PoolId, ExpertId), Seconds>,
     /// The experts whose places in memory stay theirs, as moves to come need them there.
     keep: HashSet<ExpertId>,
-    /// Where the moves so far leave what a prompt's read needs and finds.
+    /// What a prompt's read needs and finds wherever the moves so far end.
     reads: Reads,
 }
 
@@ -529,18 +530,21 @@ impl<'a, 'p> Draft<'a, 'p> {
         }
     }
 
-    /// Notes in [`Draft::reads`] where `expert` lies now.
-    fn note(&mut self, expert: ExpertId) {
-        let lies = self.of.lies(&self.after, expert);
-        self.reads.note(goes(expert, lies));
+    /// `came` getting a place of `place` bytes in memory, that of `went` if any, which leaves as told.
+    fn change(&self, place: Bytes, came: ExpertId, went: Option<(ExpertId, Leaves)>) -> Change {
+        let to = |went| goes(went, self.of.out_of_memory(&self.after, went));
+        Change {
+            came: goes(came, self.of.in_place(place)),
+            went: went.map(|(went, _)| to(went)),
+            // The executor makes the drops that wait for nothing before any copy is there.
+            first: went.is_some_and(|(_, leaves)| matches!(leaves, Leaves::AtOnce)),
+        }
     }
 
     /// Whether a prompt's read finds each layer places for all its experts that only the disk holds, or for no fewer
-    /// than before, once `came` has a place of `place` bytes in memory, that of `went` if any.
-    fn keeps_reads(&self, place: Bytes, came: ExpertId, went: Option<ExpertId>) -> bool {
-        let came = goes(came, self.of.in_place(place));
-        let went = went.map(|went| goes(went, self.of.out_of_memory(&self.after, went)));
-        self.reads.keeps(&self.of.layout, came, went)
+    /// than before, wherever the transition ends, with `change` made too.
+    fn keeps_reads(&self, change: Change) -> bool {
+        self.reads.keeps(&self.of.layout, change)
     }
 
     /// The first card that holds `expert`.
@@ -620,7 +624,6 @@ impl<'a, 'p> Draft<'a, 'p> {
     /// Has `expert` leave `pool` as `leaves` says.
     fn leave(&mut self, pool: PoolId, expert: ExpertId, leaves: Leaves) {
         self.after.clear(pool, expert);
-        self.note(expert);
         let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
         let (gate, expiry) = match leaves {
             Leaves::AtOnce | Leaves::Before(_) => (Moment::FIRST, Expiry::within(starts)),
@@ -655,7 +658,6 @@ impl<'a, 'p> Draft<'a, 'p> {
         // The copies beside it in the lane's slots may take the rate it would have had alone.
         let done = *busy + Seconds(took.0 * f64::from(slots.0 - 1));
         self.after.put(*to, expert, place);
-        self.note(expert);
         self.read.insert((*from, expert), done);
         let pool = *to;
         let expiry = of.due(expert.layer, done);
@@ -866,7 +868,9 @@ impl<'a, 'p> Draft<'a, 'p> {
         let bytes = self.of.model.bytes(came);
         let mut least = bytes;
         while let Some(place) = room.free.clone().take(least, 1) {
-            if self.keeps_reads(place, came, None) {
+            let change = self.change(place, came, None);
+            if self.keeps_reads(change) {
+                self.reads.take(&self.of.layout, change);
                 room.free.take(place, 1);
                 return Some((place, Seconds(0.0)));
             }
@@ -882,19 +886,21 @@ impl<'a, 'p> Draft<'a, 'p> {
             let leaves = (!kept).then(|| self.leaves(host, one.expert)).flatten();
             leaves.filter(soon)
         };
-        // Within a size, whether a read lets one go hangs on its layer alone.
+        // Within a size, whether a read lets one go hangs on its layer and on whether it leaves at once.
         let keeps = |place: Bytes| {
             let mut layers = HashMap::new();
-            move |draft: &Self, went: ExpertId| {
-                let keeps = || draft.keeps_reads(place, came, Some(went));
-                *layers.entry(went.layer).or_insert_with(keeps)
+            move |draft: &Self, went: ExpertId, leaves: Leaves| {
+                let keeps = || draft.keeps_reads(draft.change(place, came, Some((went, leaves))));
+                let at_once = matches!(leaves, Leaves::AtOnce);
+                *layers.entry((went.layer, at_once)).or_insert_with(keeps)
             }
         };
         let mut twice = room.twice.range_mut(bytes..);
         let found = twice.find_map(|(&place, alike)| {
             let mut keeps = keeps(place);
             let fits = |&(one, card): &(InMemory, usize)| {
-                gives(one, card) && leaves(one).is_some() && keeps(self, one.expert)
+                gives(one, card)
+                    && leaves(one).is_some_and(|leaves| keeps(self, one.expert, leaves))
             };
             let at = alike.iter().rposition(fits)?;
             Some((place, alike.remove(at).0))
@@ -904,7 +910,7 @@ impl<'a, 'p> Draft<'a, 'p> {
             once.find_map(|(&place, alike)| {
                 let mut keeps = keeps(place);
                 let fits = |&Reverse(one): &Reverse<InMemory>| {
-                    leaves(one).is_some() && keeps(self, one.expert)
+                    leaves(one).is_some_and(|leaves| keeps(self, one.expert, leaves))
                 };
                 let at = alike.iter().rposition(fits)?;
                 let may = goes(self, alike[at].0);
@@ -913,6 +919,8 @@ impl<'a, 'p> Draft<'a, 'p> {
         });
         let (place, one) = found?;
         let when = leaves(one)?;
+        let change = self.change(place, came, Some((one.expert, when)));
+        self.reads.take(&self.of.layout, change);
         self.leave(host, one.expert, when);
         Some((place, when.at()))
     }

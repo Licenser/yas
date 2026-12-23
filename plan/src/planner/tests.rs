@@ -462,10 +462,10 @@ fn an_expert_back_from_a_card_leaves_none_of_its_layer_without_a_place() {
     assert_eq!(moves(&[(1, 3), (2, 2)], 1), []);
 }
 
-/// Whatever the places, sizes, layout, heats, rows and reach, a transition leaves each layer as many places
-/// for a prompt's read of its experts that only the disk holds as it has of them, or no fewer than before.
+/// Whatever the places, sizes, layout, heats, rows and reach, and wherever a transition is broken off, each layer has as
+/// many places for a prompt's read of its experts that only the disk holds as it has of them, or no fewer than before.
 #[test]
-fn a_read_finds_each_layer_its_places_after_a_transition() {
+fn a_read_finds_each_layer_its_places_wherever_a_transition_ends() {
     let mut rng = StdRng::seed_from_u64(17);
     let mut changed = 0;
     for round in 0..400 {
@@ -516,16 +516,6 @@ fn a_read_finds_each_layer_its_places_after_a_transition() {
             continue;
         };
         assert_eq!(transition.check(&plan, &machine, &model), Ok(()), "{round}");
-        let mut after = base.clone();
-        for entry in &transition.moves {
-            for step in &entry.steps {
-                let (pool, place) = (step.target.pool(), step.target.place_in(step.target.pool()));
-                match place {
-                    Some(place) => after.put(pool, entry.expert, place),
-                    None => after.clear(pool, entry.expert),
-                }
-            }
-        }
         let short = |held: &Holdings, layer: u32| {
             let bytes = model.expert_bytes[layer as usize];
             let alone = model.experts_of(Layer(layer)).filter(|&expert| {
@@ -540,12 +530,43 @@ fn a_read_finds_each_layer_its_places_after_a_transition() {
                 near.filter(|&expert| held.place(HOST, expert).is_some_and(|place| place >= bytes));
             alone.count() as i64 - (fitting - taken.count() as i64)
         };
-        for layer in 0..layers {
-            let (before, now) = (short(&base, layer), short(&after, layer));
+        let mut after = base.clone();
+        let mut left: Vec<(&Entry, usize)> =
+            transition.moves.iter().map(|entry| (entry, 0)).collect();
+        // The drops that wait for nothing come first, then all moves in any order that their places allow.
+        while !left.is_empty() {
+            let free = |place| {
+                let sizes = host.iter().find(|(mb_, _)| mb(*mb_) == place);
+                let taken = (model.every()).filter(|&one| after.place(HOST, one) == Some(place));
+                sizes.is_some_and(|(_, count)| taken.count() < *count as usize)
+            };
+            let target = |at: usize| left[at].0.steps[left[at].1].target;
+            let drops =
+                |&at: &usize| left[at].1 == 0 && matches!(target(at), Target::Dropped { .. });
+            let can = |&at: &usize| target(at).place_in(HOST).is_none_or(free);
+            let ready: Vec<usize> = (0..left.len()).filter(can).collect();
             assert!(
-                now <= before.max(0),
-                "{round}: layer {layer} {before} -> {now}"
+                !ready.is_empty(),
+                "{round}: every move left waits for a place"
             );
+            let first = ready.iter().copied().find(drops);
+            let at = first.unwrap_or_else(|| ready[rng.random_range(0..ready.len())]);
+            let (target, expert) = (target(at), left[at].0.expert);
+            left[at].1 += 1;
+            if left[at].1 == left[at].0.steps.len() {
+                left.swap_remove(at);
+            }
+            match target.place_in(target.pool()) {
+                Some(place) => after.put(target.pool(), expert, place),
+                None => after.clear(target.pool(), expert),
+            }
+            for layer in 0..layers {
+                let (before, now) = (short(&base, layer), short(&after, layer));
+                assert!(
+                    now <= before.max(0),
+                    "{round}: layer {layer} {before} -> {now}"
+                );
+            }
         }
         changed += usize::from(after != base);
     }

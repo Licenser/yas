@@ -2,10 +2,11 @@
 //! experts and sizes of places by their number.
 //!
 //! A read brings the experts of a layer that only the disk holds into places that are free or that layers not
-//! near it hold. Verus proves, for any input: [`Reads::keeps`] tells of a change whether it leaves any layer of
-//! all shorter of places than before, or than none too few; and [`kept`] , that after any number of changes that
-//! it allows, or that take no place, or whose copy to memory is skipped, each layer is as well off as before the first.
-//! It takes as given that the planner tells [`Reads::new`] and [`Reads::note`] where each expert lies, and [`Layout::sound`] .
+//! near it hold. Verus proves, for any input: [`Reads::keeps`] tells whether a change fits with those taken before;
+//! [`Reads::kept_by`] , that where each one taken did, no layer is shorter of places than before them all, or than
+//! none too few, wherever the plan ends; and [`kept`] , the same over any number of plans. It takes as given that the
+//! planner tells where each expert lies and which surely leave first, takes only what `keeps` allows, names each expert
+//! in one change at most, and [`Layout::sound`] .
 #[cfg(test)]
 mod tests;
 
@@ -41,12 +42,23 @@ pub struct Layout {
 }
 
 /// Where the experts of each layer lie, and how many lie where.
-pub struct Reads {
+struct Counts {
     lies: Vec<Vec<Lies>>,
     /// The experts of each layer on the disk alone.
     alone: Vec<u32>,
     /// The places of each size that the experts of each layer hold.
     held: Vec<Vec<u32>>,
+}
+
+/// Where the experts of each layer lie before a plan, and what its changes so far may cost a read.
+pub struct Reads {
+    lies: Vec<Vec<Lies>>,
+    /// How many more experts a read of each layer brings than it finds places for.
+    short: Vec<i64>,
+    /// How much shorter each layer is at most, whichever of the changes were made.
+    spent: Vec<i64>,
+    /// The changes.
+    taken: Ghost<Seq<Change>>,
 }
 
 /// An expert, by its layer and its number there, and where it goes.
@@ -55,6 +67,16 @@ pub struct Goes {
     pub layer: usize,
     pub index: usize,
     pub to: Lies,
+}
+
+/// An expert that comes to memory, and the one that leaves its place to it, if any does.
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub came: Goes,
+    pub went: Option<Goes>,
+    /// Whether that one has left before any expert comes. Otherwise the other may come first, as the executor hands out
+    /// places of a size to whichever copy is next.
+    pub first: bool,
 }
 
 impl Layout {
@@ -165,11 +187,32 @@ pub open spec fn after(at: Seq<Seq<Lies>>, goes: Goes) -> Seq<Seq<Lies>> {
     at.update(goes.layer as int, at[goes.layer as int].update(goes.index as int, goes.to))
 }
 
-pub open spec fn after_both(at: Seq<Seq<Lies>>, came: Goes, went: Option<Goes>) -> Seq<Seq<Lies>> {
-    match went {
-        Some(went) => after(after(at, came), went),
-        None => after(at, came),
+/// Where they lie once a change is made.
+pub open spec fn made(at: Seq<Seq<Lies>>, change: Change) -> Seq<Seq<Lies>> {
+    match change.went {
+        Some(went) => after(after(at, went), change.came),
+        None => after(at, change.came),
     }
+}
+
+/// Whether they may lie as in `to` once a plan that made `changes` from `at` on ends anywhere: each was made, or not, or
+/// one of its two experts went where it was to and the other did not, the leaving one surely where it goes first.
+pub open spec fn may_be(at: Seq<Seq<Lies>>, changes: Seq<Change>, to: Seq<Seq<Lies>>) -> bool {
+    exists|by: Seq<Seq<Seq<Lies>>>| #[trigger] leads(at, changes, by) && by.last() == to
+}
+
+/// Whether `by` tells where they lie before the first of `changes` and after each.
+pub open spec fn leads(at: Seq<Seq<Lies>>, changes: Seq<Change>, by: Seq<Seq<Seq<Lies>>>) -> bool {
+    &&& by.len() == changes.len() + 1 && by[0] == at
+    &&& forall|i: int| 0 <= i < changes.len() ==> ended(#[trigger] by[i], changes[i], by[i + 1])
+}
+
+/// Whether one change ended in `to` .
+pub open spec fn ended(by: Seq<Seq<Lies>>, change: Change, to: Seq<Seq<Lies>>) -> bool {
+    ||| to == by
+    ||| to == made(by, change)
+    ||| change.went is Some && to == after(by, change.went->0)
+    ||| !change.first && to == after(by, change.came)
 }
 
 /// How much shorter a read of `l` is for an expert of layer `of` going from one to the other.
@@ -179,11 +222,83 @@ pub open spec fn costs(layout: Layout, l: int, of: int, from: Lies, to: Lies) ->
     ) - one(layout.takes(l, from)))
 }
 
+/// How much shorter a read of `l` is for `change` at most, wherever that ends, where the experts lie as in `at` before.
+pub open spec fn cost_of(layout: Layout, at: Seq<Seq<Lies>>, change: Change, l: int) -> int {
+    let came = most_of(goes_for(layout, at, change.came, l));
+    match change.went {
+        Some(went) if change.first => goes_for(layout, at, went, l) + came,
+        Some(went) => most_of(goes_for(layout, at, went, l)) + came,
+        None => came,
+    }
+}
+
+/// What a move costs at most that is made or not.
+pub open spec fn most_of(cost: int) -> int {
+    if cost > 0 {
+        cost
+    } else {
+        0
+    }
+}
+
+pub open spec fn goes_for(layout: Layout, at: Seq<Seq<Lies>>, goes: Goes, l: int) -> int {
+    costs(layout, l, goes.layer as int, at[goes.layer as int][goes.index as int], goes.to)
+}
+
+/// How much shorter a read of `l` is at most, whichever of `changes` were made.
+pub open spec fn spent(layout: Layout, at: Seq<Seq<Lies>>, changes: Seq<Change>, l: int) -> int
+    decreases changes.len(),
+{
+    if changes.len() == 0 {
+        0
+    } else {
+        let cost = cost_of(layout, at, changes.last(), l);
+        spent(layout, at, changes.drop_last(), l) + most_of(cost)
+    }
+}
+
 /// Whether every layer finds its places in `to` , or lacks no more than in `at` .
 pub open spec fn no_shorter(layout: Layout, at: Seq<Seq<Lies>>, to: Seq<Seq<Lies>>) -> bool {
     forall|l: int|
         0 <= l < layout.near.len() ==> #[trigger] short(layout, to, l) <= short(layout, at, l)
             || short(layout, to, l) <= 0
+}
+
+/// Whether `change` names experts of those, one that leaves memory and another that comes.
+pub open spec fn sane(layout: Layout, at: Seq<Seq<Lies>>, change: Change) -> bool {
+    &&& layout.names(at, change.came)
+    &&& change.went is Some ==> {
+        let went = change.went->0;
+        &&& layout.names(at, went) && !(went.to is Memory)
+        &&& !same(went, change.came)
+    }
+}
+
+pub open spec fn same(one: Goes, other: Goes) -> bool {
+    one.layer == other.layer && one.index == other.index
+}
+
+/// Whether `change` moves the expert that `goes` does.
+pub open spec fn moves(change: Change, goes: Goes) -> bool {
+    same(change.came, goes) || change.went is Some && same(change.went->0, goes)
+}
+
+/// Whether none of `changes` moves an expert that `change` does.
+pub open spec fn apart(changes: Seq<Change>, change: Change) -> bool {
+    forall|i: int|
+        0 <= i < changes.len() ==> !moves(#[trigger] changes[i], change.came) && (
+        change.went is Some ==> !moves(changes[i], change.went->0))
+}
+
+/// Whether each of `changes` is sane and moves experts of its own.
+pub open spec fn all_apart(layout: Layout, at: Seq<Seq<Lies>>, changes: Seq<Change>) -> bool
+    decreases changes.len(),
+{
+    changes.len() == 0 || all_apart(layout, at, changes.drop_last()) && sane(
+        layout,
+        at,
+        changes.last(),
+    ) && apart(changes.drop_last(), changes.last())
 }
 
 proof fn num_of(lies: Seq<Lies>, i: int, to: Lies, what: Lies)
@@ -199,22 +314,6 @@ proof fn num_of(lies: Seq<Lies>, i: int, to: Lies, what: Lies)
     } else {
         assert(lies.update(i, to).drop_last() =~= less.update(i, to));
         num_of(less, i, to, what);
-    }
-}
-
-proof fn num_has(lies: Seq<Lies>, i: int)
-    requires
-        0 <= i < lies.len(),
-    ensures
-        num(lies, lies[i]) >= 1,
-    decreases lies.len(),
-{
-    let less = lies.drop_last();
-    if i < lies.len() - 1 {
-        assert(less[i] == lies[i]);
-        num_has(less, i);
-    } else {
-        num_within(less, lies[i]);
     }
 }
 
@@ -339,8 +438,8 @@ proof fn short_of(layout: Layout, at: Seq<Seq<Lies>>, l: int, goes: Goes)
     }
 }
 
-/// **After any number of changes each layer finds its places, or lacks no more than before the first**, where none of them alone
-/// leaves one shorter.
+/// **After any number of plans each layer finds its places, or lacks no more than before the first**, where none of
+/// them alone leaves one shorter.
 pub proof fn kept(layout: Layout, all: Seq<Seq<Seq<Lies>>>)
     requires
         all.len() > 0,
@@ -372,48 +471,89 @@ pub proof fn kept(layout: Layout, all: Seq<Seq<Seq<Lies>>>)
     }
 }
 
-/// An expert that comes to a card, or that stays where it was for reads, leaves no layer shorter.
-pub proof fn takes_no_place(layout: Layout, at: Seq<Seq<Lies>>, goes: Goes)
+/// An expert that leaves memory leaves no layer shorter but its own, whose larger ones its place may not hold.
+proof fn leaves_others(layout: Layout, at: Seq<Seq<Lies>>, went: Goes, l: int)
     requires
-        layout.sound() && at.len() == layout.near.len(),
-        goes.layer < at.len() && goes.index < at[goes.layer as int].len(),
-        known(layout, at[goes.layer as int][goes.index as int]),
-        goes.to is Card || goes.to == at[goes.layer as int][goes.index as int],
+        layout.sound() && at.len() == layout.near.len() && 0 <= l < at.len(),
+        layout.names(at, went) && !(went.to is Memory) && l != went.layer,
     ensures
-        no_shorter(layout, at, after(at, goes)),
+        goes_for(layout, at, went, l) <= 0,
 {
-    assert forall|l: int| 0 <= l < layout.near.len() implies #[trigger] short(
-        layout,
-        after(at, goes),
-        l,
-    ) <= short(layout, at, l) by {
-        short_of(layout, at, l, goes);
-        let from = at[goes.layer as int][goes.index as int];
-        assert(costs(layout, l, goes.layer as int, from, goes.to) <= 0);
-    }
 }
 
-/// One that leaves memory for the disk leaves no layer shorter, as its place would hold it: so none is where the copy that was to take
-/// the place is skipped.
-pub proof fn leaves_its_place(layout: Layout, at: Seq<Seq<Lies>>, goes: Goes)
+/// **Wherever a plan ends, no layer is shorter by more than its changes may cost**, and what none of them moves lies
+/// where it did.
+proof fn within(layout: Layout, at: Seq<Seq<Lies>>, changes: Seq<Change>, by: Seq<Seq<Seq<Lies>>>)
     requires
         layout.sound() && at.len() == layout.near.len(),
-        goes.layer < at.len() && goes.index < at[goes.layer as int].len(),
-        known(layout, at[goes.layer as int][goes.index as int]),
-        layout.takes(goes.layer as int, at[goes.layer as int][goes.index as int]),
-        goes.to is Disk,
+        forall|l: int, i: int|
+            0 <= l < at.len() && 0 <= i < at[l].len() ==> known(layout, #[trigger] at[l][i]),
+        all_apart(layout, at, changes),
+        leads(at, changes, by),
     ensures
-        no_shorter(layout, at, after(at, goes)),
+        by.last().len() == at.len(),
+        forall|l: int| 0 <= l < at.len() ==> (#[trigger] by.last()[l]).len() == at[l].len(),
+        forall|goes: Goes|
+            goes.layer < at.len() && goes.index < at[goes.layer as int].len() && (forall|i: int|
+                0 <= i < changes.len() ==> !moves(#[trigger] changes[i], goes))
+                ==> #[trigger] by.last()[goes.layer as int][goes.index as int]
+                == at[goes.layer as int][goes.index as int],
+        forall|l: int|
+            0 <= l < at.len() ==> #[trigger] short(layout, by.last(), l) <= short(layout, at, l)
+                + spent(layout, at, changes, l),
+    decreases changes.len(),
 {
-    assert forall|l: int| 0 <= l < layout.near.len() implies #[trigger] short(
-        layout,
-        after(at, goes),
-        l,
-    ) <= short(layout, at, l) by {
-        short_of(layout, at, l, goes);
-        assert(layout.by(l, l));
-        let from = at[goes.layer as int][goes.index as int];
-        assert(costs(layout, l, goes.layer as int, from, goes.to) <= 0);
+    if changes.len() > 0 {
+        let (less, change) = (changes.drop_last(), changes.last());
+        let (to, before) = (by.last(), by.drop_last());
+        assert forall|i: int| 0 <= i < less.len() implies ended(
+            #[trigger] before[i],
+            less[i],
+            before[i + 1],
+        ) by {
+            assert(ended(by[i], changes[i], by[i + 1]));
+        }
+        within(layout, at, less, before);
+        assert(ended(by[less.len() as int], change, to));
+        let by = before.last();
+        let came = change.came;
+        assert(by[came.layer as int][came.index as int]
+            == at[came.layer as int][came.index as int]);
+        if let Some(went) = change.went {
+            assert(by[went.layer as int][went.index as int]
+                == at[went.layer as int][went.index as int]);
+        }
+        assert forall|goes: Goes|
+            goes.layer < at.len() && goes.index < at[goes.layer as int].len() && (forall|i: int|
+                0 <= i < changes.len() ==> !moves(
+                    #[trigger] changes[i],
+                    goes,
+                )) implies #[trigger] to[goes.layer as int][goes.index as int]
+            == at[goes.layer as int][goes.index as int] by {
+            assert(!moves(changes[changes.len() - 1], goes));
+            assert forall|i: int| 0 <= i < less.len() implies !moves(#[trigger] less[i], goes) by {
+                assert(less[i] == changes[i]);
+            }
+            assert(by[goes.layer as int][goes.index as int]
+                == at[goes.layer as int][goes.index as int]);
+            assert(!same(came, goes));
+            assert(change.went is Some ==> !same(change.went->0, goes));
+        }
+        assert forall|l: int| 0 <= l < at.len() implies #[trigger] short(layout, to, l) <= short(
+            layout,
+            at,
+            l,
+        ) + spent(layout, at, changes, l) by {
+            assert(short(layout, by, l) <= short(layout, at, l) + spent(layout, at, less, l));
+            match change.went {
+                Some(went) => {
+                    short_of(layout, by, l, came);
+                    short_of(layout, by, l, went);
+                    short_of(layout, after(by, went), l, came);
+                },
+                None => short_of(layout, by, l, came),
+            }
+        }
     }
 }
 
@@ -479,15 +619,51 @@ impl Layout {
         }
         cost
     }
+
+    /// The same for a whole change, where the experts lie as `lies` tells before.
+    fn cost_of(&self, lies: &[Vec<Lies>], layer: usize, change: Change) -> (cost: i64)
+        requires
+            self.sound() && lies.len() == self.near.len() && layer < self.near.len(),
+            sane(*self, seen(lies@), change),
+            forall|l: int, i: int|
+                0 <= l < lies.len() && 0 <= i < lies[l].len() ==> known(
+                    *self,
+                    #[trigger] lies[l][i],
+                ),
+        ensures
+            cost == cost_of(*self, seen(lies@), change, layer as int),
+            -4 <= cost <= 4,
+    {
+        let came = change.came;
+        assert(seen(lies@)[came.layer as int] == lies[came.layer as int]@);
+        let came = self.cost(layer, lies[came.layer][came.index], came).max(0);
+        match change.went {
+            Some(went) => {
+                assert(seen(lies@)[went.layer as int] == lies[went.layer as int]@);
+                let went = self.cost(layer, lies[went.layer][went.index], went);
+                if change.first {
+                    went + came
+                } else {
+                    went.max(0) + came
+                }
+            },
+            None => came,
+        }
+    }
 }
 
-impl Reads {
-    pub closed spec fn at(self) -> Seq<Seq<Lies>> {
-        self.lies@.map_values(|lies: Vec<Lies>| lies@)
+/// `lies` by layer and number.
+pub open spec fn seen(lies: Seq<Vec<Lies>>) -> Seq<Seq<Lies>> {
+    lies.map_values(|its: Vec<Lies>| its@)
+}
+
+impl Counts {
+    spec fn at(self) -> Seq<Seq<Lies>> {
+        seen(self.lies@)
     }
 
     /// The counts are of where the experts lie.
-    pub closed spec fn sound(self, layout: Layout) -> bool {
+    spec fn sound(self, layout: Layout) -> bool {
         let layers = layout.near.len();
         &&& self.lies.len() == layers && self.alone.len() == layers && self.held.len() == layers
         &&& forall|l: int|
@@ -508,7 +684,7 @@ impl Reads {
     }
 
     /// Of the experts of each layer that lie as `lies` tells.
-    fn of(lies: Vec<Vec<Lies>>, Ghost(layout): Ghost<Layout>, sizes: usize) -> (reads: Self)
+    fn of(lies: Vec<Vec<Lies>>, Ghost(layout): Ghost<Layout>, sizes: usize) -> (counts: Self)
         requires
             layout.sound() && lies.len() == layout.near.len() && sizes == layout.places.len(),
             forall|l: int| 0 <= l < lies.len() ==> (#[trigger] lies[l]).len() <= u32::MAX,
@@ -518,8 +694,8 @@ impl Reads {
                     #[trigger] lies[l][i],
                 ),
         ensures
-            reads.sound(layout),
-            reads.at() =~= lies@.map_values(|its: Vec<Lies>| its@),
+            counts.sound(layout),
+            counts.lies == lies,
     {
         let mut alone: Vec<u32> = Vec::new();
         let mut held: Vec<Vec<u32>> = Vec::new();
@@ -549,90 +725,6 @@ impl Reads {
             held.push(row);
         }
         Self { lies, alone, held }
-    }
-
-    /// Notes where an expert lies now.
-    fn set(&mut self, goes: Goes, Ghost(layout): Ghost<Layout>)
-        requires
-            layout.sound() && old(self).sound(layout) && layout.names(old(self).at(), goes),
-        ensures
-            final(self).sound(layout),
-            final(self).at() =~= after(old(self).at(), goes),
-    {
-        let (layer, index, to) = (goes.layer, goes.index, goes.to);
-        let from = self.lies[layer][index];
-        let ghost was = self.lies[layer as int]@;
-        proof {
-            assert forall|what: Lies| true implies #[trigger] num(
-                was.update(index as int, to),
-                what,
-            ) == num(was, what) - one(from == what) + one(to == what) && 0 <= num(
-                was.update(index as int, to),
-                what,
-            ) <= was.len() && 0 <= num(was, what) <= was.len() by {
-                num_of(was, index as int, to, what);
-                num_within(was, what);
-                num_within(was.update(index as int, to), what);
-            }
-        }
-        proof {
-            num_has(was, index as int);
-            assert(num(was.update(index as int, to), to) <= u32::MAX);
-        }
-        match from {
-            Lies::Memory(size) => {
-                let n = self.held[layer][size as usize];
-                self.held[layer][size as usize] = n - 1;
-            },
-            Lies::Disk => {
-                let n = self.alone[layer];
-                self.alone[layer] = n - 1;
-            },
-            Lies::Card => {},
-        }
-        match to {
-            Lies::Memory(size) => {
-                let n = self.held[layer][size as usize];
-                self.held[layer][size as usize] = n + 1;
-            },
-            Lies::Disk => {
-                let n = self.alone[layer];
-                self.alone[layer] = n + 1;
-            },
-            Lies::Card => {},
-        }
-        self.lies[layer][index] = to;
-        proof {
-            let (before, layers) = (old(self), layout.near.len());
-            assert(self.lies[layer as int]@ =~= was.update(index as int, to));
-            assert forall|l: int| 0 <= l < layers && l != layer implies (#[trigger] self.lies[l])
-                == before.lies[l] && self.held[l] == before.held[l] by {}
-            assert forall|l: int| 0 <= l < layers implies (#[trigger] self.lies[l]).len()
-                <= u32::MAX && self.held[l].len() == layout.places.len() by {
-                assert(before.lies[l].len() <= u32::MAX && before.held[l].len()
-                    == layout.places.len());
-            }
-            assert forall|l: int, i: int|
-                0 <= l < layers && 0 <= i < self.lies[l].len() implies known(
-                layout,
-                #[trigger] self.lies[l][i],
-            ) by {
-                assert(known(layout, before.lies[l][i]));
-            }
-            assert forall|l: int| 0 <= l < layers implies #[trigger] self.alone[l] == num(
-                self.lies[l]@,
-                Lies::Disk,
-            ) by {
-                assert(before.alone[l] == num(before.lies[l]@, Lies::Disk));
-                let _ = num(was.update(index as int, to), Lies::Disk);
-            }
-            assert forall|l: int, s: int|
-                0 <= l < layers && 0 <= s < layout.places.len() implies #[trigger] self.held[l][s]
-                == num(self.lies[l]@, Lies::Memory(s as u16)) by {
-                assert(before.held[l][s] == num(before.lies[l]@, Lies::Memory(s as u16)));
-                let _ = num(was.update(index as int, to), Lies::Memory(s as u16));
-            }
-        }
     }
 
     /// How many more experts a read of `layer` brings than it finds places for.
@@ -686,145 +778,230 @@ impl Reads {
         }
         self.alone[layer] as i64 - free
     }
+}
 
-    /// Whether a read of `layer` finds its places once `came` and `went` are where they go, or lacks no more than before.
-    fn stands(&self, layout: &Layout, layer: usize, came: Goes, went: Option<Goes>) -> (yes: bool)
-        requires
-            layout.sound() && self.sound(*layout) && layer < layout.near.len(),
-            both(*layout, self.at(), came, went),
-        ensures
-            yes == as_well(*layout, self.at(), after_both(self.at(), came, went), layer as int),
-    {
-        let mut cost = layout.cost(layer, self.lies[came.layer][came.index], came);
-        proof {
-            short_of(*layout, self.at(), layer as int, came);
-        }
-        if let Some(went) = went {
-            cost += layout.cost(layer, self.lies[went.layer][went.index], went);
-            proof {
-                short_of(*layout, after(self.at(), came), layer as int, went);
-            }
-        }
-        cost <= 0 || self.short(layout, layer) + cost <= 0
+impl Reads {
+    /// Where the experts lie before the plan.
+    pub closed spec fn at(self) -> Seq<Seq<Lies>> {
+        seen(self.lies@)
     }
 
-    /// As [`Reads::stands`] , for each of the layers near `of` .
-    fn near_stand(&self, layout: &Layout, of: usize, came: Goes, went: Option<Goes>) -> (yes: bool)
+    pub closed spec fn changes(self) -> Seq<Change> {
+        self.taken@
+    }
+
+    /// Each layer finds its places whichever of the changes were made, or none of them costs it any.
+    pub closed spec fn sound(self, layout: Layout) -> bool {
+        let layers = layout.near.len();
+        &&& self.lies.len() == layers && self.short.len() == layers && self.spent.len() == layers
+        &&& forall|l: int, i: int|
+            0 <= l < layers && 0 <= i < self.lies[l].len() ==> known(
+                layout,
+                #[trigger] self.lies[l][i],
+            )
+        &&& all_apart(layout, self.at(), self.changes())
+        &&& forall|l: int|
+            0 <= l < layers ==> #[trigger] self.short[l] == short(layout, self.at(), l)
+                && -0x4000_0000_0000_0000 < self.short[l] < 0x4000_0000_0000_0000
+        &&& forall|l: int|
+            0 <= l < layers ==> #[trigger] self.spent[l] == spent(
+                layout,
+                self.at(),
+                self.changes(),
+                l,
+            ) && self.spent[l] >= 0 && (self.spent[l] == 0 || self.short[l] + self.spent[l] <= 0)
+    }
+
+    /// Whether a read of `l` finds its places whichever changes were made, `change` among them, or it costs none.
+    pub closed spec fn fits(self, layout: Layout, change: Change, l: int) -> bool {
+        let cost = cost_of(layout, self.at(), change, l);
+        cost <= 0 || self.short[l] + self.spent[l] + cost <= 0
+    }
+
+    /// Before the first change, of the experts of each layer that lie as `lies` tells.
+    fn of(layout: &Layout, lies: Vec<Vec<Lies>>) -> (reads: Self)
         requires
-            layout.sound() && self.sound(*layout) && of < layout.near.len(),
-            both(*layout, self.at(), came, went),
+            layout.sound() && lies.len() == layout.near.len(),
+            forall|l: int| 0 <= l < lies.len() ==> (#[trigger] lies[l]).len() <= u32::MAX,
+            forall|l: int, i: int|
+                0 <= l < lies.len() && 0 <= i < lies[l].len() ==> known(
+                    *layout,
+                    #[trigger] lies[l][i],
+                ),
+        ensures
+            reads.sound(*layout),
+            reads.at() == seen(lies@),
+            reads.changes() == Seq::<Change>::empty(),
+    {
+        let ghost of = *layout;
+        let counts = Counts::of(lies, Ghost(of), layout.places.len());
+        let mut short: Vec<i64> = Vec::new();
+        let mut spent: Vec<i64> = Vec::new();
+        while short.len() < layout.near.len()
+            invariant
+                short.len() <= layout.near.len() && spent.len() == short.len(),
+                layout.sound() && counts.sound(*layout),
+                forall|l: int|
+                    0 <= l < short.len() ==> #[trigger] short[l] == self::short(
+                        *layout,
+                        counts.at(),
+                        l,
+                    ) && -0x4000_0000_0000_0000 < short[l] < 0x4000_0000_0000_0000,
+                forall|l: int| 0 <= l < spent.len() ==> #[trigger] spent[l] == 0,
+            decreases layout.near.len() - short.len(),
+        {
+            let is = counts.short(layout, short.len());
+            short.push(is);
+            spent.push(0);
+        }
+        Self { lies: counts.lies, short, spent, taken: Ghost(Seq::empty()) }
+    }
+
+    /// As [`Reads::keeps`] , for `layer` alone.
+    fn keeps_for(&self, layout: &Layout, change: Change, layer: usize) -> (yes: bool)
+        requires
+            layout.sound() && self.sound(*layout) && sane(*layout, self.at(), change),
+            layer < layout.near.len(),
+        ensures
+            yes == self.fits(*layout, change, layer as int),
+    {
+        let cost = layout.cost_of(self.lies.as_slice(), layer, change);
+        assert(self.spent[layer as int] == spent(*layout, self.at(), self.changes(), layer as int));
+        cost <= 0 || self.short[layer] + self.spent[layer] + cost <= 0
+    }
+
+    /// Whether every read finds its places, or lacks no more than before the plan, wherever that ends, with `change`
+    /// made too. Only layers near the one that comes, and that of the one that leaves, can be shorter for it.
+    pub fn keeps(&self, layout: &Layout, change: Change) -> (yes: bool)
+        requires
+            layout.sound() && self.sound(*layout) && sane(*layout, self.at(), change),
         ensures
             yes == forall|l: int|
-                0 <= l < layout.near.len() && #[trigger] layout.by(of as int, l) ==> as_well(
-                    *layout,
-                    self.at(),
-                    after_both(self.at(), came, went),
-                    l,
-                ),
+                0 <= l < layout.near.len() ==> #[trigger] self.fits(*layout, change, l),
     {
-        let near = &layout.near[of];
-        let ghost to = after_both(self.at(), came, went);
+        let came = change.came;
+        let near = &layout.near[came.layer];
         let mut i: usize = 0;
         while i < near.len()
             invariant
                 i <= near.len(),
-                layout.sound() && self.sound(*layout) && of < layout.near.len(),
-                both(*layout, self.at(), came, went),
-                near == layout.near[of as int] && to == after_both(self.at(), came, went),
-                forall|j: int|
-                    0 <= j < i ==> as_well(*layout, self.at(), to, #[trigger] near[j] as int),
+                layout.sound() && self.sound(*layout) && sane(*layout, self.at(), change),
+                near == layout.near[came.layer as int] && came == change.came,
+                forall|j: int| 0 <= j < i ==> self.fits(*layout, change, #[trigger] near[j] as int),
             decreases near.len() - i,
         {
-            assert(layout.near[of as int][i as int] < layout.near.len());
-            if !self.stands(layout, near[i], came, went) {
-                assert(layout.by(of as int, near[i as int] as int));
+            assert(layout.near[came.layer as int][i as int] < layout.near.len());
+            if !self.keeps_for(layout, change, near[i]) {
                 return false;
             }
             i += 1;
         }
-        assert forall|l: int|
-            0 <= l < layout.near.len() && #[trigger] layout.by(of as int, l) implies as_well(
-            *layout,
-            self.at(),
-            to,
-            l,
-        ) by {
-            let j = choose|j: int| 0 <= j < near.len() && near[j] == l as usize;
-            assert(as_well(*layout, self.at(), to, near[j] as int));
-        }
-        true
-    }
-
-    /// Whether every read finds its places once `came` and `went` are where they go, or lacks no more than before.
-    pub fn keeps(&self, layout: &Layout, came: Goes, went: Option<Goes>) -> (yes: bool)
-        requires
-            layout.sound() && self.sound(*layout) && both(*layout, self.at(), came, went),
-        ensures
-            yes == no_shorter(*layout, self.at(), after_both(self.at(), came, went)),
-    {
-        let ghost (at, to) = (self.at(), after_both(self.at(), came, went));
-        proof {
-            // A layer near neither is as it was.
-            assert forall|l: int|
-                0 <= l < layout.near.len() && !layout.by(came.layer as int, l) && (went is Some
-                    ==> !layout.by(went->0.layer as int, l)) implies #[trigger] as_well(
-                *layout,
-                at,
-                to,
-                l,
-            ) by {
-                assert(layout.by(l, came.layer as int) == layout.by(came.layer as int, l));
-                assert(layout.by(l, l));
-                short_of(*layout, at, l, came);
-                assert(came.layer != l);
-                costs_nothing(
-                    *layout,
-                    l,
-                    came.layer as int,
-                    at[came.layer as int][came.index as int],
-                    came.to,
-                );
-                if let Some(went) = went {
-                    assert(layout.by(l, went.layer as int) == layout.by(went.layer as int, l));
-                    short_of(*layout, after(at, came), l, went);
-                    assert(went.layer != l);
-                    let from = after(at, came)[went.layer as int][went.index as int];
-                    costs_nothing(*layout, l, went.layer as int, from, went.to);
-                }
-            }
-        }
-        let yes = self.near_stand(layout, came.layer, came, went) && match went {
-            Some(goes) => self.near_stand(layout, goes.layer, came, went),
+        let yes = match change.went {
+            Some(went) => self.keeps_for(layout, change, went.layer),
             None => true,
         };
-        proof {
-            if yes {
-                assert forall|l: int| 0 <= l < layout.near.len() implies #[trigger] short(
-                    *layout,
-                    to,
-                    l,
-                ) <= short(*layout, at, l) || short(*layout, to, l) <= 0 by {
-                    assert(as_well(*layout, at, to, l));
-                }
+        assert forall|l: int| 0 <= l < layout.near.len() && yes implies #[trigger] self.fits(
+            *layout,
+            change,
+            l,
+        ) by {
+            if layout.by(came.layer as int, l) {
+                let j = choose|j: int| 0 <= j < near.len() && near[j] == l as usize;
+                assert(self.fits(*layout, change, near[j] as int));
             } else {
-                let l = choose|l: int| 0 <= l < layout.near.len() && !as_well(*layout, at, to, l);
-                assert(short(*layout, to, l) > short(*layout, at, l));
+                assert(layout.by(l, l));
+                assert(layout.by(l, came.layer as int) == layout.by(came.layer as int, l));
+                let from = self.at()[came.layer as int][came.index as int];
+                costs_nothing(*layout, l, came.layer as int, from, came.to);
+                if let Some(went) = change.went {
+                    if l != went.layer {
+                        leaves_others(*layout, self.at(), went, l);
+                    }
+                }
             }
         }
         yes
     }
-}
 
-/// Whether `l` finds its places in `to` , or lacks no more than in `at` .
-pub open spec fn as_well(layout: Layout, at: Seq<Seq<Lies>>, to: Seq<Seq<Lies>>, l: int) -> bool {
-    short(layout, to, l) <= short(layout, at, l) || short(layout, to, l) <= 0
-}
+    /// Takes in that the plan makes `change` , which fits.
+    fn add(&mut self, layout: &Layout, change: Change)
+        requires
+            layout.sound() && old(self).sound(*layout) && sane(*layout, old(self).at(), change),
+            apart(old(self).changes(), change),
+            forall|l: int|
+                0 <= l < layout.near.len() ==> #[trigger] old(self).fits(*layout, change, l),
+        ensures
+            final(self).sound(*layout),
+            final(self).at() == old(self).at(),
+            final(self).changes() == old(self).changes().push(change),
+    {
+        let ghost was = *self;
+        let mut layer: usize = 0;
+        while layer < self.spent.len()
+            invariant
+                layer <= self.spent.len() && self.spent.len() == layout.near.len(),
+                layout.sound() && was.sound(*layout) && sane(*layout, was.at(), change),
+                self.lies == was.lies && self.short == was.short && self.taken == was.taken,
+                forall|l: int|
+                    0 <= l < layout.near.len() ==> #[trigger] was.fits(*layout, change, l),
+                forall|l: int|
+                    layer <= l < layout.near.len() ==> #[trigger] self.spent[l] == was.spent[l],
+                forall|l: int|
+                    0 <= l < layer ==> #[trigger] self.spent[l] == spent(
+                        *layout,
+                        was.at(),
+                        was.changes().push(change),
+                        l,
+                    ) && self.spent[l] >= 0 && (self.spent[l] == 0 || self.short[l] + self.spent[l]
+                        <= 0),
+            decreases self.spent.len() - layer,
+        {
+            let cost = layout.cost_of(self.lies.as_slice(), layer, change);
+            assert(was.fits(*layout, change, layer as int));
+            assert(was.spent[layer as int] == spent(
+                *layout,
+                was.at(),
+                was.changes(),
+                layer as int,
+            ));
+            assert(was.short[layer as int] == short(*layout, was.at(), layer as int));
+            assert(was.changes().push(change).drop_last() =~= was.changes());
+            if cost > 0 {
+                let spent = self.spent[layer];
+                self.spent[layer] = spent + cost;
+            }
+            layer += 1;
+        }
+        self.taken = Ghost(self.taken@.push(change));
+        proof {
+            assert(was.changes().push(change).drop_last() =~= was.changes());
+        }
+    }
 
-/// Whether the two are experts of those, and not the same.
-pub open spec fn both(layout: Layout, at: Seq<Seq<Lies>>, came: Goes, went: Option<Goes>) -> bool {
-    &&& layout.names(at, came)
-    &&& went is Some ==> layout.names(at, went->0) && (went->0.layer != came.layer || went->0.index
-        != came.index)
+    /// **Wherever the plan ends, no layer is shorter than before it, or than none too few.**
+    pub proof fn kept_by(self, layout: Layout, to: Seq<Seq<Lies>>)
+        requires
+            layout.sound() && self.sound(layout),
+            may_be(self.at(), self.changes(), to),
+        ensures
+            no_shorter(layout, self.at(), to),
+    {
+        let at = self.at();
+        assert forall|l: int, i: int| 0 <= l < at.len() && 0 <= i < at[l].len() implies known(
+            layout,
+            #[trigger] at[l][i],
+        ) by {
+            assert(known(layout, self.lies[l][i]));
+        }
+        let by = choose|by: Seq<Seq<Seq<Lies>>>| #[trigger]
+            leads(at, self.changes(), by) && by.last() == to;
+        within(layout, at, self.changes(), by);
+        assert forall|l: int| 0 <= l < layout.near.len() implies #[trigger] short(layout, to, l)
+            <= short(layout, at, l) || short(layout, to, l) <= 0 by {
+            assert(self.short[l] == short(layout, at, l));
+            assert(self.spent[l] == spent(layout, at, self.changes(), l));
+        }
+    }
 }
 
 /// How many of `lies` are in places of each size, and how many on the disk alone.
@@ -889,11 +1066,15 @@ fn counts(lies: &[Lies], sizes: usize) -> (counts: (Vec<u32>, u32))
 impl Reads {
     /// Of the experts of each layer that lie as `lies` tells, as [`Reads::of`] proves it.
     pub fn new(layout: &Layout, lies: Vec<Vec<Lies>>) -> Self {
-        Self::of(lies, Ghost::assume_new(), layout.places.len())
+        Self::of(layout, lies)
     }
 
-    /// Notes where an expert lies now, as [`Reads::set`] proves it.
-    pub fn note(&mut self, goes: Goes) {
-        self.set(goes, Ghost::assume_new());
+    /// Takes in that the plan makes `change` , which [`Reads::keeps`] allows, as [`Reads::add`] proves it.
+    pub fn take(&mut self, layout: &Layout, change: Change) {
+        debug_assert!(
+            self.keeps(layout, change),
+            "{change:?} takes places that a read needs"
+        );
+        self.add(layout, change);
     }
 }
