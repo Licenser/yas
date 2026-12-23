@@ -157,7 +157,7 @@ context = 1048576
 [qwen4-35b.model.ud-q4-k-xl]
 name = "UD-Q4_K_XL"
 made-by = "Unsloth"
-yas = { min = "0.2.0", tested = "0.2.0" }
+yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "mtp-q8"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
