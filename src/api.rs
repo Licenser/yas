@@ -187,22 +187,36 @@ fn installed_loras(installed: &Installed) -> Vec<(ModelName, LoraEntry)> {
     read.collect()
 }
 
-/// Those of the `installed` LoRAs that are for the model `id`, and those among the `loaded` ones it answers with.
+/// Those of the `installed` LoRAs that are for the model `id`, and those that `given` are the files of, which are
+/// active. Where several are of one file, one alone stands for it, that for the model and of its scale first.
 fn fitting(
     id: &ModelId,
     installed: &[(ModelName, LoraEntry)],
-    loaded: &[lora::Source],
+    given: &[lora::Source],
 ) -> Vec<Lora> {
-    let fitting = installed.iter().filter_map(|(name, entry)| {
-        let on =
-            (loaded.iter()).find(|lora| absolute(&lora.path).is_ok_and(|path| path == entry.lora));
-        let made = entry.models.iter().any(|model| model.to_string() == id.0);
-        (made || on.is_some()).then(|| Lora {
+    let made = |entry: &LoraEntry| entry.models.iter().any(|model| model.to_string() == id.0);
+    let mut scales = vec![None; installed.len()];
+    for lora in given {
+        let Ok(path) = absolute(&lora.path) else {
+            continue;
+        };
+        let of_file = (installed.iter().enumerate())
+            .filter(|(at, (_, entry))| entry.lora == path && scales[*at].is_none());
+        let best = of_file.min_by_key(|(_, (_, entry))| {
+            let same = entry.scale.to_bits() == lora.scale.to_bits();
+            (!made(entry), !same)
+        });
+        if let Some((at, _)) = best {
+            scales[at] = Some(lora.scale);
+        }
+    }
+    let fitting = (installed.iter().zip(scales))
+        .filter(|((_, entry), scale)| made(entry) || scale.is_some())
+        .map(|((name, entry), scale)| Lora {
             id: name.to_string(),
-            loaded: on.is_some(),
-            scale: on.map_or(entry.scale, |lora| lora.scale),
-        })
-    });
+            active: scale.is_some(),
+            scale: scale.unwrap_or(entry.scale),
+        });
     fitting.collect()
 }
 
@@ -210,6 +224,7 @@ fn fitting(
 async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
     let loras = api.models.installed.as_ref().map(installed_loras);
     let loras = loras.unwrap_or_default();
+    let (current, given) = api.load.model();
     let model = |id| Model {
         id,
         created: api.started,
@@ -225,7 +240,7 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
             .map(|level| level.effort)
             .collect(),
         thinking: Some(engine.prompter().menu()),
-        loras: fitting(engine.model(), &loras, &api.load.loras()),
+        loras: fitting(engine.model(), &loras, &given),
         ..model(engine.model().clone())
     });
     let names = api.models.installed.as_ref().map(Installed::names);
@@ -237,8 +252,16 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
     for name in names.into_iter().flatten() {
         let id = ModelId(name.to_string());
         if data.first().is_none_or(|loaded| loaded.id != id) {
+            let given = if current.as_ref() == Some(&name) {
+                given.clone()
+            } else {
+                // A model that cannot be read is listed all the same, and a switch to it tells why.
+                let entry = api.models.installed.as_ref().map(|all| all.find(&name));
+                let entry = entry.and_then(|entry| entry.ok().flatten());
+                entry.map_or_else(Vec::new, |entry| entry.lora)
+            };
             data.push(Model {
-                loras: fitting(&id, &loras, &[]),
+                loras: fitting(&id, &loras, &given),
                 ..model(id)
             });
         }
@@ -251,9 +274,8 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
 #[serde(deny_unknown_fields)]
 struct Wanted {
     model: String,
-    /// The installed LoRAs it answers with; none for those it was installed with.
-    #[serde(default)]
-    loras: Vec<AskedLora>,
+    /// The installed LoRAs it answers with, none for an empty list; without the field those it was installed with.
+    loras: Option<Vec<AskedLora>>,
 }
 
 /// Has another installed model answer in place of the loaded one, or that one with other LoRAs: told as soon as its files are found fit, its load
@@ -269,7 +291,7 @@ async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>,
         Ok(_) => return Err(ApiError::Unknown(name)),
         Err(err) => return Err(ApiError::BadRequest(err.to_string())),
     }
-    for AskedLora { id, scale } in &loras {
+    for AskedLora { id, scale } in loras.iter().flatten() {
         if scale.is_some_and(|scale| !scale.is_finite()) {
             let told = format!("the scale of {id} is too large");
             return Err(ApiError::BadRequest(told));

@@ -12,8 +12,8 @@ pub struct Models {
 /// A client's wish that the installed model `name` answers from now on.
 pub struct Switch {
     pub name: ModelName,
-    /// The installed LoRAs it answers with; none for those it was installed with.
-    pub loras: Vec<AskedLora>,
+    /// The installed LoRAs it answers with; those it was installed with where none are given.
+    pub loras: Option<Vec<AskedLora>>,
     reply: oneshot::Sender<Result<(), Refusal>>,
 }
 
@@ -42,7 +42,7 @@ impl Models {
     pub(super) async fn switch(
         &self,
         name: ModelName,
-        loras: Vec<AskedLora>,
+        loras: Option<Vec<AskedLora>>,
     ) -> Option<Result<(), Refusal>> {
         let (reply, replied) = oneshot::channel();
         let switch = Switch { name, loras, reply };

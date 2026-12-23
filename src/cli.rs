@@ -433,25 +433,17 @@ pub struct Chosen {
 }
 
 impl ModelOptions {
-    /// The installed model `name` with `loras`, or its own where there are none, and with these options but those of
-    /// the files of another model, and those of a drafter where it has none.
+    /// The installed model `name`, with these options but those of the files of another model, and those of a drafter
+    /// where it has none.
     ///
     /// # Errors
     ///
     /// [`ChosenError`] when it is not installed, or cannot be loaded as asked.
-    pub fn switched(
-        &self,
-        name: &ModelName,
-        loras: Vec<lora::Source>,
-        installed: &Installed,
-    ) -> Result<Chosen, ChosenError> {
+    pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
         let entry = (installed.find(name)?).ok_or_else(|| InstalledError::Unknown(name.clone()))?;
         let drafts = entry.own_drafts || entry.drafter.is_some();
         let options = Self {
-            parts: Parts {
-                lora: args(loras),
-                ..Parts::default()
-            },
+            parts: Parts::default(),
             expert_profile: None,
             full_drafter_precision: self.full_drafter_precision && drafts,
             draft_card: self.draft_card.filter(|_| entry.drafter.is_some()),
@@ -556,22 +548,23 @@ pub fn installed() -> Option<Installed> {
 }
 
 impl Chosen {
-    /// This model with `loras` in place of its own, or with those it was installed with where there are none.
+    /// This model with `loras` in place of its own, or without any given with those it was installed with.
     ///
     /// # Errors
     ///
     /// [`ChosenError`] when a LoRA is not installed, or not for this model.
     pub fn with_loras(
         &self,
-        loras: Vec<lora::Source>,
+        loras: Option<Vec<lora::Source>>,
         installed: &Installed,
     ) -> Result<Self, ChosenError> {
-        let entry = match &self.name {
-            Some(name) if loras.is_empty() => installed.find(name)?,
-            _ => None,
+        let loras = match (loras, &self.name) {
+            (Some(loras), _) => loras,
+            (None, Some(name)) => (installed.find(name)?).map_or_else(Vec::new, |entry| entry.lora),
+            (None, None) => Vec::new(),
         };
         let mut chosen = self.clone();
-        chosen.options.parts.lora = args(entry.map_or(loras, |entry| entry.lora));
+        chosen.options.parts.lora = args(loras);
         chosen.options.parts = chosen.options.parts.found(installed, self.name.as_ref())?;
         Ok(chosen)
     }
@@ -620,18 +613,13 @@ impl Serving {
         self.model.as_ref().map(choose).transpose()
     }
 
-    /// The installed model `name` with `loras`, to be loaded after another.
+    /// The installed model `name`, to be loaded after another.
     ///
     /// # Errors
     ///
     /// As [`ModelOptions::switched`].
-    pub fn switched(
-        &self,
-        name: &ModelName,
-        loras: Vec<lora::Source>,
-        installed: &Installed,
-    ) -> Result<Chosen, ChosenError> {
-        self.options.switched(name, loras, installed)
+    pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
+        self.options.switched(name, installed)
     }
 
     /// The directory to serve the GUI's files from, if one is given.

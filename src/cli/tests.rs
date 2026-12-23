@@ -186,7 +186,8 @@ fn a_lora_is_chosen_by_its_name() {
     assert!(error.contains("not for small"), "{error}");
 }
 
-/// Other LoRAs leave the rest of what a model was started with; without any it has those it was installed with.
+/// Other LoRAs leave the rest of what a model was started with; an empty list leaves none, and
+/// without a list it has those it was installed with.
 #[test]
 fn a_model_changes_its_loras_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -211,12 +212,10 @@ fn a_model_changes_its_loras_alone() {
         "/d.gguf",
     ];
     let first = choose(&args, &installed).unwrap();
-    for (loras, want) in [
-        (vec![], "/own.gguf"),
-        (vec![source("/pi.gguf")], "/pi.gguf"),
-    ] {
+    let (own, pi) = (vec![source("/own.gguf")], vec![source("/pi.gguf")]);
+    for (loras, want) in [(None, own), (Some(pi.clone()), pi), (Some(vec![]), vec![])] {
         let next = first.with_loras(loras, &installed).unwrap();
-        assert_eq!(next.loras(), [source(want)]);
+        assert_eq!(next.loras(), want);
         assert_eq!(next.options.asked().drafts, first.options.asked().drafts);
     }
 }
@@ -273,7 +272,7 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
     ];
     let first = serving(Cli::try_parse_from(first).unwrap());
     let next = |name: &str| {
-        let chosen = first.switched(&name.parse().unwrap(), Vec::new(), &installed)?;
+        let chosen = first.switched(&name.parse().unwrap(), &installed)?;
         Ok::<_, ChosenError>(chosen.options.asked())
     };
     let plain = next("plain").unwrap();

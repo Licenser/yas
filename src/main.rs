@@ -17,7 +17,7 @@ use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
 use yas::console::Console;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gui::{self, Files, NoPage};
-use yas::installed::{Installed, InstalledError, LoraEntry, ModelName};
+use yas::installed::{AskedLora, Installed, InstalledError, LoraEntry, ModelName};
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
@@ -309,18 +309,16 @@ impl Host {
         let (host, next, loras) = (Arc::clone(self), name.clone(), switch.loras.clone());
         let opened = aside(move || {
             let installed = cli::installed().ok_or(StartError::NoHome)?;
-            let loras = loras.iter().map(|lora| installed.asked_lora(lora, &next));
-            let loras = loras.collect::<Result<_, _>>()?;
-            let chosen = match same {
-                Some(same) => {
-                    let chosen = same.with_loras(loras, &installed)?;
-                    if chosen.loras() == same.loras() {
-                        return Ok(None);
-                    }
-                    chosen
-                }
-                None => host.serving.switched(&next, loras, &installed)?,
+            let source = |lora: &AskedLora| installed.asked_lora(lora, &next);
+            let loras = loras.map(|loras| loras.iter().map(source).collect::<Result<_, _>>());
+            let before = match &same {
+                Some(same) => same.clone(),
+                None => host.serving.switched(&next, &installed)?,
             };
+            let chosen = before.with_loras(loras.transpose()?, &installed)?;
+            if same.is_some_and(|same| same.loras() == chosen.loras()) {
+                return Ok(None);
+            }
             host.open(chosen, Arc::default()).map(Some)
         });
         let fit = match opened.await {
@@ -334,7 +332,8 @@ impl Host {
                 return running;
             }
         };
-        self.load.begin(Arc::clone(&fit.progress), None);
+        let loras = fit.chosen.loras();
+        (self.load).begin(Some(name.clone()), loras, Arc::clone(&fit.progress), None);
         switch.answer(Ok(()));
         let before = match running {
             Some(model) => Some(end(model, gone).await),
@@ -367,7 +366,12 @@ impl Host {
         gone: &mut Option<Gone>,
     ) -> Result<Running, StartError> {
         let progress = Arc::<LoadProgress>::default();
-        self.load.begin(Arc::clone(&progress), failure);
+        (self.load).begin(
+            chosen.name.clone(),
+            chosen.loras(),
+            Arc::clone(&progress),
+            failure,
+        );
         let host = Arc::clone(self);
         let started = match aside(move || host.open(chosen, progress)).await {
             Ok(fit) => self.fill(fit, gone).await,
@@ -465,7 +469,7 @@ impl Host {
         tracing::info!(
             "loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation"
         );
-        self.load.ready(engine, chosen.loras());
+        self.load.ready(engine);
         let running = Running {
             chosen,
             engine: thread,

@@ -2,6 +2,7 @@
 
 use super::ApiError;
 use crate::engine::Engine;
+use crate::installed::ModelName;
 use crate::lora;
 use crate::progress::{LoadProgress, Phase, Snapshot, Tally};
 use indicatif::HumanBytes;
@@ -19,36 +20,46 @@ struct Current {
     /// How far its load has come; none before the first load.
     progress: Option<Arc<LoadProgress>>,
     engine: Option<Arc<Engine>>,
-    /// The LoRAs the engine's model answers with.
+    /// The LoRAs the model is loaded with.
     loras: Vec<lora::Source>,
+    /// The name it was installed under, if it was.
+    name: Option<ModelName>,
     /// Why the model last asked for is not the one that answers.
     failure: Option<String>,
 }
 
 impl Load {
-    /// Begins the load of a model that `progress` tells of, after the load of another failed where there is a
-    /// `failure`. The engine of the model before takes no more requests, and ends once it has answered those it has.
-    pub fn begin(&self, progress: Arc<LoadProgress>, failure: Option<String>) {
+    /// Begins the load of a model with `loras`, installed as `name` if it is, that `progress` tells of, after the load
+    /// of another failed where there is a `failure`. The engine of the model before takes no more requests, and ends
+    /// once it has answered those it has.
+    pub fn begin(
+        &self,
+        name: Option<ModelName>,
+        loras: Vec<lora::Source>,
+        progress: Arc<LoadProgress>,
+        failure: Option<String>,
+    ) {
         *self.current() = Current {
             progress: Some(progress),
             engine: None,
-            loras: Vec::new(),
+            loras,
+            name,
             failure,
         };
     }
 
-    /// Hands over the engine of the model loaded with `loras`, which answers from then on.
-    pub fn ready(&self, engine: Engine, loras: Vec<lora::Source>) {
+    /// Hands over the loaded model's engine, which answers from then on.
+    pub fn ready(&self, engine: Engine) {
         // Both change under one lock, so a client told that the model is ready is answered.
         let mut current = self.current();
         current.engine = Some(Arc::new(engine));
-        current.loras = loras;
         current.enter(Phase::Ready);
     }
 
     /// Tells that the load failed, and why.
     pub fn failed(&self, failure: String) {
         let mut current = self.current();
+        (current.name, current.loras) = (None, Vec::new());
         current.failure = Some(failure);
         current.enter(Phase::Failed);
     }
@@ -68,9 +79,10 @@ impl Load {
         }
     }
 
-    /// The LoRAs the loaded model answers with.
-    pub(super) fn loras(&self) -> Vec<lora::Source> {
-        self.current().loras.clone()
+    /// The name of the model that answers or is being loaded, if it is an installed one, and its LoRAs.
+    pub(super) fn model(&self) -> (Option<ModelName>, Vec<lora::Source>) {
+        let current = self.current();
+        (current.name.clone(), current.loras.clone())
     }
 
     /// The load as it stands, once there is one.
@@ -78,6 +90,7 @@ impl Load {
         let current = self.current();
         let progress = current.progress.as_ref()?;
         Some(Shown {
+            model: current.name.clone(),
             failure: current.failure.clone(),
             ..progress.snapshot().into()
         })
@@ -99,6 +112,9 @@ impl Current {
 /// A load as a page draws it: the step it is at, and the share placed on each side.
 #[derive(Debug, Serialize)]
 pub(super) struct Shown {
+    /// The model's name, where it is an installed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<ModelName>,
     phase: Phase,
     /// The step in words.
     step: &'static str,
@@ -121,6 +137,7 @@ struct Placed {
 impl From<Snapshot> for Shown {
     fn from(snapshot: Snapshot) -> Self {
         Self {
+            model: None,
             phase: snapshot.phase,
             step: snapshot.phase.words(),
             memory: placed(snapshot.memory),

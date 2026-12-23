@@ -1000,8 +1000,8 @@ pub struct Model {
 #[derive(Debug, Serialize)]
 pub struct Lora {
     pub id: String,
-    /// Whether the model answers with it now.
-    pub loaded: bool,
+    /// Whether the model answers with it, or will once loaded.
+    pub active: bool,
     /// How many times over its changes apply, or would.
     pub scale: f32,
 }
