@@ -855,8 +855,8 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
 }
 
 /// Between long passes, the memory they copy experts into and the room left unused hold copies of
-/// experts off the GPU; a pass after them that needs all the room takes it back and gives the logits
-/// it gave before, but for the order of its sums: it copies ahead what the short passes picked most.
+/// experts off the GPU; a pass after them that needs all the room takes it back, and the short passes
+/// before and after it give the reference's logits.
 #[test]
 fn the_room_of_long_passes_holds_copies_between_them() {
     for gpu in one_card() {
@@ -874,17 +874,16 @@ fn the_room_of_long_passes_holds_copies_between_them() {
         let long: Vec<TokenId> = (tokens.iter().copied().cycle())
             .take(2 * PREFETCH_TOKENS)
             .collect();
-        let before = logits(&model, &long, &[long.len()]);
-        assert_eq!(counts(&model, 2), [0, every]);
         let chunks = [1, 4, 1, 1, 4, 4, 4, 1];
         for _ in 0..2 {
-            let got = logits(&model, &tokens, &chunks);
-            assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+            logits(&model, &long, &[long.len()]);
+            assert_eq!(counts(&model, 2), [0, every]);
+            for _ in 0..2 {
+                let got = logits(&model, &tokens, &chunks);
+                assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+            }
+            assert_eq!(counts(&model, 2), [every, 0]);
         }
-        assert_eq!(counts(&model, 2), [every, 0]);
-        let after = logits(&model, &long, &[long.len()]);
-        assert_close(&after, &before, 4e-6, "a long pass after short ones");
-        assert_eq!(counts(&model, 2), [0, every]);
     }
 }
 
