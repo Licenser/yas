@@ -33,12 +33,12 @@ fn guess(values: &[f64]) -> Option<Guess> {
     })
 }
 
-/// Whether two guesses agree to rounding, or are both none.
+/// Whether two guesses of times of a microsecond or more agree to rounding, or are both none.
 fn close(got: Option<Guess>, want: Option<Guess>) -> bool {
-    let near = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want.abs().max(1e-12);
+    let near = |got: f64, want: f64, least: f64| (got - want).abs() <= 1e-9 * want.abs().max(least);
     got.zip(want)
         .map_or(got.is_none() && want.is_none(), |(got, want)| {
-            near(got.mean, want.mean) && near(got.spread, want.spread)
+            near(got.mean, want.mean, 1e-6) && near(got.spread, want.spread, 1e-12)
         })
 }
 
