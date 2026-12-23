@@ -154,7 +154,7 @@ proptest! {
     #[test]
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
-        (count, n, tokens) in (1_usize..=4, select(vec![7_usize, 32, 300, 3072]), 1_usize..4),
+        (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 32, 300, 3072, 5120]), 1_usize..4),
         seed in any::<u64>(),
     ) {
         let kernels = kernels_of(architecture);

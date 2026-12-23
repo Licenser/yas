@@ -19,6 +19,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Threads of a block of the kernels that walk a token's floats.
 pub(crate) const THREADS: u32 = 256;
 
+/// Floats of a stream that a thread of `read_streams` takes at once.
+const READ_AT_ONCE: usize = 4;
+
+/// Floats of a stream that a thread of `write_streams` takes.
+const WRITTEN_AT_ONCE: usize = 2;
+
 /// `n` as the kernels take sizes.
 pub(crate) fn int(n: usize) -> i32 {
     i32::try_from(n).expect("sizes fit in i32")
@@ -348,13 +354,14 @@ impl<'g> RowKernels<'g> {
         assert!(count <= MOST_STREAMS, "streams the kernel holds");
         assert!(streams.len().is_multiple_of(count * n), "whole tokens");
         assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
+        assert!(n.is_multiple_of(READ_AT_ONCE), "whole threads");
         let tokens = streams.len() / (count * n);
         // SAFETY: read_streams writes every value of the rows and every byte of the int8 rows.
         let (mut floats, mut rounded) = unsafe {
             let bytes = rounded.then(|| gpu.unwritten::<u8>(tokens * int8_row_bytes(n)));
             (gpu.unwritten::<f32>(tokens * n)?, bytes.transpose()?)
         };
-        let config = blocks((tokens, self.parts(tokens, n)));
+        let config = blocks((tokens, self.parts(tokens, n / READ_AT_ONCE)));
         let ([count, n], null) = ([count, n].map(int), 0_u64);
         let mut launch = gpu.launcher(&self.functions.read_streams);
         launch.arg(streams).arg(read.weights).arg(read.norm);
@@ -448,13 +455,15 @@ impl<'g> RowKernels<'g> {
         assert!(update.len().is_multiple_of(width), "whole rows");
         assert_eq!(streams.len(), count * update.len(), "as many streams");
         assert_eq!(weights.len(), count * (count + 1), "a weight for each");
-        let (config, floats) = (spread(update.len()), update.len());
+        assert!(width.is_multiple_of(WRITTEN_AT_ONCE), "whole threads");
+        let floats = update.len();
+        let config = spread(floats / WRITTEN_AT_ONCE);
         let [count, n] = [count, width].map(int);
         let mut launch = self.gpu.launcher(&self.functions.write_streams);
         launch.arg(streams).arg(update).arg(weights);
         launch.arg(&count).arg(&n).arg(&floats);
         self.gpu.timed(c"write_streams", 0, || {
-            // SAFETY: a thread reads its float of the update and of each of the token's streams, and
+            // SAFETY: a thread reads its floats of the update and of each of the token's streams, and
             // writes those of the streams.
             unsafe { launch.launch(config) }?;
             Ok(())

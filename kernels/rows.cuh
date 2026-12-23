@@ -71,9 +71,12 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
 // The most residual streams a token has.
 constexpr int MOST_STREAMS = 8;
 
-// Block (token, part): sums the token's `count` streams of `n` floats, which lie one after another in `streams`, each
-// times its float of `weights`, and norms the sum by the `n` floats of `norm` as norm_rows does, its squares summed in
-// float, into `out`; the int8 rows and the parts are as there.
+// Steps through its token's row whose sums a thread of read_streams keeps from its norm to its write.
+constexpr int KEPT_SUMS = 4;
+
+// Block (token, part), a thread four neighbours of the row: sums the token's `count` streams of `n` floats, a multiple
+// of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
+// of `norm` as norm_rows does, its squares summed in float, into `out`; the int8 rows and the parts are as there.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     read_streams(const float* streams, const float* weights, const float* norm, float* out, int count, int n,
                  float eps, uint8_t* rows) {
@@ -84,46 +87,101 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     for (int c = 0; c < MOST_STREAMS; ++c) {
         by[c] = c < count ? weights[c] : 0.0f;
     }
-    const auto sum = [&](int j) {
-        float sum = 0.0f;
-        for (int c = 0; c < count; ++c) {
-            sum = fmaf(by[c], from[static_cast<size_t>(c) * n + j], sum);
+    const auto sum = [&](int j, float(&sums)[NEIGHBOURS]) {
+        float held[MOST_STREAMS][NEIGHBOURS];
+#pragma unroll
+        for (int c = 0; c < MOST_STREAMS; ++c) {
+            load_neighbours(from + static_cast<size_t>(c) * n, c < count ? n : 0, j, held[c]);
         }
-        return sum;
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            sums[k] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < MOST_STREAMS; ++c) {
+                sums[k] = c < count ? fmaf(by[c], held[c][k], sums[k]) : sums[k];
+            }
+        }
     };
-    const float factor = rsqrtf(norm_squares_of<float>(n, sum) / n + eps);
-    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
-        const float value = sum(j) * factor * norm[j];
-        out[token * n + j] = value;
+    const int first = threadIdx.x * NEIGHBOURS, stretch = blockDim.x * NEIGHBOURS;
+    float kept[KEPT_SUMS][NEIGHBOURS];
+    float squares = 0.0f;
+#pragma unroll
+    for (int step = 0; step < KEPT_SUMS; ++step) {
+        const int j = first + step * stretch;
+        if (j < n) {
+            sum(j, kept[step]);
+#pragma unroll
+            for (int k = 0; k < NEIGHBOURS; ++k) {
+                squares = fmaf(kept[step][k], kept[step][k], squares);
+            }
+        }
+    }
+    for (int j = first + KEPT_SUMS * stretch; j < n; j += stretch) {
+        float sums[NEIGHBOURS];
+        sum(j, sums);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            squares = fmaf(sums[k], sums[k], squares);
+        }
+    }
+    const float factor = rsqrtf(block_sum(squares) / n + eps);
+    const auto write = [&](int j, float(&values)[NEIGHBOURS]) {
+        float scales[NEIGHBOURS];
+        load_neighbours(norm, n, j, scales);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            values[k] = values[k] * factor * scales[k];
+        }
+        if (j < n) {
+            *reinterpret_cast<float4*>(out + token * n + j) = {values[0], values[1], values[2], values[3]};
+        }
         if (rows != nullptr) {
-            round_group(value, rows + token * int8_row_bytes(n), n, j / 32, threadIdx.x % 32);
+            round_groups(values, rows + token * int8_row_bytes(n), n, j, threadIdx.x % 32);
+        }
+    };
+    const int parts = gridDim.y, part = blockIdx.y;
+#pragma unroll
+    for (int step = 0; step < KEPT_SUMS; ++step) {
+        if (step % parts == part && step * stretch < n) {
+            write(first + step * stretch, kept[step]);
+        }
+    }
+    for (int step = KEPT_SUMS; step * stretch < n; ++step) {
+        if (step % parts == part) {
+            float sums[NEIGHBOURS];
+            sum(first + step * stretch, sums);
+            write(first + step * stretch, sums);
         }
     }
 }
 
-// Replaces each of a token's `count` streams of `n` floats, which lie one after another in `streams`, by the sum of
-// them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread a float of the
-// `floats` of `update`.
+// Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
+// the sum of them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread two
+// neighbours of the `floats` of `update`.
 extern "C" __global__ void write_streams(float* streams, const float* update, const float* weights, int count, int n,
                                          size_t floats) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
     if (i >= floats) {
         return;
     }
-    float* at = streams + i / n * count * n + i % n;
-    float held[MOST_STREAMS];
+    float2* at = reinterpret_cast<float2*>(streams + i / n * count * n + i % n);
+    const size_t apart = n / 2;
+    float2 held[MOST_STREAMS];
 #pragma unroll
     for (int c = 0; c < MOST_STREAMS; ++c) {
-        held[c] = c < count ? at[static_cast<size_t>(c) * n] : 0.0f;
+        held[c] = c < count ? at[c * apart] : float2{};
     }
-    const float added = update[i];
+    const float2 added = *reinterpret_cast<const float2*>(update + i);
     for (int to = 0; to < count; ++to) {
         const float* by = weights + to * (count + 1);
-        float sum = by[count] * added;
-        for (int c = 0; c < count; ++c) {
-            sum = fmaf(by[c], held[c], sum);
+        float2 sum = {by[count] * added.x, by[count] * added.y};
+#pragma unroll
+        for (int c = 0; c < MOST_STREAMS; ++c) {
+            if (c < count) {
+                sum = {fmaf(by[c], held[c].x, sum.x), fmaf(by[c], held[c].y, sum.y)};
+            }
         }
-        at[static_cast<size_t>(to) * n] = sum;
+        at[to * apart] = sum;
     }
 }
 
