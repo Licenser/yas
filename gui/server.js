@@ -1,5 +1,5 @@
 // What the page asks of the server: its model and how far its load has come, the catalog, an answer as it is
-// written, a text's HTML, its stats, its experts and GLADOS's scene.
+// written, a text's HTML, its experts and what GLADOS and the stats tell.
 
 // Where the browser keeps the API key between visits.
 export const KEY = "yas-key";
@@ -62,20 +62,17 @@ export class Server {
     return (await this.ask("/api/catalog", { id, action })).json();
   }
 
-  // What the engine has counted and measured of its answers.
-  async stats() {
-    return (await this.ask("/api/stats")).json();
-  }
-
   // Where the engine's experts are and how hot, by `heat` when one is named.
   async experts(heat) {
     const by = heat ? `?heat=${encodeURIComponent(heat)}` : "";
     return (await this.ask(`/api/experts${by}`)).json();
   }
 
-  // GLADOS's scene of its work since the last ask, from a page that asks again in `every` ms.
-  async glados(every) {
-    return (await this.ask(`/api/glados?every_ms=${every}`)).json();
+  // What the GLADOS page shows, as it changes: GLADOS's `scene` of its work, the `stats` of the answers, or why there
+  // is no model to tell of, `away`.
+  async *live(signal) {
+    const response = await this.ask("/api/glados", undefined, signal);
+    for await (const data of events(response.body)) yield JSON.parse(data);
   }
 
   // The HTML of a markdown text.

@@ -1,13 +1,8 @@
-// The stats under GLADOS's drawing: asks the server what it has counted and measured and where its experts are, and
-// draws it while the view is shown.
+// The stats under GLADOS's drawing: draws what the server has counted and measured, and where its experts are.
 import { fill, lineChart, meter, tell } from "./charts.js";
 import { heatmap } from "./experts.js";
 import { KEY, Server } from "./server.js";
 
-// The pause between two looks at the stats, in milliseconds.
-const EVERY = 2000;
-
-const view = document.getElementById("glados");
 const root = document.getElementById("stats");
 const tiles = document.getElementById("tiles");
 const memory = document.getElementById("memory");
@@ -323,48 +318,40 @@ function place() {
   drawExperts(experts);
 }
 
-// The timer of the next look, and whether a look is under way.
-let next = null;
-let looking = false;
+// Whether the experts are being asked for.
+let asking = false;
 
-// Looks at the stats while the view is shown, and again after a pause.
-async function look() {
-  next = null;
-  if (looking || view.hidden || document.visibilityState !== "visible") return;
-  looking = true;
+// Asks for the experts when the engine has told of them anew, or by another heat.
+async function renew() {
+  const by = heat;
+  const told = `${last.experts_version} ${by}`;
+  if (asking || told === asked) return;
+  asking = true;
   try {
-    const stats = await server.stats();
-    root.hidden = false;
-    draw(stats);
-    // The experts are asked for when the engine has told of them anew, or by another heat.
-    const told = `${stats.experts_version} ${heat}`;
-    if (told !== asked) {
-      experts = await server.experts(heat);
-      asked = told;
-    }
+    experts = await server.experts(by);
+    asked = told;
     place();
   } catch {
-    // The view's notice has the reason, as GLADOS's scene is refused for the same.
-    root.hidden = true;
+    // The next stats ask again.
   }
-  looking = false;
-  next = setTimeout(look, EVERY);
+  asking = false;
+  if (by !== heat) renew();
 }
 
-function wake() {
-  if (next === null) look();
-}
-
-// Asks for the experts by `chosen` at once; a look under way is followed by one that does.
+// Asks for the experts by `chosen` from now on.
 function choose(chosen) {
   heat = chosen;
-  if (looking) return;
-  clearTimeout(next);
-  look();
+  renew();
 }
 
-addEventListener("hashchange", wake);
-document.addEventListener("visibilitychange", wake);
+// Shows `stats`, or none of the view's cards where there are none.
+export function show(stats) {
+  root.hidden = !stats;
+  if (!stats) return;
+  draw(stats);
+  renew();
+}
+
 // The width is known once the stats are shown: the charts are drawn for it then, and anew
 // whenever it changes.
 new ResizeObserver(() => {
@@ -373,4 +360,3 @@ new ResizeObserver(() => {
   else for (const blank of [drawDecode, drawPrompt]) blank([], null);
   place();
 }).observe(root);
-wake();

@@ -25,14 +25,16 @@ use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use crate::tools::fixture::CALLS;
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, BodyDataStream, to_bytes};
 use axum::http::{Request, StatusCode};
+use futures_util::StreamExt;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
+use tokio::time::Instant;
 use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
@@ -180,9 +182,8 @@ fn experts(query: &str) -> Request<Body> {
 }
 
 /// A request for GLADOS's work, with `query` after the path.
-fn glados(query: &str) -> Request<Body> {
-    let path = format!("/api/glados{query}");
-    Request::get(path).body(Body::empty()).unwrap()
+fn glados() -> Request<Body> {
+    Request::get("/api/glados").body(Body::empty()).unwrap()
 }
 
 async fn call(app: Router, request: Request<Body>) -> (StatusCode, String) {
@@ -1002,29 +1003,52 @@ async fn experts_without_a_model_are_unavailable() {
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
 
-/// An ask for GLADOS's work turns the engine's watch on; before GLADOS has a machine it shows no scene.
-#[tokio::test]
-async fn an_ask_for_glados_turns_the_watch_on() {
-    let (engine, _jobs) = handle(1000, 1);
-    let watch = Arc::clone(engine.watch());
-    let app = app(loaded(engine));
-    assert!(!watch.watched());
-    let (status, body) = call(app, glados("?every_ms=1000")).await;
-    assert_eq!(
-        (status, json_of(&body)),
-        (StatusCode::OK, json!({"scene": null}))
-    );
-    assert!(watch.watched());
+/// The next thing a page is told, by its name.
+async fn told(live: &mut BodyDataStream) -> (String, Value) {
+    let bytes = live.next().await.expect("the page is told on").unwrap();
+    let told = json_of(sse_data(str::from_utf8(&bytes).unwrap())[0]);
+    let mut told = told.as_object().unwrap().clone().into_iter();
+    told.next().unwrap()
 }
 
-/// An ask that tells no period is a bad request, and one without a model is unavailable.
-#[tokio::test]
-async fn glados_needs_the_period_and_a_model() {
+/// A page is told what is new of the model that answers while it is open, which has the engine record; nothing is told
+/// twice but the stats.
+#[tokio::test(start_paused = true)]
+async fn a_page_is_told_of_glados_and_the_stats_while_it_is_open() {
     let (engine, _jobs) = handle(1000, 1);
-    let (status, _) = call(app(loaded(engine)), glados("")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = call(app(Arc::default()), glados("?every_ms=1000")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let watch = Arc::clone(engine.watch());
+    let response = app(loaded(engine)).oneshot(glados()).await.unwrap();
+    assert!(!watch.watched());
+    let mut live = response.into_body().into_data_stream();
+    assert_eq!(told(&mut live).await, ("scene".into(), Value::Null));
+    assert!(watch.watched());
+    let start = Instant::now();
+    for _ in 0..2 {
+        let (name, stats) = told(&mut live).await;
+        assert_eq!(
+            (name.as_str(), &stats["tokens"]["answer"]),
+            ("stats", &json!(0))
+        );
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+}
+
+/// A page stays open through a load, and is told once why there is no model; the end of the server ends it.
+#[tokio::test(start_paused = true)]
+async fn a_page_is_told_on_through_a_load_until_the_server_ends() {
+    let load = Arc::new(Load::default());
+    let response = app(Arc::clone(&load)).oneshot(glados()).await.unwrap();
+    let mut live = response.into_body().into_data_stream();
+    let away = |why: &str| ("away".to_owned(), json!(why));
+    assert_eq!(told(&mut live).await, away("no model is loaded"));
+    load.begin(None, Vec::new(), Arc::default(), None);
+    assert_eq!(told(&mut live).await, away("the model is loading"));
+    let (engine, _jobs) = handle(1000, 1);
+    load.ready(engine);
+    assert_eq!(told(&mut live).await.0, "scene");
+    assert_eq!(told(&mut live).await.0, "stats");
+    load.end();
+    assert!(live.next().await.is_none());
 }
 
 #[tokio::test]

@@ -44,6 +44,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("glados.js", include_bytes!("../gui/glados.js")),
     ("icon.svg", include_bytes!("../gui/icon.svg")),
     (INDEX, include_bytes!("../gui/index.html")),
+    ("live.js", include_bytes!("../gui/live.js")),
     ("loading.js", include_bytes!("../gui/loading.js")),
     ("models.js", include_bytes!("../gui/models.js")),
     ("server.js", include_bytes!("../gui/server.js")),

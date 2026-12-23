@@ -4,7 +4,6 @@
 #[cfg(test)]
 mod tests;
 
-use serde::Serialize;
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,11 +16,11 @@ use yas_plan::scene::{Names, Scene, scene};
 /// How far back a page is shown what moved and ran, however often it asks: long enough for steady figures.
 const SPAN: Duration = Duration::from_secs(1);
 
-/// What `/api/glados` gives.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// What a page draws of GLADOS's work.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Glados {
     /// GLADOS's machine and its work over the last while, once GLADOS has a machine and told where things stand.
-    scene: Option<Scene>,
+    pub scene: Option<Scene>,
 }
 
 /// The latest ask of a page.

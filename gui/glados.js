@@ -1,23 +1,17 @@
-// GLADOS's view: asks the server for the scene of its work while the view is shown, and draws it.
-// Where each part, link and label goes and what they say comes from the scene; the page only draws.
+// GLADOS's drawing of the machine at work. Where each part, link and label goes and what they say comes from the
+// server's scene; the page only draws.
 import { fill, tell as say } from "./charts.js";
-import { KEY, Refused, Server } from "./server.js";
 
-// The pause between two asks for the scene, in milliseconds, which the server is told, and over which the style sheet
-// has the drawing glide to the next.
-const EVERY = 250;
 // How long a move's dot takes along its link, in milliseconds.
 const RUN = 1000;
 const NS = "http://www.w3.org/2000/svg";
 
-const view = document.getElementById("glados");
 const notice = document.getElementById("glados-notice");
 const drawing = document.getElementById("glados-drawing");
 const summary = document.getElementById("glados-summary");
 const legend = document.getElementById("glados-legend");
 const map = document.getElementById("glados-map");
 const panel = document.getElementById("glados-panel");
-const server = new Server(location.origin, () => localStorage.getItem(KEY));
 
 // The colours of the GUI, taken from its style sheet so that the drawing stands on its own.
 const style = getComputedStyle(document.documentElement);
@@ -273,7 +267,7 @@ function draw(scene) {
 }
 
 // Shows the scene when there is one, else `text` alone in its place.
-function show(scene, text) {
+export function show(scene, text) {
   says = new Map();
   if (scene) draw(scene);
   else map.replaceChildren();
@@ -282,32 +276,3 @@ function show(scene, text) {
   notice.hidden = !text;
   tell();
 }
-
-// The timer of the next look, and whether a look is under way.
-let next = null;
-let looking = false;
-
-// Asks for the scene while the view is shown, and again after a pause; the engine counts for the
-// view only while it is asked.
-async function look() {
-  next = null;
-  if (looking || view.hidden || document.visibilityState !== "visible") return;
-  looking = true;
-  try {
-    const { scene } = await server.glados(EVERY);
-    show(scene, scene ? "" : "GLADOS has no machine to show yet.");
-  } catch (error) {
-    const unkeyed = error instanceof Refused && error.status === 401;
-    show(null, unkeyed ? "This server asks for an API key: give it in the chat." : error.message);
-  }
-  looking = false;
-  next = setTimeout(look, EVERY);
-}
-
-function wake() {
-  if (next === null) look();
-}
-
-addEventListener("hashchange", wake);
-document.addEventListener("visibilitychange", wake);
-wake();

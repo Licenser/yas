@@ -11,7 +11,6 @@ use crate::openai::{
     ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Lora, Model, ModelId,
     ModelList, Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
 };
-use crate::stats::glados::Glados;
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
@@ -19,7 +18,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
-use axum::response::sse::{self, Sse};
+use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,10 +33,11 @@ use std::path::absolute;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod live;
 mod loading;
 mod switching;
 
@@ -400,20 +400,9 @@ async fn experts(
     Ok(Json(api.engine()?.experts(heat)))
 }
 
-/// How often a page that watches GLADOS's work asks.
-#[derive(Deserialize)]
-struct Watching {
-    every_ms: u64,
-}
-
-/// GLADOS's work since the page last asked; the engine records it while pages ask.
-async fn glados(
-    State(api): State<Arc<Api>>,
-    asked: Result<Query<Watching>, QueryRejection>,
-) -> Result<Json<Glados>, ApiError> {
-    let Query(Watching { every_ms }) =
-        asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
-    Ok(Json(api.engine()?.glados(Duration::from_millis(every_ms))))
+/// GLADOS's work and the stats as they change, for as long as the page is open; the engine records for them only then.
+async fn glados(State(api): State<Arc<Api>>) -> impl IntoResponse {
+    Sse::new(live::live(Arc::clone(&api.load))).keep_alive(KeepAlive::default())
 }
 
 /// A markdown text to translate.

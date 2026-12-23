@@ -26,6 +26,8 @@ struct Current {
     name: Option<ModelName>,
     /// Why the model last asked for is not the one that answers.
     failure: Option<String>,
+    /// Whether the server is ending.
+    ending: bool,
 }
 
 impl Load {
@@ -45,7 +47,13 @@ impl Load {
             loras,
             name,
             failure,
+            ending: false,
         };
+    }
+
+    /// Tells that the server is ending, for which no model answers from then on.
+    pub fn end(&self) {
+        self.current().ending = true;
     }
 
     /// Hands over the loaded model's engine, which answers from then on.
@@ -68,9 +76,12 @@ impl Load {
     ///
     /// # Errors
     ///
-    /// [`ApiError`] when no model is loaded, or not yet.
+    /// [`ApiError`] when no model is loaded, or not yet, or the server is ending.
     pub(super) fn engine(&self) -> Result<Arc<Engine>, ApiError> {
         let current = self.current();
+        if current.ending {
+            return Err(ApiError::Ending);
+        }
         let phase = (current.progress.as_ref()).map(|progress| progress.snapshot().phase);
         match (&current.engine, phase) {
             (Some(engine), _) => Ok(Arc::clone(engine)),

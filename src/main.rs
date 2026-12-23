@@ -858,7 +858,8 @@ impl Loading {
     }
 }
 
-/// Completes on Ctrl-C, or once `host` has no model that can answer, and tells `report` which.
+/// Completes on Ctrl-C, or once `host` has no model that can answer, and tells `report` which, and the clients that
+/// the server is ending.
 async fn stopped(
     host: Arc<Host>,
     first: Option<Chosen>,
@@ -870,6 +871,7 @@ async fn stopped(
         () = ctrl_c() => None,
         error = host.run(first, switches, &mut gone) => Some(error),
     };
+    host.load.end();
     let _ = report.send(ended.map_or(Ended::Asked(gone), Ended::Failed));
 }
 
