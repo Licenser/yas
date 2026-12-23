@@ -8,26 +8,10 @@ use super::moe::FEW;
 use crate::attention::listed_bytes;
 use crate::drafting::next_token::KEPT;
 use crate::experts;
-use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
-use crate::pass::length::Lengths;
+use crate::pass::length::{LEAST_CONTEXT, Lengths};
 use crate::sequence::MARKS;
 use half::f16;
-use std::ops::RangeInclusive;
-
-/// The context a GPU keeps room for beside the experts it holds for good.
-const LEAST_CONTEXT: usize = 32_768;
-
-/// The passes that read such a context: each copies experts over, but longer ones leave fewer experts
-/// on the GPU for good, which slows answers.
-const READ_IN: usize = 2;
-
-/// The tokens of a pass that a GPU which runs the model `config` describes may have room for: from
-/// those of the shortest that copies experts ahead.
-pub(super) fn passes(config: &Config) -> RangeInclusive<usize> {
-    let most = LEAST_CONTEXT.min(config.context).div_ceil(READ_IN);
-    PREFETCH_TOKENS.min(most)..=most
-}
 
 /// How long passes are on a GPU that runs the model `config` describes, with its next-token layer
 /// where `next`, in room for one of `pass` tokens.

@@ -27,7 +27,7 @@ use crate::matrix::{Matrix, Table};
 use crate::model_files::ModelFiles;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::family::{Family, Runs};
-use crate::pass::length::Lengths;
+use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::payoff;
@@ -333,7 +333,7 @@ const TABLE: &str = "per_layer_token_embd.weight";
 /// The GPU memory that the longest pass of the model `config` describes and its sequence take, with
 /// drafts.
 pub(crate) fn room(config: &Config) -> Bytes {
-    memory::lengths(config, true, *memory::passes(config).end()).room()
+    memory::lengths(config, true, *passes(config.context).end()).room()
 }
 
 impl<'a> Model<'a> {
@@ -693,7 +693,7 @@ impl<'a> Model<'a> {
         place_routers(files, gpu, routers, Cut::Columns)?;
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafts, pass).room();
-        let pass = places.longest_pass(gpu, memory::passes(&config), room, plan.in_memory())?;
+        let pass = places.longest_pass(gpu, passes(config.context), room, plan.in_memory())?;
         let lengths = memory::lengths(&config, drafts, pass);
         let blocks = Blocks {
             gpu,

@@ -1,10 +1,13 @@
-use super::{PASS, state_bytes, token_bytes};
+use super::{state_bytes, token_bytes};
 use crate::gpu::own_of_each_architecture;
 use crate::nemochonk::fixture::{EXPERTS, FLOATING, LEVELLED, among, on_each};
 use crate::nemochonk::moe::FEW;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
 use std::slice;
+
+/// The tokens of the pass measured.
+const PASS: usize = 1024;
 
 /// Memory of a pass that the count of its tokens leaves out: the lists its launches read.
 const LISTS: usize = 2 << 20;
@@ -17,10 +20,10 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
         for gpu in own_of_each_architecture() {
             let model = among(gguf, slice::from_ref(&gpu), drafts, 3 * EXPERTS, 0);
             let mut sequence = model.sequence();
-            let rows = Position::after(PASS);
+            let rows = Position::after(2 * PASS);
             sequence.make_room(Some(&gpu), rows).unwrap();
             model.forward(&[TokenId(7); 40], &mut sequence).unwrap();
-            let text = vec![TokenId(7); PASS / 2];
+            let text = vec![TokenId(7); PASS];
             let (_, held) = gpu.held_by(|| model.forward(&text, &mut sequence).unwrap());
             let counted = text.len() * token_bytes(model.config(), drafts);
             let on = gpu.architecture();

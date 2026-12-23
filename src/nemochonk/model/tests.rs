@@ -212,26 +212,28 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
     }
 }
 
-/// A prompt longer than a pass takes is read in passes as long as fit, those before the last without
-/// the work whose outputs nothing reads, and gives the logits of passes that do all of it.
+/// A prompt longer than a pass takes is read in even passes, those before the last without the work
+/// whose outputs nothing reads, and gives the logits of passes that do all of it.
 #[test]
-fn a_long_prompt_is_read_in_passes() {
-    on_each(|model| {
+fn a_long_prompt_is_read_in_even_passes() {
+    for gpu in own_of_each_architecture() {
+        let mut model = among(&LEVELLED_LOGIT, slice::from_ref(&gpu), true, EVERY, 0);
+        model.pass = 256;
         let most = model.lengths().longest(0, model.config.context);
-        for after in [40, 3] {
-            let tokens = text(most + after);
+        for more in [40, 3] {
+            let tokens = text(most + more);
             let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
             let mut sequence = model.sequence();
-            model.forward_each(&tokens[..most], &mut sequence).unwrap();
-            let cut = model.forward(&tokens[most..], &mut sequence).unwrap();
-            assert!(bits(&whole) == bits(&cut), "{after} tokens after");
+            let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
+            model.forward_each(first, &mut sequence).unwrap();
+            let cut = model.forward(last, &mut sequence).unwrap();
+            assert!(bits(&whole) == bits(&cut), "{more} tokens more");
             assert_eq!(sequence.next().0 as usize, tokens.len());
         }
-    });
+    }
 }
 
-/// Where the GPU has less room, a prompt is read in as long passes as fit beside its rows, the last
-/// the shortest, and gives the logits it gives where there is room for long ones.
+/// Where the GPU has less room, a prompt is read in as few passes as fit beside its rows, and gives the logits it gives where there is room for long ones.
 #[test]
 fn a_prompt_is_read_in_passes_that_fit_the_room() {
     let (gguf, tokens) = (&*FLOATING, text(TOKENS));

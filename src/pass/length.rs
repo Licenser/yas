@@ -9,7 +9,21 @@ use crate::experts::places::{Beside, Places};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::sequence::{Parts, Sequence};
 use crate::tokens::Position;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+
+/// The context a GPU keeps room for beside the experts it holds for good.
+pub(crate) const LEAST_CONTEXT: usize = 32_768;
+
+/// The passes that read such a context: each copies experts over, but longer ones leave fewer experts
+/// on the GPU for good, which slows answers.
+const READ_IN: usize = 2;
+
+/// The tokens of a pass that a GPU may have room for which runs a model that reads up to `context`:
+/// from those of the shortest that copies experts ahead.
+pub(crate) fn passes(context: usize) -> RangeInclusive<usize> {
+    let most = LEAST_CONTEXT.min(context).div_ceil(READ_IN);
+    PREFETCH_TOKENS.min(most)..=most
+}
 
 /// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
 /// small buffers, a run's scores of the index, and the streamed experts' copies in flight.

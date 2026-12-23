@@ -8,26 +8,21 @@ use super::moe::FEW;
 use crate::drafting::next_token::KEPT;
 use crate::experts;
 use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
-use crate::pass::length::Lengths;
+use crate::pass::length::{LEAST_CONTEXT, Lengths};
 use crate::sequence::MARKS;
 use half::f16;
 
-/// The tokens of a pass that a GPU keeps room for beside a context of [`LEAST_CONTEXT`].
-pub(super) const PASS: usize = 2048;
-
-/// The context a GPU without room for every expert keeps room for.
-const LEAST_CONTEXT: usize = 32_768;
-
 /// How long passes are on a GPU that runs the model `config` describes, with its next-token layer
-/// where `next`.
+/// where `next`, in room for one of `pass` tokens.
 pub(super) fn lengths(
     config: &Config,
     next: bool,
+    pass: usize,
 ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
     let (token, states) = (token_bytes(config, next), state_bytes(config, next));
     let row = config.row_bytes(next).0;
     Lengths::new(
-        PASS,
+        pass,
         LEAST_CONTEXT.min(config.context),
         move |tokens| Bytes(tokens * token + states),
         move |held| Bytes(held * row),
