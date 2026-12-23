@@ -148,6 +148,7 @@ fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
     let listener = runtime.block_on(server::bind(serving.addr()))?;
     let (load, loading) = match serving.chosen()? {
         Some(chosen) => {
+            threads::start()?;
             let load = Arc::new(Load::default());
             let loading = spawn_load(serving, chosen, console, &load)?;
             (Some(load), Some(loading))
@@ -219,8 +220,8 @@ fn start(
 ) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
     tracing::info!("loading {}", chosen.path.display());
-    threads::start()?;
-    let (opened, learned) = Opened::open(&chosen.path, chosen.asked(), load.progress())?;
+    let progress = load.begin();
+    let (opened, learned) = Opened::open(&chosen.path, chosen.asked(), &progress)?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let log = (serving.log())
@@ -257,9 +258,9 @@ fn start(
         .name("engine".into())
         .spawn(move || loading.run(queue, &loaded, alive))
         .map_err(StartError::Spawn)?;
-    let context = wait(&outcome, load.progress(), console)?;
+    let context = wait(&outcome, &progress, console)?;
     engine.limit(context);
-    engine.board().disk_reads(load.progress().reads());
+    engine.board().disk_reads(progress.reads());
     let seconds = started.elapsed().as_secs_f64();
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");

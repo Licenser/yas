@@ -76,7 +76,7 @@ pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
 
 impl Api {
     /// The engine that answers, once the model is loaded.
-    fn engine(&self) -> Result<&Engine, ApiError> {
+    fn engine(&self) -> Result<Arc<Engine>, ApiError> {
         let load = self.load.as_ref().ok_or(ApiError::NoModel)?;
         load.engine().ok_or(ApiError::Loading)
     }

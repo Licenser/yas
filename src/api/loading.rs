@@ -4,33 +4,50 @@ use crate::engine::Engine;
 use crate::progress::{LoadProgress, Phase, Snapshot, Tally};
 use indicatif::HumanBytes;
 use serde::Serialize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// A model being loaded, which the API answers with once its engine is handed over.
+/// The model the API answers with, one after another: each is loaded, then answers until the load of
+/// the next begins.
 #[derive(Default)]
-pub struct Load {
+pub struct Load(Mutex<Current>);
+
+/// The model being loaded, or that answers.
+#[derive(Default)]
+struct Current {
     progress: Arc<LoadProgress>,
-    engine: OnceLock<Engine>,
+    engine: Option<Arc<Engine>>,
 }
 
 impl Load {
-    /// Where the thread that loads the model tells how far it has come.
-    #[must_use]
-    pub fn progress(&self) -> &Arc<LoadProgress> {
-        &self.progress
+    /// Begins the load of a model, and gives where the thread that loads it tells how far it has come.
+    /// The engine of the model before takes no more requests, and ends once it has answered those it has.
+    pub fn begin(&self) -> Arc<LoadProgress> {
+        let mut current = self.current();
+        *current = Current::default();
+        Arc::clone(&current.progress)
     }
 
     /// Hands over the loaded model's engine, which answers from then on.
     pub fn ready(&self, engine: Engine) {
-        // The engine is set before the step reads ready, so a client told so is answered.
-        if self.engine.set(engine).is_ok() {
-            self.progress.enter(Phase::Ready);
-        }
+        // Both change under one lock, so a client told that the model is ready is answered.
+        let mut current = self.current();
+        current.engine = Some(Arc::new(engine));
+        current.progress.enter(Phase::Ready);
+    }
+
+    /// How far the load has come.
+    #[must_use]
+    pub fn progress(&self) -> Arc<LoadProgress> {
+        Arc::clone(&self.current().progress)
     }
 
     /// The engine, once the model is loaded.
-    pub(super) fn engine(&self) -> Option<&Engine> {
-        self.engine.get()
+    pub(super) fn engine(&self) -> Option<Arc<Engine>> {
+        self.current().engine.clone()
+    }
+
+    fn current(&self) -> MutexGuard<'_, Current> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

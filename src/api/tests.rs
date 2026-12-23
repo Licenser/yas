@@ -761,6 +761,30 @@ async fn completion_waits_until_the_model_is_loaded() {
     assert_eq!(json_of(&call(app, loading()).await.1)["phase"], "ready");
 }
 
+/// Once the next model's load begins, the engine before gets no more jobs and requests are told of the load, whose
+/// progress starts anew; then the next engine answers.
+#[tokio::test]
+async fn a_model_gives_way_to_the_next() {
+    let (first, jobs) = handle(1000, 1);
+    let load = loaded(first);
+    load.progress().expect(Bytes(4 << 30), Bytes(0));
+    let app = router(Some(Arc::clone(&load)), None);
+    let _ = load.begin();
+    assert!(jobs.recv().is_none());
+    assert_eq!(
+        call(app.clone(), chat(&json!({}))).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let shown = json_of(&call(app.clone(), loading()).await.1);
+    assert_eq!(
+        (&shown["phase"], &shown["memory"]),
+        (&json!("opening"), &Value::Null)
+    );
+    let (next, _requests) = engine(vec![finish(FinishReason::Stop, 3, 3, 0)]);
+    load.ready(next);
+    assert_eq!(call(app, chat(&json!({}))).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn loading_tells_the_step_and_the_bytes_placed() {
     let load = Arc::new(Load::default());
