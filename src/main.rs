@@ -103,9 +103,26 @@ fn run(cli: &Arc<Cli>, console: &Console) -> Result<(), StartError> {
     let (report, mut reported) = oneshot::channel();
     runtime.block_on(server::serve(listener, routes, stopped(loading, report)))?;
     match reported.try_recv() {
-        Ok(error) => Err(error),
-        Err(_) => Ok(()),
+        Ok(Ended::Failed(error)) => Err(error),
+        Ok(Ended::Asked(Some(gone))) => {
+            // The engine thread writes what it learned and logged last; another Ctrl-C leaves without it.
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = gone => {}
+                    () = ctrl_c() => {}
+                }
+            });
+            Ok(())
+        }
+        _ => Ok(()),
     }
+}
+
+/// Why serving ended.
+enum Ended {
+    Failed(StartError),
+    /// On Ctrl-C, with the receiver that completes once the engine thread is done, where a model is loaded.
+    Asked(Option<oneshot::Receiver<()>>),
 }
 
 /// How a model's load ended: with the receiver that completes once its engine thread has ended,
@@ -312,27 +329,28 @@ impl Loading {
 }
 
 /// Completes on Ctrl-C, or once the model of `loading` failed to load or its engine thread has
-/// ended, which it tells `report`.
-async fn stopped(loading: Option<oneshot::Receiver<Started>>, report: oneshot::Sender<StartError>) {
-    let ended = async {
-        match loading {
-            Some(loading) => ended(loading).await,
-            None => std::future::pending().await,
-        }
+/// ended, and tells `report` which.
+async fn stopped(loading: Option<oneshot::Receiver<Started>>, report: oneshot::Sender<Ended>) {
+    let mut engine = None;
+    let ended = tokio::select! {
+        () = ctrl_c() => None,
+        error = ended(loading, &mut engine) => Some(error),
     };
-    tokio::select! {
-        () = ctrl_c() => {}
-        error = ended => {
-            let _ = report.send(error);
-        }
-    }
+    let _ = report.send(ended.map_or(Ended::Asked(engine), Ended::Failed));
 }
 
-/// Why the model of `loading` cannot answer: its load failed, or its engine thread has ended.
-async fn ended(loading: oneshot::Receiver<Started>) -> StartError {
+/// Why the model of `loading` cannot answer: its load failed, or its engine thread, whose receiver `engine`
+/// holds once it runs, has ended. Never completes without a model.
+async fn ended(
+    loading: Option<oneshot::Receiver<Started>>,
+    engine: &mut Option<oneshot::Receiver<()>>,
+) -> StartError {
+    let Some(loading) = loading else {
+        return std::future::pending().await;
+    };
     match loading.await {
         Ok(Ok(gone)) => {
-            drop(gone.await);
+            let _ = engine.insert(gone).await;
             StartError::EngineStopped
         }
         Ok(Err(error)) => error,
