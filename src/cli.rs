@@ -5,6 +5,7 @@ mod tests;
 
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
+use crate::catalog::{Source, SourceError, Sources};
 use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
@@ -55,20 +56,24 @@ impl Cache {
     }
 }
 
-/// Which catalog to go by.
+/// Which catalogs to go by.
 #[derive(Clone, Debug, Args)]
-pub struct CatalogSource {
-    /// A catalog's file to go by, such as one to try before it is published. By default the newest is fetched from
-    /// yas's repository when the catalog is asked for, and the one that yas came with serves where that fails.
-    #[arg(long, env = "YAS_CATALOG", value_name = "FILE")]
-    catalog: Option<PathBuf>,
+pub struct CatalogOptions {
+    /// Another catalog beside yas's own, by a name and its web address or file, such as local=catalog.toml; in the
+    /// settings, a line of the section [catalogs]. What it has is called <name>.<family>.<model>. One called yas goes
+    /// in place of yas's own.
+    #[arg(long = "catalog", env = "YAS_CATALOG", value_name = "NAME=PLACE")]
+    catalogs: Vec<Source>,
 }
 
-impl CatalogSource {
-    /// The file to go by in place of the newest catalog, if one is given.
-    #[must_use]
-    pub fn file(&self) -> Option<&Path> {
-        self.catalog.as_deref()
+impl CatalogOptions {
+    /// Where the catalogs are.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError`] when two have one name.
+    pub fn sources(&self) -> Result<Sources, SourceError> {
+        Sources::new(self.catalogs.clone())
     }
 }
 
@@ -102,7 +107,7 @@ pub struct Serving {
     cache: Cache,
 
     #[command(flatten)]
-    source: CatalogSource,
+    catalogs: CatalogOptions,
 
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
@@ -155,18 +160,18 @@ pub enum Manage {
     /// Lists the models and LoRAs that were tested with yas, by the names that `yas install` takes.
     Catalog {
         #[command(flatten)]
-        source: CatalogSource,
+        catalogs: CatalogOptions,
         #[command(flatten)]
         settings: Settings,
     },
-    /// Downloads a model or LoRA of the catalog, with all it runs with, and installs it under its name there.
+    /// Downloads a model or LoRA of a catalog, with all it runs with, and installs it under its name there.
     Install {
         /// Its name in `yas catalog`, such as mistral-5-nano.compact
         name: ModelName,
         #[command(flatten)]
         cache: Cache,
         #[command(flatten)]
-        source: CatalogSource,
+        catalogs: CatalogOptions,
         #[command(flatten)]
         settings: Settings,
     },
@@ -709,10 +714,10 @@ impl Serving {
         self.cache.hub()
     }
 
-    /// Which catalog to go by.
+    /// Which catalogs to go by.
     #[must_use]
-    pub fn catalog(&self) -> &CatalogSource {
-        &self.source
+    pub fn catalogs(&self) -> &CatalogOptions {
+        &self.catalogs
     }
 
     /// The directory to serve the GUI's files from, if one is given.

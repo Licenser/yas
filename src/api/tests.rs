@@ -1,5 +1,5 @@
 use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Models, Refusal, Warned, router};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalogs, Sources};
 use crate::chat::ChatTemplate;
 use crate::download::Hub;
 use crate::downloads::Downloads;
@@ -294,9 +294,10 @@ async fn clients_order_from_the_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let installed = Installed(dir.path().join("installed"));
     let hub = Hub::of_user(Some(dir.path().join("hub"))).unwrap();
-    let catalog = Catalog::built_in().unwrap();
-    let id = catalog.offers().next().unwrap().1[0].name.to_string();
-    let downloads = Downloads::new(catalog, None, installed.clone(), hub);
+    let catalogs = Catalogs::built_in().unwrap();
+    let id = catalogs.offers()[0].1[0].name.to_string();
+    let sources = Sources::new(vec!["yas=catalog.toml".parse().unwrap()]).unwrap();
+    let downloads = Downloads::new(catalogs, sources, installed.clone(), hub);
     let models = Models::new(Some(installed)).0;
     let app = router(Arc::default(), models.with(Some(Arc::new(downloads))), None);
     let shown = || Request::get("/api/catalog").body(Body::empty()).unwrap();

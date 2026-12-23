@@ -1,5 +1,5 @@
 // The catalog page: what can be downloaded, by its families, and how far each download is.
-import { html, tell } from "./charts.js";
+import { fill, html, tell } from "./charts.js";
 import { row, rowButton, section } from "./families.js";
 import { KEY, Refused, Server } from "./server.js";
 
@@ -10,17 +10,17 @@ const REST = 600;
 // What the button says for each action the server offers.
 const SAID = { download: "Download", continue: "Continue", stop: "Stop" };
 
-// What of an offer tells how it stands, while the rest is as the catalog has it.
+// What of an offer tells how it stands, while the rest is as its catalog has it.
 const PASSING = new Set(["told", "action", "failure"]);
 
 const view = document.getElementById("catalog");
 const place = document.getElementById("catalog-place");
-const note = document.getElementById("catalog-note");
+const noted = document.getElementById("catalog-notes");
 const failure = document.getElementById("catalog-failure");
 const list = document.getElementById("catalog-families");
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
-// The families that stand open, the rows by what they offer, and the catalog that they were drawn for.
+// The families that stand open, the rows by what they offer, and the families that they were drawn for.
 const open = new Set();
 const rows = new Map();
 let drawn = "";
@@ -42,7 +42,7 @@ function add(offer) {
   its.failure = html("p", "offer__failure");
   const last = html("span", "offer__last");
   last.append(its.told, its.button);
-  const name = offer.lora ? `${offer.version} (LoRA)` : offer.version;
+  const name = `${offer.version}${offer.lora ? " (LoRA)" : ""}${offer.from ? ` · from ${offer.from}` : ""}`;
   const line = row(name, offer["made-by"], offer.bytes, last);
   line.classList.add("offer");
   rows.set(offer.id, its);
@@ -62,11 +62,10 @@ function build(families) {
   }));
 }
 
-// Draws the catalog as `told`.
-function draw({ folder, free, note: said, families }) {
+// Draws the catalogs as told.
+function draw({ folder, free, notes, families }) {
   tell(place, `Downloads go to ${folder}${free ? `, ${free} free` : ""}`);
-  tell(note, said ?? "");
-  note.hidden = !said;
+  fill(noted, ...notes.map((note) => html("p", "", note)));
   const offers = families.flatMap((family) => family.offers);
   const lasting = JSON.stringify(families, (key, value) => (PASSING.has(key) ? undefined : value));
   if (lasting !== drawn) build(families);

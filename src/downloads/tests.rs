@@ -1,5 +1,5 @@
 use super::{AGAIN, Action, Arrived, Downloads, LOOK, Now, RENEW, Row, Unfit, fetch, in_words};
-use crate::catalog::{Catalog, Hex, RepoPath};
+use crate::catalog::{Hex, RepoPath, Sources};
 use crate::download::DownloadError;
 use crate::download::tests::{Fixture, Manner};
 use crate::gpu::Bytes;
@@ -37,9 +37,14 @@ fn downloads() -> (Fixture, Downloads) {
         model("huge", "0.1.0", 1 << 60),
         format!("[m.lora.l]\n{}", files("l", CONTENT.len())),
     ];
-    let catalog: Catalog = text.concat().parse().unwrap();
+    let file = server.dir.path().join("catalog.toml");
+    fs::write(&file, text.concat()).unwrap();
+    let source = format!("yas={}", file.display()).parse().unwrap();
+    let sources = Sources::new(vec![source]).unwrap();
     let installed = Installed(server.dir.path().join("installed"));
-    let downloads = Downloads::new(catalog, None, installed, server.hub.clone());
+    let catalogs = sources.at_hand().unwrap();
+    let downloads = Downloads::new(catalogs, sources, installed, server.hub.clone());
+    downloads.read_catalogs();
     (server, downloads)
 }
 
@@ -62,8 +67,8 @@ fn stand(downloads: &Downloads, id: &str) -> (String, Option<Action>) {
 
 /// Installs `id` as `under`, from where its download is.
 fn install(downloads: &Downloads, id: &str, under: &str) {
-    let catalog = downloads.catalog();
-    let offer = catalog.named(&name(id)).unwrap();
+    let catalogs = downloads.catalogs();
+    let offer = catalogs.named(&name(id)).unwrap();
     let own = offer.own();
     let entry = Entry {
         model: downloads.hub.place(own, &own.files[0].path),
@@ -88,7 +93,7 @@ fn what_is_asked_for_gets_installed() {
             ("waiting".into(), Some(Action::Stop))
         );
     }
-    downloads.next(|_, offer, hub| {
+    downloads.next(|offer, hub| {
         assert_eq!(offer.name, small);
         let place = hub.place(offer.own(), &offer.own().files[0].path);
         assert_eq!(fs::read(place).unwrap(), CONTENT);
@@ -118,8 +123,8 @@ fn a_stopped_download_goes_on_later() {
     downloads.state().now = Some(Now::new(small.clone()));
     assert_eq!(stand(&downloads, "m.small").1, Some(Action::Stop));
     downloads.order(&small, Action::Stop).unwrap();
-    let catalog = downloads.catalog();
-    let ended = downloads.fetch(&catalog, &small);
+    let catalogs = downloads.catalogs();
+    let ended = downloads.fetch(&catalogs, &small);
     assert!(matches!(
         ended,
         Err(Unfit::Download(DownloadError::Stopped))
@@ -140,7 +145,7 @@ fn a_failure_is_told() {
     let (_server, downloads) = downloads();
     let small = name("m.small");
     downloads.order(&small, Action::Download).unwrap();
-    downloads.next(|_, _, _| Err("torn"));
+    downloads.next(|_, _| Err("torn"));
     let failed = row(&downloads, "m.small");
     assert_eq!(failed.failure.as_deref(), Some("torn"));
     assert_eq!(failed.action, Some(Action::Continue));
@@ -180,46 +185,39 @@ fn what_cannot_run_is_not_offered() {
     assert_eq!(stand(&downloads, "m.l").1, Some(Action::Download));
 }
 
-/// The newest catalog takes the place of the one at hand, which stays, with a note, where the newest cannot be used.
+/// A page has the catalogs as they were last read, with a note on each that could not be.
 #[test]
-fn the_newest_catalog_is_used_where_it_can_be() {
-    let (_server, mut downloads) = downloads();
-    let published = toml::to_string(&*downloads.catalog()).unwrap();
-    let published = published
-        .replace("[m.", "[newer.")
-        .replace("[m]", "[newer]");
-    let first = |downloads: &Downloads| {
+fn a_page_shows_the_catalogs_as_they_are() {
+    let (server, downloads) = downloads();
+    let file = server.dir.path().join("catalog.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let shown = || {
         let shown = downloads.shown().unwrap();
-        (
-            shown.families[0].offers[0].id.to_string(),
-            shown.note.is_some(),
-        )
+        let id = shown.families[0].offers[0].id.to_string();
+        (id, shown.notes.len())
     };
-    for (manner, id, note) in [
-        (Manner::absent(), "m.small", true),
-        (Manner::plain(b"[torn"), "m.small", true),
-        (Manner::plain(published.as_bytes()), "newer.small", false),
-        (Manner::plain(b"[torn"), "newer.small", true),
+    assert_eq!(shown(), ("m.small".into(), 0));
+    for (text, id, notes) in [
+        (text.replace("[m", "[newer"), "newer.small", 0),
+        ("[torn".into(), "newer.small", 1),
+        (text, "m.small", 0),
     ] {
-        let server = Fixture::new(manner);
-        downloads.newest = Some(server.url().to_owned());
-        downloads.fetch_newest();
-        assert_eq!(first(&downloads), (id.into(), note));
+        fs::write(&file, text).unwrap();
+        downloads.read_catalogs();
+        assert_eq!(shown(), (id.into(), notes));
     }
 }
 
-/// The newest catalog is asked for once in a while, sooner after a failure, and never where another was chosen.
+/// The catalogs are read once in a while, and sooner where one could not be had.
 #[test]
-fn the_newest_catalog_is_not_asked_for_at_every_look() {
-    let (server, mut downloads) = downloads();
+fn the_catalogs_are_not_read_at_every_look() {
+    let (server, downloads) = downloads();
     let start = Instant::now();
-    assert!(!downloads.due(start));
-    downloads.newest = Some(server.url().to_owned());
     assert!(downloads.due(start));
     assert!(!downloads.due(start + AGAIN));
     assert!(downloads.due(start + RENEW));
-    downloads.fetch_newest();
-    assert!(downloads.held().failure.is_some());
+    fs::remove_file(server.dir.path().join("catalog.toml")).unwrap();
+    downloads.read_catalogs();
     assert!(downloads.due(start + RENEW + AGAIN));
 }
 
@@ -286,8 +284,8 @@ proptest! {
 #[test]
 fn what_was_here_is_checked_and_does_not_count_as_arriving() {
     let (_server, downloads) = downloads();
-    let catalog = downloads.catalog();
-    let offer = catalog.named(&name("m.small")).unwrap();
+    let catalogs = downloads.catalogs();
+    let offer = catalogs.named(&name("m.small")).unwrap();
     let mut told = Vec::new();
     let stopped = fetch(&offer, &downloads.hub, |arrived| {
         told.push((arrived.done, arrived.missing, arrived.checking));

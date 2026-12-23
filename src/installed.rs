@@ -104,6 +104,12 @@ impl fmt::Display for Family {
 }
 
 impl Family {
+    /// Whether `other` names the same family, in whatever case.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+
     /// What sets the file `path` apart in the family: its name without its part's number and the family's words that
     /// it starts with.
     fn version(&self, path: &Path) -> Option<String> {
@@ -493,7 +499,7 @@ impl Installed {
     pub fn family(&self, asked: &Family) -> Result<Option<Family>, InstalledError> {
         let entries = self.entries()?;
         let mut families = entries.iter().map(|(name, entry)| entry.family(name));
-        Ok(families.find(|family| family.0.eq_ignore_ascii_case(&asked.0)))
+        Ok(families.find(|family| family.is(asked)))
     }
 
     /// The names of all installed models, in order.

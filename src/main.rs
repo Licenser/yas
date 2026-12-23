@@ -15,8 +15,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
-use yas::catalog::{self, Catalog, CatalogError, Item, NEWEST, Offer};
-use yas::cli::{self, CatalogSource, Chosen, ChosenError, Command, Manage, Parts, Serving};
+use yas::catalog::{self, CatalogError, Catalogs, Item, Offer, SourceError};
+use yas::cli::{self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving};
 use yas::config::{self, ConfigError};
 use yas::console::Console;
 use yas::download::{DownloadError, Hub};
@@ -94,6 +94,8 @@ enum StartError {
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
+    Sources(#[from] SourceError),
+    #[error(transparent)]
     Unfit(#[from] Unfit),
     #[error(transparent)]
     Download(#[from] DownloadError),
@@ -139,10 +141,10 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
             family,
             ..
         } => {
-            let catalog = Catalog::built_in()?;
-            let known = catalog.find(&model);
+            let catalogs = Catalogs::built_in()?;
+            let known = catalogs.of(&model).next();
             let entry = parts.found(&installed, None)?.entry(model);
-            let path = add(&installed, &catalog, &name, entry, family)?;
+            let path = add(&installed, &name, entry, family, known.as_ref())?;
             if let Some(offer) = known {
                 println!(
                     "the catalog has it as {} {}",
@@ -167,16 +169,16 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
             println!("forgot {name}; its files are where they were");
         }
         Manage::Models => list(&installed)?,
-        Manage::Catalog { source, .. } => list_catalog(&newest(&source)?),
+        Manage::Catalog { catalogs, .. } => list_catalogs(&read(&catalogs)?),
         Manage::Install {
             name,
             cache,
-            source,
+            catalogs,
             ..
         } => {
             let hub = cache.hub().ok_or(StartError::NoHome)?;
-            let catalog = newest(&source)?;
-            let offer = downloads::offer(&catalog, &name)?;
+            let catalogs = read(&catalogs)?;
+            let offer = downloads::offer(&catalogs, &name)?;
             downloads::check(&offer, &installed, &hub)?;
             let missing = downloads::missing(&offer, &hub);
             if missing > Bytes(0) {
@@ -191,37 +193,33 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
                 ControlFlow::Continue(())
             })?;
             drop(bar);
-            let path = install(&installed, &catalog, &offer, &hub)?;
+            let path = install(&installed, &offer, &hub)?;
             println!("installed {name} in {}", path.display());
         }
     }
     Ok(())
 }
 
-/// The catalog of `source`, or the newest where it names none.
-fn newest(source: &CatalogSource) -> Result<Catalog, CatalogError> {
-    if let Some(file) = source.file() {
-        return Catalog::open(file);
+/// The catalogs of `options` as they now are, as far as they can be had.
+fn read(options: &CatalogOptions) -> Result<Catalogs, StartError> {
+    let sources = options.sources()?;
+    let (catalogs, lacks) = sources.read(&sources.at_hand()?);
+    for lack in lacks {
+        tracing::warn!("{lack}");
     }
-    let (catalog, failure) = Catalog::newest(NEWEST)?;
-    if let Some(failure) = failure {
-        let yas = catalog::version();
-        tracing::warn!("{failure}; going by the catalog that yas {yas} came with");
-    }
-    Ok(catalog)
+    Ok(catalogs)
 }
 
-/// Installs the model of `entry` as `name` and in `family`, or in that which `catalog` has it in, once its files are
-/// found to go together and the family's LoRAs to fit it.
+/// Installs the model of `entry`, `known` to a catalog as that if it is, as `name` and in `family` or that of the
+/// catalog, once its files are found to go together and the family's LoRAs to fit it.
 fn add(
     installed: &Installed,
-    catalog: &Catalog,
     name: &ModelName,
     mut entry: Entry,
     family: Option<Family>,
+    known: Option<&Offer>,
 ) -> Result<PathBuf, StartError> {
-    let known = catalog.find(&entry.model);
-    let family = family.or_else(|| Some(known.as_ref()?.family.name.clone()));
+    let family = family.or_else(|| Some(known?.family.name.clone()));
     entry.family = match family {
         Some(family) => Some(installed.family(&family)?.unwrap_or(family)),
         None => None,
@@ -314,13 +312,8 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Installs what `offer` of `catalog` is, all of which `hub` has.
-fn install(
-    installed: &Installed,
-    catalog: &Catalog,
-    offer: &Offer,
-    hub: &Hub,
-) -> Result<PathBuf, StartError> {
+/// Installs what `offer` is of, all of which `hub` has.
+fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, StartError> {
     let place = |files: &catalog::Files| hub.place(files, &files.files[0].path);
     let (name, family) = (&offer.name, offer.family);
     match offer.item {
@@ -335,7 +328,7 @@ fn install(
                 tables: tables.collect(),
                 ..Entry::default()
             };
-            add(installed, catalog, name, entry, Some(family.name.clone()))
+            add(installed, name, entry, None, Some(offer))
         }
         Item::Lora(lora) => {
             let entry = LoraEntry {
@@ -348,12 +341,13 @@ fn install(
     }
 }
 
-/// Prints the models of the `catalog` by their families, the smallest first, then the LoRAs, each with its name, who
+/// Prints the models of the `catalogs` by their families, the smallest first, then the LoRAs, each with its name, who
 /// made it and the size of all it runs with.
-fn list_catalog(catalog: &Catalog) {
+fn list_catalogs(catalogs: &Catalogs) {
     let yas = catalog::version();
-    let families: Vec<_> = catalog
+    let families: Vec<_> = catalogs
         .offers()
+        .into_iter()
         .map(|(family, offers)| {
             let rows = offers.iter().map(|offer| {
                 let (own, size) = (offer.own(), catalog::size(offer.parts()));
@@ -436,19 +430,16 @@ fn downloads(serving: &Serving) -> Result<Option<Arc<Downloads>>, StartError> {
     let Some((installed, hub)) = cli::installed().zip(serving.hub()) else {
         return Ok(None);
     };
-    let (catalog, newest) = match serving.catalog().file() {
-        Some(file) => (Catalog::open(file)?, None),
-        None => (Catalog::built_in()?, Some(NEWEST.to_owned())),
-    };
-    let downloads = Arc::new(Downloads::new(catalog, newest, installed.clone(), hub));
+    let sources = serving.catalogs().sources()?;
+    let downloads = Downloads::new(sources.at_hand()?, sources, installed.clone(), hub);
+    let downloads = Arc::new(downloads);
     let asked = Arc::clone(&downloads);
     thread::Builder::new()
         .name("download".into())
         .spawn(move || {
             threads::give_way();
             loop {
-                asked
-                    .next(|catalog, offer, hub| install(&installed, catalog, offer, hub).map(drop));
+                asked.next(|offer, hub| install(&installed, offer, hub).map(drop));
             }
         })
         .map_err(StartError::Spawn)?;

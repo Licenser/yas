@@ -1,10 +1,12 @@
-use super::{Catalog, CatalogError, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size};
-use crate::download::tests::{Fixture, Manner};
+use super::{
+    Catalog, CatalogError, Catalogs, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size,
+};
 use crate::installed::About;
 use proptest::prelude::*;
 use semver::Version;
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use toml::Table;
 
 /// A family with one of everything, each of one file, `more` added to its model.
@@ -69,28 +71,33 @@ fn a_model_comes_with_what_it_names() {
         ("tables = \"t\"", 1010),
         ("drafter = \"d\"\ntables = \"t\"", 1110),
     ] {
-        let catalog: Catalog = one_of_each(more).parse().unwrap();
-        let offer = catalog.named(&"m.small".parse().unwrap()).unwrap();
+        let catalogs = catalogs(&[(None, &one_of_each(more))]);
+        let offer = catalogs.named(&"m.small".parse().unwrap()).unwrap();
         assert_eq!(size(offer.parts()).0, bytes, "{more}");
     }
 }
 
-/// A file is known by the name and the size of a model's first file, wherever it lies, and what the catalog tells of
-/// it goes before what the file does, but for what only the file knows.
+/// A file is known by the name and the size of a model's first file, wherever it lies, in every catalog that has it, and
+/// what the catalog tells of it goes before what the file does, but for what only the file knows.
 #[test]
 fn a_model_is_known_by_its_first_file() {
-    let catalog: Catalog = one_of_each("").parse().unwrap();
+    let text = one_of_each("");
+    let catalogs = catalogs(&[(None, &text), (Some("local"), &text)]);
+    let find = |file: &Path| catalogs.of(file).next();
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str, bytes: u64| {
         let path = dir.path().join(name);
         fs::File::create(&path).unwrap().set_len(bytes).unwrap();
         path
     };
-    assert!(catalog.find(&file("1000.gguf", 999)).is_none());
-    assert!(catalog.find(&file("other.gguf", 1000)).is_none());
-    assert!(catalog.find(&file("100.gguf", 100)).is_none(), "a drafter");
-    assert!(catalog.find(&dir.path().join("absent.gguf")).is_none());
-    let offer = catalog.find(&file("1000.gguf", 1000)).unwrap();
+    assert!(find(&file("1000.gguf", 999)).is_none());
+    assert!(find(&file("other.gguf", 1000)).is_none());
+    assert!(find(&file("100.gguf", 100)).is_none(), "a drafter");
+    assert!(find(&dir.path().join("absent.gguf")).is_none());
+    let known = file("1000.gguf", 1000);
+    let names = catalogs.of(&known).map(|offer| offer.name.to_string());
+    assert!(names.eq(["m.small", "local.m.small"]));
+    let offer = find(&known).unwrap();
     let mut about = About {
         version: Some("1000".into()),
         bytes: Some(7),
@@ -112,9 +119,9 @@ fn a_model_is_known_by_its_first_file() {
 /// A name leads to the model or the LoRA that the catalog has by it, and any other to nothing.
 #[test]
 fn what_is_installed_goes_by_its_family_and_key() {
-    let catalog: Catalog = one_of_each("").parse().unwrap();
+    let catalogs = catalogs(&[(None, &one_of_each(""))]);
     let named = |text: &str| {
-        catalog
+        catalogs
             .named(&text.parse().unwrap())
             .map(|offer| offer.item)
     };
@@ -133,18 +140,44 @@ fn what_is_installed_goes_by_its_family_and_key() {
     }
 }
 
-/// Without the newest catalog yas goes by its own, and tells why.
+/// Catalogs by their names, each `named` or yas's own.
+fn catalogs(all: &[(Option<&str>, &str)]) -> Catalogs {
+    let all = all.iter().map(|(name, text)| {
+        let name = name.map(|name| Key::try_from(name.to_owned()).unwrap());
+        (name, text.parse().unwrap())
+    });
+    Catalogs(all.collect())
+}
+
+/// A family has its versions of all catalogs together, by size and the LoRAs last, each of which is installed by a name
+/// of its own that leads back to it.
 #[test]
-fn the_built_in_catalog_serves_where_the_newest_is_not_to_be_had() {
-    let content = one_of_each("");
-    let published = Fixture::new(Manner::plain(content.as_bytes()));
-    let (catalog, failure) = Catalog::newest(published.url()).unwrap();
-    assert_eq!(catalog, content.parse().unwrap());
-    assert!(failure.is_none());
-    let torn = Fixture::new(Manner::plain(b"[torn"));
-    let (catalog, failure) = Catalog::newest(torn.url()).unwrap();
-    assert_eq!(catalog, Catalog::built_in().unwrap());
-    assert!(failure.is_some());
+fn catalogs_are_joined_by_family() {
+    let own = one_of_each("");
+    let others = own.replace("1000", "500").replace("Large M", "large m");
+    let more = own.replace("[m", "[n").replace("Large M", "N");
+    let joined = catalogs(&[(None, &own), (Some("local"), &others), (Some("web"), &more)]);
+    let offers = joined.offers();
+    let names = offers.iter().map(|(family, offers)| {
+        let names = offers.iter().map(|offer| offer.name.to_string());
+        (family.name.to_string(), names.collect::<Vec<_>>())
+    });
+    let expected = [
+        (
+            "Large M",
+            vec!["local.m.small", "m.small", "m.l", "local.m.l"],
+        ),
+        ("N", vec!["web.n.small", "web.n.l"]),
+    ];
+    let expected = expected.map(|(family, names)| {
+        let names: Vec<_> = names.into_iter().map(String::from).collect();
+        (family.to_owned(), names)
+    });
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+    for offer in offers.iter().flat_map(|(_, offers)| offers) {
+        let found = joined.named(&offer.name).unwrap();
+        assert_eq!((found.catalog, found.own()), (offer.catalog, offer.own()));
+    }
 }
 
 #[test]

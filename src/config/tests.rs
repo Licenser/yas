@@ -37,7 +37,7 @@ const OPTIONS: [(&str, &str, &str, &str); 17] = [
     ("run", "full-drafter-precision", "true", "true"),
     ("run", "gui", "\"/gui\"", "/gui"),
     ("run", "log", "\"/log\"", "/log"),
-    ("run", "catalog", "\"/c.toml\"", "/c.toml"),
+    ("run", "catalog", "{ local = \"/c.toml\" }", "local=/c.toml"),
     ("run", "hub-cache", "\"/hub\"", "/hub"),
     ("install", "hub-cache", "\"/hub\"", "/hub"),
 ];
@@ -57,7 +57,8 @@ fn every_general_option_can_be_a_setting() {
     assert_eq!(general, tried);
 
     for (command, key, value, text) in OPTIONS {
-        let (_dir, path) = settings(&format!("{key} = {value}"));
+        let setting = if key == "catalog" { "catalogs" } else { key };
+        let (_dir, path) = settings(&format!("{setting} = {value}"));
         let plain = ["yas", command, "m"];
         let option = format!("--{key}={text}");
         let given = asked(&["yas", command, "m", &option], None).unwrap();
@@ -100,6 +101,21 @@ fn wrong_settings_are_refused() {
             "`cache-precision`: invalid value 'q9'",
         ),
         ("slots = 0", "`slots`: invalid value '0'"),
+        ("catalog = \"c.toml\"", "no setting `catalog`"),
+        ("catalogs = \"c.toml\"", "`catalogs`: takes no string"),
+        (
+            "[catalogs]\nMine = \"c.toml\"",
+            "`catalogs`: `Mine` is not a key",
+        ),
+        ("[catalogs]\n\"a=b\" = \"c.toml\"", "`a=b` is not a key"),
+        (
+            "[catalogs]\nlocal = 1",
+            "`catalogs`: `local` takes no integer",
+        ),
+        (
+            "[catalogs]\nlocal = \"ftp://x/c.toml\"",
+            "`ftp://x/c.toml` is no web address",
+        ),
         ("port 1", "cannot be read"),
     ] {
         let (_dir, path) = settings(text);
@@ -131,10 +147,18 @@ fn another_file_can_be_named() {
 /// Paths are the same wherever yas is started: from the folder of the settings, or from the user's home.
 #[test]
 fn paths_go_from_the_settings() {
-    let (dir, path) = settings("log = \"yas.jsonl\"\ngui = \"~/gui\"");
+    let (dir, path) = settings(
+        "log = \"yas.jsonl\"\ngui = \"~/gui\"\n\
+         [catalogs]\nhome = \"~/c.toml\"\nweb = \"https://x/c.toml\"",
+    );
     let log = format!("--log={}", dir.path().join("yas.jsonl").display());
     let gui = format!("--gui={}", env::home_dir().unwrap().join("gui").display());
-    let given = asked(&["yas", "run", &log, &gui], None).unwrap();
+    let home = format!(
+        "--catalog=home={}",
+        env::home_dir().unwrap().join("c.toml").display()
+    );
+    let web = "--catalog=web=https://x/c.toml";
+    let given = asked(&["yas", "run", &log, &gui, &home, web], None).unwrap();
     assert_eq!(asked(&["yas", "run"], Some(&path)).unwrap(), given);
 }
 

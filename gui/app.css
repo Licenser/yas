@@ -1000,6 +1000,16 @@ select {
   overflow-wrap: anywhere;
 }
 
+.models__notes p {
+  margin: 0 0 20px;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.models__notes p::first-letter {
+  text-transform: uppercase;
+}
+
 .family {
   border-top: 1px solid var(--line);
 }

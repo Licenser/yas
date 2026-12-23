@@ -6,6 +6,7 @@ mod tests;
 
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
+use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts};
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
 use std::any::TypeId;
@@ -18,6 +19,8 @@ use toml::{Table, Value};
 
 /// What the option that names the file is called.
 const CONFIG: &str = "config";
+/// What the section of the catalogs is called, each of which the command line takes by an option.
+const CATALOGS: &str = "catalogs";
 
 /// Why the command line and the settings are no command to follow.
 #[derive(Debug, thiserror::Error)]
@@ -84,7 +87,7 @@ impl Config {
                 return Err(ConfigError::Unknown { path, key });
             };
             let texts = self.texts(&option, value);
-            let texts = texts.and_then(|texts| checked(&option, &key, texts));
+            let texts = texts.and_then(|texts| checked(&option, texts));
             let texts = texts.map_err(|fault| ConfigError::Wrong {
                 path,
                 key: key.clone(),
@@ -113,11 +116,30 @@ impl Config {
                 texts.collect()
             }
             Value::Array(_) => Err("takes one value, not a list".into()),
+            Value::Table(places) if is_catalog(option) => {
+                let texts = places.iter().map(|(name, place)| self.catalog(name, place));
+                texts.collect()
+            }
             value => Ok(vec![self.text(option, value)?]),
         }
     }
 
-    /// The single `value` as `option` takes it, paths from the folder of the settings or the user's home.
+    /// The catalog `name`, which is at `place`, as its option takes it.
+    fn catalog(&self, name: &str, place: &Value) -> Result<OsString, String> {
+        let name = Key::try_from(name.to_owned()).map_err(|err| err.to_string())?;
+        let Value::String(place) = place else {
+            return Err(format!("`{name}` takes no {}", place.type_str()));
+        };
+        let mut text = OsString::from(format!("{name}="));
+        if Place::is_address(place) {
+            text.push(place);
+        } else {
+            text.push(self.path(place));
+        }
+        Ok(text)
+    }
+
+    /// The single `value` as `option` takes it.
     fn text(&self, option: &Arg, value: &Value) -> Result<OsString, String> {
         let text = match (value, is_text(option)) {
             (Value::String(text), true) => text.clone(),
@@ -126,15 +148,32 @@ impl Config {
             (Value::Boolean(on), false) => on.to_string(),
             (other, _) => return Err(format!("takes no {}", other.type_str())),
         };
-        if option.get_value_parser().type_id() != TypeId::of::<PathBuf>() {
-            return Ok(text.into());
+        if option.get_value_parser().type_id() == TypeId::of::<PathBuf>() {
+            return Ok(self.path(&text).into());
         }
-        if let (Some(rest), Some(home)) = (text.strip_prefix("~/"), env::home_dir()) {
-            return Ok(home.join(rest).into());
-        }
-        let folder = self.path.parent().unwrap_or(Path::new(""));
-        Ok(folder.join(text).into())
+        Ok(text.into())
     }
+
+    /// The path `text`, from the folder of the settings or the user's home.
+    fn path(&self, text: &str) -> PathBuf {
+        if let (Some(rest), Some(home)) = (text.strip_prefix("~/"), env::home_dir()) {
+            return home.join(rest);
+        }
+        self.path.parent().unwrap_or(Path::new("")).join(text)
+    }
+}
+
+/// Whether `option` takes a catalog.
+fn is_catalog(option: &Arg) -> bool {
+    option.get_value_parser().type_id() == TypeId::of::<Source>()
+}
+
+/// What `option` is called in the settings.
+fn key_of(option: &Arg) -> Option<&str> {
+    if is_catalog(option) {
+        return Some(CATALOGS);
+    }
+    option.get_long()
 }
 
 /// Whether `option` takes a text, rather than numbers or a yes or no.
@@ -146,13 +185,14 @@ fn is_text(option: &Arg) -> bool {
         || taken == TypeId::of::<Precision>()
 }
 
-/// `texts` once `option`, called `key`, is found to take them.
-fn checked(option: &Arg, key: &str, texts: Vec<OsString>) -> Result<Vec<OsString>, String> {
+/// `texts` once `option` is found to take them.
+fn checked(option: &Arg, texts: Vec<OsString>) -> Result<Vec<OsString>, String> {
     let alone = Command::new(CONFIG)
         .no_binary_name(true)
         .arg(option.clone());
+    let long = option.get_long().unwrap_or_default();
     let given = texts.iter().map(|text| {
-        let mut given = OsString::from(format!("--{key}="));
+        let mut given = OsString::from(format!("--{long}="));
         given.push(text);
         given
     });
@@ -172,7 +212,7 @@ fn option(command: &Command, key: &str) -> Option<Arg> {
         .get_subcommands()
         .filter(|command| takes_settings(command));
     let mut options = taking.flat_map(Command::get_arguments);
-    let option = options.find(|arg| arg.get_long() == Some(key) && key != CONFIG);
+    let option = options.find(|arg| key_of(arg) == Some(key) && key != CONFIG);
     option.cloned()
 }
 

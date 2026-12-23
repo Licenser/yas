@@ -1,11 +1,10 @@
-//! The catalog of the models and LoRAs tested with yas: what to choose them by, and which files of Hugging Face they
-//! are.
+//! The catalogs of models and LoRAs tested with yas: what to choose them by, and which files of Hugging Face they are.
 
-mod newest;
+mod sources;
 #[cfg(test)]
 mod tests;
 
-pub use newest::{NEWEST, NewestError};
+pub use sources::{Lack, Place, Source, SourceError, Sources};
 
 use crate::gpu::Bytes;
 use crate::installed::{self, About, ModelName};
@@ -13,6 +12,7 @@ use crate::tokens::TokenCount;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::{fmt, fs, io};
@@ -279,6 +279,8 @@ pub enum Item<'a> {
 #[derive(Clone, Debug)]
 pub struct Offer<'a> {
     pub name: ModelName,
+    /// The catalog that has it, unless that is yas's own.
+    pub catalog: Option<&'a Key>,
     pub family: &'a Family,
     pub item: Item<'a>,
 }
@@ -355,12 +357,14 @@ pub enum Fault {
 /// Why a catalog cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
-    #[error("the catalog cannot be read: {0}")]
+    #[error("it cannot be read: {0}")]
     Unread(#[from] toml::de::Error),
-    #[error("the catalog is wrong about {family}: {fault}")]
+    #[error("it is wrong about {family}: {fault}")]
     Wrong { family: Key, fault: Fault },
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
+    #[error("it cannot be fetched: {0}")]
+    Request(#[from] ureq::Error),
 }
 
 /// The families of models tested with yas. Fields that this yas does not know are passed over, so that it can read
@@ -394,43 +398,30 @@ impl Catalog {
         text.parse()
     }
 
-    /// What there is to install, by its families: the models, the smallest first, then the LoRAs. Each is called
-    /// <family>.<model or LoRA>.
-    pub fn offers(&self) -> impl Iterator<Item = (&Family, Vec<Offer<'_>>)> {
-        self.families.iter().map(|(key, family)| {
+    /// What there is to install of each family, called <family>.<model or LoRA>, after the `name` of the catalog if it
+    /// has one.
+    fn offers<'a>(
+        &'a self,
+        name: Option<&'a Key>,
+    ) -> impl Iterator<Item = (&'a Family, Vec<Offer<'a>>)> {
+        self.families.iter().map(move |(key, family)| {
             let offer = |own: &Key, item| {
-                let name = format!("{key}.{own}").parse();
-                let name = name.unwrap_or_else(|_| unreachable!("keys make a name"));
-                Offer { name, family, item }
+                let whole = match name {
+                    Some(name) => format!("{name}.{key}.{own}"),
+                    None => format!("{key}.{own}"),
+                };
+                Offer {
+                    name: (whole.parse()).unwrap_or_else(|_| unreachable!("keys make a name")),
+                    catalog: name,
+                    family,
+                    item,
+                }
             };
             let models = family.models.iter();
             let models = models.map(|(own, model)| offer(own, Item::Model(model)));
-            let mut offers: Vec<_> = models.collect();
-            offers.sort_by_key(|offer| size(offer.parts()));
             let loras = family.loras.iter();
-            offers.extend(loras.map(|(own, lora)| offer(own, Item::Lora(lora))));
-            (family, offers)
-        })
-    }
-
-    /// What there is to install as `name`.
-    #[must_use]
-    pub fn named(&self, name: &ModelName) -> Option<Offer<'_>> {
-        let mut offers = self.offers().flat_map(|(_, offers)| offers);
-        offers.find(|offer| offer.name == *name)
-    }
-
-    /// The model that yas opens `file` for, going by the file's name and size. Another release of the model can have
-    /// both, so the content may differ.
-    #[must_use]
-    pub fn find(&self, file: &Path) -> Option<Offer<'_>> {
-        let name = file.file_name()?.to_str()?;
-        let bytes = fs::metadata(file).ok()?.len();
-        let mut offers = self.offers().flat_map(|(_, offers)| offers);
-        offers.find(|offer| {
-            let first = offer.own().files.first();
-            let is = |first: &File| first.path.name() == name && first.bytes.0 as u64 == bytes;
-            !offer.is_lora() && first.is_some_and(is)
+            let loras = loras.map(|(own, lora)| offer(own, Item::Lora(lora)));
+            (family, models.chain(loras).collect())
         })
     }
 }
@@ -447,5 +438,67 @@ impl FromStr for Catalog {
             })?;
         }
         Ok(catalog)
+    }
+}
+
+/// The catalogs at hand, by their names; yas's own has none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Catalogs(BTreeMap<Option<Key>, Catalog>);
+
+impl Catalogs {
+    /// The catalog that yas is built with.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError`] when it is wrong, which a test rules out.
+    pub fn built_in() -> Result<Self, CatalogError> {
+        Ok(Self([(None, Catalog::built_in()?)].into()))
+    }
+
+    /// What there is to install, by its families, each as the first catalog that has it tells of it: the models of all
+    /// catalogs, the smallest first, then the LoRAs.
+    #[must_use]
+    pub fn offers(&self) -> Vec<(&Family, Vec<Offer<'_>>)> {
+        let mut families: Vec<(&Family, Vec<Offer>)> = Vec::new();
+        for (name, catalog) in &self.0 {
+            for (family, offers) in catalog.offers(name.as_ref()) {
+                let same = |(known, _): &&mut (&Family, _)| known.name.is(&family.name);
+                match families.iter_mut().find(same) {
+                    Some((_, known)) => known.extend(offers),
+                    None => families.push((family, offers)),
+                }
+            }
+        }
+        for (_, offers) in &mut families {
+            offers.sort_by_key(|offer| match offer.item {
+                Item::Model(_) => (false, size(offer.parts())),
+                Item::Lora(_) => (true, Bytes(0)),
+            });
+        }
+        families
+    }
+
+    /// What there is to install as `name`.
+    #[must_use]
+    pub fn named(&self, name: &ModelName) -> Option<Offer<'_>> {
+        let mut offers = self.offers().into_iter().flat_map(|(_, offers)| offers);
+        offers.find(|offer| offer.name == *name)
+    }
+
+    /// The models that yas opens `file` for, those of yas's own catalog first, going by the file's name and size.
+    /// Another release of a model can have both, so the content may differ.
+    pub fn of(&self, file: &Path) -> impl Iterator<Item = Offer<'_>> {
+        let name = file.file_name().map(OsStr::to_owned);
+        let bytes = fs::metadata(file).ok().map(|its| its.len());
+        let offers = (self.0.iter()).flat_map(|(name, catalog)| catalog.offers(name.as_ref()));
+        let offers = offers.flat_map(|(_, offers)| offers);
+        offers.filter(move |offer| {
+            let first = offer.own().files.first();
+            let is = |first: &File| {
+                name.as_deref() == Some(first.path.name().as_ref())
+                    && bytes == Some(first.bytes.0 as u64)
+            };
+            !offer.is_lora() && first.is_some_and(is)
+        })
     }
 }
