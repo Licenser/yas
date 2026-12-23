@@ -126,14 +126,14 @@ fn manage(asked: Manage) -> Result<(), StartError> {
         }
         Manage::Add {
             name,
-            model: None,
             parts,
-            families,
+            lora_family: Some(family),
             ..
         } => {
-            let path = add_lora(&installed, &name, parts.lora_entry(families)?)?;
+            let path = add_lora(&installed, &name, parts.lora_entry(family)?)?;
             println!("installed the LoRA {name} in {}", path.display());
         }
+        Manage::Add { .. } => unreachable!("clap requires --model or --for"),
         Manage::Remove { name } => {
             installed.remove(&name)?;
             println!("forgot {name}; its files are where they were");
@@ -159,7 +159,7 @@ fn add(
     let (opened, _) = open(entry.clone())?;
     entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
     for (lora, its) in installed.lora_entries()? {
-        if its.families.contains(&family) {
+        if its.family == family {
             open_with(&entry, &its).map_err(|source| StartError::NotOfFamily {
                 family: family.clone(),
                 lora,
@@ -170,18 +170,16 @@ fn add(
     Ok(installed.add(name, entry)?)
 }
 
-/// Installs the LoRA `entry` as `name`, once each installed model of its families is found to take it.
+/// Installs the LoRA `entry` as `name`, once each installed model of its family is found to take it.
 fn add_lora(
     installed: &Installed,
     name: &ModelName,
     mut entry: LoraEntry,
 ) -> Result<PathBuf, StartError> {
-    for family in &mut entry.families {
-        let known = installed.family(family)?;
-        *family = known.ok_or_else(|| InstalledError::UnknownFamily(family.clone()))?;
-    }
+    let known = installed.family(&entry.family)?;
+    entry.family = known.ok_or_else(|| InstalledError::UnknownFamily(entry.family.clone()))?;
     for (model, its) in installed.entries()? {
-        if entry.families.contains(&its.family(&model)) {
+        if its.family(&model) == entry.family {
             open_with(&its, &entry).map_err(|source| StartError::NotFor {
                 model,
                 source: Box::new(source),
@@ -228,10 +226,8 @@ fn list(installed: &Installed) -> Result<(), StartError> {
             entry.scale,
             entry.lora.display()
         );
-        for family in entry.families {
-            let lines = families.entry(family).or_default();
-            lines.push((name.to_string(), told.clone()));
-        }
+        let lines = families.entry(entry.family).or_default();
+        lines.push((name.to_string(), told));
     }
     let names = families.values().flatten().map(|(name, _)| name.len());
     let width = names.max().unwrap_or(0);

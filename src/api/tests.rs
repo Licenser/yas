@@ -316,14 +316,14 @@ fn with_loras() -> (tempfile::TempDir, Installed) {
         let entry = LoraEntry {
             lora: format!("/{name}.gguf").into(),
             scale,
-            families: vec![model.parse().unwrap()],
+            family: model.parse().unwrap(),
         };
         installed.add_lora(&name.parse().unwrap(), entry).unwrap();
     }
     let twin = LoraEntry {
         lora: "/on.gguf".into(),
         scale: 2.0,
-        families: vec![MODEL.parse().unwrap()],
+        family: MODEL.parse().unwrap(),
     };
     installed
         .add_lora(&"on-twice".parse().unwrap(), twin)

@@ -79,7 +79,7 @@ fn a_lora_and_a_model_never_share_a_name() {
     let lora = LoraEntry {
         lora: "/l.gguf".into(),
         scale: 0.5,
-        families: vec!["m".parse().unwrap()],
+        family: "m".parse().unwrap(),
     };
     installed.add(&name("m"), whole(dir.path())).unwrap();
     installed.add_lora(&name("l"), lora.clone()).unwrap();
@@ -96,14 +96,14 @@ fn a_lora_and_a_model_never_share_a_name() {
     assert_eq!(installed.names().unwrap(), [name("m")]);
 }
 
-/// A LoRA written by hand applies once over unless it says otherwise, its scale gives way to the asked one, and it goes only with its models; what is no name is a file.
+/// A LoRA written by hand applies once over unless it says otherwise, its scale gives way to the asked one, and it goes only with its family; what is no name is a file.
 #[test]
 fn a_lora_is_asked_for_by_name_or_file() {
     let dir = tempfile::tempdir().unwrap();
     let installed = Installed(dir.path().to_owned());
     fs::create_dir(dir.path().join("loras")).unwrap();
     let write = |scale: &str| {
-        let text = format!("lora = \"l.gguf\"\nfor = [\"m\"]\n{scale}");
+        let text = format!("lora = \"l.gguf\"\nfamily = \"m\"\n{scale}");
         fs::write(installed.lora_path(&name("pi")), text).unwrap();
     };
     let ask = |path: &str, scale, model: Option<&str>| {
@@ -158,7 +158,7 @@ fn a_lora_goes_with_every_version_of_its_family() {
     let lora = LoraEntry {
         lora: "/l.gguf".into(),
         scale: 1.0,
-        families: vec![family("Qwen4 35B")],
+        family: family("Qwen4 35B"),
     };
     installed.add_lora(&name("pi"), lora).unwrap();
     let goes = |model| installed.lora("pi".as_ref(), None, Some(&name(model)));

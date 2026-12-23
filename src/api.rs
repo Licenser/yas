@@ -178,7 +178,7 @@ fn fitting(
     installed: &[(ModelName, LoraEntry)],
     given: &[lora::Source],
 ) -> Vec<Lora> {
-    let made = |entry: &LoraEntry| family.is_some_and(|family| entry.families.contains(family));
+    let made = |entry: &LoraEntry| family == Some(&entry.family);
     let mut scales = vec![None; installed.len()];
     for lora in given {
         let Ok(path) = absolute(&lora.path) else {

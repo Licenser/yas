@@ -218,7 +218,7 @@ impl Entry {
     }
 }
 
-/// A LoRA and the families it is for.
+/// A LoRA and the family it is for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct LoraEntry {
@@ -226,9 +226,8 @@ pub struct LoraEntry {
     /// How many times over its changes apply.
     #[serde(default = "lora::once")]
     pub scale: f32,
-    /// The families whose models take it.
-    #[serde(rename = "for")]
-    pub families: Vec<Family>,
+    /// The family whose models take it.
+    pub family: Family,
 }
 
 impl LoraEntry {
@@ -272,7 +271,7 @@ pub enum InstalledError {
     Absent(ModelName),
     #[error("no installed model is a {0}; `yas models` lists the families")]
     UnknownFamily(Family),
-    #[error("the LoRA {lora} is not for {family}; if it is meant to be, add that to `for` in {}", path.display())]
+    #[error("the LoRA {lora} is not for {family}; if it is meant to be, make that its `family` in {}", path.display())]
     NotFor {
         lora: ModelName,
         family: Family,
@@ -375,7 +374,7 @@ impl Installed {
     }
 
     /// The LoRA that `path` stands for: an installed one where it is the name of one, or else a file. It applies at
-    /// `scale`, or without one as it was installed or trained. An installed LoRA goes only with the families it is
+    /// `scale`, or without one as it was installed or trained. An installed LoRA goes only with the family it is
     /// for.
     ///
     /// # Errors
@@ -432,7 +431,7 @@ impl Installed {
     ) -> Result<(), InstalledError> {
         let family = self.find(model)?.map(|entry| entry.family(model));
         let family = family.unwrap_or_else(|| model.into());
-        if entry.families.contains(&family) {
+        if entry.family == family {
             return Ok(());
         }
         Err(InstalledError::NotFor {

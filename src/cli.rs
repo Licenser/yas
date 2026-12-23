@@ -74,26 +74,25 @@ pub enum Command {
 #[derive(Clone, Debug, Subcommand)]
 pub enum Manage {
     /// Installs a model on this machine under a name, by which `yas run` starts it, or with --for a LoRA, by whose
-    /// name `yas run --lora` adds it to a model of its families.
+    /// name `yas run --lora` adds it to a model of its family.
     Add {
         name: ModelName,
         /// The model's file, in GGUF or Strata's container, its first part when it is split.
-        #[arg(long, required_unless_present = "families")]
+        #[arg(long, required_unless_present = "lora_family")]
         model: Option<PathBuf>,
         #[command(flatten)]
         parts: Parts,
         /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs.
         #[arg(long)]
         family: Option<Family>,
-        /// The families of installed models that the LoRA of --lora is for, which installs it by itself.
+        /// The family of installed models that the LoRA of --lora is for, which installs it by itself.
         #[arg(
             long = "for",
             value_name = "FAMILY",
-            value_delimiter = ',',
             requires = "lora",
             conflicts_with_all = ["model", "tables", "chat_template", "drafter", "own_drafts", "family"]
         )]
-        families: Vec<Family>,
+        lora_family: Option<Family>,
     },
     /// Forgets an installed model or LoRA, whose files stay.
     Remove { name: ModelName },
@@ -316,18 +315,18 @@ impl Parts {
         }
     }
 
-    /// The one LoRA of these as an installed one's, for `families`.
+    /// The one LoRA of these as an installed one's, for `family`.
     ///
     /// # Errors
     ///
     /// [`ChosenError::OneLora`] when these have another number of LoRAs.
-    pub fn lora_entry(&self, families: Vec<Family>) -> Result<LoraEntry, ChosenError> {
+    pub fn lora_entry(&self, family: Family) -> Result<LoraEntry, ChosenError> {
         let one = <[lora::Source; 1]>::try_from(self.loras());
         let [lora] = one.map_err(|_| ChosenError::OneLora)?;
         Ok(LoraEntry {
             lora: lora.path,
             scale: lora.scale,
-            families,
+            family,
         })
     }
 
