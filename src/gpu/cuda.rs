@@ -105,21 +105,23 @@ fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
     keep_freed_memory(&context)?;
     let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
     let stream = first_stream(&context)?;
-    let queue = |stream| Queue::of(stream).into();
+    let streams = [stream, context.new_stream()?, context.new_stream()?];
+    let [work, copies, allocating] = (streams.clone()).map(|stream| Queue::of(stream).into());
     let shared = context
         .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
     let multiprocessors =
         context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
     Ok(Opened {
         architecture,
-        stream: queue(stream),
-        copies: queue(context.new_stream()?),
-        allocating: queue(context.new_stream()?),
+        stream: work,
+        copies,
+        allocating,
         kernels: kernels::Loader::Cuda(Loader::new(Arc::clone(&context))),
         shared: shared.unsigned_abs(),
         multiprocessors: multiprocessors.unsigned_abs(),
         api: Api::Cuda(Device {
             lasting: Pool::new(ordinal)?,
+            streams,
             context,
         }),
     })
@@ -130,6 +132,19 @@ pub(super) struct Device {
     context: Arc<CudaContext>,
     /// The memory of buffers that outlast passes.
     pub(super) lasting: Pool,
+    /// The streams of the GPU's queues, on which its buffers are freed.
+    streams: [Arc<CudaStream>; 3],
+}
+
+/// Hands back the memory the passes' pool kept, as the pool is the device's and outlasts the context.
+impl Drop for Device {
+    fn drop(&mut self) {
+        // The pool lets go only of memory whose queued free has run.
+        let freed = (self.streams.iter()).try_for_each(|stream| stream.synchronize());
+        if let Err(error) = freed.and_then(|()| self.trim_passes()) {
+            tracing::warn!(%error, "a GPU's freed memory could not be handed back");
+        }
+    }
 }
 
 impl Device {
