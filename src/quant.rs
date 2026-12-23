@@ -4,6 +4,7 @@ pub(crate) mod grids;
 pub mod int8;
 mod rotation;
 pub mod rounding;
+pub mod stq;
 
 use crate::model_files::NumberFormat;
 pub(crate) use grids::E8P_GRID;
