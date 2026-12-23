@@ -12,7 +12,7 @@ use crate::tokens::TokenCount;
 use indicatif::DecimalBytes;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -48,9 +48,11 @@ impl Unfit {
     fn brief(&self) -> String {
         match self {
             Self::NeedsYas { min, .. } => format!("needs yas {min}"),
-            Self::NoRoom { missing, .. } => format!("no room for {}", gigabytes(*missing)),
+            Self::NoRoom { missing, .. } => format!("no room for {}", in_bytes(*missing)),
             Self::Installed(InstalledError::There(_)) => "installed".into(),
-            Self::Installed(InstalledError::UnknownFamily(_)) => "needs a model of these".into(),
+            Self::Installed(InstalledError::UnknownFamily(family)) => {
+                format!("needs a {family} model")
+            }
             other => other.to_string(),
         }
     }
@@ -153,8 +155,8 @@ pub enum Action {
 pub struct Shown {
     /// Where downloads go.
     folder: PathBuf,
-    /// What is free there; none where that is not told.
-    room: Option<Bytes>,
+    /// What is free there, in words; none where that is not told.
+    free: Option<String>,
     families: Vec<ShownFamily>,
 }
 
@@ -245,7 +247,7 @@ impl Now {
 
     /// How it stands at `time`.
     fn told(&self, time: Instant) -> String {
-        let done = gigabytes(self.done);
+        let done = in_bytes(self.done);
         match self.left(time) {
             _ if self.checking => format!("checking, {done}"),
             Some(left) => format!("{done}, {} left", in_words(left)),
@@ -264,8 +266,11 @@ fn ratio(whole: usize, part: usize) -> f64 {
 }
 
 /// `bytes` as a page tells sizes.
-fn gigabytes(bytes: Bytes) -> String {
-    format!("{:.1} GB", ratio(bytes.0, 1_000_000_000))
+fn in_bytes(bytes: Bytes) -> String {
+    match ratio(bytes.0, 1_000_000_000) {
+        more if more >= 1000.0 => format!("{:.1} TB", more / 1000.0),
+        few => format!("{few:.1} GB"),
+    }
 }
 
 /// `time` in whole minutes, rounded up.
@@ -427,11 +432,9 @@ impl Downloads {
         });
         let stands: Vec<_> = stands.collect();
         let entries = self.installed.entries()?;
-        let there = entries.iter().filter_map(|(name, entry)| {
-            let offer = self.catalog.find(&entry.model)?;
-            Some((offer.name, name))
-        });
-        let there: BTreeMap<_, _> = there.collect();
+        let models = entries.iter().map(|(_, entry)| &entry.model);
+        let there = models.filter_map(|model| Some(self.catalog.find(model)?.name));
+        let there: BTreeSet<_> = there.collect();
         let families = stands.into_iter().map(|(family, offers, stands)| {
             let rows = offers.iter().zip(stands).map(|(offer, (stand, failure))| {
                 let own = offer.own();
@@ -457,15 +460,15 @@ impl Downloads {
         });
         Ok(Shown {
             folder: self.hub.cache().to_owned(),
-            room: self.hub.room().ok(),
+            free: self.hub.room().ok().map(in_bytes),
             families: families.collect(),
         })
     }
 
-    /// How `offer` stands, which nobody has asked for; `there` are the names that offers are installed under.
-    fn stand(&self, offer: &Offer, there: &BTreeMap<ModelName, &ModelName>) -> Stand {
-        if let Some(name) = there.get(&offer.name).filter(|name| ***name != offer.name) {
-            return (format!("installed as {name}"), None);
+    /// How `offer` stands, which nobody has asked for; `there` are those whose files are installed under any name.
+    fn stand(&self, offer: &Offer, there: &BTreeSet<ModelName>) -> Stand {
+        if there.contains(&offer.name) {
+            return ("installed".into(), None);
         }
         if let Err(unfit) = check(offer, &self.installed, &self.hub) {
             return (unfit.brief(), None);
@@ -475,7 +478,7 @@ impl Downloads {
             return (String::new(), Some(Action::Download));
         }
         let here = Bytes(size(offer.parts()).0 - missing(offer, &self.hub).0);
-        let told = format!("{} downloaded", gigabytes(here));
+        let told = format!("{} downloaded", in_bytes(here));
         (told, Some(Action::Continue))
     }
 }

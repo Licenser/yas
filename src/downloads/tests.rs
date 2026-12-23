@@ -152,8 +152,8 @@ fn what_cannot_run_is_not_offered() {
     let (server, downloads) = downloads();
     for (id, told) in [
         ("m.late", "needs yas 99.0.0"),
-        ("m.huge", "no room for 1152921504.6 GB"),
-        ("m.l", "needs a model of these"),
+        ("m.huge", "no room for 1152921.5 TB"),
+        ("m.l", "needs a M model"),
     ] {
         assert_eq!(stand(&downloads, id), (told.into(), None));
         assert!(
@@ -174,10 +174,7 @@ fn what_cannot_run_is_not_offered() {
         ..Entry::default()
     };
     downloads.installed.add(&name("mine"), entry).unwrap();
-    assert_eq!(
-        stand(&downloads, "m.small"),
-        ("installed as mine".into(), None)
-    );
+    assert_eq!(stand(&downloads, "m.small"), ("installed".into(), None));
     assert_eq!(stand(&downloads, "m.l").1, Some(Action::Download));
 }
 

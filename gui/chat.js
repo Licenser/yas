@@ -10,6 +10,8 @@ import { lines, parsed, typing } from "./typing.js";
 
 // The pause between two translations of an answer that is still being written, in milliseconds.
 const PAUSE = 150;
+// The pause between two looks at the models while their page is shown, in milliseconds.
+const RENEW = 5000;
 // The share of the way to its end that the list glides in a frame, where the reader's system does
 // not ask for less motion.
 const GLIDE = 0.16;
@@ -378,10 +380,12 @@ keyForm.addEventListener("submit", (event) => {
   show(chat);
   look();
 });
-// Another reader may have had another model loaded since.
-addEventListener("hashchange", () => {
-  if (location.hash === "#models") look();
-});
+// Another reader may have had another model loaded since, or a download may have ended.
+function renew() {
+  if (location.hash === "#models" && document.visibilityState === "visible") look();
+}
+addEventListener("hashchange", renew);
+setInterval(renew, RENEW);
 onLoad(change);
 show(lastShown());
 look();

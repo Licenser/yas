@@ -24,6 +24,7 @@
   <nav class="tabs" aria-label="Views">
     <a class="tab" href="#chat" target="_self">Chat</a>
     <a class="tab" href="#models" target="_self">Models</a>
+    <a class="tab" href="#catalog" target="_self">Catalog</a>
     <a class="tab" href="#stats" target="_self">Stats</a>
     <a class="tab" href="#glados" target="_self">GLADOS</a>
   </nav>
@@ -72,7 +73,13 @@
   <section id="models" class="view models" aria-label="Models" hidden>
     <p class="models__now" id="models-now" role="status"></p>
     <p class="models__failure" id="models-failure" role="alert" hidden></p>
+    <p id="models-none" hidden>No model is installed. The <a href="#catalog" target="_self">catalog</a> has some to download.</p>
     <div id="families"></div>
+  </section>
+  <section id="catalog" class="view models" aria-label="Catalog" hidden>
+    <p class="models__failure" id="catalog-failure" role="alert" hidden></p>
+    <p class="models__place" id="catalog-place"></p>
+    <div id="catalog-families"></div>
   </section>
   <section id="stats" class="view stats" aria-label="Stats" hidden>
     <p class="notice" id="stats-notice" role="status" hidden></p>
@@ -99,6 +106,7 @@
 <noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
 <script type="module" src="gui/app.js"></script>
 <script type="module" src="gui/chat.js"></script>
+<script type="module" src="gui/catalog.js"></script>
 <script type="module" src="gui/stats.js"></script>
 <script type="module" src="gui/glados.js"></script>
 </body>

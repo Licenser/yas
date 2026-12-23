@@ -1,4 +1,4 @@
-// What the page asks of the server: its model and how far its load has come, an answer as it is
+// What the page asks of the server: its model and how far its load has come, the catalog, an answer as it is
 // written, a text's HTML, its stats, its experts and GLADOS's scene.
 
 // Where the browser keeps the API key between visits.
@@ -50,6 +50,16 @@ export class Server {
   // How far the model's load has come: its step, and the share placed in memory and on the GPUs.
   async loading() {
     return (await this.ask("/api/loading")).json();
+  }
+
+  // The catalog by its families: how each of its offers stands, and what can be done with it.
+  async catalog() {
+    return (await this.ask("/api/catalog")).json();
+  }
+
+  // Has `action` done with what the catalog offers as `id`, and gives the catalog as it then is.
+  async order(id, action) {
+    return (await this.ask("/api/catalog", { id, action })).json();
   }
 
   // What the engine has counted and measured of its answers.

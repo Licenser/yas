@@ -995,6 +995,16 @@ select {
   color: var(--warn);
 }
 
+.models a {
+  color: var(--accent-ink);
+}
+
+.models__place {
+  padding: 8px 0 20px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
 .family {
   border-top: 1px solid var(--line);
 }
@@ -1098,6 +1108,33 @@ select {
   color: var(--accent-ink);
 }
 
+.offer {
+  grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) 80px 290px;
+}
+
+.offer__last {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+}
+
+.offer__told {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.offer .version__load {
+  flex: none;
+  width: 96px;
+}
+
+.offer__failure {
+  margin: 0 0 12px;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 640px) {
   .version {
     grid-template-columns: minmax(0, 1fr) auto 84px;
@@ -1109,6 +1146,23 @@ select {
 
   .version__size {
     white-space: nowrap;
+  }
+
+  .offer {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 16px;
+    padding: 8px 0;
+  }
+
+  .offer__last {
+    grid-column: 1 / -1;
+  }
+}
+
+/* The tabs take the whole width of a small phone. */
+@media (max-width: 420px) {
+  .bar__sign {
+    display: none;
   }
 }
 
