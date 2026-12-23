@@ -825,7 +825,9 @@ impl<'a> Places<'a> {
 
     /// Tells that an answer comes next, whose steps move experts by plans alone.
     pub fn answers(&self) {
-        self.state().moves = Moves::Plans;
+        let mut state = self.state();
+        state.moves = Moves::Plans;
+        state.watched.answers();
         #[cfg(feature = "glados-program")]
         program::answers();
     }

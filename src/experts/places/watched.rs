@@ -25,7 +25,7 @@ use yas_plan::units::{self, DeviceId, LaneId, MoveCount, PlaceCount, Seconds};
 /// Where the watch's time stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Span {
-    /// Counts nothing: the pass under way began unwatched, or the polls between answers ended.
+    /// Counts nothing: the pass under way began unwatched, an answer is to begin, or the polls between answers ended.
     #[default]
     Quiet,
     /// Counts what comes to pass since then, in a pass or in polls between answers.
@@ -70,18 +70,14 @@ impl Watched {
         self.watch.as_deref().is_some_and(Watch::watched)
     }
 
-    /// Begins a pass, which counts what it comes to where a page watches.
-    pub(super) fn begin(&mut self) {
-        self.span = if self.watched() {
-            Span::Since(Instant::now())
-        } else {
-            Span::Quiet
-        };
+    /// Begins an answer, whose first pass counts from its own start.
+    pub(super) fn answers(&mut self) {
+        self.span = Span::Quiet;
     }
 
-    /// Begins a poll between answers, which counts what it comes to from where the last pass or poll a page
-    /// watched ended, where a page watches.
-    fn between(&mut self) {
+    /// Begins a pass or a poll between answers, which counts what it comes to where a page watches: from where the
+    /// last one watched ended, as the host waits there for the cards' work.
+    pub(super) fn begin(&mut self) {
         self.span = match self.span {
             _ if !self.watched() => Span::Quiet,
             Span::Ended(at) => Span::Since(at),
@@ -248,7 +244,7 @@ impl State<'_> {
     /// Takes in what came of the plan's moves between answers, as [`State::moves_on_plan`]; where a page
     /// watches, counts it as a pass that goes on from where the last ended for as long as moves are on their way.
     pub(super) fn moves_between(&mut self) -> Result<bool, GpuError> {
-        self.watched.between();
+        self.watched.begin();
         let moving = self.moves_on_plan()?;
         self.tell_watch(false);
         self.watched.polled(moving);

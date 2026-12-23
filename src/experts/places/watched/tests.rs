@@ -61,13 +61,37 @@ fn watched_passes_tell_their_time_and_counts_and_steps_count_once() {
     assert!(passed.time.0 > 0.0);
 }
 
+/// A pass counts from where the one before it ended, so that the wait for the cards between them counts; the first
+/// of an answer counts from its own start.
+#[test]
+fn passes_of_an_answer_leave_no_time_between_them_uncounted() {
+    let (mut watched, watch) = watched();
+    watch.cut(Instant::now(), EVERY);
+    watched.answers();
+    watched.begin();
+    watched.end(true, || None);
+    let Span::Ended(ended) = watched.span else {
+        panic!("a watched pass ends: {:?}", watched.span);
+    };
+    watched.begin();
+    assert_eq!(watched.span, Span::Since(ended));
+    watched.end(true, || None);
+    let idle = Instant::now();
+    watched.answers();
+    watched.begin();
+    let Span::Since(began) = watched.span else {
+        panic!("a watched pass counts: {:?}", watched.span);
+    };
+    assert!(began >= idle);
+}
+
 /// Polls between answers count from where the last pass a page watched ended, each from where the one before
 /// it ended while moves are on their way; once none is, the next counts from its own start. Unwatched, they
 /// count nothing.
 #[test]
 fn polls_between_answers_go_on_from_the_last_end_while_moves_are_on_their_way() {
     let (mut watched, watch) = watched();
-    watched.between();
+    watched.begin();
     assert!(watched.counts().is_none());
     watch.cut(Instant::now(), EVERY);
     watched.begin();
@@ -76,12 +100,12 @@ fn polls_between_answers_go_on_from_the_last_end_while_moves_are_on_their_way() 
         let Span::Ended(ended) = watched.span else {
             panic!("a watched pass or poll ends: {:?}", watched.span);
         };
-        watched.between();
+        watched.begin();
         assert_eq!(watched.span, Span::Since(ended));
         watched.end(false, || None);
         watched.polled(moving);
     }
     assert_eq!(watched.span, Span::Quiet);
-    watched.between();
+    watched.begin();
     assert!(watched.counts().is_some());
 }
