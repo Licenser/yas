@@ -122,18 +122,19 @@ Its README is the reference: take the download and start commands from its Insta
 1. Check the machine, and tell me what is missing before you install anything:
    - Linux and an NVIDIA card, RTX 20 or newer (nvidia-smi)
    - the CUDA toolkit: nvcc in /usr/local/cuda/bin, or CUDA_PATH set to where the toolkit is
-   - a current stable Rust (rustup) and the Hugging Face CLI (hf)
+   - a current stable Rust (rustup)
 2. Clone the repository and run: cargo build --release
 3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
-   - Qwen4-35B, a 38 GB download
-   - Mistral 5 Nano, a 39 GB download
-   - Qwen3.8-Flash-Next, an 80 GB download
-   - DS4.1-Flash, a 300 GB download, best on an NVMe drive
+   - qwen4-35b.ud-q4-k-xl, a 38 GB download
+   - mistral-5-nano.maya-s, a 39 GB download
+   - qwen38-flash-next.ud-iq2-xs, an 80 GB download
+   - deepseek-v41-flash-1214.gsq-rco-iq2-xxs, a 308 GB download, best on an NVMe drive
    The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
-   slow. 160 GB of DS4.1-Flash are lookup tables that may stay on disk.
-4. Download the model and its drafter with the README's commands, and start yas with the README's
-   options for it. Add no others, yas tunes itself. It listens on the whole network without a
-   password: ask me whether to keep that, add --api-key, or use --host 127.0.0.1.
+   slow. 160 GB of the DeepSeek model are lookup tables that may stay on disk.
+4. Download it with `target/release/yas install <name>` and start it with
+   `target/release/yas run <name>`. Add no options for speed, yas tunes itself. It listens on the
+   whole network without a password: ask me whether to keep that, add --api-key, or use
+   --host 127.0.0.1.
 5. Wait until http://localhost:4242/v1/models lists the model, then send a short question to
    http://localhost:4242/v1/chat/completions and show me the answer.
 6. Tell me the command that starts yas again, and how to stop it.
@@ -142,26 +143,52 @@ Ask me before you use sudo, download a model or stop a running program. If a ste
 the error instead of working around it.
 ```
 
-### Qwen4-35B
+### Install a model
+
+yas has a [catalog](catalog.toml) of models that were tested with it. Pick one, and yas downloads it with its
+drafter and everything else it needs:
 
 ```sh
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models/qwen4
-hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir models/qwen4
-
-target/release/yas run models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+target/release/yas catalog
+target/release/yas install qwen4-35b.ud-q4-k-xl
+target/release/yas run qwen4-35b.ud-q4-k-xl
 ```
 
-### Mistral 5 Nano
+Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
+
+You can also do it all in the browser: start yas without a model, open <http://localhost:4242/#catalog> and press
+Download. The Models page then loads it, and switches between the models you have.
 
 ```sh
-hf download peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF --include "Maya-S/*" --local-dir models/nano
-
-target/release/yas run models/nano/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf \
-  --own-drafts
+target/release/yas run
 ```
 
-Strata's files work too:
+Downloads go to Hugging Face's cache, so what is already there is not downloaded again, and one that was
+interrupted goes on where it stopped.
+
+### Add a LoRA
+
+A LoRA adapts a model to one kind of work. The catalog has Hugging Face's adapters of Qwen4-35B for the agents Pi,
+OpenCode and Hermes, which are meant to solve the same tasks with fewer tokens:
+
+```sh
+target/release/yas install qwen4-35b.pi
+target/release/yas run qwen4-35b.ud-q4-k-xl --lora qwen4-35b.pi
+```
+
+In the browser they have a tab of their own in the catalog, and are switched on and off on the Models page.
+
+Your own LoRA works too, as a GGUF file. `--for` names the family of models it was trained for, as `yas models` lists
+it:
+
+```sh
+target/release/yas add my-lora --lora my-lora.gguf --for "Qwen4 35B"
+target/release/yas run qwen4-35b.ud-q4-k-xl --lora my-lora
+```
+
+### Use your own files
+
+yas also takes a model's files themselves, here Strata's version of Mistral 5 Nano and its drafter:
 
 ```sh
 hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata --include "*Compact.strata" --include "*DMTP5.strata" --include "tokenizer/*" --local-dir models/nano-strata
@@ -170,41 +197,14 @@ target/release/yas run models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata 
   --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
 ```
 
-### Qwen3.8-Flash-Next
+`yas add` remembers them under a name, so you give them only once:
 
 ```sh
-hf download unsloth/Qwen3.8-Flash-Next-GGUF --include "UD-IQ2_XS/*" --local-dir models/flash-next
-hf download unsloth/Qwen3.8-Flash-Next-GGUF MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf --local-dir models/flash-next
+target/release/yas add nano \
+  --model models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
+  --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
 
-target/release/yas run models/flash-next/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf \
-  --drafter models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf
+target/release/yas run nano
 ```
 
-### DS4.1-Flash
-
-```sh
-hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "IQ2_XXS/*" --exclude "*-00003-of-00007.gguf" --local-dir models/ds4.1
-hf download peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF --include "Maya-XS/*-0000[45]-of-00005.gguf" --local-dir models/ds4.1
-hf download MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf --local-dir models/ds4.1
-
-T=models/ds4.1/Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S
-target/release/yas run models/ds4.1/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
-  --tables $T-00004-of-00005.gguf,$T-00005-of-00005.gguf \
-  --drafter models/ds4.1/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf
-```
-
-Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
-
-### Start a model by its name
-
-`yas add` remembers a model's files under a name, so you give them only once:
-
-```sh
-target/release/yas add qwen4 \
-  --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
-
-target/release/yas run qwen4
-```
-
-`yas models` lists the models you added, and `yas remove qwen4` forgets one without deleting its files.
+`yas models` lists the models and LoRAs you have, and `yas remove nano` forgets one without deleting its files.
