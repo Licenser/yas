@@ -101,6 +101,10 @@ GLADOS builds a virtual model of the system and measures each part's practical l
 and balances them against each other to reduce delays and slowdowns introduced by
 each individual one.
 
+yas shows it at work in the browser, here writing an answer with DS4.1-Flash on an A40 and an RTX 2080 Ti:
+
+![GLADOS's live view: experts move from disk and RAM to two graphics cards while a model answers](docs/glados.gif)
+
 ## Installation
 
 You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit and Rust.
