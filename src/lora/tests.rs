@@ -1,6 +1,6 @@
 use super::fixture::{Pair, settings, source};
 use super::{Loras, Source};
-use crate::model_files::fixture::{Spec, spec};
+use crate::model_files::fixture::{Spec, model, spec};
 use crate::model_files::{NumberFormat, Value};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -83,6 +83,35 @@ proptest! {
         }
         prop_assert_eq!(got, want);
         prop_assert!(loras.changes("other.weight", shape).unwrap().is_none());
+    }
+}
+
+proptest! {
+    /// By the headers a LoRA fits wherever the model's load takes its changes on, and nowhere else but where only the
+    /// load can tell: a tensor stored as a vector, or a change to a stack where the tensor is stored as one matrix.
+    #[test]
+    fn a_lora_fits_by_the_headers_as_it_does_in_the_load(
+        shape in [1_usize..4, 1..4, 1..4],
+        (pair, ..) in [1_usize..4, 1..4, 1..4].prop_flat_map(file),
+        flat in any::<bool>(),
+    ) {
+        let [cols, rows, count] = shape;
+        let dims = if flat { vec![cols, rows * count] } else { shape.to_vec() };
+        let dims: Vec<u64> = dims.into_iter().map(|n| n as u64).collect();
+        let kind = NumberFormat::F32;
+        let tensor = spec("m.weight", kind, &dims, vec![0; 4 * cols * rows * count]);
+        let source = source(&settings("tiny", None), &pair.specs(kind), 1.0);
+        let loras = Loras::open(&[source], "tiny").unwrap();
+        let fits = loras.fit(&model(&[], &[tensor])).is_ok();
+        let taken = loras.changes("m.weight", shape).is_ok();
+        prop_assert!(fits || !taken);
+        let stacked = pair.dims[0].get(2).is_some_and(|&pairs| pairs > 1);
+        let certain = match dims.iter().rposition(|&dim| dim != 1) {
+            None | Some(0) => false,
+            Some(1) => !stacked,
+            Some(_) => true,
+        };
+        prop_assert!(!certain || fits == taken);
     }
 }
 
@@ -173,6 +202,27 @@ fn a_change_of_another_shape_is_refused_with_both_shapes() {
             format!("changes m.weight by [3] and [1, 2], which do not fit the model's {matrix:?}");
         assert!(error.contains(&fault), "{error}, not {fault}");
     }
+}
+
+/// A change to a tensor the model has not is named before the load, and one to a tensor that is no matrix left to
+/// the load.
+#[test]
+fn a_lora_for_another_model_does_not_fit() {
+    let kind = NumberFormat::F32;
+    let source = source(&settings("tiny", None), &pair().specs(kind), 1.0);
+    let loras = Loras::open(&[source], "tiny").unwrap();
+    let with = |name, dims: &[u64]| {
+        let count = usize::try_from(dims.iter().product::<u64>()).unwrap();
+        model(&[], &[spec(name, kind, dims, vec![0; 4 * count])])
+    };
+    let error = loras.fit(&with("n.weight", &[3, 2])).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("m.weight, which the model does not have")
+    );
+    loras.fit(&with("m.weight", &[3, 2])).unwrap();
+    loras.fit(&with("m.weight", &[3])).unwrap();
 }
 
 /// Every change is taken on, or the tensor it is to is named: one the model has not, or reads as

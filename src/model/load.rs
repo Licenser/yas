@@ -456,6 +456,9 @@ impl Opened {
             ) => architecture.join(&mut files, path, drafter)?,
             _ => None,
         };
+        if let Some(loras) = &loras {
+            loras.fit(&files)?;
+        }
         let (learned, profile) = profiles(path, &asked, &architecture.routed(drafter.as_ref())?)?;
         if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);

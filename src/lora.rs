@@ -156,6 +156,21 @@ impl Loras {
         Ok(Self { files, targets })
     }
 
+    /// Checks by the headers of the model's `files` that it has every tensor the LoRAs change, of a shape that the
+    /// changes fit.
+    ///
+    /// # Errors
+    ///
+    /// [`LoraError::Missing`] or [`LoraError::Shape`] for the first change that does not fit.
+    pub fn fit(&self, files: &ModelFiles) -> Result<(), LoraError> {
+        for (name, target) in &self.targets {
+            for &index in &target.changed_by {
+                self.files[index].fits(name, files)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Notes that the model reads tensor `name`.
     pub(crate) fn note_read(&self, name: &str) {
         if let Some(target) = self.targets.get(name) {
@@ -285,13 +300,40 @@ impl Lora {
         Some([down?, up?])
     }
 
-    /// Its changes to the `count` matrices of `rows` rows of `cols` values in tensor `name`, which
-    /// it changes: a pair of halves for each, or one pair for all their rows.
-    fn changes(
+    /// Checks that `files` has tensor `name`, which it changes, of a shape that the change fits.
+    fn fits(&self, name: &str, files: &ModelFiles) -> Result<(), LoraError> {
+        let Some(tensor) = files.tensor(name) else {
+            return Err(LoraError::Missing {
+                path: self.source.path.clone(),
+                name: name.to_owned(),
+            });
+        };
+        let matrices = match *tensor.shape.dims() {
+            // A stack may be stored as one matrix of all rows, of which the change alone tells the count.
+            [cols, rows] => {
+                let [down, _] = self.halves(name).expect("a change of this LoRA");
+                let pairs = down.shape.dims().get(2).copied().unwrap_or(1);
+                let count = if pairs > 0 && rows % pairs == 0 {
+                    pairs
+                } else {
+                    1
+                };
+                [cols, rows / count, count]
+            }
+            [cols, rows, count] => [cols, rows, count],
+            // Only the load tells whether the model takes a change to a tensor that is no matrix.
+            _ => return Ok(()),
+        };
+        self.rank_and_pairs(name, matrices.map(length)).map(|_| ())
+    }
+
+    /// The rank of its change to the `count` matrices of `rows` rows of `cols` values in tensor `name`, and its
+    /// pairs of halves: one for each matrix, or one for all their rows.
+    fn rank_and_pairs(
         &self,
         name: &str,
         [cols, rows, count]: [usize; 3],
-    ) -> Result<Vec<Change>, LoraError> {
+    ) -> Result<(usize, usize), LoraError> {
         let [down, up] = self.halves(name).expect("a change of this LoRA");
         let shape = |tensor: &TensorRef| match *tensor.shape.dims() {
             [cols] => Some([cols, 1, 1].map(length)),
@@ -306,15 +348,24 @@ impl Lora {
                 && up == [rank, rows * count / pairs, pairs];
             fits.then_some((rank, pairs))
         });
-        let Some((rank, pairs)) = pairs else {
-            return Err(LoraError::Shape {
-                path: self.source.path.clone(),
-                name: name.to_owned(),
-                down: down.shape.dims().to_vec(),
-                up: up.shape.dims().to_vec(),
-                matrix: [cols, rows, count],
-            });
-        };
+        pairs.ok_or_else(|| LoraError::Shape {
+            path: self.source.path.clone(),
+            name: name.to_owned(),
+            down: down.shape.dims().to_vec(),
+            up: up.shape.dims().to_vec(),
+            matrix: [cols, rows, count],
+        })
+    }
+
+    /// Its changes to the `count` matrices of `rows` rows of `cols` values in tensor `name`, which
+    /// it changes: a pair of halves for each, or one pair for all their rows.
+    fn changes(
+        &self,
+        name: &str,
+        [cols, rows, count]: [usize; 3],
+    ) -> Result<Vec<Change>, LoraError> {
+        let [down, up] = self.halves(name).expect("a change of this LoRA");
+        let (rank, pairs) = self.rank_and_pairs(name, [cols, rows, count])?;
         let (down, mut up) = (self.values(name, &down)?, self.values(name, &up)?);
         let scale = self.scale(rank);
         for value in &mut up {
