@@ -1,4 +1,5 @@
 use super::{Config, ConfigError, Feed, Layer, Mixer};
+use crate::attention::kept::Precision;
 use crate::delta::OutputGate;
 use crate::gpu::Bytes;
 use crate::model_files::{Metadata, Value};
@@ -200,11 +201,17 @@ fn shapes_the_engine_does_not_run_are_named() {
 }
 
 /// A token takes a row of every attention layer, the next-token layer's where it drafts: a key and a
-/// value in f16, and an index key in f32.
+/// value in f16 or in 8 bits with an f16 scale for each 32, and an index key in f32.
 #[test]
 fn a_token_takes_rows_of_each_attention_layer() {
-    let config = Config::from_metadata(&nano(&lists(1))).unwrap();
-    let layer = 2 * 256 * 2 + 128 * 4;
-    assert_eq!(config.row_bytes(false), Bytes(8 * layer));
-    assert_eq!(config.row_bytes(true), Bytes(9 * layer));
+    let mut config = Config::from_metadata(&nano(&lists(1))).unwrap();
+    for (kept, value) in [
+        (Precision::Halves, 256 * 2),
+        (Precision::Bytes, 256 + 8 * 2),
+    ] {
+        config.kept = kept;
+        let layer = 2 * value + 128 * 4;
+        assert_eq!(config.row_bytes(false), Bytes(8 * layer));
+        assert_eq!(config.row_bytes(true), Bytes(9 * layer));
+    }
 }

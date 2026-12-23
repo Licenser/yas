@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::attention::{GROUP_DIM, Heads};
 use crate::delta::{DeltaRules, DeltaSizes, OutputGate};
 use crate::gpu::Bytes;
@@ -10,7 +11,6 @@ use crate::model_files::Metadata;
 use crate::rows::{Biased, Score};
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
-use half::f16;
 
 /// The `general.architecture` of Mistral 5's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "nemochonk";
@@ -33,6 +33,8 @@ pub struct Config {
     /// The residual streams of a token.
     pub streams: usize,
     pub attention: Heads,
+    /// How a sequence keeps its keys and values.
+    pub kept: Precision,
     pub indexer: IndexerSizes,
     pub delta: DeltaSizes,
     pub delta_rules: DeltaRules,
@@ -111,6 +113,7 @@ impl Config {
             norm_eps,
             streams,
             attention: attention(read)?,
+            kept: Precision::default(),
             indexer: indexer(read)?,
             delta: delta(read)?,
             delta_rules: DeltaRules {
@@ -148,13 +151,39 @@ impl Config {
     }
 
     /// GPU memory a token takes across the attention layers, the next-token layer's too where
-    /// `next`: its keys and values in f16, and its index key in f32.
+    /// `next`: its keys and values, and its index key.
     #[must_use]
     pub fn row_bytes(&self, next: bool) -> Bytes {
+        self.kept_bytes(next, 1)
+    }
+
+    /// What an attention layer keeps of each position.
+    #[must_use]
+    pub fn kept_heads(&self) -> KeptHeads {
+        KeptHeads {
+            heads: self.attention.keys,
+            dim: self.attention.dim,
+        }
+    }
+}
+
+impl KeepsRows for Config {
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptRows> {
         let attending = self.layers.iter().filter(|l| l.mixer == Mixer::Attention);
-        let layers = attending.count() + usize::from(next && self.next);
-        let rows = 2 * self.attention.keys * self.attention.dim * size_of::<f16>();
-        Bytes(layers * (rows + self.indexer.head_dim * size_of::<f32>()))
+        let layers = attending.count() + usize::from(drafts && self.next);
+        let heads = KeptRows {
+            per: 1,
+            heads: 2 * self.attention.keys,
+            dim: self.attention.dim,
+            form: self.kept.into(),
+        };
+        let index = KeptRows {
+            per: 1,
+            heads: 1,
+            dim: self.indexer.head_dim,
+            form: Form::Floats,
+        };
+        (0..layers).flat_map(move |_| [heads, index])
     }
 }
 

@@ -231,22 +231,26 @@ fn a_drafters_file_brings_the_next_token_layer() {
 /// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
 #[test]
 fn a_model_keeps_the_cache_in_the_precision_asked_for() {
-    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
-    let path = whole.paths().next().unwrap();
-    for (cache_precision, want) in [
-        (None, Precision::Halves),
-        (Some(Precision::Halves), Precision::Halves),
-        (Some(Precision::Bytes), Precision::Bytes),
-    ] {
-        let asked = Asked {
-            cache_precision,
-            ..nothing()
-        };
-        let (opened, _) = Opened::open(path, asked, &Arc::default()).unwrap();
-        let Architecture::Qwen4(config) = opened.architecture else {
-            unreachable!("a Qwen4 model")
-        };
-        assert_eq!(config.attention.kept, want);
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    for whole in [&qwen4, &*nemochonk::fixture::LEVELLED] {
+        let path = whole.paths().next().unwrap();
+        for (cache_precision, want) in [
+            (None, Precision::Halves),
+            (Some(Precision::Halves), Precision::Halves),
+            (Some(Precision::Bytes), Precision::Bytes),
+        ] {
+            let asked = Asked {
+                cache_precision,
+                ..nothing()
+            };
+            let (opened, _) = Opened::open(path, asked, &Arc::default()).unwrap();
+            let kept = match opened.architecture {
+                Architecture::Qwen4(config) => config.attention.kept,
+                Architecture::NemoChonk(config) => config.kept,
+                Architecture::DeepSeek(_) => unreachable!("a model with a precision to choose"),
+            };
+            assert_eq!(kept, want);
+        }
     }
 }
 

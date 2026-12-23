@@ -274,6 +274,18 @@ pub fn among<'a>(
     ram: usize,
 ) -> Model<'a> {
     let config = Config::from_metadata(gguf.metadata()).unwrap();
+    configured(gguf, config, gpus, drafts, experts, ram)
+}
+
+/// [`among`] with the settings `config`.
+pub fn configured<'a>(
+    gguf: &'a ModelFiles,
+    config: Config,
+    gpus: &'a [impl Deref<Target = Gpu>],
+    drafts: bool,
+    experts: usize,
+    ram: usize,
+) -> Model<'a> {
     let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
     let sizes = matrices.map(|(_, tensor)| tensor.mapped().unwrap().len() / config.moe.experts);
     let expert = 2 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);

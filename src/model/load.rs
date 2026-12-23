@@ -192,7 +192,11 @@ impl Architecture {
                 config.attention.kept = precision;
                 Self::Qwen4(config)
             }
-            Self::DeepSeek(_) | Self::NemoChonk(_) => self,
+            Self::NemoChonk(mut config) => {
+                config.kept = precision;
+                Self::NemoChonk(config)
+            }
+            Self::DeepSeek(_) => self,
         }
     }
 
@@ -219,11 +223,8 @@ impl Architecture {
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                 }
             }
-            Self::Qwen4(config) => drafting_itself(config.next.is_some(), Answer::Acts),
-            Self::NemoChonk(config) => drafting_itself(
-                config.next,
-                Answer::Cannot("yas keeps the model's keys and values in f16"),
-            ),
+            Self::Qwen4(config) => drafting_itself(config.next.is_some()),
+            Self::NemoChonk(config) => drafting_itself(config.next),
         })
     }
 
@@ -351,9 +352,9 @@ impl Architecture {
     }
 }
 
-/// What a model can do that drafts with its own next-token layer, where it `has` one, and answers so to
-/// a `cache_precision`.
-fn drafting_itself(has: bool, cache_precision: Answer) -> Answers {
+/// What a model can do that drafts with its own next-token layer, where it `has` one, and keeps its cache
+/// in any precision.
+fn drafting_itself(has: bool) -> Answers {
     let next = if has {
         Answer::Acts
     } else {
@@ -363,7 +364,7 @@ fn drafting_itself(has: bool, cache_precision: Answer) -> Answers {
         drafter: next,
         draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
         own_drafts: next,
-        cache_precision,
+        cache_precision: Answer::Acts,
     }
 }
 

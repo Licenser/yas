@@ -3,7 +3,8 @@
 
 use super::config::Config;
 use super::moe::FEW;
-use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare, Stored};
+use crate::attention::kept::KeyValues;
+use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
 use crate::gpu::{Buffer, GpuError, Slice, Tokens};
 use crate::index::{Exact, IndexHeads, IndexKernels, Seen};
 use crate::products::{self, Written};
@@ -60,8 +61,7 @@ pub(super) struct Indexer<'a> {
 
 /// An attention layer's rows: the key, the value and the index key of each position.
 pub(super) struct Rows {
-    keys: Part<f16>,
-    values: Part<f16>,
+    kept: KeyValues,
     index: Part<f32>,
 }
 
@@ -75,10 +75,8 @@ struct Lists {
 impl Rows {
     /// Those of a sequence of the model `config` describes, before the first token.
     pub fn new(config: &Config) -> Self {
-        let heads = || Part::rows(config.attention.keys * config.attention.dim, 1);
         Self {
-            keys: heads(),
-            values: heads(),
+            kept: KeyValues::new(config.kept_heads(), config.kept),
             index: Part::rows(config.indexer.head_dim, 1),
         }
     }
@@ -89,8 +87,7 @@ impl Rows {
     ///
     /// Those of [`Walk::part`].
     pub fn walk(&mut self, at: usize, walk: &mut Walk) -> Result<(), GpuError> {
-        walk.part(&mut self.keys, at)?;
-        walk.part(&mut self.values, at)?;
+        self.kept.walk(at, walk)?;
         walk.part(&mut self.index, at)
     }
 }
@@ -135,13 +132,15 @@ impl<'a> Attention<'a> {
         };
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(q.len()) }?;
-        let (dim, own) = (heads.dim, HeadsIn::packed(heads.keys, heads.dim));
-        let asking = HeadsIn::packed(heads.queries, dim);
+        let (dim, asking) = (heads.dim, HeadsIn::packed(heads.queries, heads.dim));
         k.prepare_heads(&q, asking, plain, &mut queries, dim, 0, start, tokens)?;
-        for (new, rows) in [(&key, &mut rows.keys), (&value, &mut rows.values)] {
-            let rows = rows.on_gpu_mut();
-            k.prepare_heads(new, own, plain, rows, dim, start, start, tokens)?;
-        }
+        let new = [(&key, plain), (&value, plain)];
+        k.keep(
+            new.map(|(rows, how)| (&**rows, how)),
+            &mut rows.kept,
+            start,
+            tokens,
+        )?;
         let floats = x.floats().expect("the tokens in f32");
         let lists = self
             .indexer
@@ -151,7 +150,7 @@ impl<'a> Attention<'a> {
             counts: Some(&lists.counts),
             ratio: 1,
         });
-        let stored = Stored::Halves([rows.keys.on_gpu(), rows.values.on_gpu()]);
+        let stored = rows.kept.stored();
         let picks = picks.as_ref();
         if (2..=FEW).contains(&tokens) {
             let each = k.attend_each(&queries, stored, heads, start, None, picks)?;

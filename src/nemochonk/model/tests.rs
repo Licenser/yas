@@ -1,4 +1,5 @@
 use super::{FEW, Model, Sequence};
+use crate::attention::kept::Precision;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{Bytes, Own, own_of_each_architecture, several_of_each_architecture};
@@ -7,7 +8,7 @@ use crate::lora::fixture::adapted;
 use crate::model_files::ModelFiles;
 use crate::nemochonk::config::{ARCHITECTURE, Config};
 use crate::nemochonk::fixture::{
-    EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, VOCAB, among, on_each,
+    EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, LEVELLED_LOGIT, VOCAB, among, configured, on_each,
 };
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::SLACK;
@@ -27,6 +28,9 @@ const EVERY: usize = 3 * EXPERTS;
 /// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
 /// same sums gives: long calls of the delta nets round to f16.
 const SUMS: f32 = 4e-3;
+
+/// How far logits lie apart, so measured, where keys and values are rounded to 8 bits.
+const ROUNDED: f32 = 0.25;
 
 /// `n` tokens of a made-up text.
 fn text(n: usize) -> Vec<TokenId> {
@@ -323,11 +327,58 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
     }
 }
 
+/// The model of [`LEVELLED_LOGIT`] on `gpu` alone, its keys and values kept in `kept`.
+fn keeping(gpu: &Own, kept: Precision) -> Model<'_> {
+    let mut config = Config::from_metadata(LEVELLED_LOGIT.metadata()).unwrap();
+    config.kept = kept;
+    configured(
+        &LEVELLED_LOGIT,
+        config,
+        slice::from_ref(gpu),
+        true,
+        EVERY,
+        0,
+    )
+}
+
+/// Keys and values kept in 8 bits give nearly all tokens logits near those of f16, and a token among
+/// a few those it gets alone, bit for bit.
+#[test]
+fn keys_and_values_in_8_bits_give_logits_near_those_of_f16() {
+    let tokens = text(TOKENS + 12);
+    let few = [TOKENS, FEW, 12 - FEW];
+    let alone: Vec<usize> = [TOKENS].into_iter().chain([1; 12]).collect();
+    for gpu in own_of_each_architecture() {
+        let [want, got] = [Precision::Halves, Precision::Bytes].map(|kept| {
+            let model = keeping(&gpu, kept);
+            let logits = each(&model, &tokens, &few);
+            assert!(
+                bits(&logits) == bits(&each(&model, &tokens, &alone)),
+                "alone"
+            );
+            logits
+        });
+        assert!(got != want, "in 8 bits");
+        // Other rounding may turn a token's picks of rows or experts, which moves its logits further.
+        let far = |(got, want): (&[f32], &[f32])| {
+            let apart = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| (g - w).abs() / w.abs().max(1.0));
+            apart.fold(0.0, f32::max)
+        };
+        let rows = got.chunks(VOCAB).zip(want.chunks(VOCAB));
+        let mut apart: Vec<f32> = rows.map(far).collect();
+        apart.sort_by(f32::total_cmp);
+        assert!(apart[apart.len() * 3 / 4] <= ROUNDED, "{apart:?}");
+    }
+}
+
 /// A sequence that went back to a mark, and one saved and restored, read on and draft as one that read
 /// only the tokens up to there.
 #[test]
 fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
-    on_each(|model| {
+    let check = |model: &Model| {
         let tokens = text(TOKENS);
         let (before, after) = tokens.split_at(21);
         let rest = |sequence: &mut Sequence| {
@@ -353,7 +404,11 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
         assert!(rest(&mut marked) == want, "gone back");
         let mut copy = model.restore(saved).unwrap();
         assert!(rest(&mut copy) == want, "a copy");
-    });
+    };
+    on_each(check);
+    for gpu in one_card() {
+        check(&keeping(&gpu, Precision::Bytes));
+    }
 }
 
 /// Whether the model multiplies with the matrix `name`, other than as a routed expert's.
