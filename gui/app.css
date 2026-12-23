@@ -1582,6 +1582,13 @@ select {
     transition-property: background-color, color, filter, transform;
   }
 
+  /* The drawing glides to each state until the next one comes. */
+  .glados__map rect,
+  .glados__map path {
+    transition: 250ms linear;
+    transition-property: fill, stroke, width;
+  }
+
   .lit .sign__lit {
     animation: strike 1.2s linear;
   }

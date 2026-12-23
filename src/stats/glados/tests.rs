@@ -1,4 +1,4 @@
-use super::Watch;
+use super::{SPAN, Watch};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
@@ -99,6 +99,25 @@ fn asks_within_half_a_gap_share_a_cut() {
     watch.publish(&mut stepped(1), || Some(now()), later(start, 1_100));
     assert_eq!(watch.cut(later(start, 1_300), EVERY), cut);
     assert_eq!(steps(&watch, later(start, 2_000)), 1);
+}
+
+/// A page that asks more often than once a span is shown the whole span each time, and one that misses some asks is
+/// still watching.
+#[test]
+fn each_cut_of_many_shows_the_whole_span() {
+    let watch = Watch::default();
+    let start = Instant::now();
+    let often = SPAN / 4;
+    let steps = |at: Instant| watch.cut(at, often).flows.steps.0;
+    assert_eq!(steps(start), 0);
+    for (ask, shown) in (1..).zip([1, 3, 7, 15, 30, 60, 120]) {
+        let at = start + often * ask;
+        watch.publish(&mut stepped(1 << (ask - 1)), || Some(now()), at);
+        assert_eq!(steps(at), shown, "ask {ask}");
+    }
+    let late = start + often * 7 + SPAN * 2;
+    watch.publish(&mut stepped(5), || Some(now()), late);
+    assert_eq!(steps(late), 5);
 }
 
 /// A cut holds the latest moves made since the cut before, and none over a lane that made none since.

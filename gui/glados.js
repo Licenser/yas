@@ -3,8 +3,11 @@
 import { fill, tell as say } from "./charts.js";
 import { KEY, Refused, Server } from "./server.js";
 
-// The pause between two asks for the scene, in milliseconds, which the server is told.
-const EVERY = 1000;
+// The pause between two asks for the scene, in milliseconds, which the server is told, and over which the style sheet
+// has the drawing glide to the next.
+const EVERY = 250;
+// How long a move's dot takes along its link, in milliseconds.
+const RUN = 1000;
 const NS = "http://www.w3.org/2000/svg";
 
 const view = document.getElementById("glados");
@@ -121,8 +124,7 @@ const PICTURES = { drive, dimms, chips, package: package_, die };
 // How busy a part was, as a bar under its picture on a track as long as 100%; past its end where above that.
 function meter(group, w, h, saturation, body) {
   rect(group, 0, h - 5, w, 5, BORDER, { rx: 2 });
-  if (saturation === null) return;
-  rect(group, 0, h - 5, Math.min(saturation, 1) * w, 5, body, { rx: 2 });
+  rect(group, 0, h - 5, Math.min(saturation ?? 0, 1) * w, 5, body, { rx: 2 });
   if (saturation > 1) rect(group, w - 4, h - 8, 4, 11, ACCENT);
 }
 
@@ -176,17 +178,20 @@ function drawLabel(layer, label, lettering, key) {
   });
 }
 
+// The share of a round by which places taken in turn lie apart evenly, however many are taken.
+const GOLDEN = 0.618;
+
 const curve = ([a, b, c, d]) => `M${a.x},${a.y} C${b.x},${b.y} ${c.x},${c.y} ${d.x},${d.y}`;
 
-// Dots `width` wide that run along the link for each of the latest moves of `way`, forwards where it goes as
-// drawn.
+// Dots `width` wide that run along the link for each of the latest moves of `way`, forwards where it goes as drawn,
+// each in a place of its own however many there are.
 function drawMoves(layer, id, way, forward, width) {
   way.recent.forEach((move, at) => {
     const fill = move.by === "plan" ? INK : ACCENT;
     const dot = element("circle", { r: width / 2, fill, stroke: DARK }, layer);
     const motion = element("animateMotion", {
-      dur: `${EVERY}ms`,
-      begin: `-${(at * EVERY) / way.recent.length}ms`,
+      dur: `${RUN}ms`,
+      begin: `-${Math.round(((at * GOLDEN) % 1) * RUN)}ms`,
       repeatCount: "indefinite",
       keyPoints: forward ? "0;1" : "1;0",
       keyTimes: "0;1",
@@ -212,6 +217,22 @@ function drawLink(lines, moving, link, key, dot) {
   element("path", { d, fill: "none", stroke: "transparent", "stroke-width": 18, "data-hover": key }, lines);
 }
 
+// Changes `shown` to what `made` is, but for what is the same, so that what stays can glide.
+function morph(shown, made) {
+  for (const { name } of [...shown.attributes]) if (!made.hasAttribute(name)) shown.removeAttribute(name);
+  for (const { name, value } of made.attributes) if (shown.getAttribute(name) !== value) shown.setAttribute(name, value);
+  const old = [...shown.childNodes];
+  const next = [...made.childNodes];
+  next.forEach((child, at) => {
+    const its = old[at];
+    if (!its) shown.append(child);
+    else if (its.nodeName !== child.nodeName) its.replaceWith(child);
+    else if (child.nodeType !== Node.TEXT_NODE) morph(its, child);
+    else if (its.data !== child.data) its.data = child.data;
+  });
+  for (const gone of old.slice(next.length)) gone.remove();
+}
+
 function draw(scene) {
   say(summary, scene.summary);
   fill(
@@ -232,7 +253,8 @@ function draw(scene) {
   const ground = element("rect", { width, height, fill: PLANE });
   const [cards, lines, parts, moving, labels] = [0, 1, 2, 3, 4].map(() => element("g"));
   moving.setAttribute("pointer-events", "none");
-  map.replaceChildren(ground, cards, lines, parts, moving, labels);
+  const whole = element("g");
+  whole.append(ground, cards, lines, parts, moving, labels);
   for (const frame of scene.cards) drawCard(cards, frame);
   scene.links.forEach((link, at) => {
     const key = `link-${at}`;
@@ -246,6 +268,8 @@ function draw(scene) {
     drawPart(parts, part, key);
     drawLabel(labels, part.label, scene.lettering, key);
   });
+  if (map.firstChild) morph(map.firstChild, whole);
+  else map.append(whole);
 }
 
 // Shows the scene when there is one, else `text` alone in its place.

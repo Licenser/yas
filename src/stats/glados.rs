@@ -1,10 +1,11 @@
 //! What a page that watches GLADOS's work is shown: while one asks, the engine adds what moved and
-//! ran, and each ask cuts what was added since the cut before into a scene.
+//! ran, and each ask draws what was added over the last while as a scene.
 
 #[cfg(test)]
 mod tests;
 
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -13,10 +14,13 @@ use yas_plan::flow::{Flows, Now};
 use yas_plan::machine::Machine;
 use yas_plan::scene::{Names, Scene, scene};
 
+/// How far back a page is shown what moved and ran, however often it asks: long enough for steady figures.
+const SPAN: Duration = Duration::from_secs(1);
+
 /// What `/api/glados` gives.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Glados {
-    /// GLADOS's machine and its work since the cut before, once GLADOS has a machine and told where things stand.
+    /// GLADOS's machine and its work over the last while, once GLADOS has a machine and told where things stand.
     scene: Option<Scene>,
 }
 
@@ -29,13 +33,14 @@ struct Asked {
 }
 
 impl Asked {
-    /// Whether no page asked for two gaps, so that none watches.
+    /// Whether no page asked for two gaps, and two spans, so that none watches.
     fn lapsed(&self, at: Instant) -> bool {
-        at.saturating_duration_since(self.at) > self.gap.saturating_mul(2)
+        at.saturating_duration_since(self.at) > 2 * self.gap.max(SPAN)
     }
 }
 
-/// What moved and ran between two cuts, and where things stood at the second.
+/// What moved and ran over the span before a moment, or since the cut before where that is longer ago, and where things
+/// stood then.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Cut {
     at: Instant,
@@ -55,6 +60,8 @@ struct Shared {
     /// What moved and ran since the last cut.
     total: Flows,
     now: Option<Now>,
+    /// What each cut of the last span added, the oldest first, and when it was made.
+    past: VecDeque<(Instant, Flows)>,
     /// Where things stood when the last answer's moves were done, watched or not.
     rest: Option<Now>,
     /// The last cut.
@@ -66,6 +73,7 @@ impl Shared {
     fn forget(&mut self) {
         self.total = Flows::default();
         self.now = None;
+        self.past.clear();
         self.cut = None;
     }
 }
@@ -127,7 +135,7 @@ impl Watch {
     }
 
     /// Has the cut ready that a page asking at `at`, and again every `every`, is shown: the last if made
-    /// within half a gap, else one of all added since; gives what `with` makes of it and of GLADOS's machine.
+    /// within half a gap, else a new one; gives what `with` makes of it and of GLADOS's machine.
     /// The engine records from now on.
     fn ready<T>(
         &self,
@@ -148,16 +156,25 @@ impl Watch {
             machine,
             total,
             now,
+            past,
             rest,
             cut,
             ..
         } = &mut *shared;
         cut.take_if(|cut| at.saturating_duration_since(cut.at) >= gap / 2);
-        let cut = cut.get_or_insert_with(|| Cut {
-            at,
-            flows: mem::take(total),
-            now: now.as_ref().or(rest.as_ref()).cloned(),
-            shown: None,
+        let cut = cut.get_or_insert_with(|| {
+            past.retain(|(made, _)| at.saturating_duration_since(*made) < SPAN);
+            past.push_back((at, mem::take(total)));
+            let mut flows = Flows::default();
+            for (_, added) in past.iter() {
+                flows += added;
+            }
+            Cut {
+                at,
+                flows,
+                now: now.as_ref().or(rest.as_ref()).cloned(),
+                shown: None,
+            }
         });
         with(cut, machine.as_ref())
     }
