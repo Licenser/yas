@@ -1,13 +1,14 @@
 //! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
 use crate::engine::{Engine, Event, SubmitError, Taken};
-use crate::installed::{Installed, ModelName, NameError};
+use crate::installed::{AskedLora, Installed, LoraEntry, ModelName, NameError};
+use crate::lora;
 use crate::markdown::to_html;
 use crate::openai::{
     AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
     ChatCompletionRequest, Choice, ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Model, ModelId, ModelList,
-    Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
+    ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Lora, Model, ModelId,
+    ModelList, Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
 };
 use crate::stats::glados::Glados;
 use crate::stats::{Experts, Heat, Stats};
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::mem;
+use std::path::absolute;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -169,8 +171,45 @@ fn bearer_token(authorization: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-/// The model that answers, then the others that are installed.
+/// The installed LoRAs, those that cannot be read left out with a warning.
+fn installed_loras(installed: &Installed) -> Vec<(ModelName, LoraEntry)> {
+    let names = installed.lora_names().unwrap_or_else(|err| {
+        tracing::warn!("cannot list the installed LoRAs: {err}");
+        Vec::new()
+    });
+    let read = names.into_iter().filter_map(|name| {
+        let entry = installed.find_lora(&name).unwrap_or_else(|err| {
+            tracing::warn!("cannot list the LoRA {name}: {err}");
+            None
+        });
+        Some((name, entry?))
+    });
+    read.collect()
+}
+
+/// Those of the `installed` LoRAs that are for the model `id`, and those among the `loaded` ones it answers with.
+fn fitting(
+    id: &ModelId,
+    installed: &[(ModelName, LoraEntry)],
+    loaded: &[lora::Source],
+) -> Vec<Lora> {
+    let fitting = installed.iter().filter_map(|(name, entry)| {
+        let on =
+            (loaded.iter()).find(|lora| absolute(&lora.path).is_ok_and(|path| path == entry.lora));
+        let made = entry.models.iter().any(|model| model.to_string() == id.0);
+        (made || on.is_some()).then(|| Lora {
+            id: name.to_string(),
+            loaded: on.is_some(),
+            scale: on.map_or(entry.scale, |lora| lora.scale),
+        })
+    });
+    fitting.collect()
+}
+
+/// The model that answers, then the others that are installed, each with the LoRAs for it.
 async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
+    let loras = api.models.installed.as_ref().map(installed_loras);
+    let loras = loras.unwrap_or_default();
     let model = |id| Model {
         id,
         created: api.started,
@@ -178,6 +217,7 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
         loaded: false,
         reasoning_efforts: Vec::new(),
         thinking: None,
+        loras: Vec::new(),
     };
     let loaded = api.engine().ok().map(|engine| Model {
         loaded: true,
@@ -185,6 +225,7 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
             .map(|level| level.effort)
             .collect(),
         thinking: Some(engine.prompter().menu()),
+        loras: fitting(engine.model(), &loras, &api.load.loras()),
         ..model(engine.model().clone())
     });
     let names = api.models.installed.as_ref().map(Installed::names);
@@ -196,7 +237,10 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
     for name in names.into_iter().flatten() {
         let id = ModelId(name.to_string());
         if data.first().is_none_or(|loaded| loaded.id != id) {
-            data.push(model(id));
+            data.push(Model {
+                loras: fitting(&id, &loras, &[]),
+                ..model(id)
+            });
         }
     }
     Json(ModelList { data })
@@ -204,14 +248,18 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
 
 /// The installed model that is to answer.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Wanted {
     model: String,
+    /// The installed LoRAs it answers with; none for those it was installed with.
+    #[serde(default)]
+    loras: Vec<AskedLora>,
 }
 
-/// Has another installed model answer in place of the loaded one: told as soon as its files are found fit, its load
+/// Has another installed model answer in place of the loaded one, or that one with other LoRAs: told as soon as its files are found fit, its load
 /// is then told of as any.
 async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>, ApiError> {
-    let Wanted { model } =
+    let Wanted { model, loras } =
         serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let name: ModelName =
         (model.parse()).map_err(|err: NameError| ApiError::BadRequest(err.to_string()))?;
@@ -221,7 +269,19 @@ async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>,
         Ok(_) => return Err(ApiError::Unknown(name)),
         Err(err) => return Err(ApiError::BadRequest(err.to_string())),
     }
-    match api.models.switch(name).await {
+    for AskedLora { id, scale } in &loras {
+        if scale.is_some_and(|scale| !scale.is_finite()) {
+            let told = format!("the scale of {id} is too large");
+            return Err(ApiError::BadRequest(told));
+        }
+        let found = api.models.installed.as_ref().map(|all| all.find_lora(id));
+        match found.transpose() {
+            Ok(Some(Some(_))) => {}
+            Ok(_) => return Err(ApiError::UnknownLora(id.clone())),
+            Err(err) => return Err(ApiError::BadRequest(err.to_string())),
+        }
+    }
+    match api.models.switch(name, loras).await {
         Some(begins) => begins?,
         None => return Err(ApiError::Ending),
     }
@@ -561,6 +621,8 @@ enum ApiError {
     Loading,
     #[error("no model called {0} is installed")]
     Unknown(ModelName),
+    #[error("no LoRA called {0} is installed")]
+    UnknownLora(ModelName),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the server is shutting down")]
@@ -579,7 +641,7 @@ impl ApiError {
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Unknown(_) => StatusCode::NOT_FOUND,
+            Self::Unknown(_) | Self::UnknownLora(_) => StatusCode::NOT_FOUND,
             Self::Refused(Refusal::Busy) => StatusCode::CONFLICT,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NoModel | Self::Loading | Self::Ending | Self::Submit(SubmitError::Full) => {
@@ -595,6 +657,7 @@ impl ApiError {
         let (kind, code) = match self {
             Self::BadRequest(_)
             | Self::Unknown(_)
+            | Self::UnknownLora(_)
             | Self::Refused(_)
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 (ErrorKind::InvalidRequestError, None)

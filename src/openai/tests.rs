@@ -795,6 +795,7 @@ proptest! {
                     reasoning_efforts: Vec::new(),
                     loaded: true,
                     thinking: Some(ThinkingMenu::new(&[], TokenCount(0))),
+                    loras: Vec::new(),
                 })
                 .collect(),
         };

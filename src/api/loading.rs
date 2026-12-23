@@ -2,6 +2,7 @@
 
 use super::ApiError;
 use crate::engine::Engine;
+use crate::lora;
 use crate::progress::{LoadProgress, Phase, Snapshot, Tally};
 use indicatif::HumanBytes;
 use serde::Serialize;
@@ -18,6 +19,8 @@ struct Current {
     /// How far its load has come; none before the first load.
     progress: Option<Arc<LoadProgress>>,
     engine: Option<Arc<Engine>>,
+    /// The LoRAs the engine's model answers with.
+    loras: Vec<lora::Source>,
     /// Why the model last asked for is not the one that answers.
     failure: Option<String>,
 }
@@ -29,15 +32,17 @@ impl Load {
         *self.current() = Current {
             progress: Some(progress),
             engine: None,
+            loras: Vec::new(),
             failure,
         };
     }
 
-    /// Hands over the loaded model's engine, which answers from then on.
-    pub fn ready(&self, engine: Engine) {
+    /// Hands over the engine of the model loaded with `loras`, which answers from then on.
+    pub fn ready(&self, engine: Engine, loras: Vec<lora::Source>) {
         // Both change under one lock, so a client told that the model is ready is answered.
         let mut current = self.current();
         current.engine = Some(Arc::new(engine));
+        current.loras = loras;
         current.enter(Phase::Ready);
     }
 
@@ -61,6 +66,11 @@ impl Load {
             (None, None | Some(Phase::Failed)) => Err(ApiError::NoModel),
             (None, Some(_)) => Err(ApiError::Loading),
         }
+    }
+
+    /// The LoRAs the loaded model answers with.
+    pub(super) fn loras(&self) -> Vec<lora::Source> {
+        self.current().loras.clone()
     }
 
     /// The load as it stands, once there is one.

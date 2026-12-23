@@ -1,7 +1,7 @@
 use super::{Chosen, ChosenError, Cli, Command, Manage, ModelOptions, Serving, data_folder};
 use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal};
-use crate::installed::{Entry, Installed};
+use crate::installed::{Entry, Installed, LoraEntry};
 use crate::model::asked::DraftSource;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -183,6 +183,45 @@ fn a_lora_is_chosen_by_its_name() {
     assert!(error.contains("not for small"), "{error}");
 }
 
+/// Other LoRAs leave the rest of what a model was started with; without any it has those it was installed with.
+#[test]
+fn a_model_changes_its_loras_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let entry = Entry {
+        model: "/m.gguf".into(),
+        lora: vec!["/own.gguf".to_owned().into()],
+        ..Entry::default()
+    };
+    installed.add(&"tiny".parse().unwrap(), entry).unwrap();
+    let pi = LoraEntry {
+        lora: "/pi.gguf".into(),
+        scale: 0.5,
+        models: vec!["tiny".parse().unwrap()],
+    };
+    installed.add_lora(&"pi".parse().unwrap(), pi).unwrap();
+    let args = [
+        "yas",
+        "run",
+        "tiny",
+        "--lora",
+        "/x.gguf",
+        "--drafter",
+        "/d.gguf",
+    ];
+    let first = choose(&args, &installed).unwrap();
+    let with = |loras: &[&str]| {
+        let loras = loras.iter().map(|&lora| lora.to_owned().into()).collect();
+        first.with_loras(loras, &installed)
+    };
+    for (loras, want) in [(&[][..], "/own.gguf"), (&["pi:2"], "/pi.gguf")] {
+        let next = with(loras).unwrap();
+        assert_eq!(next.loras(), [want.to_owned().into()]);
+        assert_eq!(next.options.asked().drafts, first.options.asked().drafts);
+    }
+    assert!(with(&["tau"]).is_err());
+}
+
 /// The next model takes over what was asked of the machine, but no file of the model before, nor what only a drafter
 /// it lacks could use; a file is no installed model.
 #[test]
@@ -217,7 +256,7 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
     ];
     let first = serving(Cli::try_parse_from(first).unwrap());
     let next = |name: &str| {
-        let chosen = first.switched(&name.parse().unwrap(), &installed)?;
+        let chosen = first.switched(&name.parse().unwrap(), Vec::new(), &installed)?;
         Ok::<_, ChosenError>(chosen.options.asked())
     };
     let plain = next("plain").unwrap();

@@ -294,8 +294,8 @@ impl Host {
         }
     }
 
-    /// Loads the model `switch` names in place of `running`, or that again where the load fails. Gives the model that
-    /// answers then, if any.
+    /// Loads the model `switch` names in place of `running`, or that again where the load fails; one that runs with the
+    /// same LoRAs already runs on. Gives the model that answers then, if any.
     async fn switch(
         self: &Arc<Self>,
         switch: Switch,
@@ -303,19 +303,32 @@ impl Host {
         gone: &mut Option<Gone>,
     ) -> Option<Running> {
         let name = switch.name.clone();
-        if (running.as_ref()).is_some_and(|model| model.chosen.name.as_ref() == Some(&name)) {
-            switch.answer(Ok(()));
-            return running;
-        }
+        let same = (running.as_ref()).filter(|model| model.chosen.name.as_ref() == Some(&name));
+        let same = same.map(|model| model.chosen.clone());
         // The model that runs answers on until the next one's files are found fit.
-        let (host, next) = (Arc::clone(self), name.clone());
+        let (host, next, loras) = (Arc::clone(self), name.clone(), switch.loras.clone());
         let opened = aside(move || {
             let installed = cli::installed().ok_or(StartError::NoHome)?;
-            let chosen = host.serving.switched(&next, &installed)?;
-            host.open(chosen, Arc::default())
+            let loras = loras.iter().map(|lora| installed.asked_lora(lora, &next));
+            let loras = loras.collect::<Result<_, _>>()?;
+            let chosen = match same {
+                Some(same) => {
+                    let chosen = same.with_loras(loras, &installed)?;
+                    if chosen.loras() == same.loras() {
+                        return Ok(None);
+                    }
+                    chosen
+                }
+                None => host.serving.switched(&next, loras, &installed)?,
+            };
+            host.open(chosen, Arc::default()).map(Some)
         });
         let fit = match opened.await {
-            Ok(fit) => fit,
+            Ok(Some(fit)) => fit,
+            Ok(None) => {
+                switch.answer(Ok(()));
+                return running;
+            }
             Err(error) => {
                 switch.answer(Err(Refusal::Unfit(error.to_string())));
                 return running;
@@ -452,7 +465,7 @@ impl Host {
         tracing::info!(
             "loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation"
         );
-        self.load.ready(engine);
+        self.load.ready(engine, chosen.loras().to_vec());
         let running = Running {
             chosen,
             engine: thread,

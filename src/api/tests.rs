@@ -3,7 +3,7 @@ use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
 use crate::gpu::Bytes;
-use crate::installed::{Entry, Installed};
+use crate::installed::{AskedLora, Entry, Installed, LoraEntry};
 use crate::markdown::to_html;
 use crate::model_files::{Metadata, Value as Stated};
 use crate::openai::{
@@ -123,7 +123,7 @@ fn app(load: Arc<Load>) -> Router {
 fn loaded(engine: Engine) -> Arc<Load> {
     let load = Arc::new(Load::default());
     load.begin(Arc::default(), None);
-    load.ready(engine);
+    load.ready(engine, Vec::new());
     load
 }
 
@@ -284,6 +284,84 @@ async fn clients_switch_between_the_installed_models() {
     assert_eq!(ending, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// Each model is listed with the LoRAs for it, the loaded one with those it answers with as well, however they were
+/// given; a switch carries installed LoRAs alone, never a file, each with a scale of its own or none.
+#[tokio::test]
+async fn clients_choose_among_the_loras_for_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    for name in ["another", MODEL] {
+        let entry = Entry {
+            model: "m.gguf".into(),
+            ..Entry::default()
+        };
+        installed.add(&name.parse().unwrap(), entry).unwrap();
+    }
+    for (name, scale, model) in [
+        ("on", 1.0, MODEL),
+        ("off", 0.5, MODEL),
+        ("given", 1.0, "another"),
+    ] {
+        let entry = LoraEntry {
+            lora: format!("/{name}.gguf").into(),
+            scale,
+            models: vec![model.parse().unwrap()],
+        };
+        installed.add_lora(&name.parse().unwrap(), entry).unwrap();
+    }
+    let load = Arc::new(Load::default());
+    load.begin(Arc::default(), None);
+    let on = ["/on.gguf:2", "/given.gguf"].map(|lora| lora.parse().unwrap());
+    load.ready(handle(1000, 1).0, on.to_vec());
+    let (models, mut switches) = Models::new(Some(installed));
+    let app = router(load, models, None);
+    let list = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let list = json_of(&call(app.clone(), list).await.1);
+    assert_eq!(
+        list["data"][0]["loras"],
+        json!([
+            {"id": "given", "loaded": true, "scale": 1.0},
+            {"id": "off", "loaded": false, "scale": 0.5},
+            {"id": "on", "loaded": true, "scale": 2.0},
+        ])
+    );
+    assert_eq!(
+        list["data"][1]["loras"],
+        json!([{"id": "given", "loaded": false, "scale": 1.0}])
+    );
+
+    let asked = |loras: Value| {
+        let body = json!({"model": MODEL, "loras": loras}).to_string();
+        Request::post("/api/model").body(Body::from(body)).unwrap()
+    };
+    for (loras, status) in [
+        (json!([{"id": "absent"}]), StatusCode::NOT_FOUND),
+        (
+            json!([{"id": "on"}, {"id": "/on.gguf"}]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!([{"id": "on", "scale": 1e300}]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!(["on"]), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(call(app.clone(), asked(loras)).await.0, status);
+    }
+    let answers = async {
+        let switch = switches.recv().await.unwrap();
+        let want = [("on", None), ("off", Some(0.5))].map(|(id, scale)| AskedLora {
+            id: id.parse().unwrap(),
+            scale,
+        });
+        assert_eq!(switch.loras, want);
+        switch.answer(Ok(()));
+    };
+    let both = asked(json!([{"id": "on"}, {"id": "off", "scale": 0.5}]));
+    let (told, ()) = tokio::join!(call(app, both), answers);
+    assert_eq!(told.0, StatusCode::OK);
+}
+
 /// Why a model asked for does not answer is told beside the one loaded in its place, and until the next load; a
 /// load that fails for good leaves no model.
 #[tokio::test]
@@ -292,7 +370,7 @@ async fn a_failed_load_is_told_of() {
     let load = Arc::new(Load::default());
     let app = app(Arc::clone(&load));
     load.begin(Arc::default(), Some("torn".into()));
-    load.ready(engine);
+    load.ready(engine, Vec::new());
     let shown = json_of(&call(app.clone(), loading()).await.1);
     assert_eq!(
         (&shown["phase"], &shown["failure"]),
@@ -848,7 +926,7 @@ async fn completion_waits_until_the_model_is_loaded() {
         json_of(&call(app.clone(), models).await.1)["data"],
         json!([])
     );
-    load.ready(engine);
+    load.ready(engine, Vec::new());
     assert_eq!(call(app.clone(), chat(&json!({}))).await.0, StatusCode::OK);
     assert_eq!(json_of(&call(app, loading()).await.1)["phase"], "ready");
 }
@@ -872,7 +950,7 @@ async fn a_model_gives_way_to_the_next() {
         (&json!("opening"), &Value::Null)
     );
     let (next, _requests) = engine(vec![finish(FinishReason::Stop, 3, 3, 0)]);
-    load.ready(next);
+    load.ready(next, Vec::new());
     assert_eq!(call(app, chat(&json!({}))).await.0, StatusCode::OK);
 }
 

@@ -1,6 +1,6 @@
 //! Which installed model answers, as clients ask.
 
-use crate::installed::{Installed, ModelName};
+use crate::installed::{AskedLora, Installed, ModelName};
 use tokio::sync::{mpsc, oneshot};
 
 /// The installed models, and the way to have another of them answer.
@@ -12,6 +12,8 @@ pub struct Models {
 /// A client's wish that the installed model `name` answers from now on.
 pub struct Switch {
     pub name: ModelName,
+    /// The installed LoRAs it answers with; none for those it was installed with.
+    pub loras: Vec<AskedLora>,
     reply: oneshot::Sender<Result<(), Refusal>>,
 }
 
@@ -36,10 +38,15 @@ impl Models {
         (models, asked)
     }
 
-    /// Asks for a switch to `name`; what became of it, or nothing where the server is ending.
-    pub(super) async fn switch(&self, name: ModelName) -> Option<Result<(), Refusal>> {
+    /// Asks for a switch to `name` with `loras`; what became of it, or nothing where the server is ending.
+    pub(super) async fn switch(
+        &self,
+        name: ModelName,
+        loras: Vec<AskedLora>,
+    ) -> Option<Result<(), Refusal>> {
         let (reply, replied) = oneshot::channel();
-        self.switches.send(Switch { name, reply }).await.ok()?;
+        let switch = Switch { name, loras, reply };
+        self.switches.send(switch).await.ok()?;
         replied.await.ok()
     }
 }

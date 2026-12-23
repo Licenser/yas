@@ -991,6 +991,19 @@ pub struct Model {
     pub reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingMenu>,
+    /// The installed LoRAs that it can answer with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<Lora>,
+}
+
+/// An installed LoRA, as a model can answer with it.
+#[derive(Debug, Serialize)]
+pub struct Lora {
+    pub id: String,
+    /// Whether the model answers with it now.
+    pub loaded: bool,
+    /// How many times over its changes apply, or would.
+    pub scale: f32,
 }
 
 /// The body of an error response.

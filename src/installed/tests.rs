@@ -1,4 +1,4 @@
-use super::{Entry, Installed, InstalledError, LoraEntry, ModelName};
+use super::{AskedLora, Entry, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora::Source;
 use std::fs;
 use std::path::Path;
@@ -90,8 +90,8 @@ fn a_lora_and_a_model_never_share_a_name() {
     assert_eq!(installed.names().unwrap(), [name("m")]);
 }
 
-/// A LoRA written by hand applies once over unless it says otherwise, its scale multiplies the asked one, and it goes
-/// only with its models; what is no name is a file.
+/// A LoRA written by hand applies once over unless it says otherwise, its scale multiplies the command line's but gives way
+/// to a client's, and it goes only with its models; what is no name is a file.
 #[test]
 fn a_lora_is_asked_for_by_name_or_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -113,6 +113,14 @@ fn a_lora_is_asked_for_by_name_or_file() {
     assert_eq!(ask("pi", Some("m")).unwrap(), file(1.0));
     write("scale = 0.5");
     assert_eq!(ask("pi:3", None).unwrap(), file(1.5));
+    let client = |scale, model: &str| {
+        let id = name("pi");
+        installed.asked_lora(&AskedLora { id, scale }, &name(model))
+    };
+    assert_eq!(client(None, "m").unwrap(), file(0.5));
+    assert_eq!(client(Some(3.0), "m").unwrap(), file(3.0));
+    let other = client(None, "n");
+    assert!(matches!(other, Err(InstalledError::NotFor { .. })));
     let other = ask("pi", Some("n"));
     assert!(matches!(other, Err(InstalledError::NotFor { .. })));
     let unknown = ask("tau", Some("m"));

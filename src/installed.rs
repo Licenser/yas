@@ -103,6 +103,15 @@ pub struct LoraEntry {
     pub models: Vec<ModelName>,
 }
 
+/// An installed LoRA that a client asks for.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedLora {
+    pub id: ModelName,
+    /// How many times over its changes apply; none for the scale it was installed with.
+    pub scale: Option<f32>,
+}
+
 /// The scale of a LoRA that applies as it was trained.
 fn once() -> f32 {
     1.0
@@ -248,16 +257,48 @@ impl Installed {
             let there = asked.path.exists();
             return (there.then_some(asked)).ok_or(InstalledError::UnknownLora(name));
         };
-        if let Some(model) = model.filter(|model| !entry.models.contains(model)) {
-            return Err(InstalledError::NotFor {
-                path: self.lora_path(&name),
-                lora: name,
-                model: model.clone(),
-            });
+        if let Some(model) = model {
+            self.check_for(&name, &entry, model)?;
         }
         Ok(lora::Source {
             path: entry.lora,
             scale: entry.scale * asked.scale,
+        })
+    }
+
+    /// The file and scale of the installed LoRA `asked`, for the installed `model`.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError`] when it is not installed, or not for `model`.
+    pub fn asked_lora(
+        &self,
+        asked: &AskedLora,
+        model: &ModelName,
+    ) -> Result<lora::Source, InstalledError> {
+        let entry = (self.find_lora(&asked.id)?)
+            .ok_or_else(|| InstalledError::UnknownLora(asked.id.clone()))?;
+        self.check_for(&asked.id, &entry, model)?;
+        Ok(lora::Source {
+            path: entry.lora,
+            scale: asked.scale.unwrap_or(entry.scale),
+        })
+    }
+
+    /// Checks that the LoRA `name`, installed as `entry`, is for `model`.
+    fn check_for(
+        &self,
+        name: &ModelName,
+        entry: &LoraEntry,
+        model: &ModelName,
+    ) -> Result<(), InstalledError> {
+        if entry.models.contains(model) {
+            return Ok(());
+        }
+        Err(InstalledError::NotFor {
+            lora: name.clone(),
+            model: model.clone(),
+            path: self.lora_path(name),
         })
     }
 
