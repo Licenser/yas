@@ -75,16 +75,14 @@ function dimms(group, w, h, body) {
   }
 }
 
-// Memory chips on a card's board, the chips coloured by the saturation.
+// The memory chips of a graphics card, coloured by the saturation.
 function chips(group, w, h, body) {
-  rect(group, 0, 0, w, h - 10, RAISED, { rx: 4, stroke: BORDER });
-  const size = Math.min((w - 50) / 4, (h - 30) / 2);
+  const [wide, tall] = [(w - 24) / 4, (h - 8) / 2];
   for (let row = 0; row < 2; row++) {
     for (let at = 0; at < 4; at++) {
-      const x = 14 + at * (size + 8);
-      const y = 8 + row * (size + 6);
-      rect(group, x, y, size, size, body, { rx: 2, stroke: DARK, "stroke-width": 1.5 });
-      rect(group, x + size * 0.15, y + size * 0.15, size * 0.7, size * 0.7, "none", { stroke: DARK, "stroke-width": 0.6 });
+      const [x, y] = [at * (wide + 8), row * (tall + 8)];
+      rect(group, x, y, wide, tall, body, { rx: 2, stroke: DARK, "stroke-width": 1.5 });
+      rect(group, x + 5, y + 5, wide - 10, tall - 10, "none", { stroke: DARK, "stroke-width": 0.6 });
     }
   }
 }
@@ -104,25 +102,25 @@ function package_(group, w, h, body) {
   element("path", { d: `M${x + 4},${side - 4} l8,0 l-8,-8 z`, fill: GOLD }, group);
 }
 
-// A graphics card: its bracket, board and slot contacts, the die coloured by the saturation.
-function card(group, w, h, body) {
-  rect(group, 0, 0, 9, h - 8, METAL, { rx: 1 });
-  for (let at = 0; at < 4; at++) rect(group, 3, 10 + at * 16, 3, 9, DARK, { rx: 1 });
-  rect(group, 12, 4, w - 12, h - 26, RAISED, { rx: 4, stroke: BORDER });
-  contacts(group, 50, h - 22, 28, 2, 8, 4);
-  rect(group, 50 + 11 * 4, h - 22, 3, 8, PLANE);
-  const side = h - 40;
-  const x = 12 + (w - 12 - side) / 2;
-  rect(group, x, 11, side, side, DARK, { rx: 3, stroke: METAL });
-  rect(group, x + side * 0.2, 11 + side * 0.2, side * 0.6, side * 0.6, body, { rx: 2 });
-  for (let at = 0; at < 3; at++) rect(group, 22 + at * 14, 12, 10, 10, "#2f3138", { rx: 2 });
+// The chip of a graphics card, its die coloured by the saturation.
+function die(group, w, h, body) {
+  const side = h - 6;
+  const x = (w - side) / 2;
+  rect(group, x, 0, side, side, DARK, { rx: 3, stroke: METAL });
+  rect(group, x + side * 0.2, side * 0.2, side * 0.6, side * 0.6, body, { rx: 2 });
 }
 
-const PICTURES = { drive, dimms, chips, package: package_, card };
+// A graphics card's board, with its contacts where the link to it arrives.
+function drawCard(layer, { x, y, width, height }) {
+  rect(layer, x, y, width, height, RAISED, { rx: 6, stroke: BORDER });
+  contacts(layer, x - 6, y + 28, 9, 10, 3, 6, false);
+}
 
-// How busy a part was, as a bar under its picture; past its end where above 100%.
+const PICTURES = { drive, dimms, chips, package: package_, die };
+
+// How busy a part was, as a bar under its picture on a track as long as 100%; past its end where above that.
 function meter(group, w, h, saturation, body) {
-  rect(group, 0, h - 5, w, 5, DARK, { rx: 2 });
+  rect(group, 0, h - 5, w, 5, BORDER, { rx: 2 });
   if (saturation === null) return;
   rect(group, 0, h - 5, Math.min(saturation, 1) * w, 5, body, { rx: 2 });
   if (saturation > 1) rect(group, w - 4, h - 8, 4, 11, ACCENT);
@@ -232,9 +230,10 @@ function draw(scene) {
   map.setAttribute("width", width);
   map.setAttribute("height", height);
   const ground = element("rect", { width, height, fill: PLANE });
-  const [lines, parts, moving, labels] = [0, 1, 2, 3].map(() => element("g"));
+  const [cards, lines, parts, moving, labels] = [0, 1, 2, 3, 4].map(() => element("g"));
   moving.setAttribute("pointer-events", "none");
-  map.replaceChildren(ground, lines, parts, moving, labels);
+  map.replaceChildren(ground, cards, lines, parts, moving, labels);
+  for (const frame of scene.cards) drawCard(cards, frame);
   scene.links.forEach((link, at) => {
     const key = `link-${at}`;
     says.set(key, link.hover);

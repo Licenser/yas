@@ -5,7 +5,7 @@
 mod tests;
 
 use super::words::{busy, component_hover, link_hover, rate, state};
-use super::{Link, Linked, Scene};
+use super::{Component, Link, Linked, Scene, What};
 use crate::machine::Machine;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -56,6 +56,27 @@ impl Frame {
         let across = self.x < other.right() && other.x < self.right();
         across && self.y < other.bottom() && other.y < self.bottom()
     }
+
+    /// The least that holds it and `other`.
+    fn with(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    /// It with `edge` more on every side.
+    fn within(&self, edge: f64) -> Self {
+        Self {
+            x: self.x - edge,
+            y: self.y - edge,
+            width: self.width + 2.0 * edge,
+            height: self.height + 2.0 * edge,
+        }
+    }
 }
 
 /// Lines of text on a plate, set in [`LETTERING`].
@@ -78,8 +99,8 @@ pub enum Look {
     Chips,
     /// A processor package: a device that runs from the memory sticks.
     Package,
-    /// A graphics card with its die.
-    Card,
+    /// The chip of a graphics card.
+    Die,
 }
 
 /// A part's picture.
@@ -94,6 +115,8 @@ const MARGIN: f64 = 24.0;
 const GAP: f64 = 6.0;
 /// The space around a label's text.
 const PAD: f64 = 4.0;
+/// How far a graphics card reaches past what is on it.
+const EDGE: f64 = 8.0;
 /// How far apart links between the same two parts run.
 const TRACK: f64 = 14.0;
 
@@ -170,9 +193,24 @@ fn looks(machine: &Machine) -> (Vec<Look>, Vec<Look>) {
             .iter()
             .map(|device| match pools.get(usize::from(device.pool.0)) {
                 Some(Look::Dimms) => Look::Package,
-                _ => Look::Card,
+                _ => Look::Die,
             });
     (pools.clone(), devices.collect())
+}
+
+/// The graphics cards among `parts`, each around its memory and all that runs from it.
+fn cards(parts: &[Component]) -> Vec<Frame> {
+    let memories = parts.iter().filter(|part| part.look == Look::Chips);
+    let cards = memories.filter_map(|memory| {
+        let of = |part: &Component| match part.what {
+            What::Disk { pool, .. } | What::Memory { pool, .. } | What::Device { pool, .. } => pool,
+        };
+        let its = parts.iter().filter(|part| of(part) == of(memory));
+        let frames = its.flat_map(|part| [part.picture, part.label.frame]);
+        let whole = frames.reduce(|one, other| one.with(&other))?;
+        Some(whole.within(EDGE))
+    });
+    cards.collect()
 }
 
 /// A curve from `from` to `to` that leaves and arrives level, bowing out `bow` where both lie on one
@@ -253,6 +291,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
         );
         part.hover = component_hover(part, &names, timed);
     }
+    scene.cards = cards(&scene.components);
 
     let pair = |link: &Link| {
         let [one, other] = link.ends;
@@ -269,20 +308,28 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
         let [one, other] = link.ends.map(|id| &parts[id.0 as usize]);
         let (from, to) = (one.picture, other.picture);
         link.curve = match link.what {
-            // A device's link runs straight down from its pool, beside those of the devices before it.
+            // A device's link runs down from its pool, beside those of the devices before it.
             Linked::Runs => {
                 let (device, pool) = (from, to);
                 let beside = under.entry(link.ends[1].0).or_default();
                 let x = pool.x + 10.0 + 7.0 * f64::from(*beside);
                 *beside += 1;
-                let (top, low) = (
-                    Point {
-                        x,
-                        y: pool.bottom(),
-                    },
-                    Point { x, y: device.y },
-                );
-                [top, top, low, low]
+                let top = Point {
+                    x,
+                    y: pool.bottom(),
+                };
+                if one.look == Look::Die {
+                    // The die is in the middle of its picture, over the end of the link.
+                    let end = Point {
+                        x: device.x + device.width / 2.0,
+                        y: device.y + device.height / 2.0,
+                    };
+                    let turn = Point { x, y: end.y };
+                    [top, turn, turn, end]
+                } else {
+                    let low = Point { x, y: device.y };
+                    [top, top, low, low]
+                }
             }
             Linked::Queue { .. } => {
                 let count = f64::from(tracks[&pair(link)]);
@@ -319,6 +366,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
     let mut taken: Vec<Frame> = parts
         .iter()
         .flat_map(|part| [part.picture, part.label.frame])
+        .chain(scene.cards.iter().copied())
         .collect();
     let link_most = most(GUTTER - 2.0 * GAP);
     for link in &mut scene.links {

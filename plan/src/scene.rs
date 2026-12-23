@@ -214,6 +214,8 @@ pub struct Scene {
     pub rows: Row,
     /// The pools by `PoolId`, then the devices by `DeviceId`.
     pub components: Vec<Component>,
+    /// The graphics cards, each around its memory and what runs from it.
+    pub cards: Vec<Frame>,
     /// The queues by the `LaneId` of their own lane, then the devices' runs by `DeviceId`.
     pub links: Vec<Link>,
     pub shades: [&'static str; SHADES.len()],
@@ -386,6 +388,7 @@ pub fn scene(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scen
         columns,
         rows,
         components,
+        cards: Vec::new(),
         links,
         shades: SHADES,
         size: Point::default(),

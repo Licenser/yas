@@ -1,6 +1,6 @@
 use super::super::tests::machines;
-use super::super::{Names, Scene, scene};
-use super::{Frame, LETTERING, Label, PAD};
+use super::super::{Component, Names, Scene, What, scene};
+use super::{Frame, LETTERING, Label, Look, PAD};
 use crate::flow::{By, Flows, Now};
 use crate::machine::Machine;
 use crate::units::{Bytes, DeviceId, LaneId, MoveCount, Seconds};
@@ -37,7 +37,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     /// On any machine, however long its names and figures, every label holds its text in the
-    /// lettering, no label meets another label or a picture, and all lie within the drawing.
+    /// lettering, no label meets another label or a picture, and all lie within the drawing. A graphics card holds its
+    /// own memory and what runs from it, and meets nothing else.
     #[test]
     fn labels_hold_their_text_and_meet_nothing(
         (machine, names) in named(),
@@ -86,6 +87,25 @@ proptest! {
         }
         for (at, one) in pictures.iter().enumerate() {
             prop_assert!(pictures[at + 1..].iter().all(|other| !one.meets(other)), "{:?}", one);
+        }
+
+        let pool = |part: &Component| match part.what {
+            What::Disk { pool, .. } | What::Memory { pool, .. } | What::Device { pool, .. } => pool,
+        };
+        let memories: Vec<_> = scene.components.iter().filter(|part| part.look == Look::Chips).collect();
+        prop_assert_eq!(scene.cards.len(), memories.len());
+        for (at, (card, memory)) in scene.cards.iter().zip(memories).enumerate() {
+            for part in &scene.components {
+                for frame in [part.picture, part.label.frame] {
+                    let holds = card.x < frame.x && card.y < frame.y && frame.right() < card.right() && frame.bottom() < card.bottom();
+                    let own = pool(part) == pool(memory);
+                    prop_assert!(if own { holds } else { !card.meets(&frame) }, "{:?} and {:?}", card, part);
+                }
+            }
+            let links = scene.links.iter().filter_map(|link| link.label.as_ref());
+            let mut others = links.map(|label| &label.frame).chain(&scene.cards[at + 1..]);
+            prop_assert!(others.all(|other| !card.meets(other)), "{:?}", card);
+            prop_assert!(card.x >= 0.0 && card.y >= 0.0 && card.right() <= drawing.right() && card.bottom() <= drawing.bottom());
         }
     }
 }
