@@ -1,6 +1,6 @@
 // The experts' heatmap: each layer's experts by the place a single token runs them in, hottest
 // first, drawn as SVG with a table of the same figures under it.
-import { html, label, svg } from "./charts.js";
+import { fill, html, label, svg } from "./charts.js";
 
 // A cell's height and the step from one layer's row to the next, in pixels.
 const TALL = 9;
@@ -199,12 +199,12 @@ export function heatmap(figure, choose) {
       return made;
     };
     const cell = (experts, share) => `${whole(experts)} · ${tenths(share)}`;
-    names.replaceChildren(line("th", ["Layer", ...sections.map(({ name }) => name)]));
+    fill(names, line("th", ["Layer", ...sections.map(({ name }) => name)]));
     const all = sections.map((section) => cell(section.experts, section.share_ppm));
     const each = layers.map((layer, row) =>
       line("td", [row, ...layer.map((held) => cell(held.experts.length, held.share_ppm))]),
     );
-    rows.replaceChildren(...(layers.length ? [line("td", ["All", ...all]), ...each] : []));
+    fill(rows, ...(layers.length ? [line("td", ["All", ...all]), ...each] : []));
   }
 
   // Shows the expert at `at`: its row, its section and its place in the row there.

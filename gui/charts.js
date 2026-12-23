@@ -24,6 +24,23 @@ export function html(name, cls = "", text = "") {
   return made;
 }
 
+// Whether the reader has something of `element` selected.
+export function selected(element) {
+  const chosen = getSelection();
+  return !chosen.isCollapsed && chosen.containsNode(element, true);
+}
+
+// Has `element` read `text`. What the reader has selected stays as it is until it is let go, as a new text would end
+// the selection.
+export function tell(element, text) {
+  if (element.textContent !== text && !selected(element)) element.textContent = text;
+}
+
+// Puts `children` in `element`, under the same rule.
+export function fill(element, ...children) {
+  if (!selected(element)) element.replaceChildren(...children);
+}
+
 // A line of `text` in a chart at `x`, centred on `y` and anchored at its `anchor`.
 export function label(cls, x, y, text, anchor) {
   const place = { x: tenth(x), y: tenth(y), dy: "0.32em", "text-anchor": anchor };
@@ -101,12 +118,12 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
     const valued = points.flatMap((point, at) => (point.value === null ? [] : [at]));
     picture.setAttribute("width", width);
     picture.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
-    rows.replaceChildren(...points.toReversed().map(row));
+    fill(rows, ...points.toReversed().map(row));
     shown = { points, valued, width };
     const newest = points[valued.at(-1)];
-    value.textContent = newest ? format(newest.value) : "–";
-    about.textContent = newest?.detail ?? "";
-    middle.textContent = mean === null ? "" : `mean ${format(mean)}`;
+    tell(value, newest ? format(newest.value) : "–");
+    tell(about, newest?.detail ?? "");
+    tell(middle, mean === null ? "" : `mean ${format(mean)}`);
     if (!valued.length) {
       const centre = [width / 2, (PAD.top + bottom) / 2];
       picture.setAttribute("aria-label", `${title}: no answers yet`);

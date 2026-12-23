@@ -1,6 +1,6 @@
 // The stats: asks the server what it has counted and measured and where its experts are, and
 // draws it while it is shown.
-import { lineChart, meter } from "./charts.js";
+import { fill, lineChart, meter, tell } from "./charts.js";
 import { heatmap } from "./experts.js";
 import { KEY, Refused, Server } from "./server.js";
 
@@ -117,21 +117,21 @@ function draw(stats) {
   const { answers, tokens, recent } = stats;
   last = stats;
 
-  answersTile.value.textContent = whole(answers.finished + answers.cut);
-  answersTile.note.textContent =
-    notes(
-      answers.in_flight && `${whole(answers.in_flight)} in flight`,
-      answers.cut && `${whole(answers.cut)} cut short`,
-      answers.turned_away && `${whole(answers.turned_away)} turned away`,
-    ) || "none in flight";
-  tokensTile.value.textContent = count(tokens.answer);
-  tokensTile.note.textContent = `after ${count(tokens.prompt)} prompt tokens`;
+  tell(answersTile.value, whole(answers.finished + answers.cut));
+  const now = notes(
+    answers.in_flight && `${whole(answers.in_flight)} in flight`,
+    answers.cut && `${whole(answers.cut)} cut short`,
+    answers.turned_away && `${whole(answers.turned_away)} turned away`,
+  );
+  tell(answersTile.note, now || "none in flight");
+  tell(tokensTile.value, count(tokens.answer));
+  tell(tokensTile.note, `after ${count(tokens.prompt)} prompt tokens`);
   const share = tokens.prompt ? tokens.kept / tokens.prompt : 0;
   const held = `${count(tokens.kept)} of ${count(tokens.prompt)}`;
-  keptTile.value.textContent = tokens.prompt ? `${fixed(100 * share, 0)}%` : "–";
+  tell(keptTile.value, tokens.prompt ? `${fixed(100 * share, 0)}%` : "–");
   keptTile.bar.replaceChildren(meter(share, `Prompt tokens kept: ${held}`));
-  keptTile.note.textContent = `${held} tokens`;
-  upTile.value.textContent = span(stats.uptime_seconds);
+  tell(keptTile.note, `${held} tokens`);
+  tell(upTile.value, span(stats.uptime_seconds));
 
   const mark = `${recent.length} ${recent.at(-1)?.ended_unix_ms} ${view.clientWidth}`;
   if (mark !== charted) {
@@ -169,7 +169,7 @@ function draw(stats) {
     rows.push(row(`Conversations · ${onGpu} on the GPU`, held, cards, `${gib(held)} GiB`));
     rows.push(row(`Conversations · ${shelved} saved`, saved, room, sizes(saved, room)));
   }
-  memory.replaceChildren(memoryTitle, ...rows);
+  fill(memory, memoryTitle, ...rows);
   measured(stats);
   planned(stats.plan);
 }
@@ -255,7 +255,7 @@ function measured(stats) {
     rows.push(row("Sampling a token", ms, ms, `${fixed(ms, 3)} ms · ${span(age)} ago`));
   }
   lanes.hidden = !rows.length;
-  lanes.replaceChildren(lanesTitle, ...rows);
+  fill(lanes, lanesTitle, ...rows);
 }
 
 // A table of moves that `name` unfolds.
@@ -281,7 +281,7 @@ function goes({ way, gpu }) {
 // Draws `moves` in `table`, hidden where there are none.
 function tabulate({ name, box, summary, grid }, moves) {
   box.hidden = !moves.length;
-  summary.textContent = `${name}: ${whole(moves.length)}`;
+  tell(summary, `${name}: ${whole(moves.length)}`);
   const line = (cell, texts) => {
     const made = element("tr", "");
     made.append(...texts.map((text) => element(cell, "", text)));
@@ -293,7 +293,7 @@ function tabulate({ name, box, summary, grid }, moves) {
     const due = `${edge(by.moment)}${by.cycles ? ", next step" : ""}`;
     return line("td", [`${layer}`, `${expert}`, goes(move), edge(after), due]);
   });
-  grid.replaceChildren(line("th", ["Layer", "Expert", "Goes", "Not before", "Due by"]), ...rows);
+  fill(grid, line("th", ["Layer", "Expert", "Goes", "Not before", "Due by"]), ...rows);
 }
 
 // Draws the plan that the last answer's steps went by, and what each part of a step waited for, against
@@ -309,10 +309,10 @@ function planned(told) {
     return row(`Before ${partName(part)}`, ms, longest, text);
   });
   const count = `the last answer's ${whole(steps)} steps went by ${whole(plans)} plans`;
-  planNote.textContent = notes(count, waits.length ? "" : "no step waited for a move");
+  tell(planNote, notes(count, waits.length ? "" : "no step waited for a move"));
   tabulate(everyStep, told.every_step);
   tabulate(once, told.once);
-  plan.replaceChildren(planTitle, planNote, ...rows, everyStep.box, once.box);
+  fill(plan, planTitle, planNote, ...rows, everyStep.box, once.box);
 }
 
 // Draws the experts when they or the view's width are new.

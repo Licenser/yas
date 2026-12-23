@@ -1,5 +1,6 @@
 // GLADOS's view: asks the server for the scene of its work while the view is shown, and draws it.
 // Where each part, link and label goes and what they say comes from the scene; the page only draws.
+import { fill, tell as say } from "./charts.js";
 import { KEY, Refused, Server } from "./server.js";
 
 // The pause between two asks for the scene, in milliseconds, which the server is told.
@@ -214,8 +215,9 @@ function drawLink(lines, moving, link, key, dot) {
 }
 
 function draw(scene) {
-  summary.textContent = scene.summary;
-  legend.replaceChildren(
+  say(summary, scene.summary);
+  fill(
+    legend,
     ...scene.shades.map((name, shade) => {
       const swatch = element("svg", { class: "heat__swatch", width: 12, height: 12, "aria-hidden": "true" });
       rect(swatch, 0, 0, 12, 12, SHADE[shade], { rx: 3 });

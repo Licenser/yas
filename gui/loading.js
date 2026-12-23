@@ -1,5 +1,5 @@
 // The model's load: the step it is at and the share placed on each side, until the model is ready.
-import { html, meter } from "./charts.js";
+import { fill, html, meter } from "./charts.js";
 import { Refused } from "./server.js";
 
 // The pause between two looks at the load, in milliseconds.
@@ -23,7 +23,7 @@ function draw(load) {
     ["VRAM", load.gpus],
   ];
   const rows = sides.filter(([, side]) => side).map(([name, side]) => row(name, side));
-  card.replaceChildren(html("h2", "card__title", load.step), ...rows);
+  fill(card, html("h2", "card__title", load.step), ...rows);
   card.hidden = false;
 }
 
