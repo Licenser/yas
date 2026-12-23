@@ -29,3 +29,77 @@ __device__ __forceinline__ void round_group(float value, uint8_t* row, int cols,
         scales[cols / 32 + group] = sum;
     }
 }
+
+// Values next to each other that a thread rounds at once.
+constexpr int NEIGHBOURS = 4;
+
+// A warp, lane `lane` holding `values` from value `at` of the token's `row` of `cols` on: rounds its four groups to int8
+// as round_group does one; values past the row's are left out.
+__device__ __forceinline__ void round_groups(const float (&values)[NEIGHBOURS], uint8_t* row, int cols, int at,
+                                             int lane) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        amax = fmaxf(amax, fabsf(values[k]));
+    }
+#pragma unroll
+    for (int offset = 4; offset > 0; offset /= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    const float scale = amax / 127.0f;
+    int sum = 0;
+    uint32_t levels = 0;
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        const int level = amax == 0.0f ? 0 : __float2int_rn(values[k] / scale);
+        sum += level;
+        levels |= (static_cast<uint32_t>(level) & 0xFFu) << (8 * k);
+    }
+#pragma unroll
+    for (int offset = 4; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    if (at >= cols) {
+        return;
+    }
+    *reinterpret_cast<uint32_t*>(row + at) = levels;
+    if (lane % 8 == 0) {
+        float* scales = reinterpret_cast<float*>(row + cols);
+        scales[at / 32] = scale;
+        scales[cols / 32 + at / 32] = static_cast<float>(sum) * scale;
+    }
+}
+
+// The thread's values of the row of `cols` at `x` from value `at` on, zeros past its end.
+__device__ __forceinline__ void load_neighbours(const float* x, int cols, int at, float (&values)[NEIGHBOURS]) {
+    const float4 loaded = at < cols ? *reinterpret_cast<const float4*>(x + at) : float4{};
+    values[0] = loaded.x;
+    values[1] = loaded.y;
+    values[2] = loaded.z;
+    values[3] = loaded.w;
+}
+
+// One over the root of 128, which scales the sums of a rotation.
+constexpr float TURNED_SCALE = 0.08838834764831845f;
+
+// A warp's run of 128 values rotated by the normalised Walsh-Hadamard matrix, lane `lane` holding its `values`.
+__device__ __forceinline__ void rotate_run(float (&values)[NEIGHBOURS], int lane) {
+    const float a = values[0] + values[1], b = values[0] - values[1];
+    const float c = values[2] + values[3], d = values[2] - values[3];
+    values[0] = a + c;
+    values[1] = b + d;
+    values[2] = a - c;
+    values[3] = b - d;
+#pragma unroll
+    for (int half = 1; half < 32; half *= 2) {
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            const float other = __shfl_xor_sync(0xffffffffu, values[k], half);
+            values[k] = (lane & half) != 0 ? other - values[k] : values[k] + other;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        values[k] *= TURNED_SCALE;
+    }
+}

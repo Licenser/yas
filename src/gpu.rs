@@ -197,6 +197,9 @@ const INT8_ROWS: u32 = 128;
 /// Threads in a block of the int8 kernels, and of the kernel rounding tokens for them.
 const INT8_THREADS: u32 = 256;
 
+/// Values of a token that a thread of the rounding kernels takes.
+const ROUNDED_AT_ONCE: usize = 4;
+
 /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
 /// enough to keep each multiprocessor busy.
 const SPLIT_BLOCKS: u32 = 48;
@@ -1700,10 +1703,10 @@ impl Gpu {
             return Ok(());
         }
         let too_large = || GpuError::TooLarge { rows: 0, cols };
-        let groups = u32::try_from(cols / INT8_GROUP).map_err(|_| too_large())?;
+        let threads = u32::try_from(cols / ROUNDED_AT_ONCE).map_err(|_| too_large())?;
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
         let config = LaunchConfig {
-            grid_dim: (count, groups.div_ceil(INT8_THREADS / 32), 1),
+            grid_dim: (count, threads.div_ceil(INT8_THREADS), 1),
             block_dim: (INT8_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };

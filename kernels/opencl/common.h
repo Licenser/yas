@@ -143,3 +143,51 @@ inline int4 ldcg_i4(__global const int4* at) { return *(volatile __global const 
 
 ROUND_GROUP(round_group, __global)
 ROUND_GROUP(round_group_local, __local)
+
+// Values next to each other that a thread rounds at once.
+#define NEIGHBOURS 4
+
+// A warp, lane `lane` holding `values` from value `at` of the token's `row` of `cols` on: rounds its four groups to int8
+// as round_group does one; values past the row's are left out.
+inline void round_groups(float4 values, __global uchar* row, int cols, int at, int lane) {
+    const float4 sizes = fabs(values);
+    float amax = fmax(fmax(sizes.x, sizes.y), fmax(sizes.z, sizes.w));
+    for (int offset = 4; offset > 0; offset /= 2) {
+        amax = fmax(amax, shfl_xor_f(amax, offset));
+    }
+    const float scale = amax / 127.0f;
+    const int4 levels = amax == 0.0f ? (int4)(0) : convert_int4_rte(values / scale);
+    int sum = levels.x + levels.y + levels.z + levels.w;
+    for (int offset = 4; offset > 0; offset /= 2) {
+        sum += shfl_xor_i(sum, offset);
+    }
+    if (at >= cols) {
+        return;
+    }
+    vstore4(as_uchar4(convert_char4(levels)), 0, row + at);
+    if (lane % 8 == 0) {
+        __global float* scales = (__global float*)(row + cols);
+        scales[at / 32] = scale;
+        scales[cols / 32 + at / 32] = (float)sum * scale;
+    }
+}
+
+// The thread's values of the row of `cols` at `x` from value `at` on, zeros past its end.
+inline float4 load_neighbours(__global const float* x, int cols, int at) {
+    return at < cols ? vload4(0, x + at) : (float4)(0.0f);
+}
+
+// One over the root of 128, which scales the sums of a rotation.
+#define TURNED_SCALE 0.08838834764831845f
+
+// A warp's run of 128 values rotated by the normalised Walsh-Hadamard matrix, lane `lane` holding its `values`.
+inline float4 rotate_run(float4 values, int lane) {
+    values = (float4)(values.x + values.y, values.x - values.y, values.z + values.w, values.z - values.w);
+    values = (float4)(values.xy + values.zw, values.xy - values.zw);
+    for (int half_run = 1; half_run < 32; half_run *= 2) {
+        const float4 other = (float4)(shfl_xor_f(values.x, half_run), shfl_xor_f(values.y, half_run),
+                                      shfl_xor_f(values.z, half_run), shfl_xor_f(values.w, half_run));
+        values = (lane & half_run) != 0 ? other - values : values + other;
+    }
+    return values * TURNED_SCALE;
+}
