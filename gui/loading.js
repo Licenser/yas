@@ -27,10 +27,16 @@ function draw(load) {
   card.hidden = false;
 }
 
-// Draws the load of the model `server` answers with until the model is ready, has failed, or there is
-// none. Gives whether it `waited` for that, and the `failure` for which the model last asked for is not
+// How far `load` has come, in one line.
+export function progress({ step, memory, gpus }) {
+  const sides = [memory && `memory ${memory.text}`, gpus && `VRAM ${gpus.text}`];
+  return [step, ...sides].filter(Boolean).join(", ");
+}
+
+// Draws the load of the model `server` answers with, and hands `each` of its steps on, until the model is
+// ready, has failed, or there is none. Gives whether it `waited` for that, and the `failure` for which the model last asked for is not
 // the one that answers, if so.
-export async function loaded(server) {
+export async function loaded(server, each) {
   let waited = false;
   for (;;) {
     let load;
@@ -49,6 +55,7 @@ export async function loaded(server) {
     draw(load);
     if (load.phase === "failed") return { waited, failure: load.failure };
     waited = true;
+    await each(load);
     await sleep(PAUSE);
   }
 }

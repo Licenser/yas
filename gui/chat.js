@@ -3,8 +3,8 @@ import { html } from "./charts.js";
 import { blank, chatList, keep, open, shown as lastShown } from "./chats.js";
 import { copyButton } from "./copy.js";
 import { offer, wanted } from "./effort.js";
-import { loaded } from "./loading.js";
-import { onPick, pick } from "./picker.js";
+import { loaded, progress } from "./loading.js";
+import { fail, loading, onLoad, show as showModels, words } from "./models.js";
 import { KEY, Refused, Server } from "./server.js";
 import { lines, parsed, typing } from "./typing.js";
 
@@ -58,28 +58,47 @@ function refused(error) {
 // is one.
 async function greet() {
   try {
-    const { waited, failure } = await loaded(server);
+    let told = null;
+    const { waited, failure } = await loaded(server, async (load) => {
+      told ??= await server.models();
+      loading(load.model, told, progress(load));
+    });
     const models = await server.models();
     const answering = models.find((model) => model.loaded);
-    const name = answering?.id;
     if (answering) offer(answering.thinking);
-    pick(models);
-    if (waited || failure) say(failure ?? "");
-    hello.textContent = name ? `${name} is ready.` : "No model is loaded.";
-    document.documentElement.classList.toggle("lit", Boolean(name));
+    showModels(models);
+    if (waited || failure) {
+      say(failure ?? "");
+      fail(failure ?? "");
+    }
+    hello.textContent = answering ? `${words(answering)} is ready.` : "No model is loaded.";
+    document.documentElement.classList.toggle("lit", Boolean(answering));
   } catch (error) {
     refused(error);
+    fail(error.message);
   }
 }
 
-// Has the installed model `name` answer, and draws its load.
-async function change(name) {
+// The look at the server's models that is under way, if one is.
+let looking = null;
+
+// Looks at the server's models, once at a time.
+function look() {
+  looking ??= greet().finally(() => (looking = null));
+  return looking;
+}
+
+// Has the installed model `name` answer with `loras`, and draws its load.
+async function change(name, loras) {
+  await looking;
   say("");
+  fail("");
   hello.textContent = "";
   document.documentElement.classList.remove("lit");
-  const error = await server.switchTo(name).then(() => null, (error) => error);
-  await greet();
-  if (error) refused(error);
+  loading(name);
+  const error = await server.switchTo(name, loras).then(() => null, (error) => error);
+  await look();
+  if (error) fail(`${name} was not loaded: ${error.message}`);
 }
 
 // Adds a message of `role` to the list: the message, and where its reasoning, its text and its
@@ -288,7 +307,7 @@ async function ask() {
   } catch (error) {
     if (!control.signal.aborted) refused(error);
     // The model may be giving way to another that someone else chose.
-    if (error instanceof Refused && error.status === 503) greet();
+    if (error instanceof Refused && error.status === 503) look();
   }
   answer.whole = true;
   mine.keep();
@@ -357,8 +376,12 @@ keyForm.addEventListener("submit", (event) => {
   keyText.value = "";
   keyForm.hidden = true;
   show(chat);
-  greet();
+  look();
 });
-onPick(change);
+// Another reader may have had another model loaded since.
+addEventListener("hashchange", () => {
+  if (location.hash === "#models") look();
+});
+onLoad(change);
 show(lastShown());
-greet();
+look();

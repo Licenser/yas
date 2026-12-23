@@ -23,12 +23,11 @@
   </svg>
   <nav class="tabs" aria-label="Views">
     <a class="tab" href="#chat" target="_self">Chat</a>
+    <a class="tab" href="#models" target="_self">Models</a>
     <a class="tab" href="#stats" target="_self">Stats</a>
     <a class="tab" href="#glados" target="_self">GLADOS</a>
   </nav>
-  <span class="bar__model" id="model"></span>
-  <label class="unseen" for="models">Model</label>
-  <select class="bar__models" id="models" title="The model that answers. Another takes a while to load, for everyone who uses this server." hidden></select>
+  <a class="bar__model" id="model" href="#models" target="_self"></a>
 </header>
 <main>
   <section id="chat" class="view chat" aria-label="Chat">
@@ -69,6 +68,11 @@
         </div>
       </form>
     </div>
+  </section>
+  <section id="models" class="view models" aria-label="Models" hidden>
+    <p class="models__now" id="models-now" role="status"></p>
+    <p class="models__failure" id="models-failure" role="alert" hidden></p>
+    <div id="families"></div>
   </section>
   <section id="stats" class="view stats" aria-label="Stats" hidden>
     <p class="notice" id="stats-notice" role="status" hidden></p>
