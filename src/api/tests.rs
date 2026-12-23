@@ -316,14 +316,14 @@ fn with_loras() -> (tempfile::TempDir, Installed) {
         let entry = LoraEntry {
             lora: format!("/{name}.gguf").into(),
             scale,
-            models: vec![model.parse().unwrap()],
+            families: vec![model.parse().unwrap()],
         };
         installed.add_lora(&name.parse().unwrap(), entry).unwrap();
     }
     let twin = LoraEntry {
         lora: "/on.gguf".into(),
         scale: 2.0,
-        models: vec![MODEL.parse().unwrap()],
+        families: vec![MODEL.parse().unwrap()],
     };
     installed
         .add_lora(&"on-twice".parse().unwrap(), twin)
@@ -338,7 +338,12 @@ async fn models_are_listed_with_their_loras() {
     let (_dir, installed) = with_loras();
     let load = Arc::new(Load::default());
     let on = [source("/on.gguf", 2.0), source("/given.gguf", 1.0)];
-    load.begin(None, on.to_vec(), Arc::default(), None);
+    load.begin(
+        Some(MODEL.parse().unwrap()),
+        on.to_vec(),
+        Arc::default(),
+        None,
+    );
     load.ready(handle(1000, 1).0);
     let (models, _switches) = Models::new(Some(installed));
     let app = router(Arc::clone(&load), models, None);
@@ -357,6 +362,9 @@ async fn models_are_listed_with_their_loras() {
         list["data"][1]["loras"],
         json!([{"id": "given", "active": true, "scale": 1.0}])
     );
+
+    let families = [0, 1].map(|at: usize| list["data"][at]["family"].clone());
+    assert_eq!(families, [json!(MODEL), json!("another")]);
 
     let off = vec![source("/off.gguf", 3.0)];
     load.begin(Some(MODEL.parse().unwrap()), off, Arc::default(), None);

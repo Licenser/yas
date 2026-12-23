@@ -142,7 +142,7 @@ fn a_model_is_chosen_by_its_name() {
     assert!(error.contains("no model called small"), "{error}");
 }
 
-/// A LoRA is added by itself for the models it is for, and then goes by its name with those.
+/// A LoRA is added by itself for the families it is for, and then goes by its name with their models.
 #[test]
 fn a_lora_is_chosen_by_its_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,9 +150,9 @@ fn a_lora_is_chosen_by_its_name() {
     let add = |more: &[&str]| {
         let args = [&["yas", "add", "pi", "--for", "tiny"], more].concat();
         match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Manage(Manage::Add { parts, models, .. })) => {
-                parts.lora_entry(models).map_err(|err| err.to_string())
-            }
+            Ok(Command::Manage(Manage::Add {
+                parts, families, ..
+            })) => parts.lora_entry(families).map_err(|err| err.to_string()),
             Ok(_) => panic!("nothing is added"),
             Err(err) => Err(err.to_string()),
         }

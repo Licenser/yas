@@ -1,6 +1,7 @@
 #![deny(clippy::pedantic)]
 
 use clap::Parser;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -17,7 +18,10 @@ use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
 use yas::console::Console;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gui::{self, Files, NoPage};
-use yas::installed::{AskedLora, Installed, InstalledError, LoraEntry, ModelName};
+use yas::installed::{
+    About, AskedLora, Entry, Family, Installed, InstalledError, LoraEntry, ModelName,
+};
+use yas::lora;
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
@@ -78,6 +82,12 @@ enum StartError {
     NoHome,
     #[error(transparent)]
     Model(#[from] LoadError),
+    #[error("it is no {family}, as the family's LoRA {lora} does not fit it: {source}")]
+    NotOfFamily {
+        family: Family,
+        lora: ModelName,
+        source: Box<LoadError>,
+    },
     #[error("{model} cannot take the LoRA: {source}")]
     NotFor {
         model: ModelName,
@@ -103,38 +113,25 @@ enum StartError {
 fn manage(asked: Manage) -> Result<(), StartError> {
     let installed = cli::installed().ok_or(StartError::NoHome)?;
     match asked {
-        // Opening the files tells those that yas cannot run together before anything is started by its name.
         Manage::Add {
             name,
             model: Some(model),
             parts,
+            family,
             ..
         } => {
-            let parts = parts.found(&installed, None)?;
-            Opened::open(&model, parts.opening(), &Arc::default())?;
-            let path = installed.add(&name, parts.entry(model))?;
+            let entry = parts.found(&installed, None)?.entry(model);
+            let path = add(&installed, &name, entry, family)?;
             println!("installed {name} in {}", path.display());
         }
         Manage::Add {
             name,
             model: None,
             parts,
-            models,
+            families,
+            ..
         } => {
-            let lora = parts.lora_entry(models)?;
-            for model in &lora.models {
-                let entry = installed.find(model)?;
-                let entry = entry.ok_or_else(|| InstalledError::Unknown(model.clone()))?;
-                let file = entry.model.clone();
-                let parts = Parts::with_lora(entry, &lora);
-                Opened::open(&file, parts.opening(), &Arc::default()).map_err(|source| {
-                    StartError::NotFor {
-                        model: model.clone(),
-                        source: Box::new(source),
-                    }
-                })?;
-            }
-            let path = installed.add_lora(&name, lora)?;
+            let path = add_lora(&installed, &name, parts.lora_entry(families)?)?;
             println!("installed the LoRA {name} in {}", path.display());
         }
         Manage::Remove { name } => {
@@ -146,53 +143,105 @@ fn manage(asked: Manage) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Prints each of the `installed` models, then each LoRA, with its file, and what is wrong with it, if anything.
-fn list(installed: &Installed) -> Result<(), StartError> {
-    let (models, loras) = (installed.names()?, installed.lora_names()?);
-    if models.is_empty() {
-        println!("no model is installed; `yas add <name> --model <file>` installs one");
+/// Installs the model of `entry` as `name` and in `family`, once its files are found to go together and the family's
+/// LoRAs to fit it.
+fn add(
+    installed: &Installed,
+    name: &ModelName,
+    mut entry: Entry,
+    family: Option<Family>,
+) -> Result<PathBuf, StartError> {
+    entry.family = match family {
+        Some(family) => Some(installed.family(&family)?.unwrap_or(family)),
+        None => None,
+    };
+    let family = entry.family(name);
+    let (opened, _) = open(entry.clone())?;
+    entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
+    for (lora, its) in installed.lora_entries()? {
+        if its.families.contains(&family) {
+            open_with(&entry, &its).map_err(|source| StartError::NotOfFamily {
+                family: family.clone(),
+                lora,
+                source: Box::new(source),
+            })?;
+        }
     }
-    let mut lines = Vec::new();
-    for name in &models {
-        let told = match installed.find(name) {
-            Ok(Some(entry)) => {
-                let missing = entry.missing().into_iter();
-                let missing = missing.map(|file| format!("\n  missing: {}", file.display()));
-                format!("{}{}", entry.model.display(), missing.collect::<String>())
-            }
-            Ok(None) => continue,
-            Err(err) => err.to_string(),
-        };
-        lines.push((name.to_string(), told));
-    }
-    for name in &loras {
-        let told = match installed.find_lora(name) {
-            Ok(Some(entry)) => told_lora(&entry, &models),
-            Ok(None) => continue,
-            Err(err) => err.to_string(),
-        };
-        lines.push((name.to_string(), told));
-    }
-    let width = lines.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
-    for (name, told) in lines {
-        println!("{name:width$}  {told}");
-    }
-    Ok(())
+    Ok(installed.add(name, entry)?)
 }
 
-/// A LoRA's file, scale and models, and which of them are gone, where `models` are installed.
-fn told_lora(entry: &LoraEntry, models: &[ModelName]) -> String {
-    let file = entry.lora.display();
-    let all: Vec<_> = entry.models.iter().map(ToString::to_string).collect();
-    let missing = (!entry.lora.exists()).then(|| format!("\n  missing: {file}"));
-    let gone = entry.models.iter().filter(|model| !models.contains(model));
-    let gone = gone.map(|model| format!("\n  not installed: {model}"));
-    format!(
-        "{file}, a LoRA for {} at scale {}{}",
-        all.join(", "),
-        entry.scale,
-        missing.into_iter().chain(gone).collect::<String>()
-    )
+/// Installs the LoRA `entry` as `name`, once each installed model of its families is found to take it.
+fn add_lora(
+    installed: &Installed,
+    name: &ModelName,
+    mut entry: LoraEntry,
+) -> Result<PathBuf, StartError> {
+    for family in &mut entry.families {
+        let known = installed.family(family)?;
+        *family = known.ok_or_else(|| InstalledError::UnknownFamily(family.clone()))?;
+    }
+    for (model, its) in installed.entries()? {
+        if entry.families.contains(&its.family(&model)) {
+            open_with(&its, &entry).map_err(|source| StartError::NotFor {
+                model,
+                source: Box::new(source),
+            })?;
+        }
+    }
+    Ok(installed.add_lora(name, entry)?)
+}
+
+/// Opens the files of the model `entry` alone, which tells those that yas cannot run together.
+fn open(entry: Entry) -> Result<(Opened, Option<Learned>), LoadError> {
+    let file = entry.model.clone();
+    Opened::open(&file, Parts::from(entry).opening(), &Arc::default())
+}
+
+/// Opens the files of the model `entry` with `lora` added.
+fn open_with(entry: &Entry, lora: &LoraEntry) -> Result<(), LoadError> {
+    let mut entry = entry.clone();
+    entry.lora.push(lora::Source {
+        path: lora.lora.clone(),
+        scale: lora.scale,
+    });
+    open(entry).map(|_| ())
+}
+
+/// Prints the `installed` models and LoRAs by their families, each with its file and what is wrong with it, if anything.
+fn list(installed: &Installed) -> Result<(), StartError> {
+    if installed.names()?.is_empty() {
+        println!("no model is installed; `yas add <name> --model <file>` installs one");
+    }
+    let missing = |file: &Path| format!("\n    missing: {}", file.display());
+    let mut families = BTreeMap::<Family, Vec<(String, String)>>::new();
+    for (name, entry) in installed.entries()? {
+        let gone: String = entry.missing().iter().map(|file| missing(file)).collect();
+        let told = format!("{}{gone}", entry.model.display());
+        let lines = families.entry(entry.family(&name)).or_default();
+        lines.push((name.to_string(), told));
+    }
+    for (name, entry) in installed.lora_entries()? {
+        let gone = (!entry.lora.exists()).then(|| missing(&entry.lora));
+        let gone = gone.unwrap_or_default();
+        let told = format!(
+            "LoRA at scale {}, {}{gone}",
+            entry.scale,
+            entry.lora.display()
+        );
+        for family in entry.families {
+            let lines = families.entry(family).or_default();
+            lines.push((name.to_string(), told.clone()));
+        }
+    }
+    let names = families.values().flatten().map(|(name, _)| name.len());
+    let width = names.max().unwrap_or(0);
+    for (family, lines) in families {
+        println!("{family}");
+        for (name, told) in lines {
+            println!("  {name:width$}  {told}");
+        }
+    }
+    Ok(())
 }
 
 /// Serves the API until Ctrl-C, while the model `serving` names loads and `console` shows how far, then

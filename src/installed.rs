@@ -5,6 +5,8 @@
 mod tests;
 
 use crate::lora;
+use crate::model_files::Metadata;
+use crate::tokens::TokenCount;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -54,11 +56,129 @@ impl fmt::Display for ModelName {
     }
 }
 
+/// What models are versions of: they differ in how they were made smaller or trained on, and take the same LoRAs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Family(String);
+
+/// Why a text is no family's name.
+#[derive(Debug, thiserror::Error)]
+#[error("a family's name is not empty and holds no comma")]
+pub struct FamilyError;
+
+impl FromStr for Family {
+    type Err = FamilyError;
+
+    fn from_str(text: &str) -> Result<Self, FamilyError> {
+        let text = text.trim();
+        let named = !text.is_empty() && !text.contains(|c: char| c == ',' || c.is_control());
+        named.then(|| Self(text.to_owned())).ok_or(FamilyError)
+    }
+}
+
+impl TryFrom<String> for Family {
+    type Error = FamilyError;
+
+    fn try_from(text: String) -> Result<Self, FamilyError> {
+        text.parse()
+    }
+}
+
+impl From<Family> for String {
+    fn from(family: Family) -> Self {
+        family.0
+    }
+}
+
+impl From<&ModelName> for Family {
+    /// The family of a model that is given none, which is its own.
+    fn from(name: &ModelName) -> Self {
+        Self(name.0.clone())
+    }
+}
+
+impl fmt::Display for Family {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Family {
+    /// What sets the file `path` apart in the family: its name without its part's number and the family's words that
+    /// it starts with.
+    fn version(&self, path: &Path) -> Option<String> {
+        let stem = path.file_stem()?.to_str()?;
+        let whole = stem.rsplit_once("-of-").and_then(|(rest, _)| {
+            let (whole, part) = rest.rsplit_once('-')?;
+            part.bytes().all(|c| c.is_ascii_digit()).then_some(whole)
+        });
+        let whole = whole.unwrap_or(stem);
+        let mut rest = whole;
+        for word in self.0.split([' ', '-']).filter(|word| !word.is_empty()) {
+            let (first, after) = rest.split_once('-').unwrap_or((rest, ""));
+            if !first.eq_ignore_ascii_case(word) {
+                break;
+            }
+            rest = after;
+        }
+        Some(if rest.is_empty() { whole } else { rest }.to_owned())
+    }
+}
+
+/// What a reader chooses a model by, as its files tell.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+pub struct About {
+    /// What sets it apart in its family.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Who trained the family.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trained_by: Option<String>,
+    /// Who made this version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// The most tokens of a conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<TokenCount>,
+    /// The size of its files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
+impl About {
+    /// What the files at `paths` tell of a model of `family`, the first of them its own with `metadata`, for up to
+    /// `context` tokens.
+    pub fn read<'a>(
+        family: &Family,
+        metadata: &Metadata,
+        context: TokenCount,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> Self {
+        let text = |key| metadata.str(key).ok().map(ToOwned::to_owned);
+        let mut paths = paths.peekable();
+        let version = paths.peek().and_then(|path| family.version(path));
+        let sizes = paths.map(|path| fs::metadata(path).map(|file| file.len()));
+        Self {
+            version,
+            trained_by: text("general.base_model.0.organization"),
+            made_by: text("general.quantized_by"),
+            license: text("general.license.name").or_else(|| text("general.license")),
+            context: Some(context),
+            bytes: sizes.sum::<io::Result<u64>>().ok(),
+        }
+    }
+}
+
 /// The files a model runs with, by the names of the options that give them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Entry {
     pub model: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<Family>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drafter: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -69,9 +189,17 @@ pub struct Entry {
     pub lora: Vec<lora::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template: Option<PathBuf>,
+    #[serde(default)]
+    pub about: About,
 }
 
 impl Entry {
+    /// The family of the model, which is installed as `name`.
+    #[must_use]
+    pub fn family(&self, name: &ModelName) -> Family {
+        self.family.clone().unwrap_or_else(|| name.into())
+    }
+
     /// Every file it names.
     fn files(&mut self) -> impl Iterator<Item = &mut PathBuf> {
         let one = [&mut self.model].into_iter();
@@ -90,7 +218,7 @@ impl Entry {
     }
 }
 
-/// A LoRA and the models it is for.
+/// A LoRA and the families it is for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct LoraEntry {
@@ -98,9 +226,9 @@ pub struct LoraEntry {
     /// How many times over its changes apply.
     #[serde(default = "lora::once")]
     pub scale: f32,
-    /// The installed models it was made for.
+    /// The families whose models take it.
     #[serde(rename = "for")]
-    pub models: Vec<ModelName>,
+    pub families: Vec<Family>,
 }
 
 impl LoraEntry {
@@ -142,10 +270,12 @@ pub enum InstalledError {
     UnknownLora(ModelName),
     #[error("nothing called {0} is installed; `yas models` lists what is")]
     Absent(ModelName),
-    #[error("the LoRA {lora} is not for {model}; if it is meant to be, add {model} to `for` in {}", path.display())]
+    #[error("no installed model is a {0}; `yas models` lists the families")]
+    UnknownFamily(Family),
+    #[error("the LoRA {lora} is not for {family}; if it is meant to be, add that to `for` in {}", path.display())]
     NotFor {
         lora: ModelName,
-        model: ModelName,
+        family: Family,
         path: PathBuf,
     },
 }
@@ -245,8 +375,8 @@ impl Installed {
     }
 
     /// The LoRA that `path` stands for: an installed one where it is the name of one, or else a file. It applies at
-    /// `scale`, or without one as it was installed or trained. An installed LoRA goes only with the installed models it
-    /// is for.
+    /// `scale`, or without one as it was installed or trained. An installed LoRA goes only with the families it is
+    /// for.
     ///
     /// # Errors
     ///
@@ -300,14 +430,59 @@ impl Installed {
         entry: &LoraEntry,
         model: &ModelName,
     ) -> Result<(), InstalledError> {
-        if entry.models.contains(model) {
+        let family = self.find(model)?.map(|entry| entry.family(model));
+        let family = family.unwrap_or_else(|| model.into());
+        if entry.families.contains(&family) {
             return Ok(());
         }
         Err(InstalledError::NotFor {
             lora: name.clone(),
-            model: model.clone(),
+            family,
             path: self.lora_path(name),
         })
+    }
+
+    /// Every installed model that can be read, by name; the others are left out with a warning.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError`] when the folder cannot be read.
+    pub fn entries(&self) -> Result<Vec<(ModelName, Entry)>, InstalledError> {
+        let read = self.names()?.into_iter().filter_map(|name| {
+            let entry = self.find(&name).unwrap_or_else(|err| {
+                tracing::warn!("{name} is left out: {err}");
+                None
+            });
+            Some((name, entry?))
+        });
+        Ok(read.collect())
+    }
+
+    /// Every installed LoRA that can be read, by name; the others are left out with a warning.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError`] when the folder cannot be read.
+    pub fn lora_entries(&self) -> Result<Vec<(ModelName, LoraEntry)>, InstalledError> {
+        let read = self.lora_names()?.into_iter().filter_map(|name| {
+            let entry = self.find_lora(&name).unwrap_or_else(|err| {
+                tracing::warn!("the LoRA {name} is left out: {err}");
+                None
+            });
+            Some((name, entry?))
+        });
+        Ok(read.collect())
+    }
+
+    /// The family of installed models that `asked` names, in its spelling, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError`] when the folder cannot be read.
+    pub fn family(&self, asked: &Family) -> Result<Option<Family>, InstalledError> {
+        let entries = self.entries()?;
+        let mut families = entries.iter().map(|(name, entry)| entry.family(name));
+        Ok(families.find(|family| family.0.eq_ignore_ascii_case(&asked.0)))
     }
 
     /// The names of all installed models, in order.

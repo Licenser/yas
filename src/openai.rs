@@ -1,5 +1,6 @@
 //! The OpenAI wire format: chat completion requests and responses, the model list and errors.
 
+use crate::installed::{About, Family};
 use crate::stats::{Stretch, TokensPerSecond};
 use crate::tokens::{TokenCount, TokenId};
 use serde::{Deserialize, Serialize};
@@ -991,6 +992,12 @@ pub struct Model {
     pub reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingMenu>,
+    /// What it is a version of, where it is installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<Family>,
+    /// What to choose it by, where it is installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
     /// The installed LoRAs that it can answer with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loras: Vec<Lora>,

@@ -1,4 +1,4 @@
-use super::{AskedLora, Entry, Installed, InstalledError, LoraEntry, ModelName};
+use super::{About, AskedLora, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora::Source;
 use std::fs;
 use std::path::Path;
@@ -11,6 +11,11 @@ fn name(text: &str) -> ModelName {
 fn whole(root: &Path) -> Entry {
     Entry {
         model: root.join("m-00001-of-00002.gguf"),
+        family: Some("Large M".parse().unwrap()),
+        about: About {
+            bytes: Some(7),
+            ..About::default()
+        },
         drafter: Some(root.join("d.gguf")),
         own_drafts: false,
         tables: vec![root.join("t1.gguf"), root.join("t2.gguf")],
@@ -74,7 +79,7 @@ fn a_lora_and_a_model_never_share_a_name() {
     let lora = LoraEntry {
         lora: "/l.gguf".into(),
         scale: 0.5,
-        models: vec![name("m")],
+        families: vec!["m".parse().unwrap()],
     };
     installed.add(&name("m"), whole(dir.path())).unwrap();
     installed.add_lora(&name("l"), lora.clone()).unwrap();
@@ -130,6 +135,67 @@ fn a_lora_is_asked_for_by_name_or_file() {
         (given.path.as_path(), given.scale),
         (Path::new("/x.gguf"), 2.0)
     );
+}
+
+/// The versions of a family share its LoRAs, and a model without a family is one of its own.
+#[test]
+fn a_lora_goes_with_every_version_of_its_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let family = |text: &str| text.parse::<Family>().unwrap();
+    for (model, its) in [
+        ("small", Some("Qwen4 35B")),
+        ("large", Some("Qwen4 35B")),
+        ("other", None),
+    ] {
+        let entry = Entry {
+            model: "/m.gguf".into(),
+            family: its.map(family),
+            ..Entry::default()
+        };
+        installed.add(&name(model), entry).unwrap();
+    }
+    let lora = LoraEntry {
+        lora: "/l.gguf".into(),
+        scale: 1.0,
+        families: vec![family("Qwen4 35B")],
+    };
+    installed.add_lora(&name("pi"), lora).unwrap();
+    let goes = |model| installed.lora("pi".as_ref(), None, Some(&name(model)));
+    assert!(goes("small").is_ok() && goes("large").is_ok());
+    assert!(matches!(goes("other"), Err(InstalledError::NotFor { .. })));
+    let spelt = |text| installed.family(&family(text)).unwrap();
+    assert_eq!(spelt("qwen4 35b"), Some(family("Qwen4 35B")));
+    assert_eq!(spelt("other"), Some(family("other")));
+    assert_eq!(spelt("Qwen4"), None);
+    for text in ["", " ", "a,b"] {
+        assert!(text.parse::<Family>().is_err(), "{text:?}");
+    }
+}
+
+/// A version is what is left of the file's name without its family's and its part's number, and never nothing.
+#[test]
+fn a_version_is_what_sets_a_file_apart() {
+    let cases = [
+        (
+            "Qwen3.8 Flash Next",
+            "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003",
+            "UD-IQ2_XS",
+        ),
+        ("qwen4 35b a3b", "Qwen4-35B-A3B-UD-Q4_K_XL", "UD-Q4_K_XL"),
+        (
+            "Mistral 5 Nano",
+            "NemoChonk-Nano-Compact",
+            "NemoChonk-Nano-Compact",
+        ),
+        ("Qwen4", "Qwen4", "Qwen4"),
+        ("Qwen4", "Qwen4-out-of-7", "out-of-7"),
+    ];
+    for (family, file, version) in cases {
+        let family: Family = family.parse().unwrap();
+        let path = Path::new("/models").join(format!("{file}.gguf"));
+        assert_eq!(family.version(&path).as_deref(), Some(version), "{file}");
+    }
 }
 
 #[test]

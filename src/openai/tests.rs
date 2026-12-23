@@ -796,6 +796,8 @@ proptest! {
                     loaded: true,
                     thinking: Some(ThinkingMenu::new(&[], TokenCount(0))),
                     loras: Vec::new(),
+                    family: None,
+                    about: None,
                 })
                 .collect(),
         };

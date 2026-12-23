@@ -8,7 +8,7 @@ use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
-use crate::installed::{Entry, Installed, InstalledError, LoraEntry, ModelName};
+use crate::installed::{About, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use clap::{Args, Parser, Subcommand};
@@ -74,23 +74,26 @@ pub enum Command {
 #[derive(Clone, Debug, Subcommand)]
 pub enum Manage {
     /// Installs a model on this machine under a name, by which `yas run` starts it, or with --for a LoRA, by whose
-    /// name `yas run --lora` adds it to a model.
+    /// name `yas run --lora` adds it to a model of its families.
     Add {
         name: ModelName,
         /// The model's file, in GGUF or Strata's container, its first part when it is split.
-        #[arg(long, required_unless_present = "models")]
+        #[arg(long, required_unless_present = "families")]
         model: Option<PathBuf>,
         #[command(flatten)]
         parts: Parts,
-        /// The installed models that the LoRA of --lora is for, which installs it by itself.
+        /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs.
+        #[arg(long)]
+        family: Option<Family>,
+        /// The families of installed models that the LoRA of --lora is for, which installs it by itself.
         #[arg(
             long = "for",
-            value_name = "MODEL",
+            value_name = "FAMILY",
             value_delimiter = ',',
             requires = "lora",
-            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "own_drafts"]
+            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "own_drafts", "family"]
         )]
-        models: Vec<ModelName>,
+        families: Vec<Family>,
     },
     /// Forgets an installed model or LoRA, whose files stay.
     Remove { name: ModelName },
@@ -303,6 +306,8 @@ impl Parts {
     pub fn entry(self, model: PathBuf) -> Entry {
         Entry {
             model,
+            family: None,
+            about: About::default(),
             lora: self.loras(),
             drafter: self.drafter,
             own_drafts: self.own_drafts,
@@ -311,29 +316,19 @@ impl Parts {
         }
     }
 
-    /// The one LoRA of these as an installed one's, for `models`.
+    /// The one LoRA of these as an installed one's, for `families`.
     ///
     /// # Errors
     ///
     /// [`ChosenError::OneLora`] when these have another number of LoRAs.
-    pub fn lora_entry(&self, models: Vec<ModelName>) -> Result<LoraEntry, ChosenError> {
+    pub fn lora_entry(&self, families: Vec<Family>) -> Result<LoraEntry, ChosenError> {
         let one = <[lora::Source; 1]>::try_from(self.loras());
         let [lora] = one.map_err(|_| ChosenError::OneLora)?;
         Ok(LoraEntry {
             lora: lora.path,
             scale: lora.scale,
-            models,
+            families,
         })
-    }
-
-    /// The parts of the installed model `entry` with `lora` added.
-    #[must_use]
-    pub fn with_lora(mut entry: Entry, lora: &LoraEntry) -> Self {
-        entry.lora.push(lora::Source {
-            path: lora.lora.clone(),
-            scale: lora.scale,
-        });
-        Self::default().or(entry)
     }
 
     /// These with the files of the LoRAs that are given by the names of `installed` ones, for the installed `model`.
@@ -404,6 +399,12 @@ impl Parts {
             drafter,
             own_drafts,
         }
+    }
+}
+
+impl From<Entry> for Parts {
+    fn from(entry: Entry) -> Self {
+        Self::default().or(entry)
     }
 }
 

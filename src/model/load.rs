@@ -478,6 +478,11 @@ impl Opened {
         Ok((opened, learned))
     }
 
+    /// The files the model is read from, its own first.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.paths()
+    }
+
     /// The model's metadata.
     #[must_use]
     pub fn metadata(&self) -> &Metadata {

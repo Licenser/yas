@@ -1,7 +1,7 @@
 //! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
 use crate::engine::{Engine, Event, SubmitError, Taken};
-use crate::installed::{AskedLora, Installed, LoraEntry, ModelName, NameError};
+use crate::installed::{AskedLora, Family, InstalledError, LoraEntry, ModelName, NameError};
 use crate::lora;
 use crate::markdown::to_html;
 use crate::openai::{
@@ -171,30 +171,14 @@ fn bearer_token(authorization: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-/// The installed LoRAs, those that cannot be read left out with a warning.
-fn installed_loras(installed: &Installed) -> Vec<(ModelName, LoraEntry)> {
-    let names = installed.lora_names().unwrap_or_else(|err| {
-        tracing::warn!("cannot list the installed LoRAs: {err}");
-        Vec::new()
-    });
-    let read = names.into_iter().filter_map(|name| {
-        let entry = installed.find_lora(&name).unwrap_or_else(|err| {
-            tracing::warn!("cannot list the LoRA {name}: {err}");
-            None
-        });
-        Some((name, entry?))
-    });
-    read.collect()
-}
-
-/// Those of the `installed` LoRAs that are for the model `id`, and those that `given` are the files of, which are
-/// active. Where several are of one file, one alone stands for it, that for the model and of its scale first.
+/// Those of the `installed` LoRAs that are for `family`, and those that `given` are the files of, which are
+/// active. Where several are of one file, one alone stands for it, that for the family and of its scale first.
 fn fitting(
-    id: &ModelId,
+    family: Option<&Family>,
     installed: &[(ModelName, LoraEntry)],
     given: &[lora::Source],
 ) -> Vec<Lora> {
-    let made = |entry: &LoraEntry| entry.models.iter().any(|model| model.to_string() == id.0);
+    let made = |entry: &LoraEntry| family.is_some_and(|family| entry.families.contains(family));
     let mut scales = vec![None; installed.len()];
     for lora in given {
         let Ok(path) = absolute(&lora.path) else {
@@ -220,19 +204,44 @@ fn fitting(
     fitting.collect()
 }
 
-/// The model that answers, then the others that are installed, each with the LoRAs for it.
+/// What `read` finds of what is installed, or nothing with a warning.
+fn or_none<T>(read: Result<Vec<T>, InstalledError>) -> Vec<T> {
+    read.unwrap_or_else(|err| {
+        tracing::warn!("cannot list what is installed: {err}");
+        Vec::new()
+    })
+}
+
+/// The model that answers, then the others that are installed, each with its family and the LoRAs for that.
 async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
-    let loras = api.models.installed.as_ref().map(installed_loras);
-    let loras = loras.unwrap_or_default();
+    let installed = api.models.installed.as_ref();
+    let loras = installed.map_or_else(Vec::new, |all| or_none(all.lora_entries()));
+    let names = installed.map_or_else(Vec::new, |all| or_none(all.names()));
     let (current, given) = api.load.model();
-    let model = |id| Model {
-        id,
-        created: api.started,
-        owned_by: OWNER.into(),
-        loaded: false,
-        reasoning_efforts: Vec::new(),
-        thinking: None,
-        loras: Vec::new(),
+    // A model that cannot be read is listed all the same, and a switch to it tells why.
+    let model = |id: ModelId, name: Option<&ModelName>| {
+        let entry = name.and_then(|name| installed?.find(name).ok()?);
+        let family = name.map(|name| {
+            let family = entry.as_ref().map(|entry| entry.family(name));
+            family.unwrap_or_else(|| name.into())
+        });
+        let own = entry.as_ref().map_or(&[][..], |entry| &entry.lora);
+        let given = if name == current.as_ref() {
+            &given
+        } else {
+            own
+        };
+        Model {
+            id,
+            created: api.started,
+            owned_by: OWNER.into(),
+            loaded: false,
+            reasoning_efforts: Vec::new(),
+            thinking: None,
+            loras: fitting(family.as_ref(), &loras, given),
+            family,
+            about: entry.map(|entry| entry.about),
+        }
     };
     let loaded = api.engine().ok().map(|engine| Model {
         loaded: true,
@@ -240,30 +249,13 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
             .map(|level| level.effort)
             .collect(),
         thinking: Some(engine.prompter().menu()),
-        loras: fitting(engine.model(), &loras, &given),
-        ..model(engine.model().clone())
-    });
-    let names = api.models.installed.as_ref().map(Installed::names);
-    let names = names.transpose().unwrap_or_else(|err| {
-        tracing::warn!("cannot list the installed models: {err}");
-        None
+        ..model(engine.model().clone(), current.as_ref())
     });
     let mut data: Vec<Model> = loaded.into_iter().collect();
-    for name in names.into_iter().flatten() {
+    for name in &names {
         let id = ModelId(name.to_string());
         if data.first().is_none_or(|loaded| loaded.id != id) {
-            let given = if current.as_ref() == Some(&name) {
-                given.clone()
-            } else {
-                // A model that cannot be read is listed all the same, and a switch to it tells why.
-                let entry = api.models.installed.as_ref().map(|all| all.find(&name));
-                let entry = entry.and_then(|entry| entry.ok().flatten());
-                entry.map_or_else(Vec::new, |entry| entry.lora)
-            };
-            data.push(Model {
-                loras: fitting(&id, &loras, &given),
-                ..model(id)
-            });
+            data.push(model(id, Some(name)));
         }
     }
     Json(ModelList { data })
@@ -278,8 +270,8 @@ struct Wanted {
     loras: Option<Vec<AskedLora>>,
 }
 
-/// Has another installed model answer in place of the loaded one, or that one with other LoRAs: told as soon as its files are found fit, its load
-/// is then told of as any.
+/// Has another installed model answer in place of the loaded one, or that one with other LoRAs: told as soon as its
+/// files are found fit, its load is then told of as any.
 async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>, ApiError> {
     let Wanted { model, loras } =
         serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
