@@ -151,11 +151,17 @@ impl Heats {
         yas_plan::heat::Heats::noted(self.tokens, experts, planned(heats, experts))
     }
 
-    /// Every expert, the hottest first; of equally hot ones the last layer's last first.
+    /// Every expert, the hottest first; of equally hot ones one of each layer in turn, so that slots cut for the
+    /// first fit experts of every size.
     pub(super) fn hottest(&self) -> Vec<Owner> {
-        let rows = self.experts.iter().enumerate().rev();
-        let mut all: Vec<Owner> = rows
-            .flat_map(|(row, heats)| (0..heats.len()).rev().map(move |id| (row, ExpertId(id))))
+        let most = self.experts.iter().map(Vec::len).max().unwrap_or(0);
+        let mut all: Vec<Owner> = (0..most)
+            .rev()
+            .flat_map(|id| {
+                let rows = self.experts.iter().enumerate().rev();
+                rows.filter(move |(_, heats)| id < heats.len())
+                    .map(move |(row, _)| (row, ExpertId(id)))
+            })
             .collect();
         all.sort_by_key(|&expert| Reverse(self.of(expert)));
         all

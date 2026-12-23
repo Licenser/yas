@@ -106,12 +106,30 @@ proptest! {
 }
 
 #[test]
-fn the_hottest_come_first_and_of_equals_the_last_layers() {
+fn the_hottest_come_first_and_of_equals_one_of_each_layer_in_turn() {
     let mut heats = cold(2);
     heats.pass(1, 2);
     heats.picked((0, ExpertId(0)), Picks(1), Weight::of(1));
-    let order = [(0, 0), (1, 1), (1, 0), (0, 1)].map(|(row, id)| (row, ExpertId(id)));
+    let order = [(0, 0), (1, 1), (0, 1), (1, 0)].map(|(row, id)| (row, ExpertId(id)));
     assert_eq!(heats.hottest(), order);
+}
+
+proptest! {
+    /// As many of the first as there are layers come from all of them, so that slots cut for them fit the
+    /// experts of each layer.
+    #[test]
+    fn of_equals_the_first_are_of_every_layer(layers in 1_usize..6, experts in 1_usize..9, turns in 1_usize..9) {
+        let mut heats = Heats::default();
+        for row in 0..layers {
+            heats.join(row, vec![Heat::NONE; experts]);
+        }
+        let turns = turns.min(experts);
+        let mut of_each = vec![0; layers];
+        for (row, _) in heats.hottest().into_iter().take(turns * layers) {
+            of_each[row] += 1;
+        }
+        prop_assert_eq!(of_each, vec![turns; layers]);
+    }
 }
 
 /// Steps of two layers of `experts` experts, none picked yet, the second of `second` type, whose picks halve

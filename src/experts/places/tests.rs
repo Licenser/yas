@@ -779,8 +779,12 @@ fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
     let x = tokens(LONG, &mut rng);
     let [small, large] = files.map(|file| layer_in(file, 2, 0.0).routed.apart(ExpertId(0)));
     assert!(large > small);
-    // Of equally hot experts the last layer's come first.
+    // The last layer's experts are the hotter ones.
+    let counts = [[0_u32; 8], [1; 8]].into_iter().flatten();
+    let bytes: Vec<u8> = counts.flat_map(u32::to_le_bytes).collect();
+    let profile = Profile::from_bytes(&bytes, 8).unwrap();
     let settings = Settings {
+        profile: Some(&profile),
         card: Bytes(8 * span(files[1]).0 + room(files[0], 2).0),
         ram: Some(Bytes(0)),
         ..Settings::default()
@@ -998,6 +1002,10 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
             [1, 0, 2],
         ),
     ];
+    // Later layers are hotter, the second less than the last by picks of an expert that it does not have.
+    let counts: [[u32; 8]; 3] = [[0; 8], [1, 1, 1, 1, 1, 0, 0, 5], [1, 1, 1, 1, 1, 1, 0, 0]];
+    let bytes: Vec<u8> = (counts.into_iter().flatten().flat_map(u32::to_le_bytes)).collect();
+    let profile = Profile::from_bytes(&bytes, 8).unwrap();
     for (files, count, card, ram, lie, texts) in cases {
         let host = files.map(|file| {
             let layer = layer_in(file, 2, 0.0);
@@ -1017,6 +1025,7 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
         });
         for cards in one_card() {
             let settings = Settings {
+                profile: Some(&profile),
                 card,
                 ram: Some(Bytes(ram)),
                 ..Settings::default()

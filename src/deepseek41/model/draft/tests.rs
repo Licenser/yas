@@ -5,6 +5,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
 use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
+use crate::experts::profile::Profile;
 use crate::gpu::{Bytes, MATRIX_ALIGN, own_of_each_architecture};
 use crate::model_files::Value;
 use crate::ops::sigmoid;
@@ -169,10 +170,15 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
             (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
         let (alone, in_memory) = tiny(&tiny_model, &draft_model);
         let config = tiny_model.config();
-        // Without a profile the GPU takes the last rows first, the stages' after the model's layers.
+        // The last stage's experts are the hottest, and all others as hot as one another.
+        let (rows, experts) = (config.layers.len() + 3, config.moe.experts);
+        let counts = (0..rows * experts).map(|i| u32::from(i >= (rows - 1) * experts));
+        let bytes: Vec<u8> = counts.flat_map(u32::to_le_bytes).collect();
+        let profile = Profile::from_bytes(&bytes, experts).unwrap();
         let expert = 3 * (config.dim * config.moe.hidden * 2).next_multiple_of(MATRIX_ALIGN);
         for count in [8, 40] {
             let settings = Settings {
+                profile: Some(&profile),
                 card: Bytes(count * expert + expert / 2),
                 ..Settings::default()
             };
