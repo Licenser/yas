@@ -65,7 +65,7 @@ use crate::units::{
 use layout::{Kind, Layout, Pools, Spot};
 use serde::{Deserialize, Serialize};
 use std::mem;
-use step::{Asks, At, Next, Rooms, Took};
+use step::{Asks, At, Due, Next, Rooms, Took};
 use thiserror::Error;
 
 /// Runs a plan by the events it is told of.
@@ -945,22 +945,27 @@ impl Executor {
         }
         let entries = ranked(&once.moves).zip(&mut progress.cursors);
         for ((rank, entry), cursor) in entries {
-            let expert = entry.expert;
-            let waits = |cursor: &Cursor| {
-                let mut due = undone((List::Transition, rank), entry, cursor, event);
-                due.next().is_some()
-            };
-            let layout = &self.state.layout;
-            let mut pools = self.machine.pool_ids().map(|(id, _)| id);
-            let mut runs =
-                || pools.any(|pool| !self.machine.is_disk(pool) && layout.holds(pool, expert));
-            // The plan moves its experts from where the transition took them.
-            let planned = || self.plan.entries.iter().any(|other| other.expert == expert);
-            if !waits(cursor) || !runs() || planned() {
+            let late = undone((List::Transition, rank), entry, cursor, event).next();
+            if late.is_none() {
                 continue;
             }
-            while waits(cursor) {
-                cursor.later.0 += 1;
+            let expert = entry.expert;
+            let layout = &self.state.layout;
+            let mut pools = self.machine.pool_ids().map(|(id, _)| id);
+            let runs = pools.any(|pool| !self.machine.is_disk(pool) && layout.holds(pool, expert));
+            // The plan moves its experts from where the transition took them.
+            let planned = self.plan.entries.iter().any(|other| other.expert == expert);
+            let left = entry.steps[cursor.step.0 as usize..].iter().map(|action| {
+                let due = Event::expiry(cursor.cycle, action.expiry);
+                Due {
+                    cycle: due.cycle.0,
+                    by: due.moment <= event.moment,
+                }
+            });
+            let left: Vec<Due> = left.collect();
+            if let Some(later) = step::put_off(&left, cursor.later.0, event.cycle.0, runs, planned)
+            {
+                cursor.later = Cycles(later);
             }
         }
         let entries = once.moves.iter().zip(&progress.cursors);
