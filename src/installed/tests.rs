@@ -1,4 +1,5 @@
-use super::{Entry, Installed, InstalledError, ModelName};
+use super::{Entry, Installed, InstalledError, LoraEntry, ModelName};
+use crate::lora::Source;
 use std::fs;
 use std::path::Path;
 
@@ -25,7 +26,7 @@ fn whole(root: &Path) -> Entry {
 #[test]
 fn a_model_is_found_as_it_was_added_until_it_is_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let installed = Installed(dir.path().join("yas/models"));
+    let installed = Installed(dir.path().join("yas"));
     assert_eq!(installed.names().unwrap(), []);
     let entry = whole(Path::new("/models"));
     let path = installed.add(&name("b.1"), entry.clone()).unwrap();
@@ -41,7 +42,7 @@ fn a_model_is_found_as_it_was_added_until_it_is_removed() {
     installed.remove(&name("b.1")).unwrap();
     assert_eq!(installed.find(&name("b.1")).unwrap(), None);
     let gone = installed.remove(&name("b.1"));
-    assert!(matches!(gone, Err(InstalledError::Unknown(_))));
+    assert!(matches!(gone, Err(InstalledError::Absent(_))));
 }
 
 /// A file written by hand needs only the model, its paths go from the folder, and a key that is no option's is
@@ -50,16 +51,77 @@ fn a_model_is_found_as_it_was_added_until_it_is_removed() {
 fn a_model_may_be_written_by_hand() {
     let dir = tempfile::tempdir().unwrap();
     let installed = Installed(dir.path().to_owned());
+    let folder = dir.path().join("models");
+    fs::create_dir(&folder).unwrap();
     let write = |text: &str| fs::write(installed.path(&name("mine")), text).unwrap();
     write("# the small one\nmodel = \"m.gguf\"\nown-drafts = true\nlora = [\"l.gguf:2\"]\n");
     let found = installed.find(&name("mine")).unwrap().unwrap();
-    assert_eq!(found.model, dir.path().join("m.gguf"));
+    assert_eq!(found.model, folder.join("m.gguf"));
     assert!(found.own_drafts);
     let lora = &found.lora[0];
-    assert_eq!((&lora.path, lora.scale), (&dir.path().join("l.gguf"), 2.0));
+    assert_eq!((&lora.path, lora.scale), (&folder.join("l.gguf"), 2.0));
     write("model = \"m.gguf\"\ndraftr = \"d.gguf\"\n");
     let error = installed.find(&name("mine")).unwrap_err().to_string();
     assert!(error.contains("draftr"), "{error}");
+}
+
+/// A LoRA is listed apart from the models, but shares their names, so that a name is of one thing alone.
+#[test]
+fn a_lora_and_a_model_never_share_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let lora = LoraEntry {
+        lora: "/l.gguf".into(),
+        scale: 0.5,
+        models: vec![name("m")],
+    };
+    installed.add(&name("m"), whole(dir.path())).unwrap();
+    installed.add_lora(&name("l"), lora.clone()).unwrap();
+    let there = [
+        installed.add_lora(&name("m"), lora.clone()),
+        installed.add(&name("l"), whole(dir.path())),
+    ];
+    assert!((there.iter()).all(|added| matches!(added, Err(InstalledError::There(_)))));
+    assert_eq!(installed.names().unwrap(), [name("m")]);
+    assert_eq!(installed.lora_names().unwrap(), [name("l")]);
+    assert_eq!(installed.find_lora(&name("l")).unwrap(), Some(lora));
+    installed.remove(&name("l")).unwrap();
+    assert_eq!(installed.lora_names().unwrap(), []);
+    assert_eq!(installed.names().unwrap(), [name("m")]);
+}
+
+/// A LoRA written by hand applies once over unless it says otherwise, its scale multiplies the asked one, and it goes
+/// only with its models; what is no name is a file.
+#[test]
+fn a_lora_is_asked_for_by_name_or_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    fs::create_dir(dir.path().join("loras")).unwrap();
+    let write = |scale: &str| {
+        let text = format!("lora = \"l.gguf\"\nfor = [\"m\"]\n{scale}");
+        fs::write(installed.lora_path(&name("pi")), text).unwrap();
+    };
+    let ask = |text: &str, model: Option<&str>| {
+        let Ok(source) = text.parse::<Source>();
+        installed.lora(source, model.map(name).as_ref())
+    };
+    let file = |scale| Source {
+        path: dir.path().join("loras/l.gguf"),
+        scale,
+    };
+    write("");
+    assert_eq!(ask("pi", Some("m")).unwrap(), file(1.0));
+    write("scale = 0.5");
+    assert_eq!(ask("pi:3", None).unwrap(), file(1.5));
+    let other = ask("pi", Some("n"));
+    assert!(matches!(other, Err(InstalledError::NotFor { .. })));
+    let unknown = ask("tau", Some("m"));
+    assert!(matches!(unknown, Err(InstalledError::UnknownLora(_))));
+    let given = ask("/x.gguf:2", Some("n")).unwrap();
+    assert_eq!(
+        (given.path.as_path(), given.scale),
+        (Path::new("/x.gguf"), 2.0)
+    );
 }
 
 #[test]

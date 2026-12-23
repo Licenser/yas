@@ -8,7 +8,7 @@ use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
-use crate::installed::{Entry, Installed, InstalledError, ModelName};
+use crate::installed::{Entry, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use clap::{Args, Parser, Subcommand};
@@ -69,21 +69,31 @@ pub enum Command {
     Manage(Manage),
 }
 
-/// What to do with the installed models.
+/// What to do with the installed models and LoRAs.
 #[derive(Clone, Debug, Subcommand)]
 pub enum Manage {
-    /// Installs a model on this machine under a name, by which `yas run` starts it.
+    /// Installs a model on this machine under a name, by which `yas run` starts it, or with --for a LoRA, by whose
+    /// name `yas run --lora` adds it to a model.
     Add {
         name: ModelName,
         /// The model's file, in GGUF or Strata's container, its first part when it is split.
-        #[arg(long)]
-        model: PathBuf,
+        #[arg(long, required_unless_present = "models")]
+        model: Option<PathBuf>,
         #[command(flatten)]
         parts: Parts,
+        /// The installed models that the LoRA of --lora is for, which installs it by itself.
+        #[arg(
+            long = "for",
+            value_name = "MODEL",
+            value_delimiter = ',',
+            requires = "lora",
+            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "own_drafts"]
+        )]
+        models: Vec<ModelName>,
     },
-    /// Forgets an installed model, whose files stay.
+    /// Forgets an installed model or LoRA, whose files stay.
     Remove { name: ModelName },
-    /// Lists the installed models.
+    /// Lists the installed models and LoRAs.
     Models,
 }
 
@@ -94,8 +104,8 @@ pub struct Parts {
     #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
     tables: Vec<PathBuf>,
 
-    /// LoRA files in GGUF whose changes to the model apply to every request, each <file> or
-    /// <file>:<scale>, which applies them that many times over; several add up.
+    /// LoRAs whose changes to the model apply to every request, each a GGUF file or an installed one's name, with
+    /// :<scale> after it to apply them that many times over; several add up.
     #[arg(long, env = "YAS_LORA", value_delimiter = ',')]
     lora: Vec<lora::Source>,
 
@@ -248,6 +258,47 @@ impl Parts {
         }
     }
 
+    /// The one LoRA of these as an installed one's, for `models`.
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError::OneLora`] when these have another number of LoRAs.
+    pub fn lora_entry(self, models: Vec<ModelName>) -> Result<LoraEntry, ChosenError> {
+        let one = <[lora::Source; 1]>::try_from(self.lora);
+        let [lora] = one.map_err(|_| ChosenError::OneLora)?;
+        Ok(LoraEntry {
+            lora: lora.path,
+            scale: lora.scale,
+            models,
+        })
+    }
+
+    /// The parts of the installed model `entry` with `lora` added.
+    #[must_use]
+    pub fn with_lora(mut entry: Entry, lora: &LoraEntry) -> Self {
+        entry.lora.push(lora::Source {
+            path: lora.lora.clone(),
+            scale: lora.scale,
+        });
+        Self::default().or(entry)
+    }
+
+    /// These with the files of the LoRAs that are given by the names of `installed` ones, for the installed `model`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Installed::lora`].
+    pub fn found(
+        mut self,
+        installed: &Installed,
+        model: Option<&ModelName>,
+    ) -> Result<Self, InstalledError> {
+        let loras = self.lora.into_iter();
+        let found = loras.map(|lora| installed.lora(lora, model));
+        self.lora = found.collect::<Result<_, _>>()?;
+        Ok(self)
+    }
+
     /// What to ask of a model with these to open its files alone, which takes no GPU.
     #[must_use]
     pub fn opening(&self) -> Asked {
@@ -310,6 +361,8 @@ pub enum ChosenError {
     Installed(#[from] InstalledError),
     #[error("--own-drafts and --drafter exclude each other, and {0} has both")]
     Both(ModelName),
+    #[error("--for installs one LoRA, and --lora gives several")]
+    OneLora,
     #[error("{option} needs {needs}")]
     Alone {
         option: &'static str,
@@ -349,7 +402,7 @@ impl ModelOptions {
     }
 
     /// The model `model` with these options: one of `installed` where it is the name of one, whose files stand in
-    /// for the options not given, or else a file.
+    /// for the options not given, or else a file. Its LoRAs may go by the names of installed ones.
     ///
     /// # Errors
     ///
@@ -379,6 +432,9 @@ impl ModelOptions {
             }
             _ => (None, model.to_owned()),
         };
+        if let Some(installed) = installed {
+            options.parts = options.parts.found(installed, name.as_ref())?;
+        }
         let drafts = options.parts.drafter.is_some() || options.parts.own_drafts;
         if options.full_drafter_precision && !drafts {
             return Err(ChosenError::Alone {
@@ -432,10 +488,10 @@ fn data() -> Option<PathBuf> {
     data_folder(env::var_os("XDG_DATA_HOME"), env::home_dir())
 }
 
-/// The installed models, where the user has a folder for them.
+/// The installed models and LoRAs, where the user has a folder for them.
 #[must_use]
 pub fn installed() -> Option<Installed> {
-    data().map(|data| Installed(data.join("models")))
+    data().map(Installed)
 }
 
 impl Chosen {

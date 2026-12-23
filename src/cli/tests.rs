@@ -109,8 +109,12 @@ fn a_model_is_chosen_by_its_name() {
         "--tables",
         "/t.gguf",
     ];
-    let Command::Manage(Manage::Add { name, model, parts }) =
-        Cli::try_parse_from(add).unwrap().command
+    let Command::Manage(Manage::Add {
+        name,
+        model: Some(model),
+        parts,
+        ..
+    }) = Cli::try_parse_from(add).unwrap().command
     else {
         panic!("no model is added");
     };
@@ -133,6 +137,50 @@ fn a_model_is_chosen_by_its_name() {
 
     let error = choose(&["yas", "run", "small"], &installed).unwrap_err();
     assert!(error.contains("no model called small"), "{error}");
+}
+
+/// A LoRA is added by itself for the models it is for, and then goes by its name with those.
+#[test]
+fn a_lora_is_chosen_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let add = |more: &[&str]| {
+        let args = [&["yas", "add", "pi", "--for", "tiny"], more].concat();
+        match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Manage(Manage::Add { parts, models, .. })) => {
+                parts.lora_entry(models).map_err(|err| err.to_string())
+            }
+            Ok(_) => panic!("nothing is added"),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+    for wrong in [
+        &[][..],
+        &["--lora", "/a.gguf,/b.gguf"],
+        &["--lora", "/a.gguf", "--model", "/m.gguf"],
+        &["--lora", "/a.gguf", "--own-drafts"],
+    ] {
+        assert!(add(wrong).is_err(), "{wrong:?}");
+    }
+    assert!(Cli::try_parse_from(["yas", "add", "pi", "--lora", "/a.gguf"]).is_err());
+    let entry = add(&["--lora", "/a.gguf:0.5"]).unwrap();
+    installed.add_lora(&"pi".parse().unwrap(), entry).unwrap();
+    for name in ["tiny", "small"] {
+        let entry = Entry {
+            model: "/m.gguf".into(),
+            ..Entry::default()
+        };
+        installed.add(&name.parse().unwrap(), entry).unwrap();
+    }
+
+    let chosen = choose(&["yas", "run", "tiny", "--lora", "pi"], &installed).unwrap();
+    let lora = &chosen.options.asked().loras[0];
+    assert_eq!(
+        (lora.path.as_path(), lora.scale),
+        (Path::new("/a.gguf"), 0.5)
+    );
+    let error = choose(&["yas", "run", "small", "--lora", "pi"], &installed).unwrap_err();
+    assert!(error.contains("not for small"), "{error}");
 }
 
 /// The next model takes over what was asked of the machine, but no file of the model before, nor what only a drafter

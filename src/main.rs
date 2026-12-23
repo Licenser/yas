@@ -13,11 +13,11 @@ use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
-use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Serving};
+use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
 use yas::console::Console;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gui::{self, Files, NoPage};
-use yas::installed::{Installed, InstalledError};
+use yas::installed::{Installed, InstalledError, LoraEntry, ModelName};
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
@@ -78,6 +78,11 @@ enum StartError {
     NoHome,
     #[error(transparent)]
     Model(#[from] LoadError),
+    #[error("{model} cannot take the LoRA: {source}")]
+    NotFor {
+        model: ModelName,
+        source: Box<LoadError>,
+    },
     #[error("cannot read the model's metadata: {0}")]
     Metadata(#[from] MetadataError),
     #[error("cannot read the model's tokenizer: {0}")]
@@ -94,15 +99,43 @@ enum StartError {
     EngineStopped,
 }
 
-/// Does what is `asked` with the installed models.
+/// Does what is `asked` with the installed models and LoRAs.
 fn manage(asked: Manage) -> Result<(), StartError> {
     let installed = cli::installed().ok_or(StartError::NoHome)?;
     match asked {
-        Manage::Add { name, model, parts } => {
-            // Tells files that yas cannot run together before the model is started by its name.
+        // Opening the files tells those that yas cannot run together before anything is started by its name.
+        Manage::Add {
+            name,
+            model: Some(model),
+            parts,
+            ..
+        } => {
+            let parts = parts.found(&installed, None)?;
             Opened::open(&model, parts.opening(), &Arc::default())?;
             let path = installed.add(&name, parts.entry(model))?;
             println!("installed {name} in {}", path.display());
+        }
+        Manage::Add {
+            name,
+            model: None,
+            parts,
+            models,
+        } => {
+            let lora = parts.lora_entry(models)?;
+            for model in &lora.models {
+                let entry = installed.find(model)?;
+                let entry = entry.ok_or_else(|| InstalledError::Unknown(model.clone()))?;
+                let file = entry.model.clone();
+                let parts = Parts::with_lora(entry, &lora);
+                Opened::open(&file, parts.opening(), &Arc::default()).map_err(|source| {
+                    StartError::NotFor {
+                        model: model.clone(),
+                        source: Box::new(source),
+                    }
+                })?;
+            }
+            let path = installed.add_lora(&name, lora)?;
+            println!("installed the LoRA {name} in {}", path.display());
         }
         Manage::Remove { name } => {
             installed.remove(&name)?;
@@ -113,15 +146,15 @@ fn manage(asked: Manage) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Prints each of the `installed` models with its file, and what is wrong with it, if anything.
+/// Prints each of the `installed` models, then each LoRA, with its file, and what is wrong with it, if anything.
 fn list(installed: &Installed) -> Result<(), StartError> {
-    let names = installed.names()?;
-    if names.is_empty() {
+    let (models, loras) = (installed.names()?, installed.lora_names()?);
+    if models.is_empty() {
         println!("no model is installed; `yas add <name> --model <file>` installs one");
     }
-    let width = names.iter().map(|name| name.to_string().len()).max();
-    for name in names {
-        let told = match installed.find(&name) {
+    let mut lines = Vec::new();
+    for name in &models {
+        let told = match installed.find(name) {
             Ok(Some(entry)) => {
                 let missing = entry.missing().into_iter();
                 let missing = missing.map(|file| format!("\n  missing: {}", file.display()));
@@ -130,13 +163,36 @@ fn list(installed: &Installed) -> Result<(), StartError> {
             Ok(None) => continue,
             Err(err) => err.to_string(),
         };
-        println!(
-            "{:width$}  {told}",
-            name.to_string(),
-            width = width.unwrap_or(0)
-        );
+        lines.push((name.to_string(), told));
+    }
+    for name in &loras {
+        let told = match installed.find_lora(name) {
+            Ok(Some(entry)) => told_lora(&entry, &models),
+            Ok(None) => continue,
+            Err(err) => err.to_string(),
+        };
+        lines.push((name.to_string(), told));
+    }
+    let width = lines.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    for (name, told) in lines {
+        println!("{name:width$}  {told}");
     }
     Ok(())
+}
+
+/// A LoRA's file, scale and models, and which of them are gone, where `models` are installed.
+fn told_lora(entry: &LoraEntry, models: &[ModelName]) -> String {
+    let file = entry.lora.display();
+    let all: Vec<_> = entry.models.iter().map(ToString::to_string).collect();
+    let missing = (!entry.lora.exists()).then(|| format!("\n  missing: {file}"));
+    let gone = entry.models.iter().filter(|model| !models.contains(model));
+    let gone = gone.map(|model| format!("\n  not installed: {model}"));
+    format!(
+        "{file}, a LoRA for {} at scale {}{}",
+        all.join(", "),
+        entry.scale,
+        missing.into_iter().chain(gone).collect::<String>()
+    )
 }
 
 /// Serves the API until Ctrl-C, while the model `serving` names loads and `console` shows how far, then
