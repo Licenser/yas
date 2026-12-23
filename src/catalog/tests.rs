@@ -1,4 +1,5 @@
 use super::{Catalog, CatalogError, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size};
+use crate::download::tests::{Fixture, Manner};
 use crate::installed::About;
 use proptest::prelude::*;
 use semver::Version;
@@ -130,6 +131,20 @@ fn what_is_installed_goes_by_its_family_and_key() {
     ] {
         assert!(named(text).is_none(), "{text}");
     }
+}
+
+/// Without the newest catalog yas goes by its own, and tells why.
+#[test]
+fn the_built_in_catalog_serves_where_the_newest_is_not_to_be_had() {
+    let content = one_of_each("");
+    let published = Fixture::new(Manner::plain(content.as_bytes()));
+    let (catalog, failure) = Catalog::newest(published.url()).unwrap();
+    assert_eq!(catalog, content.parse().unwrap());
+    assert!(failure.is_none());
+    let torn = Fixture::new(Manner::plain(b"[torn"));
+    let (catalog, failure) = Catalog::newest(torn.url()).unwrap();
+    assert_eq!(catalog, Catalog::built_in().unwrap());
+    assert!(failure.is_some());
 }
 
 #[test]

@@ -10,13 +10,17 @@ const REST = 600;
 // What the button says for each action the server offers.
 const SAID = { download: "Download", continue: "Continue", stop: "Stop" };
 
+// What of an offer tells how it stands, while the rest is as the catalog has it.
+const PASSING = new Set(["told", "action", "failure"]);
+
 const view = document.getElementById("catalog");
 const place = document.getElementById("catalog-place");
+const note = document.getElementById("catalog-note");
 const failure = document.getElementById("catalog-failure");
 const list = document.getElementById("catalog-families");
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
-// The families that stand open, the rows by what they offer, and the offers that they were drawn for.
+// The families that stand open, the rows by what they offer, and the catalog that they were drawn for.
 const open = new Set();
 const rows = new Map();
 let drawn = "";
@@ -59,12 +63,14 @@ function build(families) {
 }
 
 // Draws the catalog as `told`.
-function draw({ folder, free, families }) {
+function draw({ folder, free, note: said, families }) {
   tell(place, `Downloads go to ${folder}${free ? `, ${free} free` : ""}`);
+  tell(note, said ?? "");
+  note.hidden = !said;
   const offers = families.flatMap((family) => family.offers);
-  const ids = offers.map(({ id }) => id).join();
-  if (ids !== drawn) build(families);
-  drawn = ids;
+  const lasting = JSON.stringify(families, (key, value) => (PASSING.has(key) ? undefined : value));
+  if (lasting !== drawn) build(families);
+  drawn = lasting;
   for (const { id, told, action, failure } of offers) {
     const its = rows.get(id);
     its.action = action;

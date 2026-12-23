@@ -1,4 +1,4 @@
-use super::{Action, Arrived, Downloads, LOOK, Now, Row, Unfit, fetch, in_words};
+use super::{AGAIN, Action, Arrived, Downloads, LOOK, Now, RENEW, Row, Unfit, fetch, in_words};
 use crate::catalog::{Catalog, Hex, RepoPath};
 use crate::download::DownloadError;
 use crate::download::tests::{Fixture, Manner};
@@ -39,7 +39,7 @@ fn downloads() -> (Fixture, Downloads) {
     ];
     let catalog: Catalog = text.concat().parse().unwrap();
     let installed = Installed(server.dir.path().join("installed"));
-    let downloads = Downloads::new(catalog, installed, server.hub.clone());
+    let downloads = Downloads::new(catalog, None, installed, server.hub.clone());
     (server, downloads)
 }
 
@@ -62,7 +62,8 @@ fn stand(downloads: &Downloads, id: &str) -> (String, Option<Action>) {
 
 /// Installs `id` as `under`, from where its download is.
 fn install(downloads: &Downloads, id: &str, under: &str) {
-    let offer = downloads.catalog.named(&name(id)).unwrap();
+    let catalog = downloads.catalog();
+    let offer = catalog.named(&name(id)).unwrap();
     let own = offer.own();
     let entry = Entry {
         model: downloads.hub.place(own, &own.files[0].path),
@@ -87,7 +88,7 @@ fn what_is_asked_for_gets_installed() {
             ("waiting".into(), Some(Action::Stop))
         );
     }
-    downloads.next(|offer, hub| {
+    downloads.next(|_, offer, hub| {
         assert_eq!(offer.name, small);
         let place = hub.place(offer.own(), &offer.own().files[0].path);
         assert_eq!(fs::read(place).unwrap(), CONTENT);
@@ -117,7 +118,8 @@ fn a_stopped_download_goes_on_later() {
     downloads.state().now = Some(Now::new(small.clone()));
     assert_eq!(stand(&downloads, "m.small").1, Some(Action::Stop));
     downloads.order(&small, Action::Stop).unwrap();
-    let ended = downloads.fetch(&small);
+    let catalog = downloads.catalog();
+    let ended = downloads.fetch(&catalog, &small);
     assert!(matches!(
         ended,
         Err(Unfit::Download(DownloadError::Stopped))
@@ -138,7 +140,7 @@ fn a_failure_is_told() {
     let (_server, downloads) = downloads();
     let small = name("m.small");
     downloads.order(&small, Action::Download).unwrap();
-    downloads.next(|_, _| Err("torn"));
+    downloads.next(|_, _, _| Err("torn"));
     let failed = row(&downloads, "m.small");
     assert_eq!(failed.failure.as_deref(), Some("torn"));
     assert_eq!(failed.action, Some(Action::Continue));
@@ -176,6 +178,49 @@ fn what_cannot_run_is_not_offered() {
     downloads.installed.add(&name("mine"), entry).unwrap();
     assert_eq!(stand(&downloads, "m.small"), ("installed".into(), None));
     assert_eq!(stand(&downloads, "m.l").1, Some(Action::Download));
+}
+
+/// The newest catalog takes the place of the one at hand, which stays, with a note, where the newest cannot be used.
+#[test]
+fn the_newest_catalog_is_used_where_it_can_be() {
+    let (_server, mut downloads) = downloads();
+    let published = toml::to_string(&*downloads.catalog()).unwrap();
+    let published = published
+        .replace("[m.", "[newer.")
+        .replace("[m]", "[newer]");
+    let first = |downloads: &Downloads| {
+        let shown = downloads.shown().unwrap();
+        (
+            shown.families[0].offers[0].id.to_string(),
+            shown.note.is_some(),
+        )
+    };
+    for (manner, id, note) in [
+        (Manner::absent(), "m.small", true),
+        (Manner::plain(b"[torn"), "m.small", true),
+        (Manner::plain(published.as_bytes()), "newer.small", false),
+        (Manner::plain(b"[torn"), "newer.small", true),
+    ] {
+        let server = Fixture::new(manner);
+        downloads.newest = Some(server.url().to_owned());
+        downloads.fetch_newest();
+        assert_eq!(first(&downloads), (id.into(), note));
+    }
+}
+
+/// The newest catalog is asked for once in a while, sooner after a failure, and never where another was chosen.
+#[test]
+fn the_newest_catalog_is_not_asked_for_at_every_look() {
+    let (server, mut downloads) = downloads();
+    let start = Instant::now();
+    assert!(!downloads.due(start));
+    downloads.newest = Some(server.url().to_owned());
+    assert!(downloads.due(start));
+    assert!(!downloads.due(start + AGAIN));
+    assert!(downloads.due(start + RENEW));
+    downloads.fetch_newest();
+    assert!(downloads.held().failure.is_some());
+    assert!(downloads.due(start + RENEW + AGAIN));
 }
 
 #[test]
@@ -241,7 +286,8 @@ proptest! {
 #[test]
 fn what_was_here_is_checked_and_does_not_count_as_arriving() {
     let (_server, downloads) = downloads();
-    let offer = downloads.catalog.named(&name("m.small")).unwrap();
+    let catalog = downloads.catalog();
+    let offer = catalog.named(&name("m.small")).unwrap();
     let mut told = Vec::new();
     let stopped = fetch(&offer, &downloads.hub, |arrived| {
         told.push((arrived.done, arrived.missing, arrived.checking));

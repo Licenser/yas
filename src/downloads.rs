@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::catalog::{Catalog, Offer, RepoPath, size, version};
+use crate::catalog::{Catalog, NewestError, Offer, RepoPath, size, version};
 use crate::download::{DownloadError, Hub};
 use crate::gpu::Bytes;
 use crate::installed::{Family, Installed, InstalledError, ModelName};
@@ -13,16 +13,21 @@ use indicatif::DecimalBytes;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use std::{fmt, thread};
 
 /// How far back the pace of a download is taken from.
 const PACE: Duration = Duration::from_secs(10);
 /// The least time between two looks at how far a download is, and to tell a pace from.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// How old the catalog at hand may be, while a page shows it, before the newest is asked for.
+const RENEW: Duration = Duration::from_mins(10);
+/// The same where the newest could not be had.
+const AGAIN: Duration = Duration::from_mins(1);
 
 /// Why something is not to be downloaded.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +61,16 @@ impl Unfit {
             other => other.to_string(),
         }
     }
+}
+
+/// What `catalog` offers as `name`.
+///
+/// # Errors
+///
+/// [`Unfit::NotInCatalog`] when that is nothing.
+pub fn offer<'a>(catalog: &'a Catalog, name: &ModelName) -> Result<Offer<'a>, Unfit> {
+    let offer = catalog.named(name);
+    offer.ok_or_else(|| Unfit::NotInCatalog(name.clone()))
 }
 
 /// The bytes of `offer` that `hub` has not got yet.
@@ -153,6 +168,8 @@ pub enum Action {
 /// The catalog as a page draws it.
 #[derive(Debug, Serialize)]
 pub struct Shown {
+    /// Why this is not the newest catalog, where it may not be.
+    note: Option<String>,
     /// Where downloads go.
     folder: PathBuf,
     /// What is free there, in words; none where that is not told.
@@ -308,9 +325,20 @@ impl State {
     }
 }
 
+/// The catalog at hand.
+struct Held {
+    catalog: Arc<Catalog>,
+    /// When the newest was last asked for.
+    asked: Option<Instant>,
+    /// Why it is not the newest, where that could not be had.
+    failure: Option<NewestError>,
+}
+
 /// What the catalog offers, and the downloads of it.
 pub struct Downloads {
-    catalog: Catalog,
+    held: Mutex<Held>,
+    /// Where the newest catalog is published, unless the one at hand is to stay.
+    newest: Option<String>,
     installed: Installed,
     hub: Hub,
     state: Mutex<State>,
@@ -319,11 +347,18 @@ pub struct Downloads {
 }
 
 impl Downloads {
-    /// Downloads of what `catalog` offers to `hub`, to be `installed`.
+    /// Downloads to `hub` of what `catalog` offers, to be `installed`; the catalog at `newest`, if that is given,
+    /// takes its place once a page has asked.
     #[must_use]
-    pub fn new(catalog: Catalog, installed: Installed, hub: Hub) -> Self {
+    pub fn new(catalog: Catalog, newest: Option<String>, installed: Installed, hub: Hub) -> Self {
+        let held = Held {
+            catalog: Arc::new(catalog),
+            asked: None,
+            failure: None,
+        };
         Self {
-            catalog,
+            held: Mutex::new(held),
+            newest,
             installed,
             hub,
             state: Mutex::default(),
@@ -335,9 +370,56 @@ impl Downloads {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn offer(&self, name: &ModelName) -> Result<Offer<'_>, Unfit> {
-        let offer = self.catalog.named(name);
-        offer.ok_or_else(|| Unfit::NotInCatalog(name.clone()))
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The catalog at hand.
+    fn catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.held().catalog)
+    }
+
+    /// Has the newest catalog fetched on a thread of its own, unless it was a moment ago.
+    pub fn renew(self: &Arc<Self>) {
+        if !self.due(Instant::now()) {
+            return;
+        }
+        let downloads = Arc::clone(self);
+        let fetch = thread::Builder::new().name("catalog".into());
+        if let Err(err) = fetch.spawn(move || downloads.fetch_newest()) {
+            tracing::warn!("cannot start a thread to fetch the newest catalog: {err}");
+        }
+    }
+
+    /// Whether the newest catalog is to be asked for at `now`, which counts as done with that.
+    fn due(&self, now: Instant) -> bool {
+        let mut held = self.held();
+        let pause = if held.failure.is_some() { AGAIN } else { RENEW };
+        let asked = held.asked.map(|asked| now.duration_since(asked));
+        let due = self.newest.is_some() && asked.is_none_or(|asked| asked >= pause);
+        if due {
+            held.asked = Some(now);
+        }
+        due
+    }
+
+    /// Puts the newest catalog in place of the one at hand, which stays where the newest cannot be had.
+    fn fetch_newest(&self) {
+        let Some(url) = &self.newest else {
+            return;
+        };
+        let fetched = Catalog::fetch(url);
+        let mut held = self.held();
+        held.failure = match fetched {
+            Ok(catalog) => {
+                held.catalog = Arc::new(catalog);
+                None
+            }
+            Err(err) => {
+                tracing::warn!("{err}");
+                Some(err)
+            }
+        };
     }
 
     /// Does `action` with what the catalog offers as `name`; a download that runs or waits already does so on.
@@ -346,7 +428,8 @@ impl Downloads {
     ///
     /// [`Unfit`] when it is not to be downloaded.
     pub fn order(&self, name: &ModelName, action: Action) -> Result<(), Unfit> {
-        let offer = self.offer(name)?;
+        let catalog = self.catalog();
+        let offer = offer(&catalog, name)?;
         if action == Action::Stop {
             let mut state = self.state();
             state.waiting.retain(|waiting| waiting != name);
@@ -369,7 +452,10 @@ impl Downloads {
     }
 
     /// Waits for the next download that is asked for and does it, after which `install` installs it.
-    pub fn next<E: fmt::Display>(&self, install: impl FnOnce(&Offer, &Hub) -> Result<(), E>) {
+    pub fn next<E: fmt::Display>(
+        &self,
+        install: impl FnOnce(&Catalog, &Offer, &Hub) -> Result<(), E>,
+    ) {
         let state = (self.asked).wait_while(self.state(), |state| state.waiting.is_empty());
         let mut state = state.unwrap_or_else(PoisonError::into_inner);
         let Some(name) = state.waiting.pop_front() else {
@@ -378,8 +464,11 @@ impl Downloads {
         state.now = Some(Now::new(name.clone()));
         drop(state);
         tracing::info!("downloading {name} to {}", self.hub.cache().display());
-        let failure = match self.fetch(&name) {
-            Ok(offer) => install(&offer, &self.hub).err().map(|err| err.to_string()),
+        let catalog = self.catalog();
+        let failure = match self.fetch(&catalog, &name) {
+            Ok(offer) => install(&catalog, &offer, &self.hub)
+                .err()
+                .map(|err| err.to_string()),
             Err(Unfit::Download(DownloadError::Stopped)) => {
                 tracing::info!("stopped downloading {name}");
                 self.state().now = None;
@@ -397,9 +486,9 @@ impl Downloads {
         state.failed.extend(failure.map(|failure| (name, failure)));
     }
 
-    /// Downloads what the catalog offers as `name`.
-    fn fetch(&self, name: &ModelName) -> Result<Offer<'_>, Unfit> {
-        let offer = self.offer(name)?;
+    /// Downloads what `catalog` offers as `name`.
+    fn fetch<'a>(&self, catalog: &'a Catalog, name: &ModelName) -> Result<Offer<'a>, Unfit> {
+        let offer = offer(catalog, name)?;
         check(&offer, &self.installed, &self.hub)?;
         fetch(&offer, &self.hub, |arrived| {
             let mut state = self.state();
@@ -418,8 +507,9 @@ impl Downloads {
     ///
     /// [`InstalledError`] when what is installed cannot be read.
     pub fn shown(&self) -> Result<Shown, InstalledError> {
+        let catalog = self.catalog();
         // Before what is installed is read, so that a download that ends meanwhile is in one of them.
-        let stands = self.catalog.offers().map(|(family, offers)| {
+        let stands = catalog.offers().map(|(family, offers)| {
             let state = self.state();
             let of = |offer: &Offer| {
                 (
@@ -433,7 +523,7 @@ impl Downloads {
         let stands: Vec<_> = stands.collect();
         let entries = self.installed.entries()?;
         let models = entries.iter().map(|(_, entry)| &entry.model);
-        let there = models.filter_map(|model| Some(self.catalog.find(model)?.name));
+        let there = models.filter_map(|model| Some(catalog.find(model)?.name));
         let there: BTreeSet<_> = there.collect();
         let families = stands.into_iter().map(|(family, offers, stands)| {
             let rows = offers.iter().zip(stands).map(|(offer, (stand, failure))| {
@@ -458,7 +548,12 @@ impl Downloads {
                 offers: rows.collect(),
             }
         });
+        let failure = &self.held().failure;
+        let note = failure
+            .as_ref()
+            .map(|failure| format!("These may not be the latest models: {failure}."));
         Ok(Shown {
+            note,
             folder: self.hub.cache().to_owned(),
             free: self.hub.room().ok().map(in_bytes),
             families: families.collect(),

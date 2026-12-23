@@ -34,6 +34,13 @@ impl Manner {
             until: usize::MAX,
         }
     }
+
+    pub(crate) fn absent() -> Self {
+        Self {
+            status: 404,
+            ..Self::plain(b"")
+        }
+    }
 }
 
 /// A hub whose server answers in `manner`, with an empty cache, and how many requests it had.
@@ -81,6 +88,10 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::new(&url, dir.path().to_owned(), Duration::ZERO);
         Self { hub, dir, requests }
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.hub.url
     }
 
     pub(crate) fn requests(&self) -> u32 {

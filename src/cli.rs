@@ -55,6 +55,23 @@ impl Cache {
     }
 }
 
+/// Which catalog to go by.
+#[derive(Clone, Debug, Args)]
+pub struct CatalogSource {
+    /// A catalog's file to go by, such as one to try before it is published. By default the newest is fetched from
+    /// yas's repository when the catalog is asked for, and the one that yas came with serves where that fails.
+    #[arg(long, env = "YAS_CATALOG", value_name = "FILE")]
+    catalog: Option<PathBuf>,
+}
+
+impl CatalogSource {
+    /// The file to go by in place of the newest catalog, if one is given.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        self.catalog.as_deref()
+    }
+}
+
 /// How the server listens, and the model it runs.
 #[derive(Debug, Args)]
 pub struct Serving {
@@ -83,6 +100,9 @@ pub struct Serving {
 
     #[command(flatten)]
     cache: Cache,
+
+    #[command(flatten)]
+    source: CatalogSource,
 
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
@@ -133,13 +153,20 @@ pub enum Manage {
     /// Lists the installed models and LoRAs.
     Models,
     /// Lists the models and LoRAs that were tested with yas, by the names that `yas install` takes.
-    Catalog,
+    Catalog {
+        #[command(flatten)]
+        source: CatalogSource,
+        #[command(flatten)]
+        settings: Settings,
+    },
     /// Downloads a model or LoRA of the catalog, with all it runs with, and installs it under its name there.
     Install {
         /// Its name in `yas catalog`, such as mistral-5-nano.compact
         name: ModelName,
         #[command(flatten)]
         cache: Cache,
+        #[command(flatten)]
+        source: CatalogSource,
         #[command(flatten)]
         settings: Settings,
     },
@@ -680,6 +707,12 @@ impl Serving {
     #[must_use]
     pub fn hub(&self) -> Option<Hub> {
         self.cache.hub()
+    }
+
+    /// Which catalog to go by.
+    #[must_use]
+    pub fn catalog(&self) -> &CatalogSource {
+        &self.source
     }
 
     /// The directory to serve the GUI's files from, if one is given.

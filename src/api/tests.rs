@@ -296,7 +296,7 @@ async fn clients_order_from_the_catalog() {
     let hub = Hub::of_user(Some(dir.path().join("hub"))).unwrap();
     let catalog = Catalog::built_in().unwrap();
     let id = catalog.offers().next().unwrap().1[0].name.to_string();
-    let downloads = Downloads::new(catalog, installed.clone(), hub);
+    let downloads = Downloads::new(catalog, None, installed.clone(), hub);
     let models = Models::new(Some(installed)).0;
     let app = router(Arc::default(), models.with(Some(Arc::new(downloads))), None);
     let shown = || Request::get("/api/catalog").body(Body::empty()).unwrap();

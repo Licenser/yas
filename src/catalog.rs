@@ -1,8 +1,11 @@
 //! The catalog of the models and LoRAs tested with yas: what to choose them by, and which files of Hugging Face they
 //! are.
 
+mod newest;
 #[cfg(test)]
 mod tests;
+
+pub use newest::{NEWEST, NewestError};
 
 use crate::gpu::Bytes;
 use crate::installed::{self, About, ModelName};
@@ -10,9 +13,9 @@ use crate::tokens::TokenCount;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::{fmt, fs};
+use std::{fmt, fs, io};
 
 /// The catalog that yas is built with.
 const BUILT_IN: &str = include_str!("../catalog.toml");
@@ -356,6 +359,8 @@ pub enum CatalogError {
     Unread(#[from] toml::de::Error),
     #[error("the catalog is wrong about {family}: {fault}")]
     Wrong { family: Key, fault: Fault },
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
 }
 
 /// The families of models tested with yas. Fields that this yas does not know are passed over, so that it can read
@@ -374,6 +379,19 @@ impl Catalog {
     /// [`CatalogError`] when it is wrong, which a test rules out.
     pub fn built_in() -> Result<Self, CatalogError> {
         BUILT_IN.parse()
+    }
+
+    /// The catalog in the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError`] when it cannot be read or is wrong.
+    pub fn open(path: &Path) -> Result<Self, CatalogError> {
+        let text = fs::read_to_string(path).map_err(|source| CatalogError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        text.parse()
     }
 
     /// What there is to install, by its families: the models, the smallest first, then the LoRAs. Each is called

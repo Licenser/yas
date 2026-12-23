@@ -311,13 +311,14 @@ impl Api {
         Ok(Json(shown.map_err(Unfit::from)?))
     }
 
-    fn downloads(&self) -> Result<&Downloads, ApiError> {
-        self.models.downloads.as_deref().ok_or(ApiError::NoHome)
+    fn downloads(&self) -> Result<&Arc<Downloads>, ApiError> {
+        self.models.downloads.as_ref().ok_or(ApiError::NoHome)
     }
 }
 
 /// What the catalog offers, and how far each download is.
 async fn catalog(State(api): State<Arc<Api>>) -> Result<Json<downloads::Shown>, ApiError> {
+    api.downloads()?.renew();
     api.catalog()
 }
 
