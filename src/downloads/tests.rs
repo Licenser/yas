@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 /// What every file of the hub holds.
 const CONTENT: &[u8] = b"weights";
 
-/// Downloads of a family with three models, one for a later yas and one larger than any disk, and a LoRA, from a hub
-/// that has them.
+/// Downloads of a family with three models, one for a later yas and one larger than any disk, and two LoRAs, one for a
+/// later yas, from a hub that has them.
 fn downloads() -> (Fixture, Downloads) {
     let server = Fixture::new(Manner::plain(CONTENT));
     let sum = Hex::<32>(sha2::Sha256::digest(CONTENT).into());
@@ -26,16 +26,21 @@ fn downloads() -> (Fixture, Downloads) {
              files = [{{ path = \"{name}.gguf\", bytes = {bytes}, sha256 = \"{sum}\" }}]\n"
         )
     };
+    let yas = |min: &str| format!("yas = {{ min = \"{min}\", tested = \"{min}\" }}");
     let model = |name: &str, min: &str, bytes: usize| {
-        let yas = format!("yas = {{ min = \"{min}\", tested = \"{min}\" }}");
-        format!("[m.model.{name}]\n{yas}\n{}", files(name, bytes))
+        format!("[m.model.{name}]\n{}\n{}", yas(min), files(name, bytes))
+    };
+    let lora = |name: &str, min: &str| {
+        let own = format!("does = \"rhymes\"\nlicense = \"BSD\"\n{}", yas(min));
+        format!("[m.lora.{name}]\n{own}\n{}", files(name, CONTENT.len()))
     };
     let text = [
         "[m]\nname = \"M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n".into(),
         model("small", "0.1.0", CONTENT.len()),
         model("late", "99.0.0", CONTENT.len() + 1),
         model("huge", "0.1.0", 1 << 60),
-        format!("[m.lora.l]\n{}", files("l", CONTENT.len())),
+        lora("l", "0.1.0"),
+        lora("late-l", "99.0.0"),
     ];
     let file = server.dir.path().join("catalog.toml");
     fs::write(&file, text.concat()).unwrap();
@@ -159,6 +164,7 @@ fn what_cannot_run_is_not_offered() {
     let (server, downloads) = downloads();
     for (id, told) in [
         ("m.late", "needs yas 99.0.0"),
+        ("m.late-l", "needs yas 99.0.0"),
         ("m.huge", "no room for 1152921.5 TB"),
         ("m.l", "needs a M model"),
     ] {
@@ -182,7 +188,11 @@ fn what_cannot_run_is_not_offered() {
     };
     downloads.installed.add(&name("mine"), entry).unwrap();
     assert_eq!(stand(&downloads, "m.small"), ("installed".into(), None));
-    assert_eq!(stand(&downloads, "m.l").1, Some(Action::Download));
+    let lora = row(&downloads, "m.l");
+    assert_eq!(lora.action, Some(Action::Download));
+    let told = lora.lora.map(|its| (its.does, its.license));
+    assert_eq!(told, Some(("rhymes".into(), "BSD".into())));
+    assert!(row(&downloads, "m.small").lora.is_none());
 }
 
 /// A page has the catalogs as they were last read, with a note on each that could not be.

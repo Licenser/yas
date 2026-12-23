@@ -87,12 +87,12 @@ pub fn missing(offer: &Offer, hub: &Hub) -> Bytes {
 pub fn check(offer: &Offer, installed: &Installed, hub: &Hub) -> Result<(), Unfit> {
     let name = &offer.name;
     installed.free(name)?;
-    if let Some(min) = offer.min().filter(|min| **min > version()) {
-        let (name, min) = (name.clone(), min.clone());
+    if *offer.min() > version() {
+        let (name, min) = (name.clone(), offer.min().clone());
         return Err(Unfit::NeedsYas { name, min });
     }
     let family = &offer.family.name;
-    if offer.is_lora() && installed.family(family)?.is_none() {
+    if offer.lora().is_some() && installed.family(family)?.is_none() {
         return Err(InstalledError::UnknownFamily(family.clone()).into());
     }
     let (missing, room) = (missing(offer, hub), hub.room()?);
@@ -199,13 +199,21 @@ struct Row {
     made_by: String,
     /// The size of all it runs with.
     bytes: Bytes,
-    lora: bool,
+    /// What there is to tell of a LoRA, if it is one.
+    lora: Option<LoraRow>,
     /// How it stands, in words.
     told: String,
     /// What can be done with it, if anything.
     action: Option<Action>,
     /// Why the last download of it failed.
     failure: Option<String>,
+}
+
+/// What there is to tell of a LoRA besides what every offer has.
+#[derive(Debug, PartialEq, Serialize)]
+struct LoraRow {
+    does: String,
+    license: String,
 }
 
 /// How a download, or something that may be one, stands: in words, and what can be done.
@@ -523,7 +531,10 @@ impl Downloads {
                     version: own.name.clone(),
                     made_by: own.made_by.clone(),
                     bytes: size(offer.parts()),
-                    lora: offer.is_lora(),
+                    lora: offer.lora().map(|lora| LoraRow {
+                        does: lora.does.clone(),
+                        license: lora.license.clone(),
+                    }),
                     told,
                     action,
                     failure,

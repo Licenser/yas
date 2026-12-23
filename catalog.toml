@@ -1,5 +1,6 @@
 # The models and LoRAs tested with yas, as [<family>.model.<name>] and [<family>.lora.<name>]. The first file of a
-# model is the one yas opens, and `drafter` and `tables` name those of its family that it was tested with.
+# model is the one yas opens, and `drafter` and `tables` name those of its family that it was tested with. A LoRA goes
+# with every model of its family, and `does` tells what for.
 
 [deepseek-v41-flash-1214]
 name = "DeepSeek V4.1 Flash 1214"

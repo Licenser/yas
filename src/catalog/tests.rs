@@ -22,7 +22,8 @@ fn one_of_each(more: &str) -> String {
     format!(
         "[m]\nname = \"Large M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n\
          [m.model.small]\nname = \"S\"\nyas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n{more}\n{model}\
-         [m.lora.l]\nname = \"L\"\n{lora}\
+         [m.lora.l]\nname = \"L\"\ndoes = \"rhymes\"\nlicense = \"BSD\"\n\
+         yas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n{lora}\
          [m.drafter.d]\nname = \"D\"\n{drafter}\
          [m.tables.t]\nname = \"T\"\n{tables}"
     )
@@ -36,7 +37,7 @@ fn fault(text: &str) -> Fault {
 }
 
 /// Every field of the catalog that yas is built with is one that yas reads, each file is the same wherever it is
-/// named, and no model claims a yas later than this one.
+/// named, and no model or LoRA claims a yas later than this one.
 #[test]
 fn the_built_in_catalog_is_sound() {
     let catalog = Catalog::built_in().unwrap();
@@ -45,13 +46,17 @@ fn the_built_in_catalog_is_sound() {
     let yas = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let mut known = HashMap::<String, &File>::new();
     for family in catalog.families.values() {
-        for (key, model) in &family.models {
-            assert!(model.yas.min <= model.yas.tested, "{key}");
-            assert!(model.yas.tested <= yas, "{key}");
+        let models = (family.models.iter()).map(|(key, model)| (key, &model.yas));
+        let loras = (family.loras.iter()).map(|(key, lora)| (key, &lora.yas));
+        for (key, its) in models.chain(loras) {
+            assert!(its.min <= its.tested, "{key}");
+            assert!(its.tested <= yas, "{key}");
         }
         let models = family.models.values().map(|model| &model.own);
-        let others = [&family.loras, &family.drafters, &family.tables];
-        for files in models.chain(others.into_iter().flat_map(|files| files.values())) {
+        let loras = family.loras.values().map(|lora| &lora.own);
+        let others = [&family.drafters, &family.tables];
+        let others = others.into_iter().flat_map(|files| files.values());
+        for files in models.chain(loras).chain(others) {
             for file in &files.files {
                 let place = format!("{}/{}/{}", files.repo, files.commit, file.path);
                 let before = known.insert(place, file);
@@ -126,7 +131,7 @@ fn what_is_installed_goes_by_its_family_and_key() {
             .map(|offer| offer.item)
     };
     assert!(matches!(named("m.small"), Some(Item::Model(model)) if model.own.name == "S"));
-    assert!(matches!(named("m.l"), Some(Item::Lora(lora)) if lora.name == "L"));
+    assert!(matches!(named("m.l"), Some(Item::Lora(lora)) if lora.own.name == "L"));
     for text in [
         "m",
         "small",

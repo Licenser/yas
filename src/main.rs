@@ -332,7 +332,7 @@ fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, S
         }
         Item::Lora(lora) => {
             let entry = LoraEntry {
-                lora: place(lora),
+                lora: place(&lora.own),
                 scale: lora::once(),
                 family: family.name.clone(),
             };
@@ -341,8 +341,8 @@ fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, S
     }
 }
 
-/// Prints the models of the `catalogs` by their families, the smallest first, then the LoRAs, each with its name, who
-/// made it and the size of all it runs with.
+/// Prints the models of the `catalogs` by their families, the smallest first, then the LoRAs with what they do, each
+/// with its name, who made it and the size of all it runs with.
 fn list_catalogs(catalogs: &Catalogs) {
     let yas = catalog::version();
     let families: Vec<_> = catalogs
@@ -352,12 +352,12 @@ fn list_catalogs(catalogs: &Catalogs) {
             let rows = offers.iter().map(|offer| {
                 let (own, size) = (offer.own(), catalog::size(offer.parts()));
                 let size = DecimalBytes(size.0 as u64).to_string();
-                let min = offer.min().filter(|min| **min > yas);
-                let note = match min {
-                    Some(min) => format!("needs yas {min}"),
-                    None if offer.is_lora() => "LoRA".into(),
-                    None => String::new(),
-                };
+                let lora = offer.lora();
+                let lora = lora.map(|lora| format!("LoRA, {}: {}", lora.license, lora.does));
+                let min = Some(offer.min()).filter(|min| **min > yas);
+                let min = min.map(|min| format!("needs yas {min}"));
+                let note = [min, lora].into_iter().flatten().collect::<Vec<_>>();
+                let note = note.join("; ");
                 let row = [
                     offer.name.to_string(),
                     own.name.clone(),

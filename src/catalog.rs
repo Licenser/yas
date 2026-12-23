@@ -175,7 +175,7 @@ pub struct Files {
     pub files: Vec<File>,
 }
 
-/// The versions of yas that a model is known to run with.
+/// The versions of yas that a model or LoRA is known to run with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Releases {
     /// The first one.
@@ -202,6 +202,19 @@ pub struct Model {
     pub tables: Option<Key>,
 }
 
+/// A LoRA for every version of a family's model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Lora {
+    #[serde(flatten)]
+    pub own: Files,
+    /// What the model does better with it, in a few words.
+    pub does: String,
+    /// Its own license, which need not be the family's.
+    pub license: String,
+    pub yas: Releases,
+}
+
 /// The versions of one trained model, and what goes with each of them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -214,7 +227,7 @@ pub struct Family {
     #[serde(default, rename = "model", skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<Key, Model>,
     #[serde(default, rename = "lora", skip_serializing_if = "BTreeMap::is_empty")]
-    pub loras: BTreeMap<Key, Files>,
+    pub loras: BTreeMap<Key, Lora>,
     #[serde(
         default,
         rename = "drafter",
@@ -259,8 +272,9 @@ impl Family {
             }
         }
         let models = (self.models.iter()).map(|(key, model)| (key, &model.own));
-        let others = [&self.loras, &self.drafters, &self.tables];
-        let mut all = models.chain(others.into_iter().flatten());
+        let loras = (self.loras.iter()).map(|(key, lora)| (key, &lora.own));
+        let others = [&self.drafters, &self.tables].into_iter().flatten();
+        let mut all = models.chain(loras).chain(others);
         match all.find(|(_, files)| files.files.is_empty()) {
             Some((key, _)) => Err(Fault::NoFiles(key.clone())),
             None => Ok(()),
@@ -272,7 +286,7 @@ impl Family {
 #[derive(Clone, Copy, Debug)]
 pub enum Item<'a> {
     Model(&'a Model),
-    Lora(&'a Files),
+    Lora(&'a Lora),
 }
 
 /// Something to install, as `name`.
@@ -291,7 +305,7 @@ impl<'a> Offer<'a> {
     pub fn own(&self) -> &'a Files {
         match self.item {
             Item::Model(model) => &model.own,
-            Item::Lora(lora) => lora,
+            Item::Lora(lora) => &lora.own,
         }
     }
 
@@ -304,9 +318,13 @@ impl<'a> Offer<'a> {
         [self.own()].into_iter().chain(others.into_iter().flatten())
     }
 
+    /// The LoRA that it is, if it is one.
     #[must_use]
-    pub fn is_lora(&self) -> bool {
-        matches!(self.item, Item::Lora(_))
+    pub fn lora(&self) -> Option<&'a Lora> {
+        match self.item {
+            Item::Model(_) => None,
+            Item::Lora(lora) => Some(lora),
+        }
     }
 
     /// Puts what the catalog has on it in place of what its files tell `about` it.
@@ -318,12 +336,12 @@ impl<'a> Offer<'a> {
         about.license = Some(self.family.license.clone());
     }
 
-    /// The first yas that it runs with, where there is one to name.
+    /// The first yas that it runs with.
     #[must_use]
-    pub fn min(&self) -> Option<&'a Version> {
+    pub fn min(&self) -> &'a Version {
         match self.item {
-            Item::Model(model) => Some(&model.yas.min),
-            Item::Lora(_) => None,
+            Item::Model(model) => &model.yas.min,
+            Item::Lora(lora) => &lora.yas.min,
         }
     }
 }
@@ -498,7 +516,7 @@ impl Catalogs {
                 name.as_deref() == Some(first.path.name().as_ref())
                     && bytes == Some(first.bytes.0 as u64)
             };
-            !offer.is_lora() && first.is_some_and(is)
+            offer.lora().is_none() && first.is_some_and(is)
         })
     }
 }
