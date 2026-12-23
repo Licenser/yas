@@ -35,11 +35,15 @@ export class Server {
     return response;
   }
 
-  // The loaded model, with its name and what it offers of its thinking, or nothing while none is
-  // loaded.
-  async model() {
-    const list = await (await this.ask("/v1/models")).json();
-    return list.data.find((model) => model.loaded);
+  // The models by name: the loaded one, if any, with what it offers of its thinking, then the others
+  // that are installed.
+  async models() {
+    return (await (await this.ask("/v1/models")).json()).data;
+  }
+
+  // Has the installed model `name` answer from now on, which the server loads first.
+  async switchTo(name) {
+    await this.ask("/api/model", { model: name });
   }
 
   // How far the model's load has come: its step, and the share placed in memory and on the GPUs.

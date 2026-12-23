@@ -220,6 +220,21 @@ button::after {
   white-space: nowrap;
 }
 
+.bar__models {
+  min-width: 0;
+  max-width: 50%;
+  height: 36px;
+  margin-left: auto;
+  color: var(--ink-2);
+  font: 12px/1.5 var(--mono);
+  text-overflow: ellipsis;
+}
+
+.bar__models:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -743,6 +758,20 @@ select {
 }
 
 @media (max-width: 640px) {
+  .bar {
+    gap: 8px;
+    padding: 0 12px;
+  }
+
+  .tab {
+    padding: 0 7px;
+  }
+
+  .bar__models {
+    padding: 0 22px 0 8px;
+    background-position: right 11px center, right 6px center, 0 0;
+  }
+
   .composer__hint {
     display: none;
   }

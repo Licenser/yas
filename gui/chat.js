@@ -4,6 +4,7 @@ import { blank, chatList, keep, open, shown as lastShown } from "./chats.js";
 import { copyButton } from "./copy.js";
 import { offer, wanted } from "./effort.js";
 import { loaded } from "./loading.js";
+import { onPick, pick } from "./picker.js";
 import { KEY, Refused, Server } from "./server.js";
 import { lines, parsed, typing } from "./typing.js";
 
@@ -16,7 +17,6 @@ const STILL = matchMedia("(prefers-reduced-motion: reduce)");
 
 const list = document.getElementById("messages");
 const notice = document.getElementById("notice");
-const model = document.getElementById("model");
 const hello = document.getElementById("hello");
 const keyForm = document.getElementById("key");
 const keyText = document.getElementById("key-text");
@@ -58,16 +58,28 @@ function refused(error) {
 // is one.
 async function greet() {
   try {
-    await loaded(server);
-    const loadedModel = await server.model();
-    const name = loadedModel?.id;
-    if (loadedModel) offer(loadedModel.thinking);
-    model.textContent = name ?? "no model loaded";
+    const { waited, failure } = await loaded(server);
+    const models = await server.models();
+    const answering = models.find((model) => model.loaded);
+    const name = answering?.id;
+    if (answering) offer(answering.thinking);
+    pick(models);
+    if (waited || failure) say(failure ?? "");
     hello.textContent = name ? `${name} is ready.` : "No model is loaded.";
     document.documentElement.classList.toggle("lit", Boolean(name));
   } catch (error) {
     refused(error);
   }
+}
+
+// Has the installed model `name` answer, and draws its load.
+async function change(name) {
+  say("");
+  hello.textContent = "";
+  document.documentElement.classList.remove("lit");
+  const error = await server.switchTo(name).then(() => null, (error) => error);
+  await greet();
+  if (error) refused(error);
 }
 
 // Adds a message of `role` to the list: the message, and where its reasoning, its text and its
@@ -275,6 +287,8 @@ async function ask() {
     }
   } catch (error) {
     if (!control.signal.aborted) refused(error);
+    // The model may be giving way to another that someone else chose.
+    if (error instanceof Refused && error.status === 503) greet();
   }
   answer.whole = true;
   mine.keep();
@@ -345,5 +359,6 @@ keyForm.addEventListener("submit", (event) => {
   show(chat);
   greet();
 });
+onPick(change);
 show(lastShown());
 greet();

@@ -27,9 +27,11 @@ function draw(load) {
   card.hidden = false;
 }
 
-// Draws the load of the model `server` answers with, and returns once the model is ready, has
-// failed, or there is none.
+// Draws the load of the model `server` answers with until the model is ready, has failed, or there is
+// none. Gives whether it `waited` for that, and the `failure` for which the model last asked for is not
+// the one that answers, if so.
 export async function loaded(server) {
+  let waited = false;
   for (;;) {
     let load;
     try {
@@ -37,15 +39,16 @@ export async function loaded(server) {
     } catch (error) {
       card.hidden = true;
       // The server answers 503 here only when it has no model to load.
-      if (error instanceof Refused && error.status === 503) return;
+      if (error instanceof Refused && error.status === 503) return { waited };
       throw error;
     }
     if (load.phase === "ready") {
       card.hidden = true;
-      return;
+      return { waited, failure: load.failure };
     }
     draw(load);
-    if (load.phase === "failed") return;
+    if (load.phase === "failed") return { waited, failure: load.failure };
+    waited = true;
     await sleep(PAUSE);
   }
 }
