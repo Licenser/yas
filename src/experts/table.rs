@@ -157,6 +157,7 @@ impl Table {
             &weights,
             by,
             self.downs.roundings(),
+            None,
             count,
         )?;
         // SAFETY: the products write every float before the sum reads it.

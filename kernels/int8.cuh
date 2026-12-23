@@ -30,6 +30,9 @@ __device__ __forceinline__ void round_group(float value, uint8_t* row, int cols,
     }
 }
 
+// The roundings, as the host names them.
+constexpr unsigned PLAIN = 0, ROTATED = 1;
+
 // Values next to each other that a thread rounds at once.
 constexpr int NEIGHBOURS = 4;
 

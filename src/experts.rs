@@ -29,8 +29,7 @@ use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
-    Lane, Roundings, Slice, TokenFloats, TokenRows, Tokens as GpuTokens, View, ViewMut,
-    int8_row_bytes,
+    Lane, Roundings, Slice, TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::ops::sigmoid;
@@ -39,10 +38,11 @@ use crate::products;
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::quant::Rounding;
-use crate::rows::{Biased, RowKernels, Score};
+use crate::rows::{Activated, Biased, RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
 pub use costs::Lanes;
+use half::f16;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
 pub use places::Planning;
 use std::borrow::Cow;
@@ -561,7 +561,7 @@ impl<'a> Expert<'a> {
             up.as_ref().map(|up| up.slice(..)).as_ref(),
             weights,
             self.activation,
-            (rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut(),
+            Activated::InPlace((rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut()),
         )?;
         let floats = first;
         (self.matrices.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
@@ -638,6 +638,7 @@ impl<'a> Expert<'a> {
             weights,
             self.activation,
             Roundings::taken_by([down]),
+            None,
             tokens,
         )?;
         drop(hiddens);
@@ -685,23 +686,27 @@ impl<'a> Expert<'a> {
 }
 
 /// [`RowKernels::activate`] on the products of `hidden` wide rows, a row for each of `weights`, that
-/// lie in `hiddens` by inner matrix, one's after another's; the activated ones replace the first's.
+/// lie in `hiddens` by inner matrix, one's after another's.
 fn activate_steps(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
     hidden: usize,
     weights: &View<f32>,
     activation: Activation,
-    rows: Option<&mut ViewMut<u8>>,
+    to: Activated,
 ) -> Result<(), GpuError> {
     let len = weights.len() * hidden;
     let (mut first, rest) = hiddens.split_at_mut(len);
     let up = (activation.inner() > 1).then(|| rest.slice(..len));
-    kernels.activate(&mut first, up.as_ref(), weights, activation, rows)
+    kernels.activate(&mut first, up.as_ref(), weights, activation, to)
 }
 
-/// The rows that [`activate_steps`] gives rounded to int8 by each of `roundings`, in buffers for `capacity`
-/// of them.
+/// The activated rows of the products in `hiddens`, as [`activate_steps`] takes them, rounded to int8 by
+/// each of `roundings`, or each row only by the one it has in `taken`, in buffers for `capacity` of them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the products and how they are read"
+)]
 fn activated_to_int8(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
@@ -709,30 +714,22 @@ fn activated_to_int8(
     weights: &View<f32>,
     activation: Activation,
     roundings: Roundings,
+    taken: Option<&View<u32>>,
     capacity: usize,
 ) -> Result<EachRounding<Int8Rows<'static>>, GpuError> {
-    let (gpu, row) = (kernels.gpu, int8_row_bytes(hidden));
-    // SAFETY: the rounding writes the first row of each weight; only those are read.
-    let unwritten = || unsafe { gpu.unwritten::<u8>(capacity * row) };
-    let written = ..weights.len() * row;
-    if roundings == Roundings::among([Rounding::Plain]) {
-        return roundings.each(|_| {
-            let mut rows = unwritten()?;
-            let to = Some(&mut rows.slice_mut(written));
-            activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
-            Ok(Int8Rows::Own(rows))
-        });
-    }
-    activate_steps(kernels, hiddens, hidden, weights, activation, None)?;
-    let activated = hiddens.slice(..weights.len() * hidden);
-    roundings.each(|rounding| {
-        let mut rows = unwritten()?;
-        gpu.round_to_int8(rounding, &activated, hidden, &mut rows.slice_mut(written))?;
-        Ok(Int8Rows::Own(rows))
-    })
+    let row = int8_row_bytes(hidden);
+    // SAFETY: the activation writes the row of each weight that is read.
+    let mut rows = roundings.each(|_| unsafe { kernels.gpu.unwritten::<u8>(capacity * row) })?;
+    let to = Activated::Int8(&mut rows, taken);
+    activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
+    Ok(rows.map(Int8Rows::Own))
 }
 
-/// The rows that [`activate_steps`] gives in `form`, in a buffer for `capacity` of them.
+/// As [`activated_to_int8`], the rows in `form`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the products and how they are read"
+)]
 fn activated_rows(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
@@ -740,17 +737,29 @@ fn activated_rows(
     weights: &View<f32>,
     activation: Activation,
     form: Form,
+    taken: Option<&View<u32>>,
     capacity: usize,
 ) -> Result<TokenRows<'static>, GpuError> {
-    if let Form::Int8(roundings) = form {
-        let rows = activated_to_int8(
-            kernels, hiddens, hidden, weights, activation, roundings, capacity,
-        )?;
-        return Ok(TokenRows::Int8(rows));
+    let gpu = kernels.gpu;
+    match form {
+        Form::Int8(roundings) => activated_to_int8(
+            kernels, hiddens, hidden, weights, activation, roundings, taken, capacity,
+        )
+        .map(TokenRows::Int8),
+        Form::Half => {
+            // SAFETY: the activation writes the row of each weight; only those are read.
+            let mut halves = unsafe { gpu.unwritten::<f16>(capacity * hidden) }?;
+            let to = Activated::Half(&mut halves.slice_mut(..));
+            activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
+            Ok(TokenRows::Half(halves))
+        }
+        Form::Floats => {
+            let to = Activated::InPlace(None);
+            activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
+            let activated = hiddens.slice(..weights.len() * hidden);
+            gpu.token_rows(&activated, hidden, capacity, form)
+        }
     }
-    activate_steps(kernels, hiddens, hidden, weights, activation, None)?;
-    let activated = hiddens.slice(..weights.len() * hidden);
-    (kernels.gpu).token_rows(&activated, hidden, capacity, form)
 }
 
 /// The most products whose memory stays for the next crew job: more than a few tokens' picks have.
@@ -855,22 +864,36 @@ impl Early<'_> {
 
 /// The weights of a pass's picks and the order their outputs add up in, sent to a GPU in one copy.
 struct Weighed {
-    /// The weights' bits, then the order.
+    /// The weights' bits, then the rounding of each where its matrices take several, then the order.
     sent: Buffer<u32>,
     picks: usize,
+    rounded: bool,
 }
 
 impl Weighed {
     fn sent(
         gpu: &Gpu,
         weights: impl IntoIterator<Item = f32>,
+        roundings: impl IntoIterator<Item = Rounding>,
         order: impl IntoIterator<Item = u32>,
     ) -> Result<Self, GpuError> {
         let mut values: Vec<u32> = weights.into_iter().map(f32::to_bits).collect();
         let picks = values.len();
+        values.extend(roundings.into_iter().map(|rounding| rounding as u32));
+        let rounded = values.len() > picks;
+        assert!(values.len() == picks << u32::from(rounded), "one a pick");
         values.extend(order);
         let sent = gpu.upload(&values)?;
-        Ok(Self { sent, picks })
+        Ok(Self {
+            sent,
+            picks,
+            rounded,
+        })
+    }
+
+    /// The rounding of the activated row of each pick, where they were given.
+    fn roundings(&self) -> Option<View<'_, u32>> {
+        (self.rounded).then(|| self.sent.slice(self.picks..2 * self.picks))
     }
 
     /// The weight of each pick.
@@ -882,7 +905,7 @@ impl Weighed {
 
     /// Each token's picks in the order they add up, as [`crate::rows::Rows::add_picks`] reads them.
     fn picks(&self) -> View<'_, u32> {
-        self.sent.slice(self.picks..)
+        self.sent.slice(self.picks << u32::from(self.rounded)..)
     }
 }
 
@@ -1634,7 +1657,9 @@ impl<'a> Moe<'a> {
         let (count, hidden) = (groups.len(), inner[0].rows());
         let weights = groups.iter().map(|g| g[0].2);
         let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
-        let sent = Weighed::sent(gpu, weights, in_order)?;
+        let taken = Roundings::taken_by(downs.iter().copied());
+        let by_pick = (downs.iter().filter(|_| taken.several())).map(|down| down.rounding());
+        let sent = Weighed::sent(gpu, weights, by_pick, in_order)?;
         let roundings = Roundings::taken_by(inner.iter().copied());
         let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;
         // SAFETY: the products write every float before the activation reads it.
@@ -1648,7 +1673,8 @@ impl<'a> Moe<'a> {
             hidden,
             &sent.weights(),
             activation,
-            Roundings::taken_by(downs.iter().copied()),
+            taken,
+            sent.roundings().as_ref(),
             count,
         )?;
         drop(hiddens);
@@ -1700,10 +1726,13 @@ impl<'a> Moe<'a> {
         });
         let count = rows.len();
         let capacity = capacity.max(count);
-        let sent = Weighed::sent(gpu, weights, picks)?;
+        let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
+        let several = matches!(gpu.form(&downs), Form::Int8(taken) if taken.several());
+        let by_pick = (downs.iter().zip(&spans).filter(|_| several))
+            .flat_map(|(down, &(_, picks))| std::iter::repeat_n(down.rounding(), picks));
+        let sent = Weighed::sent(gpu, weights, by_pick, picks)?;
         let hidden = matrices[0].down.cols();
         let steps = steps_in(&matrices);
-        let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
         let inner = steps.concat();
         let roundings = Roundings::taken_by(inner.iter().copied());
         // The form each inner step takes the tokens' rows in, which each pick reads through `rows`,
@@ -1766,6 +1795,7 @@ impl<'a> Moe<'a> {
             by,
             activation,
             form,
+            sent.roundings().as_ref(),
             capacity,
         )?;
         drop(hiddens);

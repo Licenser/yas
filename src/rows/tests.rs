@@ -1,8 +1,13 @@
-use super::{Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares, StreamRead};
+use super::{
+    Activated, Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares, StreamRead,
+};
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, norm, values};
-use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
+use crate::gpu::{
+    Architecture, Roundings, architecture, each_architecture, in_turn, int8_row_bytes,
+};
 use crate::ops::{rms_norm, sigmoid};
+use crate::quant::Rounding;
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
 use half::f16;
@@ -310,7 +315,7 @@ proptest! {
     #[test]
     fn gates_activate_as_on_the_host(
         architecture in architecture(),
-        (gate, up, weights) in (1_usize..50, 1_usize..6).prop_flat_map(|(hidden, rows)| (
+        (gate, up, weights) in (1_usize..400, 1_usize..6).prop_map(|(fours, rows)| (4 * fours, rows)).prop_flat_map(|(hidden, rows)| (
             vec(-30.0_f32..30.0, rows * hidden),
             vec(-30.0_f32..30.0, rows * hidden),
             vec(0.0_f32..2.0, rows),
@@ -329,21 +334,22 @@ proptest! {
         let weights = gpu.upload(&weights).unwrap();
         let up = gpu.upload(&up).unwrap();
         kernels
-            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, None)
+            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, Activated::InPlace(None))
             .unwrap();
         assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, "activations");
     }
 
-    /// Activations given room for their int8 rows write there what `round_to_int8` makes of
-    /// them, and the same floats as without.
+    /// Activated rows are written in each form as those converted from their floats: f16, and int8 by either
+    /// rounding or each row by its own.
     #[test]
-    fn activations_round_what_they_write(
+    fn activations_write_the_form_that_is_read(
         architecture in architecture(),
-        (hidden, gate, up, weights) in (1_usize..5, 1_usize..9).prop_flat_map(|(groups, rows)| (
-            Just(32 * groups),
-            vec(-30.0_f32..30.0, rows * 32 * groups),
-            vec(-30.0_f32..30.0, rows * 32 * groups),
+        (hidden, gate, up, weights, taken) in (1_usize..12, 1_usize..9).prop_flat_map(|(runs, rows)| (
+            Just(128 * runs),
+            vec(-30.0_f32..30.0, rows * 128 * runs),
+            vec(-30.0_f32..30.0, rows * 128 * runs),
             vec(0.0_f32..2.0, rows),
+            vec(0_u32..2, rows),
         )),
         activation in select(vec![
             Activation::SwiGlu { limit: 7.0 },
@@ -353,21 +359,49 @@ proptest! {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let (up, weights) = (gpu.upload(&up).unwrap(), gpu.upload(&weights).unwrap());
-        let mut alone = gpu.upload(&gate).unwrap();
-        kernels
-            .activate(&mut alone.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, None)
-            .unwrap();
-        let mut got = gpu.upload(&gate).unwrap();
-        let mut rows = gpu.zeroed::<u8>(gate.len() / hidden * int8_row_bytes(hidden)).unwrap();
-        let mut view = rows.slice_mut(..);
-        let weights = weights.slice(..);
-        kernels
-            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights, activation, Some(&mut view))
-            .unwrap();
-        let floats = |v| bits(&gpu.download(v).unwrap());
-        prop_assert_eq!(floats(&got), floats(&alone), "floats");
-        let rounded = gpu.rounded_to_int8(&got, hidden).unwrap();
-        prop_assert_eq!(gpu.download(&rows).unwrap(), gpu.download(&rounded).unwrap(), "rows");
+        let activated = |to: Activated| {
+            let mut first = gpu.upload(&gate).unwrap();
+            let up = up.slice(..);
+            kernels.activate(&mut first.slice_mut(..), Some(&up), &weights.slice(..), activation, to).unwrap();
+            first
+        };
+        let room = || gpu.zeroed::<u8>(taken.len() * int8_row_bytes(hidden));
+        let floats = activated(Activated::InPlace(None));
+        let [plain, rotated] = [Rounding::Plain, Rounding::Rotated]
+            .map(|rounding| gpu.download(&gpu.rounded(rounding, &floats, hidden).unwrap()).unwrap());
+
+        let mut beside = room().unwrap();
+        let again = activated(Activated::InPlace(Some(&mut beside.slice_mut(..))));
+        let bits_of = |v| bits(&gpu.download(v).unwrap());
+        prop_assert_eq!(bits_of(&again), bits_of(&floats), "floats");
+        prop_assert_eq!(&gpu.download(&beside).unwrap(), &plain, "beside the floats");
+
+        let mut halves = gpu.zeroed::<f16>(gate.len()).unwrap();
+        activated(Activated::Half(&mut halves.slice_mut(..)));
+        let converted = gpu.halved(&floats.slice(..), gate.len()).unwrap();
+        prop_assert_eq!(gpu.download(&halves).unwrap(), gpu.download(&converted).unwrap(), "halves");
+
+        let both = Roundings::among([Rounding::Plain, Rounding::Rotated]);
+        let mut rows = both.each(|_| room()).unwrap();
+        activated(Activated::Int8(&mut rows, None));
+        prop_assert_eq!(&gpu.download(rows.get(Rounding::Plain)).unwrap(), &plain, "plain");
+        prop_assert_eq!(&gpu.download(rows.get(Rounding::Rotated)).unwrap(), &rotated, "rotated");
+
+        let mut rows = both.each(|_| room()).unwrap();
+        let by_row = gpu.upload(&taken).unwrap();
+        activated(Activated::Int8(&mut rows, Some(&by_row.slice(..))));
+        let of = |rounding| gpu.download(rows.get(rounding)).unwrap();
+        let (own_plain, own_rotated) = (of(Rounding::Plain), of(Rounding::Rotated));
+        let bytes = int8_row_bytes(hidden);
+        for (row, &rounding) in taken.iter().enumerate() {
+            let at = row * bytes..(row + 1) * bytes;
+            let (got, want) = if rounding == Rounding::Plain as u32 {
+                (&own_plain, &plain)
+            } else {
+                (&own_rotated, &rotated)
+            };
+            prop_assert_eq!(&got[at.clone()], &want[at], "row {}", row);
+        }
     }
 
     /// Sums add element by element in place.

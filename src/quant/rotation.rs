@@ -12,9 +12,9 @@ const SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2 / 8.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rounding {
     /// As they are.
-    Plain,
+    Plain = 0,
     /// Rotated first.
-    Rotated,
+    Rotated = 1,
 }
 
 /// Rotates `values`, whole runs of [`TURNED`].

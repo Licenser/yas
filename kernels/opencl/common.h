@@ -144,6 +144,10 @@ inline int4 ldcg_i4(__global const int4* at) { return *(volatile __global const 
 ROUND_GROUP(round_group, __global)
 ROUND_GROUP(round_group_local, __local)
 
+// The roundings, as the host names them.
+#define PLAIN 0
+#define ROTATED 1
+
 // Values next to each other that a thread rounds at once.
 #define NEIGHBOURS 4
 

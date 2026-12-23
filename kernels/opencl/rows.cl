@@ -247,42 +247,67 @@ KERNEL void add_picks(__global const float* from, __global const uint* picks, __
     to[i] = sum;
 }
 
-// Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
-// to `limit` when it is positive. Rows are `hidden` wide; unless `rows` is null, each row's int8 row
-// goes there, `hidden` a multiple of 32. A thread a value.
+// Writes the activated `values` of `row`, a thread's neighbours from value `at` of its `hidden` on, a warp a run of 128,
+// to each place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is
+// given, a row is rounded only by the Rounding it names there.
+inline void write_activated(float4 values, size_t row, int at, int hidden, __global float* floats,
+                            __global ushort* halves, __global uchar* plain, __global uchar* rotated,
+                            __global const uint* taken) {
+    const size_t first = row * hidden + at;
+    if (floats != 0 && at < hidden) {
+        vstore4(values, 0, floats + first);
+    }
+    if (halves != 0 && at < hidden) {
+        vstore4((ushort4)(f2h(values.x), f2h(values.y), f2h(values.z), f2h(values.w)), 0, halves + first);
+    }
+    const size_t bytes = row * int8_row_bytes(hidden);
+    if (plain != 0 && (taken == 0 || taken[row] == PLAIN)) {
+        round_groups(values, plain + bytes, hidden, at, LANE);
+    }
+    if (rotated != 0 && (taken == 0 || taken[row] == ROTATED)) {
+        round_groups(rotate_run(values, LANE), rotated + bytes, hidden, at, LANE);
+    }
+}
+
+// Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
+// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_activated does, the floats in
+// place of the gate where `in_place`.
 KERNEL void activate(__global float* gate, __global const float* up, __global const float* weights, int hidden,
-                     ulong n, float limit, __global uchar* rows) {
-    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
-    if (i < n) {
-        float g = gate[i], u = up[i];
+                     float limit, int in_place, __global ushort* halves, __global uchar* plain,
+                     __global uchar* rotated, __global const uint* taken) {
+    const size_t row = blockIdx_x;
+    const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
+    const float weight = weights[row];
+    float gates[NEIGHBOURS], values[NEIGHBOURS];
+    vstore4(load_neighbours(gate + row * hidden, hidden, at), 0, gates);
+    vstore4(load_neighbours(up + row * hidden, hidden, at), 0, values);
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        float g = gates[k], u = values[k];
         if (limit > 0.0f) {
             g = fmin(g, limit);
             u = fmin(fmax(u, -limit), limit);
         }
         const float silu = fdiv_rn(g, fadd_rn(1.0f, exp(-g)));
-        const float value = fmul_rn(weights[i / hidden], fmul_rn(silu, u));
-        gate[i] = value;
-        if (rows != 0) {
-            const int col = (int)(i % hidden);
-            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx_x % 32);
-        }
+        values[k] = fmul_rn(weight, fmul_rn(silu, u));
     }
+    write_activated(vload4(0, values), row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
 }
 
-// Turns each of the `n` values into its row's weight times the square of `limit * tanh(x / limit)`
-// where the value x is positive, else zero. Rows are as activate's, and so are those of `rows`.
-KERNEL void activate_squared(__global float* x, __global const float* weights, int hidden, ulong n, float limit,
-                             __global uchar* rows) {
-    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
-    if (i < n) {
-        const float kept = x[i] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(x[i], limit))) : 0.0f;
-        const float value = fmul_rn(weights[i / hidden], fmul_rn(kept, kept));
-        x[i] = value;
-        if (rows != 0) {
-            const int col = (int)(i % hidden);
-            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx_x % 32);
-        }
+// As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
+// positive, else zero.
+KERNEL void activate_squared(__global float* x, __global const float* weights, int hidden, float limit,
+                             int in_place, __global ushort* halves, __global uchar* plain,
+                             __global uchar* rotated, __global const uint* taken) {
+    const size_t row = blockIdx_x;
+    const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
+    const float weight = weights[row];
+    float values[NEIGHBOURS];
+    vstore4(load_neighbours(x + row * hidden, hidden, at), 0, values);
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        const float kept = values[k] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(values[k], limit))) : 0.0f;
+        values[k] = fmul_rn(weight, fmul_rn(kept, kept));
     }
+    write_activated(vload4(0, values), row, at, hidden, in_place ? x : 0, halves, plain, rotated, taken);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

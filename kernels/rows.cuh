@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 #include "int8.cuh"
 #include "reduce.cuh"
@@ -261,42 +262,72 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
     to[i] = sum;
 }
 
-// Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
-// to `limit` when it is positive. Rows are `hidden` wide; unless `rows` is null, each row's int8 row
-// goes there, `hidden` a multiple of 32. A thread a value.
-extern "C" __global__ void activate(float* gate, const float* up, const float* weights, int hidden, size_t n,
-                                    float limit, uint8_t* rows) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = gate[i], u = up[i];
+// Writes the activated `values` of `row`, a thread's neighbours from value `at` of its `hidden` on, a warp a run of 128,
+// to each place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is
+// given, a row is rounded only by the Rounding it names there.
+__device__ __forceinline__ void write_activated(float (&values)[NEIGHBOURS], size_t row, int at, int hidden, float* floats,
+                                                __half* halves, uint8_t* plain, uint8_t* rotated,
+                                                const unsigned* taken) {
+    const int lane = threadIdx.x % 32;
+    const size_t first = row * hidden + at;
+    if (floats != nullptr && at < hidden) {
+        *reinterpret_cast<float4*>(floats + first) = {values[0], values[1], values[2], values[3]};
+    }
+    if (halves != nullptr && at < hidden) {
+        const __half2 pairs[2] = {__floats2half2_rn(values[0], values[1]), __floats2half2_rn(values[2], values[3])};
+        *reinterpret_cast<uint2*>(halves + first) = *reinterpret_cast<const uint2*>(pairs);
+    }
+    const size_t bytes = row * int8_row_bytes(hidden);
+    if (plain != nullptr && (taken == nullptr || taken[row] == PLAIN)) {
+        round_groups(values, plain + bytes, hidden, at, lane);
+    }
+    if (rotated != nullptr && (taken == nullptr || taken[row] == ROTATED)) {
+        rotate_run(values, lane);
+        round_groups(values, rotated + bytes, hidden, at, lane);
+    }
+}
+
+// Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
+// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_activated does, the floats in
+// place of the gate where `in_place`.
+extern "C" __global__ void __launch_bounds__(256)
+    activate(float* gate, const float* up, const float* weights, int hidden, float limit, int in_place,
+             __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
+    const size_t row = blockIdx.x;
+    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
+    const float weight = weights[row];
+    float gates[NEIGHBOURS], values[NEIGHBOURS];
+    load_neighbours(gate + row * hidden, hidden, at, gates);
+    load_neighbours(up + row * hidden, hidden, at, values);
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        float g = gates[k], u = values[k];
         if (limit > 0.0f) {
             g = fminf(g, limit);
             u = fminf(fmaxf(u, -limit), limit);
         }
         const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
-        const float value = __fmul_rn(weights[i / hidden], __fmul_rn(silu, u));
-        gate[i] = value;
-        if (rows != nullptr) {
-            const int col = static_cast<int>(i % hidden);
-            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx.x % 32);
-        }
+        values[k] = __fmul_rn(weight, __fmul_rn(silu, u));
     }
+    write_activated(values, row, at, hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
 }
 
-// Turns each of the `n` values into its row's weight times the square of `limit * tanh(x / limit)`
-// where the value x is positive, else zero. Rows are as activate's, and so are those of `rows`.
-extern "C" __global__ void activate_squared(float* x, const float* weights, int hidden, size_t n, float limit,
-                                            uint8_t* rows) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float kept = x[i] > 0.0f ? __fmul_rn(limit, tanhf(__fdiv_rn(x[i], limit))) : 0.0f;
-        const float value = __fmul_rn(weights[i / hidden], __fmul_rn(kept, kept));
-        x[i] = value;
-        if (rows != nullptr) {
-            const int col = static_cast<int>(i % hidden);
-            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx.x % 32);
-        }
+// As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
+// positive, else zero.
+extern "C" __global__ void __launch_bounds__(256)
+    activate_squared(float* x, const float* weights, int hidden, float limit, int in_place, __half* halves,
+                     uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
+    const size_t row = blockIdx.x;
+    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
+    const float weight = weights[row];
+    float values[NEIGHBOURS];
+    load_neighbours(x + row * hidden, hidden, at, values);
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        const float kept = values[k] > 0.0f ? __fmul_rn(limit, tanhf(__fdiv_rn(values[k], limit))) : 0.0f;
+        values[k] = __fmul_rn(weight, __fmul_rn(kept, kept));
     }
+    write_activated(values, row, at, hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

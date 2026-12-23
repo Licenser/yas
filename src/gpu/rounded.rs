@@ -34,6 +34,11 @@ impl Roundings {
         taken
     }
 
+    /// Whether more than one is taken.
+    pub(crate) fn several(self) -> bool {
+        self.plain.is_some() && self.rotated.is_some()
+    }
+
     /// What `make` gives for each.
     ///
     /// # Errors
@@ -52,6 +57,19 @@ impl Roundings {
 }
 
 impl<T> EachRounding<T> {
+    /// What `make` makes of what there is for each.
+    pub(crate) fn map<S>(self, make: impl Fn(T) -> S) -> EachRounding<S> {
+        EachRounding {
+            plain: self.plain.map(&make),
+            rotated: self.rotated.map(&make),
+        }
+    }
+
+    /// What there is for the plain rounding and for the rotated one.
+    pub(crate) fn both_mut(&mut self) -> [Option<&mut T>; 2] {
+        [self.plain.as_mut(), self.rotated.as_mut()]
+    }
+
     /// What there is for `rounding`.
     ///
     /// # Panics

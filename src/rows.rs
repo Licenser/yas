@@ -10,10 +10,11 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::Rows;
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, DeviceRepr, Download, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Slice,
-    TokenFloats, View, ViewMut, int8_row_bytes,
+    Buffer, DeviceRepr, Download, EachRounding, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig,
+    Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
 use crate::tokens::TokenId;
+use half::f16;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Threads of a block of the kernels that walk a token's floats.
@@ -24,6 +25,22 @@ const READ_AT_ONCE: usize = 4;
 
 /// Floats of a stream that a thread of `write_streams` takes.
 const WRITTEN_AT_ONCE: usize = 2;
+
+/// Values of a row that a thread of the activations takes.
+const ACTIVATED_AT_ONCE: usize = 4;
+
+/// Where a GPU writes the rows it activates: the form that the matrix after reads them in.
+pub(crate) enum Activated<'r, 'm> {
+    /// As floats where the products were, and where given rounded plainly to int8 rows too.
+    InPlace(Option<&'r mut ViewMut<'m, u8>>),
+    /// As f16, at the start of these.
+    Half(&'r mut ViewMut<'m, f16>),
+    /// As int8 rows at the start of those of each rounding; where each row's [`Rounding`] is given,
+    /// only by that.
+    ///
+    /// [`Rounding`]: crate::quant::Rounding
+    Int8(&'r mut EachRounding<Buffer<u8>>, Option<&'r View<'m, u32>>),
+}
 
 /// `n` as the kernels take sizes.
 pub(crate) fn int(n: usize) -> i32 {
@@ -763,9 +780,9 @@ impl<'g> RowKernels<'g> {
         })
     }
 
-    /// Turns each row of `first`, the products of an expert's first inner matrix, into its `weights`
-    /// entry times the `activation` of it and, for a gate, the row of `up`, as the host does; each
-    /// row's int8 row goes to `rows` where given.
+    /// Activates each row of `first`, the products of an expert's first inner matrix: its `weights` entry
+    /// times the `activation` of it and, for a gate, the row of `up`, as the host does, written `to`
+    /// where they are read.
     ///
     /// # Errors
     ///
@@ -773,19 +790,22 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `up` is missing for a gate, the products are not a row per weight, or `rows` is not their
-    /// int8 rows in whole groups of 32.
-    pub fn activate(
+    /// When `up` is missing for a gate, the products are not a row per weight of whole fours, or `to`
+    /// does not hold them, int8 rows in whole groups.
+    pub(crate) fn activate(
         &self,
         first: &mut ViewMut<f32>,
         up: Option<&View<f32>>,
         weights: &View<f32>,
         activation: Activation,
-        rows: Option<&mut ViewMut<u8>>,
+        to: Activated,
     ) -> Result<(), GpuError> {
-        let hidden = first.len() / weights.len();
-        assert_eq!(first.len(), weights.len() * hidden, "a row per weight");
-        let (config, n) = (spread(first.len()), first.len());
+        let (rows, len) = (weights.len(), first.len());
+        let hidden = len / rows;
+        assert_eq!(len, rows * hidden, "a row per weight");
+        assert!(hidden.is_multiple_of(ACTIVATED_AT_ONCE), "whole threads");
+        let threads = hidden / ACTIVATED_AT_ONCE;
+        let config = blocks((rows, threads.div_ceil(THREADS as usize)));
         let (function, limit) = match activation {
             Activation::SwiGlu { limit } => (&self.functions.activate, limit),
             Activation::SquaredRelu { limit } => (&self.functions.activate_squared, limit),
@@ -794,24 +814,57 @@ impl<'g> RowKernels<'g> {
         launch.arg(first);
         if activation.inner() > 1 {
             let up = up.expect("the gate's up");
-            assert_eq!(up.len(), n, "a row per weight");
+            assert_eq!(up.len(), len, "a row per weight");
             launch.arg(up);
         }
-        launch.arg(weights);
-        let null: u64 = 0;
-        let int_hidden = int(hidden);
-        launch.arg(&int_hidden).arg(&n).arg(&limit);
-        match rows {
-            Some(rows) => {
-                assert!(hidden.is_multiple_of(32), "whole groups of 32");
-                let len = weights.len() * int8_row_bytes(hidden);
-                assert_eq!(rows.len(), len, "a row's int8 row");
-                launch.arg(rows)
-            }
-            None => launch.arg(&null),
+        let (null, int_hidden) = (0_u64, int(hidden));
+        let (in_place, elsewhere) = (1_i32, 0_i32);
+        launch.arg(weights).arg(&int_hidden).arg(&limit);
+        let holds = |bytes: usize| {
+            assert!(hidden.is_multiple_of(INT8_GROUP), "whole groups");
+            assert!(bytes >= rows * int8_row_bytes(hidden), "the int8 rows");
         };
+        match to {
+            Activated::InPlace(rounded) => {
+                launch.arg(&in_place).arg(&null);
+                match rounded {
+                    Some(rounded) => {
+                        holds(rounded.len());
+                        launch.arg(rounded)
+                    }
+                    None => launch.arg(&null),
+                };
+                launch.arg(&null).arg(&null);
+            }
+            Activated::Half(halves) => {
+                assert!(halves.len() >= len, "a half for each value");
+                launch.arg(&elsewhere).arg(halves);
+                launch.arg(&null).arg(&null).arg(&null);
+            }
+            Activated::Int8(rounded, taken) => {
+                launch.arg(&elsewhere).arg(&null);
+                let [plain, rotated] = rounded.both_mut();
+                for rounded in [plain, rotated] {
+                    match rounded {
+                        Some(rounded) => {
+                            holds(rounded.len());
+                            launch.arg(rounded)
+                        }
+                        None => launch.arg(&null),
+                    };
+                }
+                match taken {
+                    Some(taken) => {
+                        assert_eq!(taken.len(), rows, "a rounding for each row");
+                        launch.arg(taken)
+                    }
+                    None => launch.arg(&null),
+                };
+            }
+        }
         self.gpu.timed(c"activate", 0, || {
-            // SAFETY: a thread turns a value of `first`, reading the same place of `up`.
+            // SAFETY: a thread reads its values of `first` and `up` before it writes the same places of
+            // those that `to` names, each of which holds a row for each weight.
             unsafe { launch.launch(config) }?;
             Ok(())
         })
