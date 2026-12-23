@@ -189,7 +189,8 @@ impl Holdings {
         held
     }
 
-    fn of(&self, expert: ExpertId) -> Lies {
+    /// The places that `expert` lies in.
+    pub(super) fn of(&self, expert: ExpertId) -> Lies {
         self.held[expert.flat(self.shape.experts)]
     }
 }

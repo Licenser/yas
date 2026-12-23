@@ -684,7 +684,11 @@ impl<'a> Planned<'a> {
                             self.log.plans.0 += 1;
                             self.log.once = once;
                         }
-                        Err(err) => tracing::error!("a plan is not taken: {err}"),
+                        // The next would be the same as long as no step changes the heats.
+                        Err(err) => {
+                            tracing::error!("a plan is not taken: {err}");
+                            rest = true;
+                        }
                     }
                     self.carry_out(state)?;
                 }

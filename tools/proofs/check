@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks the proofs of how plans choose experts, keep places for reads and are carried out: `fill.rs` and `reads.rs` in
-#   `plan/src/planner` and `executor/step.rs` with Verus, and `lean/` with Lean.
+#   `plan/src/planner` and `step.rs` and `waits.rs` in `plan/src/executor` with Verus, and `lean/` with Lean.
 #   tools/proofs/check [verus|lean]
 # Verus: the release of the date that `vstd` has in plan/Cargo.toml, from https://github.com/verus-lang/verus/releases ,
 #   in $PATH or named by $VERUS. Lean: https://github.com/leanprover/elan ; the first run downloads some GB of Mathlib.
@@ -18,7 +18,7 @@ verus() {
         return 1
     fi
     out=$(mktemp -d)
-    for file in planner/fill planner/reads executor/step; do
+    for file in planner/fill planner/reads executor/step executor/waits; do
         "$verus" --crate-type lib --out-dir "$out" "plan/src/$file.rs" || { rm -r "$out"; return 1; }
     done
     rm -r "$out"

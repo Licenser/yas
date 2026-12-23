@@ -1798,3 +1798,123 @@ fn runs_bounded(mut executor: Executor) {
     }
     assert!(executor.place.cycle >= Cycle(3));
 }
+
+/// An executor of a plan that moves nothing, between its first two cycles, from what `warm` adds to a cold start.
+fn resting(machine: Machine, warm: &[(PoolId, ExpertId)]) -> Executor {
+    let model = model();
+    let mut held = Holdings::cold(&machine, &model);
+    for &(pool, expert) in warm {
+        held.put(pool, expert, ONE);
+    }
+    let plan = Plan::new(model.layers, Vec::new());
+    let mut executor = Executor::new(machine, &model, Transition::default(), plan, held).unwrap();
+    cycle(&mut executor);
+    executor
+}
+
+/// The only place in memory is free once layer 1 ended, too late for layer 0 and in time for layer 2.
+#[test]
+fn a_transition_that_a_layer_would_wait_for_for_ever_is_refused() {
+    let transition = |layer| {
+        let read = Action {
+            expiry: Expiry::within(start(layer)),
+            ..held(HOST, READ, Moment::FIRST)
+        };
+        let leaves = Action {
+            expiry: Expiry::next(start(1)),
+            ..dropped(HOST, end(1))
+        };
+        let of = |layer, step| Entry {
+            expert: ExpertId::new(layer, 0),
+            steps: vec![step],
+        };
+        let moves = vec![of(layer, read), of(1, leaves)];
+        Transition { moves }
+    };
+    let mut executor = resting(machine(1, 1, 1), &[(HOST, ExpertId::new(1, 0))]);
+    let plan = executor.plan().clone();
+    let late = executor.swap(transition(0), plan.clone(), &mut Vec::new());
+    assert!(matches!(late, Err(ExecutorError::HoldsUp(Rank(0)))));
+    cycle(&mut executor);
+    swap(&mut executor, transition(2), plan);
+    cycle(&mut executor);
+    assert!(executor.holds(HOST, ExpertId::new(2, 0)));
+}
+
+/// The proof takes as given that copies get their places as it reckons, which this tries.
+#[test]
+fn no_layer_waits_for_ever_for_a_transition_that_is_taken() {
+    let (mut taken, mut refused) = (0, 0);
+    for round in 0..2000 {
+        let mut rng = StdRng::seed_from_u64(round);
+        let (host, card) = (rng.random_range(1..4), rng.random_range(1..4));
+        let experts = || (0..4).flat_map(|layer| (0..2).map(move |index| (layer, index)));
+        let mut left = [host, card];
+        let mut warm = Vec::new();
+        for (layer, index) in experts() {
+            let at = rng.random_range(0..4);
+            if at < 2 && left[at] > 0 {
+                left[at] -= 1;
+                warm.push(([HOST, CARD][at], ExpertId::new(layer, index)));
+            }
+        }
+        let mut executor = resting(machine(host, card, 1), &warm);
+        let mut moves = Vec::new();
+        let some: Vec<_> = experts().filter(|_| rng.random_bool(0.4)).collect();
+        for (layer, index) in some {
+            let (runs, ended) = (start(layer), end(layer));
+            let step = |rng: &mut StdRng| match rng.random_range(0..5) {
+                0 | 1 => held(HOST, READ, Moment::FIRST),
+                2 => held(CARD, UP, Moment::FIRST),
+                3 => dropped(HOST, Moment::FIRST),
+                _ => dropped(CARD, ended),
+            };
+            let steps = (0..rng.random_range(1..3)).map(|_| step(&mut rng));
+            let due = |action: Action| Action {
+                expiry: match action.gate {
+                    Moment::FIRST => Expiry::within(runs),
+                    _ => Expiry::next(runs),
+                },
+                ..action
+            };
+            let mut steps: Vec<Action> = steps.map(due).collect();
+            steps.sort_by_key(|action| action.gate);
+            let expert = ExpertId::new(layer, index);
+            moves.push(Entry { expert, steps });
+        }
+        for at in (1..moves.len()).rev() {
+            moves.swap(at, rng.random_range(0..=at));
+        }
+        let (mut out, plan) = (Vec::new(), executor.plan().clone());
+        match executor.swap(Transition { moves }, plan, &mut out) {
+            Ok(()) => taken += 1,
+            Err(ExecutorError::HoldsUp(_)) => {
+                refused += 1;
+                continue;
+            }
+            Err(error) => panic!("{round}: {error}"),
+        }
+        let mut running = copies(&out);
+        while executor.awaits().is_none_or(|cycle| cycle < Cycle(4)) {
+            let computed = executor.computing().map(Input::Computed);
+            let next = computed.or(executor.awaits().map(Input::Token));
+            let input = if !running.is_empty() && (next.is_none() || rng.random_bool(0.3)) {
+                let ended = running.swap_remove(rng.random_range(0..running.len()));
+                Input::Copied(ended.instance)
+            } else {
+                next.unwrap_or_else(|| panic!("{round}: a layer waits for ever"))
+            };
+            let mut out = feed(&mut executor, input);
+            while !out.is_empty() {
+                running.extend(copies(&out));
+                let rows = out.iter().filter_map(|output| match output {
+                    Output::Update(row) => Some(Input::Updated(*row)),
+                    _ => None,
+                });
+                let brought = rows.flat_map(|row| feed(&mut executor, row));
+                out = brought.collect();
+            }
+        }
+    }
+    assert!(taken > 100 && refused > 100, "{taken} {refused}");
+}

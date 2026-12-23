@@ -50,6 +50,7 @@ mod layout;
 mod step;
 #[cfg(test)]
 mod tests;
+mod waits;
 
 pub use layout::Holdings;
 
@@ -67,6 +68,7 @@ use serde::{Deserialize, Serialize};
 use std::mem;
 use step::{Asks, At, Due, Next, Rooms, Took};
 use thiserror::Error;
+use waits::{Board, Move};
 
 /// Runs a plan by the events it is told of.
 #[derive(Clone, Debug)]
@@ -297,6 +299,8 @@ pub enum ExecutorError {
     Astray(Rank),
     #[error("the experts held at first do not fit pool {0:?}")]
     Overfull(PoolId),
+    #[error("a layer could wait for ever for entry {0:?} of the transition")]
+    HoldsUp(Rank),
     #[error("the holdings are not of this machine and model")]
     Holdings,
     #[error("the token of {0:?} is there already or comes before its turn")]
@@ -677,7 +681,8 @@ impl Executor {
     }
 
     /// Has `plan` take over before the next cycle, by `transition` from where the base has the experts;
-    /// refused while the one before still does.
+    /// refused while the one before still does, and where a layer could wait for ever for the transition, which is
+    /// checked where neither plan moves experts in every cycle.
     pub fn swap(
         &mut self,
         transition: Transition,
@@ -695,9 +700,85 @@ impl Executor {
         if let Some((rank, _)) = astray {
             return Err(ExecutorError::Astray(rank));
         }
+        if self.plan.entries.is_empty()
+            && plan.entries.is_empty()
+            && let Some(rank) = self.held_up(&transition)
+        {
+            return Err(ExecutorError::HoldsUp(rank));
+        }
         self.next = Some((transition, plan));
         self.go_on(out);
         Ok(())
+    }
+
+    /// An entry of `transition` that a layer could wait for for ever, from where the base has the experts.
+    fn held_up(&self, transition: &Transition) -> Option<Rank> {
+        let base = self.base();
+        // The number of the first size of each pool among those of all.
+        let (mut first, mut count, mut held) = (Vec::new(), Vec::new(), Vec::new());
+        for (pool, its) in self.machine.pool_ids() {
+            first.push(count.len());
+            for (size, alike) in its.places().iter().enumerate() {
+                let pool = usize::from(pool.0);
+                count.push(alike.count.0);
+                held.push(self.state.rooms.taken(At { pool, size }));
+            }
+        }
+        let number = |pool: PoolId, kind: Kind| first[usize::from(pool.0)] + kind.index();
+        let moments = 2 * (u64::from(self.sizes.shape().layers.0) + 3);
+        let at = |cycles: Cycles, moment: Moment| {
+            let item = match moment.item {
+                Item::Begin => 0,
+                Item::Layer(layer) => 1 + u64::from(layer.0),
+                Item::Head => moments / 2 - 2,
+                Item::Sampling => moments / 2 - 1,
+            };
+            u64::from(cycles.0) * moments + 2 * item + u64::from(moment.edge == Edge::End)
+        };
+        let steps = |entry: &Entry| {
+            let mut lies = base.of(entry.expert);
+            let mut alone = false;
+            let moves = entry.steps.iter().map(|action| {
+                let mut pools = self.machine.pool_ids().map(|(id, _)| id);
+                alone |= !pools.any(|pool| !self.machine.is_disk(pool) && lies.has(pool));
+                let pool = action.target.pool();
+                let there = lies.kind(pool);
+                let kind = (action.target.place_in(pool)).and_then(|place| base.kind(pool, place));
+                let (takes, frees, ready) = match (action.target, there) {
+                    (Target::Dropped { .. }, _) => (None, there, true),
+                    (_, Some(_)) => (None, None, true),
+                    (Target::Held { lane, .. }, None) => {
+                        (kind, None, lies.has(self.machine.lane(lane).from))
+                    }
+                    // The place it passes through is not reckoned with, so it counts as never done.
+                    (Target::Brought { .. }, None) => (kind, None, false),
+                };
+                lies.put(
+                    pool,
+                    if frees.is_some() {
+                        None
+                    } else {
+                        there.or(kind)
+                    },
+                );
+                Move {
+                    takes: takes.map(|kind| number(pool, kind)),
+                    frees: frees.map(|kind| number(pool, kind)),
+                    ready,
+                    gate: at(Cycles(0), action.gate),
+                    // Layers go on without an expert that lies in memory all along.
+                    due: alone.then(|| at(action.expiry.cycles, action.expiry.moment)),
+                }
+            });
+            moves.collect()
+        };
+        let entries = transition.moves.iter().map(steps).collect();
+        let board = Board {
+            count,
+            held,
+            entries,
+        };
+        board.held_up().map(|rank| Rank(rank as u32))
     }
 
     /// Whether the transition is done and no plan is to take over, so that the next may be given.

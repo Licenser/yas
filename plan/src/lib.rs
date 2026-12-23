@@ -15,11 +15,10 @@
 //!
 //! Not modelled yet: prefill, drafting and conversation caches.
 //!
-//! Plans are not checked for whether each move's space is freed by something earlier in the plan
-//! order. That rule is not clear for cyclic plans: where two experts take turns in one slot, each
-//! frees the space the other's move takes, so whichever is earlier in the plan has its space freed
-//! by the later one, in every cycle. What "earlier" should mean there is an open question. The
-//! simulator fails on a plan that leaves a layer waiting for ever.
+//! A transition that a layer could wait for for ever is refused, beside plans that move nothing in every
+//! cycle. Those that do are not checked for it: where two experts take turns in one place, each frees
+//! what the other's move takes, and what "earlier" means there is an open question. The simulator fails
+//! on a plan that leaves a layer waiting for ever.
 
 pub mod drafting;
 pub mod example;
