@@ -36,7 +36,7 @@ of forcing you to select those values upfront.
 
 ## Speeeed
 
-Currently supports Qwen4-35B, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
+Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
 Strata and Maya on my machine (obviously YMMV).
 
 | tok/s on an A40, drafts on | read 3-4K | read 12-16K | answer a question | answer with thinking |
@@ -53,6 +53,11 @@ Strata and Maya on my machine (obviously YMMV).
 | yas 0.2.0, full drafter ⁴  |     3,479 |       3,560 |               164 |                  126 |
 | Maya 1.2.16                |     2,168 |       2,627 |                69 |                   58 |
 | Strata 0.2.26              |     2,608 |       3,250 |               152 |                  118 |
+| **Mistral 5 Nano** ⁵       |           |             |                   |                      |
+| yas 0.3.0, Maya-S          |     3,722 |       4,131 |                 – |                  140 |
+| Maya 1.2.33, Maya-S        |     2,764 |       2,759 |                 – |                  109 |
+| yas 0.3.0, Compact         |     3,453 |       3,642 |                 – |                  124 |
+| Strata 0.2.35, Compact     |     3,174 |       3,063 |                 – |                  108 |
 
 ¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
 [tables](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS),
@@ -64,7 +69,11 @@ conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, who
 [drafter](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf),
 conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 2-bit<br>
 ⁴ The 8-bit drafter as downloaded (`--full-drafter-precision`); without the flag yas rounds its experts to 2 bits
-where the model's do not all fit on the GPU, as here
+where the model's do not all fit on the GPU, as here<br>
+⁵ Two files, each run by yas and by the engine it was made for:
+[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF/tree/main/Maya-S) with its built-in drafter, and
+[Compact](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) with its DMTP5 drafter; thinking at temperature 0,
+first 512 tokens; answers without thinking were not compared
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 
@@ -117,6 +126,7 @@ Its README is the reference: take the download and start commands from its Insta
 2. Clone the repository and run: cargo build --release
 3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
    - Qwen4-35B, a 38 GB download
+   - Mistral 5 Nano, a 39 GB download
    - Qwen3.8-Flash-Next, an 80 GB download
    - DS4.1-Flash, a 300 GB download, best on an NVMe drive
    The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
@@ -141,6 +151,26 @@ hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-d
 target/release/yas \
   --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --drafter models/qwen4/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+### Mistral 5 Nano
+
+```sh
+hf download peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF --include "Maya-S/*" --local-dir models/nano
+
+target/release/yas \
+  --model models/nano/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf \
+  --own-drafts
+```
+
+Strata's files work too:
+
+```sh
+hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata --include "*Compact.strata" --include "*DMTP5.strata" --include "tokenizer/*" --local-dir models/nano-strata
+
+target/release/yas \
+  --model models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
+  --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
 ```
 
 ### Qwen3.8-Flash-Next
