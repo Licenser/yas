@@ -302,7 +302,7 @@ pub(crate) fn tell_general(parts: impl IntoIterator<Item = String>) {
 
 /// The number yas gives a GPU of the machine: CUDA's GPUs first, as CUDA numbers them, then the
 /// OpenCL devices CUDA does not run, as OpenCL lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Ordinal(pub usize);
 

@@ -1,8 +1,9 @@
 use super::Console;
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::progress::{Phase, Snapshot, Tally};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget};
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 
 /// A console that draws nowhere.
 fn hidden() -> Console {
@@ -22,17 +23,17 @@ fn load(memory: usize, gpus: usize, steps: &[(u16, u16)]) -> Vec<Snapshot> {
     let reading = to_memory.into_iter().zip(to_gpus).map(|(m, g)| Snapshot {
         phase: Phase::Reading,
         memory: at(memory, m),
-        gpus: at(gpus, g),
+        gpus: [(Ordinal(0), at(gpus, g))].into(),
     });
     let opening = Snapshot {
         phase: Phase::Opening,
         memory: at(0, 0),
-        gpus: at(0, 0),
+        gpus: BTreeMap::new(),
     };
     let locking = Snapshot {
         phase: Phase::Locking,
         memory: at(memory, 1000),
-        gpus: at(gpus, 1000),
+        gpus: [(Ordinal(0), at(gpus, 1000))].into(),
     };
     [opening]
         .into_iter()
@@ -65,9 +66,9 @@ proptest! {
         let console = hidden();
         let mut bars = console.load();
         for snapshot in load(memory, gpus, &steps) {
-            bars.show(snapshot);
+            bars.show(&snapshot);
             prop_assert_eq!(drawn(bars.memory.bar.as_ref()), shown(snapshot.memory));
-            prop_assert_eq!(drawn(bars.gpus.bar.as_ref()), shown(snapshot.gpus));
+            prop_assert_eq!(drawn(bars.gpus.bar.as_ref()), shown(snapshot.on_gpus()));
             prop_assert_eq!(bars.step.message(), snapshot.phase.words());
         }
     }

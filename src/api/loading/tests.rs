@@ -1,5 +1,5 @@
 use super::Shown;
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::progress::{Phase, Snapshot, Tally};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -19,7 +19,11 @@ proptest! {
     /// byte, full only once every byte is placed, and never past either end.
     #[test]
     fn a_side_shows_the_share_placed(memory in tally(), gpus in tally()) {
-        let snapshot = Snapshot { phase: Phase::Reading, memory, gpus };
+        let snapshot = Snapshot {
+            phase: Phase::Reading,
+            memory,
+            gpus: [(Ordinal(0), gpus)].into(),
+        };
         let shown = serde_json::to_value(Shown::from(snapshot)).unwrap();
         for (side, tally) in [("memory", memory), ("gpus", gpus)] {
             if tally.total.0 == 0 {

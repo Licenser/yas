@@ -241,7 +241,8 @@ proptest! {
         };
         let told = progress.snapshot();
         prop_assert_eq!(told.memory, placed(false));
-        prop_assert_eq!(told.gpus, placed(true));
+        prop_assert_eq!(told.on_gpus(), placed(true));
+        prop_assert!(told.gpus.keys().all(|&to| to == gpu.ordinal()));
         let locks = on_gpu.contains(&true) && on_gpu.contains(&false);
         let last = if locks { Phase::Locking } else { Phase::Reading };
         prop_assert_eq!(told.phase, last);

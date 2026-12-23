@@ -763,7 +763,7 @@ fn wait(
 ) -> Result<TokenCount, StartError> {
     let mut bars = console.load();
     loop {
-        bars.show(progress.snapshot());
+        bars.show(&progress.snapshot());
         match load.recv_timeout(TICK) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(StartError::Stopped),

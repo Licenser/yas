@@ -327,7 +327,7 @@ impl<'s> Stream<'s> {
             .zip(places)
             .map(|(blocks, place)| (0, &blocks[..], place));
         let (mut copying, mut copies) = (Copying::default(), Vec::new());
-        let (mut in_memory, mut on_gpus) = (0, 0);
+        let (mut in_memory, mut on_gpus) = (0, Vec::new());
         for (at, bytes, place) in brought.into_iter().chain(woven) {
             match place {
                 Place::Memory(to) => {
@@ -339,7 +339,7 @@ impl<'s> Stream<'s> {
                     if let Err(error) = queued {
                         return Some(Err(ReadError::Gpu(error)));
                     }
-                    on_gpus += bytes.len();
+                    on_gpus.push((gpu.ordinal(), Bytes(bytes.len())));
                 }
                 Place::Gathered(_) => unreachable!("pieces gather once"),
             }
@@ -348,7 +348,7 @@ impl<'s> Stream<'s> {
         self.progress.in_memory(Bytes(in_memory));
         let done = copying.finish().map_err(ReadError::Gpu);
         Some(done.map(|copies| {
-            self.progress.on_gpus(Bytes(on_gpus));
+            self.progress.on_gpus(on_gpus);
             if !copies.is_empty() {
                 self.state().copies.extend(copies);
             }

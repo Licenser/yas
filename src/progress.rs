@@ -3,11 +3,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::stats::Speed;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The steps of a model's load, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -47,20 +48,32 @@ impl Phase {
 }
 
 /// Bytes done of a total.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub done: Bytes,
     pub total: Bytes,
 }
 
 /// A load's progress as it stood at one moment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub phase: Phase,
     /// The weights read into memory.
     pub memory: Tally,
-    /// The weights copied onto the GPUs.
-    pub gpus: Tally,
+    /// The weights copied onto each GPU that the load places some on.
+    pub gpus: BTreeMap<Ordinal, Tally>,
+}
+
+impl Snapshot {
+    /// The weights copied onto the GPUs, all together.
+    #[must_use]
+    pub fn on_gpus(&self) -> Tally {
+        let sum = |bytes: fn(&Tally) -> usize| Bytes(self.gpus.values().map(bytes).sum());
+        Tally {
+            done: sum(|tally| tally.done.0),
+            total: sum(|tally| tally.total.0),
+        }
+    }
 }
 
 /// How fast a load read the model's files with so many reads at once.
@@ -75,17 +88,16 @@ pub struct ReadSpeed {
 #[derive(Debug, Default)]
 pub struct LoadProgress {
     phase: AtomicU8,
-    memory: Counter,
-    gpus: Counter,
+    placed: Mutex<Placed>,
     /// How fast the reads went with each number of readers tried, the fewest first.
     reads: Mutex<Vec<ReadSpeed>>,
 }
 
-/// Bytes done of a total, updated apart.
+/// The weights placed on each side.
 #[derive(Debug, Default)]
-struct Counter {
-    done: AtomicUsize,
-    total: AtomicUsize,
+struct Placed {
+    memory: Tally,
+    gpus: BTreeMap<Ordinal, Tally>,
 }
 
 impl LoadProgress {
@@ -94,20 +106,30 @@ impl LoadProgress {
         self.phase.store(phase as u8, Ordering::Release);
     }
 
-    /// Counts the bytes one more read of the load puts into memory and onto the GPUs.
-    pub fn expect(&self, memory: Bytes, gpus: Bytes) {
-        self.memory.total.fetch_add(memory.0, Ordering::Release);
-        self.gpus.total.fetch_add(gpus.0, Ordering::Release);
+    /// Counts the bytes that one more read of the load puts into memory and onto the GPUs, each named as often as suits.
+    pub fn expect(&self, memory: Bytes, gpus: impl IntoIterator<Item = (Ordinal, Bytes)>) {
+        let mut placed = self.placed();
+        placed.memory.total.0 += memory.0;
+        for (gpu, bytes) in gpus {
+            placed.gpus.entry(gpu).or_default().total.0 += bytes.0;
+        }
     }
 
     /// Counts `bytes` more read into memory.
     pub fn in_memory(&self, bytes: Bytes) {
-        self.memory.done.fetch_add(bytes.0, Ordering::Release);
+        self.placed().memory.done.0 += bytes.0;
     }
 
-    /// Counts `bytes` more copied onto the GPUs.
-    pub fn on_gpus(&self, bytes: Bytes) {
-        self.gpus.done.fetch_add(bytes.0, Ordering::Release);
+    /// Counts what more was copied onto `gpus`, each named as often as suits.
+    pub fn on_gpus(&self, gpus: impl IntoIterator<Item = (Ordinal, Bytes)>) {
+        let mut placed = self.placed();
+        for (gpu, bytes) in gpus {
+            placed.gpus.entry(gpu).or_default().done.0 += bytes.0;
+        }
+    }
+
+    fn placed(&self) -> MutexGuard<'_, Placed> {
+        self.placed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes how fast the files were read with each number of readers of `speeds`, over what an
@@ -133,21 +155,12 @@ impl LoadProgress {
     /// The progress as it stands.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        let phase = Phase::ALL[usize::from(self.phase.load(Ordering::Acquire))];
+        let placed = self.placed();
         Snapshot {
-            phase: Phase::ALL[usize::from(self.phase.load(Ordering::Acquire))],
-            memory: self.memory.tally(),
-            gpus: self.gpus.tally(),
-        }
-    }
-}
-
-impl Counter {
-    fn tally(&self) -> Tally {
-        // Done is read first: a count it holds was made after the total it counts toward was told.
-        let done = self.done.load(Ordering::Acquire);
-        Tally {
-            done: Bytes(done),
-            total: Bytes(self.total.load(Ordering::Acquire)),
+            phase,
+            memory: placed.memory,
+            gpus: placed.gpus.clone(),
         }
     }
 }

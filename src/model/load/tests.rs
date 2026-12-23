@@ -144,8 +144,9 @@ fn a_load_tells_the_drafters_bytes_too() {
         assert_eq!(loaded.drafter.is_some(), drafted);
         let told = progress.snapshot();
         assert_eq!(told.memory.done, told.memory.total);
-        assert_eq!(told.gpus.done, told.gpus.total);
-        told.memory.total.0 + told.gpus.total.0
+        let gpus = told.on_gpus();
+        assert_eq!(gpus.done, gpus.total);
+        told.memory.total.0 + gpus.total.0
     };
     for card in Gpu::roomiest_of_each_architecture().unwrap() {
         let drafter = Drafts {

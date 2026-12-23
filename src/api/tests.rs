@@ -1105,7 +1105,7 @@ async fn loading_tells_the_step_and_the_bytes_placed() {
     let load = Arc::new(Load::default());
     let progress = Arc::<LoadProgress>::default();
     load.begin(None, Vec::new(), Arc::clone(&progress), None);
-    progress.expect(Bytes(4 << 30), Bytes(0));
+    progress.expect(Bytes(4 << 30), []);
     progress.enter(Phase::Reading);
     progress.in_memory(Bytes(1 << 30));
     let (status, body) = call(app(load), loading()).await;

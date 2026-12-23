@@ -152,7 +152,7 @@ impl From<Snapshot> for Shown {
             phase: snapshot.phase,
             step: snapshot.phase.words(),
             memory: placed(snapshot.memory),
-            gpus: placed(snapshot.gpus),
+            gpus: placed(snapshot.on_gpus()),
             failure: None,
         }
     }

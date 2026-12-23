@@ -110,7 +110,7 @@ impl<'a> Plan<'a> {
             bytes(&from_there),
         );
         let progress = files.progress();
-        progress.expect(read, to_gpus);
+        progress.expect(read, slots.iter().filter_map(Slot::to_gpu));
         progress.enter(Phase::Reading);
         let mut memory = share.map().map_err(ReadError::Memory)?;
         let anew = !extents.iter().any(|extent| share.is_filled(extent));

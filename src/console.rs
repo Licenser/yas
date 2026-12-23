@@ -76,14 +76,14 @@ pub struct LoadBars {
 
 impl LoadBars {
     /// Draws the load as `snapshot` has it.
-    pub fn show(&mut self, snapshot: Snapshot) {
+    pub fn show(&mut self, snapshot: &Snapshot) {
         self.step.set_message(snapshot.phase.words());
         self.step.tick();
         let (console, step) = (&self.console, &self.step);
         // Memory's bar sits right below the top line, whichever side's total shows first.
         self.memory
             .show(snapshot.memory, |bar| console.insert_after(step, bar));
-        self.gpus.show(snapshot.gpus, |bar| console.add(bar));
+        self.gpus.show(snapshot.on_gpus(), |bar| console.add(bar));
     }
 }
 

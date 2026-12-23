@@ -198,15 +198,12 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let progress = files.progress();
-        let to_gpus = pieces.iter().map(|piece| piece.len).sum::<usize>() - to_memory.0;
-        progress.expect(to_memory, Bytes(to_gpus));
+        let to_gpus: Vec<_> = slots.iter().filter_map(Slot::to_gpu).collect();
+        let all = pieces.iter().map(|piece| piece.len).sum();
+        progress.expect(to_memory, to_gpus);
         progress.enter(Phase::Reading);
         let paths = files.paths().collect();
-        let how = (
-            sizes,
-            readers,
-            buffers(Bytes(to_memory.0 + to_gpus), to_memory, free),
-        );
+        let how = (sizes, readers, buffers(Bytes(all), to_memory, free));
         let copied = distinct(&pieces);
         let (timed, speeds) = Stream::new(paths, pieces, places, how, progress).run()?;
         progress.read_at(speeds);
@@ -264,6 +261,12 @@ impl<'a> Slot<'a> {
             Self::Memory(matrix) => Some(*matrix),
             Self::Gpu(..) => None,
         }
+    }
+
+    /// The GPU that the matrix goes to, and its bytes.
+    fn to_gpu(&self) -> Option<(Ordinal, Bytes)> {
+        let bytes = Bytes(self.matrix().bytes().len());
+        self.on_gpu().map(|gpu| (gpu.ordinal(), bytes))
     }
 
     fn on_gpu(&self) -> Option<&'a Gpu> {
