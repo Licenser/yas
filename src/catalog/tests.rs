@@ -1,0 +1,136 @@
+use super::{Catalog, CatalogError, Fault, File, Hex, Key, Repo, RepoPath, Sha256, size};
+use proptest::prelude::*;
+use semver::Version;
+use std::collections::HashMap;
+use toml::Table;
+
+/// A family with one of everything, each of one file, `more` added to its model.
+fn one_of_each(more: &str) -> String {
+    let files = |bytes: usize| {
+        let (commit, sum) = ("0a".repeat(20), "0b".repeat(32));
+        format!(
+            "made-by = \"me\"\nrepo = \"me/m\"\ncommit = \"{commit}\"\n\
+             files = [{{ path = \"a/{bytes}.gguf\", bytes = {bytes}, sha256 = \"{sum}\" }}]\n"
+        )
+    };
+    let [model, lora, drafter, tables] = [1000, 1, 100, 10].map(files);
+    format!(
+        "[m]\nname = \"Large M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n\
+         [m.model.small]\nname = \"S\"\nyas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n{more}\n{model}\
+         [m.lora.l]\nname = \"L\"\n{lora}\
+         [m.drafter.d]\nname = \"D\"\n{drafter}\
+         [m.tables.t]\nname = \"T\"\n{tables}"
+    )
+}
+
+fn fault(text: &str) -> Fault {
+    match text.parse::<Catalog>() {
+        Err(CatalogError::Wrong { fault, .. }) => fault,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every field of the catalog that yas is built with is one that yas reads, each file is the same wherever it is
+/// named, and no model claims a yas later than this one.
+#[test]
+fn the_built_in_catalog_is_sound() {
+    let catalog = Catalog::built_in().unwrap();
+    let written: Table = super::BUILT_IN.parse().unwrap();
+    assert_eq!(Table::try_from(&catalog).unwrap(), written);
+    let yas = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let mut known = HashMap::<String, &File>::new();
+    for family in catalog.families.values() {
+        for (key, model) in &family.models {
+            assert!(model.yas.min <= model.yas.tested, "{key}");
+            assert!(model.yas.tested <= yas, "{key}");
+        }
+        let models = family.models.values().map(|model| &model.own);
+        let others = [&family.loras, &family.drafters, &family.tables];
+        for files in models.chain(others.into_iter().flat_map(|files| files.values())) {
+            for file in &files.files {
+                let place = format!("{}/{}/{}", files.repo, files.commit, file.path);
+                let before = known.insert(place, file);
+                assert!(before.is_none_or(|before| before == file), "{}", file.path);
+            }
+        }
+    }
+}
+
+/// A model runs with its own files and those that it names of its family, and with nothing else.
+#[test]
+fn a_model_comes_with_what_it_names() {
+    for (more, bytes) in [
+        ("", 1000),
+        ("own-drafts = true", 1000),
+        ("drafter = \"d\"", 1100),
+        ("tables = \"t\"", 1010),
+        ("drafter = \"d\"\ntables = \"t\"", 1110),
+    ] {
+        let catalog: Catalog = one_of_each(more).parse().unwrap();
+        let family = catalog.families.values().next().unwrap();
+        let model = family.models.values().next().unwrap();
+        assert_eq!(size(family.parts(model)).0, bytes, "{more}");
+    }
+}
+
+#[test]
+fn what_does_not_hold_together_is_refused() {
+    let wrong = |more: &str| fault(&one_of_each(more));
+    // A LoRA and a drafter of one key are of different kinds.
+    for more in ["drafter = \"l\"", "tables = \"d\""] {
+        assert!(matches!(wrong(more), Fault::Absent { .. }), "{more}");
+    }
+    let two = wrong("drafter = \"d\"\nown-drafts = true");
+    assert!(matches!(two, Fault::TwoDrafters(_)));
+    let twice = one_of_each("").replace("m.lora.l", "m.lora.small");
+    assert!(matches!(fault(&twice), Fault::Twice(_)));
+    let start = one_of_each("");
+    let (before, files) = start.rsplit_once("files = ").unwrap();
+    assert!(files.starts_with('['));
+    assert!(matches!(
+        fault(&format!("{before}files = []")),
+        Fault::NoFiles(_)
+    ));
+}
+
+/// A later catalog may tell more of a model than this yas reads.
+#[test]
+fn fields_of_later_catalogs_are_passed_over() {
+    let later = one_of_each("speed = { a40 = 7 }").parse::<Catalog>();
+    assert_eq!(later.unwrap(), one_of_each("").parse().unwrap());
+}
+
+/// No text of the catalog leads out of the folder or the repository that it is put into.
+#[test]
+fn texts_that_lead_elsewhere_are_refused() {
+    let path = |text: &str| RepoPath::try_from(text.to_owned()).is_ok();
+    assert!(path("m.gguf") && path("UD-Q4_K_XL/m-00001-of-00002.gguf"));
+    for text in [
+        "", "/m", "../m", "a/../m", "a//m", "a/", "a\\m", "a?b", "a#b", "a%2e",
+    ] {
+        assert!(!path(text), "{text:?}");
+    }
+    let repo = |text: &str| Repo::try_from(text.to_owned()).is_ok();
+    assert!(repo("me/Qwen3.8-GGUF"));
+    for text in ["", "me", "me/", "me/../m", "me/m/x", "../m"] {
+        assert!(!repo(text), "{text:?}");
+    }
+    let key = |text: &str| Key::try_from(text.to_owned()).is_ok();
+    assert!(key("mistral-5-nano"));
+    for text in ["", "a.b", "a/b", "-a", "A"] {
+        assert!(!key(text), "{text:?}");
+    }
+}
+
+proptest! {
+    /// The digits of any bytes are read as those bytes, and no other count of digits is read.
+    #[test]
+    fn digits_are_read_as_their_bytes(bytes: [u8; 32]) {
+        let text = Hex(bytes).to_string();
+        prop_assert_eq!(Sha256::try_from(text.clone()).unwrap(), Hex(bytes));
+        prop_assert!(Hex::<20>::try_from(text.clone()).is_err());
+        prop_assert!(Sha256::try_from(text[1..].to_owned()).is_err());
+        let signed = format!("+{}", &text[1..]);
+        prop_assert!(Sha256::try_from(signed).is_err());
+    }
+}

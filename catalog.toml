@@ -1,0 +1,175 @@
+# The models and LoRAs tested with yas, as [<family>.model.<name>] and [<family>.lora.<name>]. The first file of a
+# model is the one yas opens, and `drafter` and `tables` name those of its family that it was tested with.
+
+[deepseek-v41-flash-1214]
+name = "DeepSeek V4.1 Flash 1214"
+trained-by = "DeepSeek"
+license = "MIT"
+context = 1048576
+
+[deepseek-v41-flash-1214.model.gsq-rco-iq2-xxs]
+name = "GSQ-RCO IQ2_XXS"
+made-by = "AtomicChat"
+yas = { min = "0.3.0", tested = "0.3.0" }
+drafter = "dspark"
+tables = "maya-xs"
+repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+commit = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
+files = [
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf", bytes = 5779232, sha256 = "6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff" },
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf", bytes = 455086304, sha256 = "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84" },
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf", bytes = 37857465952, sha256 = "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09" },
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf", bytes = 37282531776, sha256 = "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417" },
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf", bytes = 36755743168, sha256 = "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3" },
+  { path = "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf", bytes = 26039645760, sha256 = "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e" },
+]
+
+[deepseek-v41-flash-1214.drafter.dspark]
+name = "DSpark"
+made-by = "AtomicChat"
+repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+commit = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
+files = [
+  { path = "DeepSeek-V4.1-Flash-1214-DSpark.gguf", bytes = 8506279680, sha256 = "d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c" },
+]
+
+[deepseek-v41-flash-1214.tables.maya-xs]
+name = "Maya-XS"
+made-by = "Maya"
+repo = "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"
+commit = "a868d1ecdeaa7d88e41385741642980992134234"
+files = [
+  { path = "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf", bytes = 80641295472, sha256 = "eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a" },
+  { path = "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf", bytes = 80643503412, sha256 = "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c" },
+]
+
+[mistral-5-nano]
+name = "Mistral 5 Nano"
+trained-by = "Mistral AI"
+license = "Mistral 5 ecosystem open-weight"
+context = 1048576
+
+[mistral-5-nano.model.compact]
+name = "Compact"
+made-by = "Strata"
+yas = { min = "0.3.0", tested = "0.3.0" }
+drafter = "dmtp5"
+repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
+files = [
+  { path = "NemoChonk-Nano-95B-A7B-Compact.strata", bytes = 38153666560, sha256 = "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812" },
+  { path = "tokenizer/tekken.json", bytes = 33528416, sha256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c" },
+  { path = "tokenizer/chat_template.jinja", bytes = 3117, sha256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093" },
+]
+
+[mistral-5-nano.model.ultra]
+name = "Ultra"
+made-by = "Strata"
+yas = { min = "0.3.0", tested = "0.3.0" }
+drafter = "dmtp5"
+repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
+files = [
+  { path = "NemoChonk-Nano-95B-A7B-Ultra.strata", bytes = 50699124736, sha256 = "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c" },
+  { path = "tokenizer/tekken.json", bytes = 33528416, sha256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c" },
+  { path = "tokenizer/chat_template.jinja", bytes = 3117, sha256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093" },
+]
+
+[mistral-5-nano.model.maya-s]
+name = "Maya-S IQ2_M"
+made-by = "Maya"
+yas = { min = "0.3.0", tested = "0.3.0" }
+own-drafts = true
+repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
+commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
+files = [
+  { path = "Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf", bytes = 38628042176, sha256 = "72fc45471a23d6ff9d7304a3f76f75dcf0daf467035b008d39fb2adc474fdd86" },
+]
+
+[mistral-5-nano.model.maya-m]
+name = "Maya-M IQ3_S"
+made-by = "Maya"
+yas = { min = "0.3.0", tested = "0.3.0" }
+own-drafts = true
+repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
+commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
+files = [
+  { path = "Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf", bytes = 44439694368, sha256 = "c2afe4bb13be7054a80157b44d08cba43b4bdc80a8510599bda156ade72867cf" },
+  { path = "Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00002-of-00002.gguf", bytes = 1486456320, sha256 = "ed452dcadc52b7f4b52e8201aea7e4862c13f3bc04f2c29de4bfe8814045ae9f" },
+]
+
+[mistral-5-nano.model.maya-l]
+name = "Maya-L MXFP4"
+made-by = "Maya"
+yas = { min = "0.3.0", tested = "0.3.0" }
+own-drafts = true
+repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
+commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
+files = [
+  { path = "Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf", bytes = 44087605248, sha256 = "5fe92c8eb2f4e664bfa79fd3c8befbe892fda778731b909708d7621f3c04080d" },
+  { path = "Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00002-of-00002.gguf", bytes = 15873604288, sha256 = "6680ddce9491ef6bae06fd090137b524b89076b00cef831866d6c0553e2439d1" },
+]
+
+[mistral-5-nano.drafter.dmtp5]
+name = "DMTP5"
+made-by = "Strata"
+repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
+files = [
+  { path = "NemoChonk-Nano-95B-A7B-DMTP5.strata", bytes = 1075544064, sha256 = "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a" },
+]
+
+[qwen38-flash-next]
+name = "Qwen3.8 Flash Next"
+trained-by = "Qwen"
+license = "Qwen Community 1.0"
+context = 262144
+
+[qwen38-flash-next.model.ud-iq2-xs]
+name = "UD-IQ2_XS"
+made-by = "Unsloth"
+yas = { min = "0.2.0", tested = "0.2.0" }
+drafter = "mtp-q8"
+repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
+commit = "f5d175de2cf7f720d45d6064019a81fcf056e986"
+files = [
+  { path = "UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf", bytes = 10946618, sha256 = "91e8dc8f1428ce25d48fd1f711e4bf1f42215c5bac0f32eeb5608e6ec7ae91e9" },
+  { path = "UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf", bytes = 47021008288, sha256 = "11a67c82f54a9edf683d6b708062de78d803921a18a6cb2bf1dd55949b4ef9bd" },
+  { path = "UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf", bytes = 28800138432, sha256 = "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6" },
+]
+
+[qwen38-flash-next.drafter.mtp-q8]
+name = "MTP Q8_0"
+made-by = "Unsloth"
+repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
+commit = "f5d175de2cf7f720d45d6064019a81fcf056e986"
+files = [
+  { path = "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf", bytes = 4137429120, sha256 = "58a47d6a216307e9b97172d5bfdc3436a8994b632f5e436b9bb6edf8951da8d1" },
+]
+
+[qwen4-35b]
+name = "Qwen4 35B"
+trained-by = "Qwen"
+license = "Apache 2.0"
+context = 1048576
+
+[qwen4-35b.model.ud-q4-k-xl]
+name = "UD-Q4_K_XL"
+made-by = "Unsloth"
+yas = { min = "0.2.0", tested = "0.2.0" }
+drafter = "mtp-q8"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
+files = [
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 24719106144, sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8" },
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[qwen4-35b.drafter.mtp-q8]
+name = "MTP Q8_0"
+made-by = "Unsloth"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
+files = [
+  { path = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", bytes = 2006805984, sha256 = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6" },
+]

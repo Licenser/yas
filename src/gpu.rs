@@ -51,7 +51,7 @@ use crate::threads::crew;
 use half::f16;
 #[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -4002,7 +4002,7 @@ fn timed_on<R>(
 }
 
 /// An amount of memory, in bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(pub usize);
 

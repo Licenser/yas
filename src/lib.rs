@@ -6,6 +6,7 @@ pub mod aside;
 pub mod attention;
 mod backend;
 pub mod calls;
+pub mod catalog;
 pub mod chat;
 pub mod cli;
 pub mod console;

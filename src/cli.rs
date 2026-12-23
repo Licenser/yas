@@ -98,6 +98,8 @@ pub enum Manage {
     Remove { name: ModelName },
     /// Lists the installed models and LoRAs.
     Models,
+    /// Lists the models and LoRAs that were tested with yas.
+    Catalog,
 }
 
 /// The files a model runs with beside its own, which an installed model has by its name.

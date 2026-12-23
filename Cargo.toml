@@ -27,6 +27,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 rand = { version = "0.10.5", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 rayon = "1.12.0"
 ruzstd = { version = "0.9.0", default-features = false, features = ["std"] }
+semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 subtle = "2.6.1"

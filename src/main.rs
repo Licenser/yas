@@ -1,6 +1,8 @@
 #![deny(clippy::pedantic)]
 
 use clap::Parser;
+use indicatif::DecimalBytes;
+use semver::Version;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -14,9 +16,11 @@ use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
+use yas::catalog::{self, Catalog, CatalogError, Key};
 use yas::cli::{self, Chosen, ChosenError, Cli, Command, Manage, Parts, Serving};
 use yas::console::Console;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
+use yas::gpu::Bytes;
 use yas::gui::{self, Files, NoPage};
 use yas::installed::{
     About, AskedLora, Entry, Family, Installed, InstalledError, LoraEntry, ModelName,
@@ -78,6 +82,8 @@ enum StartError {
     Chosen(#[from] ChosenError),
     #[error(transparent)]
     Installed(#[from] InstalledError),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
     #[error("there is no home folder to keep the installed models in")]
     NoHome,
     #[error(transparent)]
@@ -139,6 +145,7 @@ fn manage(asked: Manage) -> Result<(), StartError> {
             println!("forgot {name}; its files are where they were");
         }
         Manage::Models => list(&installed)?,
+        Manage::Catalog => list_catalog(&Catalog::built_in()?),
     }
     Ok(())
 }
@@ -238,6 +245,50 @@ fn list(installed: &Installed) -> Result<(), StartError> {
         }
     }
     Ok(())
+}
+
+/// Prints the models of the `catalog` by their families, the smallest first, then the LoRAs, each with its name, who
+/// made it and the size of all it runs with.
+fn list_catalog(catalog: &Catalog) {
+    let yas = Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo takes no other");
+    let mut families = Vec::new();
+    for (key, family) in &catalog.families {
+        let row = |name: &Key, files: &catalog::Files, size: Bytes, note| {
+            let size = DecimalBytes(size.0 as u64).to_string();
+            let name = format!("{key}.{name}");
+            (
+                [name, files.name.clone(), files.made_by.clone(), size],
+                note,
+            )
+        };
+        let models = family.models.iter();
+        let mut models: Vec<_> = models
+            .map(|(name, model)| (catalog::size(family.parts(model)), name, model))
+            .collect();
+        models.sort_by_key(|(size, ..)| *size);
+        let models = models.into_iter().map(|(size, name, model)| {
+            let min = &model.yas.min;
+            let note = (*min > yas).then(|| format!("needs yas {min}"));
+            row(name, &model.own, size, note.unwrap_or_default())
+        });
+        let loras = family.loras.iter();
+        let loras = loras.map(|(name, lora)| row(name, lora, catalog::size([lora]), "LoRA".into()));
+        families.push((family, models.chain(loras).collect::<Vec<_>>()));
+    }
+    let rows = || families.iter().flat_map(|(_, rows)| rows);
+    let width = |column: usize| rows().map(|(row, _)| row[column].len()).max().unwrap_or(0);
+    let [name, version, maker, size] = [0, 1, 2, 3].map(width);
+    for (family, rows) in &families {
+        let (by, context, license) = (&family.trained_by, family.context.0, &family.license);
+        println!(
+            "{} ({by}, context up to {context} tokens, {license})",
+            family.name
+        );
+        for ([a, b, c, d], note) in rows {
+            let line = format!("  {a:name$}  {b:version$}  {c:maker$}  {d:>size$}  {note}");
+            println!("{}", line.trim_end());
+        }
+    }
 }
 
 /// Serves the API until Ctrl-C, while the model `serving` names loads and `console` shows how far, then
