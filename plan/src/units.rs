@@ -75,7 +75,7 @@ pub struct Measured {
 }
 
 /// How fast work goes by how much of it there is at once, as measured for some doublings of it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Rates(pub Vec<Measured>);
 
@@ -91,13 +91,18 @@ impl Rates {
     ///
     /// When none was measured.
     pub fn at(&self, amount: u64) -> Rate {
+        self.get(amount).expect("a rate that was measured")
+    }
+
+    /// As [`Rates::at`], where any was measured.
+    pub fn get(&self, amount: u64) -> Option<Rate> {
         let doublings = |amount: u64| amount.max(1).ilog2();
         let far = |measured: &&Measured| {
             let from = doublings(measured.from);
             (from.abs_diff(doublings(amount)), from)
         };
         let nearest = self.0.iter().min_by_key(far);
-        nearest.expect("a rate that was measured").rate
+        nearest.map(|measured| measured.rate)
     }
 
     /// Whether some rate was measured and each is one that work gets done at.
@@ -112,6 +117,9 @@ impl Rates {
 pub struct Seconds(pub f64);
 
 impl Seconds {
+    /// The time of what was never timed, which leaves every sum it is part of unmeasured.
+    pub const UNMEASURED: Self = Self(f64::NAN);
+
     /// So many milliseconds.
     pub const fn ms(ms: f64) -> Self {
         Self(ms / 1e3)

@@ -1,7 +1,7 @@
 use super::{ComponentId, Link, Linked, Names, SHADES, Scene, Shade, Source, What, scene};
 use crate::example::two_cards;
 use crate::flow::{By, Flows, Now};
-use crate::live::{DISK, HOST, Told, Took, machine_of, pool_of};
+use crate::live::{DISK, HOST, Told, Took, device_of, machine_of, machine_to_view, pool_of, up_of};
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::plan::Item;
 use crate::units::{
@@ -417,7 +417,14 @@ fn a_link_adds_its_ways_each_at_its_own_rate() {
     let Linked::Queue { ways, .. } = &link.what else {
         panic!("a queue");
     };
-    let rate = |lane: LaneId| ways.iter().find(|way| way.lane == lane).unwrap().rate.0;
+    let rate = |lane: LaneId| {
+        ways.iter()
+            .find(|way| way.lane == lane)
+            .unwrap()
+            .rate
+            .unwrap()
+            .0
+    };
     assert!(rate(up) > rate(down));
     assert!(
         near(downs / ups, rate(up) / rate(down)),
@@ -430,7 +437,7 @@ fn a_link_adds_its_ways_each_at_its_own_rate() {
 fn moves_that_beat_the_model_show_above_one() {
     let machine = live(1);
     let read = LaneId(0);
-    let most = machine.lane(read).most();
+    let most = machine.lane(read).most().unwrap();
     let bytes = Bytes((most.0 * 2.0) as u64);
     let scene = shown(
         &machine,
@@ -444,6 +451,63 @@ fn moves_that_beat_the_model_show_above_one() {
         assert!(near(part.unwrap().0, 2.0), "{part:?}");
     }
     assert_eq!(SHADES[scene.links[0].shade.0], "100% and up");
+}
+
+/// A machine of which yas measured nothing yet is drawn: what did nothing in the time shown is idle, what worked is
+/// not measured, and a memory without places for experts is unused.
+#[test]
+fn what_was_never_measured_is_drawn_as_such() {
+    let mut told = told(1);
+    told.host.places.clear();
+    (told.host.from_disk, told.host.steps) = (Vec::new(), Vec::new());
+    (told.begins, told.layers, told.heads) = (Vec::new(), Vec::new(), Vec::new());
+    let card = &mut told.cards[0];
+    (card.from_host, card.to_host, card.steps) = (Vec::new(), Vec::new(), Vec::new());
+    assert!(machine_of(&told, None).is_err());
+    let machine = machine_to_view(&told, None).unwrap();
+
+    let labels = |flows: &Flows| {
+        let scene = shown(&machine, flows, &quiet());
+        let parts = scene
+            .components
+            .iter()
+            .map(|part| part.label.lines[0].clone());
+        let links = scene
+            .links
+            .iter()
+            .filter_map(|link| Some(link.label.as_ref()?.lines[0].clone()));
+        parts.chain(links).collect::<Vec<String>>()
+    };
+    let ends = |labels: &[String], ends: [&str; 7]| {
+        assert_eq!(labels.len(), ends.len());
+        for (label, end) in labels.iter().zip(ends) {
+            assert!(label.ends_with(end), "{label:?} for {end:?}");
+        }
+    };
+    let mut worked = flows(&[(up_of(0), By::Picks, Bytes(1 << 20))], 1, Seconds(1.0));
+    ends(
+        &labels(&flows(&[], 1, Seconds(1.0))),
+        ["0%", "unused", "0%", "0%", "0%", "0%", "0%"],
+    );
+    worked.ran(device_of(0), Bytes(1 << 20), None);
+    ends(
+        &labels(&worked),
+        [
+            "0%",
+            "unused",
+            "0%",
+            "0%",
+            "not measured",
+            "0%",
+            "not measured",
+        ],
+    );
+    worked = flows(&[], 1, Seconds(1.0));
+    worked.computed(device_of(0), Item::Layer(Layer(0)));
+    ends(
+        &labels(&worked),
+        ["0%", "unused", "0%", "0%", "not measured", "0%", "0%"],
+    );
 }
 
 /// A device that only timed its runs shows the time taken; one that also ran items is busier than its

@@ -4,10 +4,26 @@ use super::{Component, Link, Linked, Source, What};
 use crate::units::{Bytes, PerSecond, Rate, Saturation, Share};
 
 /// A saturation as a percentage, or that there is none.
-pub(super) fn percent(saturation: Option<Saturation>) -> String {
+fn percent(saturation: Option<Saturation>) -> String {
     saturation.map_or("no saturation".to_owned(), |saturation| {
         format!("{:.0}%", saturation.0 * 100.0)
     })
+}
+
+/// How busy something was, as `saturation` tells: without one, whether that is as no time was `timed`.
+pub(super) fn busy(saturation: Option<Saturation>, timed: bool) -> String {
+    match saturation {
+        None if timed => "not measured".to_owned(),
+        saturation => percent(saturation),
+    }
+}
+
+/// How busy `part` was, or how full; a memory without places for experts is unused.
+pub(super) fn state(part: &Component, timed: bool) -> String {
+    match part.what {
+        What::Memory { .. } if part.saturation.is_none() => "unused".to_owned(),
+        _ => busy(part.saturation, timed),
+    }
 }
 
 /// Bytes a second in gigabytes or megabytes.
@@ -41,14 +57,14 @@ fn each(per: PerSecond) -> String {
     }
 }
 
-/// What a part's hover panel says, `names` naming every component.
-pub(super) fn component_hover(part: &Component, names: &[String]) -> Vec<String> {
+/// What a part's hover panel says, `names` naming every component; `timed` tells whether any time passed.
+pub(super) fn component_hover(part: &Component, names: &[String], timed: bool) -> Vec<String> {
     let of = match part.source {
         Source::Timed => "as timed",
         Source::Modelled => "by GLADOS's model",
         Source::Held => "of its places",
     };
-    let mut lines = vec![format!("{}: {} {of}", part.name, percent(part.saturation))];
+    let mut lines = vec![format!("{}: {} {of}", part.name, state(part, timed))];
     match part.what {
         What::Disk { reading, .. } => lines.push(format!("{} reads under way", reading.0)),
         What::Memory {
@@ -70,15 +86,15 @@ pub(super) fn component_hover(part: &Component, names: &[String]) -> Vec<String>
     lines
 }
 
-/// What a link's hover panel says, `names` naming every component.
-pub(super) fn link_hover(link: &Link, names: &[String]) -> Vec<String> {
+/// What a link's hover panel says, as [`component_hover`].
+pub(super) fn link_hover(link: &Link, names: &[String], timed: bool) -> Vec<String> {
     let name = |id: super::ComponentId| names.get(id.0 as usize).map_or("?", String::as_str);
     match &link.what {
         Linked::Runs => {
             let [device, pool] = link.ends.map(name);
             vec![format!(
                 "{device} runs from {pool}: {}",
-                percent(link.saturation)
+                busy(link.saturation, timed)
             )]
         }
         Linked::Queue {
@@ -87,15 +103,18 @@ pub(super) fn link_hover(link: &Link, names: &[String]) -> Vec<String> {
             ways,
         } => {
             let mut lines = vec![
-                format!("{queue}: {}", percent(link.saturation)),
+                format!("{queue}: {}", busy(link.saturation, timed)),
                 format!("{} copies running", running.0),
             ];
             for way in ways {
                 lines.push(format!(
-                    "{} → {}, at most {}",
+                    "{} → {}, {}",
                     name(way.from),
                     name(way.to),
-                    rate(way.rate)
+                    way.rate.map_or_else(
+                        || "speed not measured".to_owned(),
+                        |most| format!("at most {}", rate(most))
+                    )
                 ));
                 let moved = |by: &str, flow: Option<super::Flowing>| match flow {
                     Some(flow) => format!("  {by}: {}, {}", rate(flow.bytes), each(flow.moves)),

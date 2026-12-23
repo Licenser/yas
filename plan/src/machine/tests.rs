@@ -156,7 +156,7 @@ proptest! {
             slots: Slots(slots),
             over: None,
         };
-        let most = lane.most();
+        let most = lane.most().expect("rates that were measured");
         let each = (1..=u64::from(slots)).map(|count| lane.rates.at(count));
         let each: Vec<Rate> = each.collect();
         prop_assert!(each.iter().all(|&rate| rate <= most), "{:?} above {:?}", each, most);

@@ -14,7 +14,7 @@ use crate::experts::{ExpertId, Moe, Owner, PlaceId};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Tokens, opened_for_models};
 use crate::rows::RowKernels;
-use crate::stats::glados::Watch;
+use crate::stats::glados::{Cut, Watch};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::iter;
@@ -523,6 +523,41 @@ fn a_page_opened_between_answers_is_told_the_places_held() {
         let now = watch.cut(Instant::now(), HOURLY).now;
         let card = &now.expect("where the plan stands").taken[usize::from(pool_of(0).0)];
         assert!(card.iter().any(|&(_, taken)| taken.0 > 0), "{card:?}");
+    }
+}
+
+/// Where the card holds every expert, so that no plan moves any, a page is told the machine and the full card, both
+/// before any step it watches and with the steps it watches.
+#[test]
+fn a_page_is_told_of_a_machine_whose_card_holds_every_expert() {
+    let mut rng = StdRng::seed_from_u64(74);
+    for [gpu, _] in one_card() {
+        let [_, (places, layers)] = laid(&[gpu]);
+        let watch = Arc::new(Watch::default());
+        places.watch(Arc::clone(&watch));
+        places.answers();
+        let full = |cut: &Cut| {
+            let now = cut.now.as_ref().expect("where the experts lie");
+            let card = &now.taken[usize::from(pool_of(0).0)];
+            let held: u32 = card.iter().map(|(_, taken)| taken.0).sum();
+            assert_eq!(held as usize, LAYERS * EXPERTS);
+            assert!(
+                card.iter().all(|(alike, taken)| alike.count == *taken),
+                "{card:?}"
+            );
+        };
+        assert!(!places.state().moves_between().unwrap());
+        let start = Instant::now();
+        full(&watch.cut(start, HOURLY));
+        assert!(watch.knows_machine());
+        let steps = 3;
+        for _ in 0..steps {
+            step(&places, &layers, &tokens(1, &mut rng));
+        }
+        assert!(places.state().planned.is_none());
+        let cut = watch.cut(start + HOURLY, HOURLY);
+        full(&cut);
+        assert_eq!(cut.flows.steps.0, steps);
     }
 }
 

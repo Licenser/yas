@@ -155,8 +155,8 @@ pub struct Way {
     pub lane: LaneId,
     pub from: ComponentId,
     pub to: ComponentId,
-    /// The most it copies a second.
-    pub rate: Rate,
+    /// The most it copies a second, where measured.
+    pub rate: Option<Rate>,
     /// What plans moved over it.
     pub plan: Option<Flowing>,
     /// What picks moved over it.
@@ -407,11 +407,16 @@ fn saturation(busy: Seconds, time: Seconds) -> Option<Saturation> {
     per(busy.0, time).map(Saturation)
 }
 
-/// The time what moved over `lane` takes at its most.
+/// The time what moved over `lane` takes at its most, unmeasured where that is.
 fn carried(machine: &Machine, flows: &Flows, lane: LaneId) -> Seconds {
     let flow = flows.lanes.get(usize::from(lane.0)).copied();
     let flow = flow.unwrap_or_default();
-    (flow.plan.bytes + flow.picks.bytes).at(machine.lane(lane).most())
+    let bytes = flow.plan.bytes + flow.picks.bytes;
+    let most = machine.lane(lane).most();
+    if bytes.0 == 0 {
+        return Seconds(0.0);
+    }
+    most.map_or(Seconds::UNMEASURED, |most| bytes.at(most))
 }
 
 /// The bytes of places of each size.

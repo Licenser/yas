@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::words::{component_hover, link_hover, percent, rate};
+use super::words::{busy, component_hover, link_hover, rate, state};
 use super::{Link, Linked, Scene};
 use crate::machine::Machine;
 use serde::Serialize;
@@ -229,6 +229,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
         .iter()
         .map(|part| part.name.clone())
         .collect();
+    let timed = scene.steps_per_second.is_some();
     let part_most = most(PICTURE.x - LANE);
     for (part, look) in scene.components.iter_mut().zip(looks) {
         let at = Point {
@@ -247,10 +248,10 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
             y: at.y + PICTURE.y + GAP,
         };
         part.label = label(
-            vec![line(&part.name, &percent(part.saturation), part_most)],
+            vec![line(&part.name, &state(part, timed), part_most)],
             below,
         );
-        part.hover = component_hover(part, &names);
+        part.hover = component_hover(part, &names, timed);
     }
 
     let pair = |link: &Link| {
@@ -312,7 +313,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
                 }
             }
         };
-        link.hover = link_hover(link, &names);
+        link.hover = link_hover(link, &names, timed);
     }
 
     let mut taken: Vec<Frame> = parts
@@ -335,7 +336,7 @@ pub(super) fn draw(machine: &Machine, scene: &mut Scene) {
             )),
         };
         let lines = vec![
-            line(name, &percent(link.saturation), link_most),
+            line(name, &busy(link.saturation, timed), link_most),
             fit(&flow, link_most),
         ];
         let mut placed = label(lines, Point::default());

@@ -277,18 +277,29 @@ struct Row {
 const NO_EXPERTS: &str = "any layer's experts";
 
 /// The values taken so far, of which the oldest is kept.
-struct Ages(Option<(String, f64)>);
+#[derive(Default)]
+struct Ages {
+    oldest: Option<(String, f64)>,
+    /// Whether a value yas has yet to measure is taken as [`Seconds::UNMEASURED`] or as no rates.
+    gaps: bool,
+}
 
 impl Ages {
     fn note(&mut self, name: &str, age: f64) {
-        if self.0.as_ref().is_none_or(|(_, oldest)| age > *oldest) {
-            self.0 = Some((name.to_owned(), age));
+        if (self.oldest.as_ref()).is_none_or(|(_, oldest)| age > *oldest) {
+            self.oldest = Some((name.to_owned(), age));
         }
     }
 
     /// The time `took`, which is of `name`.
     fn time(&mut self, name: &str, took: Option<Took>) -> Result<Seconds, LiveError> {
-        let took = took.ok_or_else(|| LiveError::Unmeasured(name.to_owned()))?;
+        let Some(took) = took else {
+            let unmeasured = || LiveError::Unmeasured(name.to_owned());
+            return self
+                .gaps
+                .then_some(Seconds::UNMEASURED)
+                .ok_or_else(unmeasured);
+        };
         self.note(name, took.age_seconds);
         Ok(Seconds::ms(took.milliseconds))
     }
@@ -305,7 +316,7 @@ impl Ages {
             Measured { from, rate }
         });
         let measured: Vec<Measured> = measured.collect();
-        if measured.is_empty() {
+        if measured.is_empty() && !self.gaps {
             return Err(LiveError::Unmeasured(name.to_owned()));
         }
         Ok(Rates(measured))
@@ -348,11 +359,11 @@ pub fn setup_of(
     sampling: Option<Took>,
     chances: Vec<Chance>,
 ) -> Result<Live, LiveError> {
-    let mut ages = Ages(None);
+    let mut ages = Ages::default();
     let model = model(&told.experts, chances)?;
     model.check()?;
     let machine = machine(told, sampling, &mut ages)?;
-    let (name, age) = ages.0.expect("a speed at least");
+    let (name, age) = ages.oldest.expect("a speed at least");
     Ok(Live {
         setup: Setup {
             machine,
@@ -402,7 +413,20 @@ pub fn names(machine: &Machine, told: &Told) -> Names {
 
 /// The machine of what yas `told`, as [`setup_of`] gives it.
 pub fn machine_of(told: &Told, sampling: Option<Took>) -> Result<Machine, LiveError> {
-    machine(told, sampling, &mut Ages(None))
+    machine(told, sampling, &mut Ages::default())
+}
+
+/// As [`machine_of`], for a view alone: what yas has yet to measure has no rates or takes [`Seconds::UNMEASURED`].
+///
+/// # Errors
+///
+/// [`LiveError::Unmeasured`] when no layer has experts.
+pub fn machine_to_view(told: &Told, sampling: Option<Took>) -> Result<Machine, LiveError> {
+    let mut ages = Ages {
+        gaps: true,
+        ..Ages::default()
+    };
+    machine(told, sampling, &mut ages)
 }
 
 fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machine, LiveError> {
@@ -470,13 +494,16 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         ];
         for (name, way, from, to, speeds, over) in ways {
             let rates = ages.rates(&format!("copies {way} GPU {n}"), sized(speeds))?;
-            let rate = rates.at(mean);
+            let rate = rates.get(mean);
             lanes.push(Lane {
                 name: format!("{name}{n}"),
                 from,
                 to,
-                rates: Rates::flat(rate),
-                slots: Slots(card.copies_at_once + copies_in(longest, Bytes(mean).at(rate))),
+                rates: rate.map_or_else(Rates::default, Rates::flat),
+                slots: Slots(
+                    card.copies_at_once
+                        + rate.map_or(0, |rate| copies_in(longest, Bytes(mean).at(rate))),
+                ),
                 over,
             });
         }

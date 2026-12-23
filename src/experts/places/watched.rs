@@ -5,18 +5,22 @@
 mod tests;
 
 use super::{Held, Places, State};
+use crate::experts::card::{Backed, Place};
 use crate::experts::costs::told::sized;
 use crate::experts::routed::Routed;
 use crate::experts::{Copies, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError};
+use crate::matrix::Space;
 use crate::stats::glados::Watch;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fmt, mem};
 use yas_plan::flow::{By, Flows, Now, Shown};
-use yas_plan::live::{CPU, device_of, up_of};
+use yas_plan::live::{CPU, device_of, machine_to_view, names, up_of};
+use yas_plan::machine::Alike;
 use yas_plan::plan::Item;
-use yas_plan::units::{self, DeviceId, LaneId, MoveCount, Seconds};
+use yas_plan::units::{self, DeviceId, LaneId, MoveCount, PlaceCount, Seconds};
 
 /// Where the watch's time stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +43,12 @@ pub(super) struct Watched {
     waited: Duration,
     /// What the passes came to since the watch last took it.
     flows: Flows,
+    /// Where the experts lay when the watch was last told of the machine without a plan, and when that was.
+    unplanned: Option<(Instant, Now)>,
 }
+
+/// How long the watch goes by one description of the machine without a plan: a page asks about once a second.
+const DESCRIBED: Duration = Duration::from_secs(1);
 
 impl fmt::Debug for Watched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,6 +193,31 @@ pub(super) fn shown(expert: Owner, lane: LaneId, by: By, bytes: Bytes) -> Shown 
     }
 }
 
+/// The places of a pool by their size, and those of them that hold an expert.
+#[derive(Debug, Default, PartialEq)]
+struct Room {
+    places: Vec<Alike>,
+    taken: Vec<(Alike, PlaceCount)>,
+}
+
+impl Room {
+    /// Places of the sizes `all`, of which those of the sizes `held` hold an expert.
+    fn of(all: impl Iterator<Item = Bytes>, held: impl Iterator<Item = Bytes>) -> Self {
+        let mut sizes: BTreeMap<Bytes, (u32, u32)> = BTreeMap::new();
+        all.for_each(|size| sizes.entry(size).or_default().0 += 1);
+        held.for_each(|size| sizes.entry(size).or_default().1 += 1);
+        let taken = sizes.into_iter().map(|(size, (count, taken))| {
+            let (bytes, count) = (sized(size), PlaceCount(count));
+            (Alike { bytes, count }, PlaceCount(taken))
+        });
+        let taken: Vec<_> = taken.collect();
+        Self {
+            places: taken.iter().map(|&(alike, _)| alike).collect(),
+            taken,
+        }
+    }
+}
+
 impl Places<'_> {
     /// Tells `watch` what the passes come to while a page watches GLADOS's work.
     pub fn watch(&self, watch: Arc<Watch>) {
@@ -193,8 +227,11 @@ impl Places<'_> {
 
 impl State<'_> {
     /// Ends the pass under way, a step where `step`: tells the watch what it came to and where things
-    /// stand by the plan, where steps go by one.
+    /// stand, by the plan where steps go by one.
     pub(super) fn tell_watch(&mut self, step: bool) {
+        let unplanned = (self.watched.counting())
+            .then(|| self.unplanned())
+            .flatten();
         let Self {
             watched,
             planned,
@@ -202,7 +239,10 @@ impl State<'_> {
             ..
         } = self;
         let reading = || MoveCount(disk.as_ref().map_or(0, |disk| disk.reading() as u64));
-        watched.end(step, || Some(planned.as_ref()?.now(reading())));
+        watched.end(step, || match planned {
+            Some(planned) => Some(planned.now(reading())),
+            None => unplanned,
+        });
     }
 
     /// Takes in what came of the plan's moves between answers, as [`State::moves_on_plan`]; where a page
@@ -218,12 +258,74 @@ impl State<'_> {
         Ok(moving)
     }
 
-    /// Tells the watch where things stand by the plan with no move on its way, for a page opened between answers.
-    fn tell_rest(&self) {
-        if let (Some(watch), Some(planned)) = (&self.watched.watch, &self.planned) {
-            let reading = (self.disk.as_ref()).map_or(0, |disk| disk.reading() as u64);
-            watch.rests(planned.now(MoveCount(reading)));
+    /// Tells the watch where things stand with no move on its way, for a page opened between answers.
+    fn tell_rest(&mut self) {
+        let now = match &self.planned {
+            Some(planned) => {
+                let reading = (self.disk.as_ref()).map_or(0, |disk| disk.reading() as u64);
+                Some(planned.now(MoveCount(reading)))
+            }
+            None => self.unplanned(),
+        };
+        if let Some((watch, now)) = self.watched.watch.as_ref().zip(now) {
+            watch.rests(now);
         }
+    }
+
+    /// Where the experts lie while no plan moves them, as where the cards hold them all; tells the watch of the
+    /// machine with it, both anew once [`DESCRIBED`] has passed.
+    fn unplanned(&mut self) -> Option<Now> {
+        if self.planned.is_some() {
+            return None;
+        }
+        let latest = self.watched.unplanned.as_ref();
+        if let Some((_, now)) = latest.filter(|(at, _)| at.elapsed() < DESCRIBED) {
+            return Some(now.clone());
+        }
+        let watch = self.watched.shared()?;
+        let rows = self.joined(0..self.layers.len());
+        let experts = || {
+            let of = |&row: &usize| {
+                (0..self.layer(row).routed.count()).map(move |id| (row, ExpertId(id)))
+            };
+            rows.iter().flat_map(of)
+        };
+        let rooms = (rows.first()).map(|&row| self.layer(row).routed.rooms());
+        let homes = experts().filter(|&expert| self.backed(expert) == Backed::Yes);
+        let homes = homes.filter_map(|(row, id)| self.layer(row).routed.space(id));
+        let memory = Room::of(rooms.into_iter().flatten(), homes.map(Space::size));
+        let cards = self.cards.iter().enumerate().map(|(c, card)| {
+            let held = || {
+                experts()
+                    .filter(|&expert| card.runs(expert))
+                    .filter_map(|expert| card.size_of(expert))
+            };
+            let vacant = self
+                .vacant
+                .slots
+                .get(c)
+                .into_iter()
+                .flatten()
+                .map(Place::size);
+            Room::of(held().chain(vacant), held())
+        });
+        let cards: Vec<Room> = cards.collect();
+        let places = cards.iter().map(|card| card.places.clone()).collect();
+        let told = self.told(&rows, memory.places, places);
+        let machine = machine_to_view(&told, self.sampled()).ok()?;
+        let running = vec![MoveCount(0); machine.lanes.len()];
+        let taken = [Vec::new(), memory.taken].into_iter();
+        let now = Now {
+            taken: taken
+                .chain(cards.into_iter().map(|card| card.taken))
+                .collect(),
+            running,
+            reading: MoveCount(0),
+        };
+        let names = names(&machine, &told);
+        watch.machine(Arc::new(machine), names);
+        self.watched.unplanned = Some((Instant::now(), now.clone()));
+        Some(now)
     }
 
     /// Counts the copy of `expert` over `lane` that the picks had made.

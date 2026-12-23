@@ -138,12 +138,12 @@ pub struct Lane {
 }
 
 impl Lane {
-    /// The most it copies a second, with as many of its slots busy as go the fastest together.
-    pub fn most(&self) -> Rate {
+    /// The most it copies a second, with as many of its slots busy as go the fastest together, where measured.
+    pub fn most(&self) -> Option<Rate> {
         // Rates go by doublings, so the first count of each doubling stands for all of it.
         let doublings = 0..=self.slots.0.max(1).ilog2();
-        let rates = doublings.map(|doubling| self.rates.at(1 << doubling).0);
-        Rate(rates.fold(0.0, f64::max))
+        let rates = doublings.filter_map(|doubling| self.rates.get(1 << doubling));
+        rates.reduce(|most, rate| Rate(most.0.max(rate.0)))
     }
 }
 

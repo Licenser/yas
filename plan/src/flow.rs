@@ -76,12 +76,13 @@ impl Doublings {
         self.0[doubling] += over;
     }
 
-    /// What its runs take at `rates`, each at the rate of the bytes it went over.
+    /// What its runs take at `rates`, each at the rate of the bytes it went over; unmeasured where they have none.
     pub fn takes(&self, rates: &Rates) -> Seconds {
         let doublings = (0..u64::BITS).zip(&self.0);
         let run = doublings.filter(|(_, bytes)| bytes.0 > 0);
         run.fold(Seconds(0.0), |took, (doubling, &bytes)| {
-            took + bytes.at(rates.at(1 << doubling))
+            let rate = rates.get(1 << doubling);
+            took + rate.map_or(Seconds::UNMEASURED, |rate| bytes.at(rate))
         })
     }
 }
