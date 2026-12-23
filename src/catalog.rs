@@ -5,13 +5,14 @@
 mod tests;
 
 use crate::gpu::Bytes;
-use crate::installed;
+use crate::installed::{self, About};
 use crate::tokens::TokenCount;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
+use std::{fmt, fs};
 
 /// The catalog that yas is built with.
 const BUILT_IN: &str = include_str!("../catalog.toml");
@@ -87,6 +88,13 @@ text!(
     "a path inside a repository",
     |text| text.split('/').all(is_file_name)
 );
+
+impl RepoPath {
+    /// The file's own name.
+    fn name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+}
 
 /// Whether `part` of a path is the name of a file or folder, in characters that a URL holds as they are.
 fn is_file_name(part: &str) -> bool {
@@ -225,6 +233,14 @@ impl Family {
         [Some(&model.own), drafter, tables].into_iter().flatten()
     }
 
+    /// Puts what the catalog has on its `model` in place of what the model's files tell `about` it.
+    pub fn tell(&self, model: &Model, about: &mut About) {
+        about.version = Some(model.own.name.clone());
+        about.trained_by = Some(self.trained_by.clone());
+        about.made_by = Some(model.own.made_by.clone());
+        about.license = Some(self.license.clone());
+    }
+
     /// Checks that what its models name is there, and that they and its LoRAs can be told apart.
     fn check(&self) -> Result<(), Fault> {
         for (key, model) in &self.models {
@@ -299,6 +315,22 @@ impl Catalog {
     /// [`CatalogError`] when it is wrong, which a test rules out.
     pub fn built_in() -> Result<Self, CatalogError> {
         BUILT_IN.parse()
+    }
+
+    /// The model that yas opens `file` for, with its family, going by the file's name and size. Another release of
+    /// the model can have both, so the content may differ.
+    #[must_use]
+    pub fn find(&self, file: &Path) -> Option<(&Family, &Model)> {
+        let name = file.file_name()?.to_str()?;
+        let bytes = fs::metadata(file).ok()?.len();
+        let is = |model: &Model| {
+            let first = model.own.files.first();
+            first.is_some_and(|first| first.path.name() == name && first.bytes.0 as u64 == bytes)
+        };
+        let families = self.families.values();
+        let mut models =
+            families.flat_map(|family| family.models.values().map(move |model| (family, model)));
+        models.find(|(_, model)| is(model))
     }
 }
 

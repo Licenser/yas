@@ -150,21 +150,27 @@ fn manage(asked: Manage) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Installs the model of `entry` as `name` and in `family`, once its files are found to go together and the family's
-/// LoRAs to fit it.
+/// Installs the model of `entry` as `name` and in `family`, or in that which the catalog has it in, once its files are
+/// found to go together and the family's LoRAs to fit it.
 fn add(
     installed: &Installed,
     name: &ModelName,
     mut entry: Entry,
     family: Option<Family>,
 ) -> Result<PathBuf, StartError> {
-    entry.family = match family {
+    let catalog = Catalog::built_in()?;
+    let known = catalog.find(&entry.model);
+    entry.family = match family.or_else(|| known.map(|(family, _)| family.name.clone())) {
         Some(family) => Some(installed.family(&family)?.unwrap_or(family)),
         None => None,
     };
     let family = entry.family(name);
     let (opened, _) = open(entry.clone())?;
     entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
+    if let Some((its, model)) = known {
+        its.tell(model, &mut entry.about);
+        println!("the catalog has it as {} {}", its.name, model.own.name);
+    }
     for (lora, its) in installed.lora_entries()? {
         if its.family == family {
             open_with(&entry, &its).map_err(|source| StartError::NotOfFamily {

@@ -1,7 +1,9 @@
 use super::{Catalog, CatalogError, Fault, File, Hex, Key, Repo, RepoPath, Sha256, size};
+use crate::installed::About;
 use proptest::prelude::*;
 use semver::Version;
 use std::collections::HashMap;
+use std::fs;
 use toml::Table;
 
 /// A family with one of everything, each of one file, `more` added to its model.
@@ -71,6 +73,40 @@ fn a_model_comes_with_what_it_names() {
         let model = family.models.values().next().unwrap();
         assert_eq!(size(family.parts(model)).0, bytes, "{more}");
     }
+}
+
+/// A file is known by the name and the size of a model's first file, wherever it lies, and what the catalog tells of
+/// it goes before what the file does, but for what only the file knows.
+#[test]
+fn a_model_is_known_by_its_first_file() {
+    let catalog: Catalog = one_of_each("").parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: u64| {
+        let path = dir.path().join(name);
+        fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+        path
+    };
+    assert!(catalog.find(&file("1000.gguf", 999)).is_none());
+    assert!(catalog.find(&file("other.gguf", 1000)).is_none());
+    assert!(catalog.find(&file("100.gguf", 100)).is_none(), "a drafter");
+    assert!(catalog.find(&dir.path().join("absent.gguf")).is_none());
+    let (family, model) = catalog.find(&file("1000.gguf", 1000)).unwrap();
+    let mut about = About {
+        version: Some("1000".into()),
+        bytes: Some(7),
+        ..About::default()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    let expected = About {
+        version: some("S"),
+        trained_by: some("M"),
+        made_by: some("me"),
+        license: some("MIT"),
+        context: None,
+        bytes: Some(7),
+    };
+    family.tell(model, &mut about);
+    assert_eq!(about, expected);
 }
 
 #[test]

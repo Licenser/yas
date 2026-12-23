@@ -82,7 +82,8 @@ pub enum Manage {
         model: Option<PathBuf>,
         #[command(flatten)]
         parts: Parts,
-        /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs.
+        /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs. Without it, what
+        /// `yas catalog` has the model under, if it does.
         #[arg(long)]
         family: Option<Family>,
         /// The family of installed models that the LoRA of --lora is for, which installs it by itself.
