@@ -166,6 +166,42 @@ files = [
   { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
+[qwen4-35b.lora.pi]
+name = "Pi"
+does = "works in the Pi coding agent with fewer tokens"
+made-by = "Hugging Face"
+license = "Apache 2.0"
+yas = { min = "0.3.0", tested = "0.3.0" }
+repo = "harness-hub/Qwen4-35B-A3B-pi-adapted-GGUF"
+commit = "116267717257bdf6e771d005fe033cba0e4fcf7b"
+files = [
+  { path = "Qwen4-35B-A3B-pi-adapted-lora-F16.gguf", bytes = 13768288, sha256 = "ee70b39fb0f0afc794f21ba3784d0d4baee07d9a124e140aa51ccc6c0cca299a" },
+]
+
+[qwen4-35b.lora.opencode]
+name = "OpenCode"
+does = "works in the OpenCode coding agent with fewer tokens"
+made-by = "Hugging Face"
+license = "Apache 2.0"
+yas = { min = "0.3.0", tested = "0.3.0" }
+repo = "harness-hub/Qwen4-35B-A3B-opencode-adapted-GGUF"
+commit = "6e800e5b94bb875a54fd02e0df755878f1d93841"
+files = [
+  { path = "Qwen4-35B-A3B-opencode-adapted-lora-F16.gguf", bytes = 13768288, sha256 = "6010d95f5b70d9715f9abea5edad642f5148fa489263f83919629a8c21574a7e" },
+]
+
+[qwen4-35b.lora.hermes]
+name = "Hermes"
+does = "works in the Hermes agent with fewer tokens"
+made-by = "Hugging Face"
+license = "Apache 2.0"
+yas = { min = "0.3.0", tested = "0.3.0" }
+repo = "harness-hub/Qwen4-35B-A3B-hermes-adapted-GGUF"
+commit = "6540f0fda48724d9261f169768b0245b7abc8cd8"
+files = [
+  { path = "Qwen4-35B-A3B-hermes-adapted-lora-F16.gguf", bytes = 13768800, sha256 = "6b5573f4203af8b802aa47d8735149f000d02530163cfdf7907c7cf5aa873752" },
+]
+
 [qwen4-35b.drafter.mtp-q8]
 name = "MTP Q8_0"
 made-by = "Unsloth"
