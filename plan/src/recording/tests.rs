@@ -12,6 +12,7 @@ fn model() -> Model {
         layers: Layers(2),
         experts: Experts(4),
         expert_bytes: vec![Bytes::mib(1); 2],
+        own_bytes: Vec::new(),
         picks: Picks(2),
         chances: vec![Chance(1.0); 8],
         types: Vec::new(),
@@ -98,6 +99,7 @@ fn drafting() -> Model {
     Model {
         layers: Layers(3),
         expert_bytes: vec![Bytes::mib(1); 3],
+        own_bytes: Vec::new(),
         chances: vec![Chance(1.0); 12],
         types: vec![LayerType::Once, LayerType::Once, LayerType::Looped],
         own: Vec::new(),

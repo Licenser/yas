@@ -14,6 +14,7 @@ use crate::units::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
+use std::iter;
 use thiserror::Error;
 
 /// A machine and a model to run on it.
@@ -251,11 +252,14 @@ pub struct LayerTime {
 }
 
 /// The experts of the layer of row `row`, each of at most `bytes`.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LayerExperts {
     pub row: usize,
     pub experts: u32,
     pub bytes: u64,
+    /// The bytes of each, where they are not all of one size.
+    #[serde(default)]
+    pub sizes: Vec<u64>,
     pub picks: u32,
     #[serde(default)]
     pub layer_type: LayerType,
@@ -480,7 +484,12 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         times: told.host.times_over,
         row: None,
     }];
-    let bytes = told.experts.iter().map(|layer| layer.bytes).sum::<u64>();
+    let layer_mean = |layer: &LayerExperts| {
+        let each = layer.sizes.iter().sum::<u64>();
+        each.checked_div(layer.sizes.len() as u64)
+            .unwrap_or(layer.bytes)
+    };
+    let bytes = told.experts.iter().map(layer_mean).sum::<u64>();
     let mean = bytes.checked_div(told.experts.len() as u64);
     let mean = mean.ok_or_else(|| LiveError::Unmeasured(NO_EXPERTS.to_owned()))?;
     for (place, card) in told.cards.iter().enumerate() {
@@ -657,11 +666,18 @@ fn model(layers: &[LayerExperts], chances: Vec<Chance>) -> Result<Model, LiveErr
     let even = own
         .iter()
         .all(|own| (own.experts, own.picks) == (experts, picks));
+    let mixed = layers.iter().any(|layer| !layer.sizes.is_empty());
+    let own_bytes = layers.iter().filter(|_| mixed).flat_map(|layer| {
+        // An expert that the layer lacks counts as its largest.
+        let sizes = layer.sizes.iter().copied().chain(iter::repeat(layer.bytes));
+        sizes.take(experts.0 as usize).map(Bytes)
+    });
     Ok(Model {
         name: "yas".to_owned(),
         layers: Layers(layers.len() as u32),
         experts,
         expert_bytes: layers.iter().map(|layer| Bytes(layer.bytes)).collect(),
+        own_bytes: own_bytes.collect(),
         picks,
         chances,
         types: layers.iter().map(|layer| layer.layer_type).collect(),

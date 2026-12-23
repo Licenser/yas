@@ -52,6 +52,7 @@ pub fn model(skew: Skew, seed: u64) -> Model {
         layers,
         experts,
         expert_bytes: vec![EXPERT; LAYERS],
+        own_bytes: Vec::new(),
         picks: Picks(6),
         chances,
         types: Vec::new(),

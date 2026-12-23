@@ -43,8 +43,7 @@ fn told() -> Told {
     let speed =
         |by: &str, gb: f64| json!({by: 1, "bytes_per_second": gb * 1e9, "age_seconds": 1.0});
     let part = json!([{"tokens": 1, "milliseconds": 0.5, "age_seconds": 1.0}]);
-    let layer =
-        |row: usize, bytes: u64| json!({"row": row, "experts": 4, "bytes": bytes, "picks": 2});
+    let layer = |row: usize, bytes: u64, sizes: &[u64]| json!({"row": row, "experts": 4, "bytes": bytes, "sizes": sizes, "picks": 2});
     let time =
         |row: usize| json!({"row": row, "tokens": 1, "milliseconds": 0.25, "age_seconds": 1.0});
     serde_json::from_value(json!({
@@ -59,22 +58,19 @@ fn told() -> Told {
         },
         "begins": part, "heads": part,
         "layers": [time(1), time(3)],
-        "experts": [layer(1, 1000), layer(3, 2000)],
+        "experts": [layer(1, 1000, &[]), layer(3, 2000, &[1000, 2000, 2000, 2000])],
     }))
     .unwrap()
 }
 
-/// Layers of rows 1 and 3, of four small experts and four large ones, on the card, in memory, in both and in
+/// Layers of rows 1 and 3, of four small experts and of a small one and three large ones, on the card, in memory, in both and in
 /// neither, with places free in memory and on the card.
 fn facts() -> Facts {
-    let shape = |row, memory, card| Shape {
-        row,
-        experts: 4,
-        fits: Fits {
-            memory: Bytes(memory),
-            card: Bytes(card),
-        },
+    let fits = |memory, card| Fits {
+        memory: Bytes(memory),
+        card: Bytes(card),
     };
+    let (small, large) = (fits(1000, 1024), fits(2000, 2048));
     let lies = |row, id, card, room| Lies {
         row,
         id: ExpertId(id),
@@ -82,7 +78,16 @@ fn facts() -> Facts {
         room: Bytes(room),
     };
     Facts {
-        layers: vec![shape(1, 1000, 1024), shape(3, 2000, 2048)],
+        layers: vec![
+            Shape {
+                row: 1,
+                experts: vec![small; 4],
+            },
+            Shape {
+                row: 3,
+                experts: vec![small, large, large, large],
+            },
+        ],
         lies: vec![
             lies(1, 0, Some(0), 1024),
             lies(1, 1, Some(0), 1024),

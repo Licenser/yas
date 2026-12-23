@@ -163,6 +163,17 @@ impl Layer<'_> {
     fn needs(&self, id: ExpertId) -> Bytes {
         Bytes(self.routed.sizes(id).each().map(|size| size.0).sum())
     }
+
+    /// The bytes of its largest expert, and those of each where they are not all of one size.
+    fn sizes(&self) -> (Bytes, Vec<Bytes>) {
+        let ids = (0..self.routed.count()).map(ExpertId);
+        let mut each: Vec<Bytes> = ids.map(|id| self.needs(id)).collect();
+        let most = each.iter().copied().max().unwrap_or_default();
+        if each.iter().all(|&size| size == most) {
+            each.clear();
+        }
+        (most, each)
+    }
 }
 
 /// Memory of a GPU that long passes copy experts into ahead of their layers, two layers in turn, and
@@ -999,11 +1010,12 @@ impl<'a> Places<'a> {
         let layers = || state.layers.iter().enumerate();
         let experts = layers().filter_map(|(row, layer)| {
             let layer = layer.as_ref()?;
-            let sizes = (0..layer.routed.count()).map(|id| layer.needs(ExpertId(id)));
+            let (bytes, sizes) = layer.sizes();
             Some(LayerExperts {
                 row,
                 experts: ExpertCount(layer.routed.count()),
-                bytes: sizes.max()?,
+                bytes,
+                sizes,
                 picks: ExpertCount(layer.used),
                 layer_type: layer.runs.steps,
             })

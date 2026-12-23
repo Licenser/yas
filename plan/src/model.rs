@@ -14,8 +14,11 @@ pub struct Model {
     pub layers: Layers,
     /// The experts of the layer with the most.
     pub experts: Experts,
-    /// The bytes of an expert of each layer.
+    /// The bytes of the largest expert of each layer.
     pub expert_bytes: Vec<Bytes>,
+    /// The bytes of each expert, by `ExpertId::flat`; where none is listed, those of its layer's largest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_bytes: Vec<Bytes>,
     /// The experts each token picks in the layer where it picks the most.
     pub picks: Picks,
     /// How likely each expert is picked against the others of its layer, layer by layer: made up.
@@ -56,8 +59,10 @@ pub enum ModelError {
     Chance(Layer),
     #[error("{got} sizes of experts for {want} layers")]
     Sizes { got: usize, want: usize },
-    #[error("an expert has no bytes")]
-    Empty,
+    #[error("{got} experts' own sizes for {want} experts")]
+    OwnSizes { got: usize, want: usize },
+    #[error("an expert has no bytes, or more than the largest of its layer")]
+    Bytes,
     #[error("{got} layer types for {want} layers")]
     Types { got: usize, want: usize },
     #[error("{got} layers' own experts for {want} layers")]
@@ -85,6 +90,24 @@ impl Shape {
     }
 }
 
+/// What each expert of a model of `shape` takes.
+#[derive(Clone, Debug)]
+pub(crate) struct Sizes {
+    shape: Shape,
+    each: Vec<Bytes>,
+}
+
+impl Sizes {
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// The bytes of `expert`.
+    pub fn of(&self, expert: ExpertId) -> Bytes {
+        self.each[expert.flat(self.shape.experts)]
+    }
+}
+
 impl Model {
     /// How many experts the model has room for, all layers together.
     pub fn count(&self) -> usize {
@@ -93,7 +116,18 @@ impl Model {
 
     /// The bytes of `expert`.
     pub fn bytes(&self, expert: ExpertId) -> Bytes {
-        self.expert_bytes[expert.layer.0 as usize]
+        let own = self.own_bytes.get(expert.flat(self.experts)).copied();
+        own.unwrap_or(self.expert_bytes[expert.layer.0 as usize])
+    }
+
+    /// The bytes of every expert.
+    pub(crate) fn sizes(&self) -> Sizes {
+        let every = (self.layers.each())
+            .flat_map(|layer| (0..self.experts.0).map(move |id| ExpertId::new(layer.0, id)));
+        Sizes {
+            shape: self.shape(),
+            each: every.map(|expert| self.bytes(expert)).collect(),
+        }
     }
 
     /// The chances of the experts of `layer`.
@@ -164,8 +198,14 @@ impl Model {
         if got != want {
             return Err(ModelError::Sizes { got, want });
         }
-        if self.expert_bytes.contains(&Bytes(0)) {
-            return Err(ModelError::Empty);
+        let (got, all) = (self.own_bytes.len(), self.count());
+        if got != 0 && got != all {
+            return Err(ModelError::OwnSizes { got, want: all });
+        }
+        let most = |expert: ExpertId| self.expert_bytes[expert.layer.0 as usize];
+        let sized = |expert| (Bytes(1)..=most(expert)).contains(&self.bytes(expert));
+        if self.expert_bytes.contains(&Bytes(0)) || !self.every().all(sized) {
+            return Err(ModelError::Bytes);
         }
         let got = self.types.len();
         if got != 0 && got != want {

@@ -8,6 +8,7 @@ fn typed(types: Vec<LayerType>) -> Model {
         layers: Layers(2),
         experts: Experts(2),
         expert_bytes: vec![Bytes::mib(1); 2],
+        own_bytes: Vec::new(),
         picks: Picks(1),
         chances: vec![Chance(1.0); 4],
         types,
@@ -26,6 +27,26 @@ fn a_model_has_a_type_for_each_layer_or_for_none() {
     assert_eq!(each.layer_type(Layer(1)), LayerType::Looped);
     let short = typed(vec![LayerType::Looped]);
     assert_eq!(short.check(), Err(ModelError::Types { got: 1, want: 2 }));
+}
+
+/// An expert takes what is listed for it, else what its layer's largest does, and no more than that.
+#[test]
+fn an_expert_has_its_own_size_or_that_of_its_layer() {
+    let mut model = typed(Vec::new());
+    let each =
+        |model: &Model| -> Vec<Bytes> { model.every().map(|one| model.bytes(one)).collect() };
+    assert_eq!(each(&model), [Bytes::mib(1); 4]);
+    let own = [3, 5, 7, 9].map(|kib| Bytes(kib << 10));
+    model.own_bytes = own.to_vec();
+    assert_eq!(model.check(), Ok(()));
+    assert_eq!(each(&model), own);
+    for wrong in [Bytes(0), Bytes::mib(2)] {
+        model.own_bytes[2] = wrong;
+        assert_eq!(model.check(), Err(ModelError::Bytes));
+    }
+    model.own_bytes.pop();
+    let short = ModelError::OwnSizes { got: 3, want: 4 };
+    assert_eq!(model.check(), Err(short));
 }
 
 /// A layer's own experts are at most as many as any may have, and only they have a chance.

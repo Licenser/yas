@@ -159,11 +159,6 @@ impl Holdings {
         (shape, sizes) == (self.shape, self.sizes.clone()) && model.every().all(all)
     }
 
-    /// The shape of the model whose experts these tell of.
-    pub(super) fn shape(&self) -> Shape {
-        self.shape
-    }
-
     /// Whether the steps of `entry` leave its expert where they found it.
     pub(super) fn comes_back(&self, entry: &Entry) -> bool {
         self.moved(entry) == self.of(entry.expert)

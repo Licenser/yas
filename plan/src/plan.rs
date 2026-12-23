@@ -15,7 +15,7 @@
 mod tests;
 
 use crate::machine::Machine;
-use crate::model::{Model, Shape};
+use crate::model::{Model, Sizes};
 use crate::units::{Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -287,20 +287,15 @@ impl Plan {
     ///
     /// This does not check that space is freed before it is wanted; see the crate's notes on why.
     pub fn check(&self, machine: &Machine, model: &Model) -> Result<(), PlanError> {
-        self.check_for(machine, model.shape(), &model.expert_bytes)
+        self.check_for(machine, &model.sizes())
     }
 
-    /// As [`Plan::check`], for a model of `shape` whose layers' experts are of `sizes`.
-    pub(crate) fn check_for(
-        &self,
-        machine: &Machine,
-        shape: Shape,
-        sizes: &[Bytes],
-    ) -> Result<(), PlanError> {
+    /// As [`Plan::check`], for a model whose experts are of `sizes`.
+    pub(crate) fn check_for(&self, machine: &Machine, sizes: &Sizes) -> Result<(), PlanError> {
         let mut before = *self.items.last().ok_or(PlanError::NoItems)?;
         let mut items = HashSet::with_capacity(self.items.len());
         for (nth, &item) in self.items.iter().enumerate() {
-            if item.reads(shape.layers) != before.gives() {
+            if item.reads(sizes.shape().layers) != before.gives() {
                 return Err(PlanError::Unread(nth));
             }
             if !items.insert(item) {
@@ -308,7 +303,7 @@ impl Plan {
             }
             before = item;
         }
-        check_entries(&self.entries, &items, machine, shape, sizes)
+        check_entries(&self.entries, &items, machine, sizes)
     }
 }
 
@@ -316,19 +311,18 @@ impl Transition {
     /// Fails unless the entries hang together as those of a plan do, and each is done with its expert
     /// before `plan` first moves that.
     pub fn check(&self, plan: &Plan, machine: &Machine, model: &Model) -> Result<(), PlanError> {
-        self.check_for(plan, machine, model.shape(), &model.expert_bytes)
+        self.check_for(plan, machine, &model.sizes())
     }
 
-    /// As [`Transition::check`], for a model of `shape` whose layers' experts are of `sizes`.
+    /// As [`Transition::check`], for a model whose experts are of `sizes`.
     pub(crate) fn check_for(
         &self,
         plan: &Plan,
         machine: &Machine,
-        shape: Shape,
-        sizes: &[Bytes],
+        sizes: &Sizes,
     ) -> Result<(), PlanError> {
         let items = plan.items.iter().copied().collect();
-        check_entries(&self.moves, &items, machine, shape, sizes)?;
+        check_entries(&self.moves, &items, machine, sizes)?;
         let first = |entry: &Entry| Some((entry.expert, entry.steps.first()?.gate));
         let first: HashMap<_, _> = plan.entries.iter().filter_map(first).collect();
         for (rank, entry) in ranked(&self.moves) {
@@ -342,21 +336,19 @@ impl Transition {
     }
 }
 
-/// Fails unless each of `entries` names an expert of a model of `shape` once, whose layers' experts are
-/// of `sizes`, and its steps fit `machine`, name only `items` and follow one another.
+/// Fails unless each of `entries` names an expert of a model once, whose experts are of `sizes`, and its steps fit `machine`, name only `items` and follow one another.
 fn check_entries(
     entries: &[Entry],
     items: &HashSet<Item>,
     machine: &Machine,
-    shape: Shape,
-    sizes: &[Bytes],
+    sizes: &Sizes,
 ) -> Result<(), PlanError> {
     let mut seen = HashSet::with_capacity(entries.len());
     for (rank, entry) in ranked(entries) {
         if entry.steps.is_empty() {
             return Err(PlanError::NoSteps(rank));
         }
-        if !shape.has(entry.expert) {
+        if !sizes.shape().has(entry.expert) {
             return Err(PlanError::Expert(rank));
         }
         if !seen.insert(entry.expert) {
@@ -364,7 +356,7 @@ fn check_entries(
         }
         let mut gate = Moment::FIRST;
         for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
-            let bytes = sizes[entry.expert.layer.0 as usize];
+            let bytes = sizes.of(entry.expert);
             check_action(machine, items, entry.expert, bytes, action)
                 .map_err(|error| error(rank, step))?;
             if action.gate < gate {

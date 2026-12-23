@@ -88,6 +88,7 @@ fn model<const N: usize>(sizes: [u64; 2], chances: [f64; N]) -> Model {
         layers: Layers(2),
         experts: Experts(N as u32 / 2),
         expert_bytes: sizes.map(mb).to_vec(),
+        own_bytes: Vec::new(),
         picks: Picks(1),
         chances: chances.map(Chance).to_vec(),
         types: Vec::new(),
@@ -469,16 +470,22 @@ fn a_read_finds_each_layer_its_places_after_a_transition() {
     let mut changed = 0;
     for round in 0..400 {
         let layers = rng.random_range(2..=4u32);
-        let model = Model {
+        let mut model = Model {
             name: "test".to_owned(),
             layers: Layers(layers),
             experts: Experts(4),
             expert_bytes: (0..layers).map(|_| mb(rng.random_range(1..=3))).collect(),
+            own_bytes: Vec::new(),
             picks: Picks(1),
             chances: (0..4 * layers).map(|_| Chance(rng.random())).collect(),
             types: Vec::new(),
             own: Vec::new(),
         };
+        // In every other round the experts of a layer are of several sizes.
+        if round % 2 == 1 {
+            let own = |expert| Bytes(model.bytes(expert).0 / rng.random_range(1..=2));
+            model.own_bytes = model.every().map(own).collect();
+        }
         let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..6u32)));
         let (host, card) = (counts(), counts());
         let mut machine = machine(&host, &[&card], rng.random_range(0.2..5.0));

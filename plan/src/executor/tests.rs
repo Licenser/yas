@@ -101,6 +101,7 @@ fn model() -> Model {
         layers: Layers(4),
         experts: Experts(8),
         expert_bytes: vec![Bytes::mib(1); 4],
+        own_bytes: Vec::new(),
         picks: Picks(2),
         chances: vec![Chance(1.0); 32],
         types: Vec::new(),

@@ -8,7 +8,6 @@ use super::{Places, State, Streaming};
 use crate::experts::card::{Backed, Place};
 use crate::experts::costs::told::{self, counted, sized};
 use crate::experts::heat::Heats;
-use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
 use crate::matrix::Space;
@@ -37,8 +36,6 @@ pub enum BasisError {
     Told(#[from] LiveError),
     #[error("experts are still on their way")]
     Moving,
-    #[error("the experts of the layer of row {row} are not all of one size")]
-    Mixed { row: usize },
 }
 
 impl Places<'_> {
@@ -109,12 +106,11 @@ struct Facts {
     vacant: Vec<Vec<Bytes>>,
 }
 
-/// A layer planned: its row, how many experts it has, and what one takes of a place.
-#[derive(Clone, Copy, Debug)]
+/// A layer planned: its row, and what each of its experts takes of a place.
+#[derive(Clone, Debug)]
 struct Shape {
     row: usize,
-    experts: usize,
-    fits: Fits,
+    experts: Vec<Fits>,
 }
 
 /// An expert in a place for good of `room` bytes, on card `card` or in memory where none.
@@ -134,7 +130,12 @@ impl Basis {
         sampled: Option<Took>,
         heats: &Heats,
     ) -> Result<Self, BasisError> {
-        let sizes = Sizes::of(facts.layers.iter().map(|shape| shape.fits));
+        let sizes = Sizes::of(
+            facts
+                .layers
+                .iter()
+                .flat_map(|shape| shape.experts.iter().copied()),
+        );
         let rows: Vec<usize> = facts.layers.iter().map(|shape| shape.row).collect();
         let (mut memory, mut cards) = (Count::default(), Vec::new());
         cards.resize_with(facts.vacant.len(), Count::default);
@@ -172,11 +173,11 @@ impl Basis {
             card.places = count.alike();
         }
         // A layer with fewer experts has room for as many as the others.
-        let most = facts.layers.iter().map(|shape| shape.experts).max();
+        let most = facts.layers.iter().map(|shape| shape.experts.len()).max();
         let chances = facts.layers.iter().flat_map(|shape| {
             let ids = (0..most.unwrap_or(0)).map(ExpertId);
             ids.map(|id| {
-                let own = (id.0 < shape.experts).then(|| heats.rate((shape.row, id)));
+                let own = (id.0 < shape.experts.len()).then(|| heats.rate((shape.row, id)));
                 Chance(own.unwrap_or(0.0))
             })
         });
@@ -224,19 +225,14 @@ impl State<'_> {
             return Err(BasisError::Moving);
         }
         let rows = self.joined(rows);
-        let shape = |row: usize| {
-            let experts = self.layer(row).routed.count();
-            Ok(Shape {
-                row,
-                experts,
-                fits: self.fits(row)?,
-            })
+        let shape = |&row: &usize| Shape {
+            row,
+            experts: self.fits(row),
         };
-        let layers = rows.iter().map(|&row| shape(row));
-        let layers = layers.collect::<Result<Vec<_>, BasisError>>()?;
+        let layers: Vec<Shape> = rows.iter().map(shape).collect();
         let mut lies = Vec::new();
         for shape in &layers {
-            for expert in (0..shape.experts).map(|id| (shape.row, ExpertId(id))) {
+            for expert in (0..shape.experts.len()).map(|id| (shape.row, ExpertId(id))) {
                 let cards = (0..self.cards.len()).map(Some);
                 for card in cards.chain([None]) {
                     let room = card.map_or_else(|| self.home(expert), |c| self.slot(c, expert));
@@ -273,19 +269,14 @@ impl State<'_> {
             || self.disk.as_ref().is_some_and(Disk::reads_ahead)
     }
 
-    /// What an expert of the layer of row `row` takes of a place.
-    fn fits(&self, row: usize) -> Result<Fits, BasisError> {
-        let routed = &self.layer(row).routed;
-        let mut sizes = (0..routed.count()).map(|id| routed.sizes(ExpertId(id)));
-        let first = sizes.next();
-        if !sizes.all(|sizes| Some(sizes) == first) {
-            return Err(BasisError::Mixed { row });
-        }
-        let each = || first.into_iter().flat_map(Matrices::each);
-        Ok(Fits {
-            memory: Bytes(each().map(|size| size.0).sum()),
-            card: Slot::span(each()),
-        })
+    /// What each expert of the layer of row `row` takes of a place.
+    fn fits(&self, row: usize) -> Vec<Fits> {
+        let layer = self.layer(row);
+        let fits = |id| Fits {
+            memory: layer.needs(id),
+            card: Slot::span(layer.routed.sizes(id).each()),
+        };
+        (0..layer.routed.count()).map(ExpertId).map(fits).collect()
     }
 
     /// The bytes of the slot of card `c` that runs `expert`, if one does, lent to it or its own.
@@ -320,10 +311,12 @@ impl State<'_> {
     pub(super) fn told(&self, rows: &[usize], memory: Vec<Alike>, cards: Vec<Vec<Alike>>) -> Told {
         let experts = rows.iter().map(|&row| {
             let layer = self.layer(row);
+            let (most, sizes) = layer.sizes();
             LayerExperts {
                 row,
                 experts: counted(layer.routed.count()),
-                bytes: sized(layer.needs(ExpertId(0))).0,
+                bytes: sized(most).0,
+                sizes: sizes.into_iter().map(|size| sized(size).0).collect(),
                 picks: counted(layer.used),
                 layer_type: layer.runs.steps,
             }

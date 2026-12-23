@@ -88,6 +88,7 @@ fn model(experts: u32, picks: u32) -> Model {
         layers: Layers(2),
         experts: Experts(experts),
         expert_bytes: vec![MB; 2],
+        own_bytes: Vec::new(),
         picks: Picks(picks),
         chances: vec![Chance(1.0); 2 * experts as usize],
         types: Vec::new(),
@@ -214,6 +215,7 @@ fn copies_go_at_the_rate_measured_for_as_many() {
     machine.lanes[READ.0 as usize].rates = Rates([(1, 1.0), (2, 4.0)].map(rate).to_vec());
     let model = Model {
         expert_bytes: vec![MB, Bytes(3 * MB.0)],
+        own_bytes: Vec::new(),
         ..model(4, 0)
     };
     let place = model.expert_bytes[1];
@@ -653,6 +655,7 @@ fn board(due: &[u32]) -> Trace {
     let model = Model {
         layers: Layers(4),
         expert_bytes: vec![expert_bytes; 4],
+        own_bytes: Vec::new(),
         chances: vec![Chance(1.0); 4 * due.len()],
         ..model(due.len() as u32, 0)
     };

@@ -34,7 +34,7 @@ pub enum Lies {
 pub struct Layout {
     /// The bytes of the places of each size, and how many there are.
     pub places: Vec<(u64, u32)>,
-    /// The bytes of an expert of each layer.
+    /// The bytes of the largest expert of each layer.
     pub bytes: Vec<u64>,
     /// For each layer, those whose experts stay in memory while a read brings its own.
     pub near: Vec<Vec<usize>>,

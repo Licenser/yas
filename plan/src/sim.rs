@@ -201,13 +201,14 @@ pub fn drafting_experts(
     recording: &Recording,
 ) -> Drafter {
     let took = |run: &recording::Run| {
-        let bytes = model.expert_bytes[run.layer.0 as usize];
         let picks = run.picks.iter().filter_map(|&(index, tokens)| {
             let layer = run.layer;
-            let lies = |pool| held.holds(pool, ExpertId { layer, index });
-            Some((machine.fastest(bytes, lies)?, tokens))
+            let expert = ExpertId { layer, index };
+            let bytes = model.bytes(expert);
+            let run = machine.fastest(bytes, |pool| held.holds(pool, expert))?;
+            Some((bytes, run, tokens))
         });
-        drafted(machine, bytes, picks).0
+        drafted(machine, picks).0
     };
     let steps = (0..recording.tokens().0).filter_map(|token| recording.step(Cycle(token)));
     let (mut first, mut further) = ((0.0, 0), (0.0, 0));
@@ -224,16 +225,12 @@ pub fn drafting_experts(
     }
 }
 
-/// What a drafter's `picks` of experts of `bytes` take, each run as it says for so many tokens: the reads one
+/// What a drafter's `picks` of experts take, each of so many bytes run as it says for so many tokens: the reads one
 /// after another, then the slowest device.
-fn drafted(
-    machine: &Machine,
-    bytes: Bytes,
-    picks: impl IntoIterator<Item = (Run, Tokens)>,
-) -> Seconds {
+fn drafted(machine: &Machine, picks: impl IntoIterator<Item = (Bytes, Run, Tokens)>) -> Seconds {
     let mut over = vec![Bytes(0); machine.devices.len()];
     let mut read = Seconds(0.0);
-    for (run, tokens) in picks {
+    for (bytes, run, tokens) in picks {
         if let Some(lane) = run.read {
             read += bytes.at(machine.lane(lane).rates.at(1));
         }
@@ -618,13 +615,13 @@ impl<'a, 'p> Sim<'a, 'p> {
 
     /// What the experts take that a drafter's `run` picked, where they lie now.
     fn drafts(&mut self, run: &recording::Run) -> Result<Seconds, SimError> {
-        let bytes = self.model.expert_bytes[run.layer.0 as usize];
         let mut picks = Vec::with_capacity(run.picks.len());
         for &(index, tokens) in &run.picks {
             let expert = ExpertId {
                 layer: run.layer,
                 index,
             };
+            let bytes = self.model.bytes(expert);
             self.heats.picked(expert);
             let (found, _) = self.executor.run(expert)?;
             if let Some(lane) = found.read {
@@ -632,9 +629,9 @@ impl<'a, 'p> Sim<'a, 'p> {
                 self.picks_read.count += 1;
                 self.picks_read.seconds += took;
             }
-            picks.push((found, tokens));
+            picks.push((bytes, found, tokens));
         }
-        Ok(drafted(self.machine, bytes, picks))
+        Ok(drafted(self.machine, picks))
     }
 
     /// Tells the executor of `input` and carries out what it asks for.

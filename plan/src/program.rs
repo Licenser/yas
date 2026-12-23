@@ -230,9 +230,8 @@ fn picks(
     holds: impl Fn(PoolId, ExpertId) -> bool,
 ) -> Vec<f64> {
     let mut picks = vec![0.0; machine.devices.len()];
-    let bytes = model.expert_bytes[layer.0 as usize];
     for expert in (0..model.experts.0).map(|index| ExpertId::new(layer.0, index)) {
-        if let Some(run) = machine.fastest(bytes, |pool| holds(pool, expert)) {
+        if let Some(run) = machine.fastest(model.bytes(expert), |pool| holds(pool, expert)) {
             let unpicked = 1.0 - heats.rate(expert).clamp(0.0, 1.0);
             let any = 1.0 - unpicked.powf(f64::from(tokens.0));
             picks[usize::from(run.device.0)] += any;

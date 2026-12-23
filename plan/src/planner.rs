@@ -311,7 +311,7 @@ impl<'a> Hottest<'a> {
         here: &[Alike],
         later: &[Alike],
     ) -> HashSet<ExpertId> {
-        let mut sizes: Vec<Bytes> = self.model.expert_bytes.clone();
+        let mut sizes: Vec<Bytes> = order.clone().map(|one| self.model.bytes(one)).collect();
         sizes.sort_unstable_by_key(|&bytes| Reverse(bytes));
         sizes.dedup();
         let room = |places: &[Alike], bytes: Bytes| -> u32 {
@@ -383,8 +383,8 @@ impl<'a> Hottest<'a> {
 
     /// The most copies that `lane` does in a cycle, one at least.
     fn most(&self, lane: LaneId) -> usize {
-        let smallest = self.model.expert_bytes.iter().min();
-        let each = self.takes(lane, *smallest.expect("a layer"));
+        let smallest = self.model.every().map(|one| self.model.bytes(one)).min();
+        let each = self.takes(lane, smallest.expect("an expert"));
         ((self.cycle.0 / each.0) as usize).max(1)
     }
 

@@ -134,9 +134,9 @@ impl Over {
             .iter_mut()
             .for_each(|devices| devices.fill(0.0));
         self.reads.fill(0.0);
-        let bytes = model.expert_bytes[layer.0 as usize];
         for index in 0..model.experts.0 {
             let expert = ExpertId::new(layer.0, index);
+            let bytes = model.bytes(expert);
             let Some(run) = machine.fastest(bytes, |pool| holds(pool, expert)) else {
                 continue;
             };

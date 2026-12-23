@@ -753,12 +753,15 @@ impl Default for HostLanes {
 }
 
 /// The experts of the layer of row `row`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LayerExperts {
     pub(super) row: usize,
     pub(super) experts: ExpertCount,
     /// The bytes of the largest.
     pub(super) bytes: Bytes,
+    /// Those of each, where they are not all of one size.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sizes: Vec<Bytes>,
     /// How many of them each token picks.
     pub(super) picks: ExpertCount,
     /// How steps run it.

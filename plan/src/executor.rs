@@ -52,7 +52,7 @@ mod tests;
 pub use layout::Holdings;
 
 use crate::machine::{Alike, Machine, MachineError, Run};
-use crate::model::{LayerType, Model, ModelError};
+use crate::model::{LayerType, Model, ModelError, Sizes};
 use crate::plan::{
     Action, Edge, Entry, Event, Item, Moment, Plan, PlanError, Target, Transition, ranked,
 };
@@ -70,8 +70,8 @@ use thiserror::Error;
 pub struct Executor {
     plan: Plan,
     machine: Machine,
-    /// The bytes of an expert of each layer.
-    bytes: Vec<Bytes>,
+    /// The bytes of each expert.
+    sizes: Sizes,
     /// How each layer runs.
     types: Vec<LayerType>,
     /// The run of a looped layer once more that was asked for, if any.
@@ -640,7 +640,7 @@ impl Executor {
             next: None,
             plan,
             machine,
-            bytes: model.expert_bytes.clone(),
+            sizes: model.sizes(),
             types: model
                 .layers
                 .each()
@@ -718,8 +718,8 @@ impl Executor {
             return Err(ExecutorError::Swapping);
         }
         let base = self.base();
-        plan.check_for(&self.machine, base.shape(), &self.bytes)?;
-        let checked = transition.check_for(&plan, &self.machine, base.shape(), &self.bytes);
+        plan.check_for(&self.machine, &self.sizes)?;
+        let checked = transition.check_for(&plan, &self.machine, &self.sizes);
         checked.map_err(ExecutorError::Transition)?;
         let astray = ranked(&self.plan.entries).find(|(_, entry)| !base.comes_back(entry));
         if let Some((rank, _)) = astray {
@@ -829,7 +829,7 @@ impl Executor {
             };
             wait(instance, entry.expert, cursor, None, out);
         }
-        let layers = Layers(self.bytes.len() as u32);
+        let layers = self.sizes.shape().layers;
         let layout = &mut self.state.layout;
         layout.track(&transition.moves, &plan.entries);
         let once = Progress::new(&transition.moves, layers, layout, cycle);
@@ -1057,7 +1057,7 @@ impl Executor {
                         step,
                     },
                     expert: entry.expert,
-                    bytes: self.bytes[entry.expert.layer.0 as usize],
+                    bytes: self.sizes.of(entry.expert),
                     target: action.target,
                     gate: Event {
                         cycle: cursor.cycle,
@@ -1108,9 +1108,7 @@ impl Executor {
             self.counts.two_places += 1;
         }
         let holds = |pool| self.state.layout.found(pool, expert);
-        let run = self
-            .machine
-            .fastest(self.bytes[expert.layer.0 as usize], holds);
+        let run = self.machine.fastest(self.sizes.of(expert), holds);
         let run = run.ok_or(ExecutorError::NowhereToRun(expert))?;
         Ok((run, places))
     }
@@ -1257,7 +1255,7 @@ impl Executor {
                 self.state.leaving.push((instance, expert, pool));
                 continue;
             }
-            let bytes = self.bytes[expert.layer.0 as usize];
+            let bytes = self.sizes.of(expert);
             let [listed, _] = self.state.leave(pool, expert);
             if listed {
                 self.rows.left(pool, expert.layer);
@@ -1283,7 +1281,7 @@ impl Executor {
             }
             let mut walk = Walk {
                 machine: &self.machine,
-                bytes: &self.bytes,
+                sizes: &self.sizes,
                 seen,
                 again: self.runs_again(),
                 state: &mut self.state,
@@ -1321,8 +1319,8 @@ impl Executor {
 /// One walk over the entries.
 struct Walk<'a> {
     machine: &'a Machine,
-    /// The bytes of an expert of each layer.
-    bytes: &'a [Bytes],
+    /// The bytes of each expert.
+    sizes: &'a Sizes,
     seen: Event,
     /// The looped layer that runs once more, if one does.
     again: Option<Layer>,
@@ -1420,7 +1418,7 @@ impl Walk<'_> {
                     self.state.busy[usize::from(queue.0)][slot.0 as usize] = true;
                     cursor.copying = Some((lane, slot));
                     let to = self.machine.lane(lane).to;
-                    let bytes = self.bytes[expert.layer.0 as usize];
+                    let bytes = self.sizes.of(expert);
                     let place = action.target.place_in(to).unwrap_or(bytes);
                     wait(instance, expert, cursor, None, self.out);
                     self.counts.copies += 1;
@@ -1456,7 +1454,7 @@ impl Walk<'_> {
                         instance,
                         expert,
                         pool,
-                        bytes: self.bytes[expert.layer.0 as usize],
+                        bytes: self.sizes.of(expert),
                     }));
                     next(instance, entry, cursor, &mut self.state.layout, self.out);
                 }
