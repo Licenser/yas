@@ -1,14 +1,14 @@
-// The stats: asks the server what it has counted and measured and where its experts are, and
-// draws it while it is shown.
+// The stats under GLADOS's drawing: asks the server what it has counted and measured and where its experts are, and
+// draws it while the view is shown.
 import { fill, lineChart, meter, tell } from "./charts.js";
 import { heatmap } from "./experts.js";
-import { KEY, Refused, Server } from "./server.js";
+import { KEY, Server } from "./server.js";
 
 // The pause between two looks at the stats, in milliseconds.
 const EVERY = 2000;
 
-const view = document.getElementById("stats");
-const notice = document.getElementById("stats-notice");
+const view = document.getElementById("glados");
+const root = document.getElementById("stats");
 const tiles = document.getElementById("tiles");
 const memory = document.getElementById("memory");
 const lanes = document.getElementById("lanes");
@@ -133,7 +133,7 @@ function draw(stats) {
   tell(keptTile.note, `${held} tokens`);
   tell(upTile.value, span(stats.uptime_seconds));
 
-  const mark = `${recent.length} ${recent.at(-1)?.ended_unix_ms} ${view.clientWidth}`;
+  const mark = `${recent.length} ${recent.at(-1)?.ended_unix_ms} ${root.clientWidth}`;
   if (mark !== charted) {
     charted = mark;
     const decodes = recent.map((answer) => ({
@@ -315,17 +315,12 @@ function planned(told) {
   fill(plan, planTitle, planNote, ...rows, everyStep.box, once.box);
 }
 
-// Draws the experts when they or the view's width are new.
+// Draws the experts when they or the width are new.
 function place() {
-  const mark = `${experts?.version} ${experts?.heat} ${view.clientWidth}`;
+  const mark = `${experts?.version} ${experts?.heat} ${root.clientWidth}`;
   if (mark === placed) return;
   placed = mark;
   drawExperts(experts);
-}
-
-function say(text) {
-  notice.textContent = text;
-  notice.hidden = !text;
 }
 
 // The timer of the next look, and whether a look is under way.
@@ -339,6 +334,7 @@ async function look() {
   looking = true;
   try {
     const stats = await server.stats();
+    root.hidden = false;
     draw(stats);
     // The experts are asked for when the engine has told of them anew, or by another heat.
     const told = `${stats.experts_version} ${heat}`;
@@ -347,10 +343,9 @@ async function look() {
       asked = told;
     }
     place();
-    say("");
-  } catch (error) {
-    const unkeyed = error instanceof Refused && error.status === 401;
-    say(unkeyed ? "This server asks for an API key: give it in the chat." : error.message);
+  } catch {
+    // The view's notice has the reason, as GLADOS's scene is refused for the same.
+    root.hidden = true;
   }
   looking = false;
   next = setTimeout(look, EVERY);
@@ -370,12 +365,12 @@ function choose(chosen) {
 
 addEventListener("hashchange", wake);
 document.addEventListener("visibilitychange", wake);
-// The view's width is known once it is shown: the charts are drawn for it then, and anew
+// The width is known once the stats are shown: the charts are drawn for it then, and anew
 // whenever it changes.
 new ResizeObserver(() => {
-  if (view.hidden) return;
+  if (!root.clientWidth) return;
   if (last) draw(last);
   else for (const blank of [drawDecode, drawPrompt]) blank([], null);
   place();
-}).observe(view);
+}).observe(root);
 wake();

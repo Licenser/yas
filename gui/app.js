@@ -1,9 +1,9 @@
-// The page's shell: shows the view its address names, the chat when it names none.
+// The page's shell: shows the view that its address names or names a part of, the chat when it names none.
 const views = [...document.querySelectorAll(".view")];
 const tabs = [...document.querySelectorAll(".tab")];
 
 function show() {
-  const named = views.find((view) => `#${view.id}` === location.hash);
+  const named = document.getElementById(location.hash.slice(1))?.closest(".view");
   const shown = named ?? views[0];
   for (const view of views) view.hidden = view !== shown;
   for (const tab of tabs) {

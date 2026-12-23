@@ -975,11 +975,6 @@ select {
   justify-self: center;
 }
 
-.stats .notice {
-  padding: 0;
-  color: var(--ink-2);
-}
-
 .models > * {
   max-width: 860px;
   margin: 0 auto;
@@ -1456,7 +1451,7 @@ select {
   --fill: var(--track);
 }
 
-/* GLADOS's machine: its parts and links at the scene's own size, which the view scrolls. */
+/* GLADOS's machine: its parts and links at the scene's own size, which scrolls where it is wider than the view. */
 .glados .notice {
   padding: 0;
   color: var(--ink-2);
@@ -1464,7 +1459,12 @@ select {
 
 .glados__drawing {
   width: max-content;
-  margin: 0 auto;
+  max-width: 100%;
+  margin: 0 auto 24px;
+}
+
+.glados__room {
+  overflow-x: auto;
 }
 
 .glados__summary {
@@ -1510,6 +1510,11 @@ select {
 /* Beside taller tiles the rows spread over the card's height. */
 #memory {
   align-content: space-between;
+}
+
+/* Without the plan beside them the lanes take its room. */
+#lanes:has(+ #plan[hidden]) {
+  grid-column: 1 / -1;
 }
 
 .meters .card__title,

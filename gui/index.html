@@ -25,7 +25,6 @@
     <a class="tab" href="#chat" target="_self">Chat</a>
     <a class="tab" href="#models" target="_self">Models</a>
     <a class="tab" href="#catalog" target="_self">Catalog</a>
-    <a class="tab" href="#stats" target="_self">Stats</a>
     <a class="tab" href="#glados" target="_self">GLADOS</a>
   </nav>
   <a class="bar__model" id="model" href="#models" target="_self"></a>
@@ -82,26 +81,27 @@
     <p class="models__place" id="catalog-note" hidden></p>
     <div id="catalog-families"></div>
   </section>
-  <section id="stats" class="view stats" aria-label="Stats" hidden>
-    <p class="notice" id="stats-notice" role="status" hidden></p>
-    <div class="cards">
-      <figure class="card chart" id="decode"></figure>
-      <figure class="card chart" id="prompt"></figure>
-      <section class="card meters" id="memory" aria-label="Memory"></section>
-      <div class="tiles" id="tiles"></div>
-      <section class="card meters" id="lanes" aria-label="Lanes" hidden></section>
-      <section class="card meters" id="plan" aria-label="Plan" hidden></section>
-    </div>
-    <figure class="card chart" id="experts"></figure>
-  </section>
   <section id="glados" class="view glados" aria-label="GLADOS" hidden>
     <p class="notice" id="glados-notice" role="status" hidden></p>
     <div class="glados__drawing" id="glados-drawing" hidden>
       <p class="glados__summary" id="glados-summary"></p>
       <div class="heat__legend" id="glados-legend"></div>
-      <svg class="glados__map" id="glados-map" role="img" aria-label="The machine's parts and links, each coloured by how busy it was"></svg>
+      <div class="glados__room">
+        <svg class="glados__map" id="glados-map" role="img" aria-label="The machine's parts and links, each coloured by how busy it was"></svg>
+      </div>
     </div>
     <div class="card glados__panel" id="glados-panel" hidden></div>
+    <section id="stats" class="stats" aria-label="Stats" hidden>
+      <div class="cards">
+        <figure class="card chart" id="decode"></figure>
+        <figure class="card chart" id="prompt"></figure>
+        <section class="card meters" id="memory" aria-label="Memory"></section>
+        <div class="tiles" id="tiles"></div>
+        <section class="card meters" id="lanes" aria-label="Lanes" hidden></section>
+        <section class="card meters" id="plan" aria-label="Plan" hidden></section>
+      </div>
+      <figure class="card chart" id="experts"></figure>
+    </section>
   </section>
 </main>
 <noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
