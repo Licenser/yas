@@ -969,8 +969,8 @@ proof fn same_waits(all: Places, a: Left, b: Left, w: int, one: Waiting, p: Pays
 {
 }
 
-/// **At rest no move to the card pays.** Where the experts of each size are in order and it pays the more to take a place the colder its expert is, as it
-/// does where the copies cost the same, a waiting expert that [`goes`] says no to gains from no free place and from no swap with any expert in
+/// **At rest no move to the card pays.** Where the experts of each size are in order and it pays the more to take the place of one in `twice` the colder
+/// that is, as it does where the copies cost the same, a waiting expert that [`goes`] says no to gains from no free place and from no swap with any expert in
 /// `twice` .
 pub proof fn rests(all: Places, start: Left, w: int, one: Waiting, p: Pays)
     requires
@@ -981,8 +981,15 @@ pub proof fn rests(all: Places, start: Left, w: int, one: Waiting, p: Pays)
                 #[trigger] all.twice[s][j],
                 #[trigger] all.twice[s][i],
             ),
-        forall|a: Held, b: Held| #[trigger]
-            before(a, b) && p(w as usize, Some(b.expert)) ==> p(w as usize, Some(a.expert)),
+        forall|s: int, i: int, t: int, j: int|
+            0 <= s < all.bytes.len() && 0 <= i < all.twice[s].len() && 0 <= t < all.bytes.len() && 0
+                <= j < all.twice[t].len() && before(
+                #[trigger] all.twice[s][i],
+                #[trigger] all.twice[t][j],
+            ) && p(w as usize, Some(all.twice[t][j].expert)) ==> p(
+                w as usize,
+                Some(all.twice[s][i].expert),
+            ),
         forall|e: u32| #[trigger] p(w as usize, Some(e)) ==> p(w as usize, None),
     ensures
         forall|s: int|
@@ -1017,6 +1024,23 @@ pub proof fn rests(all: Places, start: Left, w: int, one: Waiting, p: Pays)
             assert(swaps(bytes, held, left, w, one, p, c));
         }
     }
+}
+
+/// What [`rests`] asks for can be met by a card whose experts are not all worth the same: two of one size, where the waiting one pays only
+/// for an expert that is not on the card.
+proof fn rests_applies(all: Places, start: Left, one: Waiting)
+    requires
+        within(all, start) && untouched(all, start),
+        all.bytes@ == seq![8u64],
+        all.free@ == seq![0u32],
+        all.twice[0]@ == seq![Held { heat: Some(5), expert: 1 }, Held { heat: Some(3), expert: 2 }],
+        one == (Waiting { bytes: 8, heat: 6 }),
+{
+    let p: Pays = |w: usize, over: Option<u32>| over is None || over == Some(7u32);
+    assert(all.twice[0][0] == Held { heat: Some(5), expert: 1 });
+    assert(all.twice[0][1] == Held { heat: Some(3), expert: 2 });
+    rests(all, start, 0, one, p);
+    assert(!p(0, Some(all.twice[0][0].expert)));
 }
 
 /// Some size has the coldest expert, where one of the first `n` holds `own` bytes.
