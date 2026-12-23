@@ -15,6 +15,7 @@ fn places(free: [u32; 2], twice: [&[u64]; 2], alone: [&[u64]; 2]) -> Places {
         free: free.to_vec(),
         twice: held(twice),
         alone: held(alone),
+        alone_bytes: vec![1, 2],
     }
 }
 
@@ -89,4 +90,12 @@ fn those_that_wait_hide_none_that_goes_at_once() {
         (0, Place::Swap { size: 0, at: 0 }),
     ];
     assert_eq!(given(&moves), expected);
+}
+
+#[test]
+fn one_that_has_to_come_back_goes_where_it_pays_and_not_only_the_coldest() {
+    let places = places([0, 0], [&[], &[]], [&[4], &[3]]);
+    let waiting = waiting(&[(1, 9)]);
+    let moves = moves(&places, &waiting, 8, |_, over| over != Some(3), |_, _| true);
+    assert_eq!(given(&moves), [(0, Place::Wait { size: 0, at: 0 })]);
 }

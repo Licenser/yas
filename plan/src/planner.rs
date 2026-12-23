@@ -761,22 +761,30 @@ impl<'a, 'p> Draft<'a, 'p> {
             bytes: sizes.iter().map(|alike| alike.bytes.0).collect(),
             free: sizes.iter().map(|alike| alike.count.0).collect(),
             twice: vec![Vec::new(); sizes.len()],
-            alone: vec![Vec::new(); sizes.len()],
+            alone: Vec::new(),
+            alone_bytes: Vec::new(),
         };
+        // Those that have to come back first, by the size of their place and their own.
+        let mut alone: BTreeMap<(Bytes, Bytes), Vec<Held>> = BTreeMap::new();
         for expert in self.of.model.every() {
             if let Some(place) = self.after.place(self.of.cards[c].pool, expert) {
-                let size = sizes.iter().position(|alike| alike.bytes == place);
-                let size = size.expect("a size of the card's places");
                 let moved = self.card(expert).is_some_and(|card| card < c);
                 let heat = (!moved).then(|| self.heats.of(expert).rank());
                 let held = if moved || self.in_memory(expert) {
-                    &mut places.twice[size]
+                    let size = sizes.iter().position(|alike| alike.bytes == place);
+                    &mut places.twice[size.expect("a size of the card's places")]
                 } else {
-                    &mut places.alone[size]
+                    alone
+                        .entry((place, self.of.model.bytes(expert)))
+                        .or_default()
                 };
                 let expert = expert.flat(self.of.model.experts) as u32;
                 held.push(Held { heat, expert });
             }
+        }
+        for ((place, _), held) in alone {
+            places.alone_bytes.push(place.0);
+            places.alone.push(held);
         }
         for held in places.twice.iter_mut().chain(&mut places.alone) {
             *held = first(std::mem::take(held), most);

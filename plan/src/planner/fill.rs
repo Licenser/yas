@@ -5,7 +5,8 @@
 //! or a colder one's, and pays; no expert moves and no place is given twice; and where no expert goes at once
 //! though the lane has the time, none that waits has a use for a place it could take at once. [`rests`] says
 //! what that means: no free place and no swap with an expert that memory holds too would pay, as long as
-//! the lists are in order and a swap pays the more the colder the expert that leaves.
+//! the lists are in order and a swap pays the more the colder the expert that leaves. [`rests_alone`] says the same
+//! of those that would have to come back to memory first.
 //! It takes as given what `pays` and `time` say, and [`hottest`].
 #[cfg(test)]
 mod tests;
@@ -35,8 +36,10 @@ pub struct Places {
     pub free: Vec<u32>,
     /// The experts that memory holds too, or a card before.
     pub twice: Vec<Vec<Held>>,
-    /// Those that have to come back to memory before they leave.
+    /// Those that have to come back to memory before they leave, apart by the size of their place and their own.
     pub alone: Vec<Vec<Held>>,
+    /// The size of the places of each of these.
+    pub alone_bytes: Vec<u64>,
 }
 
 /// How many places of each size were not given yet.
@@ -52,7 +55,7 @@ pub enum Place {
     Free { size: usize },
     /// That of an expert in `twice` , by its number there.
     Swap { size: usize, at: usize },
-    /// That of one in `alone` .
+    /// That of one in `alone` , where `size` numbers the sizes there.
     Wait { size: usize, at: usize },
 }
 
@@ -125,19 +128,35 @@ pub open spec fn goes(all: Places, left: Left, w: int, one: Waiting, p: Pays) ->
         || exists|s: int| #[trigger] swaps(all.bytes@, all.twice@, left.twice@, w, one, p, s))
 }
 
+/// Whether it pays to take the place of the coldest expert of `s` , which holds it.
+pub open spec fn would(
+    bytes: Seq<u64>,
+    held: Seq<Vec<Held>>,
+    left: Seq<usize>,
+    w: int,
+    one: Waiting,
+    p: Pays,
+    s: int,
+) -> bool {
+    &&& has(bytes, left, one.bytes, s)
+    &&& colder(top(held, left, s).heat, one.heat)
+    &&& p(w as usize, Some(top(held, left, s).expert))
+}
+
 /// Whether it has a use for one whose expert has to come back to memory first.
 pub open spec fn waits(all: Places, left: Left, w: int, one: Waiting, p: Pays) -> bool {
     p(w as usize, None) && exists|s: int| #[trigger]
-        swaps(all.bytes@, all.alone@, left.alone@, w, one, p, s)
+        would(all.alone_bytes@, all.alone@, left.alone@, w, one, p, s)
 }
 
 pub open spec fn within(all: Places, left: Left) -> bool {
     let n = all.bytes.len();
-    &&& all.free.len() == n && all.twice.len() == n && all.alone.len() == n
-    &&& left.free.len() == n && left.twice.len() == n && left.alone.len() == n
+    let m = all.alone_bytes.len();
+    &&& all.free.len() == n && all.twice.len() == n && all.alone.len() == m
+    &&& left.free.len() == n && left.twice.len() == n && left.alone.len() == m
     &&& forall|s: int| 0 <= s < n ==> #[trigger] left.free[s] <= all.free[s]
     &&& forall|s: int| 0 <= s < n ==> #[trigger] left.twice[s] <= all.twice[s].len()
-    &&& forall|s: int| 0 <= s < n ==> #[trigger] left.alone[s] <= all.alone[s].len()
+    &&& forall|s: int| 0 <= s < m ==> #[trigger] left.alone[s] <= all.alone[s].len()
 }
 
 pub open spec fn untouched(all: Places, left: Left) -> bool {
@@ -146,7 +165,7 @@ pub open spec fn untouched(all: Places, left: Left) -> bool {
 }
 
 pub open spec fn untouched_alone(all: Places, left: Left) -> bool {
-    forall|s: int| 0 <= s < all.bytes.len() ==> #[trigger] left.alone[s] == all.alone[s].len()
+    forall|s: int| 0 <= s < all.alone_bytes.len() ==> #[trigger] left.alone[s] == all.alone[s].len()
 }
 
 fn is_before(a: &Held, b: &Held) -> (yes: bool)
@@ -227,8 +246,8 @@ spec fn finds(all: Places, left: Left, found: Found) -> bool {
         None => forall|t: int| !#[trigger] has(all.bytes@, left.twice@, found.own, t),
     }
     &&& match found.alone {
-        Some(s) => coldest_at(all.bytes@, all.alone@, left.alone@, found.own, s as int),
-        None => forall|t: int| !#[trigger] has(all.bytes@, left.alone@, found.own, t),
+        Some(s) => coldest_at(all.alone_bytes@, all.alone@, left.alone@, found.own, s as int),
+        None => forall|t: int| !#[trigger] has(all.alone_bytes@, left.alone@, found.own, t),
     }
 }
 
@@ -258,7 +277,12 @@ fn find(all: &Places, left: &Left, own: u64) -> (found: Found)
         s += 1;
     }
     let twice = coldest(all.bytes.as_slice(), all.twice.as_slice(), left.twice.as_slice(), own);
-    let alone = coldest(all.bytes.as_slice(), all.alone.as_slice(), left.alone.as_slice(), own);
+    let alone = coldest(
+        all.alone_bytes.as_slice(),
+        all.alone.as_slice(),
+        left.alone.as_slice(),
+        own,
+    );
     Found { own, free, twice, alone }
 }
 
@@ -288,22 +312,13 @@ fn any_colder(
             None => forall|t: int| !#[trigger] has(bytes, left@, one.bytes, t),
         },
     ensures
-        !yes ==> forall|w: int, p: Pays, t: int|
-            !#[trigger] swaps(bytes, held@, left@, w, *one, p, t),
+        !yes ==> forall|t: int| #[trigger]
+            has(bytes, left@, one.bytes, t) ==> !colder(top(held@, left@, t).heat, one.heat),
 {
     match size {
         Some(s) => {
             assert(left[s as int] <= held[s as int].len());
             let over = held[s][left[s] - 1];
-            proof {
-                assert forall|w: int, p: Pays, t: int| #[trigger]
-                    swaps(bytes, held@, left@, w, *one, p, t) implies colder(
-                    over.heat,
-                    one.heat,
-                ) by {
-                    assert(top(held@, left@, t) == over);
-                }
-            }
             is_colder(&over, one)
         },
         None => false,
@@ -351,6 +366,72 @@ fn swap<P: Fn(usize, Option<u32>) -> bool>(
     None
 }
 
+/// The size and number of the coldest expert that is colder than the waiting one and that it pays to swap with, of the coldest of each
+/// size in `held` .
+fn any_swap<P: Fn(usize, Option<u32>) -> bool>(
+    bytes: &[u64],
+    held: &[Vec<Held>],
+    left: &[usize],
+    w: usize,
+    one: &Waiting,
+    pays: &P,
+    Ghost(p): Ghost<Pays>,
+) -> (found: Option<(usize, usize)>)
+    requires
+        held.len() == bytes.len(),
+        left.len() == bytes.len(),
+        forall|s: int| 0 <= s < bytes.len() ==> #[trigger] left[s] <= held[s].len(),
+        forall|w: usize, over: Option<u32>| #[trigger] pays.requires((w, over)),
+        forall|w: usize, over: Option<u32>, yes: bool| #[trigger]
+            pays.ensures((w, over), yes) ==> yes == p(w, over),
+    ensures
+        match found {
+            Some((s, at)) => would(bytes@, held@, left@, w as int, *one, p, s as int) && at
+                == left[s as int] - 1,
+            None => forall|t: int| !#[trigger] would(bytes@, held@, left@, w as int, *one, p, t),
+        },
+{
+    let mut best: Option<(usize, usize)> = None;
+    let mut s: usize = 0;
+    while s < bytes.len()
+        invariant
+            s <= bytes.len(),
+            held.len() == bytes.len(),
+            left.len() == bytes.len(),
+            forall|s: int| 0 <= s < bytes.len() ==> #[trigger] left[s] <= held[s].len(),
+            forall|w: usize, over: Option<u32>| #[trigger] pays.requires((w, over)),
+            forall|w: usize, over: Option<u32>, yes: bool| #[trigger]
+                pays.ensures((w, over), yes) ==> yes == p(w, over),
+            match best {
+                Some((b, at)) => would(bytes@, held@, left@, w as int, *one, p, b as int) && at
+                    == left[b as int] - 1,
+                None => forall|t: int|
+                    t < s ==> !#[trigger] would(bytes@, held@, left@, w as int, *one, p, t),
+            },
+        decreases bytes.len() - s,
+    {
+        if bytes[s] >= one.bytes && left[s] > 0 {
+            assert(has(bytes@, left@, one.bytes, s as int));
+            assert(left[s as int] <= held[s as int].len());
+            let at = left[s] - 1;
+            let over = held[s][at];
+            let better = match best {
+                Some((b, last)) => {
+                    assert(left[b as int] <= held[b as int].len());
+                    !is_before(&held[b][last], &over)
+                },
+                None => true,
+            };
+            if better && is_colder(&over, one) && pays(w, Some(over.expert)) {
+                assert(would(bytes@, held@, left@, w as int, *one, p, s as int));
+                best = Some((s, at));
+            }
+        }
+        s += 1;
+    }
+    best
+}
+
 /// A place for the waiting expert of number `w` of those `found` for its bytes, if it has a use for one.
 fn place_for<P: Fn(usize, Option<u32>) -> bool>(
     all: &Places,
@@ -386,8 +467,8 @@ fn place_for<P: Fn(usize, Option<u32>) -> bool>(
             ) && at == left.twice[size as int] - 1,
             Some(Place::Wait { size, at }) => {
                 &&& !goes(*all, *left, w as int, *one, p)
-                &&& p(w, None) && swaps(
-                    all.bytes@,
+                &&& p(w, None) && would(
+                    all.alone_bytes@,
                     all.alone@,
                     left.alone@,
                     w as int,
@@ -413,7 +494,7 @@ fn place_for<P: Fn(usize, Option<u32>) -> bool>(
         found.twice,
         one,
     ) || any_colder(
-        Ghost(all.bytes@),
+        Ghost(all.alone_bytes@),
         all.alone.as_slice(),
         left.alone.as_slice(),
         found.alone,
@@ -438,20 +519,16 @@ fn place_for<P: Fn(usize, Option<u32>) -> bool>(
         }
     }
     assert(!goes(*all, *left, w as int, *one, p));
-    if let Some(size) = found.alone {
-        assert(left.alone[size as int] <= all.alone[size as int].len());
-        if let Some(at) = swap(
-            Ghost(all.bytes@),
-            all.alone.as_slice(),
-            left.alone.as_slice(),
-            size,
-            w,
-            one,
-            pays,
-            Ghost(p),
-        ) {
-            return Some(Place::Wait { size, at });
-        }
+    if let Some((size, at)) = any_swap(
+        all.alone_bytes.as_slice(),
+        all.alone.as_slice(),
+        left.alone.as_slice(),
+        w,
+        one,
+        pays,
+        Ghost(p),
+    ) {
+        return Some(Place::Wait { size, at });
     }
     None
 }
@@ -494,11 +571,20 @@ pub open spec fn over(all: Places, place: Place) -> Option<Held> {
     }
 }
 
+/// The sizes that a move's `size` numbers.
+pub open spec fn sizes_of(all: Places, place: Place) -> Seq<u64> {
+    if place is Wait {
+        all.alone_bytes@
+    } else {
+        all.bytes@
+    }
+}
+
 /// A move takes an expert to a place that holds it, and from there only a colder one than it, and it pays.
 pub open spec fn sound(all: Places, waiting: Seq<Waiting>, p: Pays, one: Move) -> bool {
     let w = waiting[one.waiting as int];
-    &&& one.waiting < waiting.len() && 0 <= size_of(one.place) < all.bytes.len()
-        && all.bytes[size_of(one.place)] >= w.bytes
+    &&& one.waiting < waiting.len() && 0 <= size_of(one.place) < sizes_of(all, one.place).len()
+        && sizes_of(all, one.place)[size_of(one.place)] >= w.bytes
     &&& match one.place {
         Place::Free { size } => all.free[size as int] > 0,
         Place::Swap { size, at } => at < all.twice[size as int].len(),
@@ -580,7 +666,7 @@ pub fn fill<P: Fn(usize, Option<u32>) -> bool, T: Fn(&Vec<Move>, usize) -> bool>
     requires
         most > 0,
         all.free.len() == all.bytes.len() && all.twice.len() == all.bytes.len() && all.alone.len()
-            == all.bytes.len(),
+            == all.alone_bytes.len(),
         forall|w: usize, over: Option<u32>| #[trigger] pays.requires((w, over)),
         forall|w: usize, over: Option<u32>, yes: bool| #[trigger]
             pays.ensures((w, over), yes) ==> yes == p(w, over),
@@ -671,8 +757,8 @@ pub fn fill<P: Fn(usize, Option<u32>) -> bool, T: Fn(&Vec<Move>, usize) -> bool>
                     p,
                     size as int,
                 )),
-                Some(Place::Wait { size, .. }) => assert(swaps(
-                    all.bytes@,
+                Some(Place::Wait { size, .. }) => assert(would(
+                    all.alone_bytes@,
                     all.alone@,
                     start.alone@,
                     w as int,
@@ -846,7 +932,9 @@ pub fn fill<P: Fn(usize, Option<u32>) -> bool, T: Fn(&Vec<Move>, usize) -> bool>
                 proof {
                     assert(moves@.drop_last() =~= had);
                     assert(moves@.last() == next);
-                    assert(was.free[size_of(place)] <= all.free[size_of(place)]);
+                    if place is Free {
+                        assert(was.free[size_of(place)] <= all.free[size_of(place)]);
+                    }
                     assert(sound(*all, waiting@, p, next));
                     assert forall|i: int| 0 <= i < moves.len() implies exists|j: int|
                         0 <= j < k + 1 && order[j] == (#[trigger] moves[i]).waiting by {
@@ -1041,6 +1129,70 @@ proof fn rests_applies(all: Places, start: Left, one: Waiting)
     assert(all.twice[0][1] == Held { heat: Some(3), expert: 2 });
     rests(all, start, 0, one, p);
     assert(!p(0, Some(all.twice[0][0].expert)));
+}
+
+/// **And none that would have to come back first does**, where the experts of each size in `alone` are in order and it pays the more to swap
+/// with one of these the colder it is, as it does where they are of one size themselves.
+pub proof fn rests_alone(all: Places, start: Left, w: int, one: Waiting, p: Pays)
+    requires
+        within(all, start) && untouched_alone(all, start),
+        !waits(all, start, w, one, p),
+        forall|s: int, i: int, j: int|
+            0 <= s < all.alone_bytes.len() && 0 <= i < j < all.alone[s].len() ==> before(
+                #[trigger] all.alone[s][j],
+                #[trigger] all.alone[s][i],
+            ),
+        forall|s: int, i: int, j: int|
+            0 <= s < all.alone_bytes.len() && 0 <= i < all.alone[s].len() && 0 <= j
+                < all.alone[s].len() && before(
+                #[trigger] all.alone[s][j],
+                #[trigger] all.alone[s][i],
+            ) && p(w as usize, Some(all.alone[s][i].expert)) ==> p(
+                w as usize,
+                Some(all.alone[s][j].expert),
+            ),
+        forall|e: u32| #[trigger] p(w as usize, Some(e)) ==> p(w as usize, None),
+    ensures
+        forall|s: int, i: int|
+            0 <= s < all.alone_bytes.len() && all.alone_bytes[s] >= one.bytes && 0 <= i
+                < all.alone[s].len() && colder((#[trigger] all.alone[s][i]).heat, one.heat) ==> !p(
+                w as usize,
+                Some(all.alone[s][i].expert),
+            ),
+{
+    let (bytes, held, left) = (all.alone_bytes@, all.alone@, start.alone@);
+    assert forall|s: int, i: int|
+        0 <= s < all.alone_bytes.len() && all.alone_bytes[s] >= one.bytes && 0 <= i
+            < all.alone[s].len() && colder((#[trigger] all.alone[s][i]).heat, one.heat) implies !p(
+        w as usize,
+        Some(all.alone[s][i].expert),
+    ) by {
+        assert(start.alone[s] == all.alone[s].len());
+        assert(has(bytes, left, one.bytes, s));
+        let cold = all.alone[s][all.alone[s].len() - 1];
+        assert(cold == top(held, left, s));
+        assert(before(cold, all.alone[s][i]));
+        if p(w as usize, Some(all.alone[s][i].expert)) {
+            assert(would(bytes, held, left, w, one, p, s));
+        }
+    }
+
+}
+
+/// What [`rests_alone`] asks for can be met by a card whose experts are not all worth the same: two that have
+/// to come back first, where the waiting one pays only for an expert that is not on the card.
+proof fn rests_alone_applies(all: Places, start: Left, one: Waiting)
+    requires
+        within(all, start) && untouched_alone(all, start),
+        all.alone_bytes@ == seq![8u64],
+        all.alone[0]@ == seq![Held { heat: Some(5), expert: 1 }, Held { heat: Some(3), expert: 2 }],
+        one == (Waiting { bytes: 8, heat: 6 }),
+{
+    let p: Pays = |w: usize, over: Option<u32>| over is None || over == Some(7u32);
+    assert(all.alone[0][0] == Held { heat: Some(5), expert: 1 });
+    assert(all.alone[0][1] == Held { heat: Some(3), expert: 2 });
+    rests_alone(all, start, 0, one, p);
+    assert(!p(0, Some(all.alone[0][0].expert)));
 }
 
 /// Some size has the coldest expert, where one of the first `n` holds `own` bytes.
