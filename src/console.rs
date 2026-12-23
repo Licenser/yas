@@ -25,10 +25,10 @@ impl Console {
         Self(MultiProgress::new())
     }
 
-    /// The bar of a download of `total` bytes, which is taken down when dropped.
+    /// The bar of a download, which is taken down when dropped.
     #[must_use]
-    pub fn download(&self, total: Bytes) -> ProgressBar {
-        let bar = ProgressBar::new(total.0 as u64).with_style(style(DOWNLOAD));
+    pub fn download(&self) -> ProgressBar {
+        let bar = ProgressBar::new(0).with_style(style(DOWNLOAD));
         self.0.add(bar.with_finish(ProgressFinish::AndClear))
     }
 

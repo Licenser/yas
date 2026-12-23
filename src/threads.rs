@@ -195,6 +195,16 @@ pub fn crew() -> &'static Crew {
     &engine().crew
 }
 
+/// Has the calling thread run only while a CPU has nothing else to do, unlike the threads it starts later.
+pub fn give_way() {
+    let policy = libc::SCHED_IDLE | libc::SCHED_RESET_ON_FORK;
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `param` is a `sched_param` to read, and 0 stands for the calling thread.
+    if unsafe { libc::sched_setscheduler(0, policy, &raw const param) } != 0 {
+        tracing::warn!("a thread cannot give way: {}", io::Error::last_os_error());
+    }
+}
+
 /// Keeps the calling thread on `cpu`.
 fn pin(cpu: Cpu) {
     if !core_affinity::set_for_current(core_affinity::CoreId { id: cpu.0 }) {

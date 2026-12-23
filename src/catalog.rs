@@ -235,20 +235,6 @@ impl Family {
         self.tables.get(model.tables.as_ref()?)
     }
 
-    /// All that `model` runs with: its own files, its drafter's and its tables'.
-    pub fn parts<'a>(&'a self, model: &'a Model) -> impl Iterator<Item = &'a Files> {
-        let others = [self.drafter(model), self.tables(model)];
-        [&model.own].into_iter().chain(others.into_iter().flatten())
-    }
-
-    /// Puts what the catalog has on its `model` in place of what the model's files tell `about` it.
-    pub fn tell(&self, model: &Model, about: &mut About) {
-        about.version = Some(model.own.name.clone());
-        about.trained_by = Some(self.trained_by.clone());
-        about.made_by = Some(model.own.made_by.clone());
-        about.license = Some(self.license.clone());
-    }
-
     /// Checks that what its models name is there, and that they and its LoRAs can be told apart.
     fn check(&self) -> Result<(), Fault> {
         for (key, model) in &self.models {
@@ -284,6 +270,64 @@ impl Family {
 pub enum Item<'a> {
     Model(&'a Model),
     Lora(&'a Files),
+}
+
+/// Something to install, as `name`.
+#[derive(Clone, Debug)]
+pub struct Offer<'a> {
+    pub name: ModelName,
+    pub family: &'a Family,
+    pub item: Item<'a>,
+}
+
+impl<'a> Offer<'a> {
+    /// Its own files.
+    #[must_use]
+    pub fn own(&self) -> &'a Files {
+        match self.item {
+            Item::Model(model) => &model.own,
+            Item::Lora(lora) => lora,
+        }
+    }
+
+    /// All that it runs with, its own files first.
+    pub fn parts(&self) -> impl Iterator<Item = &'a Files> + use<'a> {
+        let others = match self.item {
+            Item::Model(model) => [self.family.drafter(model), self.family.tables(model)],
+            Item::Lora(_) => [None, None],
+        };
+        [self.own()].into_iter().chain(others.into_iter().flatten())
+    }
+
+    #[must_use]
+    pub fn is_lora(&self) -> bool {
+        matches!(self.item, Item::Lora(_))
+    }
+
+    /// Puts what the catalog has on it in place of what its files tell `about` it.
+    pub fn tell(&self, about: &mut About) {
+        let own = self.own();
+        about.version = Some(own.name.clone());
+        about.trained_by = Some(self.family.trained_by.clone());
+        about.made_by = Some(own.made_by.clone());
+        about.license = Some(self.family.license.clone());
+    }
+
+    /// The first yas that it runs with, where there is one to name.
+    #[must_use]
+    pub fn min(&self) -> Option<&'a Version> {
+        match self.item {
+            Item::Model(model) => Some(&model.yas.min),
+            Item::Lora(_) => None,
+        }
+    }
+}
+
+/// The version of this yas.
+#[must_use]
+pub fn version() -> Version {
+    let version = env!("CARGO_PKG_VERSION").parse();
+    version.unwrap_or_else(|_| unreachable!("cargo takes no other"))
 }
 
 /// The bytes of all `files`.
@@ -332,32 +376,44 @@ impl Catalog {
         BUILT_IN.parse()
     }
 
-    /// What `name`, a <family>.<model or LoRA>, stands for, with its family.
-    #[must_use]
-    pub fn named(&self, name: &ModelName) -> Option<(&Family, Item<'_>)> {
-        let name = name.to_string();
-        let (family, item) = name.split_once('.')?;
-        let key = |text: &str| Key::try_from(text.to_owned()).ok();
-        let (family, item) = (self.families.get(&key(family)?)?, key(item)?);
-        let model = family.models.get(&item).map(Item::Model);
-        let item = model.or_else(|| family.loras.get(&item).map(Item::Lora))?;
-        Some((family, item))
+    /// What there is to install, by its families: the models, the smallest first, then the LoRAs. Each is called
+    /// <family>.<model or LoRA>.
+    pub fn offers(&self) -> impl Iterator<Item = (&Family, Vec<Offer<'_>>)> {
+        self.families.iter().map(|(key, family)| {
+            let offer = |own: &Key, item| {
+                let name = format!("{key}.{own}").parse();
+                let name = name.unwrap_or_else(|_| unreachable!("keys make a name"));
+                Offer { name, family, item }
+            };
+            let models = family.models.iter();
+            let models = models.map(|(own, model)| offer(own, Item::Model(model)));
+            let mut offers: Vec<_> = models.collect();
+            offers.sort_by_key(|offer| size(offer.parts()));
+            let loras = family.loras.iter();
+            offers.extend(loras.map(|(own, lora)| offer(own, Item::Lora(lora))));
+            (family, offers)
+        })
     }
 
-    /// The model that yas opens `file` for, with its family, going by the file's name and size. Another release of
-    /// the model can have both, so the content may differ.
+    /// What there is to install as `name`.
     #[must_use]
-    pub fn find(&self, file: &Path) -> Option<(&Family, &Model)> {
+    pub fn named(&self, name: &ModelName) -> Option<Offer<'_>> {
+        let mut offers = self.offers().flat_map(|(_, offers)| offers);
+        offers.find(|offer| offer.name == *name)
+    }
+
+    /// The model that yas opens `file` for, going by the file's name and size. Another release of the model can have
+    /// both, so the content may differ.
+    #[must_use]
+    pub fn find(&self, file: &Path) -> Option<Offer<'_>> {
         let name = file.file_name()?.to_str()?;
         let bytes = fs::metadata(file).ok()?.len();
-        let is = |model: &Model| {
-            let first = model.own.files.first();
-            first.is_some_and(|first| first.path.name() == name && first.bytes.0 as u64 == bytes)
-        };
-        let families = self.families.values();
-        let mut models =
-            families.flat_map(|family| family.models.values().map(move |model| (family, model)));
-        models.find(|(_, model)| is(model))
+        let mut offers = self.offers().flat_map(|(_, offers)| offers);
+        offers.find(|offer| {
+            let first = offer.own().files.first();
+            let is = |first: &File| first.path.name() == name && first.bytes.0 as u64 == bytes;
+            !offer.is_lora() && first.is_some_and(is)
+        })
     }
 }
 

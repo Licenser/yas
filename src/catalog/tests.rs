@@ -69,9 +69,8 @@ fn a_model_comes_with_what_it_names() {
         ("drafter = \"d\"\ntables = \"t\"", 1110),
     ] {
         let catalog: Catalog = one_of_each(more).parse().unwrap();
-        let family = catalog.families.values().next().unwrap();
-        let model = family.models.values().next().unwrap();
-        assert_eq!(size(family.parts(model)).0, bytes, "{more}");
+        let offer = catalog.named(&"m.small".parse().unwrap()).unwrap();
+        assert_eq!(size(offer.parts()).0, bytes, "{more}");
     }
 }
 
@@ -90,7 +89,7 @@ fn a_model_is_known_by_its_first_file() {
     assert!(catalog.find(&file("other.gguf", 1000)).is_none());
     assert!(catalog.find(&file("100.gguf", 100)).is_none(), "a drafter");
     assert!(catalog.find(&dir.path().join("absent.gguf")).is_none());
-    let (family, model) = catalog.find(&file("1000.gguf", 1000)).unwrap();
+    let offer = catalog.find(&file("1000.gguf", 1000)).unwrap();
     let mut about = About {
         version: Some("1000".into()),
         bytes: Some(7),
@@ -105,7 +104,7 @@ fn a_model_is_known_by_its_first_file() {
         context: None,
         bytes: Some(7),
     };
-    family.tell(model, &mut about);
+    offer.tell(&mut about);
     assert_eq!(about, expected);
 }
 
@@ -113,7 +112,11 @@ fn a_model_is_known_by_its_first_file() {
 #[test]
 fn what_is_installed_goes_by_its_family_and_key() {
     let catalog: Catalog = one_of_each("").parse().unwrap();
-    let named = |text: &str| catalog.named(&text.parse().unwrap()).map(|(_, item)| item);
+    let named = |text: &str| {
+        catalog
+            .named(&text.parse().unwrap())
+            .map(|offer| offer.item)
+    };
     assert!(matches!(named("m.small"), Some(Item::Model(model)) if model.own.name == "S"));
     assert!(matches!(named("m.l"), Some(Item::Lora(lora)) if lora.name == "L"));
     for text in [

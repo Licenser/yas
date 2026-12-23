@@ -1,5 +1,8 @@
 use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Models, Refusal, Warned, router};
+use crate::catalog::Catalog;
 use crate::chat::ChatTemplate;
+use crate::download::Hub;
+use crate::downloads::Downloads;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
 use crate::gpu::Bytes;
@@ -283,6 +286,57 @@ async fn clients_switch_between_the_installed_models() {
     drop(switches);
     let ending = call(app, asked("another")).await.0;
     assert_eq!(ending, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Clients see the catalog with how each offer stands, and what they order by a row's own id and action is taken.
+#[tokio::test]
+async fn clients_order_from_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().join("installed"));
+    let hub = Hub::of_user(Some(dir.path().join("hub"))).unwrap();
+    let catalog = Catalog::built_in().unwrap();
+    let id = catalog.offers().next().unwrap().1[0].name.to_string();
+    let downloads = Downloads::new(catalog, installed.clone(), hub);
+    let models = Models::new(Some(installed)).0;
+    let app = router(Arc::default(), models.with(Some(Arc::new(downloads))), None);
+    let shown = || Request::get("/api/catalog").body(Body::empty()).unwrap();
+    let order = |id: &str, action: &str| {
+        let body = json!({"id": id, "action": action}).to_string();
+        Request::post("/api/catalog")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (status, body) = call(app.clone(), shown()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = &json_of(&body)["families"][0]["offers"][0];
+    assert_eq!(first["id"], json!(id));
+    // Whether the disk has room for it depends on the machine.
+    if first["action"] == json!("download") {
+        let (status, body) = call(app.clone(), order(&id, "download")).await;
+        assert_eq!(status, StatusCode::OK);
+        let first = &json_of(&body)["families"][0]["offers"][0];
+        assert_eq!(
+            (&first["told"], &first["action"]),
+            (&json!("waiting"), &json!("stop"))
+        );
+    }
+    for (id, action, status) in [
+        (id.as_str(), "stop", StatusCode::OK),
+        ("m.absent", "download", StatusCode::NOT_FOUND),
+        (id.as_str(), "burn", StatusCode::BAD_REQUEST),
+        ("../m", "download", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            call(app.clone(), order(id, action)).await.0,
+            status,
+            "{id} {action}"
+        );
+    }
+    let homeless = router(Arc::default(), Models::new(None).0, None);
+    assert_eq!(
+        call(homeless, shown()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 /// The LoRA file at `path`, applied at `scale`.

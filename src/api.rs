@@ -1,5 +1,6 @@
 //! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
+use crate::downloads::{self, Action, Downloads, Unfit};
 use crate::engine::{Engine, Event, SubmitError, Taken};
 use crate::installed::{AskedLora, Family, InstalledError, LoraEntry, ModelName, NameError};
 use crate::lora;
@@ -75,6 +76,7 @@ pub fn router(load: Arc<Load>, models: Models, key: Option<ApiKey>) -> Router {
         .route("/api/glados", get(glados))
         .route("/api/loading", get(loading))
         .route("/api/model", post(switch))
+        .route("/api/catalog", get(catalog).post(order))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
@@ -300,6 +302,42 @@ async fn switch(State(api): State<Arc<Api>>, body: Bytes) -> Result<Json<Shown>,
         None => return Err(ApiError::Ending),
     }
     api.load.shown().map(Json).ok_or(ApiError::NoModel)
+}
+
+impl Api {
+    /// The catalog with how each of its offers stands.
+    fn catalog(&self) -> Result<Json<downloads::Shown>, ApiError> {
+        let shown = self.downloads()?.shown();
+        Ok(Json(shown.map_err(Unfit::from)?))
+    }
+
+    fn downloads(&self) -> Result<&Downloads, ApiError> {
+        self.models.downloads.as_deref().ok_or(ApiError::NoHome)
+    }
+}
+
+/// What the catalog offers, and how far each download is.
+async fn catalog(State(api): State<Arc<Api>>) -> Result<Json<downloads::Shown>, ApiError> {
+    api.catalog()
+}
+
+/// What a client wants done with a row of the catalog.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order {
+    id: ModelName,
+    action: Action,
+}
+
+/// Has a model or LoRA of the catalog downloaded and installed, or that stopped, and gives the catalog as it then is.
+async fn order(
+    State(api): State<Arc<Api>>,
+    body: Bytes,
+) -> Result<Json<downloads::Shown>, ApiError> {
+    let Order { id, action } =
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    api.downloads()?.order(&id, action)?;
+    api.catalog()
 }
 
 async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Response, ApiError> {
@@ -639,6 +677,10 @@ enum ApiError {
     UnknownLora(ModelName),
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error("there is no home folder to keep models in")]
+    NoHome,
+    #[error(transparent)]
+    Unfit(#[from] Unfit),
     #[error("the server is shutting down")]
     Ending,
     #[error(transparent)]
@@ -652,18 +694,24 @@ impl ApiError {
         match self {
             Self::BadRequest(_)
             | Self::Refused(Refusal::Unfit(_))
+            | Self::Unfit(Unfit::NeedsYas { .. } | Unfit::Installed(_))
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Unknown(_) | Self::UnknownLora(_) => StatusCode::NOT_FOUND,
+            Self::Unknown(_) | Self::UnknownLora(_) | Self::Unfit(Unfit::NotInCatalog(_)) => {
+                StatusCode::NOT_FOUND
+            }
+            Self::Unfit(Unfit::NoRoom { .. }) => StatusCode::INSUFFICIENT_STORAGE,
             Self::Refused(Refusal::Busy) => StatusCode::CONFLICT,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NoModel | Self::Loading | Self::Ending | Self::Submit(SubmitError::Full) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
-            Self::Submit(SubmitError::Stopped) | Self::Interrupted => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::NoModel
+            | Self::Loading
+            | Self::NoHome
+            | Self::Ending
+            | Self::Submit(SubmitError::Full) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unfit(Unfit::Download(_))
+            | Self::Submit(SubmitError::Stopped)
+            | Self::Interrupted => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -673,13 +721,17 @@ impl ApiError {
             | Self::Unknown(_)
             | Self::UnknownLora(_)
             | Self::Refused(_)
+            | Self::Unfit(_)
             | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 (ErrorKind::InvalidRequestError, None)
             }
             Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),
-            Self::NoModel | Self::Loading | Self::Ending | Self::Submit(_) | Self::Interrupted => {
-                (ErrorKind::ServerError, None)
-            }
+            Self::NoModel
+            | Self::Loading
+            | Self::NoHome
+            | Self::Ending
+            | Self::Submit(_)
+            | Self::Interrupted => (ErrorKind::ServerError, None),
         };
         ErrorResponse {
             error: ErrorBody {

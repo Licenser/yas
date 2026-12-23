@@ -6,6 +6,7 @@ use sha2::Digest;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::ops::ControlFlow::{Break, Continue};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,7 +16,7 @@ use tempfile::TempDir;
 
 /// How a server answers.
 #[derive(Clone, Debug)]
-struct Manner {
+pub(crate) struct Manner {
     content: Vec<u8>,
     status: u16,
     /// Whether it sends a file from where it is asked to.
@@ -25,7 +26,7 @@ struct Manner {
 }
 
 impl Manner {
-    fn plain(content: &[u8]) -> Self {
+    pub(crate) fn plain(content: &[u8]) -> Self {
         Self {
             content: content.to_vec(),
             status: 200,
@@ -36,14 +37,14 @@ impl Manner {
 }
 
 /// A hub whose server answers in `manner`, with an empty cache, and how many requests it had.
-struct Fixture {
-    hub: Hub,
-    dir: TempDir,
+pub(crate) struct Fixture {
+    pub(crate) hub: Hub,
+    pub(crate) dir: TempDir,
     requests: Arc<AtomicU32>,
 }
 
 impl Fixture {
-    fn new(manner: Manner) -> Self {
+    pub(crate) fn new(manner: Manner) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let requests = Arc::<AtomicU32>::default();
@@ -82,7 +83,7 @@ impl Fixture {
         Self { hub, dir, requests }
     }
 
-    fn requests(&self) -> u32 {
+    pub(crate) fn requests(&self) -> u32 {
         self.requests.load(Ordering::SeqCst)
     }
 
@@ -119,7 +120,10 @@ fn a_file_is_downloaded_once() {
     let mut told = Vec::new();
     let place = server
         .hub
-        .fetch(&files, file, |bytes| told.push(bytes))
+        .fetch(&files, file, |bytes| {
+            told.push(bytes);
+            Continue(())
+        })
         .unwrap();
     let snapshot = format!("models--me--m/snapshots/{}/a/m.gguf", files.commit);
     assert_eq!(place, server.dir.path().join(snapshot));
@@ -129,7 +133,24 @@ fn a_file_is_downloaded_once() {
     assert_eq!(told.last(), Some(&Bytes(content.len())));
     assert_eq!(server.hub.missing(&files), Bytes(0));
 
-    assert_eq!(server.hub.fetch(&files, file, |_| {}).unwrap(), place);
+    assert_eq!(
+        server.hub.fetch(&files, file, |_| Continue(())).unwrap(),
+        place
+    );
+    assert_eq!((server.requests(), server.kept()), (1, 1));
+}
+
+/// A download that is stopped keeps what has arrived, which is not asked for again.
+#[test]
+fn a_stopped_download_keeps_what_arrived() {
+    let content = b"weights";
+    let (server, files) = (Fixture::new(Manner::plain(content)), one(content));
+    let file = &files.files[0];
+    let stopped = server.hub.fetch(&files, file, |_| Break(()));
+    assert!(matches!(stopped, Err(DownloadError::Stopped)));
+    assert_eq!(server.hub.missing(&files), Bytes(0));
+    let place = server.hub.fetch(&files, file, |_| Continue(())).unwrap();
+    assert_eq!(fs::read(place).unwrap(), content);
     assert_eq!((server.requests(), server.kept()), (1, 1));
 }
 
@@ -154,7 +175,7 @@ proptest! {
         let mut before = content.clone();
         before.resize(here, 0);
         fs::write(&part, before).unwrap();
-        let place = server.hub.fetch(&files, file, |_| {}).unwrap();
+        let place = server.hub.fetch(&files, file, |_| Continue(())).unwrap();
         prop_assert_eq!(fs::read(place).unwrap(), content);
         prop_assert_eq!(server.kept(), 1);
     }
@@ -166,15 +187,15 @@ fn other_content_is_refused() {
     let files = one(b"right");
     let file = &files.files[0];
     let wrong = Fixture::new(Manner::plain(b"wrong"));
-    let refused = wrong.hub.fetch(&files, file, |_| {});
+    let refused = wrong.hub.fetch(&files, file, |_| Continue(()));
     assert!(matches!(refused, Err(DownloadError::Differs { .. })));
     assert!(!wrong.hub.place(&files, &file.path).exists());
     assert_eq!(wrong.kept(), 0);
 
     let server = Fixture::new(Manner::plain(b"right"));
-    let place = server.hub.fetch(&files, file, |_| {}).unwrap();
+    let place = server.hub.fetch(&files, file, |_| Continue(())).unwrap();
     fs::write(&place, b"wrong").unwrap();
-    let place = server.hub.fetch(&files, file, |_| {}).unwrap();
+    let place = server.hub.fetch(&files, file, |_| Continue(())).unwrap();
     assert_eq!(fs::read(place).unwrap(), b"right");
     assert_eq!(server.requests(), 2);
 }
@@ -188,7 +209,7 @@ fn only_what_may_pass_is_tried_again() {
             ..Manner::plain(b"m")
         });
         let files = one(b"m");
-        let refused = server.hub.fetch(&files, &files.files[0], |_| {});
+        let refused = server.hub.fetch(&files, &files.files[0], |_| Continue(()));
         assert!(
             matches!(refused, Err(DownloadError::Request { .. })),
             "{status}"
@@ -205,10 +226,10 @@ fn two_downloads_of_a_file_never_mix() {
     fs::create_dir_all(part.parent().unwrap()).unwrap();
     let other = fs::File::create(&part).unwrap();
     other.lock().unwrap();
-    let refused = server.hub.fetch(&files, file, |_| {});
+    let refused = server.hub.fetch(&files, file, |_| Continue(()));
     assert!(matches!(refused, Err(DownloadError::Busy(_))));
     drop(other);
-    assert!(server.hub.fetch(&files, file, |_| {}).is_ok());
+    assert!(server.hub.fetch(&files, file, |_| Continue(())).is_ok());
 }
 
 /// The cache is where Hugging Face's documentation says its tools look, the narrower variable first.

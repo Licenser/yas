@@ -1,7 +1,7 @@
 //! Files of Hugging Face, downloaded into the cache that its own tools keep them in, so that these find them too.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::catalog::{Commit, File, Files, Repo, RepoPath, Sha256};
 use crate::gpu::Bytes;
@@ -9,6 +9,7 @@ use sha2::Digest;
 use std::ffi::{CString, OsString};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ pub enum DownloadError {
         "{path} of {repo} arrived with another checksum than the catalog has, and was deleted; try again"
     )]
     Differs { repo: Repo, path: RepoPath },
+    #[error("the download was stopped")]
+    Stopped,
     #[error("another yas is downloading {0}")]
     Busy(RepoPath),
     #[error("{}: {source}", path.display())]
@@ -46,12 +49,20 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> DownloadError {
     |source| DownloadError::Io { path, source }
 }
 
+/// What was told how far a download is, as whether it goes on.
+fn goes_on(told: ControlFlow<()>) -> Result<(), DownloadError> {
+    match told {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(DownloadError::Stopped),
+    }
+}
+
 /// Why a file stopped arriving.
 enum Broken {
     /// The connection.
     Net(ureq::Error),
-    /// The place it is written to.
-    Disk(DownloadError),
+    /// The place it is written to, or whoever is told of it.
+    Here(DownloadError),
 }
 
 /// Whether what failed with `error` may work a moment later.
@@ -93,7 +104,7 @@ impl Part {
     fn open(
         path: PathBuf,
         whole: u64,
-        told: &mut impl FnMut(Bytes),
+        told: &mut impl FnMut(Bytes) -> ControlFlow<()>,
     ) -> Result<Option<Self>, DownloadError> {
         let mut options = OpenOptions::new();
         let options = options.read(true).append(true).create(true);
@@ -116,8 +127,7 @@ impl Part {
         pieces(&part.file, at(&part.path), |piece| {
             hash.update(piece);
             *bytes += piece.len() as u64;
-            told(as_bytes(*bytes));
-            Ok(())
+            goes_on(told(as_bytes(*bytes)))
         })?;
         Ok(Some(part))
     }
@@ -143,14 +153,16 @@ fn as_bytes(bytes: u64) -> Bytes {
 }
 
 /// The checksum of the file at `path`, `told` how far it has come.
-fn checksum(path: &Path, told: &mut impl FnMut(Bytes)) -> Result<Sha256, DownloadError> {
+fn checksum(
+    path: &Path,
+    told: &mut impl FnMut(Bytes) -> ControlFlow<()>,
+) -> Result<Sha256, DownloadError> {
     let file = fs::File::open(path).map_err(at(path))?;
     let (mut hash, mut bytes) = (sha2::Sha256::new(), 0);
     pieces(file, at(path), |piece| {
         hash.update(piece);
         bytes += piece.len();
-        told(Bytes(bytes));
-        Ok(())
+        goes_on(told(Bytes(bytes)))
     })?;
     Ok(Sha256::of(hash))
 }
@@ -220,29 +232,32 @@ impl Hub {
     /// The bytes of `files` that have not arrived yet.
     #[must_use]
     pub fn missing(&self, files: &Files) -> Bytes {
+        let missing = files.files.iter();
+        Bytes(missing.map(|file| self.missing_of(files, file).0).sum())
+    }
+
+    /// The bytes of `file`, which is of `files`, that have not arrived yet.
+    #[must_use]
+    pub fn missing_of(&self, files: &Files, file: &File) -> Bytes {
         let size = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
-        let missing = files.files.iter().map(|file| {
-            let (blob, part) = self.blob(&files.repo, &file.sha256);
-            let whole = [self.place(files, &file.path), blob];
-            let here = whole.iter().any(|path| size(path) == file.bytes.0 as u64);
-            let here = if here {
-                file.bytes
-            } else {
-                as_bytes(size(&part))
-            };
-            file.bytes.0.saturating_sub(here.0)
-        });
-        Bytes(missing.sum())
+        let (blob, part) = self.blob(&files.repo, &file.sha256);
+        let whole = [self.place(files, &file.path), blob];
+        if whole.iter().any(|path| size(path) == file.bytes.0 as u64) {
+            return Bytes(0);
+        }
+        Bytes(file.bytes.0.saturating_sub(as_bytes(size(&part)).0))
     }
 
     /// The bytes that the cache has room for.
     ///
     /// # Errors
     ///
-    /// [`DownloadError::Io`] when there is no folder for it.
+    /// [`DownloadError::Io`] when the file system does not tell.
     pub fn room(&self) -> Result<Bytes, DownloadError> {
-        fs::create_dir_all(&self.cache).map_err(at(&self.cache))?;
-        room(&self.cache).map_err(at(&self.cache))
+        // The folder is made with the first download.
+        let there = self.cache.ancestors().find(|folder| folder.is_dir());
+        let there = there.unwrap_or(&self.cache);
+        room(there).map_err(at(there))
     }
 
     /// Where the content with `sum` is kept, and what has arrived of it.
@@ -254,17 +269,17 @@ impl Hub {
         )
     }
 
-    /// Downloads `file` of `files`, but for what is here of it, and gives where it is; `told` how much of it is here.
-    /// A file that is here already is read all the same, for its checksum.
+    /// Downloads `file` of `files`, but for what is here of it, and gives where it is; `told` how much of it is here,
+    /// and says whether to go on. A file that is here already is read all the same, for its checksum.
     ///
     /// # Errors
     ///
-    /// [`DownloadError`] when the file cannot be had, or is not the one that the catalog has.
+    /// [`DownloadError`] when the file cannot be had, is not the one that the catalog has, or `told` ends it.
     pub fn fetch(
         &self,
         files: &Files,
         file: &File,
-        mut told: impl FnMut(Bytes),
+        mut told: impl FnMut(Bytes) -> ControlFlow<()>,
     ) -> Result<PathBuf, DownloadError> {
         let place = self.place(files, &file.path);
         let (blob, part) = self.blob(&files.repo, &file.sha256);
@@ -297,7 +312,7 @@ impl Hub {
         part: &mut Part,
         files: &Files,
         file: &File,
-        told: &mut impl FnMut(Bytes),
+        told: &mut impl FnMut(Bytes) -> ControlFlow<()>,
     ) -> Result<(), DownloadError> {
         let Files { repo, commit, .. } = files;
         let url = self.address(repo, commit, &file.path);
@@ -308,7 +323,7 @@ impl Hub {
                 // A body that ends early is a broken connection too.
                 Ok(()) => ureq::Error::from(io::Error::from(ErrorKind::UnexpectedEof)),
                 Err(Broken::Net(err)) => err,
-                Err(Broken::Disk(err)) => return Err(err),
+                Err(Broken::Here(err)) => return Err(err),
             };
             tries = if part.bytes > before { 0 } else { tries + 1 };
             if part.bytes < whole {
@@ -337,7 +352,7 @@ impl Hub {
         url: &str,
         part: &mut Part,
         whole: u64,
-        told: &mut impl FnMut(Bytes),
+        told: &mut impl FnMut(Bytes) -> ControlFlow<()>,
     ) -> Result<(), Broken> {
         let mut request = self.agent.get(url);
         if part.bytes > 0 {
@@ -346,23 +361,26 @@ impl Hub {
         let answer = request.call().map_err(Broken::Net)?;
         // A server that sends no ranges sends the file from its start.
         if part.bytes > 0 && answer.status().as_u16() != 206 {
-            part.restart().map_err(Broken::Disk)?;
+            part.restart().map_err(Broken::Here)?;
         }
         let body = answer.into_body().into_reader().take(whole - part.bytes);
         pieces(
             body,
             |err| Broken::Net(err.into()),
             |piece| {
-                part.push(piece).map_err(Broken::Disk)?;
-                told(as_bytes(part.bytes));
-                Ok(())
+                part.push(piece).map_err(Broken::Here)?;
+                goes_on(told(as_bytes(part.bytes))).map_err(Broken::Here)
             },
         )
     }
 }
 
 /// Whether `path` is there and has the content of `file`, `told` how much of it has been read.
-fn holds(path: &Path, file: &File, told: &mut impl FnMut(Bytes)) -> Result<bool, DownloadError> {
+fn holds(
+    path: &Path,
+    file: &File,
+    told: &mut impl FnMut(Bytes) -> ControlFlow<()>,
+) -> Result<bool, DownloadError> {
     let size = fs::metadata(path).map(|file| file.len());
     let whole = size.is_ok_and(|size| size == file.bytes.0 as u64);
     Ok(whole && checksum(path, told)? == file.sha256)

@@ -1,11 +1,15 @@
 //! Which installed model answers, as clients ask.
 
+use crate::downloads::Downloads;
 use crate::installed::{AskedLora, Installed, ModelName};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 /// The installed models, and the way to have another of them answer.
 pub struct Models {
     pub(super) installed: Option<Installed>,
+    /// Those of the catalog; none where there is no folder for them.
+    pub(super) downloads: Option<Arc<Downloads>>,
     switches: mpsc::Sender<Switch>,
 }
 
@@ -33,9 +37,16 @@ impl Models {
         let (switches, asked) = mpsc::channel(1);
         let models = Self {
             installed,
+            downloads: None,
             switches,
         };
         (models, asked)
+    }
+
+    /// These with what clients can have `downloads` get.
+    #[must_use]
+    pub fn with(self, downloads: Option<Arc<Downloads>>) -> Self {
+        Self { downloads, ..self }
     }
 
     /// Asks for a switch to `name` with `loras`; what became of it, or nothing where the server is ending.

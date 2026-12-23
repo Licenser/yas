@@ -1,8 +1,8 @@
 #![deny(clippy::pedantic)]
 
 use indicatif::DecimalBytes;
-use semver::Version;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -15,11 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
-use yas::catalog::{self, Catalog, CatalogError, Item, Key};
+use yas::catalog::{self, Catalog, CatalogError, Item, Offer};
 use yas::cli::{self, Chosen, ChosenError, Command, Manage, Parts, Serving};
 use yas::config::{self, ConfigError};
 use yas::console::Console;
 use yas::download::{DownloadError, Hub};
+use yas::downloads::{self, Downloads, Unfit};
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gpu::Bytes;
 use yas::gui::{self, Files, NoPage};
@@ -92,18 +93,10 @@ enum StartError {
     Installed(#[from] InstalledError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
-    #[error("the catalog has no {0}; `yas catalog` lists what it has")]
-    NotInCatalog(ModelName),
-    #[error("{name} needs yas {min}, and this is {}", version())]
-    NeedsYas { name: ModelName, min: Version },
+    #[error(transparent)]
+    Unfit(#[from] Unfit),
     #[error(transparent)]
     Download(#[from] DownloadError),
-    #[error("{} are missing, and {} has room for {}", DecimalBytes(missing.0 as u64), cache.display(), DecimalBytes(room.0 as u64))]
-    NoRoom {
-        missing: Bytes,
-        room: Bytes,
-        cache: PathBuf,
-    },
     #[error("there is no home folder to keep the installed models in")]
     NoHome,
     #[error(transparent)]
@@ -146,8 +139,17 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
             family,
             ..
         } => {
+            let catalog = Catalog::built_in()?;
+            let known = catalog.find(&model);
             let entry = parts.found(&installed, None)?.entry(model);
             let path = add(&installed, &name, entry, family)?;
+            if let Some(offer) = known {
+                println!(
+                    "the catalog has it as {} {}",
+                    offer.family.name,
+                    offer.own().name
+                );
+            }
             println!("installed {name} in {}", path.display());
         }
         Manage::Add {
@@ -166,11 +168,26 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
         }
         Manage::Models => list(&installed)?,
         Manage::Catalog => list_catalog(&Catalog::built_in()?),
-        Manage::Install {
-            name, hub_cache, ..
-        } => {
-            let hub = Hub::of_user(hub_cache).ok_or(StartError::NoHome)?;
-            let path = install(&installed, &name, &hub, console)?;
+        Manage::Install { name, cache, .. } => {
+            let hub = cache.hub().ok_or(StartError::NoHome)?;
+            let catalog = Catalog::built_in()?;
+            let offer = catalog.named(&name);
+            let offer = offer.ok_or_else(|| Unfit::NotInCatalog(name.clone()))?;
+            downloads::check(&offer, &installed, &hub)?;
+            let missing = downloads::missing(&offer, &hub);
+            if missing > Bytes(0) {
+                let size = DecimalBytes(missing.0 as u64);
+                println!("downloading {size} to {}", hub.cache().display());
+            }
+            let bar = console.download();
+            downloads::fetch(&offer, &hub, |arrived| {
+                bar.set_length(arrived.total.0 as u64);
+                bar.set_message(arrived.path.to_string());
+                bar.set_position(arrived.done.0 as u64);
+                ControlFlow::Continue(())
+            })?;
+            drop(bar);
+            let path = install(&installed, &offer, &hub)?;
             println!("installed {name} in {}", path.display());
         }
     }
@@ -187,16 +204,16 @@ fn add(
 ) -> Result<PathBuf, StartError> {
     let catalog = Catalog::built_in()?;
     let known = catalog.find(&entry.model);
-    entry.family = match family.or_else(|| known.map(|(family, _)| family.name.clone())) {
+    let family = family.or_else(|| Some(known.as_ref()?.family.name.clone()));
+    entry.family = match family {
         Some(family) => Some(installed.family(&family)?.unwrap_or(family)),
         None => None,
     };
     let family = entry.family(name);
     let (opened, _) = open(entry.clone())?;
     entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
-    if let Some((its, model)) = known {
-        its.tell(model, &mut entry.about);
-        println!("the catalog has it as {} {}", its.name, model.own.name);
+    if let Some(offer) = known {
+        offer.tell(&mut entry.about);
     }
     for (lora, its) in installed.lora_entries()? {
         if its.family == family {
@@ -280,31 +297,12 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
-/// The version of this yas.
-fn version() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo takes no other")
-}
-
-/// Installs what the catalog has as `name`, once `hub` has all it runs with.
-fn install(
-    installed: &Installed,
-    name: &ModelName,
-    hub: &Hub,
-    console: &Console,
-) -> Result<PathBuf, StartError> {
-    let catalog = Catalog::built_in()?;
-    let found = catalog.named(name);
-    let (family, item) = found.ok_or_else(|| StartError::NotInCatalog(name.clone()))?;
-    installed.free(name)?;
+/// Installs what `offer` is of, all of which `hub` has.
+fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, StartError> {
     let place = |files: &catalog::Files| hub.place(files, &files.files[0].path);
-    match item {
+    let (name, family) = (&offer.name, offer.family);
+    match offer.item {
         Item::Model(model) => {
-            let min = &model.yas.min;
-            if *min > version() {
-                let (name, min) = (name.clone(), min.clone());
-                return Err(StartError::NeedsYas { name, min });
-            }
-            download(hub, &family.parts(model).collect::<Vec<_>>(), console)?;
             let tables = family.tables(model).into_iter();
             let tables =
                 tables.flat_map(|its| its.files.iter().map(|file| hub.place(its, &file.path)));
@@ -318,9 +316,6 @@ fn install(
             add(installed, name, entry, Some(family.name.clone()))
         }
         Item::Lora(lora) => {
-            let known = installed.family(&family.name)?;
-            known.ok_or_else(|| InstalledError::UnknownFamily(family.name.clone()))?;
-            download(hub, &[lora], console)?;
             let entry = LoraEntry {
                 lora: place(lora),
                 scale: lora::once(),
@@ -331,65 +326,33 @@ fn install(
     }
 }
 
-/// Downloads all `parts` that are not here yet, and checks those that are.
-fn download(hub: &Hub, parts: &[&catalog::Files], console: &Console) -> Result<(), StartError> {
-    let missing = Bytes(parts.iter().map(|files| hub.missing(files).0).sum());
-    let room = hub.room()?;
-    let cache = hub.cache();
-    if missing > room {
-        let cache = cache.to_owned();
-        return Err(StartError::NoRoom {
-            missing,
-            room,
-            cache,
-        });
-    }
-    if missing > Bytes(0) {
-        let size = DecimalBytes(missing.0 as u64);
-        println!("downloading {size} to {}", cache.display());
-    }
-    let bar = console.download(catalog::size(parts.iter().copied()));
-    let mut before = 0;
-    for files in parts {
-        for file in &files.files {
-            bar.set_message(file.path.to_string());
-            hub.fetch(files, file, |here| {
-                bar.set_position((before + here.0) as u64);
-            })?;
-            before += file.bytes.0;
-        }
-    }
-    Ok(())
-}
-
 /// Prints the models of the `catalog` by their families, the smallest first, then the LoRAs, each with its name, who
 /// made it and the size of all it runs with.
 fn list_catalog(catalog: &Catalog) {
-    let yas = version();
-    let mut families = Vec::new();
-    for (key, family) in &catalog.families {
-        let row = |name: &Key, files: &catalog::Files, size: Bytes, note| {
-            let size = DecimalBytes(size.0 as u64).to_string();
-            let name = format!("{key}.{name}");
-            (
-                [name, files.name.clone(), files.made_by.clone(), size],
-                note,
-            )
-        };
-        let models = family.models.iter();
-        let mut models: Vec<_> = models
-            .map(|(name, model)| (catalog::size(family.parts(model)), name, model))
-            .collect();
-        models.sort_by_key(|(size, ..)| *size);
-        let models = models.into_iter().map(|(size, name, model)| {
-            let min = &model.yas.min;
-            let note = (*min > yas).then(|| format!("needs yas {min}"));
-            row(name, &model.own, size, note.unwrap_or_default())
-        });
-        let loras = family.loras.iter();
-        let loras = loras.map(|(name, lora)| row(name, lora, catalog::size([lora]), "LoRA".into()));
-        families.push((family, models.chain(loras).collect::<Vec<_>>()));
-    }
+    let yas = catalog::version();
+    let families: Vec<_> = catalog
+        .offers()
+        .map(|(family, offers)| {
+            let rows = offers.iter().map(|offer| {
+                let (own, size) = (offer.own(), catalog::size(offer.parts()));
+                let size = DecimalBytes(size.0 as u64).to_string();
+                let min = offer.min().filter(|min| **min > yas);
+                let note = match min {
+                    Some(min) => format!("needs yas {min}"),
+                    None if offer.is_lora() => "LoRA".into(),
+                    None => String::new(),
+                };
+                let row = [
+                    offer.name.to_string(),
+                    own.name.clone(),
+                    own.made_by.clone(),
+                    size,
+                ];
+                (row, note)
+            });
+            (family, rows.collect::<Vec<_>>())
+        })
+        .collect();
     let rows = || families.iter().flat_map(|(_, rows)| rows);
     let width = |column: usize| rows().map(|(row, _)| row[column].len()).max().unwrap_or(0);
     let [name, version, maker, size] = [0, 1, 2, 3].map(width);
@@ -424,6 +387,7 @@ fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
     });
     tracing::info!("listening on {}", serving.addr());
     let (models, switches) = Models::new(cli::installed());
+    let models = models.with(downloads(serving)?);
     let routes = api::router(Arc::clone(&host.load), models, serving.api_key().cloned())
         .merge(gui::router(files));
     let (report, mut reported) = oneshot::channel();
@@ -443,6 +407,25 @@ fn run(serving: &Arc<Serving>, console: &Console) -> Result<(), StartError> {
         }
         _ => Ok(()),
     }
+}
+
+/// What clients can have downloaded, one after another on a thread of its own, where there is a folder for it.
+fn downloads(serving: &Serving) -> Result<Option<Arc<Downloads>>, StartError> {
+    let Some((installed, hub)) = cli::installed().zip(serving.hub()) else {
+        return Ok(None);
+    };
+    let downloads = Arc::new(Downloads::new(Catalog::built_in()?, installed.clone(), hub));
+    let asked = Arc::clone(&downloads);
+    thread::Builder::new()
+        .name("download".into())
+        .spawn(move || {
+            threads::give_way();
+            loop {
+                asked.next(|offer, hub| install(&installed, offer, hub).map(drop));
+            }
+        })
+        .map_err(StartError::Spawn)?;
+    Ok(Some(downloads))
 }
 
 /// Why serving ended.

@@ -5,6 +5,7 @@ mod tests;
 
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
+use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
@@ -37,6 +38,23 @@ pub struct Settings {
     config: Option<PathBuf>,
 }
 
+/// Where downloads go.
+#[derive(Clone, Debug, Args)]
+pub struct Cache {
+    /// The folder to download to, which Hugging Face's tools share; by default theirs, `hub` in `HF_HOME` or in
+    /// `~/.cache/huggingface`
+    #[arg(long, env = "HF_HUB_CACHE", value_name = "FOLDER")]
+    hub_cache: Option<PathBuf>,
+}
+
+impl Cache {
+    /// Hugging Face with the files in this folder, unless there is neither one nor a home folder.
+    #[must_use]
+    pub fn hub(&self) -> Option<Hub> {
+        Hub::of_user(self.hub_cache.clone())
+    }
+}
+
 /// How the server listens, and the model it runs.
 #[derive(Debug, Args)]
 pub struct Serving {
@@ -62,6 +80,9 @@ pub struct Serving {
 
     #[command(flatten)]
     options: ModelOptions,
+
+    #[command(flatten)]
+    cache: Cache,
 
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
@@ -117,10 +138,8 @@ pub enum Manage {
     Install {
         /// Its name in `yas catalog`, such as mistral-5-nano.compact
         name: ModelName,
-        /// The folder to download to, which Hugging Face's tools share; by default theirs, `hub` in `HF_HOME` or in
-        /// `~/.cache/huggingface`
-        #[arg(long, env = "HF_HUB_CACHE", value_name = "FOLDER")]
-        hub_cache: Option<PathBuf>,
+        #[command(flatten)]
+        cache: Cache,
         #[command(flatten)]
         settings: Settings,
     },
@@ -655,6 +674,12 @@ impl Serving {
     /// As [`ModelOptions::switched`].
     pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
         self.options.switched(name, installed)
+    }
+
+    /// Where downloads come from and go, unless there is no folder for them.
+    #[must_use]
+    pub fn hub(&self) -> Option<Hub> {
+        self.cache.hub()
     }
 
     /// The directory to serve the GUI's files from, if one is given.
