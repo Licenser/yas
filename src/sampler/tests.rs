@@ -1,5 +1,5 @@
 use super::{
-    CUT, Cuts, Recommended, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut,
+    CUT, Cuts, Recommended, Sampler, Settings, floor_at, greedy, light_weight, pick, pick_cut,
 };
 use crate::fixture::needed;
 use crate::logits::{Logits, Needs};
@@ -664,26 +664,28 @@ fn light_tokens_weigh_at_most_the_light_weight() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// A token is heavy when its scaled logit is at least `-CUT`; the floor makes that one
-    /// compare of the logit, so it must split the logits exactly where the scaled values cross.
+    /// A token lies at most `depth` temperatures deep when its scaled logit is at least `-depth`;
+    /// the floor makes that one compare of the logit, so it must split the logits exactly where the
+    /// scaled values cross.
     #[test]
-    fn the_heavy_floor_splits_where_the_scaled_logits_cross_the_cut(
+    fn the_floor_splits_where_the_scaled_logits_cross_its_depth(
         max in -100.0_f32..100.0,
+        depth in prop_oneof![Just(CUT), 0.0..CUT],
         temperature in 0.05_f32..=2.0,
         spread in vec(-150.0_f32..0.0, 32),
         steps in vec(-3..=3, 16),
     ) {
-        let floor = heavy_floor(max, temperature).unwrap();
-        let estimate = max - CUT * temperature;
+        let floor = floor_at(max, temperature, depth).unwrap();
+        let estimate = max - depth * temperature;
         let near = steps.iter().flat_map(|&s| [nudge(floor, s), nudge(estimate, s)]);
         for logit in spread.iter().map(|&s| max + s).chain(near) {
             prop_assert_eq!(
                 logit >= floor,
-                (logit - max) / temperature >= -CUT,
+                (logit - max) / temperature >= -depth,
                 "logit {} floor {}", logit, floor
             );
         }
-        prop_assert!((floor.next_down() - max) / temperature < -CUT);
+        prop_assert!((floor.next_down() - max) / temperature < -depth);
     }
 
     /// On logits shaped like the model's a draw is mostly answered from the heavy tokens alone;

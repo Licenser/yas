@@ -348,7 +348,7 @@ fn pick_heavy(
     u: f64,
     candidates: &mut Vec<(f32, u32)>,
 ) -> Option<TokenId> {
-    let floor = heavy_floor(max, temperature)?;
+    let floor = floor_at(max, temperature, CUT)?;
     candidates.resize(logits.len(), (0.0, 0));
     // A run with a heavy token is written whole and only its heavy tokens kept, without branches.
     let mut heavy = 0;
@@ -433,7 +433,7 @@ fn pick_cut(
     let weight = |logit: f32| ((logit - max) / temperature).exp().max(0.0);
     // Where `min_p` cuts every light token, those of a whole vocabulary are left unweighed.
     let heavy_only = top_k >= logits.len() && f64::from(min_p) > light_weight();
-    let floor = heavy_floor(max, temperature).filter(|_| heavy_only);
+    let floor = floor_at(max, temperature, CUT).filter(|_| heavy_only);
     let below = floor.map_or(f32::NEG_INFINITY, f32::next_down);
     likeliest(logits, below, top_k, candidates);
     for candidate in candidates.iter_mut() {
@@ -506,16 +506,16 @@ pub(crate) fn likeliest(
     candidates.sort_unstable_by_key(|&(_, id)| id);
 }
 
-/// The lowest logit whose scaled value `(logit - max) / temperature` is at least `-CUT`: the
-/// scaled value grows with the logit, so the tokens from it up are exactly the heavy ones.
-fn heavy_floor(max: f32, temperature: f32) -> Option<f32> {
+/// The lowest logit whose scaled value `(logit - max) / temperature` is at least `-depth`: the
+/// scaled value grows with the logit, so the tokens from it up are exactly those at most that deep.
+fn floor_at(max: f32, temperature: f32, depth: f32) -> Option<f32> {
     // Floats as integers in the order of `total_cmp`; the map is its own inverse.
     let flip = |bits: i32| bits ^ ((bits >> 31).cast_unsigned() >> 1).cast_signed();
     let float = |key: i32| f32::from_bits(flip(key).cast_unsigned());
-    let heavy = |key: i32| (float(key) - max) / temperature >= -CUT;
+    let within = |key: i32| (float(key) - max) / temperature >= -depth;
     let mut light = flip(f32::NEG_INFINITY.to_bits().cast_signed());
     let mut lowest = flip(max.to_bits().cast_signed());
-    if !heavy(lowest) {
+    if !within(lowest) {
         return None;
     }
     loop {
@@ -524,7 +524,7 @@ fn heavy_floor(max: f32, temperature: f32) -> Option<f32> {
             return Some(float(lowest));
         }
         let middle = light + (gap / 2).cast_signed();
-        if heavy(middle) {
+        if within(middle) {
             lowest = middle;
         } else {
             light = middle;
