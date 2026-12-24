@@ -31,7 +31,7 @@ use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
     Lane, Roundings, Slice, TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
 };
-use crate::matrix::{Matrix, Split, Tokens};
+use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
 use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
@@ -40,6 +40,7 @@ use crate::program;
 use crate::quant::Rounding;
 use crate::rows::{Activated, Biased, RowKernels, Score};
 use crate::threads::crew;
+use crate::tokens::TokenCount;
 use crate::weights::Weights;
 pub use costs::Lanes;
 use half::f16;
@@ -2118,8 +2119,14 @@ enum Step<'o> {
     Add(Add<'o>),
 }
 
-/// The floats of a token that one step of a crew job adds up.
+/// The fewest floats of a token that one step of a crew job adds up.
 const ADDED: usize = 256;
+
+/// How many of a token's `dim` floats a step adds up, for `tokens` tokens in about `tasks` steps.
+fn added_at_once(dim: usize, tokens: TokenCount, tasks: Tasks) -> usize {
+    let steps = tasks.0.div_ceil(tokens.0.max(1) as usize);
+    dim.div_ceil(steps).max(ADDED)
+}
 
 /// The products to add into some of a token's floats.
 struct Add<'o> {
@@ -2155,17 +2162,19 @@ fn adds_of<'o>(
     dim: usize,
     out: &'o mut [f32],
 ) -> Vec<Add<'o>> {
-    let mut places = vec![Vec::new(); out.len() / dim];
+    let tokens = out.len() / dim;
+    let mut places = vec![Vec::new(); tokens];
     for (expert, (group, _)) in held.iter().enumerate() {
         for (i, (_, token, _)) in group.iter().enumerate() {
             places[row(*token)].push((expert, i));
         }
     }
-    let mut adds = Vec::with_capacity(out.len().div_ceil(ADDED));
+    let at_once = added_at_once(dim, TokenCount::of(tokens), tasks());
+    let mut adds = Vec::with_capacity(tokens * dim.div_ceil(at_once));
     for (places, out) in places.into_iter().zip(out.chunks_mut(dim)) {
         let places: Arc<[_]> = places.into();
-        for (i, out) in out.chunks_mut(ADDED).enumerate() {
-            let (first, places) = (i * ADDED, places.clone());
+        for (i, out) in out.chunks_mut(at_once).enumerate() {
+            let (first, places) = (i * at_once, places.clone());
             adds.push(Add { out, first, places });
         }
     }

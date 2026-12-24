@@ -5,20 +5,22 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picked, PickedIn,
-    Picking, Picks, Router, Routes, Spread, Steps, picked_of, picks, sqrt_softplus, together_on,
+    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picked, PickedIn,
+    Picking, Picks, Router, Routes, Spread, Steps, added_at_once, picked_of, picks, sqrt_softplus,
+    together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
 use crate::gpu::{Each, Gpu, Slice, Tokens, architecture};
-use crate::matrix::{Matrix, Resident};
+use crate::matrix::{Matrix, Resident, Tasks};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
 use crate::quant::WeightType;
 use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
+use crate::tokens::TokenCount;
 use crate::weights::Weights;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
@@ -730,6 +732,21 @@ fn a_failed_step_fails_the_steps_waiting_on_it() {
         });
     }));
     assert!(job.is_err());
+}
+
+proptest! {
+    /// The sums make at most a step a token more than they are to, none too small to be worth one.
+    #[test]
+    fn sums_make_about_as_many_steps_as_the_crew_shares(
+        dim in 1_usize..8192,
+        tokens in 1_u32..8192,
+        tasks in 1_usize..2048,
+    ) {
+        let at_once = added_at_once(dim, TokenCount(tokens), Tasks(tasks));
+        prop_assert!(at_once >= ADDED);
+        let tokens = tokens as usize;
+        prop_assert!(tokens * dim.div_ceil(at_once) < tasks + tokens);
+    }
 }
 
 /// Without a limit the activations pass unclamped, as with an infinite one.
