@@ -17,6 +17,7 @@ use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
+use crate::logits::{Logits, Needs};
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
 use crate::matrix::Resident;
@@ -29,6 +30,7 @@ pub use crate::pass::reach::Rows;
 use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::probes;
+use crate::rows::{QueuedLogits, RowKernels};
 use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -135,11 +137,13 @@ impl Pending {
     }
 }
 
-/// What a forward hands out for its last `tokens` tokens: each of `layers`' input after its
-/// engram, averaged over the copies of the token's stream, as the `DSpark` stages read them; and
-/// the compressed positions each of `picks` attended to, as the `DFly2` stages read them.
+/// What a forward hands out: of the logits what `needs` names, and for its last `tokens` tokens each
+/// of `layers`' input after its engram, averaged over the copies of the token's stream, as the
+/// `DSpark` stages read them; and the compressed positions each of `picks` attended to, as the
+/// `DFly2` stages read them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Taps<'t> {
+    pub needs: Needs,
     pub layers: &'t [usize],
     pub picks: &'t [usize],
     pub tokens: usize,
@@ -148,8 +152,8 @@ pub struct Taps<'t> {
 /// What a tapped forward gives.
 #[derive(Debug)]
 pub struct Tapped {
-    /// The logits after the tokens asked for, a row of [`Model::vocab`] values a token.
-    pub logits: Vec<f32>,
+    /// The logits after each of the tokens asked for.
+    pub logits: Vec<Logits>,
     /// The rows the head read for those logits: the streams collapsed and normalized.
     pub normed: Vec<f32>,
     /// The tapped tokens' inputs, the layers' one after another: a row of `layers × dim` a token.
@@ -773,16 +777,26 @@ impl<'a> Model<'a> {
         // The head runs while the host takes in the last picks and what is tapped.
         let first = rows.first(pass.kept);
         let normed = self.collapse_on_gpu(on_gpu, &pass.last, &mut pass.streams, first)?;
-        let queued = self.head_on_gpu(gpu, &normed)?;
+        let queued = self.head_on_gpu(&on_gpu.kernels.rows, &normed, tapping.taps.needs)?;
         held.end()?;
         tapping.download(gpu)?;
         self.read(queued.normed.values()?, queued.logits)
     }
 
-    /// Queues the copies of the rows `normed` to the host and, with the head on `gpu`, of their
-    /// logits.
-    fn head_on_gpu<'g>(&self, gpu: &'g Gpu, normed: &Slice<f32>) -> Result<Queued<'g>, GpuError> {
-        let logits = || gpu.queue_download(&*self.head.apply_on_gpu(gpu, normed)?);
+    /// Queues the copies of the rows `normed` to the host and, with the head on the GPU of
+    /// `kernels`, of their logits as far as `needs` says.
+    fn head_on_gpu<'g>(
+        &self,
+        kernels: &RowKernels<'g>,
+        normed: &Slice<f32>,
+        needs: Needs,
+    ) -> Result<Queued<'g>, GpuError> {
+        let gpu = kernels.gpu;
+        let rows = normed.len() / self.config.dim;
+        let logits = || {
+            let logits = self.head.apply_on_gpu(gpu, normed)?;
+            kernels.queue_logits(&logits, rows, needs)
+        };
         Ok(Queued {
             logits: self.head.is_on(gpu).then(logits).transpose()?,
             normed: gpu.queue_download(normed)?,
@@ -790,13 +804,14 @@ impl<'a> Model<'a> {
     }
 
     /// The rows `normed` of a pass and their logits: those `queued`, or else multiplied here.
-    fn read(&self, normed: Vec<f32>, queued: Option<Download<f32>>) -> Result<Read, GpuError> {
+    fn read(&self, normed: Vec<f32>, queued: Option<QueuedLogits>) -> Result<Read, GpuError> {
         let logits = if let Some(queued) = queued {
-            queued.values()?
+            queued.read()?
         } else {
             let mut logits = vec![0.0; normed.len() / self.config.dim * self.vocab()];
             self.head.apply(&normed, &mut logits);
-            logits
+            let rows = logits.chunks_exact(self.vocab());
+            rows.map(|row| Logits::All(row.to_vec())).collect()
         };
         Ok(Read { normed, logits })
     }
@@ -868,7 +883,21 @@ impl<'a> Model<'a> {
     /// When `tokens` is empty, a token is outside the vocabulary, `sequence` is not of this model,
     /// or the tokens take it past [`Model::context`].
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
-        (self.forward_tapped(tokens, sequence, Rows::Last, Taps::default())).logits
+        (self.forward_for(tokens, sequence, Needs::All)).into_all()
+    }
+
+    /// [`Model::forward`], the logits as far as `needs` says.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_for(&self, tokens: &[TokenId], sequence: &mut Sequence, needs: Needs) -> Logits {
+        let taps = Taps {
+            needs,
+            ..Taps::default()
+        };
+        let mut tapped = self.forward_tapped(tokens, sequence, Rows::Last, taps);
+        tapped.logits.pop().expect("those after the last token")
     }
 
     /// Feeds `tokens` to `sequence` and gives the logits after each of them, a row of
@@ -878,7 +907,8 @@ impl<'a> Model<'a> {
     ///
     /// As [`Model::forward`].
     pub fn forward_each(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
-        (self.forward_tapped(tokens, sequence, Rows::Each, Taps::default())).logits
+        let tapped = self.forward_tapped(tokens, sequence, Rows::Each, Taps::default());
+        (tapped.logits.iter().flat_map(Logits::all).copied()).collect()
     }
 
     /// Feeds `tokens` to `sequence` and gives the logits after the `rows` tokens, and what `taps`
@@ -1338,7 +1368,7 @@ fn first_alone(tokens: usize, stride: usize) -> Vec<f32> {
 /// What the head reads of a pass, on its way to the host, as are the logits it gives on the GPU.
 struct Queued<'g> {
     normed: Download<'g, f32>,
-    logits: Option<Download<'g, f32>>,
+    logits: Option<QueuedLogits<'g>>,
 }
 
 /// What the head reads of a pass and gives for it.
@@ -1346,8 +1376,8 @@ struct Queued<'g> {
 struct Read {
     /// Rows collapsed and normalized.
     normed: Vec<f32>,
-    /// Their logits, once every token of the prompt is run.
-    logits: Vec<f32>,
+    /// The logits of each, once every token of the prompt is run.
+    logits: Vec<Logits>,
 }
 
 impl Read {

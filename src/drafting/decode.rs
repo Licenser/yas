@@ -6,6 +6,7 @@ mod tests;
 
 use super::{DraftCounts, DraftTimes, DraftTook};
 use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::probes;
 #[cfg(feature = "glados-program")]
@@ -64,7 +65,8 @@ pub trait Drafts: Copy {
         memory: &mut Sequence<Self::Kept>,
     ) -> Result<Option<Made>, GpuError>;
 
-    /// Reads `tokens` in `sequence` in a pass that can be taken back inside.
+    /// Reads `tokens` in `sequence` in a pass that can be taken back inside, and gives the logits as
+    /// far as `needs` says.
     ///
     /// # Errors
     ///
@@ -74,16 +76,12 @@ pub trait Drafts: Copy {
         model: &Self::Model<'_>,
         sequence: &mut Sequence<Self::Held>,
         tokens: &[TokenId],
+        needs: Needs,
     ) -> Result<Self::Pass, GpuError>;
 
     /// Keeps in `memory` what it reads of a `pass`'s token `row`, which stays, and gives the logits
     /// after it. Each is taken once, in order.
-    fn take(
-        &self,
-        pass: &mut Self::Pass,
-        row: usize,
-        memory: &mut Sequence<Self::Kept>,
-    ) -> Vec<f32>;
+    fn take(&self, pass: &mut Self::Pass, row: usize, memory: &mut Sequence<Self::Kept>) -> Logits;
 
     /// Takes `sequence` back to `to` inside its last pass, and says whether it stands there.
     ///
@@ -274,7 +272,7 @@ impl<D: Drafts> Drafting<D> {
 
     /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives the
     /// logits after it: from the step's pass when it is the next draft read, else from a pass of it
-    /// and the drafts made after it.
+    /// and the drafts made after it, whose logits are given as far as `needs` says.
     ///
     /// # Errors
     ///
@@ -285,7 +283,8 @@ impl<D: Drafts> Drafting<D> {
         sequence: &mut Sequence<D::Held>,
         token: TokenId,
         phase: Phase,
-    ) -> Result<Vec<f32>, GpuError> {
+        needs: Needs,
+    ) -> Result<Logits, GpuError> {
         if self.ahead().first() == Some(&token) {
             self.counts.kept += 1;
             return Ok(self.taken());
@@ -338,7 +337,7 @@ impl<D: Drafts> Drafting<D> {
                 (chances, further) = (Some(made.chances), made.further);
             }
         }
-        let pass = self.drafter.pass(model, sequence, &fed)?;
+        let pass = self.drafter.pass(model, sequence, &fed, needs)?;
         self.counts.read += usize::from(fed.len() > 1);
         self.counts.drafted += fed.len() - 1;
         let time = began.elapsed();
@@ -359,7 +358,7 @@ impl<D: Drafts> Drafting<D> {
     }
 
     /// Takes the next fed token as picked and gives the logits after it.
-    fn taken(&mut self) -> Vec<f32> {
+    fn taken(&mut self) -> Logits {
         let ahead = self.ahead.as_mut().expect("a step's pass");
         ahead.taken += 1;
         self.drafter

@@ -7,6 +7,7 @@ use crate::fixture::assert_close;
 use crate::gpu::{
     Bytes, Gpu, GpuError, Own, own_of_each_architecture, several_of_each_architecture,
 };
+use crate::logits::{Logits, Needs};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::model::Model as Loaded;
@@ -57,8 +58,8 @@ fn position(at: usize) -> Position {
 fn read(model: &Model, sequence: &mut Sequence, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
     let (mut logits, mut at) = (Vec::new(), 0);
     for &chunk in chunks {
-        let rows = model.forward_each(&tokens[at..at + chunk], sequence);
-        logits.extend(rows.unwrap().into_iter().flatten());
+        let rows = model.forward_each(&tokens[at..at + chunk], sequence, Needs::All);
+        logits.extend(rows.unwrap().into_iter().flat_map(Logits::into_all));
         at += chunk;
     }
     assert_eq!(at, tokens.len(), "chunks of all the tokens");
@@ -203,7 +204,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let mut sequence = part.sequence();
             let timed = places.on_trial(|| {
                 tokens.chunks(1).any(|token| {
-                    part.forward_each(token, &mut sequence).unwrap();
+                    (part.forward_each(token, &mut sequence, Needs::All)).unwrap();
                     places.logits_given(Some(Instant::now()));
                     places.steps_are_timed()
                 })
@@ -215,8 +216,8 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let (mut off, mut planned) = (Vec::new(), 0);
             for token in tokens.chunks(1) {
                 let [by_plan, with_all] = &mut sequences;
-                let got = part.forward_each(token, by_plan).unwrap().remove(0);
-                let want = whole.forward_each(token, with_all).unwrap().remove(0);
+                let got = part.forward(token, by_plan).unwrap();
+                let want = whole.forward(token, with_all).unwrap();
                 places.logits_given(Some(Instant::now()));
                 planned += usize::from(places.by_plan());
                 let length = |values: &mut dyn Iterator<Item = f32>| {
@@ -583,13 +584,13 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
                 .iter()
                 .map(|d| id((d.token.0 as usize + 1) % VOCAB));
             fed.extend(passed);
-            let rows = model.forward_each(&fed, &mut drafting).unwrap();
-            got.extend(rows.into_iter().take(1 + kept).flatten());
+            let rows = model.forward_each(&fed, &mut drafting, Needs::All).unwrap();
+            got.extend(rows.into_iter().take(1 + kept).flat_map(Logits::into_all));
             at += 1 + kept;
             assert!(model.cut(&mut drafting, position(at)).unwrap(), "{what}");
             assert_eq!(drafting.next(), position(at), "{what}");
             model
-                .forward_each(&tokens[at - 1 - kept..at], &mut kept_only)
+                .forward_each(&tokens[at - 1 - kept..at], &mut kept_only, Needs::All)
                 .unwrap();
         }
         assert!(at > prompt + 30, "steps through most of the text");
@@ -613,8 +614,8 @@ fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
             let ahead = drafting.ahead().first().filter(|_| step % 3 != 0);
             let token = *ahead.unwrap_or(token);
             let want = model.forward(&[token], &mut plain).unwrap();
-            let got = (drafting.next(model, &mut sequence, token, Phase::Answer)).unwrap();
-            assert!(bits(&got) == bits(&want), "step {step}");
+            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All);
+            assert!(bits(got.unwrap().all()) == bits(&want), "step {step}");
         }
         let counts = drafting.counts();
         assert!(

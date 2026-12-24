@@ -14,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 use yas::cli::{self, ChosenError, ModelOptions};
 use yas::engine::trial;
 use yas::gpu::{Gpu, GpuError};
+use yas::logits::Needs;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model::{Drafting, Model};
 use yas::openai::{Content, Message, Thinking};
@@ -236,7 +237,7 @@ impl Bench<'_, '_> {
         }
         let mut replays = Vec::new();
         for repeat in 1..=self.repeats {
-            let replayed = self.replay(drafting, Logits::Skip)?;
+            let replayed = self.replay(drafting, Logits::Read(Needs::Greedy))?;
             println!(
                 "repeat {repeat}{with}: prompt of {} tokens at {:.1} tok/s in {:.1} ms; decode of {} tokens at {}, {}",
                 self.prompt.tokens.len(),
@@ -286,7 +287,7 @@ impl Bench<'_, '_> {
         let mut timed = Vec::new();
         for (repeat, variant) in variant::alternating(self.repeats).enumerate() {
             variant::set(variant);
-            let replayed = self.replay(None, Logits::Skip)?;
+            let replayed = self.replay(None, Logits::Read(Needs::Greedy))?;
             let read = speed(self.prompt.tokens.len(), replayed.prompt);
             let ms = per_token(&replayed.steps);
             let agreed = replayed.agreed.0;

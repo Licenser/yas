@@ -1,6 +1,7 @@
 use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
+use crate::logits::Logits;
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
 };
@@ -134,12 +135,12 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
     let (mut fed, mut phases) = (Vec::new(), Vec::new());
     // One logit beyond the vocabulary, so the model can give a token the tokenizer does not know.
     let vocab = VOCABULARY.tokens.len() + 1;
-    let model = |tokens: &[TokenId], phase| {
+    let model = |tokens: &[TokenId], phase, _| {
         let mut logits = vec![0.0; vocab];
         logits[script.get(fed.len()).map_or(EOS, |&t| t) as usize] = 1.0;
         fed.push(tokens.to_vec());
         phases.push(phase);
-        logits
+        Logits::All(logits)
     };
     let answered = answer(
         jobs.recv().unwrap(),

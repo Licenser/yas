@@ -265,7 +265,7 @@ macro_rules! next_token {
             /// Its rows lie in the model's sequence.
             type Kept = ();
             /// The logits after each token.
-            type Pass = Vec<Vec<f32>>;
+            type Pass = Vec<$crate::logits::Logits>;
 
             fn memory(&self) -> $crate::sequence::Sequence<()> {
                 $crate::sequence::Sequence::new((), $crate::tokens::TokenCount(u32::MAX))
@@ -316,16 +316,17 @@ macro_rules! next_token {
                 model: &$model<'_>,
                 sequence: &mut $crate::sequence::Sequence<$held>,
                 tokens: &[$crate::tokens::TokenId],
-            ) -> Result<Vec<Vec<f32>>, $crate::gpu::GpuError> {
-                model.forward_each(tokens, sequence)
+                needs: $crate::logits::Needs,
+            ) -> Result<Vec<$crate::logits::Logits>, $crate::gpu::GpuError> {
+                model.forward_each(tokens, sequence, needs)
             }
 
             fn take(
                 &self,
-                pass: &mut Vec<Vec<f32>>,
+                pass: &mut Vec<$crate::logits::Logits>,
                 row: usize,
                 _: &mut $crate::sequence::Sequence<()>,
-            ) -> Vec<f32> {
+            ) -> $crate::logits::Logits {
                 ::std::mem::take(&mut pass[row])
             }
 

@@ -1,5 +1,6 @@
 use super::{state_bytes, token_bytes};
 use crate::gpu::own_of_each_architecture;
+use crate::logits::Needs;
 use crate::nemochonk::fixture::{EXPERTS, FLOATING, LEVELLED, among, on_each};
 use crate::nemochonk::moe::FEW;
 use crate::sequence::MARKS;
@@ -42,7 +43,7 @@ fn a_sequence_holds_what_is_counted_for_its_states() {
         let gpu = model.gpu();
         let mut sequence = model.sequence();
         for _ in 0..=MARKS {
-            (model.forward_each(&[TokenId(7); FEW], &mut sequence)).unwrap();
+            (model.forward_each(&[TokenId(7); FEW], &mut sequence, Needs::All)).unwrap();
             assert!(sequence.mark(Some(gpu)).unwrap());
         }
         let rows = sequence.room() * model.config().row_bytes(true).0;

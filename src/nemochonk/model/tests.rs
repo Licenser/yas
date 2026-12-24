@@ -3,6 +3,7 @@ use crate::attention::kept::Precision;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{Bytes, Own, own_of_each_architecture, several_of_each_architecture};
+use crate::logits::{Logits, Needs};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::model_files::ModelFiles;
@@ -45,8 +46,8 @@ fn read(model: &Model, sequence: &mut Sequence, tokens: &[TokenId], chunks: &[us
     let (mut logits, mut rest) = (Vec::new(), tokens);
     for &chunk in chunks {
         let (pass, after) = rest.split_at(chunk);
-        let rows = model.forward_each(pass, sequence).unwrap();
-        logits.extend(rows.into_iter().flatten());
+        let rows = model.forward_each(pass, sequence, Needs::All).unwrap();
+        logits.extend(rows.into_iter().flat_map(Logits::into_all));
         rest = after;
     }
     assert!(rest.is_empty(), "chunks of all the tokens");
@@ -225,7 +226,7 @@ fn a_long_prompt_is_read_in_even_passes() {
             let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
             let mut sequence = model.sequence();
             let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
-            model.forward_each(first, &mut sequence).unwrap();
+            (model.forward_each(first, &mut sequence, Needs::All)).unwrap();
             let cut = model.forward(last, &mut sequence).unwrap();
             assert!(bits(&whole) == bits(&cut), "{more} tokens more");
             assert_eq!(sequence.next().0 as usize, tokens.len());
@@ -301,7 +302,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let mut sequence = part.sequence();
             let timed = places.on_trial(|| {
                 tokens.chunks(1).any(|token| {
-                    part.forward_each(token, &mut sequence).unwrap();
+                    (part.forward_each(token, &mut sequence, Needs::All)).unwrap();
                     places.logits_given(Some(Instant::now()));
                     places.steps_are_timed()
                 })
@@ -313,8 +314,8 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
             let (mut off, mut planned) = (Vec::new(), 0);
             for token in tokens.chunks(1) {
                 let [by_plan, with_all] = &mut sequences;
-                let got = part.forward_each(token, by_plan).unwrap().remove(0);
-                let want = whole.forward_each(token, with_all).unwrap().remove(0);
+                let got = part.forward(token, by_plan).unwrap();
+                let want = whole.forward(token, with_all).unwrap();
                 places.logits_given(Some(Instant::now()));
                 planned += usize::from(places.by_plan());
                 let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();

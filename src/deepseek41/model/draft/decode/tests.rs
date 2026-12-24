@@ -3,6 +3,7 @@ use crate::deepseek41::model::Model;
 use crate::deepseek41::model::draft::{DraftMemory, Drafter, Drafting};
 use crate::deepseek41::model::tests::one_card;
 use crate::gpu::Gpu;
+use crate::logits::Needs;
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
@@ -91,7 +92,8 @@ fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
                 _ => TokenId(token),
             };
             let want = model.forward(&[token], &mut plain);
-            let got = drafting.next(&model, &mut sequence, token, Phase::Answer).unwrap();
+            let got = drafting.next(&model, &mut sequence, token, Phase::Answer, Needs::All);
+            let got = got.unwrap().into_all();
             prop_assert_eq!(bits(&got), bits(&want), "after {:?}", token);
         }
         drafting.settle(&model, &mut sequence).unwrap();
@@ -139,8 +141,10 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
         let mut sequence = model.sequence();
         let mut drafting = Drafting::new(drafter, chooser, CONTEXT);
         let first = drafting.read(&model, &mut sequence, prompt).unwrap();
-        let next =
-            &mut |token| (drafting.next(&model, &mut sequence, token, Phase::Answer)).unwrap();
+        let next = &mut |token| {
+            let logits = drafting.next(&model, &mut sequence, token, Phase::Answer, Needs::All);
+            logits.unwrap().into_all()
+        };
         let kind = drafter.settings().kind;
         assert_eq!(answer(next, first), want, "{kind:?} {told}");
     }
@@ -193,7 +197,7 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
         let marked = block(6, &mut drafting.memory);
         for token in &tokens[6..9] {
             drafting
-                .next(&model, &mut sequence, *token, Phase::Answer)
+                .next(&model, &mut sequence, *token, Phase::Answer, Needs::All)
                 .unwrap();
         }
         let latest = block(9, &mut drafting.memory);
@@ -201,7 +205,7 @@ fn a_copy_of_a_drafting_drafts_as_its_original() {
         assert!(saved.bytes().0 > 0, "what the copy takes");
         for token in &tokens[9..12] {
             drafting
-                .next(&model, &mut sequence, *token, Phase::Answer)
+                .next(&model, &mut sequence, *token, Phase::Answer, Needs::All)
                 .unwrap();
         }
         let mut copy = saved.restore().unwrap();
@@ -218,7 +222,7 @@ fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
     let mut want = Drafting::new(drafter, Chooser::Always(Plan::Count(5)), CONTEXT);
     want.read(model, &mut straight, &tokens[..6]).unwrap();
     let logits = want
-        .next(model, &mut straight, tokens[6], Phase::Answer)
+        .next(model, &mut straight, tokens[6], Phase::Answer, Needs::All)
         .unwrap();
     assert!(!want.ahead().is_empty(), "drafts after a read");
     let mut sequence = model.sequence();
@@ -229,15 +233,15 @@ fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
     drafting.mark().unwrap();
     for token in &tokens[6..10] {
         drafting
-            .next(model, &mut sequence, *token, Phase::Answer)
+            .next(model, &mut sequence, *token, Phase::Answer, Needs::All)
             .unwrap();
     }
     drafting.settle(model, &mut sequence).unwrap();
     let back = sequence.rewind(model.gpu(), marked).unwrap().unwrap();
     drafting.rewind(back);
     let got = drafting
-        .next(model, &mut sequence, tokens[6], Phase::Answer)
+        .next(model, &mut sequence, tokens[6], Phase::Answer, Needs::All)
         .unwrap();
     assert_eq!(drafting.ahead(), want.ahead(), "the same drafts");
-    assert_eq!(bits(&got), bits(&logits));
+    assert_eq!(bits(got.all()), bits(logits.all()));
 }

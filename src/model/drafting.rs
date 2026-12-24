@@ -4,6 +4,7 @@ use super::{Model, Sequence};
 use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::{self, DraftCounts, DraftTook};
 use crate::gpu::{Bytes, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::{nemochonk, qwen4};
@@ -147,8 +148,11 @@ impl Drafting<'_, '_> {
         sequence: &mut Sequence,
         token: TokenId,
         phase: Phase,
-    ) -> Result<Vec<f32>, GpuError> {
-        beside!(self, model, sequence, drafting => drafting.next(model, sequence, token, phase))
+        needs: Needs,
+    ) -> Result<Logits, GpuError> {
+        beside!(self, model, sequence, drafting => {
+            drafting.next(model, sequence, token, phase, needs)
+        })
     }
 
     /// As [`drafting::Drafting::settle`].

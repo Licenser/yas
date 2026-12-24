@@ -1,5 +1,7 @@
 use super::{Drafting, Drafts, Made};
+use crate::fixture::needed;
 use crate::gpu::{Gpu, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::sequence::{Parts, Sequence, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -73,7 +75,7 @@ impl Drafts for Toy {
     type Model<'m> = ();
     type Held = Read;
     type Kept = Read;
-    type Pass = (Vec<TokenId>, Vec<Vec<f32>>);
+    type Pass = (Vec<TokenId>, Vec<Vec<f32>>, Needs);
 
     fn memory(&self) -> Sequence<Read> {
         unread()
@@ -127,19 +129,20 @@ impl Drafts for Toy {
         (): &(),
         sequence: &mut Sequence<Read>,
         tokens: &[TokenId],
+        needs: Needs,
     ) -> Result<Self::Pass, GpuError> {
-        Ok((tokens.to_vec(), pass(sequence, tokens, true)))
+        Ok((tokens.to_vec(), pass(sequence, tokens, true), needs))
     }
 
     fn take(
         &self,
-        (tokens, logits): &mut Self::Pass,
+        (tokens, logits, needs): &mut Self::Pass,
         row: usize,
         memory: &mut Sequence<Read>,
-    ) -> Vec<f32> {
+    ) -> Logits {
         memory.parts_mut().0.push(tokens[row]);
         memory.read_to(end(logits[row].len()));
-        std::mem::take(&mut logits[row])
+        needed(&logits[row], *needs)
     }
 
     fn cut(&self, (): &(), sequence: &mut Sequence<Read>, to: Position) -> Result<bool, GpuError> {
@@ -189,13 +192,21 @@ fn chooser() -> impl Strategy<Value = Chooser> {
     ]
 }
 
+fn needs() -> impl Strategy<Value = Needs> {
+    prop_oneof![
+        Just(Needs::All),
+        Just(Needs::Greedy),
+        (1..8_usize).prop_map(Needs::Likeliest)
+    ]
+}
+
 /// Whatever a drafter drafts, a chooser reads and a sampler picks, each token gets the logits that the
-/// tokens before it give alone; once settled the sequence has read what was picked and no more, and
+/// tokens before it give alone, as far as the sampler needs them; once settled the sequence has read what was picked and no more, and
 /// the drafter keeps the latest of it. Each token of the sampler starts a step or was a draft kept,
 /// and the drafts counted as read are those that steps leave ahead.
 #[test]
 fn decoding_with_drafts_is_decoding_without() {
-    proptest!(|(makes in 0..8_usize, chooser in chooser(), events in events())| {
+    proptest!(|(makes in 0..8_usize, chooser in chooser(), needs in needs(), events in events())| {
         let mut read: Vec<TokenId> = Vec::new();
         let mut sequence = unread();
         let mut drafting = Drafting::new(Toy(makes), chooser, CONTEXT);
@@ -219,8 +230,8 @@ fn decoding_with_drafts_is_decoding_without() {
                     read.push(token);
                     picked += 1;
                     let before = drafting.counts();
-                    let got = drafting.next(&(), &mut sequence, token, Phase::Answer).unwrap();
-                    prop_assert_eq!(got, logits(&read));
+                    let got = drafting.next(&(), &mut sequence, token, Phase::Answer, needs);
+                    prop_assert_eq!(got.unwrap(), needed(&logits(&read), needs));
                     let counts = drafting.counts();
                     prop_assert_eq!(counts.steps + counts.kept, picked);
                     if counts.steps > before.steps {
@@ -258,7 +269,7 @@ fn decoding_with_drafts_is_decoding_without() {
 /// Has `drafting` start a step in `sequence` that keeps no draft of the one before, and gives
 /// whether it read drafts.
 fn fails(drafting: &mut Drafting<Toy>, sequence: &mut Sequence<Read>) -> bool {
-    (drafting.next(&(), sequence, TokenId(8), Phase::Answer)).unwrap();
+    (drafting.next(&(), sequence, TokenId(8), Phase::Answer, Needs::All)).unwrap();
     !drafting.ahead().is_empty()
 }
 

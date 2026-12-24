@@ -24,6 +24,7 @@ use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
+use crate::logits::{Logits, Needs};
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
@@ -551,10 +552,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
     }
 
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
-    /// of no tokens those kept at its end. It marks the sequence at the places of `marks` among
-    /// the tokens: in front of user turns and of a trailer, the tokens in front of each read in a
-    /// pass of their own, and at the end, where it keeps the logits. The drafts after a token the
-    /// sampler picked are those of `phase`.
+    /// of no tokens those kept at its end: after a token the sampler picked as far as `needs` says,
+    /// else all. It marks the sequence at the places of `marks` among the tokens: in front of user
+    /// turns and of a trailer, the tokens in front of each read in a pass of their own, and at the
+    /// end, where it keeps the logits. The drafts after a token the sampler picked are those of
+    /// `phase`.
     ///
     /// # Errors
     ///
@@ -567,15 +569,16 @@ impl<'d, 'a> Conversation<'d, 'a> {
         &mut self,
         tokens: &[TokenId],
         phase: Phase,
+        needs: Needs,
         model: &Model,
         marks: &Marks,
-    ) -> Result<Vec<f32>, GpuError> {
+    ) -> Result<Logits, GpuError> {
         let held = self.read.len();
         let reached = Position::after(held + tokens.len());
         if tokens.is_empty() {
             let kept = self.marked.last().filter(|(at, _)| *at == reached);
             let (_, logits) = kept.expect("the logits at the mark a prompt ends at");
-            return Ok(logits.clone());
+            return Ok(Logits::All(logits.clone()));
         }
         self.read.extend_from_slice(tokens);
         // A token past the prompt's end is one the sampler picked.
@@ -583,9 +586,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
             && held >= marks.end.0 as usize
         {
             probes::token_next(*token, phase == Phase::Thinking);
-            if let Some(drafting) = &mut self.drafts {
-                return drafting.next(model, &mut self.sequence, *token, phase);
-            }
+            return match &mut self.drafts {
+                Some(drafting) => drafting.next(model, &mut self.sequence, *token, phase, needs),
+                None => model.forward_for(tokens, &mut self.sequence, needs),
+            };
         }
         let mut from = 0;
         if Position::after(held) < marks.end {
@@ -612,7 +616,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             }
             self.marked.push((marks.end, logits.clone()));
         }
-        Ok(logits)
+        Ok(Logits::All(logits))
     }
 
     /// Feeds `tokens` of a prompt to the sequence in `model` and gives the logits after the last.
@@ -1152,13 +1156,13 @@ fn answer<'d, 'a>(
     (model.places()).answers();
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
-    let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
+    let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase, needs| {
         model.places().logits_given(gave);
         let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
             let held = conversation.read.len();
             let reads = Position::after(held)..Position::after(held + tokens.len());
             idle.fit(model, &mut conversation.sequence, &reads);
-            conversation.feed(tokens, phase, model, &marks)
+            conversation.feed(tokens, phase, needs, model, &marks)
         };
         let mut logits = feed(conversation, tokens);
         if let Err(err @ GpuError::GaveUp) = &logits {

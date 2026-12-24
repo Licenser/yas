@@ -5,13 +5,15 @@ use yas_plan::drafting::StepCosts;
 mod tests;
 
 use super::{Drafter, Handout, Kept};
-use crate::deepseek41::model::{Model, Remembered, Rows, Sequence, Tapped};
+use crate::deepseek41::model::{Model, Remembered, Rows, Sequence, Tapped, Taps};
 use crate::drafting::{Drafts, Made};
 use crate::gpu::{Gpu, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
 use crate::sequence;
 use crate::tokens::{Position, TokenId};
+use std::mem;
 
 /// The chance of each draft that it and all before it hit, by the drafter's `confidence`.
 pub(super) fn chances(confidence: &[f32]) -> Vec<f32> {
@@ -57,7 +59,7 @@ impl Drafts for &Drafter<'_> {
         memory: &mut sequence::Sequence<Kept>,
     ) -> Result<Vec<f32>, GpuError> {
         let taps = self.taps(self.reads(tokens.len()));
-        let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
+        let mut tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
         let handout = Handout {
             last: Position(sequence.next().0 - 1),
             hidden: &tapped.hidden,
@@ -65,7 +67,8 @@ impl Drafts for &Drafter<'_> {
             picks: tapped.picks.last().map_or(&[], Vec::as_slice),
         };
         self.keep(handout, memory);
-        Ok(tapped.logits)
+        let logits = tapped.logits.pop().expect("those after the last token");
+        Ok(logits.into_all())
     }
 
     fn draft(
@@ -90,15 +93,20 @@ impl Drafts for &Drafter<'_> {
         model: &Model,
         sequence: &mut Sequence,
         tokens: &[TokenId],
+        needs: Needs,
     ) -> Result<Pass, GpuError> {
+        let taps = Taps {
+            needs,
+            ..self.taps(tokens.len())
+        };
         Ok(Pass {
             at: sequence.next(),
             tokens: tokens.len(),
-            tapped: model.forward_tapped(tokens, sequence, Rows::Each, self.taps(tokens.len())),
+            tapped: model.forward_tapped(tokens, sequence, Rows::Each, taps),
         })
     }
 
-    fn take(&self, pass: &mut Pass, row: usize, memory: &mut sequence::Sequence<Kept>) -> Vec<f32> {
+    fn take(&self, pass: &mut Pass, row: usize, memory: &mut sequence::Sequence<Kept>) -> Logits {
         let Pass { at, tokens, tapped } = pass;
         let of = |all: &[f32]| {
             let width = all.len() / *tokens;
@@ -111,7 +119,7 @@ impl Drafts for &Drafter<'_> {
             picks: tapped.picks.get(row).map_or(&[], Vec::as_slice),
         };
         self.keep(handout, memory);
-        tapped.logits[of(&tapped.logits)].to_vec()
+        mem::take(&mut tapped.logits[row])
     }
 
     fn cut(&self, model: &Model, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {

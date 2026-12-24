@@ -9,6 +9,7 @@ use crate::gpu::{
     Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, own_of_each_cuda_architecture,
     several_of_each_architecture,
 };
+use crate::logits::Logits;
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::pass::length::SLACK;
@@ -151,7 +152,7 @@ fn tapped(
             ..Taps::default()
         };
         let got = model.forward_tapped(&tokens[start..start + chunk], &mut sequence, rows, taps);
-        logits.extend(got.logits);
+        logits.extend(got.logits.into_iter().flat_map(Logits::into_all));
         hidden.extend(got.hidden);
         start += chunk;
     }
@@ -220,7 +221,7 @@ fn handed(
             }
         }
         normed.extend(got.normed);
-        logits.extend(got.logits);
+        logits.extend(got.logits.into_iter().flat_map(Logits::into_all));
         start += chunk.len();
     }
     (picks, normed, logits)

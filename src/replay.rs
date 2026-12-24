@@ -7,11 +7,13 @@ mod tests;
 use crate::drafting::DraftCounts;
 use crate::engine::Conversation;
 use crate::gpu::{Gpu, GpuError};
+use crate::logits::{self, Needs};
 use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
 use crate::probes;
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
+use crate::sampler;
 use crate::tokens::{TokenCount, TokenId};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -76,10 +78,11 @@ impl fmt::Display for Hash {
 /// Whether a replay hashes the logits, between the timed passes.
 #[derive(Clone, Copy, Debug)]
 pub enum Logits<'a> {
-    /// Hashes them once these GPUs finished all their work, copies of experts included. A differing
-    /// hash counts only where one card holds every expert: elsewhere a step takes a plan once made.
+    /// Has the model give them all and hashes them once these GPUs finished all their work, copies of experts
+    /// included. A differing hash counts only where one card holds every expert: elsewhere a step takes a plan once made.
     Hash(&'a [Gpu]),
-    Skip,
+    /// Has the model give what a sampler needs of them.
+    Read(Needs),
 }
 
 /// The model's greedy answer to `prompt`, `count` tokens long, past any end of text.
@@ -97,7 +100,7 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
     let mut logits = next(prompt);
     let mut answer = Vec::new();
     while answer.len() < count.0 as usize {
-        let token = best(&logits);
+        let token = sampler::greedy(&logits);
         answer.push(token);
         if answer.len() < count.0 as usize {
             logits = next(&[token]);
@@ -123,14 +126,18 @@ pub fn replay(
     answer: &[TokenId],
     logits: Logits,
 ) -> Result<Replay, GpuError> {
+    let needs = match logits {
+        Logits::Hash(_) => Needs::All,
+        Logits::Read(needs) => needs,
+    };
     let mut hashes = Vec::new();
-    let mut note = |of: &[f32]| match logits {
+    let mut note = |of: &logits::Logits| match logits {
         Logits::Hash(gpus) => {
             gpus.iter().try_for_each(Gpu::synchronize)?;
-            hashes.push(Hash::of(of));
+            hashes.push(Hash::of(of.all()));
             Ok(())
         }
-        Logits::Skip => Ok::<(), GpuError>(()),
+        Logits::Read(_) => Ok::<(), GpuError>(()),
     };
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
     let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
@@ -141,7 +148,7 @@ pub fn replay(
     let mut feed = |conversation: &mut Conversation<'_, '_>, tokens: &[TokenId], phase| {
         model.places().logits_given(gave);
         let start = Instant::now();
-        let logits = conversation.feed(tokens, phase, model, &marks)?;
+        let logits = conversation.feed(tokens, phase, needs, model, &marks)?;
         let end = Instant::now();
         gave = Some(end);
         Ok::<_, GpuError>((logits, end - start))
@@ -151,7 +158,7 @@ pub fn replay(
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
     let mut greedy = None;
     for &token in answer {
-        if best(&last) == token {
+        if last.greedy() == token {
             agreed += 1;
         } else {
             greedy.get_or_insert(steps.len());
@@ -197,23 +204,15 @@ pub fn draft_everywhere(
     model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     probes::answer_start(TokenCount::of(prompt.tokens.len()));
-    conversation.feed(&prompt.tokens, stage.phase(), model, &marks)?;
+    conversation.feed(&prompt.tokens, stage.phase(), Needs::All, model, &marks)?;
     let mut drafts = DraftCounts::default();
     for &token in answer {
         stage = form.after(stage, token);
-        conversation.feed(&[token], stage.phase(), model, &marks)?;
+        conversation.feed(&[token], stage.phase(), Needs::All, model, &marks)?;
         drafts = conversation.settle(model, DraftCounts::default())?;
     }
     probes::answer_done();
     Ok(drafts)
-}
-
-/// The token of the highest logit.
-fn best(logits: &[f32]) -> TokenId {
-    let (index, _) = (logits.iter().enumerate())
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .expect("a logit a token");
-    TokenId(u32::try_from(index).expect("the vocabulary fits in u32"))
 }
 
 /// `tokens` as bytes, each a little-endian u32.

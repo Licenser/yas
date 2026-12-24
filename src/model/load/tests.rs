@@ -6,6 +6,7 @@ use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
 use crate::experts::places::{Places, Settings};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
+use crate::logits::Needs;
 use crate::model::asked::tests::nothing;
 use crate::model::{self, Model, Sequence};
 use crate::model_files::fixture::{model, parts};
@@ -204,9 +205,9 @@ fn a_drafters_file_brings_the_next_token_layer() {
         drafting.read(model, &mut sequence, prompt).unwrap();
         model.forward(prompt, &mut plain).unwrap();
         for &token in rest {
-            let got = drafting.next(model, &mut sequence, token, Phase::Answer);
+            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All);
             let want = model.forward(&[token], &mut plain).unwrap();
-            assert!(got.unwrap() == want, "the logits without drafts");
+            assert!(got.unwrap().all() == want, "the logits without drafts");
         }
         drafts_after(model, &mut sequence)
     };

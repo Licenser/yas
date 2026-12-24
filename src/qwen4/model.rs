@@ -21,6 +21,7 @@ use crate::experts::{self, Expert, Picking, Router};
 use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, Tokens, View};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
+use crate::logits::{Logits, Needs};
 use crate::lookup::{self, LookedUp, Lookup};
 use crate::lora::Loras;
 use crate::matrix::{Matrix, Table};
@@ -42,7 +43,6 @@ use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
-use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
@@ -943,12 +943,31 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<f32>, GpuError> {
-        let mut rows = self.forward_rows(tokens, sequence, false)?;
+        let logits = self.forward_for(tokens, sequence, Needs::All)?;
+        Ok(logits.into_all())
+    }
+
+    /// [`Model::forward`], the logits as far as `needs` says.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_for(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        needs: Needs,
+    ) -> Result<Logits, GpuError> {
+        let mut rows = self.forward_rows(tokens, sequence, false, needs)?;
         Ok(rows.pop().unwrap_or_default())
     }
 
     /// Runs `tokens` through the model after the sequence's earlier tokens, as
-    /// [`Model::forward`] does; the logits after each of them, a row of the vocabulary each.
+    /// [`Model::forward`] does; the logits after each of them, as far as `needs` says.
     ///
     /// # Errors
     ///
@@ -961,12 +980,13 @@ impl<'a> Model<'a> {
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
-    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        needs: Needs,
+    ) -> Result<Vec<Logits>, GpuError> {
         let mut logits = Vec::with_capacity(tokens.len());
         let mut rest = tokens;
         while !rest.is_empty() {
             let (pass, after) = self.next_pass(rest, sequence);
-            logits.extend(self.forward_rows(pass, sequence, true)?);
+            logits.extend(self.forward_rows(pass, sequence, true, needs)?);
             rest = after;
         }
         Ok(logits)
@@ -995,19 +1015,20 @@ impl<'a> Model<'a> {
     }
 
     /// Runs `tokens` in as few passes as fit; the logits after the last token, or after each token of
-    /// the last pass where `each`, a vector a row.
+    /// the last pass where `each`, as far as `needs` says.
     fn forward_rows(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
         each: bool,
-    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        needs: Needs,
+    ) -> Result<Vec<Logits>, GpuError> {
         if !self.table_on_disk {
-            return self.run_passes(tokens, sequence, each);
+            return self.run_passes(tokens, sequence, each, needs);
         }
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts().notes.lookback.clone());
         lookup::reading_ahead(&[self.lookup(&hashes)], || {
-            self.run_passes(tokens, sequence, each)
+            self.run_passes(tokens, sequence, each, needs)
         })
     }
 
@@ -1026,7 +1047,8 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
         each: bool,
-    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        needs: Needs,
+    ) -> Result<Vec<Logits>, GpuError> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -1061,11 +1083,9 @@ impl<'a> Model<'a> {
         let Read { x, .. } = self.read_on(&mut last.into(), &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
-        let logits = self.gpu.queue_download(&*logits)?;
+        let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
         held.end()?;
         let logits = logits.read()?;
-        let each = logits.len() / rows;
-        let logits = crew().map(logits.chunks_exact(each).collect(), <[f32]>::to_vec);
         // The pass that reads a step's drafts checks the reads that made them too.
         self.kernels.check_reads()?;
         probes::head_done();

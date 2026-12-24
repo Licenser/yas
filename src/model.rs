@@ -10,6 +10,7 @@ mod drafting;
 use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::nemochonk;
 use crate::qwen4;
 use crate::stats::ExpertCount;
@@ -160,13 +161,34 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<f32>, GpuError> {
+        let logits = self.forward_for(tokens, sequence, Needs::All)?;
+        Ok(logits.into_all())
+    }
+
+    /// [`Model::forward`], the logits as far as `needs` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::forward`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_for(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        needs: Needs,
+    ) -> Result<Logits, GpuError> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
-                Ok(model.forward(tokens, sequence))
+                Ok(model.forward_for(tokens, sequence, needs))
             }
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.forward(tokens, sequence),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                model.forward_for(tokens, sequence, needs)
+            }
             (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
-                model.forward(tokens, sequence)
+                model.forward_for(tokens, sequence, needs)
             }
             _ => panic!("a sequence of another model"),
         }

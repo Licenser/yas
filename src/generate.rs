@@ -6,6 +6,7 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
+use crate::logits::{Logits, Needs};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
 use crate::payoff::Phase;
@@ -38,14 +39,14 @@ pub struct Answered {
 }
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
-/// reads what follows, told its phase, and gives the logits after it; `context` bounds prompt and
-/// answer together. Gives what the answer came to.
+/// reads what follows, told its phase, and gives the logits after it as far as it is told the answer
+/// needs them; `context` bounds prompt and answer together. Gives what the answer came to.
 pub fn answer(
     job: Job,
     read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    mut next: impl FnMut(&[TokenId], Phase) -> Vec<f32>,
+    mut next: impl FnMut(&[TokenId], Phase, Needs) -> Logits,
 ) -> Answered {
     let Job {
         mut request,
@@ -82,8 +83,8 @@ pub fn answer(
         kept: read,
         ..Pace::default()
     };
-    let ended = generation.run(unread, |tokens, phase| {
-        pace.time(tokens, &mut |tokens: &[TokenId]| next(tokens, phase))
+    let ended = generation.run(unread, |tokens, phase, needs| {
+        pace.time(tokens, &mut |tokens: &[TokenId]| next(tokens, phase, needs))
     });
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
@@ -132,11 +133,7 @@ pub struct Pace {
 
 impl Pace {
     /// Gives `next`'s logits for `tokens`, timing the call.
-    fn time(
-        &mut self,
-        tokens: &[TokenId],
-        next: &mut impl FnMut(&[TokenId]) -> Vec<f32>,
-    ) -> Vec<f32> {
+    fn time(&mut self, tokens: &[TokenId], next: &mut impl FnMut(&[TokenId]) -> Logits) -> Logits {
         let begun = Instant::now();
         let logits = next(tokens);
         let fed = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
@@ -257,25 +254,30 @@ impl Generation<'_> {
     fn run(
         mut self,
         unread: Vec<TokenId>,
-        mut next: impl FnMut(&[TokenId], Phase) -> Vec<f32>,
+        mut next: impl FnMut(&[TokenId], Phase, Needs) -> Logits,
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
+        // Log probabilities are shares of the whole vocabulary's.
+        let needs = match self.scores {
+            Some(_) => Needs::All,
+            None => self.sampler.needs(),
+        };
         loop {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
             }
             let phase = self.stage.phase();
-            let mut logits = next(&fed, phase);
+            let mut logits = next(&fed, phase, needs);
             // The sampler weighs the logits in place; the scores are of the model's own.
             let scoring = self.scores.is_some() && phase == Phase::Answer;
-            let own = scoring.then(|| logits.clone());
+            let own = scoring.then(|| logits.all().to_vec());
             probes::sample_start();
             let token = match self.overdue() {
                 Some(end) => {
                     self.sampler.take(end);
                     end
                 }
-                None => self.sampler.sample(&mut logits),
+                None => self.sampler.pick(&mut logits),
             };
             probes::sample_done(token);
             self.completion.0 += 1;

@@ -1,6 +1,7 @@
 use super::{state_bytes, token_bytes};
 use crate::attention::kept::Precision;
 use crate::gpu::own_of_each_architecture;
+use crate::logits::Needs;
 use crate::qwen4::fixture::{FLOATS, LEVELS, VOCAB, keeping, tiny};
 use crate::qwen4::model::Model;
 use crate::qwen4::moe::FEW;
@@ -48,7 +49,7 @@ fn a_sequence_holds_what_is_counted_for_its_states() {
             let model = keeping(&gguf, &gpu, kept);
             let mut sequence = model.sequence();
             for _ in 0..=MARKS {
-                (model.forward_each(&[TokenId(7); FEW], &mut sequence)).unwrap();
+                (model.forward_each(&[TokenId(7); FEW], &mut sequence, Needs::All)).unwrap();
                 assert!(sequence.mark(Some(&gpu)).unwrap());
             }
             let rows = sequence.room() * model.config().row_bytes(true).0;

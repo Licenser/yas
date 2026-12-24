@@ -15,6 +15,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
 use crate::gpu::{Bytes, GpuError, own_of_each_architecture};
+use crate::logits::{Logits, Needs};
 use crate::model::fixture::{
     BEGIN, CONTEXT, END, QWEN4, Tiny, deepseek41, deepseek41_files, drafts_of, each_of, ids,
     on_each, on_each_counting, thinker,
@@ -613,10 +614,10 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
             conversation.spacing = CLOSE;
             let (_, marks) = conversation.resume(&ids(read), users, model, &FORM);
             conversation
-                .feed(&ids(read), Phase::Answer, model, &marks)
+                .feed(&ids(read), Phase::Answer, Needs::All, model, &marks)
                 .unwrap();
             conversation
-                .feed(&ids(&[40]), Phase::Answer, model, &marks)
+                .feed(&ids(&[40]), Phase::Answer, Needs::All, model, &marks)
                 .unwrap();
             let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
             idle.put(conversation, model);
@@ -633,7 +634,7 @@ fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'st
     conversation.spacing = CLOSE;
     let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &FORM);
     conversation
-        .feed(&ids(tokens), Phase::Answer, model, &marks)
+        .feed(&ids(tokens), Phase::Answer, Needs::All, model, &marks)
         .unwrap();
     conversation
 }
@@ -960,14 +961,20 @@ fn follows_marking(
         );
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation
-            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .feed(&prompt[held..], Phase::Answer, Needs::All, model, &marks)
             .unwrap();
         let fresh = model.forward(&prompt, &mut model.sequence()).unwrap();
-        tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
+        tiny.assert_agree(logits.all(), &fresh, &format!("{prompt:?} from {held}"));
         prop_assert!(conversation.marked.len() <= ENDS);
         for token in answer {
             conversation
-                .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                .feed(
+                    slice::from_ref(token),
+                    Phase::Answer,
+                    Needs::All,
+                    model,
+                    &marks,
+                )
                 .unwrap();
         }
         conversation.settle(model, DraftCounts::default()).unwrap();
@@ -1104,15 +1111,21 @@ fn held(tiny: &Tiny, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation
-            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .feed(&prompt[held..], Phase::Answer, Needs::All, model, &marks)
             .unwrap();
         if tiny.exact() {
             let fresh = model.forward(prompt, &mut model.sequence()).unwrap();
-            tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
+            tiny.assert_agree(logits.all(), &fresh, &format!("{prompt:?} from {held}"));
         }
         for token in answer {
             conversation
-                .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                .feed(
+                    slice::from_ref(token),
+                    Phase::Answer,
+                    Needs::All,
+                    model,
+                    &marks,
+                )
                 .unwrap();
         }
         helds.push(held);
@@ -1231,16 +1244,16 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
         let mut conversation = Conversation::new(model, None);
         let (_, marks) = conversation.resume(&prompt, &[], model, &FORM);
         let first = conversation
-            .feed(&prompt, Phase::Answer, model, &marks)
+            .feed(&prompt, Phase::Answer, Needs::All, model, &marks)
             .unwrap();
         conversation.marked.clear();
         let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
         let held = held.0 as usize;
         assert!(held < prompt.len(), "{held}");
         let again = conversation
-            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .feed(&prompt[held..], Phase::Answer, Needs::All, model, &marks)
             .unwrap();
-        assert_eq!(bits(&again), bits(&first));
+        assert_eq!(bits(again.all()), bits(first.all()));
     });
 }
 
@@ -1263,11 +1276,23 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
             let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
             let before = conversation.counts();
             conversation
-                .feed(&prompt[held.0 as usize..], Phase::Answer, model, &marks)
+                .feed(
+                    &prompt[held.0 as usize..],
+                    Phase::Answer,
+                    Needs::All,
+                    model,
+                    &marks,
+                )
                 .unwrap();
             for token in &answer {
                 conversation
-                    .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                    .feed(
+                        slice::from_ref(token),
+                        Phase::Answer,
+                        Needs::All,
+                        model,
+                        &marks,
+                    )
                     .unwrap();
             }
             conversation.settle(model, before).unwrap()
@@ -1866,22 +1891,24 @@ fn a_conversation_reads_its_answer_again_after_a_read_that_gave_up() {
                 let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), with_drafts);
                 let mut conversation = Conversation::new(&tiny.model, drafts);
                 let (_, marks) = conversation.resume(&prompt, &[], &tiny.model, &FORM);
-                let read = conversation.feed(&prompt, Phase::Answer, &tiny.model, &marks);
+                let read =
+                    conversation.feed(&prompt, Phase::Answer, Needs::All, &tiny.model, &marks);
                 read.unwrap();
                 (conversation, marks)
             });
             let answer = ids(&[20, 33, 21, 34, 22][..=answered]);
-            let want: Vec<Vec<f32>> = (answer.chunks(1))
-                .map(|token| whole.feed(token, Phase::Answer, &tiny.model, &marks))
+            let want: Vec<Logits> = (answer.chunks(1))
+                .map(|token| whole.feed(token, Phase::Answer, Needs::All, &tiny.model, &marks))
                 .collect::<Result<_, _>>()
                 .unwrap();
 
             let (before, [last, next]) = answer.split_last_chunk().unwrap();
             for token in before.chunks(1) {
-                (conversation.feed(token, Phase::Answer, &tiny.model, &marks)).unwrap();
+                (conversation.feed(token, Phase::Answer, Needs::All, &tiny.model, &marks)).unwrap();
             }
             give_up(&mut tiny.model);
-            let spoiled = conversation.feed(&[*last], Phase::Answer, &tiny.model, &marks);
+            let spoiled =
+                conversation.feed(&[*last], Phase::Answer, Needs::All, &tiny.model, &marks);
             assert!(matches!(spoiled, Err(GpuError::GaveUp)), "{spoiled:?}");
             let again = conversation.undo(&tiny.model);
             assert_eq!(again, answer[..answered], "the tokens after the prompt");
@@ -1890,8 +1917,12 @@ fn a_conversation_reads_its_answer_again_after_a_read_that_gave_up() {
                 .into_iter()
                 .zip(&want[answered - 1..])
             {
-                let got = conversation.feed(tokens, Phase::Answer, &tiny.model, &marks);
-                tiny.assert_agree(&got.unwrap(), want, &format!("{with_drafts} {tokens:?}"));
+                let got = conversation.feed(tokens, Phase::Answer, Needs::All, &tiny.model, &marks);
+                tiny.assert_agree(
+                    got.unwrap().all(),
+                    want.all(),
+                    &format!("{with_drafts} {tokens:?}"),
+                );
             }
         }
     });

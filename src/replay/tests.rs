@@ -1,6 +1,7 @@
 use super::{Hash, Logits, Replay, draft_everywhere, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
 use crate::gpu::own_of_each_architecture;
+use crate::logits::Needs;
 use crate::model::fixture::{
     BEGIN, END, deepseek41, deepseek41_files, drafts_of, ids, on_each, thinker,
 };
@@ -45,8 +46,17 @@ fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
     on_each(|tiny| {
         let model = &tiny.model;
         let prompt = prompt(&[2, 3, 4, 5, 6]);
-        let replayed =
-            |answer: &[TokenId]| replay(model, None, &prompt, &FORM, answer, Logits::Skip).unwrap();
+        let replayed = |answer: &[TokenId]| {
+            replay(
+                model,
+                None,
+                &prompt,
+                &FORM,
+                answer,
+                Logits::Read(Needs::Greedy),
+            )
+            .unwrap()
+        };
         let answer = greedy(model, &prompt.tokens, TokenCount(6));
         assert_eq!(answer.len(), 6);
         let own = replayed(&answer);
@@ -76,7 +86,15 @@ fn a_replay_times_the_steps_of_its_model() {
             let prompt = prompt(&[2]);
             let answer = greedy(&model, &prompt.tokens, TokenCount(16));
             assert!(!places.steps_are_timed());
-            replay(&model, None, &prompt, &FORM, &answer, Logits::Skip).unwrap();
+            replay(
+                &model,
+                None,
+                &prompt,
+                &FORM,
+                &answer,
+                Logits::Read(Needs::Greedy),
+            )
+            .unwrap();
         });
         assert!(places.steps_are_timed());
     }
@@ -89,7 +107,15 @@ fn replays_begin_as_answers_do() {
     let files = deepseek41_files();
     let (prompt, answer) = (prompt(&[2, 3, 4, 5, 6]), ids(&[7, 8]));
     let replayed = |model: &Model| {
-        replay(model, None, &prompt, &FORM, &answer, Logits::Skip).unwrap();
+        replay(
+            model,
+            None,
+            &prompt,
+            &FORM,
+            &answer,
+            Logits::Read(Needs::Greedy),
+        )
+        .unwrap();
     };
     let drafted = |model: &Model| {
         draft_everywhere(model, None, &prompt, &FORM, &answer).unwrap();
