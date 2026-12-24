@@ -281,8 +281,8 @@ impl State<'_> {
     fn parts(&self, (row, id): Owner) -> Vec<Part> {
         let layer = self.layer(row);
         let paths: Vec<_> = layer.files.paths().collect();
-        let part = |matrix: &Matrix| {
-            let (bytes, from) = (matrix.size().0, layer.files.locate(matrix.bytes()));
+        let pieces = |part: &[u8]| {
+            let (bytes, from) = (part.len(), layer.files.locate(part));
             let Location { file, at } = from.expect("an expert in the model's files");
             let path = paths[file].to_owned();
             (0..bytes).step_by(PIECE).map(move |from| Part {
@@ -291,7 +291,8 @@ impl State<'_> {
                 len: PIECE.min(bytes - from),
             })
         };
-        layer.routed.file(id).iter().flat_map(part).collect()
+        let parts = layer.routed.file(id).iter().flat_map(Matrix::parts);
+        parts.flat_map(pieces).collect()
     }
 }
 

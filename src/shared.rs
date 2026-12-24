@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 static USED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// The first word of shared memory, which names the layout of its table.
-const MAGIC: u64 = u64::from_ne_bytes(*b"yasshar2");
+const MAGIC: u64 = u64::from_ne_bytes(*b"yasshar3");
 
 /// The bytes that shared memory spans, of which only those written take memory.
 const SPAN: usize = 1 << 40;
@@ -46,8 +46,8 @@ const MOST_EXTENTS: usize = (WEIGHTS / size_of::<u64>() - FIRST_EXTENT) / EXTENT
 const START: usize = 3 * PARTS;
 const FILLED: usize = START + 1;
 
-/// The most matrices that lie back to back in an extent: an expert's.
-const PARTS: usize = 3;
+/// The most parts of files that lie back to back in an extent: an expert's three matrices, each in two.
+const PARTS: usize = 6;
 
 /// What tells a file, and its content, from another.
 type Identity = [u64; FILE_WORDS];
@@ -368,7 +368,7 @@ impl Share {
         let groups: Vec<[Part; PARTS]> = (groups.into_iter())
             .map(|group| {
                 let mut parts = [Part::default(); PARTS];
-                assert!(group.len() <= PARTS, "at most an expert's matrices");
+                assert!(group.len() <= PARTS, "at most the parts of an expert");
                 for (part, (from, len)) in parts.iter_mut().zip(group) {
                     *part = Part {
                         file: self.files[from.file],

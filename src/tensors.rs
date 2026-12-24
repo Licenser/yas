@@ -157,12 +157,23 @@ impl<'a> Tensors<'a> {
     /// before it multiplies.
     fn to_place(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
-        match tensor.source {
-            Source::Planar(planes) => {
-                Matrix::planar(tensor.kind, tensor.shape.dims(), planes).map_err(undecodable(name))
+        match (tensor.kind, tensor.source) {
+            (NumberFormat::STQ(rate), Source::Mapped(tiles)) => {
+                let scales = self.scales(name, cols + rows)?;
+                Matrix::stq(rate, [cols, rows], tiles, scales).map_err(undecodable(name))
             }
-            Source::Mapped(_) | Source::Made(_) => self.matrix(name, cols, rows),
+            (kind, Source::Planar(planes)) => {
+                Matrix::planar(kind, tensor.shape.dims(), planes).map_err(undecodable(name))
+            }
+            (_, Source::Mapped(_) | Source::Made(_)) => self.matrix(name, cols, rows),
         }
+    }
+
+    /// The `count` f16 that scale the matrix `name` in STQ, which a file holds beside its `weight`.
+    fn scales(&self, name: &str, count: usize) -> Result<&'a [u8], TensorError> {
+        let name = format!("{}scales", name.strip_suffix("weight").unwrap_or(name));
+        let tensor = self.shaped(&name, &[count])?;
+        in_file(&name, &tensor)
     }
 
     /// The table `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.

@@ -12,7 +12,6 @@ use crate::host;
 use crate::matrix::Matrix;
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::length::largest;
-use crate::quant::WeightType;
 use crate::threads::crew;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
 use crate::weights::{Weights, read_in};
@@ -61,7 +60,7 @@ pub(crate) fn place_routers<'w, 'a: 'w>(
     cut: Cut,
 ) -> Result<(), ReadError> {
     let f32_in_files = |router: &&mut Weights| {
-        (router.mapped()).is_some_and(|matrix| matrix.kind() == WeightType::F32)
+        (router.mapped()).is_some_and(|matrix| matrix.kind() == NumberFormat::F32)
     };
     let mut routers: Vec<_> = routers.into_iter().filter(f32_in_files).collect();
     read_in(files, routers.iter_mut().map(|router| &mut **router))?;

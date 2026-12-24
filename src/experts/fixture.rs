@@ -7,10 +7,11 @@ use super::places::{Blocks, Held, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
-use crate::model_files::fixture::{Spec, model, spec};
+use crate::model_files::fixture::{Spec, model, parts, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Source};
 use crate::pass::family::Runs;
-use crate::quant::fixture::drawn_within;
+use crate::quant::fixture::{drawn_stq, drawn_within};
+use crate::quant::stq::Stq;
 use crate::rows::{RowKernels, Score};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
@@ -77,7 +78,15 @@ fn drawn_with(
     for e in 0..=experts {
         let shapes = [(HIDDEN, dim), (HIDDEN, dim), (dim, HIDDEN)];
         for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
-            let bytes = drawn_within(0.01, kind, rows, cols, &mut rng);
+            let bytes = if let NumberFormat::STQ(rate) = kind {
+                let [tiles, scales] = drawn_stq(0.01, rate, [cols, rows], &mut rng);
+                let dims = [(cols + rows) as u64];
+                let name = format!("{e}.{m}.scales");
+                tensors.push(spec(&name, NumberFormat::F16, &dims, scales));
+                tiles
+            } else {
+                drawn_within(0.01, kind, rows, cols, &mut rng)
+            };
             let dims = [cols as u64, rows as u64];
             tensors.push(map(&spec(&format!("{e}.{m}"), kind, &dims, bytes)));
         }
@@ -126,6 +135,24 @@ pub(super) fn decoded(tensor: &Spec) -> Spec {
     spec(&tensor.name, NumberFormat::F32, &tensor.dims, data)
 }
 
+/// The layer in `file` with its matrices in STQ decoded to `F32` ones.
+pub(super) fn stq_decoded(file: &ModelFiles) -> &'static ModelFiles {
+    let (settings, mut tensors) = parts(file);
+    for tensor in &mut tensors {
+        if let NumberFormat::STQ(rate) = tensor.kind {
+            let sides = [1, 0].map(|dim| usize::try_from(tensor.dims[dim]).unwrap());
+            let scales = file.tensor(&format!("{}.scales", tensor.name)).unwrap();
+            let (of_cols, of_rows) = scales.mapped().unwrap().split_at(2 * sides[1]);
+            let stq = Stq::new(rate, sides, &tensor.data, [of_rows, of_cols]).unwrap();
+            let mut values = vec![0.0; sides[0] * sides[1]];
+            stq.decode(&mut values);
+            tensor.data = values.into_iter().flat_map(f32::to_le_bytes).collect();
+            tensor.kind = NumberFormat::F32;
+        }
+    }
+    Box::leak(Box::new(model(&settings, &tensors)))
+}
+
 /// The layer in `gguf`, its matrices still there: a token goes to `used` gated experts, whose
 /// activations are clamped to `limit`.
 pub(super) fn layer_in(gguf: &ModelFiles, used: usize, limit: f32) -> Moe<'_> {
@@ -137,9 +164,14 @@ pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -
     let weights = |name: &str| {
         let tensor = gguf.tensor(name).unwrap();
         let dims = tensor.shape.dims();
-        let matrix = match tensor.source {
-            Source::Planar(planes) => Matrix::planar(tensor.kind, dims, planes),
-            _ => Matrix::new(tensor.kind, dims, tensor.mapped().unwrap()),
+        let matrix = match (tensor.kind, tensor.source) {
+            (NumberFormat::STQ(rate), Source::Mapped(tiles)) => {
+                let sides = [0, 1].map(|dim| usize::try_from(dims[dim]).unwrap());
+                let scales = gguf.tensor(&format!("{name}.scales")).unwrap();
+                Matrix::stq(rate, sides, tiles, scales.mapped().unwrap())
+            }
+            (kind, Source::Planar(planes)) => Matrix::planar(kind, dims, planes),
+            (kind, _) => Matrix::new(kind, dims, tensor.mapped().unwrap()),
         };
         Weights::Mapped(matrix.unwrap())
     };

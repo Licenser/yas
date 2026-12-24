@@ -1,4 +1,4 @@
-//! Weight matrices as GGUF stores them, and their products with activations.
+//! Weight matrices as model files store them, and their products with activations.
 
 mod resident;
 #[cfg(test)]
@@ -12,9 +12,11 @@ use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
-use crate::quant::{Decode, WeightType, decoder_of, weave};
+use crate::quant::stq::{self, Rate, Stq, StqError};
+use crate::quant::{Decode, TURNED, WeightType, decoder_of, weave};
 use crate::quickest::Quickest;
 use crate::threads::crew;
+use half::f16;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
@@ -30,7 +32,7 @@ const TASKS_PER_THREAD: usize = 16;
 
 /// Whether a product is the quicker over the [`crew`] or on the calling thread alone, by the type of
 /// its matrix and the bytes it reads. A row's products are the same either way.
-static SPREAD: Mutex<Vec<(WeightType, Quickest<2>)>> = Mutex::new(Vec::new());
+static SPREAD: Mutex<Vec<(NumberFormat, Quickest<2>)>> = Mutex::new(Vec::new());
 
 /// The way of [`SPREAD`] that takes the calling thread alone.
 const ALONE: usize = 1;
@@ -41,10 +43,11 @@ thread_local! {
 }
 
 /// Tokens as a matrix multiplies them: quantized to 8 bits where its kind has an integer product,
-/// else as they are.
+/// rotated and scaled for the one matrix where that is in STQ, else as they are.
 #[derive(Debug)]
 pub enum Tokens<'x> {
     Quantized(Vec<Q8Token>),
+    Rotated(stq::Tokens),
     Floats(&'x [f32]),
 }
 
@@ -78,10 +81,12 @@ impl Split {
         }
     }
 
-    /// The rows of a task of `matrix` multiplying `tokens` tokens.
+    /// The rows of a task of `matrix` multiplying `tokens` tokens, whole runs of those that multiply
+    /// together.
     #[must_use]
     pub fn rows(self, matrix: &Matrix, tokens: usize) -> usize {
-        (self.per_task / row_work(matrix, tokens)).max(1)
+        let rows = (self.per_task / row_work(matrix, tokens)).max(1);
+        rows.next_multiple_of(matrix.layout.together())
     }
 }
 
@@ -96,7 +101,7 @@ pub(crate) fn tasks() -> Tasks {
 
 /// The work of a row of `matrix`: its bytes for each of `tokens` tokens, and once more to decode it.
 fn row_work(matrix: &Matrix, tokens: usize) -> usize {
-    matrix.layout.row_bytes * (tokens + 1)
+    matrix.layout.row_bytes() * (tokens + 1)
 }
 
 /// `rows` rows of `cols` values to decode, each row a run of whole blocks of one type.
@@ -110,29 +115,72 @@ pub struct Table<'a> {
     bytes: &'a [u8],
 }
 
-/// A [`Table`] of weights, whose rows also multiply tokens.
+/// Weights that multiply tokens: the rows of a [`Table`], or a matrix in STQ.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
     layout: Layout,
     bytes: &'a [u8],
+    /// The scales of a matrix in STQ while they lie apart from its tiles, as in a file.
+    scales: &'a [u8],
     order: Order,
+}
+
+/// The shape of a matrix and how its bytes hold its weights.
+#[derive(Clone, Copy)]
+struct Layout {
+    rows: usize,
+    cols: usize,
+    form: Form,
+}
+
+/// How a matrix holds its weights.
+#[derive(Clone, Copy)]
+enum Form {
+    /// Row after row, each decoded and multiplied by itself.
+    Rows(Rows),
+    /// In STQ: its tiles, then the scales of its columns and of its rows.
+    Stq(Rate),
 }
 
 /// How a matrix's rows are laid out in its bytes, and how they multiply.
 #[derive(Clone, Copy)]
-struct Layout {
+struct Rows {
     kind: WeightType,
     decode: Decode,
     product: Option<Product>,
-    rows: usize,
-    cols: usize,
     row_bytes: usize,
 }
 
 impl Layout {
     /// The memory a matrix laid out so takes.
     fn size(&self) -> Bytes {
-        Bytes(self.rows * self.row_bytes)
+        Bytes(match self.form {
+            Form::Rows(rows) => self.rows * rows.row_bytes,
+            Form::Stq(rate) => rate.matrix_bytes([self.rows, self.cols]).iter().sum(),
+        })
+    }
+
+    /// The bytes of a row, its share of them where rows lie together.
+    fn row_bytes(&self) -> usize {
+        self.size().0 / self.rows
+    }
+
+    /// How many rows multiply together, from a multiple of as many on.
+    fn together(&self) -> usize {
+        match self.form {
+            Form::Rows(_) => 1,
+            Form::Stq(_) => TURNED,
+        }
+    }
+
+    /// The matrix laid out so in `bytes`, where it was placed.
+    fn placed(self, bytes: &[u8]) -> Matrix<'_> {
+        Matrix {
+            layout: self,
+            bytes,
+            scales: &[],
+            order: Order::Blocks,
+        }
     }
 }
 
@@ -153,6 +201,8 @@ pub enum MatrixError {
         dims: Vec<u64>,
         bytes: usize,
     },
+    #[error(transparent)]
+    Stq(#[from] StqError),
 }
 
 impl<'a> Table<'a> {
@@ -279,16 +329,39 @@ impl<'a> Matrix<'a> {
         Ok(Self { order, ..matrix })
     }
 
+    /// The matrix of `rows` rows of `cols` weights in STQ whose file holds its `tiles` and, elsewhere, the
+    /// `scales` of its columns and then of its rows.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::Stq`] when they are not those of such a matrix.
+    pub fn stq(
+        rate: Rate,
+        [cols, rows]: [usize; 2],
+        tiles: &'a [u8],
+        scales: &'a [u8],
+    ) -> Result<Self, MatrixError> {
+        stq_of(rate, [rows, cols], tiles, scales)?;
+        let form = Form::Stq(rate);
+        Ok(Self {
+            layout: Layout { rows, cols, form },
+            bytes: tiles,
+            scales,
+            order: Order::Blocks,
+        })
+    }
+
     /// How the blocks of its rows lie in its bytes.
     #[must_use]
     pub fn order(&self) -> Order {
         self.order
     }
 
-    /// Its bytes, its blocks one after another.
+    /// Its bytes as they lie where it is placed.
     pub(crate) fn blocks(&self) -> Cow<'a, [u8]> {
         match self.order {
-            Order::Blocks => Cow::Borrowed(self.bytes),
+            Order::Blocks if self.scales.is_empty() => Cow::Borrowed(self.bytes),
+            Order::Blocks => Cow::Owned([self.bytes, self.scales].concat()),
             Order::Planar => {
                 let mut blocks = vec![0; self.bytes.len()];
                 weave(self.bytes, &mut blocks);
@@ -304,13 +377,17 @@ impl<'a> Matrix<'a> {
     /// When they do not.
     pub(crate) fn placed_bytes(&self) -> &'a [u8] {
         assert_eq!(self.order, Order::Blocks, "a matrix that was placed");
-        self.bytes
+        self.bytes()
     }
 
-    /// Writes its blocks, one after another, into `out`, which is as long.
+    /// Writes its bytes as they lie where it is placed into `out`, which is as long.
     pub(crate) fn write_blocks(&self, out: &mut [u8]) {
         match self.order {
-            Order::Blocks => out.copy_from_slice(self.bytes),
+            Order::Blocks => {
+                let (bytes, scales) = out.split_at_mut(self.bytes.len());
+                bytes.copy_from_slice(self.bytes);
+                scales.copy_from_slice(self.scales);
+            }
             Order::Planar => weave(self.bytes, out),
         }
     }
@@ -333,15 +410,9 @@ impl<'a> Matrix<'a> {
         };
         let (all, rows) = Table::tall(kind, dims, cols, rows, count, bytes)?;
         let all = Self::of(all)?;
-        Ok(all
-            .bytes
-            .chunks_exact(rows * all.layout.row_bytes)
-            .map(|bytes| Self {
-                layout: Layout { rows, ..all.layout },
-                bytes,
-                order: Order::Blocks,
-            })
-            .collect())
+        let layout = Layout { rows, ..all.layout };
+        let each = all.bytes.chunks_exact(layout.size().0);
+        Ok(each.map(|bytes| layout.placed(bytes)).collect())
     }
 
     /// The matrix of `table`'s rows.
@@ -355,31 +426,33 @@ impl<'a> Matrix<'a> {
             bytes,
         } = table;
         let kind = WeightType::of(kind).ok_or(MatrixError::LookedUp(kind))?;
-        Ok(Self {
-            layout: Layout {
-                kind,
-                decode,
-                // Tokens quantize in whole blocks of `int8::BLOCK` values.
-                product: int8::product(kind).filter(|_| cols.is_multiple_of(int8::BLOCK)),
-                rows,
-                cols,
-                row_bytes,
-            },
-            bytes,
-            order: Order::Blocks,
-        })
+        let form = Form::Rows(Rows {
+            kind,
+            decode,
+            // Tokens quantize in whole blocks of `int8::BLOCK` values.
+            product: int8::product(kind).filter(|_| cols.is_multiple_of(int8::BLOCK)),
+            row_bytes,
+        });
+        Ok(Layout { rows, cols, form }.placed(bytes))
     }
 
     /// The matrix's rows, to decode.
+    ///
+    /// # Panics
+    ///
+    /// When it is in STQ, whose rows decode together.
     #[must_use]
     pub fn table(&self) -> Table<'a> {
         debug_assert_eq!(self.order, Order::Blocks, "rows of blocks");
+        let Form::Rows(rows) = self.layout.form else {
+            panic!("a {} matrix has no rows of its own", self.kind());
+        };
         Table {
-            kind: self.layout.kind.format(),
-            decode: self.layout.decode,
+            kind: rows.kind.format(),
+            decode: rows.decode,
             rows: self.layout.rows,
             cols: self.layout.cols,
-            row_bytes: self.layout.row_bytes,
+            row_bytes: rows.row_bytes,
             bytes: self.bytes,
         }
     }
@@ -396,16 +469,30 @@ impl<'a> Matrix<'a> {
         self.layout.cols
     }
 
-    /// The type of the matrix's values.
+    /// The format of the matrix's values.
     #[must_use]
-    pub fn kind(&self) -> WeightType {
-        self.layout.kind
+    pub fn kind(&self) -> NumberFormat {
+        match self.layout.form {
+            Form::Rows(rows) => rows.kind.format(),
+            Form::Stq(rate) => NumberFormat::STQ(rate),
+        }
     }
 
-    /// The matrix's rows as they are stored, one after another.
+    /// The matrix's bytes as they are stored.
+    ///
+    /// # Panics
+    ///
+    /// When they lie in several parts of a file.
     #[must_use]
     pub fn bytes(&self) -> &'a [u8] {
+        assert!(self.scales.is_empty(), "a matrix in one part");
         self.bytes
+    }
+
+    /// The parts of a file that hold the matrix, which lie back to back once it is placed.
+    pub fn parts(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let parts = [self.bytes, self.scales].into_iter();
+        parts.filter(|part| !part.is_empty())
     }
 
     /// The memory it takes where it is placed.
@@ -417,11 +504,11 @@ impl<'a> Matrix<'a> {
     /// The matrix's rows in BF16, where it holds f32 values that are all values of BF16 too.
     #[must_use]
     pub fn in_bf16(&self) -> Option<Vec<u8>> {
-        if self.kind() != WeightType::F32 {
+        if self.kind() != NumberFormat::F32 {
             return None;
         }
         let mut halves = Vec::with_capacity(self.rows() * self.cols());
-        for row in self.bytes.chunks_exact(self.layout.row_bytes) {
+        for row in self.bytes.chunks_exact(self.layout.row_bytes()) {
             let (values, _) = row.as_chunks::<4>();
             // BF16 is the upper half of an f32.
             if values.iter().fold(0, |low, [a, b, ..]| low | a | b) != 0 {
@@ -480,12 +567,34 @@ impl<'a> Matrix<'a> {
     pub fn prepare<'x>(&self, x: &'x [f32]) -> Tokens<'x> {
         let cols = self.layout.cols;
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
-        if self.layout.product.is_some() {
-            let token = |x| Q8Token::of(self.layout.kind, x);
-            Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
-        } else {
-            Tokens::Floats(x)
+        match self.layout.form {
+            Form::Stq(rate) => Tokens::Rotated(self.as_stq(rate).prepare(x)),
+            Form::Rows(rows) if rows.product.is_some() => {
+                let token = |x| Q8Token::of(rows.kind, x);
+                Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
+            }
+            Form::Rows(_) => Tokens::Floats(x),
         }
+    }
+
+    /// Whether it multiplies tokens as they are prepared for `other`.
+    #[must_use]
+    pub fn reads_as(&self, other: &Self) -> bool {
+        match (self.layout.form, other.layout.form) {
+            (Form::Rows(rows), Form::Rows(others)) => rows.kind == others.kind,
+            _ => false,
+        }
+    }
+
+    /// Its tiles and scales, those of a matrix in STQ at `rate`.
+    fn as_stq(&self, rate: Rate) -> Stq<'a> {
+        let sides = [self.layout.rows, self.layout.cols];
+        let [tiles, _] = rate.matrix_bytes(sides);
+        let (tiles, scales) = match self.scales {
+            [] => self.bytes.split_at(tiles),
+            scales => (self.bytes, scales),
+        };
+        stq_of(rate, sides, tiles, scales).expect("a matrix's own tiles and scales")
     }
 
     /// Fills `out` with the products of the rows from `first` on with each of `tokens`, a row's
@@ -493,20 +602,28 @@ impl<'a> Matrix<'a> {
     ///
     /// # Panics
     ///
-    /// When `tokens` were prepared for a kind that multiplies otherwise, or the rows run past
-    /// the matrix's.
+    /// When `tokens` were prepared for a kind that multiplies otherwise, the rows run past the
+    /// matrix's, or they are not whole runs of those that multiply together.
     pub fn products(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
-        let (cols, row_bytes) = (self.layout.cols, self.layout.row_bytes);
+        let cols = self.layout.cols;
         let count = match tokens {
             Tokens::Quantized(tokens) => tokens.len(),
+            Tokens::Rotated(tokens) => tokens.count(),
             Tokens::Floats(x) => x.len() / cols,
         };
         assert!(
             first + out.len() / count <= self.layout.rows,
             "rows of the matrix"
         );
+        let (product, row_bytes) = match (self.layout.form, tokens) {
+            (Form::Stq(rate), Tokens::Rotated(tokens)) => {
+                return self.as_stq(rate).products(first, tokens, out);
+            }
+            (Form::Rows(rows), _) => (rows.product, rows.row_bytes),
+            (Form::Stq(_), _) => panic!("tokens prepared for another matrix"),
+        };
         let rows = out.chunks_exact_mut(count).enumerate();
-        match (self.layout.product, tokens) {
+        match (product, tokens) {
             (Some(product), Tokens::Quantized(tokens)) => {
                 for (i, out) in rows {
                     let r = first + i;
@@ -522,7 +639,7 @@ impl<'a> Matrix<'a> {
                     }
                 }
             }),
-            _ => panic!("tokens prepared for a {} matrix", self.layout.kind),
+            _ => panic!("tokens prepared for a {} matrix", self.kind()),
         }
     }
 
@@ -550,9 +667,10 @@ impl<'a> Matrix<'a> {
     /// `ask` of what is learned of matrices of this type.
     fn learned<R>(&self, ask: impl FnOnce(&mut Quickest<2>) -> R) -> R {
         let mut types = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = types.iter().position(|(kind, _)| *kind == self.layout.kind);
+        let kind = self.kind();
+        let known = types.iter().position(|(known, _)| *known == kind);
         let at = known.unwrap_or_else(|| {
-            types.push((self.layout.kind, Quickest::default()));
+            types.push((kind, Quickest::default()));
             types.len() - 1
         });
         ask(&mut types[at].1)
@@ -564,11 +682,22 @@ impl<'a> Matrix<'a> {
         let tasks = out.chunks_mut((rows * count).max(1)).enumerate();
         crew().for_each(tasks.collect(), |(task, out): (usize, &mut [f32])| {
             let (first, held) = (task * rows, out.len() / count);
-            probes::rows_start(first, held, held * self.layout.row_bytes);
+            probes::rows_start(first, held, held * self.layout.row_bytes());
             self.products(first, tokens, out);
             probes::rows_done(first);
         });
     }
+}
+
+/// The matrix in STQ of `tiles` and of `scales`, those of its columns before those of its rows.
+fn stq_of<'a>(
+    rate: Rate,
+    [rows, cols]: [usize; 2],
+    tiles: &'a [u8],
+    scales: &'a [u8],
+) -> Result<Stq<'a>, StqError> {
+    let (of_cols, of_rows) = scales.split_at(scales.len().min(cols * size_of::<f16>()));
+    Stq::new(rate, [rows, cols], tiles, [of_rows, of_cols])
 }
 
 impl fmt::Debug for Table<'_> {
@@ -584,7 +713,7 @@ impl fmt::Debug for Table<'_> {
 impl fmt::Debug for Matrix<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Matrix")
-            .field("kind", &self.layout.kind)
+            .field("kind", &self.kind())
             .field("rows", &self.layout.rows)
             .field("cols", &self.layout.cols)
             .finish_non_exhaustive()

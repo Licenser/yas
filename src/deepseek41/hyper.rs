@@ -13,7 +13,6 @@ use crate::gpu::{
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::ops::sigmoid;
-use crate::quant::WeightType;
 use crate::rows::THREADS;
 use crate::weights::Weights;
 use std::ptr;
@@ -84,7 +83,7 @@ impl<'a> HyperConnection<'a> {
     ///
     /// Never, as f32 values of any shape are a matrix.
     pub fn floats_on(&mut self, gpu: &'a Gpu) -> Result<(), GpuError> {
-        let of_another_type = |matrix: &Matrix| matrix.kind() != WeightType::F32;
+        let of_another_type = |matrix: &Matrix| matrix.kind() != NumberFormat::F32;
         let Some(matrix) = self.project.mapped().filter(of_another_type) else {
             return Ok(());
         };

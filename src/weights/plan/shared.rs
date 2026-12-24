@@ -22,9 +22,10 @@ use std::{mem, ptr, thread};
 #[derive(Default)]
 pub(super) struct Joined(HashMap<usize, Vec<usize>>);
 
-/// Where the bytes of `matrix` lie in the model's files, mapped.
+/// Where the first bytes of `matrix` lie in the model's files, mapped.
 fn address(matrix: &Matrix) -> usize {
-    matrix.bytes().as_ptr().addr()
+    let first = matrix.parts().next().expect("a matrix of bytes");
+    first.as_ptr().addr()
 }
 
 impl<'a> Plan<'a> {
@@ -58,6 +59,17 @@ impl<'a> Plan<'a> {
         groups
     }
 
+    /// Which of [`Plan::pieces`] are those of the slots of each of `groups`.
+    fn pieces_of(&self, groups: &[Range<usize>]) -> Vec<Range<usize>> {
+        let mut firsts = vec![0];
+        firsts.extend(self.slots.iter().scan(0, |first, slot| {
+            *first += slot.matrix().parts().count();
+            Some(*first)
+        }));
+        let of_group = |group: &Range<usize>| firsts[group.start]..firsts[group.end];
+        groups.iter().map(of_group).collect()
+    }
+
     /// Reads from the files what the memory of `share` lacks, copies to the GPUs from there, and leaves the
     /// other matrices in it.
     pub(super) fn read_shared(
@@ -67,6 +79,7 @@ impl<'a> Plan<'a> {
         readers: Readers,
     ) -> Result<Placed<'a>, ReadError> {
         let (pieces, groups) = (self.pieces()?, self.groups());
+        let of_groups = self.pieces_of(&groups);
         let Self {
             files,
             slots,
@@ -77,28 +90,28 @@ impl<'a> Plan<'a> {
         // New weights need memory beside what is held, which counts as free.
         let held = shared::held();
         let free = host::lockable().map(|free| Bytes(free.0.saturating_sub(held.0)));
-        let stretches = groups.iter().map(|group| {
+        let stretches = of_groups.iter().map(|group| {
             let pieces = pieces[group.clone()].iter();
             pieces.map(|piece| (piece.from, piece.len)).collect()
         });
         let extents = share.extents(stretches, free)?;
         let (mut starts, mut lacks) = (Vec::with_capacity(slots.len()), BTreeMap::new());
-        for (group, extent) in groups.iter().zip(&extents) {
+        for ((group, pieces), extent) in groups.iter().zip(of_groups).zip(&extents) {
             let mut at = extent.at.start;
-            for piece in &pieces[group.clone()] {
+            for slot in &slots[group.clone()] {
                 starts.push(at);
-                at += piece.len;
+                at += slot.matrix().size().0;
             }
             if !share.is_filled(extent) {
-                lacks.insert(extent.at.start, (extent, group.clone()));
+                lacks.insert(extent.at.start, (extent, pieces));
             }
         }
-        let on_gpus = slots.iter().zip(&starts).zip(&pieces);
+        let on_gpus = slots.iter().zip(&starts);
         let (from_there, copies): (Vec<Piece>, Vec<Place>) = on_gpus
-            .filter_map(|((slot, &start), piece)| match slot {
-                Slot::Gpu(gpu, _, copy) => {
+            .filter_map(|(slot, &start)| match slot {
+                Slot::Gpu(gpu, matrix, copy) => {
                     let from = Share::locate(start);
-                    let len = piece.len;
+                    let len = matrix.size().0;
                     let order = Order::Blocks;
                     Some((Piece { from, len, order }, Place::Gpu(gpu, copy)))
                 }
@@ -166,7 +179,7 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// The pieces of the slots in `lacks`, extents by their starts, and the places of `memory` they go to.
+/// The pieces in `lacks`, those of extents by their starts, and the places of `memory` they go to.
 fn lacking<'m>(
     lacks: &BTreeMap<usize, (&Extent, Range<usize>)>,
     pieces: &[Piece],

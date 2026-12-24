@@ -1,11 +1,15 @@
-use super::{Matrix, MatrixError, Split};
+use super::{Matrix, MatrixError, Resident, Split};
 use crate::model_files::NumberFormat;
+use crate::quant::fixture::drawn_stq;
 use crate::quant::int8::{self, BLOCK, Q8Token};
-use crate::quant::{WeightType, dequantize};
+use crate::quant::stq::{Rate, Stq};
+use crate::quant::{TURNED, WeightType, dequantize};
 use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// MXFP4's levels by code, as an exponent of 128 scales them: by 1.
 const MXFP4_LEVELS: [f32; 16] = [
@@ -240,9 +244,10 @@ proptest! {
         let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
         let mut out = vec![f32::NAN; x.len() / cols * rows];
         matrix.apply(&x, &mut out);
-        let product = int8::product(matrix.kind()).unwrap();
+        let kind = WeightType::of(kind).unwrap();
+        let product = int8::product(kind).unwrap();
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let token = Q8Token::of(matrix.kind(), token);
+            let token = Q8Token::of(kind, token);
             for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
                 let mut alone = [f32::NAN];
                 product(row, std::slice::from_ref(&token), &mut alone);
@@ -272,6 +277,61 @@ proptest! {
                 prop_assert_eq!(&row[..], &expected[at..at + cols]);
             }
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A matrix in STQ gives the bits of its format's products, in tasks of whole runs of rows, whether its
+    /// scales lie apart from its tiles, as in a file, or right behind them, as in memory.
+    #[test]
+    fn a_matrix_in_stq_multiplies_wherever_its_scales_lie(
+        words in 12_u8..=32,
+        [cols, rows] in [1..3_usize, 1..4].prop_map(|runs| runs.map(|runs| runs * TURNED)),
+        count in 1_usize..4,
+        seed in any::<u64>(),
+    ) {
+        let rate = Rate::new(2 * words).unwrap();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], &mut rng);
+        let x: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let (of_cols, of_rows) = scales.split_at(2 * cols);
+        let stq = Stq::new(rate, [rows, cols], &tiles, [of_rows, of_cols]).unwrap();
+        let mut want = vec![0.0; count * rows];
+        stq.products(0, &stq.prepare(&x), &mut want);
+
+        let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
+        prop_assert_eq!(matrix.size().0, tiles.len() + scales.len());
+        prop_assert_eq!(matrix.parts().collect::<Vec<_>>(), [&tiles[..], &scales]);
+        let placed = Resident::copy(matrix);
+        prop_assert_eq!(placed.matrix().bytes(), [&tiles[..], &scales].concat());
+        for matrix in [matrix, placed.matrix()] {
+            let mut got = vec![0.0; want.len()];
+            matrix.apply(&x, &mut got);
+            for (r, want) in want.chunks_exact(count).enumerate() {
+                for (t, want) in want.iter().enumerate() {
+                    prop_assert_eq!(bits(got[t * rows + r]), bits(*want));
+                }
+            }
+            prop_assert!(Split::new([(matrix, count)]).rows(&matrix, count).is_multiple_of(TURNED));
+        }
+    }
+}
+
+#[test]
+fn a_matrix_in_stq_has_a_scale_to_each_column_and_row() {
+    let rate = Rate::new(24).unwrap();
+    let tiles = vec![0; 2 * 64 * rate.tile_bytes()];
+    for (scales, fits) in [
+        (2 * 384, true),
+        (2 * 383, false),
+        (2 * 256, false),
+        (0, false),
+    ] {
+        let scales = vec![0; scales];
+        let matrix = Matrix::stq(rate, [256, 128], &tiles, &scales);
+        assert_eq!(matrix.is_ok(), fits, "{} bytes of scales", scales.len());
     }
 }
 

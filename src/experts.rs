@@ -37,7 +37,7 @@ use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
 #[cfg(feature = "glados-program")]
 use crate::program;
-use crate::quant::Rounding;
+use crate::quant::{Rounding, WeightType};
 use crate::rows::{Activated, Biased, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -1699,7 +1699,8 @@ impl<'a> Moe<'a> {
             .any(|weights| weights.takes_int8(gpu, tokens))
             || routed
                 .into_iter()
-                .any(|m| gpu.reads_int8(m.kind(), m.cols(), tokens))
+                .filter_map(|m| Some((WeightType::of(m.kind())?, m.cols())))
+                .any(|(kind, cols)| gpu.reads_int8(kind, cols, tokens))
     }
 
     /// Adds into `out` the weighted outputs on the GPU of the experts of `groups`, each an
@@ -2110,7 +2111,7 @@ impl<'a> Moe<'a> {
                         let (group, matrices) = &held[e];
                         let (first, up) = (&matrices.inner()[0], matrices.inner().get(1));
                         let x = inputs[e].get_or_init(|| rows(x, group));
-                        let up = up.filter(|up| up.kind() != first.kind());
+                        let up = up.filter(|up| !up.reads_as(first));
                         let _ = prepared[e].set((first.prepare(x), up.map(|up| up.prepare(x))));
                     }
                     Step::Inner { expert: e, first } => {

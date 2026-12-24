@@ -38,6 +38,12 @@ impl Rate {
         2 * self.0 as usize
     }
 
+    /// The bytes that a matrix of `rows` rows of `cols` weights takes: those of its tiles, and of its scales.
+    pub(crate) const fn matrix_bytes(self, [rows, cols]: [usize; 2]) -> [usize; 2] {
+        let tiles = rows / SIDE * (cols / SIDE);
+        [tiles * self.tile_bytes(), (rows + cols) * size_of::<f16>()]
+    }
+
     /// The rate's place among all.
     fn index(self) -> usize {
         usize::from((self.0 - Self::FEWEST) / 2)

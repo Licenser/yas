@@ -507,7 +507,7 @@ pub struct Arriving {
     /// The host memory still to copy, and where in the GPU's each span goes.
     spans: VecDeque<(*const [u8], usize)>,
     /// Each matrix's type, rows and columns, and where it lies.
-    matrices: Vec<(WeightType, (i32, i32), Range<usize>)>,
+    matrices: Vec<((WeightType, i32, i32), Range<usize>)>,
 }
 
 impl Arriving {
@@ -525,7 +525,7 @@ impl Arriving {
     #[must_use]
     pub fn matrices(self, memory: &CopyMemory) -> Vec<GpuMatrix> {
         assert!(self.is_queued(), "every copy queued");
-        let matrix = |(kind, (rows, cols), at)| GpuMatrix {
+        let matrix = |((kind, rows, cols), at)| GpuMatrix {
             kind,
             rows,
             cols,
@@ -3543,10 +3543,10 @@ impl Gpu {
     /// [`GpuError::TooLarge`] when the matrix's sizes exceed the kernels' integers,
     /// [`GpuError::Driver`] when the GPU cannot hold it.
     pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        let (rows, cols) = Self::shape(matrix)?;
+        let (kind, rows, cols) = Self::shape(matrix)?;
         let len = matrix.size().0;
         Ok(GpuMatrix {
-            kind: matrix.kind(),
+            kind,
             rows,
             cols,
             memory: Arc::new(self.stream.alloc_zeros(len)?),
@@ -3567,7 +3567,7 @@ impl Gpu {
     ///
     /// As [`Gpu::reserve`].
     pub unsafe fn copy_matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        let (rows, cols) = Self::shape(matrix)?;
+        let (kind, rows, cols) = Self::shape(matrix)?;
         let len = matrix.size().0;
         // SAFETY: the copy queued next writes every byte before any later work reads them.
         let mut bytes = retrying(
@@ -3579,7 +3579,7 @@ impl Gpu {
             (self.copies).upload(matrix.placed_bytes(), &mut bytes.slice_mut(..))
         })?;
         Ok(GpuMatrix {
-            kind: matrix.kind(),
+            kind,
             rows,
             cols,
             memory: Arc::new(bytes),
@@ -3631,7 +3631,7 @@ impl Gpu {
             );
             start + offset..start + offset + matrix.size().0
         };
-        let laid = |matrix: &Matrix| Ok((matrix.kind(), Self::shape(matrix)?, place(matrix)));
+        let laid = |matrix: &Matrix| Ok((Self::shape(matrix)?, place(matrix)));
         let matrices = (matrices.iter().map(laid)).collect::<Result<_, GpuError>>()?;
         let fits = (memory.0.as_mut().and_then(Arc::get_mut)).is_some_and(|m| m.len() >= end);
         if !fits {
@@ -3869,15 +3869,18 @@ impl Gpu {
         Ok((queued, TimedWork { start, end }))
     }
 
-    /// `matrix`'s rows and columns as the kernels take them.
+    /// `matrix`'s type, rows and columns as the kernels take them.
     ///
     /// # Errors
     ///
-    /// [`GpuError::TooLarge`] when its sizes exceed the kernels' integers.
-    fn shape(matrix: &Matrix) -> Result<(i32, i32), GpuError> {
-        let (rows, cols) = (matrix.rows(), matrix.cols());
+    /// [`GpuError::Shape`] when no kernel takes its format, [`GpuError::TooLarge`] when its sizes exceed
+    /// the kernels' integers.
+    fn shape(matrix: &Matrix) -> Result<(WeightType, i32, i32), GpuError> {
+        let (format, rows, cols) = (matrix.kind(), matrix.rows(), matrix.cols());
+        let no_kernel = || GpuError::Shape(format!("matrices in {format}"));
         let too_large = || GpuError::TooLarge { rows, cols };
         Ok((
+            WeightType::of(format).ok_or_else(no_kernel)?,
             i32::try_from(rows).map_err(|_| too_large())?,
             i32::try_from(cols).map_err(|_| too_large())?,
         ))

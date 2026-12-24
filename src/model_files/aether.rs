@@ -342,7 +342,7 @@ struct Layer {
 }
 
 /// Adds to `tensors` the matrices of every expert, named by its layer and number, those in STQ with the
-/// scales of their columns and rows.
+/// scales of their columns and then rows.
 fn experts(
     sections: &Sections,
     settings: &Map<String, Json>,
@@ -382,8 +382,7 @@ fn experts(
             }
             for ((part, [cols, rows]), kind) in parts.iter().zip(kinds) {
                 if let NumberFormat::STQ(_) = kind {
-                    add(name(part, "col_scales"), NumberFormat::F16, &[*cols])?;
-                    add(name(part, "row_scales"), NumberFormat::F16, &[*rows])?;
+                    add(name(part, "scales"), NumberFormat::F16, &[cols + rows])?;
                 }
             }
             if at - start != *bytes {

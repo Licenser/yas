@@ -5,9 +5,13 @@ use crate::lora::fixture::{Pair, settings, source, stored};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::fixture::{model, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
+use crate::quant::fixture::drawn_stq;
+use crate::quant::stq::Rate;
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::iter;
 
 /// The tensors that are all the f32 tensor `bytes` of `shape`.
@@ -220,4 +224,21 @@ fn only_matrices_to_multiply_with_take_on_changes() {
             "{error}"
         );
     }
+}
+
+/// A matrix in STQ takes its scales from the tensor beside its weights, and without them is told by their name.
+#[test]
+fn a_matrix_in_stq_reads_the_scales_beside_it() {
+    let mut rng = StdRng::seed_from_u64(1);
+    let rate = Rate::new(48).unwrap();
+    let [tiles, scales] = drawn_stq(1.0, rate, [256, 128], &mut rng);
+    let weight = spec("ffn.0.weight", NumberFormat::STQ(rate), &[256, 128], tiles);
+    let beside = spec("ffn.0.scales", NumberFormat::F16, &[384], scales);
+    let whole = model(&[], &[weight.clone(), beside.clone()]);
+    let stacked = Tensors::new(&whole).stacked_weights("ffn_exps.weight", 256, 128, 1);
+    let matrix = stacked.unwrap()[0].mapped().unwrap();
+    assert!(matrix.parts().eq([&weight.data[..], &beside.data]));
+    let alone = model(&[], &[weight]);
+    let missing = Tensors::new(&alone).weights("ffn.0.weight", 256, 128);
+    assert!(matches!(missing, Err(TensorError::Missing(names)) if names == ["ffn.0.scales"]));
 }

@@ -79,7 +79,7 @@ impl Tokens {
     }
 
     /// How many tokens there are.
-    pub(super) fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.values.len() / self.cols
     }
 

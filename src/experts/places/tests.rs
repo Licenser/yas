@@ -7,7 +7,7 @@ use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, layer_of, on,
-    read_dense, wait_for_copies,
+    read_dense, stq_decoded, wait_for_copies,
 };
 use crate::experts::heat::Heat;
 use crate::experts::limits::AHEAD_SHARE;
@@ -20,6 +20,7 @@ use crate::model_files::fixture::in_planes;
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
+use crate::quant::stq::Rate;
 use crate::sequence::fixture::only;
 use crate::stats::ExpertCount;
 use crate::timings::count;
@@ -963,6 +964,29 @@ fn experts_in_planes_run_as_those_in_blocks() {
             assert_near(&got, &want, &format!("layer {row}, GPU {}", gpu.is_some()));
         }
     }
+}
+
+/// Experts in STQ, each matrix at a rate of its own, give the host the outputs of their decoded weights but for
+/// the rounding of tokens to 13 bits, from memory and from disk, for one token and for many.
+#[test]
+fn experts_in_stq_run_as_their_decoded_weights() {
+    let rate = |words| NumberFormat::STQ(Rate::new(words).unwrap());
+    let kinds = |e: usize| [[40, 44, 64], [48, 48, 48], [24, 26, 60]][e % 3].map(rate);
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| drawn(960 + seed, DIM, kinds)).collect();
+    let floats: Vec<&ModelFiles> = files.iter().map(|file| stq_decoded(file)).collect();
+    let (whole, expected) = laid_by(&floats, None, |_| MEMORY);
+    let (places, layers) = laid_by(&files, None, half_on_disk);
+    let mut rng = StdRng::seed_from_u64(22);
+    let there = places.on_disk();
+    for count in [1, 1, 3, 40] {
+        for row in 0..files.len() {
+            let x = tokens(count, &mut rng);
+            let got = run(&places, row, &layers[row], &x);
+            let want = run(&whole, row, &expected[row], &x);
+            assert_within(0.002, &got, &want, &format!("{count} tokens, layer {row}"));
+        }
+    }
+    assert_ne!(places.on_disk(), there, "experts read from disk");
 }
 
 /// A model within a limit leaves its coldest experts on disk, and runs long passes, each layer's read

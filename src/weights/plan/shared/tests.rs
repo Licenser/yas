@@ -3,6 +3,7 @@ use crate::host;
 use crate::matrix::{Matrix, Space};
 use crate::model_files::ModelFiles;
 use crate::progress::LoadProgress;
+use crate::quant::stq::Rate;
 use crate::shared::{Shared, share};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
@@ -10,9 +11,9 @@ use crate::weights::plan::cursor::Sizes;
 use crate::weights::plan::stream::Readers;
 use crate::weights::plan::tests::products;
 use std::fs::{self, File};
-use std::iter;
 use std::path::Path;
 use std::sync::Arc;
+use std::{iter, mem};
 
 /// The tensors of the tiny model that the tests of shared memory place.
 const SHARED: [&str; 4] = [
@@ -145,4 +146,43 @@ fn only_loads_from_disk_tell_its_speed() {
         });
         assert_eq!(tells, [true, false, false]);
     }
+}
+
+/// An expert in STQ, whose matrices lie in two parts of the file each, is whole in shared memory: the first run
+/// reads it from disk, the next finds it there.
+#[test]
+fn runs_share_experts_in_stq() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
+    let rate = Rate::new(24).unwrap();
+    let [tiles, scales] = rate.matrix_bytes([128, 128]);
+    let memory = share().unwrap();
+    let from_disk = [(); 2].map(|()| {
+        let progress = Arc::new(LoadProgress::default());
+        let mut gguf = ModelFiles::open(&path)
+            .unwrap()
+            .telling(Arc::clone(&progress));
+        gguf.lie_in(&Shared::open(&crate::shared::tests::path(&memory)).unwrap())
+            .unwrap();
+        let bytes = gguf.tensor("output.weight").unwrap().mapped().unwrap();
+        let expert = [0, 1, 2].map(|m| {
+            let (tiles, scales) = (
+                &bytes[m * tiles..][..tiles],
+                &bytes[3 * tiles + m * scales..][..scales],
+            );
+            Matrix::stq(rate, [128, 128], tiles, scales).unwrap()
+        });
+        let mut plan = Plan::new(&gguf);
+        plan.join(&expert);
+        let planned = expert.map(|matrix| plan.memory(matrix));
+        let mut placed = plan.read().unwrap();
+        let there = planned.map(|planned| placed.take(planned));
+        for (matrix, there) in expert.iter().zip(&there) {
+            let there = there.in_memory().unwrap().bytes();
+            assert_eq!(there, matrix.parts().collect::<Vec<_>>().concat());
+        }
+        // Stays mapped, so that what other tests write at its address is not taken for a change to it.
+        mem::forget(there);
+        progress.snapshot().memory.total
+    });
+    assert_eq!(from_disk, [Bytes(3 * (tiles + scales)), Bytes(0)]);
 }

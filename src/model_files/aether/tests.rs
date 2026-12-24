@@ -38,9 +38,8 @@ fn expert(layer: usize, number: usize, kinds: [NumberFormat; 3], rng: &mut StdRn
         let kind = kinds.next().unwrap();
         let name = |end: &str| format!("blk.{layer}.ffn_{part}.{number}.{end}");
         let scales = matches!(kind, NumberFormat::STQ(_)).then(|| {
-            let [cols, rows] = dims;
-            [("col_scales", cols), ("row_scales", rows)]
-                .map(|(end, len)| made(&name(end), NumberFormat::F16, &[len], rng))
+            let count = dims.iter().sum();
+            made(&name("scales"), NumberFormat::F16, &[count], rng)
         });
         (made(&name("weight"), kind, &dims, rng), scales)
     })
@@ -90,7 +89,7 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
     held.extend(floats.iter().cloned());
     for (matrix, scales) in layers.iter().flatten().flatten() {
         held.push(matrix.clone());
-        held.extend(scales.iter().flatten().cloned());
+        held.extend(scales.clone());
     }
     let mut sections = sections(&settings, &tensors, &floats, &layers);
     sections.push((

@@ -277,21 +277,23 @@ impl<'a> Disk<'a> {
         let (mut pieces, mut planar) = (Vec::new(), Vec::new());
         let (region, start) = space.in_region();
         for matrix in layer.routed.file(id).iter() {
-            let from = layer.files.locate(matrix.bytes());
-            let Location { file, at } = from.expect("an expert in the model's files");
             if matrix.order() == Order::Planar {
                 let (space, at) = (space.clone(), end..end + matrix.size().0);
                 planar.push(Planar { space, at });
             }
-            for from in (0..matrix.size().0).step_by(most) {
-                let len = most.min(matrix.size().0 - from);
-                pieces.push(Piece {
-                    file: Arc::clone(&files[file]),
-                    at: at + from as u64,
-                    space: space.clone(),
-                    to: end..end + len,
-                });
-                end += len;
+            for part in matrix.parts() {
+                let from = layer.files.locate(part);
+                let Location { file, at } = from.expect("an expert in the model's files");
+                for from in (0..part.len()).step_by(most) {
+                    let len = most.min(part.len() - from);
+                    pieces.push(Piece {
+                        file: Arc::clone(&files[file]),
+                        at: at + from as u64,
+                        space: space.clone(),
+                        to: end..end + len,
+                    });
+                    end += len;
+                }
             }
         }
         host::make_writable(&region[start..start + end])?;

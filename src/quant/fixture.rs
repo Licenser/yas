@@ -1,5 +1,6 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
+use super::stq::Rate;
 use super::{WeightType, decoder};
 use crate::model_files::NumberFormat;
 use half::{bf16, f16};
@@ -49,7 +50,9 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
             &[0, 2]
         }
         NumberFormat::Q6_K => &[208],
-        NumberFormat::IQ1_M | NumberFormat::MXFP4 | NumberFormat::Q8_F32 => &[],
+        NumberFormat::IQ1_M | NumberFormat::MXFP4 | NumberFormat::Q8_F32 | NumberFormat::STQ(_) => {
+            &[]
+        }
         other => panic!("no scales known for {other:?}"),
     }
 }
@@ -111,6 +114,19 @@ pub fn drawn_within(
         }
     }
     bytes
+}
+
+/// The tiles of a matrix of `rows` rows of `cols` weights in STQ at `rate`, drawn from `rng`, and the scales
+/// of its columns and then of its rows, whose products lie within `bound` but for a few powers of two.
+pub fn drawn_stq(
+    bound: f32,
+    rate: Rate,
+    [cols, rows]: [usize; 2],
+    rng: &mut StdRng,
+) -> [Vec<u8>; 2] {
+    let tiles = drawn(NumberFormat::STQ(rate), rows, cols, rng);
+    let scales = drawn_within(bound.sqrt(), NumberFormat::F16, 1, cols + rows, rng);
+    [tiles, scales]
 }
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with

@@ -10,8 +10,9 @@ use std::fmt::Write;
 /// What sections and tensors start at multiples of.
 const ALIGNMENT: usize = 64;
 
-/// An expert: its gate, up and down matrices, each with the scales of its columns and rows where it is in STQ.
-pub type Expert = [(Spec, Option<[Spec; 2]>); 3];
+/// An expert: its gate, up and down matrices, each with the scales of its columns and then rows where it is in
+/// STQ.
+pub type Expert = [(Spec, Option<Spec>); 3];
 
 /// The id that a layout gives `kind`.
 fn id(kind: NumberFormat) -> usize {
@@ -74,7 +75,7 @@ pub fn sections(
             .map(|expert| {
                 let scales = expert.iter().filter_map(|(_, scales)| scales.as_ref());
                 let specs = expert.iter().map(|(matrix, _)| matrix);
-                let len = specs.chain(scales.flatten()).map(|spec| spec.data.len());
+                let len = specs.chain(scales).map(|spec| spec.data.len());
                 (
                     expert.each_ref().map(|(matrix, _)| id(matrix.kind)),
                     len.sum(),
@@ -92,7 +93,7 @@ pub fn sections(
         for expert in own {
             experts.extend(expert.iter().flat_map(|(matrix, _)| &matrix.data));
             let scales = expert.iter().filter_map(|(_, scales)| scales.as_ref());
-            experts.extend(scales.flatten().flat_map(|scales| &scales.data));
+            experts.extend(scales.flat_map(|scales| &scales.data));
         }
     }
     let meta = json!({"gguf_kv": settings, "tensors": listed}).to_string();

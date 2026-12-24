@@ -80,19 +80,24 @@ fn rounded_to_int8(x: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// The type of the rows of `matrix`.
+fn type_of(matrix: &Matrix) -> WeightType {
+    WeightType::of(matrix.kind()).unwrap()
+}
+
 /// Where `gpu`'s products `got` of `matrix` with `x` are off the decoded rows' dot products by
 /// more than f32 rounding; a chunk of tokens is rounded to int8 first where `gpu` multiplies the
 /// type in int8, and both are rotated where the type's weights are.
 fn off_from_decoded(gpu: &Gpu, matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
     let rounded;
-    let rotated = matrix.kind().rounding() == Rounding::Rotated;
+    let rotated = type_of(matrix).rounding() == Rounding::Rotated;
     let x = if rotated {
         let mut turned = x.to_vec();
         rotate(&mut turned);
         rounded = rounded_to_int8(&turned);
         &rounded
-    } else if gpu.multiplies_in_int8(matrix.kind(), cols) {
+    } else if gpu.multiplies_in_int8(type_of(matrix), cols) {
         rounded = rounded_to_int8(x);
         &rounded
     } else {
@@ -271,7 +276,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             assert!(
-                gpu.multiplies_in_int8(matrix.kind(), cols),
+                gpu.multiplies_in_int8(type_of(&matrix), cols),
                 "{kind:?} in int8 on {gpu:?}"
             );
             let x: Vec<f32> = (0..tokens * cols)
@@ -330,7 +335,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             assert!(
-                gpu.multiplies_in_int8(matrix.kind(), cols),
+                gpu.multiplies_in_int8(type_of(&matrix), cols),
                 "{kind:?} in int8 on {gpu:?}"
             );
             let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
@@ -1485,7 +1490,7 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
         for &kind in &KINDS[0] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
-            let tiled = gpu.tiled_kernel(matrix.kind(), rows, cols, tokens, 0);
+            let tiled = gpu.tiled_kernel(type_of(&matrix), rows, cols, tokens, 0);
             assert!(tiled.is_some(), "{kind:?} on {gpu:?}: {tokens} tokens");
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
@@ -1606,9 +1611,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     let got = gpu.download(&out).unwrap();
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
-        let levels = gpu.levels_of(matrix.kind());
+        let levels = gpu.levels_of(type_of(matrix));
         let whole = levels.is_some_and(|of| matches!(of.grouped, Grouped::Whole { .. }));
-        if whole && OWN_SUMS.contains(&matrix.kind().format()) {
+        if whole && OWN_SUMS.contains(&matrix.kind()) {
             let got = &got[first * rows..(first + count) * rows];
             let off = off_from_decoded(gpu, matrix, span, got);
             assert!(

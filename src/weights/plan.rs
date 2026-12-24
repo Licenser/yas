@@ -188,13 +188,13 @@ impl<'a> Plan<'a> {
         self.apart.as_ref().unwrap_or(self.files.progress())
     }
 
-    /// Where the bytes of each slot's matrix lie in the model's files.
+    /// Where the parts of each slot's matrix lie in the model's files, a slot's after another's.
     fn pieces(&self) -> Result<Vec<Piece>, ReadError> {
-        let pieces = self.slots.iter().map(|slot| {
-            let bytes = slot.matrix().bytes();
-            let from = self.files.locate(bytes).ok_or(ReadError::Outside)?;
-            let len = bytes.len();
-            let order = slot.matrix().order();
+        let matrices = self.slots.iter().map(Slot::matrix);
+        let parts = matrices.flat_map(|matrix| matrix.parts().map(|part| (part, matrix.order())));
+        let pieces = parts.map(|(part, order)| {
+            let from = self.files.locate(part).ok_or(ReadError::Outside)?;
+            let len = part.len();
             Ok(Piece { from, len, order })
         });
         pieces.collect()
@@ -220,16 +220,17 @@ impl<'a> Plan<'a> {
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let mut rest = region.bytes_mut();
-        let places = (slots.iter())
-            .map(|slot| match slot {
-                Slot::Memory(matrix) => {
-                    let (place, after) = mem::take(&mut rest).split_at_mut(matrix.size().0);
+        let mut places = Vec::with_capacity(pieces.len());
+        for slot in &slots {
+            match slot {
+                Slot::Memory(matrix) => places.extend(matrix.parts().map(|part| {
+                    let (place, after) = mem::take(&mut rest).split_at_mut(part.len());
                     rest = after;
                     Place::Memory(place)
-                }
-                Slot::Gpu(gpu, _, copy) => Place::Gpu(gpu, copy),
-            })
-            .collect();
+                })),
+                Slot::Gpu(gpu, _, copy) => places.push(Place::Gpu(gpu, copy)),
+            }
+        }
         let progress = apart.as_ref().unwrap_or(files.progress());
         let all = pieces.iter().map(|piece| piece.len).sum();
         let copied = distinct(&pieces);

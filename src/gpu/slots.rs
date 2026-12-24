@@ -77,11 +77,11 @@ impl Slot {
     ) -> Result<Vec<GpuMatrix>, GpuError> {
         let mut end = self.at.start;
         let place = |matrix: &Matrix| {
-            let (rows, cols) = Gpu::shape(matrix)?;
+            let (kind, rows, cols) = Gpu::shape(matrix)?;
             let at = end..end + matrix.size().0;
             end = at.end.next_multiple_of(MATRIX_ALIGN);
             Ok(GpuMatrix {
-                kind: matrix.kind(),
+                kind,
                 rows,
                 cols,
                 memory: Arc::clone(&self.memory),

@@ -8,7 +8,6 @@ mod tests;
 use super::{Layout, Matrix};
 use crate::gpu::{Bytes, Locked};
 use crate::host;
-use crate::model_files::Order;
 use crate::probes;
 use memmap2::{Mmap, MmapMut};
 use std::ops::Range;
@@ -44,11 +43,7 @@ impl Resident {
     /// The matrix, its rows read from memory.
     #[must_use]
     pub fn matrix(&self) -> Matrix<'_> {
-        Matrix {
-            layout: self.layout,
-            bytes: &self.memory.bytes[self.at()],
-            order: Order::Blocks,
-        }
+        self.layout.placed(&self.memory.bytes[self.at()])
     }
 
     /// Where its bytes lie in the region.
@@ -113,11 +108,7 @@ impl Space {
                 .split_at_checked(matrix.size().0)
                 .expect("matrices the space holds");
             rest = after;
-            Matrix {
-                layout: matrix.layout,
-                bytes,
-                order: Order::Blocks,
-            }
+            matrix.layout.placed(bytes)
         })
     }
 
