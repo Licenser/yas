@@ -31,19 +31,18 @@ pub struct Moe<'a> {
 
 /// The routed experts' work that waits for no routes.
 pub(super) enum Started<'g> {
+    /// All of it: their sum at the streams' width.
+    Summed(Buffer<f32>),
     /// The routes on their way to the host, and the rows the experts run.
     Routed { early: Early<'g>, x: Buffer<f32> },
-    /// The picks of a few tokens, which the GPU runs by itself.
+    /// The picks of a few tokens, of which the GPU runs those it holds by itself.
     Picked { picking: Picking<'g>, tokens: usize },
 }
 
 impl Started<'_> {
     /// Whether the rest waits for the routes.
     pub fn waits(&self) -> bool {
-        match self {
-            Self::Routed { .. } => true,
-            Self::Picked { picking, .. } => picking.waits(),
-        }
+        !matches!(self, Self::Summed(_))
     }
 }
 
@@ -56,7 +55,7 @@ impl<'a> Moe<'a> {
     }
 
     /// Queues what of the routed experts' work for the tokens of `x`, their read of the streams, waits
-    /// for no routes, the experts where `held` has them.
+    /// for no routes, the experts where `held` has them, `order` as [`Moe::finish`] takes it.
     ///
     /// # Errors
     ///
@@ -64,15 +63,21 @@ impl<'a> Moe<'a> {
     pub(super) fn start(
         &self,
         kernels: &RowKernels,
-        held: &Held<'_, 'a>,
+        held: &mut Held<'_, 'a>,
         x: &TokenFloats,
+        order: &Slice<u32>,
     ) -> Result<Started<'a>, GpuError> {
         let rows = self.down.apply_on_gpu(kernels.gpu, x.tokens())?;
         let tokens = rows.len() / self.down.rows();
         if held.picks_here(&self.routed, tokens) {
             let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.floats())?;
             let picking = held.start_picks(&self.routed, (&rows).into(), (&ids, &weights))?;
-            return Ok(Started::Picked { picking, tokens });
+            let waits = picking.waits();
+            let started = Started::Picked { picking, tokens };
+            if waits {
+                return Ok(started);
+            }
+            return (self.finish(kernels, held, started, order)).map(Started::Summed);
         }
         let early = held.start(&self.routed, x.floats().into(), (&rows).into())?;
         Ok(Started::Routed { early, x: rows })
@@ -93,6 +98,7 @@ impl<'a> Moe<'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, width) = (kernels.gpu, self.norm.len());
         let sums = match started {
+            Started::Summed(update) => return Ok(update),
             Started::Routed { early, x } => held.finish(&self.routed, (&x).into(), early)?,
             Started::Picked { picking, tokens } => {
                 let used = self.routed.router().used();

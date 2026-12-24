@@ -826,21 +826,23 @@ impl<'a> Pass<'_, 'a> {
         for layer in &block.before {
             self.run_plain(layer)?;
         }
-        let (moe, rows, tokens) = (&block.moe, &self.model.kernels.rows, self.tokens());
+        let (moe, model, tokens) = (&block.moe, self.model, self.tokens());
+        let (rows, order) = (&model.kernels.rows, &model.order);
         let int8 = moe.down.takes_int8(rows.gpu, tokens);
         let (routed, shared) = if let Some(read) = &moe.read {
             let x = read.of(rows, &self.streams, int8)?;
             if held.picks_here(&moe.routed, tokens) {
-                // The routed experts read the streams before the mixer, so their picks run beside it.
-                let picks = || moe.start(rows, held, &x);
-                rows.gpu.beside(picks, || self.mix_and_share(block))?
+                // The routed experts read the streams before the mixer, so they run beside it.
+                let routed = || moe.start(rows, held, &x, order);
+                rows.gpu.beside(routed, || self.mix_and_share(block))?
             } else {
-                (moe.start(rows, held, &x)?, self.mix_and_share(block)?)
+                let routed = moe.start(rows, held, &x, order)?;
+                (routed, self.mix_and_share(block)?)
             }
         } else {
             let int8 = int8 || moe.shared.takes_int8(rows.gpu, tokens);
             let x = self.mix_and_read(block, int8)?;
-            let routed = moe.start(rows, held, &x)?;
+            let routed = moe.start(rows, held, &x, order)?;
             (routed, moe.shared.alone_on_gpu(rows, x.tokens())?)
         };
         let waiting = Waiting { routed, shared };
