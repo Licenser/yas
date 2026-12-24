@@ -99,6 +99,9 @@ struct Spreading<'a> {
     single: bool,
 }
 
+/// Bytes of shared memory a block of the picked kernels of one token takes for a matrix's address.
+const PICKED_ADDRESS: usize = size_of::<u64>();
+
 /// What multiplies the matrices that tokens pick from a table on the GPU.
 pub(super) struct SpreadingPicked<'a> {
     kernel: &'a Kernel,
@@ -406,28 +409,36 @@ impl Gpu {
         Ok(())
     }
 
-    /// What spreads the matrices `of` a type of `table` that `count` picks name, whose tokens are `staged`
-    /// int8 rows; none where the GPU has no kernel for the type and shape.
+    /// What spreads the matrices `of` a type of `table` that `count` picks name in each of `runs` runs,
+    /// `per_row` of them in turn for one int8 row; none where the GPU has no kernel for the type and shape.
     pub(super) fn spreading_picked(
         &self,
         table: &MatrixTable,
         of: &OfKind,
-        staged: usize,
-        count: usize,
+        (count, per_row, runs): (usize, usize, usize),
     ) -> Option<SpreadingPicked<'_>> {
-        let Few::Rows { picked, tables, .. } = &self.levels_of(of.kind)?.few else {
+        let Few::Rows {
+            picked,
+            picked_single,
+            tables,
+            ..
+        } = &self.levels_of(of.kind)?.few
+        else {
             return None;
         };
         let cols = table.cols();
-        let shared = tables + staged * Sums::Single.staged_bytes(cols) + PICKED_RUN;
+        // One row is one token's, which picks no matrix twice.
+        let (kernel, noted) = if count == per_row && runs * count <= THREADS as usize {
+            (picked_single, runs * count * PICKED_ADDRESS + POSITIVE)
+        } else {
+            (picked, PICKED_RUN)
+        };
+        let shared = tables + count / per_row * Sums::Single.staged_bytes(cols) + noted;
         (packed_lanes(cols) == PICKED_LANES
             && table.rows().is_multiple_of(PICKED_ROWS)
             && count <= PICKED
             && shared <= self.spread_shared)
-            .then_some(SpreadingPicked {
-                kernel: picked,
-                shared,
-            })
+            .then_some(SpreadingPicked { kernel, shared })
     }
 
     /// Multiplies the matrices `of` a type of `table` that `picks` name as [`Gpu::picked_int8_products`] does, the

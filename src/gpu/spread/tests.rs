@@ -200,7 +200,8 @@ proptest! {
         architecture in spreading(&FEW_BIT),
         kinds in vec(select(FEW_BIT.to_vec()), 32),
         (matrices_of_run, used) in (1..=16_usize).prop_flat_map(|all| (Just(all), 1..=all)),
-        tokens in 1..=FEW_TOKENS,
+        // A token alone has a kernel of its own.
+        tokens in prop_oneof![Just(1), 1..=FEW_TOKENS],
         one_row: bool,
         awaited: bool,
         runs in 1..=2_usize,
@@ -220,7 +221,7 @@ proptest! {
         let (n, per_row) = (picks.len(), if one_row { used } else { 1 });
         let staged = n / per_row;
         // Rows of their own for many picks are more than a block holds.
-        prop_assume!(table.kinds.iter().all(|of| gpu.spreading_picked(&table, of, staged, n).is_some()));
+        prop_assume!(table.kinds.iter().all(|of| gpu.spreading_picked(&table, of, (n, per_row, runs)).is_some()));
         let x = self::tokens(staged, cols, &mut rng);
         let on_gpu: Vec<&GpuMatrix> = on.iter().collect();
         let rounded = rows_for(gpu, &on_gpu, &gpu.upload(&x).unwrap(), cols);

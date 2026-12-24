@@ -1426,12 +1426,14 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 eight,
                 whole,
                 picked,
+                picked_single,
                 tables,
             } => Few::Rows {
                 two: sharing(two, spread)?,
                 eight: sharing(eight, spread)?,
                 whole: sharing(whole, spread)?,
                 picked: sharing(picked, spread)?,
+                picked_single: sharing(picked_single, spread)?,
                 tables,
             },
             Few::Row(row) => Few::Row(sharing(row, spread)?),
@@ -2266,7 +2268,7 @@ impl Gpu {
                 "an int8 row for each pick"
             );
             if stride == int8_row_bytes(cols)
-                && let Some(spreading) = self.spreading_picked(table, of, count / per_row, count)
+                && let Some(spreading) = self.spreading_picked(table, of, (count, per_row, runs))
             {
                 self.spread_picked(&spreading, (table, of), named, rounded, runs, out)?;
                 continue;

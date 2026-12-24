@@ -186,11 +186,111 @@ __device__ __forceinline__ void spread_picked(const uint8_t* const* table, const
     }
 }
 
+// Where a warp is in its share of the picked rows: at the `i`th rows, in turn `n`, `row_at` bytes into the matrix `w`.
+struct PickedPlace {
+    uint32_t i, n, chunk, row_at;
+    const uint8_t* w;
+};
+
+// `spread_picked` for one token's int8 row `x`, a lane's next weights loaded while it multiplies those before.
+template <typename Decoder>
+__device__ __forceinline__ void spread_picked_single(const uint8_t* const* table, const uint32_t* picks,
+                                                     const uint8_t* x, float* out, int rows, int cols, int count,
+                                                     int span, int runs) {
+    constexpr uint32_t ROWS = 32 / PICKED_LANES, HALVINGS = 2;
+    static_assert(1u << HALVINGS == ROWS, "a turn of a row's lanes for each row of a warp");
+    using Lanes = SpreadLanes<Decoder, 1>;
+    const uint32_t me = threadIdx.x, lane = me % PICKED_LANES, matrices = runs * count;
+    SpreadShape shape{static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+                      static_cast<uint32_t>(cols) / 256 * Decoder::BYTES, 0, 0};
+    const uint32_t staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
+    const uint32_t addresses = Decoder::TABLES + staged_bytes;
+    const uint32_t positive_at = addresses + matrices * sizeof(uint64_t);
+    const uint32_t named = me < matrices ? picks[me % count] : 0;
+    uint64_t address = 0;
+    spread_stage<Decoder, Int8Tokens>(InOrder{}, 1, x, cols, staged_bytes, [&] {
+        if (me < matrices) {
+            address = reinterpret_cast<uint64_t>(table[me / count * span + named]);
+        }
+    });
+    if (me < matrices) {
+        shared_at<uint64_t>(addresses + me * sizeof(uint64_t)) = address;
+    }
+    if (me == 0) {
+        shared_at<uint32_t>(positive_at) = Decoder::POSITIVE;
+    }
+    __syncthreads();
+    shape.positive = shared_at<uint32_t>(positive_at);
+    const uint32_t chunks = shape.cols / 64, each = shape.rows / ROWS, all = matrices * each;
+    const uint32_t token[1] = {Decoder::TABLES};
+    // Turns come in the order that shuffles add lanes; a row of 8 lanes has 32 chunks or more, so one for each turn.
+    const auto first_chunk = [&](uint32_t n) { return lane + (__brev(n) >> (32 - HALVINGS)) * PICKED_LANES; };
+    // Goes to the first rows from the `place.i`th on of a matrix there is.
+    const auto begin = [&](PickedPlace& place) {
+#pragma unroll 1
+        for (; place.i < all; place.i += gridDim.x * (SPREAD_THREADS / 32)) {
+            const uint32_t m = place.i / each;
+            const auto* w = reinterpret_cast<const uint8_t*>(shared_at<uint64_t>(addresses + m * sizeof(uint64_t)));
+            if (w != nullptr) {
+                __builtin_assume(__isGlobal(w));
+                place.w = w;
+                place.n = 0;
+                place.chunk = first_chunk(0);
+                place.row_at = ((place.i - m * each) * ROWS + me % 32 / PICKED_LANES) * shape.row_bytes;
+                return;
+            }
+        }
+    };
+    PickedPlace next;
+    next.i = blockIdx.x + gridDim.x * (me / 32);
+    begin(next);
+    if (next.i >= all) {
+        return;
+    }
+    typename Decoder::Chunk coming = Lanes::load(next.w, next.row_at, next.chunk);
+    float kept[HALVINGS][1] = {}, sums[1] = {0.0f};
+#pragma unroll 1
+    for (bool more = true; more;) {
+        const PickedPlace now = next;
+        const typename Decoder::Chunk loaded = coming;
+        next.chunk += 32;
+        const bool turn_ends = next.chunk >= chunks, rows_end = turn_ends && now.n + 1 == ROWS;
+        if (rows_end) {
+            next.i += gridDim.x * (SPREAD_THREADS / 32);
+            begin(next);
+        } else if (turn_ends) {
+            next.n = now.n + 1;
+            next.chunk = first_chunk(next.n);
+        }
+        more = next.i < all;
+        if (more) {
+            coming = Lanes::load(next.w, next.row_at, next.chunk);
+        }
+        Lanes::add_loaded(loaded, now.row_at, now.chunk, shape, token, sums);
+        if (turn_ends) {
+            add_turn(now.n, kept, sums);
+            if (rows_end) {
+                const float sum = row_sum(sums[0], PICKED_LANES);
+                if (lane == 0) {
+                    // A matrix's products follow another's, as its rows do.
+                    out[static_cast<size_t>(now.i) * ROWS + me % 32 / PICKED_LANES] = sum;
+                }
+            }
+            sums[0] = 0.0f;
+        }
+    }
+}
+
 #define SPREAD_PICKED(name, Decoder)                                                                             \
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
         int8_spread_picked_##name(const uint8_t* const* table, const uint32_t* picks, const uint8_t* x,          \
                                   float* out, int rows, int cols, int per_row, int count, int span, int runs) {  \
         spread_picked<Decoder>(table, picks, x, out, rows, cols, per_row, count, span, runs);                    \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
+        int8_spread_picked_##name##_1(const uint8_t* const* table, const uint32_t* picks, const uint8_t* x,      \
+                                      float* out, int rows, int cols, int, int count, int span, int runs) {      \
+        spread_picked_single<Decoder>(table, picks, x, out, rows, cols, count, span, runs);                      \
     }
 
 SPREAD_PICKED(iq2_xxs, Iq2XxsSpread)
