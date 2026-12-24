@@ -31,6 +31,8 @@ struct Pass {
     launched: usize,
     /// Those the next kernel comes after.
     before: BTreeSet<usize>,
+    /// The forks that nothing waits for yet, by the kernels that their ends come after.
+    forks: Vec<BTreeSet<usize>>,
     /// The buffers that live.
     live: Vec<(Bytes, u64)>,
     /// The kernels that used the memory at each address.
@@ -38,10 +40,8 @@ struct Pass {
 }
 
 impl Pass {
-    /// Runs `steps`, after which nothing runs beside other work.
+    /// Runs `steps`, which may join forks from before them and leave their own open.
     fn run(&mut self, steps: Vec<Step>) {
-        // By the kernels that their ends come after.
-        let mut forks: Vec<BTreeSet<usize>> = Vec::new();
         for step in steps {
             match step {
                 Step::Kernel(reads, bytes) => {
@@ -73,22 +73,19 @@ impl Pass {
                     let start = self.before.clone();
                     self.kept.set_aside();
                     self.run(steps);
-                    forks.push(mem::replace(&mut self.before, start));
+                    self.forks.push(mem::replace(&mut self.before, start));
                 }
-                Step::Join(which) if !forks.is_empty() => {
-                    let fork = forks.swap_remove(which.index(forks.len()));
+                Step::Join(which) if !self.forks.is_empty() => {
+                    let fork = self.forks.swap_remove(which.index(self.forks.len()));
                     self.join(fork);
                 }
-                Step::Leave(which) if !forks.is_empty() => {
-                    forks.swap_remove(which.index(forks.len()));
+                Step::Leave(which) if !self.forks.is_empty() => {
+                    self.forks.swap_remove(which.index(self.forks.len()));
                     self.kept.leave();
                     self.kept.rejoin();
                 }
                 Step::Free(_) | Step::Join(_) | Step::Leave(_) => {}
             }
-        }
-        for fork in forks {
-            self.join(fork);
         }
     }
 
@@ -109,6 +106,9 @@ impl Pass {
     fn capture(&mut self, steps: Vec<Step>) {
         self.kept.hold();
         self.run(steps);
+        while let Some(fork) = self.forks.pop() {
+            self.join(fork);
+        }
         let freed = self.kept.held();
         self.launched = self.kernels;
         self.before = (0..self.kernels).collect();

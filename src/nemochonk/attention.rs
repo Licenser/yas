@@ -5,7 +5,7 @@ use super::config::Config;
 use super::moe::FEW;
 use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
-use crate::gpu::{Buffer, GpuError, Slice, Tokens};
+use crate::gpu::{Beside, Buffer, GpuError, Slice, Tokens};
 use crate::index::{Exact, IndexHeads, IndexKernels, Seen};
 use crate::products::{self, Written};
 use crate::rows::{LayerNorm, RowKernels};
@@ -128,6 +128,11 @@ impl<'a> Attention<'a> {
     ) -> Result<Written, GpuError> {
         let (gpu, k, heads) = (kernels.rows.gpu, &kernels.attention, config.attention);
         let tokens = x.len() / config.dim;
+        let floats = x.floats().expect("the tokens in f32");
+        // The indexer's queries read the tokens alone, so a capture makes them beside the heads.
+        let asking = || gpu.fork(|| self.indexer.asking(kernels, floats, tokens));
+        let asks = start + tokens > config.indexer.top_k;
+        let asking = asks.then(asking).transpose()?;
         let reading = [&self.q, &self.k, &self.v, &self.indexer.k];
         let [q, key, value, index] = products::of_each(gpu, reading, x)?;
         let plain = Prepare {
@@ -138,19 +143,16 @@ impl<'a> Attention<'a> {
         };
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(q.len()) }?;
-        let (dim, asking) = (heads.dim, HeadsIn::packed(heads.queries, heads.dim));
-        k.prepare_heads(&q, asking, plain, &mut queries, dim, 0, start, tokens)?;
-        let new = [(&key, plain), (&value, plain)];
-        k.keep(
-            new.map(|(rows, how)| (&**rows, how)),
-            &mut rows.kept,
-            start,
-            tokens,
-        )?;
-        let floats = x.floats().expect("the tokens in f32");
-        let lists = self
-            .indexer
-            .lists(kernels, config, floats, &index, &mut rows.index, start)?;
+        let (dim, packed) = (heads.dim, HeadsIn::packed(heads.queries, heads.dim));
+        let indexed = &mut rows.index;
+        let lists =
+            gpu.fork(|| (self.indexer).lists(kernels, config, asking, &index, indexed, start))?;
+        let turned =
+            gpu.fork(|| k.prepare_heads(&q, packed, plain, &mut queries, dim, 0, start, tokens))?;
+        let new = [(&*key, plain), (&*value, plain)];
+        k.keep(new, &mut rows.kept, start, tokens)?;
+        turned.join()?;
+        let lists = lists.join()?;
         let picks = lists.as_ref().map(|lists| Picks::Blocks {
             list: lists.rows.slice(..),
             counts: Some(&lists.counts),
@@ -173,33 +175,35 @@ impl Indexer<'_> {
     fn asking(&self, kernels: &Kernels, x: &Slice<f32>, tokens: usize) -> Result<Asking, GpuError> {
         let (gpu, rows) = (kernels.rows.gpu, &kernels.rows);
         let int8 = self.q.takes_int8(gpu, tokens);
-        let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
-        let queries = self.q.apply_on_gpu(gpu, normed.tokens())?;
-        let weights = self.weigh.apply_on_gpu(gpu, x)?;
+        let queries = || {
+            let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
+            self.q.apply_on_gpu(gpu, normed.tokens())
+        };
+        let (queries, weights) = gpu.beside(queries, || self.weigh.apply_on_gpu(gpu, x))?;
         Ok(Asking { queries, weights })
     }
 
-    /// Takes the index keys of the tokens of `x`, from row `start` on, made of their products `new`,
-    /// into `keys`; where the last token sees more rows than the budget, the rows each attends over.
+    /// Takes the index keys of tokens from row `start` on, made of their products `new`, into `keys`;
+    /// where they are `asking`, as the last sees more rows than the budget, the rows each attends over.
     fn lists(
         &self,
         kernels: &Kernels,
         config: &Config,
-        x: &Slice<f32>,
+        asking: Option<Beside<'_, Asking>>,
         new: &Slice<f32>,
         keys: &mut Part<f32>,
         start: usize,
     ) -> Result<Option<Lists>, GpuError> {
         let (gpu, rows, i) = (kernels.rows.gpu, &kernels.rows, &config.indexer);
-        let (tokens, dim, budget) = (x.len() / config.dim, i.head_dim, i.top_k);
+        let (tokens, dim, budget) = (new.len() / i.head_dim, i.head_dim, i.top_k);
         let keys = keys.on_gpu_mut();
         let seen = start + tokens;
         let to = &mut keys.slice_mut(start * dim..seen * dim);
         rows.layer_norm(new, &self.k_norm.norm(), to, None)?;
-        if seen <= budget {
+        let Some(asking) = asking else {
             return Ok(None);
-        }
-        let Asking { queries, weights } = self.asking(kernels, x, tokens)?;
+        };
+        let Asking { queries, weights } = asking.join()?;
         // SAFETY: the picks write each token's count and as many of its slots, all that is read.
         let mut lists = unsafe {
             Lists {

@@ -593,7 +593,7 @@ impl<'g> AttentionKernels<'g> {
     }
 
     /// [`Self::attend`] for a few tokens, each in launches of its own, so that its outputs have the bits
-    /// they have in a pass of that token alone.
+    /// they have in a pass of that token alone; a capture runs the tokens beside each other.
     ///
     /// # Errors
     ///
@@ -616,7 +616,7 @@ impl<'g> AttentionKernels<'g> {
         let tokens = queries.len() / width;
         // SAFETY: each token's outputs are copied into its rows.
         let mut attended = unsafe { self.gpu.unwritten::<f32>(tokens * width) }?;
-        for token in 0..tokens {
+        self.gpu.each_beside(tokens, |token| {
             let own = |each: usize| token * each..(token + 1) * each;
             let at = start + token;
             let rows = gates.map(|Gates { rows, layout }| {
@@ -643,9 +643,8 @@ impl<'g> AttentionKernels<'g> {
             let (mine, picked) = (queries.slice(own(width)), picked.as_ref());
             let one = self.attend(&mine, stored, heads, at, gates, picked, false)?;
             let mut rows = attended.slice_mut(own(width));
-            self.gpu
-                .copy_into(&one.into_floats().slice(..), &mut rows)?;
-        }
+            self.gpu.copy_into(&one.into_floats().slice(..), &mut rows)
+        })?;
         Ok(attended)
     }
 

@@ -140,8 +140,8 @@ impl KeyValues {
 }
 
 impl AttentionKernels<'_> {
-    /// Writes the keys, then the values, of `tokens` tokens from position `start` on into their rows of
-    /// `kept`: the heads of `new`, back to back, each prepared as told beside it.
+    /// Writes the keys and, beside them in a capture, the values of `tokens` tokens from position `start`
+    /// on into their rows of `kept`: the heads of `new`, back to back, each prepared as told beside it.
     ///
     /// # Errors
     ///
@@ -152,7 +152,7 @@ impl AttentionKernels<'_> {
     /// When a pass has outgrown the rows' room, or heads are not whole warps of at most 256 values.
     pub fn keep(
         &self,
-        new: [(&Slice<f32>, Prepare); 2],
+        [new_keys, new_values]: [(&Slice<f32>, Prepare); 2],
         kept: &mut KeyValues,
         start: usize,
         tokens: usize,
@@ -160,14 +160,21 @@ impl AttentionKernels<'_> {
         let KeptHeads { heads, dim } = kept.heads;
         let layout = HeadsIn::packed(heads, dim);
         match &mut kept.rows {
-            Rows::Halves(both) => new.into_iter().zip(both).try_for_each(|((from, how), to)| {
-                let to = to.on_gpu_mut();
-                self.prepare_heads(from, layout, how, to, dim, start, start, tokens)
-            }),
-            Rows::Bytes(both) => new.into_iter().zip(both).try_for_each(|((from, how), to)| {
-                let to = to.on_gpu_mut();
-                self.prepare_heads_bytes(from, layout, how, to, dim, start, start, tokens)
-            }),
+            Rows::Halves([keys, values]) => {
+                let write = |(from, how), to: &mut Part<f16>| {
+                    let to = to.on_gpu_mut();
+                    self.prepare_heads(from, layout, how, to, dim, start, start, tokens)
+                };
+                (self.gpu).beside(|| write(new_keys, keys), || write(new_values, values))?;
+            }
+            Rows::Bytes([keys, values]) => {
+                let write = |(from, how), to: &mut Part<u8>| {
+                    let to = to.on_gpu_mut();
+                    self.prepare_heads_bytes(from, layout, how, to, dim, start, start, tokens)
+                };
+                (self.gpu).beside(|| write(new_keys, keys), || write(new_values, values))?;
+            }
         }
+        Ok(())
     }
 }

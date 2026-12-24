@@ -1671,7 +1671,8 @@ impl<'a> Model<'a> {
         // So do more whose picked blocks no mask tells apart.
         let lists = alone || !AttentionKernels::masks(self.config.indexer.ratio);
         let floats = x.floats().expect("the tokens in f32");
-        let index = self.index(indexer, floats, index_keys, blocks, start, lists)?;
+        // The index reads the tokens alone, so a capture runs it beside the heads.
+        let index = gpu.fork(|| self.index(indexer, floats, index_keys, blocks, start, lists))?;
         let [full, new_keys, new_values] = products::of_each(gpu, [q, k, v], x)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -1687,19 +1688,23 @@ impl<'a> Model<'a> {
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
         let k = &self.kernels;
-        k.attention.prepare_heads(
-            &full,
-            paired,
-            prepare(Some(q_norm), a.rope_dim),
-            &mut queries,
-            hd,
-            0,
-            start,
-            tokens,
-        )?;
+        let turned = gpu.fork(|| {
+            k.attention.prepare_heads(
+                &full,
+                paired,
+                prepare(Some(q_norm), a.rope_dim),
+                &mut queries,
+                hd,
+                0,
+                start,
+                tokens,
+            )
+        })?;
         let new_keys = (&*new_keys, prepare(Some(k_norm), a.rope_dim));
         let new_values = (&*new_values, prepare(None, 0));
         (k.attention).keep([new_keys, new_values], kept, start, tokens)?;
+        turned.join()?;
+        let index = index.join()?;
         let stored = kept.stored();
         let layout = HeadsIn {
             offset: hd,
@@ -1764,6 +1769,11 @@ impl<'a> Model<'a> {
         let (gpu, k) = (self.gpu, &self.kernels);
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let tokens = x.len() / self.config.dim;
+        let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
+        let budget = i.top_k / i.ratio;
+        // The queries read the tokens alone, so a capture makes them beside the keys.
+        let queries = || gpu.fork(|| self.index_queries(indexer, x, start));
+        let queries = (seen > budget).then(queries).transpose()?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
             rope_dim,
@@ -1778,17 +1788,15 @@ impl<'a> Model<'a> {
         let (to, at) = joined.pass();
         k.attention
             .prepare_heads(&raw, one, unturned, to, dim, at / dim, start, tokens)?;
-        let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
         let pooled = prepare(Some(&indexer.k_norm), a.rope_dim);
         let raw = joined.rows(joined.whole());
         k.attention
             .pool_blocks(&raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
         joined.keep(gpu)?;
-        let budget = i.top_k / i.ratio;
-        if seen <= budget {
+        let Some(queries) = queries else {
             return Ok(None);
-        }
-        let queries = self.index_queries(indexer, x, start)?;
+        };
+        let queries = queries.join()?;
         // SAFETY: the picks write each token's count and as many picks, all the mask reads.
         let (mut picks, mut counts) = unsafe {
             (
