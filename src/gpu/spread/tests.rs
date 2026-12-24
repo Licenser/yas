@@ -231,7 +231,7 @@ proptest! {
         let (n, per_row) = (picks.len(), if one_row { used } else { 1 });
         let staged = n / per_row;
         // Rows of their own for many picks are more than a block holds.
-        let picked = Picked { rows, cols, count: n, runs, tokens, per_row, awaited };
+        let picked = Picked { rows, cols, count: n, runs, tokens, per_row, awaited, aside: None };
         prop_assume!(table.kinds.iter().all(|of| spreads(gpu, picked, of.kind)));
         let x = self::tokens(staged, cols, &mut rng);
         let on_gpu: Vec<&GpuMatrix> = on.iter().collect();
@@ -250,6 +250,46 @@ proptest! {
             on[run * matrices_of_run + picks[pick]]
                 .apply(gpu, &gpu.upload(token).unwrap(), &mut alone)
                 .unwrap();
+            prop_assert_eq!(bits(got), bits(&gpu.download(&alone).unwrap()), "product {}", i);
+        }
+    }
+
+    /// Matrices that one token picks from a table give the floats their own single-token kernels give,
+    /// however many rounds of rows a block takes, and whether the picks read one row or a row each.
+    #[test]
+    fn picked_sums_in_rounds_are_the_single_token_kernels(
+        architecture in spreading(&FEW_BIT),
+        kind in select(FEW_BIT.to_vec()),
+        (count, used) in (1..=8_usize).prop_flat_map(|count| (Just(count), 1..=count)),
+        one_row: bool,
+        rounds in 1..=5_u32,
+        rows in 1..100_usize,
+        cols in select(vec![256_usize, 2048, 4096, 6144, 10240]),
+        seed in any::<u64>(),
+    ) {
+        let Some(architecture) = architecture else { return Ok(()) };
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let on = matrices(gpu, &vec![kind; count], (rows, cols), &mut rng);
+        let table = gpu.matrix_table(&on.iter().map(Some).collect::<Vec<_>>(), None).unwrap();
+        let picks = sample(&mut rng, count, used).into_vec();
+        let per_row = if one_row { used } else { 1 };
+        let x = tokens(used / per_row, cols, &mut rng);
+        let on_gpu: Vec<&GpuMatrix> = on.iter().collect();
+        let rounded = rows_for(gpu, &on_gpu, &gpu.upload(&x).unwrap(), cols);
+        let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
+        let ids = gpu.upload(&ids).unwrap();
+        let named = TokenPicks { ids: &ids, tokens: 1, per_row, awaited: false };
+        let of = &table.kinds[0];
+        let by = gpu.picked_in_rounds(of.kind, (rows, cols), rounds).unwrap();
+        let rounded = (&**rounded.get(of.kind.rounding()), int8_row_bytes(cols));
+        let mut out = gpu.zeros(used * rows).unwrap();
+        gpu.launch_picked(by, (&table, of), named, rounded, 1, &mut out).unwrap();
+        let got = gpu.download(&out).unwrap();
+        for (i, got) in got.chunks_exact(rows).enumerate() {
+            let token = &x[i / per_row * cols..][..cols];
+            let mut alone = gpu.zeros(rows).unwrap();
+            on[picks[i]].apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
             prop_assert_eq!(bits(got), bits(&gpu.download(&alone).unwrap()), "product {}", i);
         }
     }

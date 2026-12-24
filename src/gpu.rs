@@ -1448,6 +1448,7 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 whole,
                 picked,
                 picked_single,
+                picked_rounds,
                 tables,
             } => Few::Rows {
                 two: sharing(two, spread)?,
@@ -1455,6 +1456,7 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 whole: sharing(whole, spread)?,
                 picked: sharing(picked, spread)?,
                 picked_single: sharing(picked_single, spread)?,
+                picked_rounds: load(picked_rounds)?,
                 tables,
             },
             Few::Row(row) => Few::Row(sharing(row, spread)?),
@@ -2281,6 +2283,7 @@ impl Gpu {
             tokens,
             per_row,
             awaited,
+            aside: self.is_aside().then_some(self.multiprocessors),
         };
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
         for of in &table.kinds {
@@ -2295,7 +2298,7 @@ impl Gpu {
             let bytes = runs * count * of.all_bytes() / matrices;
             let by = match picked.by(spreads.map(|spreads| spreads.tables), self.spread_shared) {
                 // Packed rows also share a read among up to four picks of their matrix.
-                PickedBy::Rows if once(Bytes(bytes)) => PickedBy::Packed {
+                PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => PickedBy::Packed {
                     single: tokens == 1 && !awaited,
                 },
                 by => by,
@@ -2325,10 +2328,34 @@ impl Gpu {
                     blocks: single_blocks(&kernels.picked, rows as usize, cols),
                     last: None,
                 },
+                PickedBy::Rounds(rounds) => self
+                    .picked_in_rounds(of.kind, (rows as usize, cols), rounds)
+                    .expect("a type with the kernel of several rounds"),
             };
             self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)?;
         }
         Ok(())
+    }
+
+    /// The kernel whose blocks take `rounds` rounds of `rows` rows of `cols` columns, where `kind` has it.
+    fn picked_in_rounds(
+        &self,
+        kind: WeightType,
+        (rows, cols): (usize, usize),
+        rounds: u32,
+    ) -> Option<PickedLaunch<'_>> {
+        let Few::Rows {
+            picked_rounds: kernel,
+            ..
+        } = &self.levels_of(kind)?.few
+        else {
+            return None;
+        };
+        Some(PickedLaunch {
+            kernel,
+            blocks: single_blocks(kernel, rows, cols).div_ceil(rounds),
+            last: Some(rounds.cast_signed()),
+        })
     }
 
     /// Multiplies the matrices `of` a type of `table` that `picks` name in each of its `runs` runs

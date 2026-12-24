@@ -1,5 +1,6 @@
-use super::{LANES, Picked, PickedBy, ROWS};
+use super::{LANES, Picked, PickedBy, ROWS, rounds_of};
 use crate::gpu::packed_lanes;
+use proptest::prelude::*;
 
 /// Bytes of shared memory a block may take, those of the tables of `IQ2_S`, and none for `IQ4_NL`.
 const ROOM: usize = 64 << 10;
@@ -15,6 +16,7 @@ const FLASH_NEXT_GATES: Picked = Picked {
     tokens: 1,
     per_row: 10,
     awaited: true,
+    aside: None,
 };
 
 /// The downs behind them, each with a row of its own.
@@ -78,6 +80,36 @@ fn experts_take_the_kernels_that_suit_their_layer() {
     }
 }
 
+/// One token's last picks take several rounds a block where longer work runs beside them: Nano's downs
+/// beside the mixer four on the 84 multiprocessors of an A40 and five on the 68 of a 2080 Ti.
+#[test]
+fn last_picks_leave_room_for_longer_work_beside_them() {
+    let aside = |multiprocessors, picked| Picked {
+        aside: Some(multiprocessors),
+        ..picked
+    };
+    let awaited = Picked {
+        awaited: true,
+        ..NANO_DOWNS
+    };
+    for (picked, tables, by) in [
+        (aside(84, NANO_DOWNS), IQ2_S, PickedBy::Rounds(4)),
+        (aside(68, NANO_DOWNS), IQ2_S, PickedBy::Rounds(5)),
+        // As many multiprocessors as start all blocks of one round with room left.
+        (aside(320, NANO_DOWNS), IQ2_S, PickedBy::Rows),
+        (NANO_DOWNS, IQ2_S, PickedBy::Rows),
+        (aside(84, awaited), IQ2_S, PickedBy::Rows),
+        (aside(84, of(2, NANO_DOWNS)), IQ2_S, PickedBy::Rows),
+        (aside(84, NANO_DOWNS), IQ4_NL, PickedBy::Rows),
+    ] {
+        assert_eq!(picked.by(tables, ROOM), by, "{picked:?}");
+    }
+    for picked in [NANO_UPS, FLASH_NEXT_GATES, FLASH_NEXT_DOWNS] {
+        let [alone, beside] = [picked, aside(84, picked)].map(|picked| picked.by(IQ2_S, ROOM));
+        assert_eq!(beside, alone, "{picked:?}");
+    }
+}
+
 /// Matrices spread where a block has the shared memory for it, to the byte, and warps take whole rows.
 #[test]
 fn matrices_spread_where_a_block_holds_what_they_need() {
@@ -101,5 +133,22 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
 fn rows_that_spread_have_a_chunk_for_every_turn() {
     for cols in (64..=1 << 15).step_by(64) {
         assert!(packed_lanes(cols) != LANES || cols / 64 >= 32, "{cols}");
+    }
+}
+
+proptest! {
+    /// The rounds of a block hold all of a pick's, the picks fit in the blocks there are where a block
+    /// a pick does, and no fewer rounds would do.
+    #[test]
+    fn rounds_fit_the_picks_in_the_blocks(
+        blocks in 1..2000_u32,
+        picks in 1..200_u32,
+        most in 1..1000_u32,
+    ) {
+        let rounds = rounds_of(blocks, picks, most);
+        let taken = |rounds: u32| picks * blocks.div_ceil(rounds);
+        prop_assert!((1..=blocks).contains(&rounds));
+        prop_assert!(taken(rounds) <= most.max(picks));
+        prop_assert!(rounds == 1 || taken(rounds - 1) > most.max(picks));
     }
 }

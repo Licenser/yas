@@ -4,7 +4,7 @@
 mod tests;
 
 use super::spread::{POSITIVE, Sums, THREADS};
-use super::{idles, packed_lanes};
+use super::{idles, packed_lanes, single_lanes};
 
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
@@ -20,6 +20,12 @@ const RUN: usize = 2720;
 /// Bytes of shared memory a block of the spread kernels of one token takes for a matrix's address.
 const ADDRESS: usize = size_of::<u64>();
 
+/// Warps of a block of the few-bit types' kernels of one token, the kernels' `Levels::ROWS`.
+const WARPS: usize = 8;
+
+/// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
+const BLOCKS_BESIDE: u32 = 3;
+
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Picked {
@@ -33,6 +39,8 @@ pub(super) struct Picked {
     pub(super) per_row: usize,
     /// Whether the picks' next products wait for these, as an expert's downs do for its ups.
     pub(super) awaited: bool,
+    /// The GPU's multiprocessors, where longer work runs beside the picks.
+    pub(super) aside: Option<u32>,
 }
 
 /// What multiplies [`Picked`] matrices, `single` in the kernel for one token.
@@ -42,8 +50,10 @@ pub(super) enum PickedBy {
     Spread { single: bool, shared: usize },
     /// Blocks of one matrix's rows, [`packed_lanes`] threads to each.
     Packed { single: bool },
-    /// Blocks of one matrix's rows, [`single_lanes`](super::single_lanes) threads to each.
+    /// Blocks of one matrix's rows, [`single_lanes`] threads to each.
     Rows,
+    /// Blocks that each take the rows of as many blocks of [`PickedBy::Rows`] in turn.
+    Rounds(u32),
 }
 
 impl Picked {
@@ -55,12 +65,30 @@ impl Picked {
         }
         // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
         if !idles(self.cols) {
-            return PickedBy::Rows;
+            // The types with spread kernels have the one of several rounds too.
+            let rounds = tables.map_or(1, |_| self.rounds());
+            return if rounds > 1 {
+                PickedBy::Rounds(rounds)
+            } else {
+                PickedBy::Rows
+            };
         }
         // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
         // launches would come before the products that wait for these.
         let single = self.tokens == 1 && !self.awaited;
         PickedBy::Packed { single }
+    }
+
+    /// The rounds of a block: one, but for one token's last picks so many that longer work starts beside them.
+    fn rounds(self) -> u32 {
+        let last = self.tokens == 1 && !self.awaited;
+        let Some(multiprocessors) = self.aside.filter(|_| last) else {
+            return 1;
+        };
+        let blocks = (self.rows).div_ceil(WARPS * 32 / single_lanes(self.cols));
+        let [blocks, picks] =
+            [blocks, self.runs * self.count].map(|n| u32::try_from(n).expect("fits in u32"));
+        rounds_of(blocks, picks, multiprocessors * BLOCKS_BESIDE)
     }
 
     /// The spread kernels, as in [`Picked::by`]; none where they do not take the shape or lack room.
@@ -82,4 +110,9 @@ impl Picked {
             && shared <= room)
             .then_some(PickedBy::Spread { single, shared })
     }
+}
+
+/// The fewest rounds a block with which `picks` picks of `blocks` rounds fit in `most` blocks.
+fn rounds_of(blocks: u32, picks: u32, most: u32) -> u32 {
+    blocks.div_ceil((most / picks).max(1))
 }

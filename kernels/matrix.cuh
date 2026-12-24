@@ -2450,6 +2450,52 @@ SINGLE_PRODUCTS(s6_k, S6KLevels)
 SINGLE_PRODUCTS(s3_k, S3KLevels)
 SINGLE_PRODUCTS(s2_e8p, S2E8PLevels)
 
+// Blocks of `picked_rounds` that a multiprocessor has registers for.
+constexpr int ROUNDS_AT_ONCE = 4;
+
+// As the single-token picked kernel, a block taking the rows of `rounds` of its blocks in turn, its token staged once.
+template <typename Levels>
+__device__ __forceinline__ void picked_rounds(const typename Levels::Block* const* table, const unsigned* picks,
+                                              const uint8_t* x, float* out, int rows, int cols, int x_stride,
+                                              int per_row, int count, int span, int rounds) {
+    const int m = blockIdx.y, pick = m % count;
+    const typename Levels::Block* w = table[m / count * span + picks[pick]];
+    if (w == nullptr) {
+        return;
+    }
+    const uint8_t* token = x + static_cast<size_t>(pick / per_row) * x_stride;
+    __shared__ int4 staged[STAGED_COLS / 16];
+    const bool staging = cols <= STAGED_COLS;
+    if (staging) {
+        stage_levels(token, cols, staged);
+    }
+#pragma unroll 1
+    for (int round = 0; round < rounds; ++round) {
+        int row;
+        const float sum =
+            staged_product<Levels>(w, token, staged, staging, rows, cols, blockIdx.x * rounds + round, row);
+        if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {
+            out[static_cast<size_t>(m) * rows + row] = sum;
+        }
+    }
+}
+
+#define PICKED_ROUNDS(name, Levels)                                                                              \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32, ROUNDS_AT_ONCE)                              \
+        int8_picked_##name##_rounds(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,  \
+                                    float* out, int rows, int cols, int x_stride, int per_row, int count,        \
+                                    int span, int rounds) {                                                      \
+        picked_rounds<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, rounds);         \
+    }
+
+PICKED_ROUNDS(iq2_xxs, Iq2XxsLevels)
+PICKED_ROUNDS(iq2_xs, Iq2XsLevels)
+PICKED_ROUNDS(iq1_m, Iq1MLevels)
+PICKED_ROUNDS(iq3_xxs, Iq3XxsLevels)
+PICKED_ROUNDS(iq1_s, Iq1SLevels)
+PICKED_ROUNDS(iq3_s, Iq3SLevels)
+PICKED_ROUNDS(iq2_s, Iq2SLevels)
+
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
 // without a list. The others take `steps` steps of 128 columns a block from `blockIdx.z * steps` on, into their

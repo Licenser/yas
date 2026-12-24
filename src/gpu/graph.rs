@@ -79,6 +79,8 @@ pub(super) struct Held {
     events: Vec<Arc<Event>>,
     /// Events of `events` the capture has recorded.
     recorded: usize,
+    /// Whether the work captured now is that of a [`Gpu::fork`].
+    aside: bool,
 }
 
 impl Held {
@@ -87,6 +89,7 @@ impl Held {
         self.values.clear();
         self.uploads.clear();
         self.recorded = 0;
+        self.aside = false;
     }
 
     /// Has each launch copy `bytes` to `to` ahead of the graph.
@@ -272,7 +275,8 @@ impl Gpu {
     }
 
     /// Runs `side`, then `main`; in a capture, the work each queues runs at once, both after the
-    /// work queued before, and the work queued after waits for both.
+    /// work queued before, and the work queued after waits for both. `side` is the shorter: its
+    /// kernels leave room for those of `main` where they can.
     ///
     /// # Errors
     ///
@@ -307,7 +311,10 @@ impl Gpu {
             // Either work may still read memory the other frees, until both are done.
             self.spare().kept.set_aside();
         }
-        beside.value = Some(work()?);
+        let within = self.set_aside(true);
+        let value = work();
+        self.set_aside(within);
+        beside.value = Some(value?);
         if let Some(start) = start {
             beside.end = self.stream.dependencies()?.unwrap_or_default();
             self.stream.depend_on(&start, After::These)?;
@@ -344,6 +351,16 @@ impl Gpu {
     /// What the running capture holds, while one runs.
     pub(super) fn capturing(&self) -> MutexGuard<'_, Option<Held>> {
         (self.capture.held.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the work queued now is that of a [`Gpu::fork`] in a capture.
+    pub(super) fn is_aside(&self) -> bool {
+        self.capturing().as_ref().is_some_and(|held| held.aside)
+    }
+
+    /// Sets what [`Gpu::is_aside`] gives in a capture, and gives what it gave.
+    fn set_aside(&self, aside: bool) -> bool {
+        (self.capturing().as_mut()).is_some_and(|held| mem::replace(&mut held.aside, aside))
     }
 
     /// Whether a capture runs.
