@@ -2,6 +2,7 @@
 //! in front of it: the likeliest at temperature 0, else a draw from the tempered softmax, cut to
 //! the likeliest tokens.
 
+use crate::logits::{Logits, Needs};
 use crate::model_files::{Metadata, MetadataError};
 use crate::openai::{
     ChatCompletionRequest, FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty,
@@ -207,6 +208,29 @@ impl Sampler {
                 StdRng::seed_from_u64(seed.0.cast_unsigned())
             }),
             candidates: Vec::new(),
+        }
+    }
+
+    /// What [`Sampler::pick`] needs of the logits after each token.
+    #[must_use]
+    pub fn needs(&self) -> Needs {
+        if self.penalties.is_some() || !self.bias.is_empty() {
+            Needs::All
+        } else if self.temperature <= 0.0 {
+            Needs::Greedy
+        } else if self.cuts.top_k == usize::MAX {
+            Needs::All
+        } else {
+            Needs::Likeliest(self.cuts.top_k)
+        }
+    }
+
+    /// The answer's next token, given what the settings need of the logits, or more.
+    pub fn pick(&mut self, logits: &mut Logits) -> TokenId {
+        match logits {
+            Logits::All(logits) => self.sample(logits),
+            // `top_k` has cut the vocabulary to these, among which the draw goes on.
+            Logits::Likeliest { ids, logits } => ids[self.draw(logits).0 as usize],
         }
     }
 

@@ -1,6 +1,8 @@
 use super::{
     CUT, Cuts, Recommended, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut,
 };
+use crate::fixture::needed;
+use crate::logits::{Logits, Needs};
 use crate::model_files::{Metadata, Value};
 use crate::openai::{
     FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK,
@@ -412,7 +414,72 @@ fn infinite_logits_fall_back_to_the_likeliest_token() {
     assert_eq!(sampler.sample(&mut [0.0, f32::INFINITY, 1.0]), TokenId(1));
 }
 
+/// Logits of few values, so that most are equal to others and either zero stands beside the other.
+fn tied_logits() -> impl Strategy<Value = Vec<f32>> {
+    let (nan, starved) = (f32::NAN, f32::NEG_INFINITY);
+    let values = select(vec![
+        vec![starved, nan],
+        vec![-0.0, 0.0],
+        vec![-0.0, 0.0, -1.5, starved],
+        vec![-3.0, 0.25, 2.0, nan],
+        vec![1.0, 2.0, f32::INFINITY],
+    ]);
+    values.prop_flat_map(|values| vec(select(values), 1..300))
+}
+
+/// The sampler needs no more than the likeliest logits, unless something weighs others or no
+/// `top_k` leaves them out.
+#[test]
+fn a_sampler_needs_what_its_settings_read() {
+    let needs = |settings: Settings| Sampler::new(settings, &[]).needs();
+    let top_k = |top_k| Settings {
+        top_k: TopK(top_k),
+        ..Settings::default()
+    };
+    let greedy = Settings {
+        temperature: Temperature::try_from(0.0).unwrap(),
+        ..top_k(20)
+    };
+    assert_eq!(needs(top_k(20)), Needs::Likeliest(20));
+    assert_eq!(needs(top_k(0)), Needs::All);
+    assert_eq!(needs(greedy.clone()), Needs::Greedy);
+    assert_eq!(needs(penalized(0.5, 0.0, 1.0)), Needs::All);
+    let bias = LogitBias::try_from(1.0).unwrap();
+    let biased = Settings {
+        logit_bias: HashMap::from([(TokenId(3), bias)]),
+        ..greedy
+    };
+    assert_eq!(needs(biased), Needs::All);
+}
+
 proptest! {
+    /// Given what it needs of the logits, a sampler picks the tokens it picks from all of them.
+    #[test]
+    fn what_a_sampler_needs_gives_the_picks_of_all_logits(
+        rows in vec(prop_oneof![logits(), tied_logits(), model_logits()], 1..6),
+        temperature in prop_oneof![1 => Just(0.0_f32), 4 => 0.05_f32..=2.0],
+        top_k in prop_oneof![4 => 1..80_u32, 1 => Just(0_u32), 1 => 80..5000_u32],
+        top_p in prop_oneof![Just(1.0_f32), 0.0_f32..=1.0],
+        min_p in prop_oneof![Just(0.0_f32), Just(1e-9_f32), 0.0_f32..0.1, 0.0_f32..=1.0],
+        seed in any::<i64>(),
+    ) {
+        let settings = Settings {
+            temperature: Temperature::try_from(temperature).unwrap(),
+            top_p: TopP::try_from(top_p).unwrap(),
+            top_k: TopK(top_k),
+            min_p: MinP::try_from(min_p).unwrap(),
+            seed: Some(Seed(seed)),
+            ..Settings::default()
+        };
+        let mut whole = Sampler::new(settings.clone(), &[]);
+        let mut handed = Sampler::new(settings, &[]);
+        for row in rows {
+            let mut some = needed(&row, handed.needs());
+            let want = whole.pick(&mut Logits::All(row));
+            prop_assert_eq!(handed.pick(&mut some), want);
+        }
+    }
+
     /// A token taken in place of a pick leaves the sampler as its pick does: each token after it
     /// is the same, by the draws and by the penalties.
     #[test]

@@ -1,5 +1,8 @@
 //! The values the tests draw, and how they compare them.
 
+use crate::logits::{Logits, Needs};
+use crate::sampler::{greedy, likeliest};
+use crate::tokens::TokenId;
 use half::f16;
 
 /// Asserts each value is within `tolerance` of the reference, relative to the larger of 1 and
@@ -60,6 +63,29 @@ pub fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32) -> Vec<f32>
             normed * w + b
         })
         .collect()
+}
+
+/// What `needs` names of the logits `row`, as the sampler's own scans find them: the first token's
+/// where none is above minus infinity.
+pub fn needed(row: &[f32], needs: Needs) -> Logits {
+    let mut found = Vec::new();
+    match needs {
+        Needs::All => return Logits::All(row.to_vec()),
+        Needs::Greedy => {
+            let TokenId(id) = greedy(row);
+            let logit = Some(row[id as usize]).filter(|logit| *logit > f32::NEG_INFINITY);
+            found.extend(logit.map(|logit| (logit, id)));
+        }
+        Needs::Likeliest(most) => likeliest(row, f32::NEG_INFINITY, most, &mut found),
+    }
+    if found.is_empty() {
+        found.push((f32::NEG_INFINITY, 0));
+    }
+    let (logits, ids) = found
+        .into_iter()
+        .map(|(logit, id)| (logit, TokenId(id)))
+        .unzip();
+    Logits::Likeliest { ids, logits }
 }
 
 /// `values` rounded to f16.

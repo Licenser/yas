@@ -27,6 +27,7 @@ mod host;
 pub mod index;
 pub mod installed;
 mod kernels;
+pub mod logits;
 pub mod logprobs;
 pub mod lookup;
 pub mod lora;
