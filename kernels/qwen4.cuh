@@ -269,13 +269,14 @@ constexpr int DOWN_STEP = 2048;
 constexpr int PERSIST_TOKENS = 8;
 
 // Warp t of block 8c + w, for each stream c of each token t: the sum of squares warp w of `norm_rows` adds, into
-// `sums[8 (copies t + c) + w]`.
+// `sums[8 (copies t + c) + w]`; every thread runs `meanwhile` once its loads are out.
 template <int DIM>
 __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ streams, float* sums, int copies,
-                                                  int tokens) {
+                                                  int tokens, const auto& meanwhile) {
     constexpr int LOADS = (DIM + 32 * NORM_WARPS - 1) / (32 * NORM_WARPS);
     const int b = blockIdx.x, t = threadIdx.x / 32, lane = threadIdx.x % 32, at = 32 * (b % NORM_WARPS) + lane;
     if (t >= tokens || b >= NORM_WARPS * copies) {
+        meanwhile();
         return;
     }
     const float* from = streams + static_cast<size_t>(t * copies + b / NORM_WARPS) * DIM;
@@ -285,6 +286,7 @@ __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ stre
         const int j = at + k * 32 * NORM_WARPS;
         values[k] = j < DIM ? from[j] : 0.0f;
     }
+    meanwhile();
     float squares = 0.0f;
 #pragma unroll
     for (int k = 0; k < LOADS; ++k) {
@@ -668,7 +670,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
             }
         }
     }
-    persist_norm_sums<DIM>(streams, sums, COPIES, tokens);
+    persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [] {});
     float* parts = sums + NORM_WARPS * COPIES * tokens;
     grid_barrier(arrived, sense, blocks, WAITER);
     if (own) {
