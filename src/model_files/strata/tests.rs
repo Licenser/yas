@@ -1,5 +1,6 @@
 use super::fixture::written;
 use super::{FOLDER, StrataProblem, parse};
+use crate::catalog::Catalogs;
 use crate::model_files::fixture::{Spec, planes, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::quant::fixture::drawn;
@@ -99,4 +100,27 @@ fn a_file_that_cannot_be_read_says_why() {
     fs::remove_file(path.with_file_name(FOLDER).join("params.json")).unwrap();
     let error = why(&bytes).to_string();
     assert!(error.contains("tokenizer/params.json"), "{error}");
+}
+
+/// yas opens a model of the catalog with nothing beside it but what the catalog lists.
+#[test]
+fn the_catalog_lists_what_a_file_needs_beside_it() {
+    let catalogs = Catalogs::built_in().unwrap();
+    for offer in catalogs.offers().into_iter().flat_map(|(_, offers)| offers) {
+        let files = &offer.own().files;
+        let listed: Vec<String> = files.iter().map(|file| file.path.to_string()).collect();
+        if !listed[0].ends_with(".strata") {
+            continue;
+        }
+        let (_dir, path, _) = file();
+        for beside in fs::read_dir(path.with_file_name(FOLDER)).unwrap() {
+            let beside = beside.unwrap();
+            let name = format!("{FOLDER}/{}", beside.file_name().display());
+            if !listed.contains(&name) {
+                fs::remove_file(beside.path()).unwrap();
+            }
+        }
+        let opened = ModelFiles::open(&path);
+        assert!(opened.is_ok(), "{}: {}", offer.name, opened.unwrap_err());
+    }
 }

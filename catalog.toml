@@ -59,6 +59,7 @@ repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
 files = [
   { path = "NemoChonk-Nano-95B-A7B-Compact.strata", bytes = 38153666560, sha256 = "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812" },
+  { path = "tokenizer/params.json", bytes = 3908, sha256 = "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297" },
   { path = "tokenizer/tekken.json", bytes = 33528416, sha256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c" },
   { path = "tokenizer/chat_template.jinja", bytes = 3117, sha256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093" },
 ]
@@ -72,6 +73,7 @@ repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
 files = [
   { path = "NemoChonk-Nano-95B-A7B-Ultra.strata", bytes = 50699124736, sha256 = "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c" },
+  { path = "tokenizer/params.json", bytes = 3908, sha256 = "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297" },
   { path = "tokenizer/tekken.json", bytes = 33528416, sha256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c" },
   { path = "tokenizer/chat_template.jinja", bytes = 3117, sha256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093" },
 ]
