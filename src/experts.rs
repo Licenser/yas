@@ -762,8 +762,11 @@ fn activated_rows(
     }
 }
 
-/// The most products whose memory stays for the next crew job: more than a few tokens' picks have.
+/// Products whose memory stays for the next crew job after any: more than a few tokens' picks have.
 const KEPT_PRODUCTS: usize = 1 << 20;
+
+/// How many times the last job's products the kept memory may hold, as a read's layers differ.
+const KEPT_OVER: usize = 8;
 
 /// What the steps of one crew job share: a step that fails fails the steps waiting on it, so the
 /// job ends.
@@ -2045,7 +2048,7 @@ impl<'a> Moe<'a> {
         } else {
             downs_in(&mut kept, held)
         };
-        if kept.len() <= KEPT_PRODUCTS {
+        if kept.len() <= KEPT_PRODUCTS.max(KEPT_OVER * products_of(held)) {
             PRODUCTS.set(kept);
         }
         (downs, value)
