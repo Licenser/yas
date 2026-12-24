@@ -1,0 +1,479 @@
+//! Reads Aether's container: a table of named sections, among them the settings and a list of tensors as
+//! JSON, a list of the tensors that are floats, and the experts with a list of their formats.
+
+use super::gguf::IDS;
+use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
+use crate::quant::stq::Rate;
+use serde::Deserialize;
+use serde_json::{Map, Value as Json};
+use std::ops::Range;
+use std::str::FromStr;
+use std::sync::Once;
+
+/// The bytes a file starts with, and the version of the container that yas reads.
+pub(super) const MAGIC: &[u8] = b"AETHERMF";
+const VERSION: u32 = 2;
+
+/// The bytes of the header, of each entry of the table after it, and of the name an entry starts with.
+const HEADER: usize = 64;
+const ENTRY: usize = 128;
+const NAME: usize = 64;
+
+/// The latest version of the experts' layout that yas reads, and the one of the floats' index.
+const LAYOUT: u32 = 8;
+const INDEX: &str = "# dense index v3";
+
+/// The last id of a format that means the same in a layout as in GGUF, and the id of STQ's lowest rate.
+const LAST_SHARED: usize = 42;
+const STQ: usize = 192;
+
+/// The names of formats of experts that yas does not know, by their ids.
+const UNKNOWN: [(usize, &str); 2] = [(40, "NVFP4"), (46, "MXFP8")];
+
+/// The sections read under their own names, besides those that the list of tensors names.
+const READ: [&str; 5] = ["meta", "dense", "dense.index", "experts", "experts.layout"];
+
+/// What is wrong with a file of Aether's.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AetherProblem {
+    #[error("the container is of version {0}, and yas reads {VERSION}")]
+    Version(u32),
+    #[error("the file has {has} of its {of} bytes")]
+    Short { has: u64, of: u64 },
+    #[error("the file ends inside {0}")]
+    Truncated(String),
+    #[error("the file has no section `{0}`")]
+    Missing(&'static str),
+    #[error("its section `{0}` is not text")]
+    Text(&'static str),
+    #[error("its section `meta`: {0}")]
+    Meta(String),
+    #[error("setting `{0}` is missing or not of a kind yas reads")]
+    Setting(String),
+    #[error("yas does not read `{0}` in its list of the experts' formats")]
+    Layout(String),
+    #[error("yas does not read `{0}` in its list of floats")]
+    Index(String),
+    #[error("{name} is in {format}, which yas does not know")]
+    Format { name: String, format: String },
+    #[error("`{0}` is stored in a form of its own, which yas does not read")]
+    Elsewhere(String),
+    #[error("`{0}` does not hold what its shape says")]
+    Shape(String),
+}
+
+/// What yas reads of the section `meta`.
+#[derive(Deserialize)]
+struct Meta {
+    /// The settings, under the names of GGUF.
+    gguf_kv: Map<String, Json>,
+    tensors: Map<String, Json>,
+}
+
+/// A tensor of `meta`, its dimensions innermost first.
+#[derive(Deserialize)]
+struct Listed {
+    #[serde(rename = "type")]
+    format: String,
+    shape: Vec<u64>,
+    /// Where it starts in its section.
+    offset: usize,
+    bytes: usize,
+    #[serde(default = "gguf")]
+    section: String,
+}
+
+/// The section of the tensors that name none.
+fn gguf() -> String {
+    "gguf".to_owned()
+}
+
+/// The settings and tensors of `file`.
+pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
+    let sections = Sections::of(file)?;
+    let wrong = |err: serde_json::Error| AetherProblem::Meta(err.to_string());
+    let meta: Meta = serde_json::from_slice(&file[sections.range("meta")?]).map_err(wrong)?;
+    let mut tensors = Vec::with_capacity(meta.tensors.len());
+    let mut read = READ.map(str::to_owned).to_vec();
+    for (name, listed) in meta.tensors {
+        let listed: Listed = serde_json::from_value(listed).map_err(wrong)?;
+        tensors.push(listed.parsed(name, &sections)?);
+        if !read.contains(&listed.section) {
+            read.push(listed.section);
+        }
+    }
+    if sections.find("dense.index").is_some() {
+        floats(&sections, &mut tensors)?;
+    }
+    if sections.find("experts.layout").is_some() {
+        experts(&sections, &meta.gguf_kv, &mut tensors)?;
+    }
+    let mut settings = Vec::with_capacity(meta.gguf_kv.len() + 1);
+    for (key, json) in meta.gguf_kv {
+        let value = value(json).ok_or_else(|| AetherProblem::Setting(key.clone()))?;
+        settings.push((key, value));
+    }
+    let (template, lies) = ("tokenizer.chat_template", "tokenizer/chat_template.jinja");
+    if sections.find(lies).is_some() && !settings.iter().any(|(key, _)| key == template) {
+        let text = sections.text(lies)?.to_owned();
+        settings.push((template.to_owned(), Value::String(text)));
+    }
+    tell_unread(&sections, &read);
+    Ok(Header {
+        metadata: settings.into_iter().collect(),
+        tensors,
+        part: None,
+    })
+}
+
+/// Says in the log which sections besides those in `read` the file has.
+fn tell_unread(sections: &Sections, read: &[String]) {
+    let names = sections.named.iter().map(|(name, _)| *name);
+    let unread: Vec<&str> = names
+        .filter(|name| !name.starts_with("tokenizer/") && !read.iter().any(|known| known == name))
+        .collect();
+    if !unread.is_empty() {
+        // A load opens the file once for its settings and once for its tensors.
+        static TOLD: Once = Once::new();
+        TOLD.call_once(|| tracing::warn!("sections yas does not read: {}", unread.join(", ")));
+    }
+}
+
+/// The sections of a file by name, in its table's order.
+struct Sections<'a> {
+    file: &'a [u8],
+    named: Vec<(&'a str, Range<usize>)>,
+}
+
+impl<'a> Sections<'a> {
+    /// The sections that the table of `file` lists, each inside the file.
+    fn of(file: &'a [u8]) -> Result<Self, AetherProblem> {
+        let cut = || AetherProblem::Truncated("its table of sections".to_owned());
+        let header = file.get(..HEADER).ok_or_else(cut)?;
+        let version = u32_at(header, 8);
+        if version != VERSION {
+            return Err(AetherProblem::Version(version));
+        }
+        let (has, of) = (file.len() as u64, u64_at(header, 16));
+        if has < of {
+            return Err(AetherProblem::Short { has, of });
+        }
+        let count = u32_at(header, 12) as usize;
+        let table = file[HEADER..].get(..count.saturating_mul(ENTRY));
+        let (entries, _) = table.ok_or_else(cut)?.as_chunks::<ENTRY>();
+        let mut named = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let name = entry[..NAME].split(|byte| *byte == 0).next();
+            let name = name
+                .and_then(|name| str::from_utf8(name).ok())
+                .ok_or_else(cut)?;
+            let [start, len] = [NAME, NAME + 8].map(|at| usize::try_from(u64_at(entry, at)).ok());
+            let range = start.zip(len);
+            let range = range.and_then(|(start, len)| part(&(0..file.len()), start, len));
+            let range =
+                range.ok_or_else(|| AetherProblem::Truncated(format!("section `{name}`")))?;
+            named.push((name, range));
+        }
+        Ok(Self { file, named })
+    }
+
+    /// The bytes of section `name`, if there is one.
+    fn find(&self, name: &str) -> Option<Range<usize>> {
+        let mut named = self.named.iter();
+        named
+            .find(|(known, _)| *known == name)
+            .map(|(_, range)| range.clone())
+    }
+
+    /// The bytes of section `name`.
+    fn range(&self, name: &'static str) -> Result<Range<usize>, AetherProblem> {
+        self.find(name).ok_or(AetherProblem::Missing(name))
+    }
+
+    /// The text of section `name`.
+    fn text(&self, name: &'static str) -> Result<&'a str, AetherProblem> {
+        str::from_utf8(&self.file[self.range(name)?]).map_err(|_| AetherProblem::Text(name))
+    }
+}
+
+/// The `len` bytes from `start` on of those `within`.
+fn part(within: &Range<usize>, start: usize, len: usize) -> Option<Range<usize>> {
+    let start = within.start.checked_add(start)?;
+    let end = start.checked_add(len)?;
+    (end <= within.end).then_some(start..end)
+}
+
+/// The number in the 4 bytes of `bytes` at `at`.
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(std::array::from_fn(|n| bytes[at + n]))
+}
+
+/// The number in the 8 bytes of `bytes` at `at`.
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|n| bytes[at + n]))
+}
+
+/// The setting that `json` states, if settings can hold it.
+fn value(json: Json) -> Option<Value> {
+    Some(match json {
+        Json::Bool(value) => Value::Bool(value),
+        Json::String(value) => Value::String(value),
+        Json::Array(items) => Value::Array(items.into_iter().map(value).collect::<Option<_>>()?),
+        Json::Number(number) => match (number.as_u64(), number.as_i64()) {
+            (Some(value), _) => Value::U64(value),
+            (None, Some(value)) => Value::I64(value),
+            (None, None) => Value::F64(number.as_f64()?),
+        },
+        Json::Null | Json::Object(_) => return None,
+    })
+}
+
+/// The bytes that a tensor of `kind` and dimensions `dims`, innermost first, takes, if it is of whole blocks
+/// and has any.
+fn size(kind: NumberFormat, dims: &[u64]) -> Option<usize> {
+    let layout = kind.layout();
+    let mut each = dims.iter();
+    let elements = each.try_fold(1_u64, |product, dim| product.checked_mul(*dim))?;
+    // A tile of STQ is of several rows, a block of every other format of one.
+    let run = match kind {
+        NumberFormat::STQ(_) => elements,
+        _ => *dims.first()?,
+    };
+    let whole = run.is_multiple_of(layout.block as u64);
+    let blocks = usize::try_from(elements / layout.block as u64).ok()?;
+    let bytes = blocks.checked_mul(layout.bytes)?;
+    (whole && bytes > 0).then_some(bytes)
+}
+
+/// The tensor `name` of `kind` and dimensions `dims`, innermost first, from `start` on of the bytes `within`.
+fn tensor(
+    name: String,
+    kind: NumberFormat,
+    dims: &[u64],
+    (within, start): (&Range<usize>, usize),
+) -> Result<Parsed, AetherProblem> {
+    let Some(len) = size(kind, dims) else {
+        return Err(AetherProblem::Shape(name));
+    };
+    let Some(bytes) = part(within, start, len) else {
+        return Err(AetherProblem::Truncated(format!("`{name}`")));
+    };
+    Ok(Parsed {
+        name,
+        kind,
+        shape: Shape::from(dims.to_vec()),
+        bytes,
+        order: Order::Blocks,
+    })
+}
+
+impl Listed {
+    /// The tensor under its `name`.
+    fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
+        let mut known = IDS.iter().map(|(_, kind)| *kind);
+        let Some(kind) = known.find(|kind| kind.name() == self.format) else {
+            let format = self.format.clone();
+            return Err(AetherProblem::Format { name, format });
+        };
+        let within = sections.find(&self.section);
+        let within = within.ok_or_else(|| AetherProblem::Elsewhere(name.clone()))?;
+        if size(kind, &self.shape) != Some(self.bytes) {
+            return Err(AetherProblem::Shape(name));
+        }
+        tensor(name, kind, &self.shape, (&within, self.offset))
+    }
+}
+
+/// Adds to `tensors` the floats that lie apart from them.
+fn floats(sections: &Sections, tensors: &mut Vec<Parsed>) -> Result<(), AetherProblem> {
+    let within = sections.range("dense")?;
+    let mut lines = sections.text("dense.index")?.lines();
+    let first = lines.next().unwrap_or_default();
+    if first != INDEX {
+        return Err(AetherProblem::Index(first.to_owned()));
+    }
+    let listed = tensors.len();
+    for line in lines.filter(|line| !line.starts_with('#')) {
+        let unread = || AetherProblem::Index(line.to_owned());
+        let (name, rest) = line.split_once(' ').ok_or_else(unread)?;
+        // Its file, its kind, where it starts, its bytes, both again once loaded, and its dimensions.
+        let numbers = numbers::<usize>(rest.split(' ').take(8)).ok_or_else(unread)?;
+        let [0, kind, start, bytes, _, _, cols, rows] = numbers[..] else {
+            return Err(unread());
+        };
+        let name = name.to_owned();
+        let kind = match kind {
+            0 if tensors[..listed].iter().any(|tensor| tensor.name == name) => continue,
+            0 => return Err(AetherProblem::Elsewhere(name)),
+            2 => NumberFormat::F32,
+            4 => NumberFormat::BF16,
+            5 => NumberFormat::F16,
+            other => {
+                let format = format!("kind {other}");
+                return Err(AetherProblem::Format { name, format });
+            }
+        };
+        let dims = [cols, rows.max(1)].map(|dim| dim as u64);
+        if size(kind, &dims) != Some(bytes) {
+            return Err(AetherProblem::Shape(name));
+        }
+        tensors.push(tensor(name, kind, &dims, (&within, start))?);
+    }
+    Ok(())
+}
+
+/// The numbers that `words` spell, if all do.
+fn numbers<'a, T: FromStr>(words: impl Iterator<Item = &'a str>) -> Option<Vec<T>> {
+    words.map(|word| word.parse().ok()).collect()
+}
+
+/// The formats of an expert's gate, up and down matrices, and its bytes.
+type Formats = ([NumberFormat; 3], usize);
+
+/// The experts of a layer as the layout lists them.
+struct Layer {
+    number: usize,
+    /// Where the first one starts; the others follow it.
+    start: usize,
+    /// What every expert is that the layout does not list by itself.
+    all: Formats,
+    /// The experts that it lists, in their order.
+    own: Vec<Formats>,
+}
+
+/// Adds to `tensors` the matrices of every expert, named by its layer and number, those in STQ with the
+/// scales of their columns and rows.
+fn experts(
+    sections: &Sections,
+    settings: &Map<String, Json>,
+    tensors: &mut Vec<Parsed>,
+) -> Result<(), AetherProblem> {
+    let (layers, count) = layout(sections.text("experts.layout")?)?;
+    let within = sections.range("experts")?;
+    let architecture = settings.get("general.architecture").and_then(Json::as_str);
+    let length = |key: &str| {
+        let key = format!("{}.{key}", architecture.unwrap_or_default());
+        let length = settings.get(&key).and_then(Json::as_u64);
+        length.ok_or(AetherProblem::Setting(key))
+    };
+    let (width, hidden) = (
+        length("embedding_length")?,
+        length("expert_feed_forward_length")?,
+    );
+    let parts = [
+        ("gate", [width, hidden]),
+        ("up", [width, hidden]),
+        ("down", [hidden, width]),
+    ];
+    for layer in &layers {
+        let mut at = layer.start;
+        for number in 0..count {
+            let (kinds, bytes) = layer.own.get(number).unwrap_or(&layer.all);
+            let start = at;
+            let mut add = |name: String, kind, dims: &[u64]| {
+                let tensor = tensor(name, kind, dims, (&within, at))?;
+                at += tensor.bytes.len();
+                tensors.push(tensor);
+                Ok(())
+            };
+            let name = |part, end| format!("blk.{}.ffn_{part}.{number}.{end}", layer.number);
+            for ((part, dims), kind) in parts.iter().zip(kinds) {
+                add(name(part, "weight"), *kind, dims)?;
+            }
+            for ((part, [cols, rows]), kind) in parts.iter().zip(kinds) {
+                if let NumberFormat::STQ(_) = kind {
+                    add(name(part, "col_scales"), NumberFormat::F16, &[*cols])?;
+                    add(name(part, "row_scales"), NumberFormat::F16, &[*rows])?;
+                }
+            }
+            if at - start != *bytes {
+                let expert = format!("expert {number} of layer {}", layer.number);
+                return Err(AetherProblem::Shape(expert));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The layers of experts that `text` lists, and how many experts each has.
+fn layout(text: &str) -> Result<(Vec<Layer>, usize), AetherProblem> {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let (version, rest) = first.split_once(':').unwrap_or((first, ""));
+    let number = version
+        .strip_prefix("# experts v")
+        .and_then(|number| number.parse().ok());
+    if number.is_none_or(|number: u32| number > LAYOUT) {
+        return Err(AetherProblem::Layout(version.to_owned()));
+    }
+    let count = rest
+        .split_once("(n_expert ")
+        .and_then(|(_, rest)| rest.split(',').next());
+    let count = count.and_then(|count| count.parse().ok());
+    let count: usize = count.ok_or_else(|| AetherProblem::Layout(first.to_owned()))?;
+    let mut layers: Vec<Layer> = Vec::new();
+    for line in lines {
+        let unread = || AetherProblem::Layout(line.to_owned());
+        let own = line.strip_prefix("e ");
+        let numbers = numbers::<usize>(own.unwrap_or(line).split(' ')).ok_or_else(unread)?;
+        match (own, &numbers[..]) {
+            (Some(_), &[layer, number, gate, down, up, bytes]) => {
+                let of = layers.last_mut();
+                let of = of.filter(|of| of.number == layer && of.own.len() == number);
+                let formats = (formats(layer, [gate, up, down])?, bytes);
+                of.ok_or_else(unread)?.own.push(formats);
+            }
+            (None, &[number, gate, down, start, bytes, ref up @ ..]) if up.len() <= 1 => {
+                let up = up.first().copied().unwrap_or(gate);
+                layers.push(Layer {
+                    number,
+                    start,
+                    all: (formats(number, [gate, up, down])?, bytes),
+                    own: Vec::new(),
+                });
+            }
+            _ => return Err(unread()),
+        }
+    }
+    let listed = |layer: &Layer| layer.own.is_empty() || layer.own.len() == count;
+    match layers.iter().find(|layer| !listed(layer)) {
+        Some(layer) => Err(AetherProblem::Truncated(format!(
+            "the list of layer {}",
+            layer.number
+        ))),
+        None => Ok((layers, count)),
+    }
+}
+
+/// The formats that a layout gives the `ids` of for an expert of layer `layer`.
+fn formats(layer: usize, ids: [usize; 3]) -> Result<[NumberFormat; 3], AetherProblem> {
+    let mut kinds = [NumberFormat::F32; 3];
+    for (kind, id) in kinds.iter_mut().zip(ids) {
+        *kind = format_of(id).ok_or_else(|| {
+            let named = UNKNOWN.iter().find(|(known, _)| *known == id);
+            AetherProblem::Format {
+                name: format!("an expert of layer {layer}"),
+                format: named.map_or_else(|| format!("type {id}"), |(_, name)| (*name).to_owned()),
+            }
+        })?;
+    }
+    Ok(kinds)
+}
+
+/// The format that a layout calls `id`.
+fn format_of(id: usize) -> Option<NumberFormat> {
+    if id <= LAST_SHARED {
+        let mut shared = IDS.iter();
+        return shared
+            .find(|(known, _)| *known as usize == id)
+            .map(|(_, kind)| *kind);
+    }
+    let step = u8::try_from(id.checked_sub(STQ)?).ok()?;
+    let words = step.checked_mul(2)?.checked_add(24)?;
+    Rate::new(words).map(NumberFormat::STQ)
+}
+
+#[cfg(test)]
+pub(super) mod fixture;
+#[cfg(test)]
+mod tests;

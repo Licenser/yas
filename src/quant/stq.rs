@@ -34,8 +34,8 @@ impl Rate {
 
     /// The bytes of a tile.
     #[must_use]
-    pub fn tile_bytes(self) -> usize {
-        2 * usize::from(self.0)
+    pub const fn tile_bytes(self) -> usize {
+        2 * self.0 as usize
     }
 
     /// The rate's place among all.

@@ -1,5 +1,6 @@
 //! A model's files: the settings they state, and their tensors mapped from disk.
 
+mod aether;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod format;
@@ -14,6 +15,7 @@ mod strata;
 #[cfg(test)]
 mod tests;
 
+pub use aether::AetherProblem;
 pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
 use listing::{From as Origin, Placed, Span};
@@ -503,6 +505,8 @@ pub enum Problem {
     Gguf(#[from] GgufProblem),
     #[error(transparent)]
     Strata(#[from] StrataProblem),
+    #[error(transparent)]
+    Aether(#[from] AetherProblem),
     #[error("no tensor's name starts with `{0}`")]
     Without(String),
     #[error("the file name does not end in `-NNNNN-of-MMMMM` before its extension, as for a split")]
@@ -525,7 +529,7 @@ struct Container {
 }
 
 /// The containers yas reads.
-const CONTAINERS: [Container; 2] = [
+const CONTAINERS: [Container; 3] = [
     Container {
         name: "GGUF",
         magic: b"GGUF",
@@ -535,6 +539,11 @@ const CONTAINERS: [Container; 2] = [
         name: "Strata",
         magic: b"STRATA\0\x01",
         read: |path, file| Ok(strata::parse(path, file)?),
+    },
+    Container {
+        name: "Aether",
+        magic: aether::MAGIC,
+        read: |_, file| Ok(aether::parse(file)?),
     },
 ];
 

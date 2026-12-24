@@ -1,5 +1,6 @@
 //! The number formats that files hold tensors in.
 
+use crate::quant::stq::Rate;
 use std::fmt;
 
 /// How a format packs its elements: `block` elements in `bytes` bytes.
@@ -27,6 +28,8 @@ macro_rules! number_formats {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum NumberFormat {
             $($name,)+
+            /// The tiles of a matrix in STQ, 16 rows of 16 columns each, whose scales lie apart.
+            STQ(Rate),
         }
 
         impl NumberFormat {
@@ -35,14 +38,16 @@ macro_rules! number_formats {
             pub const fn layout(self) -> Layout {
                 match self {
                     $(Self::$name => Layout { block: $block, bytes: $bytes },)+
+                    Self::STQ(rate) => Layout { block: 256, bytes: rate.tile_bytes() },
                 }
             }
 
-            /// Its name.
+            /// Its name, which every rate of STQ shares.
             #[must_use]
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$name => stringify!($name),)+
+                    Self::STQ(_) => "STQ",
                 }
             }
         }
@@ -90,6 +95,10 @@ number_formats! {
 
 impl fmt::Display for NumberFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(self.name())?;
+        match self {
+            Self::STQ(rate) => write!(f, "_{}", rate.tile_bytes() / 2),
+            _ => Ok(()),
+        }
     }
 }
