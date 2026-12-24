@@ -15,6 +15,7 @@ pub mod opencl;
 mod pci;
 mod rounded;
 mod slots;
+mod spare;
 mod spread;
 mod values;
 
@@ -52,10 +53,10 @@ use half::f16;
 #[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::mem::{self, ManuallyDrop};
+use std::mem::ManuallyDrop;
 use std::num::ParseIntError;
 use std::ops::{Deref, DerefMut, Range};
 use std::str::FromStr;
@@ -63,6 +64,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fmt, ptr, slice};
 
+use spare::{Freed, Kept};
 use spread::Sums;
 
 /// The architectures the kernels are chosen for.
@@ -626,37 +628,14 @@ impl<'a, 'b: 'a, T> Arg<'a> for &'b mut Buffer<T> {
     }
 }
 
-/// Memory of the work's queue freed during untracked passes, by size, for the allocations of the
-/// next.
+/// Memory of the work's queue freed during untracked passes, for the allocations of the next.
 struct Spare {
     stream: Queue,
     /// Whether an untracked pass runs.
     open: bool,
-    /// Freed in the running pass.
-    now: Freed,
-    /// Freed in the pass before, for the running pass to take.
-    before: Freed,
-    /// Freed while work is captured, for the captured work alone until its launch.
-    held: Option<Freed>,
-    /// Freed while work runs beside other work, for the work queued after both.
-    aside: Vec<Freed>,
+    kept: Kept,
     #[cfg(test)]
     tally: fixture::Tally,
-}
-
-/// GPU memory freed, by size.
-type Freed = BTreeMap<Bytes, Vec<u64>>;
-
-/// Adds `freed` to the memory `kept`.
-fn add(kept: &mut Freed, freed: Freed) {
-    for (bytes, mut memory) in freed {
-        kept.entry(bytes).or_default().append(&mut memory);
-    }
-}
-
-/// Memory of `bytes` taken from `kept`.
-fn pop(kept: &mut Freed, bytes: Bytes) -> Option<u64> {
-    kept.get_mut(&bytes)?.pop()
 }
 
 impl Spare {
@@ -664,10 +643,7 @@ impl Spare {
         Self {
             stream,
             open: false,
-            now: BTreeMap::new(),
-            before: BTreeMap::new(),
-            held: None,
-            aside: Vec::new(),
+            kept: Kept::default(),
             #[cfg(test)]
             tally: fixture::Tally::default(),
         }
@@ -675,7 +651,7 @@ impl Spare {
 
     /// Starts a pass, freeing what the pass before went without.
     fn open(&mut self) {
-        let unused = mem::replace(&mut self.before, mem::take(&mut self.now));
+        let unused = self.kept.turn();
         self.free(unused);
         self.open = true;
     }
@@ -686,21 +662,14 @@ impl Spare {
 
     /// Memory of `bytes` of `stream` freed earlier, while a pass runs.
     fn take(&mut self, stream: &Queue, bytes: Bytes) -> Option<u64> {
-        if self.open
-            && stream.is(&self.stream)
-            && let Some(at) = self.held.as_mut().and_then(|held| pop(held, bytes))
-        {
-            return Some(at);
-        }
-        self.take_ahead(stream, bytes)
+        let taken = (self.open && stream.is(&self.stream)).then(|| self.kept.take(bytes));
+        taken.flatten()
     }
 
     /// [`Spare::take`], of memory the work captured has not used, which its uploads write first.
     fn take_ahead(&mut self, stream: &Queue, bytes: Bytes) -> Option<u64> {
-        if !self.open || !stream.is(&self.stream) {
-            return None;
-        }
-        pop(&mut self.now, bytes).or_else(|| pop(&mut self.before, bytes))
+        let taken = (self.open && stream.is(&self.stream)).then(|| self.kept.take_ahead(bytes));
+        taken.flatten()
     }
 
     /// Keeps `slice`'s memory while a pass runs; else gives `slice` back, to be freed.
@@ -709,48 +678,15 @@ impl Spare {
             return Some(slice);
         }
         let bytes = Bytes(slice.len() * size_of::<T>());
-        let kept = match (self.aside.last_mut(), &mut self.held) {
-            (Some(aside), _) => aside,
-            (None, Some(held)) => held,
-            (None, None) => &mut self.now,
-        };
-        kept.entry(bytes).or_default().push(slice.leak());
+        self.kept.keep(bytes, slice.leak());
         None
-    }
-
-    /// Keeps the memory freed from now on for the work captured, until [`Spare::held`].
-    fn hold(&mut self) {
-        self.held = Some(Freed::new());
-    }
-
-    /// The memory freed since [`Spare::hold`], which the captured work may still read.
-    fn held(&mut self) -> Freed {
-        self.held.take().unwrap_or_default()
-    }
-
-    /// Gives `freed` to the work queued from now on.
-    fn give(&mut self, freed: Freed) {
-        add(&mut self.now, freed);
-    }
-
-    /// Sets the memory freed from now on aside from all work, until [`Spare::rejoin`].
-    fn set_aside(&mut self) {
-        self.aside.push(Freed::new());
-    }
-
-    /// Gives the memory last set aside to the work queued from now on, captured or not, or sets it
-    /// aside with the memory around it.
-    fn rejoin(&mut self) {
-        let freed = self.aside.pop().unwrap_or_default();
-        let outer = self.aside.last_mut().or(self.held.as_mut());
-        add(outer.unwrap_or(&mut self.now), freed);
     }
 
     /// Frees all the memory kept.
     fn free_all(&mut self) {
-        let (now, before) = (mem::take(&mut self.now), mem::take(&mut self.before));
-        self.free(now);
-        self.free(before);
+        for kept in self.kept.drain() {
+            self.free(kept);
+        }
     }
 
     fn free(&self, kept: Freed) {
@@ -761,25 +697,11 @@ impl Spare {
             }
         }
     }
-
-    /// The memory kept.
-    #[cfg(test)]
-    fn bytes(&self) -> Bytes {
-        let kept = self.now.iter().chain(&self.before);
-        Bytes(
-            kept.map(|(Bytes(bytes), memory)| bytes * memory.len())
-                .sum(),
-        )
-    }
 }
 
 impl Drop for Spare {
     fn drop(&mut self) {
-        while !self.aside.is_empty() {
-            self.rejoin();
-        }
-        let held = self.held();
-        self.give(held);
+        self.kept.end();
         self.free_all();
     }
 }

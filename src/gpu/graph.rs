@@ -122,7 +122,8 @@ impl Graph {
     /// Gives the memory its capture's work freed to the work queued from now on.
     fn give_freed(&mut self) {
         if let Some((spare, freed)) = self.freed.take() {
-            (spare.lock().unwrap_or_else(PoisonError::into_inner)).give(freed);
+            let mut spare = spare.lock().unwrap_or_else(PoisonError::into_inner);
+            spare.kept.give(freed);
         }
     }
 
@@ -171,7 +172,7 @@ impl<T> Drop for Beside<'_, T> {
     /// Gives the memory freed beside other work to the work queued from now on.
     fn drop(&mut self) {
         if let Some(gpu) = self.gpu {
-            gpu.spare().rejoin();
+            gpu.spare().kept.rejoin();
         }
     }
 }
@@ -221,9 +222,9 @@ impl Gpu {
         let mut held = mem::take(&mut graph.held);
         held.restart();
         *self.capturing() = Some(held);
-        self.spare().hold();
+        self.spare().kept.hold();
         let captured = self.stream.captured(work);
-        graph.freed = Some((Arc::clone(&self.spare), self.spare().held()));
+        graph.freed = Some((Arc::clone(&self.spare), self.spare().kept.held()));
         graph.held = self.capturing().take().expect("held while capturing");
         let (value, captured) = captured?;
         graph.take(&captured)?;
@@ -295,7 +296,7 @@ impl Gpu {
         };
         if start.is_some() {
             // Either work may still read memory the other frees, until both are done.
-            self.spare().set_aside();
+            self.spare().kept.set_aside();
         }
         beside.value = Some(work()?);
         if let Some(start) = start {

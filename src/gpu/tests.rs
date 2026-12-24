@@ -1898,7 +1898,7 @@ fn a_pass_takes_the_memory_it_freed_again() {
 #[test]
 fn spare_memory_lasts_a_pass_unused() {
     for gpu in own_with_stand_ins() {
-        let spare = || gpu.spare.lock().unwrap().bytes();
+        let spare = || gpu.spare.lock().unwrap().kept.bytes();
         let pass = |free: bool| {
             // SAFETY: the test's work is on the work's queue alone.
             let _pass = unsafe { gpu.untracked() };

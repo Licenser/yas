@@ -1,0 +1,116 @@
+//! Which work may take memory freed during untracked passes, decided on sizes and addresses alone.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gpu::Bytes;
+use std::collections::BTreeMap;
+use std::mem;
+
+/// GPU memory freed, by size.
+pub(super) type Freed = BTreeMap<Bytes, Vec<u64>>;
+
+/// Adds `freed` to the memory `kept`.
+fn add(kept: &mut Freed, freed: Freed) {
+    for (bytes, mut memory) in freed {
+        kept.entry(bytes).or_default().append(&mut memory);
+    }
+}
+
+/// Memory of `bytes` taken from `kept`.
+fn pop(kept: &mut Freed, bytes: Bytes) -> Option<u64> {
+    kept.get_mut(&bytes)?.pop()
+}
+
+/// Memory of the work's queue freed during untracked passes, for the allocations of the next.
+#[derive(Debug, Default)]
+pub(super) struct Kept {
+    /// Freed in the running pass.
+    now: Freed,
+    /// Freed in the pass before, for the running pass to take.
+    before: Freed,
+    /// Freed while work is captured, for the captured work alone until its launch.
+    held: Option<Freed>,
+    /// Freed while work runs beside other work, for the work queued after both.
+    aside: Vec<Freed>,
+}
+
+impl Kept {
+    /// Starts a pass; gives what the pass before went without.
+    pub(super) fn turn(&mut self) -> Freed {
+        mem::replace(&mut self.before, mem::take(&mut self.now))
+    }
+
+    /// Memory of `bytes` for the work queued or captured next.
+    pub(super) fn take(&mut self, bytes: Bytes) -> Option<u64> {
+        let held = self.held.as_mut().and_then(|held| pop(held, bytes));
+        held.or_else(|| self.take_ahead(bytes))
+    }
+
+    /// [`Kept::take`], of memory the work captured has not used, which its uploads write first.
+    pub(super) fn take_ahead(&mut self, bytes: Bytes) -> Option<u64> {
+        pop(&mut self.now, bytes).or_else(|| pop(&mut self.before, bytes))
+    }
+
+    /// Keeps the memory of `bytes` at `at`, which the work queued or captured last may still use.
+    pub(super) fn keep(&mut self, bytes: Bytes, at: u64) {
+        let kept = match (self.aside.last_mut(), &mut self.held) {
+            (Some(aside), _) => aside,
+            (None, Some(held)) => held,
+            (None, None) => &mut self.now,
+        };
+        kept.entry(bytes).or_default().push(at);
+    }
+
+    /// Keeps the memory freed from now on for the work captured, until [`Kept::held`].
+    pub(super) fn hold(&mut self) {
+        self.held = Some(Freed::new());
+    }
+
+    /// The memory freed since [`Kept::hold`], which the captured work may still read.
+    pub(super) fn held(&mut self) -> Freed {
+        self.held.take().unwrap_or_default()
+    }
+
+    /// Gives `freed` to the work queued from now on.
+    pub(super) fn give(&mut self, freed: Freed) {
+        add(&mut self.now, freed);
+    }
+
+    /// Sets the memory freed from now on aside from all work, until [`Kept::rejoin`].
+    pub(super) fn set_aside(&mut self) {
+        self.aside.push(Freed::new());
+    }
+
+    /// Gives the memory last set aside to the work queued from now on, captured or not, or sets it
+    /// aside with the memory around it.
+    pub(super) fn rejoin(&mut self) {
+        let freed = self.aside.pop().unwrap_or_default();
+        let outer = self.aside.last_mut().or(self.held.as_mut());
+        add(outer.unwrap_or(&mut self.now), freed);
+    }
+
+    /// Takes all the memory that the next work may take.
+    pub(super) fn drain(&mut self) -> [Freed; 2] {
+        [mem::take(&mut self.now), mem::take(&mut self.before)]
+    }
+
+    /// Gives all the memory kept to the next work, whatever still runs beside other work or is captured.
+    pub(super) fn end(&mut self) {
+        while !self.aside.is_empty() {
+            self.rejoin();
+        }
+        let held = self.held();
+        self.give(held);
+    }
+
+    /// The memory the next work may take.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> Bytes {
+        let kept = self.now.iter().chain(&self.before);
+        Bytes(
+            kept.map(|(Bytes(bytes), memory)| bytes * memory.len())
+                .sum(),
+        )
+    }
+}
