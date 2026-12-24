@@ -694,17 +694,20 @@ proptest! {
         kinds in proptest::collection::vec(int8_kind(), 1..4),
         count in 1..=MOST_MATRICES,
         used in 1..=MOST_MATRICES,
-        tokens in 1..=FEW_TOKENS,
+        // A token alone has a kernel of its own.
+        tokens in prop_oneof![Just(1), 1..=FEW_TOKENS],
         once: bool,
         one_row: bool,
+        awaited: bool,
         runs in 1..=2_usize,
         // Up to three blocks' rows, as a block takes 64 of four lanes each.
         rows in 1..=130_usize,
-        steps in 1..=9_usize,
+        steps in 1..=18_usize,
         seed in any::<u64>(),
     ) {
         let used = used.min(count);
-        let cols = steps * 256;
+        let block = kinds.iter().map(|kind| kind.layout().block).max().unwrap();
+        let cols = (steps * 128).next_multiple_of(block);
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
@@ -731,7 +734,7 @@ proptest! {
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);
         let ids = gpu.upload(&ids).unwrap();
-        let picked = TokenPicks { ids: &ids, tokens, per_row };
+        let picked = TokenPicks { ids: &ids, tokens, per_row, awaited };
         gpu.picked_products(&table, picked, (&rounded, stride), runs, |_| once, &mut got).unwrap();
         let bits = |b: &Slice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = bits(&got);

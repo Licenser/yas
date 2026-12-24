@@ -1466,6 +1466,10 @@ struct Iq4NlLevels {
     }
 };
 
+// Ten matrices of 2,560 rows of 640 columns come 0.4 us of 21 sooner on an A40.
+template <>
+constexpr bool PACKED_AHEAD<Iq4NlLevels> = true;
+
 // IQ4_XS's levels are IQ4_NL's, with a scale to each 32 in units of the block's.
 struct Iq4XsLevels {
     using Block = BlockIQ4_XS;
@@ -2299,10 +2303,37 @@ __device__ __forceinline__ void picked_products(const typename Levels::Block* co
     }
 }
 
+// Threads of a block of `picked_once`: smaller blocks finish Flash-Next's downs sooner on an A40.
+constexpr int PACKED_SINGLE_THREADS = 128;
+
+// `picked_products` for one token, whose picks each name a matrix: with registers for its products alone.
+template <typename Levels>
+__device__ __forceinline__ void picked_once(const typename Levels::Block* const* table, const unsigned* picks,
+                                            const uint8_t* x, float* out, int rows, int cols, int x_stride,
+                                            int per_row, int count, int span, int lanes) {
+    const int m = blockIdx.y, pick = m % count;
+    const typename Levels::Block* w = table[m / count * span + picks[pick]];
+    if (w == nullptr) {
+        return;
+    }
+    __builtin_assume(__isGlobal(w));
+    const uint8_t* token[1] = {x + static_cast<size_t>(pick / per_row) * x_stride};
+    int row;
+    float sums[1];
+    if constexpr (PACKED_AHEAD<Levels>) {
+        packed_ahead<Levels>(w, token[0], rows, cols, blockIdx.x, lanes, row, sums[0]);
+    } else {
+        packed_product<Levels>(w, token, rows, cols, blockIdx.x, 1, lanes, row, sums);
+    }
+    if (threadIdx.x % lanes == 0 && row < rows) {
+        out[static_cast<size_t>(m) * rows + row] = sums[0];
+    }
+}
+
 // The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
 // with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
-// The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens. The picked one is
-// `picked_products`.
+// The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens. The picked ones are
+// `picked_products` and `picked_once`.
 #define FEW_PRODUCTS(name, Levels)                                                                               \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
@@ -2359,6 +2390,12 @@ __device__ __forceinline__ void picked_products(const typename Levels::Block* co
                                float* out, int rows, int cols, int x_stride, int per_row, int count, int span,   \
                                int lanes) {                                                                      \
         picked_products<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);        \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(PACKED_SINGLE_THREADS)                                          \
+        int8_picked_##name##_packed_1(const Levels::Block* const* table, const unsigned* picks,                  \
+                                      const uint8_t* x, float* out, int rows, int cols, int x_stride,            \
+                                      int per_row, int count, int span, int lanes) {                             \
+        picked_once<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);            \
     }
 
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)

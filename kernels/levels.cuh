@@ -780,6 +780,59 @@ __device__ __forceinline__ void packed_product(const typename Levels::Block* w, 
     }
 }
 
+// Whether `packed_product` for one token comes sooner with a lane's next words loaded while it multiplies those before.
+template <typename Levels>
+constexpr bool PACKED_AHEAD = false;
+
+// `packed_product` of the one token `x`, a lane's next words loaded while it multiplies those before.
+template <typename Levels>
+__device__ __forceinline__ void packed_ahead(const typename Levels::Block* w, const uint8_t* x, int rows, int cols,
+                                             int block, int lanes, int& row, float& sum) {
+    constexpr int SCALES = 64 / Levels::SCALE, HALVINGS = 4;
+    const int lane = threadIdx.x % lanes, each = 32 / lanes, halvings = __ffs(each) - 1;
+    row = block * (blockDim.x / lanes) + threadIdx.x / lanes;
+    if (row >= rows) {
+        return;
+    }
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+    const float* x_scales = reinterpret_cast<const float*>(x + cols);
+    const auto first = [&](int n) {
+        return 64 * (lane + (halvings == 0 ? 0 : static_cast<int>(__brev(n) >> (32 - halvings))) * lanes);
+    };
+    float kept[HALVINGS][1] = {}, sums[1] = {0.0f};
+    int n = 0, next = first(0);
+    struct {
+        typename Levels::Words words;
+    } coming;
+    Levels::load(blocks, next, coming.words);
+#pragma unroll 1
+    while (n < each) {
+        const int col = next;
+        const auto now = coming;
+        // The turn of the next words: a short row's last turns have none.
+        int turn = n;
+        next += 64 * 32;
+#pragma unroll 1
+        while (next >= cols && ++turn < each) {
+            next = first(turn);
+        }
+        if (turn < each) {
+            Levels::load(blocks, next, coming.words);
+        }
+        int q[16], levels[16];
+        float d[SCALES], m[SCALES];
+        Levels::unpack(now.words, col, q, d, m);
+        token_levels(x, nullptr, false, col, levels);
+        add_decoded<Levels>(q, d, m, levels, col, x_scales, x_scales + cols / 32, sums[0]);
+#pragma unroll 1
+        for (; n < turn; ++n) {
+            add_turn(n, kept, sums);
+            sums[0] = n + 1 < each ? 0.0f : sums[0];
+        }
+    }
+    sum = row_sum(sums[0], lanes);
+}
+
 // The products of block `block`'s rows with one token's int8 row `x`, as `single_product` gives them, into `out`.
 template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,

@@ -1059,6 +1059,8 @@ pub(crate) struct TokenPicks<'a> {
     pub(crate) tokens: usize,
     /// How many picks in turn read the same int8 row.
     pub(crate) per_row: usize,
+    /// Whether further products wait for these.
+    pub(crate) awaited: bool,
 }
 
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
@@ -2233,6 +2235,7 @@ impl Gpu {
             ids,
             tokens,
             per_row,
+            awaited,
         } = named;
         let count = ids.len();
         assert!(
@@ -2273,7 +2276,13 @@ impl Gpu {
             let packed = idles(cols) || once(Bytes(bytes));
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
             let (kernel, blocks) = if packed {
-                let kernel = &kernels.picked_packed;
+                // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
+                // launches would come before the products that wait for these.
+                let kernel = if tokens == 1 && !awaited {
+                    &kernels.picked_packed_single
+                } else {
+                    &kernels.picked_packed
+                };
                 (kernel, rows.div_ceil(kernel.threads / lanes))
             } else {
                 let kernel = &kernels.picked;

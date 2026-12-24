@@ -202,6 +202,7 @@ proptest! {
         (matrices_of_run, used) in (1..=16_usize).prop_flat_map(|all| (Just(all), 1..=all)),
         tokens in 1..=FEW_TOKENS,
         one_row: bool,
+        awaited: bool,
         runs in 1..=2_usize,
         rows in (1..20_usize).prop_map(|warps| warps * 4),
         cols in select(vec![2048_usize, 2560, 3072, 3584]),
@@ -226,7 +227,7 @@ proptest! {
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let ids = gpu.upload(&ids).unwrap();
         let mut out = gpu.zeros(runs * n * rows).unwrap();
-        let named = TokenPicks { ids: &ids, tokens, per_row };
+        let named = TokenPicks { ids: &ids, tokens, per_row, awaited };
         gpu.picked_int8_products(&table, named, (&rounded, int8_row_bytes(cols)), runs, &mut out)
             .unwrap();
         let got = gpu.download(&out).unwrap();

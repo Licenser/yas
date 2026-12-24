@@ -679,9 +679,9 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 
 // The few-token kernels: `tokens` rows of `x`, at most FEW_TOKENS; the grouped one multiplies matrix
 // `blockIdx.y` with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after
-// another's. The spans one takes tiles as the grouped int8 kernels do, of at most FEW_TOKENS tokens. The picked one
-// is the single-token one for picks of which at most FEW_TOKENS name a matrix, with `lanes` threads to a row: the first
-// of the picks that name a matrix takes them all, so that its rows are decoded once for each four.
+// another's. The spans one takes tiles as the grouped int8 kernels do, of at most FEW_TOKENS tokens. In the picked one,
+// `lanes` threads to a row, the first of the picks that name a matrix takes all of those; the packed one of one token
+// takes picks that each name a matrix of their own.
 #define FEW_PRODUCTS(name, NAME)                                                                                   \
     PACKED_PRODUCT(name, NAME, 1)                                                                                  \
     PACKED_PRODUCT(name, NAME, 2)                                                                                  \
@@ -801,6 +801,23 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
                     }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(256)                                                                                                 \
+    void int8_picked_##name##_packed_1(__global const ulong* table, __global const uint* picks,                    \
+                                       __global const uchar* x, __global float* out, int rows, int cols,           \
+                                       int x_stride, int per_row, int count, int span, int lanes) {                \
+        const int m = blockIdx_y, pick = m % count;                                                                \
+        __global const Block_##name* w = (__global const Block_##name*)table[m / count * span + picks[pick]];      \
+        if (w == 0) {                                                                                              \
+            return;                                                                                                \
+        }                                                                                                          \
+        __global const uchar* tokens[1] = {x + (size_t)(pick / per_row) * x_stride};                               \
+        int row = rows;                                                                                            \
+        float sums[1];                                                                                             \
+        packed_product_##name##_1(w, tokens, rows, cols, blockIdx_x, 1, lanes, &row, sums);                        \
+        if (threadIdx_x % lanes == 0 && row < rows) {                                                              \
+            out[(size_t)m * rows + row] = sums[0];                                                                 \
         }                                                                                                          \
     }
 

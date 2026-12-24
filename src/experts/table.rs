@@ -164,6 +164,7 @@ impl Table {
         let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
         let picks = TokenPicks {
             per_row: 1,
+            awaited: false,
             ..picks
         };
         gpu.picked_int8_products(&self.downs, picks, (&activated, stride), 1, &mut products)?;
@@ -250,6 +251,7 @@ impl<'a> Moe<'a> {
             ids,
             tokens,
             per_row: used,
+            awaited: true,
         };
         let rows = (&rounded, int8_row_bytes(dim));
         let bytes = table.over(tokens, used);
