@@ -7,6 +7,7 @@ use super::{
     Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels,
     reads, rotated,
 };
+use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 
@@ -100,6 +101,11 @@ macro_rules! opencl_backend {
 
             fn kept_tokens(&self) -> usize {
                 1
+            }
+
+            fn read_once_from(&self) -> Bytes {
+                // Ampere's, timed on an A40.
+                Bytes::mib(17)
             }
 
             fn rows(&self) -> Rows {

@@ -23,6 +23,7 @@ pub(crate) use opencl::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;
 
+use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 
@@ -37,6 +38,10 @@ pub(crate) trait Backend: Sync {
     /// The tokens a multiprocessor's caches keep beside a matrix: more of them multiply it sooner
     /// with the kernels of [`Few`] than with a warp to each row, as far as no GPU has timed its own.
     fn kept_tokens(&self) -> usize;
+
+    /// The bytes of experts that a pass's tokens past the first pick on the GPU from which on reading an
+    /// expert once for its picks outruns reading it for each.
+    fn read_once_from(&self) -> Bytes;
 
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;

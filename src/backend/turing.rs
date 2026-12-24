@@ -5,6 +5,7 @@ use super::{
     Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats,
     levels, reads, rotated, row_and_tiles,
 };
+use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
@@ -126,6 +127,11 @@ impl Backend for Turing {
 
     fn kept_tokens(&self) -> usize {
         1
+    }
+
+    fn read_once_from(&self) -> Bytes {
+        // Timed on a 2080 Ti at 512 and 2048 columns, with a third of four tokens' picks repeated.
+        Bytes::mib(13)
     }
 
     fn rows(&self) -> Rows {

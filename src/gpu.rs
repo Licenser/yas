@@ -172,13 +172,26 @@ fn single_lanes(cols: usize) -> usize {
     }
 }
 
+/// Whether the single-token int8 kernels leave lanes idle in the last step of a row of `cols` columns.
+fn idles(cols: usize) -> bool {
+    !(cols / 64).is_multiple_of(single_lanes(cols))
+}
+
 /// Threads a row of `cols` columns takes where a kernel packs rows: as many steps of 64 columns to
-/// each, at least four where the row has them.
+/// each, at least four where the row has them, or four threads to 256 and 512 columns, timed at 512.
 fn packed_lanes(cols: usize) -> usize {
     let steps = cols / 64;
     let alike = 1 << steps.trailing_zeros();
-    let most = (steps / 4).clamp(2, 32);
+    let least = if steps.is_power_of_two() { 4 } else { 2 };
+    let most = (steps / 4).clamp(least, 32);
     alike.min(1 << most.ilog2())
+}
+
+/// Whether matrices of `cols` columns, of which `tokens` tokens pick `picked` bytes, are better read once for
+/// their picks, as they are `from` so many bytes past the first token's: only up to 2048 columns, where a
+/// warp takes a row in one step; timed at 512 and 2048.
+fn reads_once(from: Bytes, cols: usize, tokens: usize, picked: Bytes) -> bool {
+    cols <= 64 * 32 && Bytes(picked.0 - picked.0 / tokens) >= from
 }
 
 /// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
@@ -2216,8 +2229,24 @@ impl Gpu {
         &self,
         table: &MatrixTable,
         picks: TokenPicks,
+        rows: (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let from = self.backend().read_once_from();
+        let once = |picked| reads_once(from, table.cols(), picks.tokens, picked);
+        self.picked_products(table, picks, rows, runs, once, out)
+    }
+
+    /// [`Gpu::picked_int8_products`], reading a matrix once for several of its picks where that leaves no
+    /// lanes idle or `once` tells so of the bytes picked of a type.
+    fn picked_products(
+        &self,
+        table: &MatrixTable,
+        picks: TokenPicks,
         (rounded, stride): (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
         runs: usize,
+        once: impl Fn(Bytes) -> bool,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let named = picks;
@@ -2243,8 +2272,6 @@ impl Gpu {
         );
         assert!(count > 0 && per_row > 0, "some picks");
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
-        // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
-        let packed = !(cols / 64).is_multiple_of(single_lanes(cols));
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
         let picks = u32::try_from(runs * count).expect("picks fit in u32");
         let row_bytes = i32::try_from(stride).expect("a row's bytes fit in i32");
@@ -2262,6 +2289,9 @@ impl Gpu {
                 self.spread_picked(&spreading, (table, of), named, rounded, runs, out)?;
                 continue;
             }
+            let bytes = runs * count * of.all_bytes() / matrices;
+            // Packed rows leave no lanes idle and share a read among up to four picks of their matrix.
+            let packed = idles(cols) || once(Bytes(bytes));
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
             let (kernel, blocks) = if packed {
                 let kernel = &kernels.picked_packed;
@@ -2291,7 +2321,6 @@ impl Gpu {
             if packed {
                 launch.arg(&lanes);
             }
-            let bytes = runs * count * of.all_bytes() / matrices;
             self.timed(kernel.name, bytes, || {
                 // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
                 // rows of `cols` values of the kernel's type, or none where that is of another, and the

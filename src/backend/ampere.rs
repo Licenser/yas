@@ -5,6 +5,7 @@ use super::{
     Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats,
     levels, reads, rotated, row_and_tiles,
 };
+use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
@@ -142,6 +143,11 @@ impl Backend for Ampere {
 
     fn kept_tokens(&self) -> usize {
         2
+    }
+
+    fn read_once_from(&self) -> Bytes {
+        // Timed on an A40 with a third of four tokens' picks repeated.
+        Bytes::mib(17)
     }
 
     fn rows(&self) -> Rows {

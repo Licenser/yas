@@ -5,6 +5,7 @@ use super::{
     Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Index,
     IndexWide, ManyReads, Product, Qwen4, ReadShape, Reads, Rows,
 };
+use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 
@@ -21,6 +22,10 @@ impl Backend for Blackwell {
 
     fn kept_tokens(&self) -> usize {
         Ampere.kept_tokens()
+    }
+
+    fn read_once_from(&self) -> Bytes {
+        Ampere.read_once_from()
     }
 
     fn rows(&self) -> Rows {

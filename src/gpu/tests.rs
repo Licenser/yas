@@ -2,9 +2,11 @@ use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix,
     INLINE_FILLED, INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES, OfKind,
     Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, Timing, TokenPicks, TokenRows, Tokens,
-    architecture, each_architecture, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins,
+    architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, reads_once,
 };
+#[cfg(feature = "cuda")]
+use crate::backend::{Ampere, Backend, Turing};
 use crate::backend::{Grouped, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::matrix::{Matrix, Region};
@@ -622,13 +624,70 @@ proptest! {
     }
 }
 
+/// How many tokens it takes on Ampere and on Turing until Qwen4-35B-A3B's experts, of which each picks 8, are
+/// read once: the gates and ups of a launch, then the downs.
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4s_experts_are_read_once_from_a_few_tokens_on() {
+    let least = |from: Bytes, kind: WeightType, runs: usize, cols: usize| {
+        let layout = kind.format().layout();
+        let picked = |tokens| Bytes(runs * tokens * 8 * (512 * 2048 / layout.block * layout.bytes));
+        (1..=FEW_TOKENS).find(|&tokens| reads_once(from, cols, tokens, picked(tokens)))
+    };
+    let shapes = |kind| {
+        [Ampere.read_once_from(), Turing.read_once_from()]
+            .map(|from| [least(from, kind, 2, 2048), least(from, kind, 1, 512)].map(Option::unwrap))
+    };
+    assert_eq!(shapes(WeightType::Q4_K), [[3, 5], [3, 4]]);
+    assert_eq!(shapes(WeightType::Q5_K), [[3, 5], [3, 4]]);
+    assert_eq!(shapes(WeightType::Q6_K), [[3, 4], [2, 3]]);
+    assert_eq!(shapes(WeightType::Q8_0), [[2, 3], [2, 3]]);
+}
+
+/// Packed rows leave no lanes idle at any width, which rows of a warp or a single step to a lane do at some.
+#[test]
+fn packed_rows_leave_no_lanes_idle() {
+    let lanes = [512, 640, 768, 2048, 2560].map(packed_lanes);
+    assert_eq!(lanes, [4, 2, 2, 8, 8]);
+    for steps in 1..=128_usize {
+        assert!(
+            steps.is_multiple_of(packed_lanes(64 * steps)),
+            "{steps} steps"
+        );
+    }
+    assert_eq!(
+        [512, 640, 768, 2048, 2560].map(idles),
+        [false, true, true, false, true]
+    );
+}
+
+proptest! {
+    /// A matrix is read for each pick where one token picks, as none of its picks repeat, and where a warp
+    /// takes a row in more than one step; more tokens that pick as much each never end a shared read.
+    #[test]
+    fn picks_share_a_read_among_tokens_alone(
+        from in 1..=64_usize,
+        steps in 1..=64_usize,
+        tokens in 1..FEW_TOKENS,
+        picked in 1..=(64_usize << 20),
+    ) {
+        let once = |steps, tokens| {
+            reads_once(Bytes::mib(from), 64 * steps, tokens, Bytes(tokens * picked))
+        };
+        prop_assert!(!once(steps, 1));
+        prop_assert!(!once(32 + steps, tokens));
+        prop_assert!(!once(steps, tokens) || once(steps, tokens + 1));
+    }
+}
+
 proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Matrices that tokens pick on the GPU from a table give the floats the same matrices give when
-    /// picked on the host, bit for bit, whichever tokens pick the same one, and whether a token's
-    /// picks read one row or a row each, in each run of the table the picks go over.
+    /// picked on the host, bit for bit, whichever tokens pick the same one, whether that is read once for
+    /// them or for each, and whether a token's picks read one row or a row each, in each run of the
+    /// table the picks go over.
     #[test]
     fn matrices_picked_from_a_table_give_what_those_matrices_give(
         architecture in architecture(),
@@ -636,9 +695,11 @@ proptest! {
         count in 1..=MOST_MATRICES,
         used in 1..=MOST_MATRICES,
         tokens in 1..=FEW_TOKENS,
+        once: bool,
         one_row: bool,
         runs in 1..=2_usize,
-        rows in 1..40_usize,
+        // Up to three blocks' rows, as a block takes 64 of four lanes each.
+        rows in 1..=130_usize,
         steps in 1..=9_usize,
         seed in any::<u64>(),
     ) {
@@ -671,7 +732,7 @@ proptest! {
         let stride = int8_row_bytes(cols);
         let ids = gpu.upload(&ids).unwrap();
         let picked = TokenPicks { ids: &ids, tokens, per_row };
-        gpu.picked_int8_products(&table, picked, (&rounded, stride), runs, &mut got).unwrap();
+        gpu.picked_products(&table, picked, (&rounded, stride), runs, |_| once, &mut got).unwrap();
         let bits = |b: &Slice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = bits(&got);
         for run in 0..runs {
