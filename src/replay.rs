@@ -106,9 +106,7 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
     answer
 }
 
-/// Reads `prompt` in a new conversation of `model`, then feeds each token of `answer` as a sampler
-/// that picks it would, timing each, with the drafts of a drafting like `drafting` if one is given;
-/// `form` tells its reasoning. What a tuned rule measures serves the next replay too.
+/// Replays `answer` behind `prompt` in a new conversation as a server's answer, timing each step.
 ///
 /// # Errors
 ///
@@ -136,6 +134,7 @@ pub fn replay(
     };
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
     let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     let mut gave = None;
     // The model learns what steps take from when their logits came, as it does while it serves.
@@ -195,6 +194,7 @@ pub fn draft_everywhere(
 ) -> Result<DraftCounts, GpuError> {
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
     let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     probes::answer_start(TokenCount::of(prompt.tokens.len()));
     conversation.feed(&prompt.tokens, stage.phase(), model, &marks)?;

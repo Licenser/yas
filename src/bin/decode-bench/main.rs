@@ -1,6 +1,4 @@
-//! Times a model decoding one fixed answer, so that setups compared decode the same tokens: the
-//! model loads as the server loads it, with the server's options and defaults, reads a prompt, then
-//! is fed the answer a token at a time, without drafts and with those the server would read.
+//! Times a model decoding one fixed answer as the server would, so setups decode the same tokens.
 //! With `--ab` one process times versions A and B of the code, as [`yas::variant`] switches them.
 
 #[cfg(test)]
@@ -14,6 +12,7 @@ use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
 use yas::cli::{self, ChosenError, ModelOptions};
+use yas::engine::trial;
 use yas::gpu::{Gpu, GpuError};
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model::{Drafting, Model};
@@ -119,7 +118,7 @@ struct Bench<'m, 'a> {
     repeats: usize,
 }
 
-/// Loads the model as the server does, then replays the answer and prints its speeds.
+/// Loads and readies the model as the server does, then replays the answer and prints its speeds.
 fn run(cli: &Cli) -> Result<(), BenchError> {
     threads::start()?;
     let progress = Arc::new(LoadProgress::default());
@@ -127,6 +126,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let (mut opened, _) = Opened::open(&chosen.path, chosen.options.asked(), &progress)?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
+    let first = tokenizer.bos().unwrap_or(tokenizer.eos());
     let template = chosen.options.chat_template();
     let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
@@ -141,6 +141,13 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         holding,
     } = opened.load(&cards)?;
     threads::keep_engine_core();
+    let chooser = if cli.record {
+        Chooser::Always(Plan::Count(usize::MAX))
+    } else {
+        Chooser::default()
+    };
+    let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
+    trial::after_load(&model, drafting.is_some(), first, &progress);
     let answer = answer(cli, &model, &prompt.tokens)?;
     let bench = Bench {
         model: &model,
@@ -153,12 +160,6 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     if cli.ab {
         return bench.compare();
     }
-    let chooser = if cli.record {
-        Chooser::Always(Plan::Count(usize::MAX))
-    } else {
-        Chooser::default()
-    };
-    let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
     if cli.record {
         let form = prompter.form();
         let drafts = draft_everywhere(&model, drafting.as_ref(), &prompt, form, &answer)?;

@@ -1,6 +1,6 @@
 //! Places that hold experts as a test wants them.
 
-use super::Places;
+use super::{Moves, Places};
 use crate::experts::placement::Seat;
 use crate::experts::{ExpertId, Owner, PlaceId};
 use crate::model_files::ModelFiles;
@@ -24,6 +24,11 @@ impl<'a> Places<'a> {
     /// Whether steps go by a plan.
     pub(crate) fn by_plan(&self) -> bool {
         self.state().planned.is_some()
+    }
+
+    /// Whether plans alone move experts in steps, as an answer has it.
+    pub(crate) fn moves_by_plans(&self) -> bool {
+        self.state().moves == Moves::Plans
     }
 
     /// The experts that lie on disk alone.

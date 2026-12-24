@@ -1,7 +1,9 @@
 use super::{Hash, Logits, Replay, draft_everywhere, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
 use crate::gpu::own_of_each_architecture;
-use crate::model::fixture::{BEGIN, END, drafts_of, ids, on_each, thinker};
+use crate::model::fixture::{
+    BEGIN, END, deepseek41, deepseek41_files, drafts_of, ids, on_each, thinker,
+};
 use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
 use crate::prompt::Prompt;
@@ -77,6 +79,27 @@ fn a_replay_times_the_steps_of_its_model() {
             replay(&model, None, &prompt, &FORM, &answer, Logits::Skip).unwrap();
         });
         assert!(places.steps_are_timed());
+    }
+}
+
+/// A replay and a decoding that drafts from every token begin as a server's answer does: from then on plans
+/// alone move experts in steps.
+#[test]
+fn replays_begin_as_answers_do() {
+    let files = deepseek41_files();
+    let (prompt, answer) = (prompt(&[2, 3, 4, 5, 6]), ids(&[7, 8]));
+    let replayed = |model: &Model| {
+        replay(model, None, &prompt, &FORM, &answer, Logits::Skip).unwrap();
+    };
+    let drafted = |model: &Model| {
+        draft_everywhere(model, None, &prompt, &FORM, &answer).unwrap();
+    };
+    let decodings: [&dyn Fn(&Model); 2] = [&replayed, &drafted];
+    for decode in decodings {
+        let model = deepseek41(&files, &[]).model;
+        assert!(!model.places().moves_by_plans());
+        decode(&model);
+        assert!(model.places().moves_by_plans());
     }
 }
 
