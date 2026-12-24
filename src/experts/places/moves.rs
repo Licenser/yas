@@ -4,6 +4,7 @@
 use super::State;
 use crate::experts::card::{Backed, Copied, Place};
 use crate::experts::costs::After;
+use crate::experts::places::lent::Fill;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::{Expert, ExpertId, Owner};
 use crate::gpu::{Bytes, GpuError, Lane, Slot};
@@ -145,32 +146,31 @@ impl<'a> State<'a> {
         self.list(expert);
     }
 
-    /// Queues copies of the experts of each of `each`, by the rows of their layers, into a memory of
-    /// those that [`Streaming::memories`] gives from `lent` and `filled` on.
-    ///
-    /// [`Streaming::memories`]: super::Streaming::memories
-    pub(super) fn fill(
-        &mut self,
-        (lent, filled): (usize, usize),
-        each: Vec<BTreeMap<usize, Vec<ExpertId>>>,
-    ) -> Result<(), GpuError> {
+    /// Queues copies of the experts of each of `each` into its memory.
+    pub(super) fn fill(&mut self, each: Vec<Fill>) -> Result<(), GpuError> {
         let Some(streaming) = &mut self.streaming else {
             return Ok(());
         };
         let (c, layers) = (streaming.card, &self.layers);
         let gpu = self.cards[c].gpu;
         let mut copies = Vec::new();
-        for (memory, ids) in streaming.memories(lent, filled).zip(each) {
+        for (memory, experts) in each {
+            let bytes = Bytes(
+                (experts.iter())
+                    .map(|&expert| Self::apart(layers, expert).0)
+                    .sum(),
+            );
+            let mut ids: BTreeMap<usize, Vec<ExpertId>> = BTreeMap::new();
+            for (row, id) in experts {
+                ids.entry(row).or_default().push(id);
+            }
+            let memory = streaming.memory_mut(memory);
             let from: Vec<(&Routed, Vec<ExpertId>)> = (ids.iter())
                 .map(|(&row, ids)| {
                     let layer = layers[row].as_ref().expect("a layer that joined");
                     (&*layer.routed, ids.clone())
                 })
                 .collect();
-            let experts = ids
-                .iter()
-                .flat_map(|(&row, ids)| ids.iter().map(move |&id| (row, id)));
-            let bytes = Bytes(experts.map(|expert| Self::apart(layers, expert).0).sum());
             let up = &self.cards[c].link.up;
             let copy = || copy_layers(gpu, &from, memory);
             let on_card = up.time(gpu, Lane::Copies, bytes, copy)?;

@@ -408,7 +408,7 @@ impl<'a> State<'a> {
         (self.vacant.slots.iter_mut()).for_each(|slots| slots.retain(Place::lasts));
         if let Some(streaming) = &mut self.streaming {
             // The loan is measured anew, as a plan lends no more.
-            streaming.loan.beside = None;
+            streaming.lent.forget_room();
         }
         if let Some(disk) = &mut self.disk {
             disk.free.append(&mut self.vacant.homes);

@@ -50,7 +50,7 @@ impl<'a> Places<'a> {
     pub(crate) fn fills(&self) -> bool {
         let state = self.state();
         let streaming = state.streaming.as_ref();
-        state.filling() || streaming.is_some_and(|streaming| streaming.filling.is_some())
+        state.filling() || streaming.is_some_and(|streaming| streaming.lent.fills())
     }
 
     /// Puts every expert that joined where `seat` says, those of `gguf` read with one plan.

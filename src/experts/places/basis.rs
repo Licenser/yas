@@ -261,7 +261,7 @@ impl State<'_> {
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
     pub(super) fn moving(&self) -> bool {
-        let fills = |streaming: &Streaming| streaming.filling.is_some();
+        let fills = |streaming: &Streaming| streaming.lent.fills();
         self.cards.iter().any(|card| card.arriving() > 0)
             || self.streaming.as_ref().is_some_and(fills)
             || !self.returning.is_empty()

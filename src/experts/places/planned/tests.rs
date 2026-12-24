@@ -885,7 +885,7 @@ fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
 fn in_lent(state: &State) -> usize {
     let streaming = state.streaming.as_ref().unwrap();
     let card = &state.cards[streaming.card];
-    let pieces = streaming.loan.pieces.iter();
+    let pieces = streaming.pieces.iter();
     pieces.map(|piece| card.lent_in(piece).count()).sum()
 }
 
@@ -909,7 +909,7 @@ fn the_first_step_goes_by_a_plan_with_lent_memory_empty() {
             let state = laid.places.state();
             assert!(state.planned.is_some() && !state.fills());
             let streaming = state.streaming.as_ref().unwrap();
-            assert!(streaming.loan.size() >= unused, "the loan in full");
+            assert!(streaming.lent.loan() >= unused, "the loan in full");
             assert_eq!(in_lent(&state), 0, "lent memory holds what the plan brings");
             let empty = state.vacant.slots[0].iter().filter(|place| !place.lasts());
             assert!(
@@ -943,9 +943,9 @@ fn a_plans_end_gives_back_lent_memory_that_holds_no_expert() {
         }
         step_beside(&laid, &tokens(1, &mut rng), Bytes(3 * span(file).0));
         let mut state = laid.places.state();
-        assert!(state.streaming.as_ref().unwrap().loan.size() > Bytes(0));
+        assert!(state.streaming.as_ref().unwrap().lent.loan() > Bytes(0));
         state.end_plan().unwrap();
-        assert_eq!(state.streaming.as_ref().unwrap().loan.size(), Bytes(0));
+        assert_eq!(state.streaming.as_ref().unwrap().lent.loan(), Bytes(0));
         assert!(state.vacant.slots.iter().flatten().all(Place::lasts));
     }
 }
