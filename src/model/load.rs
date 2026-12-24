@@ -502,6 +502,12 @@ impl Opened {
         Ok((opened, learned))
     }
 
+    /// Whether a network drafts for it, as was asked and as it can.
+    #[must_use]
+    pub fn drafts(&self) -> bool {
+        self.asked.drafts.is_some()
+    }
+
     /// What its files lack for it to run, if anything.
     #[must_use]
     pub fn into_lack(self) -> Option<Lack> {

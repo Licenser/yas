@@ -115,6 +115,7 @@ pub fn discover<'a>(
     let around = Around {
         files: &files,
         drafters: &drafters,
+        known: known_drafters(catalogs),
         names: LazyLock::new(|| {
             let names = files.par_iter();
             let names = names.map(|path| silently(|| names_in(path)).unwrap_or_default());
@@ -223,6 +224,20 @@ fn print(path: &Path) -> Option<Print> {
     Some((path.file_name()?.to_owned(), bytes))
 }
 
+/// The print of a file of a catalog.
+fn print_of(file: &catalog::File) -> Option<Print> {
+    let path = PathBuf::from(file.path.to_string());
+    Some((path.file_name()?.to_owned(), file.bytes.0 as u64))
+}
+
+/// The first files of the drafters that `catalogs` have.
+fn known_drafters(catalogs: &Catalogs) -> HashSet<Print> {
+    let offers = catalogs.offers().into_iter().flat_map(|(_, offers)| offers);
+    let drafters = offers.flat_map(|offer| offer.family.drafters.values());
+    let files = drafters.filter_map(|drafter| drafter.files.first());
+    files.filter_map(print_of).collect()
+}
+
 /// The models that have a name.
 struct Known {
     names: BTreeSet<ModelName>,
@@ -307,29 +322,35 @@ fn folder_of(path: &Path) -> &Path {
 struct Around<'f, N> {
     files: &'f [PathBuf],
     drafters: &'f [PathBuf],
+    /// The drafters that a catalog has.
+    known: HashSet<Print>,
     /// The names of the tensors that each file holds.
     names: LazyLock<Vec<Vec<String>>, N>,
 }
 
-/// What the model of `entry` lacks with the files named there, all of which go together.
-fn lack(entry: &Entry) -> Result<Option<Lack>, LoadError> {
+/// The model of `entry`, opened with the files named there, all of which go together.
+fn open(entry: &Entry) -> Result<Opened, LoadError> {
     let asked = Parts::from(entry.clone()).opening();
     let opened = silently(|| Opened::open(&entry.model, asked, &Arc::default()));
-    opened.map(|(opened, _)| opened.into_lack())
+    opened.map(|(opened, _)| opened)
 }
 
 /// Whether the model of `entry` runs with the files named there.
 fn runs(entry: &Entry) -> bool {
-    matches!(lack(entry), Ok(None))
+    open(entry).is_ok_and(|opened| opened.into_lack().is_none())
 }
 
-/// Whether the file at `drafter` drafts for the model of `entry`.
-fn drafts(entry: &Entry, drafter: &Path) -> bool {
-    let drafter = Some(drafter.to_owned());
-    runs(&Entry {
-        drafter,
+/// Whether the model of `entry` runs with the drafts asked for there.
+fn drafts(entry: &Entry) -> bool {
+    open(entry).is_ok_and(|opened| opened.drafts() && opened.into_lack().is_none())
+}
+
+/// `entry` with the drafter at `path`.
+fn with_drafter(entry: &Entry, path: &Path) -> Entry {
+    Entry {
+        drafter: Some(path.to_owned()),
         ..entry.clone()
-    })
+    }
 }
 
 impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
@@ -345,15 +366,12 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
             entry.own_drafts = model.own_drafts;
             let drafter = offer.family.drafter(model).and_then(|its| self.all(its));
             let drafter = drafter.and_then(|files| files.into_iter().next());
-            let whole = Entry {
-                drafter,
-                ..entry.clone()
-            };
-            if whole.drafter.is_some() && runs(&whole) {
+            let whole = drafter.map(|path| with_drafter(&entry, &path));
+            if let Some(whole) = whole.filter(drafts) {
                 return Ok(whole);
             }
         }
-        match lack(&entry)? {
+        match open(&entry)?.into_lack() {
             None => {}
             Some(Lack::Tables(names)) => {
                 let tables = self.tables(&entry, &names);
@@ -362,17 +380,17 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
             }
             Some(other) => return Err(Unused::Lack(other.to_string())),
         }
-        if !entry.own_drafts {
-            entry.drafter = self.drafter(&entry);
-        }
-        Ok(entry)
+        Ok(if entry.own_drafts {
+            entry
+        } else {
+            self.drafted(entry)
+        })
     }
 
     /// Where all `files` of a catalog are, by their names and sizes.
     fn all(&self, files: &catalog::Files) -> Option<Vec<PathBuf>> {
         let at = |file: &catalog::File| {
-            let path = PathBuf::from(file.path.to_string());
-            let asked = (path.file_name()?.to_owned(), file.bytes.0 as u64);
+            let asked = print_of(file)?;
             let mut here = self.files.iter();
             here.find(|here| print(here).as_ref() == Some(&asked))
                 .cloned()
@@ -407,25 +425,45 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         })
     }
 
-    /// The closest drafter for the model of `entry` in its folder, one around it or one within it, unless several are
-    /// as close.
-    fn drafter(&self, entry: &Entry) -> Option<PathBuf> {
-        let own = folder_of(&entry.model);
-        let near = |path: &&PathBuf| {
-            let folder = folder_of(path);
-            folder.starts_with(own) || own.starts_with(folder)
-        };
-        let fitting = (self.drafters.iter())
-            .filter(near)
-            .filter(|path| drafts(entry, path));
-        let mut fitting: Vec<_> = fitting
-            .map(|path| (apart(own, folder_of(path)), path))
-            .collect();
-        fitting.sort();
-        match fitting[..] {
-            [(_, path)] => Some(path.clone()),
-            [(first, path), (second, _), ..] if first < second => Some(path.clone()),
-            _ => None,
+    /// `entry` with what drafts best for its model: a drafter around it, its own next-token layer, or a drafter from
+    /// elsewhere. Of several drafters that are as good it gets none.
+    fn drafted(&self, entry: Entry) -> Entry {
+        let near = self.best(&entry, true);
+        if let [path] = near[..] {
+            return with_drafter(&entry, path);
         }
+        let itself = Entry {
+            own_drafts: true,
+            ..entry.clone()
+        };
+        if drafts(&itself) {
+            return itself;
+        }
+        if near.is_empty()
+            && let [path] = self.best(&entry, false)[..]
+        {
+            return with_drafter(&entry, path);
+        }
+        entry
+    }
+
+    /// The best drafters that fit the model of `entry`, those that a catalog has before others, then the closest: of
+    /// those in its folder, one around it or one within it where `near`, else of the rest.
+    fn best(&self, entry: &Entry, near: bool) -> Vec<&PathBuf> {
+        let own = folder_of(&entry.model);
+        let mut ranks = BTreeMap::<_, Vec<&PathBuf>>::new();
+        for path in self.drafters {
+            let folder = folder_of(path);
+            if near == (folder.starts_with(own) || own.starts_with(folder)) {
+                let known = print(path).is_some_and(|print| self.known.contains(&print));
+                let rank = (!known, apart(own, folder));
+                ranks.entry(rank).or_default().push(path);
+            }
+        }
+        let mut fitting = ranks.into_values().map(|mut paths| {
+            paths.retain(|path| drafts(&with_drafter(entry, path)));
+            paths
+        });
+        fitting.find(|paths| !paths.is_empty()).unwrap_or_default()
     }
 }

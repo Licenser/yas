@@ -38,6 +38,24 @@ impl Place {
         fs::copy(files.paths().next().unwrap(), self.path(name)).unwrap();
     }
 
+    /// A catalog of one model, its drafter and its tables, each the file here that is given for it.
+    fn catalog(&self, files: [&str; 3]) -> String {
+        let [model, drafter, tables] = files.map(|file| {
+            let bytes = fs::metadata(self.path(file)).unwrap().len();
+            let (commit, sum) = ("0a".repeat(20), "0b".repeat(32));
+            format!(
+                "made-by = \"me\"\nrepo = \"me/m\"\ncommit = \"{commit}\"\n\
+                 files = [{{ path = \"{file}\", bytes = {bytes}, sha256 = \"{sum}\" }}]\n"
+            )
+        });
+        format!(
+            "[m]\nname = \"M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n\
+             [m.model.small]\nname = \"S\"\nyas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n\
+             drafter = \"d\"\ntables = \"t\"\n{model}[m.drafter.d]\nname = \"D\"\n{drafter}\
+             [m.tables.t]\nname = \"T\"\n{tables}"
+        )
+    }
+
     /// What is found in the folder `name` here, by the names of the models and of their drafters' files.
     fn drafters(&self, name: &str) -> Vec<(String, Option<OsString>)> {
         let none = Catalogs::default();
@@ -67,7 +85,8 @@ impl Place {
                 .into_iter()
                 .chain(entry.drafter)
                 .chain(entry.tables);
-            let files: Vec<_> = files.map(|path| within(&path)).collect();
+            let itself = entry.own_drafts.then(|| "itself".to_owned());
+            let files: Vec<_> = files.map(|path| within(&path)).chain(itself).collect();
             format!("{}: {}", model.name, files.join(" + "))
         });
         let unused = unused.into_iter().map(|(path, why)| match why {
@@ -92,9 +111,10 @@ fn qwen4() -> [ModelFiles; 3] {
 #[test]
 fn files_are_known_by_what_they_hold() {
     let place = Place::new();
-    let [trunk, layer, _] = qwen4();
+    let [trunk, ..] = qwen4();
+    let [_, others] = split(&nemochonk::fixture::LEVELLED_LOGIT);
     place.write("models/Some Model (v2).weights", &trunk);
-    place.write("loose/mtp.gguf", &layer);
+    place.write("loose/mtp.gguf", &others);
     let lora = lora::fixture::settings("qwen4exp", None);
     place.write("lora.gguf", &model(&lora, &[]));
     place.write("vision.gguf", &model(&[], &[]));
@@ -135,6 +155,49 @@ fn a_model_gets_the_drafter_beside_it() {
     place.write("a/MTP/as-far.gguf", &layer);
     let (models, _) = place.found();
     assert!(models.contains(&"q: a/q.gguf".into()), "{models:?}");
+}
+
+/// Where no drafter around a model fits it, it gets the closest one from elsewhere that does, first of those a catalog
+/// has, unless several are as good.
+#[test]
+fn a_model_gets_a_drafter_from_elsewhere() {
+    let place = Place::new();
+    let [trunk, layer, table] = qwen4();
+    place.write("a/b/q.gguf", &trunk);
+    place.write("a/b/t.gguf", &table);
+    let found = |catalogs: &Catalogs| place.found_by(catalogs).0;
+    let none = Catalogs::default();
+    place.write("far/one/d.gguf", &layer);
+    assert_eq!(found(&none), ["q: a/b/q.gguf + far/one/d.gguf"]);
+    place.write("far/two/d.gguf", &layer);
+    assert_eq!(found(&none), ["q: a/b/q.gguf"]);
+    let [other, _] = split(&nemochonk::fixture::LEVELLED_LOGIT);
+    place.write("known/n.gguf", &other);
+    place.write("far/far/two/known.gguf", &layer);
+    let text = place.catalog(["known/n.gguf", "far/far/two/known.gguf", "a/b/t.gguf"]);
+    let known = found(&catalogs(&[(None, &text)]));
+    assert!(
+        known.contains(&"q: a/b/q.gguf + far/far/two/known.gguf".into()),
+        "{known:?}"
+    );
+    place.write("a/c/d.gguf", &layer);
+    assert!(found(&none).contains(&"q: a/b/q.gguf + a/c/d.gguf".into()));
+}
+
+/// A model with a next-token layer of its own drafts with that, unless a drafter around it fits it.
+#[test]
+fn a_model_drafts_by_itself_without_a_drafter_beside_it() {
+    let place = Place::new();
+    let [_, layer, _] = qwen4();
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    place.write("a/q.gguf", &whole);
+    assert_eq!(place.found().0, ["q: a/q.gguf + itself"]);
+    place.write("far/d.gguf", &layer);
+    assert_eq!(place.found().0, ["q: a/q.gguf + itself"]);
+    place.write("a/d.gguf", &layer);
+    assert_eq!(place.found().0, ["q: a/q.gguf + a/d.gguf"]);
+    place.write("a/e.gguf", &layer);
+    assert_eq!(place.found().0, ["q: a/q.gguf + itself"], "as good");
 }
 
 /// A model has the same drafter whether its own folder is looked through or one around it.
@@ -178,22 +241,7 @@ fn a_model_of_a_catalog_is_as_told_there() {
     place.write("a/near.gguf", &table);
     place.write("b/d.gguf", &layer);
     place.write("c/t.gguf", &table);
-    let files = |file: &str| {
-        let bytes = fs::metadata(place.path(file)).unwrap().len();
-        let (commit, sum) = ("0a".repeat(20), "0b".repeat(32));
-        format!(
-            "made-by = \"me\"\nrepo = \"me/m\"\ncommit = \"{commit}\"\n\
-             files = [{{ path = \"{file}\", bytes = {bytes}, sha256 = \"{sum}\" }}]\n"
-        )
-    };
-    let text = format!(
-        "[m]\nname = \"M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n\
-         [m.model.small]\nname = \"S\"\nyas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n\
-         drafter = \"d\"\ntables = \"t\"\n{}[m.drafter.d]\nname = \"D\"\n{}[m.tables.t]\nname = \"T\"\n{}",
-        files("a/q.gguf"),
-        files("b/d.gguf"),
-        files("c/t.gguf"),
-    );
+    let text = place.catalog(["a/q.gguf", "b/d.gguf", "c/t.gguf"]);
     let (models, _) = place.found_by(&catalogs(&[(None, &text)]));
     assert_eq!(models, ["m.small: a/q.gguf + b/d.gguf + c/t.gguf"]);
 }
