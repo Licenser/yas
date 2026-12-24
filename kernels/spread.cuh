@@ -383,8 +383,13 @@ template <typename Decoder>
 struct Scaled : Decoder {
     __device__ __forceinline__ static void scaled(const uint8_t* w, uint32_t block, uint32_t part, uint32_t positive,
                                                   uint32_t (&q)[16], float (&d)[Decoder::SCALES]) {
+        unpacked(Decoder::load(w, block, part), block, part, positive, q, d);
+    }
+    __device__ __forceinline__ static void unpacked(const typename Decoder::Chunk& chunk, uint32_t block, uint32_t part,
+                                                    uint32_t positive, uint32_t (&q)[16],
+                                                    float (&d)[Decoder::SCALES]) {
         int s[Decoder::SCALES];
-        const float scale = Decoder::decode(Decoder::load(w, block, part), block, part, positive, q, s);
+        const float scale = Decoder::decode(chunk, block, part, positive, q, s);
 #pragma unroll
         for (int h = 0; h < Decoder::SCALES; ++h) {
             d[h] = scale * static_cast<float>(s[h]);
@@ -493,10 +498,21 @@ struct SpreadLanes : NothingAhead {
     __device__ __forceinline__ static void add(const uint8_t* w, uint32_t row_at, uint32_t chunk,
                                                const SpreadShape& shape, const uint32_t (&x)[TOKENS],
                                                float (&sums)[TOKENS]) {
-        const uint32_t block = row_at + (chunk >> 2) * Decoder::BYTES, part = chunk & 3;
+        add_loaded(load(w, row_at, chunk), row_at, chunk, shape, x, sums);
+    }
+    // The bytes of the row at `row_at` in `chunk`.
+    __device__ __forceinline__ static typename Decoder::Chunk load(const uint8_t* w, uint32_t row_at, uint32_t chunk) {
+        return Decoder::load(w, row_at + (chunk >> 2) * Decoder::BYTES, chunk & 3);
+    }
+    // Adds the products of the bytes `loaded` with the tokens.
+    template <int TOKENS>
+    __device__ __forceinline__ static void add_loaded(const typename Decoder::Chunk& loaded, uint32_t row_at,
+                                                      uint32_t chunk, const SpreadShape& shape,
+                                                      const uint32_t (&x)[TOKENS], float (&sums)[TOKENS]) {
+        const uint32_t block = row_at + (chunk >> 2) * Decoder::BYTES;
         uint32_t q[16];
         float d[Decoder::SCALES];
-        Scaled<Decoder>::scaled(w, block, part, shape.positive, q, d);
+        Scaled<Decoder>::unpacked(loaded, block, chunk & 3, shape.positive, q, d);
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
             int v[16], dots[Decoder::SCALES];
@@ -769,10 +785,15 @@ struct InOrder {
     __device__ __forceinline__ uint32_t operator[](uint32_t row) const { return row; }
 };
 
-// Fills the block's shared memory with the tables of `Decoder` and the `count` rows of `x` that `rows` names.
-template <typename Decoder, typename Tokens, typename Rows>
+// Does nothing.
+struct Idle {
+    __device__ __forceinline__ void operator()() const {}
+};
+
+// Fills the block's shared memory with `Decoder`'s tables and the rows of `x`, `meanwhile` run as the first loads come.
+template <typename Decoder, typename Tokens, typename Rows, typename Meanwhile = Idle>
 __device__ __forceinline__ void spread_stage(Rows rows, uint32_t count, const uint8_t* x, uint32_t cols,
-                                             uint32_t staged_bytes) {
+                                             uint32_t staged_bytes, Meanwhile meanwhile = {}) {
     constexpr uint32_t WORDS = Decoder::WORDS, EACH = (WORDS + SPREAD_THREADS - 1) / SPREAD_THREADS;
     constexpr uint32_t AT_ONCE = 4, NONE = 0xFFFFFFFF;
     const uint32_t me = threadIdx.x, row_bytes = static_cast<uint32_t>(Tokens::row_bytes(cols)), quads = row_bytes / 16;
@@ -799,6 +820,7 @@ __device__ __forceinline__ void spread_stage(Rows rows, uint32_t count, const ui
             quad += quad + quads_on >= quads ? quads_on - quads : quads_on;
         }
         if (!filled) {
+            meanwhile();
             Decoder::fill_signs();
 #pragma unroll
             for (uint32_t i = 0; i < EACH; ++i) {

@@ -1439,14 +1439,17 @@ struct Iq4NlLevels {
     static constexpr bool MINIMUMS = false;
     // A warp a block, as the other types of 32 values.
     static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+    // The 36 bytes of 64 columns.
+    using Words = uint32_t[9];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
         // Two blocks are 36 bytes and a row holds whole pairs, so the pair is 4-aligned.
         const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
-        uint32_t w[9];
 #pragma unroll
         for (int k = 0; k < 9; ++k) {
             w[k] = words[k];
         }
+    }
+    __device__ static void unpack(const Words& w, int, int (&q)[16], float (&d)[2], float (&)[2]) {
         d[0] = from_f16(static_cast<uint16_t>(w[0]));
         d[1] = from_f16(static_cast<uint16_t>(w[4] >> 16));
 #pragma unroll
@@ -1455,6 +1458,11 @@ struct Iq4NlLevels {
                                                                    q[4 + i]);
             nibble_levels<IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12>(w[5 + i], q[8 + i], q[12 + i]);
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        Words w;
+        load(blocks, col, w);
+        unpack(w, col, q, d, m);
     }
 };
 

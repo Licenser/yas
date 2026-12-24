@@ -107,7 +107,6 @@ __device__ __forceinline__ void picked_rows(const uint8_t* w, uint32_t row, cons
     const uint32_t lane = threadIdx.x % PICKED_LANES, chunks = shape.cols / 64;
     row += threadIdx.x % 32 / PICKED_LANES;
     uint32_t x[TOKENS];
-    // `kept[k]` waits for the sum of 2^k further lanes.
     float kept[HALVINGS][TOKENS], sums[TOKENS];
 #pragma unroll
     for (int t = 0; t < TOKENS; ++t) {
@@ -128,21 +127,7 @@ __device__ __forceinline__ void picked_rows(const uint8_t* w, uint32_t row, cons
         for (uint32_t chunk = lane + (__brev(n) >> (32 - HALVINGS)) * PICKED_LANES; chunk < chunks; chunk += 32) {
             SpreadLanes<Decoder, 1>::add(w, row * shape.row_bytes, chunk, shape, x, sums);
         }
-#pragma unroll
-        for (uint32_t k = 0; k < HALVINGS; ++k) {
-            const bool waits = (n >> k & 1) == 0;
-#pragma unroll
-            for (int t = 0; t < TOKENS; ++t) {
-                if (waits) {
-                    kept[k][t] = sums[t];
-                } else {
-                    sums[t] += kept[k][t];
-                }
-            }
-            if (waits) {
-                break;
-            }
-        }
+        add_turn(n, kept, sums);
     }
 #pragma unroll
     for (int t = 0; t < TOKENS; ++t) {

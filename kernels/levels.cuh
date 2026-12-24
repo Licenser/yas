@@ -700,6 +700,26 @@ __device__ __forceinline__ void few_product(const typename Levels::Block* w, con
     }
 }
 
+// Adds a lane's `sums` of turn `n` to those `kept` of the turns before, pair by pair, as shuffles add lanes.
+template <int HALVINGS, int TOKENS>
+__device__ __forceinline__ void add_turn(int n, float (&kept)[HALVINGS][TOKENS], float (&sums)[TOKENS]) {
+#pragma unroll
+    for (int k = 0; k < HALVINGS; ++k) {
+        const bool waits = (n >> k & 1) == 0;
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            if (waits) {
+                kept[k][t] = sums[t];
+            } else {
+                sums[t] += kept[k][t];
+            }
+        }
+        if (waits) {
+            break;
+        }
+    }
+}
+
 // As `few_product` for the first `count` of `tokens`, with `lanes` threads to a row, at least 2: each takes the steps
 // of 32 / lanes of a warp's lanes in turn and adds their sums in the order of the warp's shuffles, to the same bits.
 template <typename Levels, int TOKENS>
@@ -710,7 +730,6 @@ __device__ __forceinline__ void packed_product(const typename Levels::Block* w, 
     const int lane = threadIdx.x % lanes, each = 32 / lanes, halvings = __ffs(each) - 1;
     row = block * (blockDim.x / lanes) + threadIdx.x / lanes;
     const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
-    // `kept[k]` waits for the sum of 2^k further lanes.
     float kept[HALVINGS][TOKENS];
 #pragma unroll
     for (int t = 0; t < TOKENS; ++t) {
@@ -750,21 +769,7 @@ __device__ __forceinline__ void packed_product(const typename Levels::Block* w, 
                 }
             }
         }
-#pragma unroll
-        for (int k = 0; k < HALVINGS; ++k) {
-            const bool waits = (n >> k & 1) == 0;
-#pragma unroll
-            for (int t = 0; t < TOKENS; ++t) {
-                if (waits) {
-                    kept[k][t] = sums[t];
-                } else {
-                    sums[t] += kept[k][t];
-                }
-            }
-            if (waits) {
-                break;
-            }
-        }
+        add_turn(n, kept, sums);
     }
 #pragma unroll
     for (int t = 0; t < TOKENS; ++t) {
