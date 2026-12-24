@@ -514,13 +514,19 @@ proptest! {
         };
         let ((_, want), (y, got)) = (ran(false), ran(true));
         prop_assert!(got == want, "{:?}", sizes);
-        match y {
-            Written::Rounded(floats, rows) => {
-                let own = gpu.rounded_to_int8(&floats, sizes.output()).unwrap();
-                prop_assert!(gpu.download(&rows).unwrap() == gpu.download(&own).unwrap(), "{:?}", sizes);
-            }
-            _ => prop_assert!(sizes.value_dim < 32),
+        prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
+    }
+}
+
+/// Whether the int8 rows of `y` are those of a rounding of its own, or left out where heads share
+/// groups.
+fn rounded_as_on_its_own(gpu: &Gpu, sizes: DeltaSizes, y: &Written) -> bool {
+    match y {
+        Written::Rounded(floats, rows) => {
+            let own = gpu.rounded_to_int8(floats, sizes.output()).unwrap();
+            gpu.download(rows).unwrap() == gpu.download(&own).unwrap()
         }
+        _ => sizes.value_dim < 32,
     }
 }
 
@@ -564,8 +570,9 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// Calls that keep their steps hold the bits of those that do not, and taken back to their first
-    /// `kept` tokens, all layers at once, those of calls of these alone, call after call.
+    /// Calls that keep their steps and round their outputs hold the bits of those that do neither, and
+    /// taken back to their first `kept` tokens, all layers at once, those of calls of these alone,
+    /// call after call.
     #[test]
     fn calls_taken_back_equal_shorter_calls(
         net in prop::sample::select([SMALL, MODEL, THRICE].as_slice()),
@@ -607,7 +614,7 @@ proptest! {
             let mut at = 1;
             for _ in 0..2 {
                 for (layer, (state, steps)) in back.iter_mut().zip(&mut steps).enumerate() {
-                    run(layer, at..at + kept, &mut short[layer]);
+                    let alone = run(layer, at..at + kept, &mut short[layer]);
                     let (projected, gates) = &inputs[layer];
                     let up = |values: &[f32], width: usize| {
                         gpu.upload(&values[at * width..(at + tokens) * width]).unwrap()
@@ -618,9 +625,12 @@ proptest! {
                         Projected::Together(&projected),
                         (&mut state.parts_mut().held, Some(steps)),
                     );
-                    delta
-                        .forward(&on_gpu, projected, &gates, tokens, held, false)
+                    let y = delta
+                        .forward(&on_gpu, projected, &gates, tokens, held, true)
                         .unwrap();
+                    prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
+                    let outputs = gpu.download(&y.into_floats()).unwrap();
+                    prop_assert_eq!(bits(&outputs[..kept * sizes.output()]), bits(&alone));
                 }
                 if kept < tokens {
                     let states = back.iter_mut().map(|state| &mut state.parts_mut().held);
