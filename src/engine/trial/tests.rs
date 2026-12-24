@@ -1,8 +1,9 @@
-use super::{MOST, run};
+use super::{MOST, after_load, run};
 use crate::experts::Picks;
 use crate::gpu::own_of_each_architecture;
 use crate::model::Model;
 use crate::model::fixture::{deepseek41, deepseek41_files};
+use crate::progress::{LoadProgress, Phase};
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::tokens::TokenId;
@@ -63,4 +64,21 @@ fn a_model_without_a_card_needs_no_trial() {
     let model = deepseek41(&files, &[]).model;
     run(&model, TokenId(0)).unwrap();
     assert!(!model.places().steps_are_timed());
+}
+
+/// Once a model is loaded, a pass counts as a step up to a step's token and the drafts its sequence takes back
+/// inside where drafts are made, and of one token where none are; the load's progress tells of the timing.
+#[test]
+fn after_a_load_a_step_is_as_long_as_its_drafts_make_it() {
+    let files = deepseek41_files();
+    for drafts in [false, true] {
+        let model = deepseek41(&files, &[]).model;
+        let progress = LoadProgress::default();
+        after_load(&model, drafts, TokenId(0), &progress);
+        let back = u32::try_from(model.sequence().back()).unwrap();
+        assert!(back > 1, "a pass with drafts is taken back inside");
+        let most = if drafts { back } else { 1 };
+        assert_eq!(model.places().most_of_a_step(), StepTokens(most));
+        assert_eq!(progress.snapshot().phase, Phase::Timing);
+    }
 }

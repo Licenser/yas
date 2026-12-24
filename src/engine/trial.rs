@@ -1,14 +1,16 @@
-//! The first steps after a load, which time every part of a step of each size before an answer's steps need
-//! the times.
+//! What follows a load before the first answer: the cards' unused memory is filled, and the first steps time
+//! every part of a step of each size before an answer's steps need the times.
 
 #[cfg(test)]
 mod tests;
 
 use crate::gpu::GpuError;
 use crate::model::Model;
+use crate::progress::{LoadProgress, Phase};
 use crate::sampler::{Sampler, Settings};
 use crate::tokens::TokenId;
 use std::time::Instant;
+use yas_plan::units::StepTokens;
 
 /// The most steps of a trial of each size, all in one sequence: what they leave untimed, as layers that wait
 /// for the disk in each, the answers' steps time.
@@ -59,4 +61,26 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
         "timed {steps} steps of 1 to {most} tokens and the ways of experts in {took} ms"
     );
     Ok(())
+}
+
+/// Readies `model` for answers: sets how long a step may be, fills the cards' unused memory and times steps.
+pub fn after_load(model: &Model, drafts: bool, first: TokenId, progress: &LoadProgress) {
+    let most = if drafts { model.sequence().back() } else { 1 };
+    (model.places()).steps_of_up_to(StepTokens(u32::try_from(most).unwrap_or(u32::MAX)));
+    let filling = Instant::now();
+    match model.fill_unused() {
+        Ok(count) => {
+            let took = filling.elapsed().as_millis();
+            tracing::info!(
+                "filled the cards' unused memory with {} experts in {took} ms",
+                count.0
+            );
+        }
+        Err(err) => tracing::warn!("cannot fill the cards' unused memory with experts: {err}"),
+    }
+    progress.enter(Phase::Timing);
+    // After the fill, as a card may run experts from lent memory alone.
+    if let Err(err) = run(model, first) {
+        tracing::warn!("cannot time the model before its first answer: {err}");
+    }
 }

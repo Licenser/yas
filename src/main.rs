@@ -33,7 +33,7 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
-use yas::progress::{LoadProgress, Phase};
+use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
 use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
@@ -42,7 +42,6 @@ use yas::stats::glados::Watch;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
-use yas_plan::units::StepTokens;
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
@@ -824,29 +823,8 @@ impl Loading {
         threads::keep_engine_core();
         let chooser = Chooser::default();
         let drafts = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
-        let most = if drafts.is_some() {
-            model.sequence().back()
-        } else {
-            1
-        };
-        (model.places()).steps_of_up_to(StepTokens(u32::try_from(most).unwrap_or(u32::MAX)));
-        let filling = Instant::now();
-        match model.fill_unused() {
-            Ok(count) => {
-                let took = filling.elapsed().as_millis();
-                tracing::info!(
-                    "filled the cards' unused memory with {} experts in {took} ms",
-                    count.0
-                );
-            }
-            Err(err) => tracing::warn!("cannot fill the cards' unused memory with experts: {err}"),
-        }
-        self.progress.enter(Phase::Timing);
-        // After the fill, as a card may run experts from lent memory alone.
         let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
-        if let Err(err) = engine::trial::run(&model, first) {
-            tracing::warn!("cannot time the model before its first answer: {err}");
-        }
+        engine::trial::after_load(&model, drafts.is_some(), first, &self.progress);
         let _ = loaded.send(Ok(holding.context));
         let teller = Teller::new(self.board, &cards.0);
         engine::serve(
