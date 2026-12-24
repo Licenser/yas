@@ -43,17 +43,18 @@ impl Rate {
         usize::from((self.0 - Self::FEWEST) / 2)
     }
 
-    fn codebook(self) -> &'static Codebook {
+    pub(crate) fn codebook(self) -> &'static Codebook {
         &CODEBOOKS[self.index()]
     }
 }
 
 /// How a window gives two weights: each is the bits of its product with `factor` under a mask, the second's
 /// after a turn to the left.
-struct Codebook {
-    factor: u32,
-    turn: u32,
-    masks: [u32; 2],
+#[derive(Debug)]
+pub(crate) struct Codebook {
+    pub(crate) factor: u32,
+    pub(crate) turn: u32,
+    pub(crate) masks: [u32; 2],
 }
 
 /// Declares the codebooks: a factor, a turn and two masks to each.
@@ -209,6 +210,24 @@ impl<'a> Stq<'a> {
             row_scales: row_scales.as_chunks().0,
             col_scales: col_scales.as_chunks().0,
         })
+    }
+
+    pub(crate) fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.row_scales.len()
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The bytes of its tiles, then of the scales of its rows and of its columns.
+    pub(crate) fn parts(&self) -> [&'a [u8]; 3] {
+        let scales = [self.row_scales, self.col_scales].map(<[_]>::as_flattened);
+        [self.tiles, scales[0], scales[1]]
     }
 
     /// Decodes the matrix into `out`, row by row.

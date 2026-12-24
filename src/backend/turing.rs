@@ -2,7 +2,7 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, Stq, few_bit,
     float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
@@ -203,6 +203,10 @@ impl Backend for Turing {
 
     fn qwen4(&self) -> Qwen4 {
         Qwen4::TURING
+    }
+
+    fn stq(&self) -> Stq {
+        Stq::TURING
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {

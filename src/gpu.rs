@@ -18,6 +18,7 @@ mod rounded;
 mod slots;
 mod spare;
 mod spread;
+mod stq;
 mod values;
 
 use alone::Alone;
@@ -31,6 +32,7 @@ use handles::{Host, Waits};
 use picked::{Picked, PickedBy};
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
+pub use stq::{GpuStq, StqKernels};
 pub use values::{DeviceRepr, ValidAsZeroBits};
 
 #[cfg(test)]

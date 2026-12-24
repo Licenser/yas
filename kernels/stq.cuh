@@ -1,0 +1,273 @@
+// Products of matrices in STQ with tokens, each scaled, rotated and halved for its matrix. A tile of 16 x 16 weights
+// is 128 windows of 16 bits, each two neighbouring weights: a lane's four are what it holds of a tensor-core fragment.
+
+#pragma once
+
+#include <cuda_fp16.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "architecture.cuh"
+#include "int8.cuh"
+
+// Rows and columns that are rotated together, and those of a tile.
+constexpr int STQ_RUN = 128, STQ_SIDE = 16;
+
+// Rows a warp multiplies, two of tiles, and the columns it fetches at once, ahead of those it multiplies.
+constexpr int STQ_ROWS = 2 * STQ_SIDE, STQ_CHUNK = 64;
+
+// Two f16 as the register that holds them, the first in its low half.
+__device__ __forceinline__ __half2 stq_halves(uint32_t bits) { return *reinterpret_cast<const __half2*>(&bits); }
+__device__ __forceinline__ uint32_t stq_bits(__half2 halves) { return *reinterpret_cast<const uint32_t*>(&halves); }
+
+// Multiplies a lane's values of a run by their f16 at `scales`.
+__device__ __forceinline__ void stq_scale(float (&values)[NEIGHBOURS], const __half* scales) {
+    const uint2 held = *reinterpret_cast<const uint2*>(scales);
+    const float2 low = __half22float2(stq_halves(held.x)), high = __half22float2(stq_halves(held.y));
+    values[0] *= low.x;
+    values[1] *= low.y;
+    values[2] *= high.x;
+    values[3] *= high.y;
+}
+
+// Row `row` of the tokens or of the products, and the f16 that scale its values.
+struct StqRow {
+    const __half* scales;
+    uint32_t row;
+};
+
+// A matrix and its tokens, rows `first` to `first + count` of the prepared ones and of the sums.
+struct StqPiece {
+    // Two rows of tiles at a time, column by column, the upper tile before the lower.
+    const uint4* tiles;
+    uint32_t first, count;
+    // 32-bit words of a tile. A window's product with `factor` holds two f16 under the first mask, whose sum is its
+    // first weight, and after a turn to the left two under the second mask, whose sum is the other.
+    uint32_t words, factor, turn, masks[2];
+};
+
+// The most words of a tile whose lanes each find their four windows within 32 bits.
+constexpr uint32_t STQ_NARROW = 21;
+
+// Block (row of `out`, 1,024 values), a warp 128 of them: the tokens that `rows` names, scaled and rotated, as f16. Of
+// each 32 columns those that a lane holds of two tiles' fragments lie together: 0, 1, 8, 9, 16, 17, 24, 25, 2 ...
+extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const float* x, const StqRow* rows,
+                                                              int cols) {
+    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS, lane = threadIdx.x % 32;
+    if (at - lane * NEIGHBOURS >= cols) {
+        return;
+    }
+    const StqRow from = rows[blockIdx.x];
+    float values[NEIGHBOURS];
+    load_neighbours(x + static_cast<size_t>(from.row) * cols, cols, at, values);
+    stq_scale(values, from.scales + at);
+    rotate_run(values, lane);
+    uint32_t* to = reinterpret_cast<uint32_t*>(out + static_cast<size_t>(blockIdx.x) * cols + at / 32 * 32);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int pair = at % 32 / 2 + i;
+        to[pair % 4 * 4 + pair / 8 * 2 + pair / 4 % 2] = stq_bits(__floats2half2_rn(values[2 * i], values[2 * i + 1]));
+    }
+}
+
+// Block (row of `sums`, 1,024 values), a warp 128 of them: the row, in `parts` parts `stride` floats apart, added up,
+// rotated and scaled into the row of `out` that `rows` names.
+extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows,
+                                                             int width, int parts, size_t stride) {
+    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS, lane = threadIdx.x % 32;
+    if (at - lane * NEIGHBOURS >= width) {
+        return;
+    }
+    const StqRow to = rows[blockIdx.x];
+    float values[NEIGHBOURS] = {};
+    for (int p = 0; p < parts; ++p) {
+        float its[NEIGHBOURS];
+        load_neighbours(sums + p * stride + static_cast<size_t>(blockIdx.x) * width, width, at, its);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            values[k] += its[k];
+        }
+    }
+    rotate_run(values, lane);
+    stq_scale(values, to.scales + at);
+    *reinterpret_cast<float4*>(out + static_cast<size_t>(to.row) * width + at) =
+        make_float4(values[0], values[1], values[2], values[3]);
+}
+
+// Where a lane finds its four windows in a tile: the two words that hold each 4 / SPANS of them, how far down the 32
+// bits of those lie, and the factors that move each window to their top.
+template <int SPANS>
+struct StqLane {
+    uint32_t low[SPANS], high[SPANS], down[SPANS], up[4], half;
+    __device__ __forceinline__ StqLane(uint32_t lane, uint32_t words) {
+        constexpr int EACH = 4 / SPANS;
+        // Bits count from the highest of the first word, before which comes the last; window `j` ends before `end(j)`.
+        const auto end = [=](int j) { return (4 * lane + j + 1) * words / 4; };
+#pragma unroll
+        for (int p = 0; p < SPANS; ++p) {
+            // The span starts as its first window does, 16 bits before that ends and up to 16 before the tile.
+            const uint32_t start = end(EACH * p) + 16, word = start / 32;
+            low[p] = word;
+            high[p] = word == 0 ? words - 1 : word - 1;
+            down[p] = 32 - start % 32;
+            if (word == words) {
+                low[p] = 0;
+            }
+#pragma unroll
+            for (int j = 0; j < EACH; ++j) {
+                up[EACH * p + j] = 1u << (end(EACH * p + j) - end(EACH * p));
+            }
+        }
+        half = 1u << 16;
+        // Hidden from the compiler, which would shift instead, on the unit that the decoding keeps busy.
+        asm volatile("" : "+r"(half));
+    }
+    // Window `j` of its span's bits.
+    __device__ __forceinline__ uint32_t window(uint32_t span, int j) const {
+        return __umulhi(j % (4 / SPANS) == 0 ? span : span * up[j], half);
+    }
+};
+
+// How windows give weights, the masks as those of the lower and of the upper f16 of both weights.
+struct StqCodebook {
+    uint32_t factor, turn, lower, upper;
+    __device__ __forceinline__ explicit StqCodebook(const StqPiece& piece) {
+        factor = piece.factor;
+        turn = piece.turn;
+        lower = __byte_perm(piece.masks[0], piece.masks[1], 0x5410);
+        upper = __byte_perm(piece.masks[0], piece.masks[1], 0x7632);
+    }
+    // The two weights of a window, the first in the low half.
+    __device__ __forceinline__ uint32_t weights(uint32_t window) const {
+        const uint32_t product = window * factor, turned = __funnelshift_l(product, product, turn);
+        const __half2 low = stq_halves(__byte_perm(product, turned, 0x5410) & lower);
+        const __half2 high = stq_halves(__byte_perm(product, turned, 0x7632) & upper);
+        // As stored, small weights are subnormal, which the tensor cores may flush to zero.
+        return stq_bits(__hmul2(__hadd2(low, high), __float2half2_rn(4096.0f)));
+    }
+};
+
+// What a lane fetches of a chunk: up to 32 bytes of its tiles, and its part of the tokens' fragments.
+template <int EIGHTS>
+struct StqFetched {
+    uint4 tiles[2], tokens[EIGHTS][2];
+    // `count` of the chunk's 16 bytes from `from` on, and columns `col` on of the lane's `rows` of tokens.
+    __device__ __forceinline__ void fetch(const uint4* from, int count, const __half* const (&rows)[EIGHTS], int col,
+                                          int lane) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            if (lane + 32 * k < count) {
+                tiles[k] = from[lane + 32 * k];
+            }
+#pragma unroll
+            for (int e = 0; e < EIGHTS; ++e) {
+                tokens[e][k] = *reinterpret_cast<const uint4*>(rows[e] + col + 32 * k);
+            }
+        }
+    }
+};
+
+// Warp (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 EIGHTS tokens over
+// every `parts`-th chunk of columns, a part's `stride` floats after another's.
+template <Architecture Arch, int EIGHTS, int SPANS>
+__device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x, float* out, int rows, int cols,
+                                         int parts, size_t stride, uint4 (&chunk)[64]) {
+    const int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, part = unit % parts, two_rows = unit / parts;
+    const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const StqLane<SPANS> at(lane, piece.words);
+    const StqCodebook codebook(piece);
+    // The 16 bytes of a chunk's tiles, as many as a tile has halves of words.
+    const int count = piece.count, quads = 2 * piece.words, stride_cols = parts * STQ_CHUNK;
+    __builtin_assume(__isGlobal(piece.tiles));
+    // The row of tokens that this lane holds of each eight.
+    const __half* tokens[EIGHTS];
+#pragma unroll
+    for (int e = 0; e < EIGHTS; ++e) {
+        tokens[e] = x + static_cast<size_t>(piece.first + min(8 * e + g, count - 1)) * cols + 8 * t;
+    }
+    const uint4* tiles = piece.tiles + (static_cast<size_t>(two_rows) * (cols / STQ_CHUNK) + part) * quads;
+    float acc[2][EIGHTS][4] = {};
+    StqFetched<EIGHTS> next;
+    next.fetch(tiles, quads, tokens, part * STQ_CHUNK, lane);
+#pragma unroll 1
+    for (int col = part * STQ_CHUNK; col < cols; col += stride_cols) {
+        // The warp has read the chunk before.
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            if (lane + 32 * k < quads) {
+                chunk[lane + 32 * k] = next.tiles[k];
+            }
+        }
+        __syncwarp();
+        uint4 b[EIGHTS][2];
+#pragma unroll
+        for (int e = 0; e < EIGHTS; ++e) {
+            b[e][0] = next.tokens[e][0];
+            b[e][1] = next.tokens[e][1];
+        }
+        tiles += parts * quads;
+        if (col + stride_cols < cols) {
+            next.fetch(tiles, quads, tokens, col + stride_cols, lane);
+        }
+        const uint32_t* tile = reinterpret_cast<const uint32_t*>(chunk);
+#pragma unroll
+        for (int s = 0; s < STQ_CHUNK / STQ_SIDE; ++s) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t a[4];
+#pragma unroll
+                for (int p = 0; p < SPANS; ++p) {
+                    const uint64_t words = static_cast<uint64_t>(tile[at.high[p]]) << 32 | tile[at.low[p]];
+                    const uint32_t span = static_cast<uint32_t>(words >> at.down[p]);
+#pragma unroll
+                    for (int j = 4 * p / SPANS; j < 4 * (p + 1) / SPANS; ++j) {
+                        // The windows' weights: columns 2 t and 2 t + 8 of row g, then of row g + 8.
+                        a[j / 2 + 2 * (j % 2)] = codebook.weights(at.window(span, j));
+                    }
+                }
+#pragma unroll
+                for (int e = 0; e < EIGHTS; ++e) {
+                    const uint4 two = b[e][s / 2];
+                    Arch::mma_f16(acc[h][e], a, s % 2 ? two.z : two.x, s % 2 ? two.w : two.y);
+                }
+                tile += piece.words;
+            }
+        }
+    }
+    float* to = out + part * stride + two_rows * STQ_ROWS + g;
+#pragma unroll
+    for (int e = 0; e < EIGHTS; ++e) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int token = 8 * e + 2 * t + i;
+            if (token < count) {
+                float* its = to + static_cast<size_t>(piece.first + token) * rows;
+                its[0] = acc[0][e][i];
+                its[8] = acc[0][e][2 + i];
+                its[16] = acc[1][e][i];
+                its[24] = acc[1][e][2 + i];
+            }
+        }
+    }
+}
+
+// The sums of pieces of up to 8 EIGHTS tokens, whatever their rates, in blocks of a warp, BLOCKS of them at once on a
+// multiprocessor: as many as leave a lane registers for what it fetches ahead.
+#define STQ_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                      \
+    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                      \
+        name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride) { \
+        __shared__ uint4 chunk[64];                                                                               \
+        const StqPiece piece = pieces[blockIdx.y];                                                                \
+        if (piece.words <= STQ_NARROW) {                                                                          \
+            stq_sums<Arch, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, chunk);                           \
+        } else {                                                                                                  \
+            stq_sums<Arch, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, chunk);                           \
+        }                                                                                                         \
+    }
+
+// The kernels of an architecture for up to 8 and up to 32 tokens a piece.
+#define STQ_KERNELS(Arch)          \
+    STQ_SUMS(Arch, stq_few, 1, 16) \
+    STQ_SUMS(Arch, stq_many, 4, 10)

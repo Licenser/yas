@@ -74,6 +74,9 @@ pub(crate) trait Backend: Sync {
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
 
+    /// The products of matrices in STQ.
+    fn stq(&self) -> Stq;
+
     /// How `Qwen4` reads the streams of many tokens in f16, by how many a token has.
     fn many_reads(&self) -> &'static [ManyReads];
 
@@ -252,6 +255,16 @@ group! {
         add_gated,
         ple_conv,
         ple_history,
+    }
+}
+
+group! {
+    /// The kernels of `kernels/stq.cuh`.
+    Stq in stq {
+        stq_prepare,
+        stq_few,
+        stq_many,
+        stq_finish,
     }
 }
 

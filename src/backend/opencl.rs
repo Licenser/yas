@@ -4,7 +4,7 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, Stq, floats, levels,
     reads, rotated,
 };
 use crate::gpu::Bytes;
@@ -146,6 +146,10 @@ macro_rules! opencl_backend {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$groups
+            }
+
+            fn stq(&self) -> Stq {
+                Stq::$groups
             }
 
             fn many_reads(&self) -> &'static [ManyReads] {
