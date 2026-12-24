@@ -1,4 +1,5 @@
-use super::{Rate, SIDE, Stq, StqError, tile};
+use super::product::{kernel, portable};
+use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::quant::TURNED;
 use half::f16;
 use proptest::collection::vec;
@@ -28,7 +29,7 @@ fn tiles_decode_bit_for_bit_as_their_makers_decode_them() {
     let mut tiles = TILES;
     for (rate, halves) in rates().zip(HALVES.chunks(2 * SIDE * SIDE)) {
         let codes = tiles.split_off(..rate.tile_bytes()).unwrap();
-        for (row, weights) in tile(rate, codes).iter().enumerate() {
+        for (row, weights) in tile(rate, codes, weight).iter().enumerate() {
             for (col, got) in weights.iter().enumerate() {
                 let want = half(halves, SIDE * col + row);
                 assert_eq!(got.to_bits(), want.to_bits(), "{rate:?} at {row}, {col}");
@@ -73,6 +74,17 @@ fn case() -> impl Strategy<Value = Case> {
     })
 }
 
+/// The tiles of two rows across a run.
+fn tiles() -> impl Strategy<Value = (Rate, Vec<u8>)> {
+    let rate = proptest::sample::select(rates().collect::<Vec<_>>());
+    rate.prop_flat_map(|rate| {
+        (
+            Just(rate),
+            vec(any::<u8>(), 2 * TURNED / SIDE * rate.tile_bytes()),
+        )
+    })
+}
+
 impl Case {
     fn matrix(&self) -> Result<Stq<'_>, StqError> {
         let scales = [&self.row_scales[..], &self.col_scales];
@@ -90,7 +102,7 @@ impl Case {
             for j in (0..TURNED).step_by(SIDE) {
                 let (row, col) = ((top + i) / SIDE, (left + j) / SIDE);
                 let number = 2 * (row / 2 * (self.cols / SIDE) + col) + row % 2;
-                let weights = tile(self.rate, &self.tiles[number * bytes..][..bytes]);
+                let weights = tile(self.rate, &self.tiles[number * bytes..][..bytes], weight);
                 for (to, weights) in run[i..].iter_mut().zip(weights) {
                     to[j..j + SIDE].copy_from_slice(&weights);
                 }
@@ -130,6 +142,62 @@ proptest! {
         let want = sum * f64::from(scale);
         let got = f64::from(decoded[row * case.cols + col]);
         prop_assert!((got - want).abs() < 1e-4, "got {got}, want {want}");
+    }
+
+    /// A token of a single one gives its input's weights before they are rounded to f16.
+    #[test]
+    fn kernels_multiply_the_weights((rate, tiles) in tiles()) {
+        let one_at = |col: usize| (0..TURNED).map(move |i| f32::from(u8::from(i == col)));
+        let ones: Vec<f32> = (0..TURNED).flat_map(one_at).collect();
+        let tokens = Tokens::new(&ones, TURNED);
+        let mut weights = vec![0.0; 2 * SIDE * TURNED];
+        for (number, bytes) in tiles.chunks_exact(rate.tile_bytes()).enumerate() {
+            for (row, tile) in tile(rate, bytes, weight).iter().enumerate() {
+                let row = number % 2 * SIDE + row;
+                weights[row * TURNED + number / 2 * SIDE..][..SIDE].copy_from_slice(tile);
+            }
+        }
+        for kernel in [portable, kernel()] {
+            let mut out = vec![f32::NAN; weights.len()];
+            kernel(rate, &tiles, &tokens, &mut out);
+            for value in &mut out {
+                let units = (*value * UNITS).round();
+                *value = f16::from_f32(units / UNITS / UNITS).to_f32() * UNITS;
+            }
+            prop_assert_eq!(&out, &weights);
+        }
+    }
+
+    /// Products are those of the decoded weights, but for the rounding of tokens to 13 bits and of weights to
+    /// f16, and every kernel gives the same ones.
+    #[test]
+    fn products_are_those_of_the_decoded_weights(
+        case in case(),
+        count in 1_usize..12,
+        values in vec(-1.0_f32..1.0, 12 * 2 * TURNED),
+        first in 0_usize..2,
+    ) {
+        let matrix = case.matrix().unwrap();
+        let first = first * TURNED % case.rows;
+        let mut weights = vec![0.0; case.rows * case.cols];
+        matrix.decode(&mut weights);
+        let x = &values[..count * case.cols];
+        let tokens = matrix.prepare(x);
+        let [got, same] = [portable, kernel()].map(|kernel| {
+            let mut out = vec![f32::NAN; (case.rows - first) * count];
+            matrix.products_by(kernel, first, &tokens, &mut out);
+            out
+        });
+        prop_assert_eq!(&got, &same);
+        let (mut off, mut all) = (0.0, 0.0);
+        for (weights, products) in weights.chunks_exact(case.cols).skip(first).zip(got.chunks_exact(count)) {
+            for (token, got) in x.chunks_exact(case.cols).zip(products) {
+                let want: f32 = weights.iter().zip(token).map(|(w, x)| w * x).sum();
+                off += (got - want).powi(2);
+                all += want.powi(2);
+            }
+        }
+        prop_assert!(off.sqrt() < 1e-3 * all.sqrt(), "off by {off} of {all}");
     }
 
     /// Bytes that are not those of the matrix are refused.

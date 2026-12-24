@@ -2,11 +2,16 @@
 //! whose bits give two weights to each window of 16. The codebooks are sushi's, under its MIT licence in
 //! `third_party/sushi/LICENSE`.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+mod product;
 #[cfg(test)]
 mod tests;
 
 use super::{TURNED, rotate};
 use half::f16;
+use product::Kernel;
+pub use product::Tokens;
 
 /// Rows of a tile, and its columns.
 const SIDE: usize = 16;
@@ -33,8 +38,13 @@ impl Rate {
         2 * usize::from(self.0)
     }
 
+    /// The rate's place among all.
+    fn index(self) -> usize {
+        usize::from((self.0 - Self::FEWEST) / 2)
+    }
+
     fn codebook(self) -> &'static Codebook {
-        &CODEBOOKS[usize::from((self.0 - Self::FEWEST) / 2)]
+        &CODEBOOKS[self.index()]
     }
 }
 
@@ -79,19 +89,35 @@ static CODEBOOKS: [Codebook; 21] = codebooks! {
 };
 
 impl Codebook {
-    fn weights(&self, window: u16) -> [f32; 2] {
+    /// The two f16 whose sum is a weight, for both weights of `window`.
+    fn halves(&self, window: u16) -> [u32; 2] {
         let product = u32::from(window).wrapping_mul(self.factor);
         let [first, second] = self.masks;
-        [product & first, product.rotate_left(self.turn) & second].map(weight)
+        [product & first, product.rotate_left(self.turn) & second]
     }
 }
 
-/// The sum of the two f16 in `halves`, rounded to f16, times 4096.
-fn weight(halves: u32) -> f32 {
+/// The sum of the two f16 in `halves`.
+fn sum(halves: u32) -> f32 {
     let [a, b, c, d] = halves.to_le_bytes();
     let [low, high] = [[a, b], [c, d]].map(|half| f16::from_le_bytes(half).to_f32());
-    f16::from_f32(low + high).to_f32() * 4096.0
+    low + high
 }
+
+/// The weight of `halves`: their sum rounded to f16, times 4096.
+fn weight(halves: u32) -> f32 {
+    f16::from_f32(sum(halves)).to_f32() * 4096.0
+}
+
+/// The sum of `halves` in units of the least f16, of which a weight of 1 has [`UNITS`].
+fn units(halves: u32) -> i32 {
+    #[expect(clippy::cast_possible_truncation, reason = "whole units below 2^14")]
+    let units = (sum(halves) * (UNITS * 4096.0)) as i32;
+    units
+}
+
+/// How many units a weight of 1 has.
+const UNITS: f32 = 4096.0;
 
 /// The 16 bits of `tile` that end before bit `end`, counted from the highest of its first 32-bit word on;
 /// before the first word comes the last.
@@ -105,15 +131,16 @@ fn window(tile: &[u8], end: usize) -> u16 {
     u16::from_le_bytes([low, high])
 }
 
-/// The weights of a tile, row by row, from its bytes.
-fn tile(rate: Rate, bytes: &[u8]) -> [[f32; SIDE]; SIDE] {
+/// What `of` makes of the halves of each weight of a tile, row by row, from its bytes.
+fn tile<T: Copy + Default>(rate: Rate, bytes: &[u8], of: fn(u32) -> T) -> [[T; SIDE]; SIDE] {
     let codebook = rate.codebook();
-    let mut weights = [[0.0; SIDE]; SIDE];
+    let mut weights = [[T::default(); SIDE]; SIDE];
     for pair in 0..SIDE * SIDE / 2 {
         let end = (pair + 1) * usize::from(rate.0) / 8;
         let row = pair / 16 + 8 * (pair / 2 % 2);
         let col = 2 * (pair / 4 % 4) + 8 * (pair % 2);
-        weights[row][col..col + 2].copy_from_slice(&codebook.weights(window(bytes, end)));
+        let halves = codebook.halves(window(bytes, end));
+        weights[row][col..col + 2].copy_from_slice(&halves.map(of));
     }
     weights
 }
@@ -200,13 +227,53 @@ impl<'a> Stq<'a> {
         let runs = out.chunks_exact_mut(TURNED * self.cols);
         for (run, scales) in runs.zip(self.row_scales.as_chunks::<TURNED>().0) {
             for col in 0..self.cols {
-                let mut values: [f32; TURNED] =
-                    std::array::from_fn(|row| run[row * self.cols + col]);
-                rotate(&mut values);
-                scale(&mut values, scales);
-                for (row, value) in values.into_iter().enumerate() {
-                    run[row * self.cols + col] = value;
-                }
+                finish(&mut run[col..], self.cols, scales);
+            }
+        }
+    }
+
+    /// The tokens of `x`, a value to each column, as [`Stq::products`] takes them.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens.
+    #[must_use]
+    pub fn prepare(&self, x: &[f32]) -> Tokens {
+        assert!(x.len().is_multiple_of(self.cols), "tokens of {}", self.cols);
+        let mut x = x.to_vec();
+        for token in x.chunks_exact_mut(self.cols) {
+            scale(token, self.col_scales);
+        }
+        rotate(&mut x);
+        Tokens::new(&x, self.cols)
+    }
+
+    /// Fills `out` with the products of the rows from `first` on with each of `tokens`, a row's products
+    /// together, as many rows as `out` holds.
+    ///
+    /// # Panics
+    ///
+    /// When `tokens` are not as wide as the matrix, or the rows are not whole runs of [`TURNED`] of its rows.
+    pub fn products(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        self.products_by(product::kernel(), first, tokens, out);
+    }
+
+    fn products_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        assert_eq!(tokens.cols(), self.cols, "tokens for the matrix");
+        let count = tokens.count();
+        let run = TURNED * count;
+        let whole = first.is_multiple_of(TURNED) && out.len().is_multiple_of(run);
+        assert!(whole, "whole runs of {TURNED} rows");
+        let scales = &self.row_scales[first..][..out.len() / count];
+        let two_rows = 2 * self.cols / SIDE * self.rate.tile_bytes();
+        let tiles = self.tiles.chunks_exact(two_rows).skip(first / (2 * SIDE));
+        for (tiles, out) in tiles.zip(out.chunks_exact_mut(2 * SIDE * count)) {
+            kernel(self.rate, tiles, tokens, out);
+        }
+        let runs = out.chunks_exact_mut(run);
+        for (run, scales) in runs.zip(scales.as_chunks::<TURNED>().0) {
+            for token in 0..count {
+                finish(&mut run[token..], count, scales);
             }
         }
     }
@@ -218,10 +285,20 @@ impl<'a> Stq<'a> {
         for (number, bytes) in tiles.enumerate() {
             let (pair, lower) = (number / 2, number % 2);
             let (top, left) = (SIDE * (2 * (pair / across) + lower), SIDE * (pair % across));
-            for (row, weights) in (top..).zip(tile(self.rate, bytes)) {
+            for (row, weights) in (top..).zip(tile(self.rate, bytes, weight)) {
                 out[row * self.cols + left..][..SIDE].copy_from_slice(&weights);
             }
         }
+    }
+}
+
+/// Rotates and scales a value of each row of a run, which lie `stride` apart.
+fn finish(run: &mut [f32], stride: usize, scales: &[[u8; 2]; TURNED]) {
+    let mut values: [f32; TURNED] = std::array::from_fn(|row| run[row * stride]);
+    rotate(&mut values);
+    scale(&mut values, scales);
+    for (row, value) in values.into_iter().enumerate() {
+        run[row * stride] = value;
     }
 }
 
