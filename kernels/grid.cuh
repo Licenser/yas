@@ -35,25 +35,16 @@ constexpr int WARM_LOADS = 14;
 // Quads of 16 bytes in a line of the L2.
 constexpr int LINE_QUADS = 8;
 
-// The first word of `QUADS` read-only quads of 16 bytes, loaded so the L2 holds them: one, or a line's.
-template <int QUADS>
+// The first word of read-only bytes, loaded so the L2 holds their whole line.
 __device__ __forceinline__ unsigned touch(const uint4* at) {
-    static_assert(QUADS == 1 || QUADS == LINE_QUADS, "a quad or a line");
-    uint4 v;
-    if constexpr (QUADS == LINE_QUADS) {
-        asm volatile("ld.global.nc.L2::128B.u32 %0, [%1];" : "=r"(v.x) : "l"(at));
-    } else {
-        asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "l"(at));
-    }
-    return v.x;
+    unsigned v;
+    asm volatile("ld.global.nc.L2::128B.u32 %0, [%1];" : "=r"(v) : "l"(at));
+    return v;
 }
 
-// Blocks from `first_block` on: load the `N` regions of `quads[r]` 16-byte quads in turn, `QUADS` a load, where
-// `LOADS` a thread hold each whole in flight at once: fewer blocks would end after the work and hold it up. `sink`
-// keeps the loads.
-template <int QUADS, int LOADS, int N>
+// Blocks from `first_block` on: load the `N` regions of `quads[r]` 16-byte quads by lines, in turn, where `LOADS` a thread
+// hold each whole in flight at once: fewer blocks would end after the work and hold it up. `sink` keeps the loads.
+template <int LOADS, int N>
 __device__ __forceinline__ void warm_l2(const uint4* const (&regions)[N], const size_t (&quads)[N], int first_block,
                                         unsigned* sink) {
     constexpr unsigned CHOSEN = 0x9e3779b9u;
@@ -61,7 +52,7 @@ __device__ __forceinline__ void warm_l2(const uint4* const (&regions)[N], const 
     const size_t first = static_cast<size_t>(blockIdx.x - first_block) * blockDim.x + threadIdx.x;
 #pragma unroll
     for (int r = 0; r < N; ++r) {
-        if (quads[r] > QUADS * LOADS * loaders) {
+        if (quads[r] > LINE_QUADS * LOADS * loaders) {
             return;
         }
     }
@@ -70,10 +61,10 @@ __device__ __forceinline__ void warm_l2(const uint4* const (&regions)[N], const 
     for (int r = 0; r < N; ++r) {
 #pragma unroll
         for (int k = 0; k < LOADS; ++k) {
-            const size_t i = QUADS * (first + k * loaders);
+            const size_t i = LINE_QUADS * (first + k * loaders);
             seen ^= got[k];
             // The test of the data holds the load back until that data arrives.
-            got[k] = i < quads[r] && (r == 0 || seen != CHOSEN) ? touch<QUADS>(regions[r] + i) : 0u;
+            got[k] = i < quads[r] && (r == 0 || seen != CHOSEN) ? touch(regions[r] + i) : 0u;
         }
     }
 #pragma unroll
