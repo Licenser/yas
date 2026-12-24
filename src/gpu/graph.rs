@@ -315,6 +315,32 @@ impl Gpu {
         Ok(beside)
     }
 
+    /// Runs `work` for each number below `count` and gives their values; in a capture, the work each
+    /// queues runs beside that of the others, all after the work queued before, and the work queued
+    /// after waits for all.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and `work`'s own errors.
+    pub fn each_beside<T>(
+        &self,
+        count: usize,
+        mut work: impl FnMut(usize) -> Result<T, GpuError>,
+    ) -> Result<Vec<T>, GpuError> {
+        let Some(last) = count.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let forks = (0..last).map(|at| self.fork(|| work(at)));
+        let forks = forks.collect::<Result<Vec<_>, _>>()?;
+        let last = work(last)?;
+        let mut given = Vec::with_capacity(count);
+        for fork in forks {
+            given.push(fork.join()?);
+        }
+        given.push(last);
+        Ok(given)
+    }
+
     /// What the running capture holds, while one runs.
     pub(super) fn capturing(&self) -> MutexGuard<'_, Option<Held>> {
         (self.capture.held.lock()).unwrap_or_else(PoisonError::into_inner)

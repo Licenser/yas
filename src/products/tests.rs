@@ -1,9 +1,10 @@
-use super::of_each;
+use super::{launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Slice, Tokens};
+use crate::gpu::{Roundings, Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
+use crate::quant::{Rounding, WeightType};
 use crate::weights::{LowRank, Weights};
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -12,6 +13,31 @@ use rand::{RngExt, SeedableRng};
 
 /// Values a row of the matrices reads: a whole number of every type's blocks.
 const COLS: usize = 512;
+
+/// Int8 matrices of a type share a launch for a few tokens, and launches the rows of a rounding that
+/// several of them read.
+#[test]
+fn int8_matrices_share_launches_and_rounded_rows() {
+    let [q8, q6, rotated] = [WeightType::Q8_0, WeightType::Q6_K, WeightType::S8_K].map(Some);
+    let plain = Some(Rounding::Plain);
+    for (int8, tokens, places, rounding) in [
+        (vec![q8, None, q8], 1, vec![vec![0, 2], vec![1]], None),
+        (
+            vec![q8, None, q6],
+            1,
+            vec![vec![0], vec![1], vec![2]],
+            plain,
+        ),
+        (vec![q8, rotated], 1, vec![vec![0], vec![1]], None),
+        (vec![q8, q8], 100, vec![vec![0], vec![1]], plain),
+        (vec![None, None], 1, vec![vec![0], vec![1]], None),
+    ] {
+        let launches = launches(&int8, tokens);
+        assert_eq!(shared(&launches), Roundings::among(rounding), "{int8:?}");
+        let got: Vec<_> = launches.into_iter().map(|launch| launch.places).collect();
+        assert_eq!(got, places, "{int8:?}");
+    }
+}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
@@ -22,11 +48,9 @@ proptest! {
     #[test]
     fn matrices_reading_the_same_tokens_give_what_each_gives_alone(
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
-        kinds in (
-            select(vec![[NumberFormat::Q8_0; 2], [NumberFormat::Q4_K; 2], [NumberFormat::IQ2_XXS; 2], [NumberFormat::BF16; 2]]),
-            select(vec![NumberFormat::Q8_0, NumberFormat::Q4_K, NumberFormat::BF16]),
-            any::<bool>(),
-        ).prop_map(|([a, b], other, mixed)| [a, b, if mixed { other } else { a }]),
+        kinds in prop::array::uniform3(select(vec![
+            NumberFormat::Q8_0, NumberFormat::Q4_K, NumberFormat::IQ2_XXS, NumberFormat::S8_K, NumberFormat::BF16,
+        ])),
         rows in [1_usize..40, 1_usize..40, 1_usize..40],
         tokens in prop_oneof![1_usize..10, 10_usize..80],
         (given, in_memory) in any::<(bool, bool)>(),

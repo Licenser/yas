@@ -1,14 +1,14 @@
-//! Products of weights that read the same tokens on a GPU: whether all of them read those in one
-//! form, for whoever writes the tokens, and their launches together.
+//! Products of weights that read the same tokens on a GPU: in which form to write those tokens, and
+//! the launches that multiply them, together or beside each other.
 
 #[cfg(test)]
 mod tests;
 
 use crate::gpu::{
-    Access, Beside, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Slice, Tokens,
-    int8_row_bytes,
+    Access, Beside, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Roundings, Slice, Tokens,
+    int8_row_bytes, one_row_takes,
 };
-use crate::quant::Rounding;
+use crate::quant::{Rounding, WeightType};
 use crate::weights::{LowRank, Weights};
 use half::f16;
 
@@ -96,18 +96,55 @@ impl Written {
     }
 }
 
-/// Whether each of `matrices`, which read the same tokens, multiplies `tokens` of them on `gpu`
-/// from their plain int8 rows.
+/// Whether what writes `tokens` tokens for `matrices`, which all read them on `gpu`, is to write their
+/// plain int8 rows too: where one multiplies them from those, and none reads them in f16.
 pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {
-    matrices.iter().all(|matrix| matrix.takes_int8(gpu, tokens))
+    let halves = |matrix: &&Weights| matrix.takes_halves(gpu, tokens);
+    (matrices.iter()).any(|matrix| matrix.takes_int8(gpu, tokens)) && !matrices.iter().any(halves)
 }
 
-/// The rounding of the int8 rows that each of `matrices` multiplies `tokens` tokens from on `gpu`,
-/// where it is one.
-fn rounding_of(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Option<Rounding> {
-    let first = matrices.first()?.rounding_on(gpu, tokens)?;
-    let same = |matrix: &&Weights| matrix.rounding_on(gpu, tokens) == Some(first);
-    matrices.iter().all(same).then_some(first)
+/// A launch that multiplies tokens with one matrix, or in int8 with several.
+struct Launch {
+    /// The matrices' places among those that read the tokens.
+    places: Vec<usize>,
+    /// The matrices' type, where they are multiplied in int8.
+    int8: Option<WeightType>,
+}
+
+impl Launch {
+    /// The rounding of the int8 rows it reads, if any.
+    fn rounding(&self) -> Option<Rounding> {
+        self.int8.map(WeightType::rounding)
+    }
+}
+
+/// The launches that multiply `tokens` tokens with matrices, of each of which `int8` gives the type
+/// where it is multiplied in int8.
+fn launches(int8: &[Option<WeightType>], tokens: usize) -> Vec<Launch> {
+    let mut launches: Vec<Launch> = Vec::with_capacity(int8.len());
+    for (place, &int8) in int8.iter().enumerate() {
+        let takes = |launch: &&mut Launch| {
+            launch.int8 == int8 && one_row_takes(launch.places.len() + 1, tokens)
+        };
+        match int8.and_then(|_| launches.iter_mut().find(takes)) {
+            Some(launch) => launch.places.push(place),
+            None => launches.push(Launch {
+                places: vec![place],
+                int8,
+            }),
+        }
+    }
+    launches
+}
+
+/// The roundings that more than one of `launches` read; one read once is made by its launch.
+fn shared(launches: &[Launch]) -> Roundings {
+    let again = |(at, launch): (usize, &Launch)| {
+        let own = launch.rounding()?;
+        let before = &launches[..at];
+        (before.iter().any(|other| other.rounding() == Some(own))).then_some(own)
+    };
+    Roundings::among(launches.iter().enumerate().filter_map(again))
 }
 
 /// Room on `gpu` for the int8 rows of `tokens` tokens of `cols` values, where `wanted`.
@@ -131,8 +168,8 @@ pub(crate) unsafe fn int8_room(
 }
 
 /// The products on `gpu` of the tokens of `x` with each of `matrices`, which all read them: the
-/// bits each gives alone, from one rounding and, for a few tokens, in one launch where the GPU
-/// multiplies them all in int8.
+/// bits each gives alone, from one rounding of each kind and, for a few tokens, in one launch for
+/// those of a type that the GPU multiplies in int8. A capture runs the launches beside each other.
 ///
 /// # Errors
 ///
@@ -166,42 +203,46 @@ pub(crate) fn of_all(
 ) -> Result<Vec<Buffer<f32>>, GpuError> {
     let cols = matrices.first().map_or(1, |matrix| matrix.cols());
     let tokens = x.len() / cols;
-    let rounding = rounding_of(gpu, matrices, tokens).filter(|_| matrices.len() > 1);
-    let rounded = rounding
-        .map(|rounding| x.int8_rows(gpu, cols, rounding))
-        .transpose()?;
-    let x = match (rounding, &rounded, x.floats()) {
-        (Some(rounding), Some(rows), Some(floats)) => Tokens::with_rows(floats, rows, rounding),
-        _ => x,
+    let (matrices, changes): (Vec<&Weights>, Vec<Option<&LowRank>>) =
+        matrices.iter().map(|w| w.change_on(gpu)).unzip();
+    let int8 = |matrix: &&Weights| {
+        let on = matrix.matrix_on(gpu)?;
+        let rounding = gpu.rounding_of(on.kind(), on.cols(), tokens);
+        rounding.map(|_| on.kind())
     };
-    let each: Vec<_> = matrices.iter().map(|w| w.change_on(gpu)).collect();
+    let launches = launches(&matrices.iter().map(int8).collect::<Vec<_>>(), tokens);
+    let rounded = shared(&launches).each(|rounding| x.int8_rows(gpu, cols, rounding))?;
+    let read = |launch: &Launch| {
+        let rows = (launch.rounding()).and_then(|by| Some((by, rounded.find(by)?)));
+        match (rows, x.floats()) {
+            (Some((by, rows)), Some(floats)) => Tokens::with_rows(floats, rows, by),
+            _ => x,
+        }
+    };
     // What the changes add needs only the tokens, so a capture runs it beside the larger products.
-    let mut changes = Vec::with_capacity(each.len());
-    for (_, change) in &each {
+    let mut added = Vec::with_capacity(changes.len());
+    for change in &changes {
         let beside = |change: &LowRank| gpu.fork(|| change.products_on_gpu(gpu, x));
-        changes.push(change.map(beside).transpose()?);
+        added.push(change.map(beside).transpose()?);
     }
-    let mut outs = Vec::with_capacity(each.len());
-    let on: Option<Vec<&GpuMatrix>> = each.iter().map(|(w, _)| w.matrix_on(gpu)).collect();
-    let together = (rounded.as_ref().zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
-    if let Some((rounded, on)) = together {
-        for matrix in &on {
-            // SAFETY: the launch below writes every product.
-            outs.push(unsafe { gpu.unwritten(tokens * matrix.rows()) }?);
-        }
-        let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
-        gpu.one_row_int8_products(&on, rounded, tokens, &mut each)?;
-    } else {
-        for (matrix, _) in &each {
-            outs.push(matrix.apply_on_gpu(gpu, x)?);
-        }
-    }
-    let mut products = Vec::with_capacity(each.len());
-    for change in changes {
+    let products = gpu.each_beside(launches.len(), |at| {
+        let launch = &launches[at];
+        let of = launch.places.iter().map(|&place| matrices[place]);
+        together(gpu, &of.collect::<Vec<_>>(), read(launch), tokens)
+    })?;
+    let mut outs: Vec<_> = launches
+        .into_iter()
+        .flat_map(|launch| launch.places)
+        .zip(products.into_iter().flatten())
+        .collect();
+    outs.sort_unstable_by_key(|&(place, _)| place);
+    let mut outs: Vec<_> = outs.into_iter().map(|(_, out)| out).collect();
+    let mut products = Vec::with_capacity(changes.len());
+    for change in added {
         products.push(change.map(Beside::join).transpose()?);
     }
-    let mut adds = Vec::with_capacity(each.len());
-    for (((_, change), products), out) in each.iter().zip(&products).zip(&mut outs) {
+    let mut adds = Vec::with_capacity(changes.len());
+    for ((change, products), out) in changes.iter().zip(&products).zip(&mut outs) {
         if let Some((change, products)) = change.zip(products.as_ref()) {
             adds.push(gpu.fork(|| change.add_on_gpu(gpu, products, out))?);
         }
@@ -209,5 +250,30 @@ pub(crate) fn of_all(
     for add in adds {
         add.join()?;
     }
+    Ok(outs)
+}
+
+/// The products of `tokens` tokens of `x` with each of `matrices`: one, or several that `gpu`
+/// multiplies in one launch.
+fn together(
+    gpu: &Gpu,
+    matrices: &[&Weights],
+    x: Tokens,
+    tokens: usize,
+) -> Result<Vec<Buffer<f32>>, GpuError> {
+    let (first, rounding) = (matrices[0], matrices[0].rounding_on(gpu, tokens));
+    let Some(rounding) = rounding.filter(|_| matrices.len() > 1) else {
+        return Ok(vec![first.apply_on_gpu(gpu, x)?]);
+    };
+    let rounded = x.int8_rows(gpu, first.cols(), rounding)?;
+    let on = matrices.iter().map(|matrix| matrix.matrix_on(gpu));
+    let on: Vec<&GpuMatrix> = on.collect::<Option<_>>().expect("matrices of one launch");
+    let mut outs = Vec::with_capacity(on.len());
+    for matrix in &on {
+        // SAFETY: the launch below writes every product.
+        outs.push(unsafe { gpu.unwritten(tokens * matrix.rows()) }?);
+    }
+    let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+    gpu.one_row_int8_products(&on, &rounded, tokens, &mut each)?;
     Ok(outs)
 }

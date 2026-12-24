@@ -200,6 +200,11 @@ fn reads_once(from: Bytes, cols: usize, tokens: usize, picked: Bytes) -> bool {
 /// `MOST_MATRICES`.
 const MOST_MATRICES: usize = 8;
 
+/// Whether one launch of [`Gpu::one_row_int8_products`] takes so many `matrices` and `tokens`.
+pub(crate) fn one_row_takes(matrices: usize, tokens: usize) -> bool {
+    (1..=FEW_TOKENS).contains(&tokens) && matrices <= MOST_MATRICES
+}
+
 /// Tokens a block of the narrow int8 kernels multiplies.
 const INT8_NARROW: u32 = 32;
 
@@ -1957,8 +1962,7 @@ impl Gpu {
         let Some(first) = matrices.first() else {
             return false;
         };
-        (1..=FEW_TOKENS).contains(&tokens)
-            && matrices.len() <= MOST_MATRICES
+        one_row_takes(matrices.len(), tokens)
             && self.int8_for(first.kind, first.cols()).is_some()
             && (matrices.iter()).all(|m| (m.kind, m.cols) == (first.kind, first.cols))
     }

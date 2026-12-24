@@ -70,16 +70,20 @@ impl<T> EachRounding<T> {
         [self.plain.as_mut(), self.rotated.as_mut()]
     }
 
+    /// What there is for `rounding`, where it is taken.
+    pub(crate) fn find(&self, rounding: Rounding) -> Option<&T> {
+        match rounding {
+            Rounding::Plain => self.plain.as_ref(),
+            Rounding::Rotated => self.rotated.as_ref(),
+        }
+    }
+
     /// What there is for `rounding`.
     ///
     /// # Panics
     ///
     /// When it is not taken.
     pub(crate) fn get(&self, rounding: Rounding) -> &T {
-        match rounding {
-            Rounding::Plain => self.plain.as_ref(),
-            Rounding::Rotated => self.rotated.as_ref(),
-        }
-        .expect("a rounding that is taken")
+        self.find(rounding).expect("a rounding that is taken")
     }
 }

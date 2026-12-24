@@ -186,16 +186,9 @@ impl Net<'_> {
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.floats().len() / self.gates.cols();
         let [q, k, v, gate] = &self.projections;
-        let x = x.tokens();
-        // Gates of another type take launches of their own, beside which the others share one.
-        let (each, gates) = if products::read_int8(gpu, &[&self.gates], tokens) {
-            let [q, k, v, gate, gates] = products::of_each(gpu, [q, k, v, gate, &self.gates], x)?;
-            ([q, k, v, gate], gates)
-        } else {
-            let each = products::of_each(gpu, [q, k, v, gate], x)?;
-            (each, self.gates.apply_on_gpu(gpu, x)?)
-        };
-        let each = Projected::Each(each.each_ref().map(|rows| &**rows));
+        let matrices = [q, k, v, gate, &self.gates];
+        let [q, k, v, gate, gates] = products::of_each(gpu, matrices, x.tokens())?;
+        let each = Projected::Each([&q, &k, &v, &gate]);
         delta.forward(&self.weights, each, &gates, tokens, state, steps)
     }
 }

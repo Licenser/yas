@@ -567,7 +567,7 @@ impl<'a> Expert<'a> {
         (self.matrices.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
     }
 
-    /// Whether it multiplies `tokens` tokens on `gpu` from their int8 rows.
+    /// Whether what writes `tokens` tokens for it on `gpu` is to write their int8 rows too.
     pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
         let inner: Vec<&Weights> = self.matrices.inner().iter().collect();
         products::read_int8(gpu, &inner, tokens)
