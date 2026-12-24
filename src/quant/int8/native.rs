@@ -1,6 +1,6 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
+use super::{Product, Q8Token, SUB, Signs, Simd, integers, one_apart, products_in};
 use crate::quant::WeightType;
 use half::f16;
 
@@ -8,6 +8,9 @@ use half::f16;
 pub(super) struct Native;
 
 impl Simd for Native {
+    /// One, as a scalar loop for each count makes the code eight times as large.
+    const COUNTED: usize = 1;
+
     type Bytes = [i8; SUB];
     type Scales = [i32; 2];
     type BlockScales = [[i32; 2]; 8];

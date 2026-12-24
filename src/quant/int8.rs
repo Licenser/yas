@@ -128,6 +128,9 @@ const SUB: usize = 32;
 ///
 /// Each method runs only on a CPU with its implementation's instruction set.
 trait Simd {
+    /// The most tokens that a loop compiled for their count takes.
+    const COUNTED: usize;
+
     /// A sub-block's 32 bytes.
     type Bytes: Copy;
     /// The scales of a sub-block's two halves.
@@ -291,15 +294,24 @@ unsafe fn products<S: Simd, const B: usize, U>(
     unpack: impl Fn(&[u8; B]) -> U + Copy,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S> + Copy,
 ) {
-    if let ([token], [out]) = (tokens, &mut *out) {
-        // SAFETY: the CPU has `S`'s instruction set.
-        // Moved in, so each closure inlines into the instruction set's wrapper.
-        *out = unsafe { single(row, token, scale, unpack, decode) };
-        return;
-    }
+    const { assert!(S::COUNTED <= 8, "a loop for each count") }
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { products_of_any(row, tokens, out, scale, unpack, decode) };
+        macro_rules! counted {
+            ($($n:literal)*) => {
+                // The closures are moved in, so each inlines into the instruction set's wrapper.
+                match tokens.len() {
+                    $($n if $n <= S::COUNTED => {
+                        let tokens = tokens.first_chunk::<$n>().expect("a group's tokens");
+                        // SAFETY: the CPU has `S`'s instruction set.
+                        let products = unsafe { products_of(row, tokens, scale, unpack, decode) };
+                        out.copy_from_slice(&products);
+                    })*
+                    // SAFETY: the CPU has `S`'s instruction set.
+                    _ => unsafe { products_of_any(row, tokens, out, scale, unpack, decode) },
+                }
+            };
+        }
+        counted!(1 2 3 4 5 6 7 8);
     }
 }
 
@@ -348,7 +360,7 @@ unsafe fn products_of_any<S: Simd, const B: usize, U>(
     }
 }
 
-/// The product of `row` with a single token, as [`products`] gives it, its sums kept in registers.
+/// The [`products`] of `row` with `N` tokens, whose sums stay in registers.
 ///
 /// # Safety
 ///
@@ -358,36 +370,46 @@ unsafe fn products_of_any<S: Simd, const B: usize, U>(
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-unsafe fn single<S: Simd, const B: usize, U>(
+unsafe fn products_of<S: Simd, const B: usize, U, const N: usize>(
     row: &[u8],
-    token: &Q8Token,
+    tokens: &[Q8Token; N],
     scale: impl Fn(&[u8; B]) -> u16,
     unpack: impl Fn(&[u8; B]) -> U,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S>,
-) -> f32 {
+) -> [f32; N] {
     let (blocks, _) = row.as_chunks::<B>();
-    let (values, _) = token.values.as_chunks::<BLOCK>();
-    let mut sum = 0.0;
-    for ((block, values), &x_scale) in blocks.iter().zip(values).zip(&token.scales) {
+    // Cut to the row's blocks, so a block's index has one bound for all tokens.
+    let values = tokens
+        .each_ref()
+        .map(|t| &t.values.as_chunks::<BLOCK>().0[..blocks.len()]);
+    let scales = tokens.each_ref().map(|t| &t.scales[..blocks.len()]);
+    let mut sums = [0.0; N];
+    for (b, block) in blocks.iter().enumerate() {
+        // Looked up first, so no check of a bound stands between the decoded weights and their use.
+        let values = values.map(|values| values[b].as_chunks::<SUB>().0);
+        let scales = scales.map(|scales| &scales[b]);
         let unpacked = unpack(block);
-        let (values, _) = values.as_chunks::<SUB>();
         // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-        let mut total = unsafe { S::zero() };
+        let mut totals = [unsafe { S::zero() }; N];
         // The sub-blocks written out, so each one's offsets are constants.
         macro_rules! sub_blocks {
             ($($ib:literal)*) => {$(
                 let weights = decode(block, &unpacked, $ib);
-                total = unsafe {
-                    let signed = S::sign(S::load(&values[$ib]), weights.signs);
-                    S::add(total, weights.magnitudes, signed, weights.scales)
-                };
+                for (total, values) in totals.iter_mut().zip(values) {
+                    *total = unsafe {
+                        let signed = S::sign(S::load(&values[$ib]), weights.signs);
+                        S::add(*total, weights.magnitudes, signed, weights.scales)
+                    };
+                }
             )*};
         }
         sub_blocks!(0 1 2 3 4 5 6 7);
         let d = unsafe { S::half(scale(block)) };
-        add_block(&mut sum, d, x_scale, unsafe { S::sum(total) });
+        for ((sum, total), scale) in sums.iter_mut().zip(totals).zip(scales) {
+            add_block(sum, d, *scale, unsafe { S::sum(total) });
+        }
     }
-    sum * 0.125
+    sums.map(|sum| sum * 0.125)
 }
 
 /// Adds a block's integer `total`, scaled by the block's scale `d` and the token's `scale`, to
@@ -1570,20 +1592,47 @@ macro_rules! integers {
 }
 use integers;
 
+/// [`integers`] with one token compiled apart from several, so its loop keeps its constants in registers.
+macro_rules! one_apart {
+    (#[$features:meta] $simd:ty, $product:ident) => {{
+        #[$features]
+        unsafe fn one(row: &[u8], token: &Q8Token, out: &mut f32) {
+            use std::slice::{from_mut, from_ref};
+            // SAFETY: compiled with the instruction set the operations use.
+            unsafe { super::$product::<$simd>(row, from_ref(token), from_mut(out)) }
+        }
+        #[$features]
+        unsafe fn several(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+            // SAFETY: compiled with the instruction set the operations use.
+            unsafe { super::$product::<$simd>(row, tokens, out) }
+        }
+        // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
+        |row, tokens, out| unsafe {
+            if let ([token], [out]) = (tokens, &mut *out) {
+                one(row, token, out);
+            } else {
+                several(row, tokens, out);
+            }
+        }
+    }};
+}
+use one_apart;
+
 /// The integer product of each type in `$simd`'s operations, compiled with `$features`.
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
+        // The types of [`products`] have a loop for each count of tokens, the others one for all.
         products_in!(#[$features] $simd:
-            IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0
-            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P);
+            one_apart[IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_XS]
+            integers[Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P]);
     };
-    (#[$features:meta] $simd:ident: $($kind:ident)*) => {
+    (#[$features:meta] $simd:ident: $($compiled:ident[$($kind:ident)*])*) => {
         pastey::paste! {
             /// The integer product for rows of `kind`, if they hold levels.
             pub(super) fn product(kind: WeightType) -> Option<Product> {
                 let product: Product = match kind {
                     WeightType::F32 | WeightType::F16 | WeightType::BF16 => return None,
-                    $(WeightType::$kind => integers!(#[$features] $simd, [<$kind:lower>]),)*
+                    $($(WeightType::$kind => $compiled!(#[$features] $simd, [<$kind:lower>]),)*)*
                 };
                 Some(product)
             }

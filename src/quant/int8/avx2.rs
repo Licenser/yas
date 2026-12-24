@@ -1,6 +1,8 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
+use super::{
+    GROUP, Product, Q8Token, SUB, Signs, Simd, integers, one_apart, products_in, quantized,
+};
 use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepi8_epi16,
@@ -21,6 +23,8 @@ use std::arch::x86_64::{
 pub(super) struct Avx2;
 
 impl Simd for Avx2 {
+    const COUNTED: usize = GROUP;
+
     type Bytes = __m256i;
     type Scales = __m256i;
     /// The first halves' scales in the low 128 bits, the second halves' in the high, a sub-block's

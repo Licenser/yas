@@ -152,13 +152,15 @@ proptest! {
         prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 
-    /// A single token, which multiplies on a path of its own, gives the scalar product bit for bit.
+    /// Every count of tokens in a group gives the scalar products bit for bit.
     #[test]
-    fn single_tokens_are_the_scalar_products((kind, row, tokens) in case(1..2)) {
-        let (mut got, mut want) = ([f32::NAN], [f32::NAN]);
-        product(kind).unwrap()(&row, &tokens, &mut got);
-        native::product(kind).unwrap()(&row, &tokens, &mut want);
-        prop_assert_eq!(got[0].to_bits(), want[0].to_bits());
+    fn each_count_of_tokens_gives_the_scalar_products((kind, row, tokens) in case(GROUP..GROUP + 1)) {
+        for count in 1..=GROUP {
+            let (mut got, mut want) = (vec![f32::NAN; count], vec![f32::NAN; count]);
+            product(kind).unwrap()(&row, &tokens[..count], &mut got);
+            native::product(kind).unwrap()(&row, &tokens[..count], &mut want);
+            prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
     }
 
     /// Tokens quantize as the scalar code quantizes them, bit for bit.
