@@ -8,8 +8,8 @@ use crate::experts::{
     Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, activated_to_int8, picked_of,
 };
 use crate::gpu::{
-    Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane, MatrixTable,
-    Slice, TokenPicks, Tokens, int8_row_bytes,
+    Beside, Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
+    MatrixTable, Slice, TokenPicks, Tokens, int8_row_bytes,
 };
 #[cfg(feature = "glados-program")]
 use crate::program;
@@ -240,7 +240,9 @@ impl<'a> Moe<'a> {
                 missing: (!whole).then(missing).transpose()?,
             })
         };
-        let back = learns.then(back).transpose()?;
+        // The card changes engines for a copy, so in a capture its kernels go on without waiting for these.
+        let back = learns.then(|| gpu.fork(back)).transpose()?;
+        let back = back.map(Beside::leave);
         let table = card.table(self.row).expect("a layer with a table");
         let roundings = table.inner.roundings();
         let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;

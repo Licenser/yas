@@ -142,7 +142,7 @@ impl Graph {
     }
 }
 
-/// What work queued beside other work gives, until [`Beside::join`].
+/// What work queued beside other work gives, until [`Beside::join`] or [`Beside::leave`].
 #[must_use = "the work after both waits for neither before the join"]
 pub struct Beside<'g, T> {
     /// The GPU whose capture holds the work, where one runs.
@@ -165,6 +165,15 @@ impl<T> Beside<'_, T> {
             gpu.stream.depend_on(&self.end, After::TheseToo)?;
         }
         Ok(self.value.take().expect("the value of work that ran"))
+    }
+
+    /// The work's value; no work captured with it waits for it, only the work queued after the launch.
+    /// The rest of the capture leaves the memory it reads as it is.
+    pub fn leave(mut self) -> T {
+        if let Some(gpu) = self.gpu {
+            gpu.spare().kept.leave();
+        }
+        self.value.take().expect("the value of work that ran")
     }
 }
 
@@ -279,7 +288,7 @@ impl Gpu {
     }
 
     /// Runs `work`; in a capture, the work it queues runs beside the work queued from now on, both
-    /// after the work queued before, until [`Beside::join`].
+    /// after the work queued before, until [`Beside::join`] or [`Beside::leave`].
     ///
     /// # Errors
     ///

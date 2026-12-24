@@ -33,6 +33,9 @@ pub(super) struct Kept {
     held: Option<Freed>,
     /// Freed while work runs beside other work, for the work queued after both.
     aside: Vec<Freed>,
+    /// Freed since captured work was left that the rest of the capture does not wait for, for the work
+    /// after the launch.
+    left: Option<Freed>,
 }
 
 impl Kept {
@@ -54,10 +57,11 @@ impl Kept {
 
     /// Keeps the memory of `bytes` at `at`, which the work queued or captured last may still use.
     pub(super) fn keep(&mut self, bytes: Bytes, at: u64) {
-        let kept = match (self.aside.last_mut(), &mut self.held) {
-            (Some(aside), _) => aside,
-            (None, Some(held)) => held,
-            (None, None) => &mut self.now,
+        let kept = match (&mut self.left, self.aside.last_mut(), &mut self.held) {
+            (Some(left), ..) => left,
+            (None, Some(aside), _) => aside,
+            (None, None, Some(held)) => held,
+            (None, None, None) => &mut self.now,
         };
         kept.entry(bytes).or_default().push(at);
     }
@@ -69,7 +73,9 @@ impl Kept {
 
     /// The memory freed since [`Kept::hold`], which the captured work may still read.
     pub(super) fn held(&mut self) -> Freed {
-        self.held.take().unwrap_or_default()
+        let mut held = self.held.take().unwrap_or_default();
+        add(&mut held, self.left.take().unwrap_or_default());
+        held
     }
 
     /// Gives `freed` to the work queued from now on.
@@ -88,6 +94,15 @@ impl Kept {
         let freed = self.aside.pop().unwrap_or_default();
         let outer = self.aside.last_mut().or(self.held.as_mut());
         add(outer.unwrap_or(&mut self.now), freed);
+    }
+
+    /// Keeps the memory set aside and all freed from now on from the work captured, as work that none of
+    /// it waits for may still read it.
+    pub(super) fn leave(&mut self) {
+        let left = self.left.get_or_insert_default();
+        for aside in &mut self.aside {
+            add(left, mem::take(aside));
+        }
     }
 
     /// Takes all the memory that the next work may take.

@@ -18,6 +18,8 @@ enum Step {
     Fork(Vec<Step>),
     /// What is captured from then on waits for one of the forks.
     Join(Index),
+    /// Nothing captured waits for one of the forks.
+    Leave(Index),
 }
 
 /// The kernels captured, numbered in turn, and the memory they use.
@@ -77,7 +79,12 @@ impl Pass {
                     let fork = forks.swap_remove(which.index(forks.len()));
                     self.join(fork);
                 }
-                Step::Free(_) | Step::Join(_) => {}
+                Step::Leave(which) if !forks.is_empty() => {
+                    forks.swap_remove(which.index(forks.len()));
+                    self.kept.leave();
+                    self.kept.rejoin();
+                }
+                Step::Free(_) | Step::Join(_) | Step::Leave(_) => {}
             }
         }
         for fork in forks {
@@ -117,6 +124,7 @@ fn steps(depth: usize) -> BoxedStrategy<Vec<Step>> {
         1 => bytes().prop_map(Step::Upload),
         4 => any::<Index>().prop_map(Step::Free),
         1 => any::<Index>().prop_map(Step::Join),
+        1 => any::<Index>().prop_map(Step::Leave),
     ];
     if depth == 0 {
         return prop::collection::vec(step, 1..8).boxed();
