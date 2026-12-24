@@ -287,9 +287,9 @@ unsafe fn products<S: Simd, const B: usize, U>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    scale: impl Fn(&[u8; B]) -> u16,
-    unpack: impl Fn(&[u8; B]) -> U,
-    decode: impl Fn(&[u8; B], &U, usize) -> Weights<S>,
+    scale: impl Fn(&[u8; B]) -> u16 + Copy,
+    unpack: impl Fn(&[u8; B]) -> U + Copy,
+    decode: impl Fn(&[u8; B], &U, usize) -> Weights<S> + Copy,
 ) {
     if let ([token], [out]) = (tokens, &mut *out) {
         // SAFETY: the CPU has `S`'s instruction set.
@@ -297,32 +297,54 @@ unsafe fn products<S: Simd, const B: usize, U>(
         *out = unsafe { single(row, token, scale, unpack, decode) };
         return;
     }
-    let (blocks, _) = row.as_chunks::<B>();
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        let mut sums = [0.0_f32; GROUP];
-        for (b, block) in blocks.iter().enumerate() {
-            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-            let mut totals = [unsafe { S::zero() }; GROUP];
-            let unpacked = unpack(block);
-            for ib in 0..BLOCK / SUB {
-                let weights = decode(block, &unpacked, ib);
-                for (total, token) in totals.iter_mut().zip(tokens) {
-                    let values = &token.values.as_chunks::<SUB>().0[b * BLOCK / SUB + ib];
-                    *total = unsafe {
-                        let signed = S::sign(S::load(values), weights.signs);
-                        S::add(*total, weights.magnitudes, signed, weights.scales)
-                    };
-                }
-            }
-            // SAFETY: the CPU has `S`'s instruction set.
-            let d = unsafe { S::half(scale(block)) };
-            for ((sum, total), token) in sums.iter_mut().zip(totals).zip(tokens) {
-                add_block(sum, d, token.scales[b], unsafe { S::sum(total) });
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { products_of_any(row, tokens, out, scale, unpack, decode) };
+    }
+}
+
+/// The [`products`] of `row` with a group of any count of tokens.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn products_of_any<S: Simd, const B: usize, U>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[u8; B]) -> u16,
+    unpack: impl Fn(&[u8; B]) -> U,
+    decode: impl Fn(&[u8; B], &U, usize) -> Weights<S>,
+) {
+    let (blocks, _) = row.as_chunks::<B>();
+    let mut sums = [0.0_f32; GROUP];
+    for (b, block) in blocks.iter().enumerate() {
+        // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+        let mut totals = [unsafe { S::zero() }; GROUP];
+        let unpacked = unpack(block);
+        for ib in 0..BLOCK / SUB {
+            let weights = decode(block, &unpacked, ib);
+            for (total, token) in totals.iter_mut().zip(tokens) {
+                let values = &token.values.as_chunks::<SUB>().0[b * BLOCK / SUB + ib];
+                *total = unsafe {
+                    let signed = S::sign(S::load(values), weights.signs);
+                    S::add(*total, weights.magnitudes, signed, weights.scales)
+                };
             }
         }
-        for (out, sum) in out.iter_mut().zip(sums) {
-            *out = sum * 0.125;
+        // SAFETY: the CPU has `S`'s instruction set.
+        let d = unsafe { S::half(scale(block)) };
+        for ((sum, total), token) in sums.iter_mut().zip(totals).zip(tokens) {
+            add_block(sum, d, token.scales[b], unsafe { S::sum(total) });
         }
+    }
+    for (out, sum) in out.iter_mut().zip(sums) {
+        *out = sum * 0.125;
     }
 }
 
