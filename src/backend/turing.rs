@@ -73,6 +73,14 @@ macro_rules! by_row {
     };
 }
 
+/// `product` with one token's packed picks in the few tokens' kernel, which runs sooner on a 2080 Ti.
+fn picks_as_few(mut product: Product) -> Product {
+    if let Product::Levels(levels) = &mut product {
+        levels.int8.picked_packed_single = levels.int8.picked_packed;
+    }
+    product
+}
+
 pub(crate) struct Turing;
 
 impl Backend for Turing {
@@ -101,13 +109,13 @@ impl Backend for Turing {
             WeightType::IQ1_S => few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES),
             WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
             WeightType::IQ2_S => few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES),
-            WeightType::IQ4_NL => levels!(
+            WeightType::IQ4_NL => picks_as_few(levels!(
                 matrix,
                 IQ4_NL,
                 Many::Tiles,
                 Grouped::Tiles,
                 row_and_tiles!(matrix, IQ4_NL)
-            ),
+            )),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
             WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),
