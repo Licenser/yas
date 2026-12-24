@@ -136,7 +136,7 @@ impl File {
 
 /// Replaces the file at `path` with one of `bytes`, written whole beside it first, under a name that another
 /// yas does not write to.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(".{}.tmp", process::id()));
     let mut file = fs::File::create(&beside)?;

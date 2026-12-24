@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::engine::learned::file::replace;
 use crate::lora;
 use crate::model_files::Metadata;
 use crate::tokens::TokenCount;
@@ -14,6 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::str::FromStr;
+use toml_edit::DocumentMut;
 
 /// The name of an installed model or LoRA, which its file is called by.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -264,6 +266,11 @@ pub enum InstalledError {
     Entry {
         path: PathBuf,
         source: toml::de::Error,
+    },
+    #[error("{} cannot be changed: {source}", path.display())]
+    Edit {
+        path: PathBuf,
+        source: toml_edit::TomlError,
     },
     #[error("cannot write what is installed: {0}")]
     Written(#[from] toml::ser::Error),
@@ -570,6 +577,42 @@ impl Installed {
         })?;
         file.write_all(text.as_bytes()).map_err(failed)?;
         Ok(path)
+    }
+
+    /// Lets the model `name` draft with what `entry` has for it, and notes the bytes `entry` tells of where its file
+    /// does; the rest of the file stays as it was written.
+    ///
+    /// # Errors
+    ///
+    /// [`InstalledError`] when its file cannot be read or written.
+    pub fn draft(&self, name: &ModelName, mut entry: Entry) -> Result<(), InstalledError> {
+        for file in entry.files() {
+            *file = whole(file)?;
+        }
+        let path = self.path(name);
+        let failed = |source| InstalledError::Io {
+            path: path.clone(),
+            source,
+        };
+        let read = |text: &str| {
+            text.parse::<DocumentMut>()
+                .map_err(|source| InstalledError::Edit {
+                    path: path.clone(),
+                    source,
+                })
+        };
+        let from = read(&toml::to_string(&entry)?)?;
+        let mut into = read(&fs::read_to_string(&path).map_err(failed)?)?;
+        for key in ["drafter", "own-drafts"] {
+            if let Some(its) = from.get(key) {
+                into.insert(key, its.clone());
+            }
+        }
+        let bytes = |file: &DocumentMut| file.get("about")?.get("bytes").cloned();
+        if let (Some(its), Some(_)) = (bytes(&from), bytes(&into)) {
+            into["about"]["bytes"] = its;
+        }
+        replace(&path, into.to_string().as_bytes()).map_err(failed)
     }
 
     /// Forgets the model or LoRA `name`, whose own files stay.

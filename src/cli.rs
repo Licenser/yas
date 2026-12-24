@@ -158,7 +158,8 @@ pub enum Manage {
     /// Lists the installed models and LoRAs.
     Models,
     /// Installs the models found in a folder and those within it, each with the drafter and tables there that go with
-    /// it. A model of the catalog goes by its name there, any other by its file's.
+    /// it. A model of the catalog goes by its name there, any other by its file's. One that is installed already stays
+    /// as it is, but gets a drafter if it has none.
     Discover {
         /// The folder to look in; by default that of --model-folder.
         folder: Option<PathBuf>,

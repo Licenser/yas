@@ -3,7 +3,7 @@
 mod ahead;
 mod between;
 mod following;
-mod learned;
+pub(crate) mod learned;
 mod products;
 mod queue;
 mod readying;

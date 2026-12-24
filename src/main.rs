@@ -260,6 +260,14 @@ fn add(
     Ok(installed.add(name, entry)?)
 }
 
+/// Lets the installed model `name` draft with what `entry` has for it.
+fn complete(installed: &Installed, name: &ModelName, mut entry: Entry) -> Result<(), StartError> {
+    let family = entry.family(name);
+    let (opened, _) = open(entry.clone())?;
+    entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
+    Ok(installed.draft(name, entry)?)
+}
+
 /// Installs the LoRA `entry` as `name`, once each installed model of its family is found to take it.
 fn add_lora(
     installed: &Installed,
@@ -330,7 +338,7 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Installs the models in `folder` and says what became of each file there.
+/// Installs the models in `folder`, lets those installed before draft, and says what became of each file there.
 fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result<(), StartError> {
     tracing::info!("looking for models in {}", folder.display());
     let found = discover::discover(folder, installed, catalogs)?;
@@ -340,23 +348,25 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
             .display()
             .to_string()
     };
-    let (mut new, mut unused) = (Vec::new(), Vec::new());
-    let added = found.models.into_par_iter().map(|model| {
-        let entry = &model.entry;
-        let drafter = entry
-            .drafter
-            .iter()
-            .map(|path| format!("\n    drafter {}", within(path)));
-        let tables = entry
-            .tables
-            .iter()
-            .map(|path| format!("\n    tables {}", within(path)));
+    let told = |entry: &Entry| {
         let own = (entry.own_drafts).then(|| "\n    drafts by itself".to_owned());
-        let told: String = own.into_iter().chain(drafter).chain(tables).collect();
-        let path = within(&entry.model);
+        let drafter = entry.drafter.iter();
+        let drafter = drafter.map(|path| format!("\n    drafter {}", within(path)));
+        let tables = entry.tables.iter();
+        let tables = tables.map(|path| format!("\n    tables {}", within(path)));
+        let files: String = own.into_iter().chain(drafter).chain(tables).collect();
+        within(&entry.model) + &files
+    };
+    let (mut new, mut drafted, mut unused) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, entry) in found.drafted {
+        drafted.push((name.to_string(), told(&entry)));
+        silently(|| complete(installed, &name, entry))?;
+    }
+    let added = found.models.into_par_iter().map(|model| {
+        let (path, told) = (within(&model.entry.model), told(&model.entry));
         let offer = model.offer.as_ref();
         match silently(|| add(installed, &model.name, model.entry, None, offer)) {
-            Ok(_) => Ok((model.name.to_string(), path + &told)),
+            Ok(_) => Ok((model.name.to_string(), told)),
             Err(err) => Err((path, err.to_string())),
         }
     });
@@ -377,6 +387,7 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
     println!("new models in {}: {}", folder.display(), new.len());
     for (title, rows) in [
         ("installed", new),
+        ("drafting from now on", drafted),
         ("installed before", there.collect()),
         ("left out", unused),
     ] {

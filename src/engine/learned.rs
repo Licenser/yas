@@ -1,6 +1,6 @@
 //! The profile of experts the engine learns from its answers.
 
-mod file;
+pub(crate) mod file;
 
 use super::Desk;
 use super::between::Work;

@@ -71,6 +71,35 @@ fn a_model_may_be_written_by_hand() {
     assert!(error.contains("draftr"), "{error}");
 }
 
+/// A model that gets a drafter keeps the rest of its file as it was written, but for the bytes that are told there.
+#[test]
+fn a_file_written_by_hand_stays_so_with_a_drafter() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    fs::create_dir(dir.path().join("models")).unwrap();
+    let path = installed.path(&name("mine"));
+    for (about, after) in [
+        ("", ""),
+        (
+            "[about] # by me\nbytes = 7\n",
+            "[about] # by me\nbytes = 9\n",
+        ),
+        (
+            "[about]\nlicense = \"MIT\"\n",
+            "[about]\nlicense = \"MIT\"\n",
+        ),
+    ] {
+        let mine = "# the small one\nmodel = \"m.gguf\" # beside this\n";
+        fs::write(&path, format!("{mine}{about}")).unwrap();
+        let mut entry = installed.find(&name("mine")).unwrap().unwrap();
+        entry.drafter = Some("/d.gguf".into());
+        entry.about.bytes = Some(9);
+        installed.draft(&name("mine"), entry).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{mine}drafter = \"/d.gguf\"\n{after}"));
+    }
+}
+
 /// A LoRA is listed apart from the models, but shares their names, so that a name is of one thing alone.
 #[test]
 fn a_lora_and_a_model_never_share_a_name() {

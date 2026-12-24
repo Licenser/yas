@@ -1799,6 +1799,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -2328,6 +2329,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "toml",
+ "toml_edit",
  "tower",
  "tracing",
  "tracing-subscriber",

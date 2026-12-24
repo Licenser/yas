@@ -59,7 +59,9 @@ pub struct Found<'a> {
 #[derive(Debug, Default)]
 pub struct Discovered<'a> {
     pub models: Vec<Found<'a>>,
-    /// The models that are installed already.
+    /// The installed models that nothing drafted for, with what does now.
+    pub drafted: Vec<(ModelName, Entry)>,
+    /// The other models that are installed already.
     pub there: Vec<(ModelName, PathBuf)>,
     pub unused: Vec<(PathBuf, Unused)>,
 }
@@ -104,14 +106,12 @@ pub fn discover<'a>(
         }
     }
 
-    let mut known = Known::of(installed)?;
-    models.retain(|path| match known.paths.get(&real(path)) {
-        Some(name) => {
-            discovered.there.push((name.clone(), path.clone()));
-            false
-        }
-        None => true,
-    });
+    let there = installed.entries()?;
+    let mut known = Known::of(&there);
+    let found: HashMap<_, _> = (models.iter())
+        .map(|path| (real(path), path.clone()))
+        .collect();
+    models.retain(|path| !known.paths.contains(&real(path)));
     let around = Around {
         files: &files,
         drafters: &drafters,
@@ -128,20 +128,45 @@ pub fn discover<'a>(
             (around.entry(&path, offer.as_ref()), offer, path)
         })
         .collect();
-    let mut used = HashSet::new();
+    let its = |entry: &Entry| {
+        let files = entry.drafter.iter().chain(&entry.tables);
+        files.cloned().collect::<Vec<_>>()
+    };
+    let mut used: HashSet<_> = there.iter().flat_map(|(_, entry)| its(entry)).collect();
+    // A model that is installed twice, once with drafts, is meant to have none the other time.
+    let drafting = there.iter().filter(|(_, entry)| has_drafts(entry));
+    let drafting: HashSet<_> = drafting.map(|(_, entry)| real(&entry.model)).collect();
+    let there: Vec<_> = (there.into_par_iter())
+        .filter_map(|(name, entry)| {
+            let model = real(&entry.model);
+            let path = found.get(&model)?;
+            let lone = !drafting.contains(&model);
+            let drafted = lone.then(|| {
+                let offer = catalogs.of(path).next();
+                around.completed(&entry, path, offer.as_ref())
+            });
+            Some((name, path.clone(), drafted.flatten()))
+        })
+        .collect();
+    for (name, path, drafted) in there {
+        match drafted {
+            Some(entry) => {
+                used.extend(its(&entry));
+                discovered.drafted.push((name, entry));
+            }
+            None => discovered.there.push((name, path)),
+        }
+    }
     for (entry, offer, path) in entries {
         let named =
             entry.and_then(|entry| Ok((known.name(&path, offer.as_ref(), installed)?, entry)));
         match named {
             Ok((name, entry)) => {
-                used.extend(entry.drafter.iter().chain(&entry.tables).cloned());
+                used.extend(its(&entry));
                 discovered.models.push(Found { name, entry, offer });
             }
             Err(why) => discovered.unused.push((path, why)),
         }
-    }
-    for (_, entry) in installed.entries()? {
-        used.extend(entry.drafter.into_iter().chain(entry.tables));
     }
     let used: HashSet<_> = used.iter().map(|path| real(path)).collect();
     let alone = |path: &PathBuf| !shard_paths(path).is_some_and(|shards| shards[0].exists());
@@ -241,25 +266,22 @@ fn known_drafters(catalogs: &Catalogs) -> HashSet<Print> {
 /// The models that have a name.
 struct Known {
     names: BTreeSet<ModelName>,
-    paths: HashMap<PathBuf, ModelName>,
+    paths: HashSet<PathBuf>,
     prints: HashMap<Print, ModelName>,
 }
 
 impl Known {
     /// The `installed` ones.
-    fn of(installed: &Installed) -> Result<Self, InstalledError> {
-        let entries = installed.entries()?.into_iter();
-        let entries: Vec<_> = entries.map(|(name, entry)| (entry.model, name)).collect();
-        let prints = entries.iter();
-        Ok(Self {
+    fn of(installed: &[(ModelName, Entry)]) -> Self {
+        let prints = (installed.iter())
+            .filter_map(|(name, entry)| Some((print(&entry.model)?, name.clone())));
+        Self {
             names: BTreeSet::new(),
-            prints: prints
-                .filter_map(|(path, name)| Some((print(path)?, name.clone())))
+            paths: (installed.iter())
+                .map(|(_, entry)| real(&entry.model))
                 .collect(),
-            paths: (entries.into_iter())
-                .map(|(path, name)| (real(&path), name))
-                .collect(),
-        })
+            prints: prints.collect(),
+        }
     }
 
     /// A name for the model at `path` that nothing `installed` or named before has: that of its `offer`, its file's, or
@@ -345,6 +367,19 @@ fn drafts(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.drafts() && opened.into_lack().is_none())
 }
 
+/// Whether `entry` says what drafts for its model.
+fn has_drafts(entry: &Entry) -> bool {
+    entry.own_drafts || entry.drafter.is_some()
+}
+
+/// `entry` with its model's own next-token layer to draft with.
+fn by_itself(entry: &Entry) -> Entry {
+    Entry {
+        own_drafts: true,
+        ..entry.clone()
+    }
+}
+
 /// `entry` with the drafter at `path`.
 fn with_drafter(entry: &Entry, path: &Path) -> Entry {
     Entry {
@@ -363,13 +398,9 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         if let Some((offer, Item::Model(model))) = offer.map(|offer| (offer, offer.item)) {
             let tables = offer.family.tables(model).and_then(|its| self.all(its));
             entry.tables = tables.unwrap_or_default();
-            entry.own_drafts = model.own_drafts;
-            let drafter = offer.family.drafter(model).and_then(|its| self.all(its));
-            let drafter = drafter.and_then(|files| files.into_iter().next());
-            let whole = drafter.map(|path| with_drafter(&entry, &path));
-            if let Some(whole) = whole.filter(drafts) {
-                return Ok(whole);
-            }
+        }
+        if let Some(whole) = self.as_offered(&entry, offer) {
+            return Ok(whole);
         }
         match open(&entry)?.into_lack() {
             None => {}
@@ -380,11 +411,35 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
             }
             Some(other) => return Err(Unused::Lack(other.to_string())),
         }
-        Ok(if entry.own_drafts {
-            entry
-        } else {
-            self.drafted(entry)
+        Ok(self.drafted(entry, offer))
+    }
+
+    /// `entry`, installed for the model at `path`, with what drafts for it, if anything does.
+    fn completed(&self, entry: &Entry, path: &Path, offer: Option<&Offer>) -> Option<Entry> {
+        let found = Entry {
+            model: path.to_owned(),
+            ..entry.clone()
+        };
+        let drafted = Some(self.drafted(found, offer)).filter(has_drafts)?;
+        Some(Entry {
+            model: entry.model.clone(),
+            ..drafted
         })
+    }
+
+    /// `entry` with what `offer` has to draft for its model, if that is here.
+    fn as_offered(&self, entry: &Entry, offer: Option<&Offer>) -> Option<Entry> {
+        let offer = offer?;
+        let Item::Model(model) = offer.item else {
+            return None;
+        };
+        let offered = if model.own_drafts {
+            by_itself(entry)
+        } else {
+            let files = self.all(offer.family.drafter(model)?)?;
+            with_drafter(entry, files.first()?)
+        };
+        Some(offered).filter(drafts)
     }
 
     /// Where all `files` of a catalog are, by their names and sizes.
@@ -425,17 +480,17 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         })
     }
 
-    /// `entry` with what drafts best for its model: a drafter around it, its own next-token layer, or a drafter from
-    /// elsewhere. Of several drafters that are as good it gets none.
-    fn drafted(&self, entry: Entry) -> Entry {
+    /// `entry` with what drafts best for its model: what its `offer` has, a drafter around it, its own next-token layer,
+    /// or a drafter from elsewhere. Of several drafters that are as good it gets none.
+    fn drafted(&self, entry: Entry, offer: Option<&Offer>) -> Entry {
+        if let Some(offered) = self.as_offered(&entry, offer) {
+            return offered;
+        }
         let near = self.best(&entry, true);
         if let [path] = near[..] {
             return with_drafter(&entry, path);
         }
-        let itself = Entry {
-            own_drafts: true,
-            ..entry.clone()
-        };
+        let itself = by_itself(&entry);
         if drafts(&itself) {
             return itself;
         }

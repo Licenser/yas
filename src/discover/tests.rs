@@ -1,4 +1,4 @@
-use super::{Discovered, Unused, discover, files, name_of};
+use super::{Discovered, Unused, discover, files, name_of, with_drafter};
 use crate::catalog::Catalogs;
 use crate::catalog::tests::catalogs;
 use crate::installed::{Entry, Installed};
@@ -198,6 +198,37 @@ fn a_model_drafts_by_itself_without_a_drafter_beside_it() {
     assert_eq!(place.found().0, ["q: a/q.gguf + a/d.gguf"]);
     place.write("a/e.gguf", &layer);
     assert_eq!(place.found().0, ["q: a/q.gguf + itself"], "as good");
+}
+
+/// An installed model that nothing drafts for gets what does, by the path it has; one that has a drafter keeps it, and
+/// one that is installed with drafts too is left without.
+#[test]
+fn an_installed_model_gets_a_drafter() {
+    let place = Place::new();
+    let [trunk, layer, _] = qwen4();
+    place.write("a/q.gguf", &trunk);
+    symlink(place.path("a"), place.path("link")).unwrap();
+    let entry = Entry {
+        model: place.path("link/q.gguf"),
+        ..Entry::default()
+    };
+    let install = |name: &str, entry: Entry| {
+        place.installed.add(&name.parse().unwrap(), entry).unwrap();
+    };
+    let none = Catalogs::default();
+    let found = || discover(place.dir.path(), &place.installed, &none).unwrap();
+    install("bare", entry.clone());
+    assert!(found().drafted.is_empty() && found().there.len() == 1);
+
+    place.write("a/d.gguf", &layer);
+    let drafting = with_drafter(&entry, &place.path("a/d.gguf"));
+    let gets = found();
+    assert_eq!(gets.drafted, [("bare".parse().unwrap(), drafting.clone())]);
+    assert!(gets.models.is_empty() && gets.there.is_empty() && gets.unused.is_empty());
+
+    install("drafting", drafting);
+    let keeps = found();
+    assert!(keeps.drafted.is_empty() && keeps.there.len() == 2);
 }
 
 /// A model has the same drafter whether its own folder is looked through or one around it.
