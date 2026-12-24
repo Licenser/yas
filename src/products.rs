@@ -23,9 +23,11 @@ pub(crate) struct WrittenAt {
 // SAFETY: an address and a flag, which the kernel takes by value.
 unsafe impl DeviceRepr for WrittenAt {}
 
-/// Tokens a kernel wrote for a product: in f32, or in f16 for one that reads them so.
+/// Tokens a kernel wrote for a product: in f32, with their plain int8 rows where it wrote those
+/// too, or in f16 for one that reads them so.
 pub enum Written {
     Floats(Buffer<f32>),
+    Rounded(Buffer<f32>, Buffer<u8>),
     Halves(Buffer<f16>),
 }
 
@@ -54,6 +56,7 @@ impl Written {
     pub(crate) fn tokens(&self) -> Tokens<'_> {
         match self {
             Self::Floats(floats) => Tokens::Floats(floats),
+            Self::Rounded(floats, rows) => Tokens::Rounded(floats, rows),
             Self::Halves(halves) => Tokens::Halves(halves),
         }
     }
@@ -65,7 +68,7 @@ impl Written {
     /// When they are in f16.
     pub(crate) fn into_floats(self) -> Buffer<f32> {
         match self {
-            Self::Floats(floats) => floats,
+            Self::Floats(floats) | Self::Rounded(floats, _) => floats,
             Self::Halves(_) => panic!("values in f32"),
         }
     }
@@ -73,7 +76,7 @@ impl Written {
     /// The stream that orders the work on the values.
     pub(crate) fn queue(&self) -> Queue {
         match self {
-            Self::Floats(floats) => floats.queue(),
+            Self::Floats(floats) | Self::Rounded(floats, _) => floats.queue(),
             Self::Halves(halves) => halves.queue(),
         }
     }
@@ -90,7 +93,7 @@ impl Written {
     /// once dropped.
     pub(crate) fn written<'a>(&'a mut self, queue: &'a Queue) -> (u64, Access<'a>) {
         match self {
-            Self::Floats(floats) => floats.device_ptr_mut(queue),
+            Self::Floats(floats) | Self::Rounded(floats, _) => floats.device_ptr_mut(queue),
             Self::Halves(halves) => halves.device_ptr_mut(queue),
         }
     }

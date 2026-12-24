@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "architecture.cuh"
+#include "int8.cuh"
 #include "reduce.cuh"
 
 // The sum of `value` over the lanes whose numbers differ in the bits from `FIRST` down to `LAST`, in each of them.
@@ -68,7 +69,8 @@ struct Channel {
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. Outputs normalize behind the next
 // token's barrier. With `changes`, what each token but the last changes goes there and the state after them to
-// `next_history` and `next_state`, else over the one before.
+// `next_history` and `next_state`, else over the one before. With `rows`, a token's outputs also go there as an int8
+// row, where a head is whole groups of 32.
 template <int D, int V, int U, int K, int GROUPS, Gate GATE>
 __device__ __forceinline__ void delta_scan(
     const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,
@@ -77,7 +79,7 @@ __device__ __forceinline__ void delta_scan(
     float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads, int value_heads,
     int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, float eps,
     float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,
-    float* __restrict__ changes) {
+    float* __restrict__ changes, uint8_t* __restrict__ rows) {
     static_assert(D % 16 == 0 && (D < 32 ? 32 % D == 0 : D % 32 == 0), "whole warps of a head");
     // Lanes COLUMNS apart hold rows of the same column, a warp COLUMNS columns.
     constexpr int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, WARPS = V / COLUMNS, THREADS = GROUPS * V;
@@ -92,6 +94,8 @@ __device__ __forceinline__ void delta_scan(
     __shared__ __align__(16) float squares[2][1 + U][PARTS];
     __shared__ float gated[2][U + 1];
     __shared__ __align__(16) float outputs[2][WARPS];
+    // Two tokens' outputs by parity, for the warps that round them.
+    __shared__ float written[2][V];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
     const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS, group = lane / COLUMNS;
 
@@ -147,8 +151,19 @@ __device__ __forceinline__ void delta_scan(
     const auto write_before = [&](int t) {
         const float by = rsqrtf(sum_of<WARPS>(outputs[(t - 1) & 1]) / V + eps);
         const float normed = o_before * by * scale;
-        out[static_cast<size_t>(t - 1) * value_heads * V] =
-            GATE == Gate::LAST ? normed * sigmoid_of(z_before) : normed;
+        const float value = GATE == Gate::LAST ? normed * sigmoid_of(z_before) : normed;
+        out[static_cast<size_t>(t - 1) * value_heads * V] = value;
+        if (rows != nullptr) {
+            written[(t - 1) & 1][column] = value;
+        }
+    };
+    // Rounds the head's outputs of token `t`, a barrier after they were written.
+    const auto round_outputs = [&](int t) {
+        if (warp < V / 32) {
+            const int cols = value_heads * V;
+            round_group(written[t & 1][warp * 32 + lane], rows + t * int8_row_bytes(cols), cols,
+                        head * (V / 32) + warp, lane);
+        }
     };
     for (int t = 0; t < tokens; ++t) {
         const int p = t & 1;
@@ -213,6 +228,9 @@ __device__ __forceinline__ void delta_scan(
 
         if (writes && t > 0) {
             write_before(t);
+        }
+        if (rows != nullptr && t > 1) {
+            round_outputs(t - 2);
         }
         const float by_q = query_scale * rsqrtf(sum_of<PARTS>(squares[p][0]) + key_eps);
         const float4* const q = reinterpret_cast<const float4*>(&keys[p][0][group * STRIDE]);
@@ -286,6 +304,13 @@ __device__ __forceinline__ void delta_scan(
     if (writes) {
         write_before(tokens);
     }
+    if (rows != nullptr) {
+        if (tokens > 1) {
+            round_outputs(tokens - 2);
+        }
+        __syncthreads();
+        round_outputs(tokens - 1);
+    }
 }
 
 #define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATE)                                                                   \
@@ -296,11 +321,11 @@ __device__ __forceinline__ void delta_scan(
         float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads,                \
         int value_heads, int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, \
         float eps, float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,              \
-        float* __restrict__ changes) {                                                                               \
+        float* __restrict__ changes, uint8_t* __restrict__ rows) {                                                   \
         delta_scan<D, V, U, K, GROUPS, GATE>(queries, keys, values, output_gates, gates, conv, dt, a, norm, history, \
                                              state, y, key_heads, value_heads, tokens, query_width, key_width,       \
                                              value_width, gate_width, key_eps, eps, least_decay, next_history,       \
-                                             next_state, changes);                                                   \
+                                             next_state, changes, rows);                                             \
     }
 
 DELTA_SCAN(16, 16, 16, 1, 4, 4, Gate::LAST)

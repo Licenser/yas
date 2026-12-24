@@ -1,5 +1,6 @@
 use super::{Delta, DeltaRules, DeltaSizes, DeltaState, DeltaWeights, OutputGate, Projected};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of};
+use crate::products::Written;
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{STEP, Sequence};
 use crate::tokens::Position;
@@ -345,11 +346,11 @@ fn forward(
             Projected::Together(&projected),
             &gates,
             tokens.len(),
-            state,
-            None,
+            (state, None),
+            false,
         )
         .unwrap();
-    gpu.download(&y).unwrap()
+    gpu.download(&y.into_floats()).unwrap()
 }
 
 /// Calls of `calls` tokens one after another on each GPU match the reference's outputs and its
@@ -462,10 +463,14 @@ fn projections_apart_give_the_same_bits() {
                 let mut state = state(&delta);
                 let held = &mut state.parts_mut().held;
                 let y = delta
-                    .forward(&on_gpu, projected, &gates, tokens, held, None)
+                    .forward(&on_gpu, projected, &gates, tokens, (held, None), false)
                     .unwrap();
-                [&y, held.history.on_gpu(), held.recurrent.on_gpu()]
-                    .map(|values| bits(&gpu.download(values).unwrap()))
+                [
+                    y.tokens().floats().unwrap(),
+                    held.history.on_gpu(),
+                    held.recurrent.on_gpu(),
+                ]
+                .map(|values| bits(&gpu.download(values).unwrap()))
             };
             let together = ran(Projected::Together(&projected));
             for apart in [
@@ -474,6 +479,47 @@ fn projections_apart_give_the_same_bits() {
             ] {
                 assert!(ran(apart) == together, "{sizes:?}");
             }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// Outputs given in int8 too are those of a rounding of their own, byte for byte, and leave the
+    /// outputs and the state at the same bits; a net whose heads share groups gives none.
+    #[test]
+    fn rows_given_equal_a_rounding_of_their_own(
+        architecture in architecture(),
+        net in prop::sample::select([SMALL, MODEL, THRICE].as_slice()),
+        tokens in 1..=STEP,
+        seed: u64,
+    ) {
+        let (sizes, rules) = net;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let weights = Weights::drawn(net, &mut rng);
+        let (projected, gates) = inputs(sizes, tokens, &mut rng);
+        let gpu = gpu_of(architecture);
+        let delta = Delta::new(gpu, sizes, rules).unwrap();
+        let on_gpu = weights.on(gpu);
+        let (projected, gates) = (gpu.upload(&projected).unwrap(), gpu.upload(&gates).unwrap());
+        let ran = |int8| {
+            let mut state = state(&delta);
+            let held = &mut state.parts_mut().held;
+            let rows = Projected::Together(&projected);
+            let y = delta.forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), int8).unwrap();
+            let kept = [y.tokens().floats().unwrap(), held.history.on_gpu(), held.recurrent.on_gpu()]
+                .map(|values| bits(&gpu.download(values).unwrap()));
+            (y, kept)
+        };
+        let ((_, want), (y, got)) = (ran(false), ran(true));
+        prop_assert!(got == want, "{:?}", sizes);
+        match y {
+            Written::Rounded(floats, rows) => {
+                let own = gpu.rounded_to_int8(&floats, sizes.output()).unwrap();
+                prop_assert!(gpu.download(&rows).unwrap() == gpu.download(&own).unwrap(), "{:?}", sizes);
+            }
+            _ => prop_assert!(sizes.value_dim < 32),
         }
     }
 }
@@ -554,7 +600,7 @@ proptest! {
                 gpu.upload(&values[at * width..(at + tokens) * width]).unwrap()
             };
             let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
-            delta.forward(&on_gpu, Projected::Together(&projected), &gates, tokens, &mut back.parts_mut().held, Some(&mut steps)).unwrap();
+            delta.forward(&on_gpu, Projected::Together(&projected), &gates, tokens, (&mut back.parts_mut().held, Some(&mut steps)), false).unwrap();
             if kept < tokens {
                 delta.take_back(&steps, kept, &mut back.parts_mut().held).unwrap();
             }

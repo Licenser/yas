@@ -6,7 +6,10 @@
 mod tests;
 
 use crate::backend::{DeltaMany, DeltaNet};
-use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice, View};
+use crate::gpu::{
+    Buffer, Bytes, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Slice, View, int8_row_bytes,
+};
+use crate::products::Written;
 use crate::sequence::{Part, Walk};
 use half::f16;
 use std::mem;
@@ -443,7 +446,8 @@ impl<'g> Delta<'g> {
 
     /// The outputs of `tokens` tokens of a sequence in order, a row a token, from their rows of
     /// `projected` and `gates`, carrying `state` from the token before the first to the last; what
-    /// takes it back inside the call goes to `steps` where given.
+    /// takes it back inside the call goes to `steps` where given. Where the outputs are read in
+    /// `int8`, a call whose kernel can round them along gives their int8 rows too.
     ///
     /// # Errors
     ///
@@ -458,9 +462,9 @@ impl<'g> Delta<'g> {
         projected: Projected,
         gates: &Slice<f32>,
         tokens: usize,
-        state: &mut DeltaState,
-        steps: Option<&mut DeltaSteps>,
-    ) -> Result<Buffer<f32>, GpuError> {
+        (state, steps): (&mut DeltaState, Option<&mut DeltaSteps>),
+        int8: bool,
+    ) -> Result<Written, GpuError> {
         let sizes = self.sizes;
         assert!(tokens > 0, "a token");
         let inputs = &Inputs::new(sizes, projected, gates, tokens);
@@ -477,16 +481,27 @@ impl<'g> Delta<'g> {
                 None,
             ) if tokens >= *from => {
                 self.walk((prep, walk, *shared), weights, inputs, state, &mut y)?;
+                Ok(Written::Floats(y))
             }
             (_, steps) => {
                 assert!(
                     steps.as_ref().is_none_or(|s| tokens <= s.tokens),
                     "room for the steps"
                 );
-                self.scan(weights, inputs, state, steps, &mut y)?;
+                // A block rounds the groups of its head alone.
+                let rounds = int8 && sizes.value_dim.is_multiple_of(INT8_GROUP);
+                // SAFETY: the scan writes every byte of every token's row.
+                let rows = rounds.then(|| unsafe {
+                    (self.gpu).unwritten::<u8>(tokens * int8_row_bytes(sizes.output()))
+                });
+                let mut rows = rows.transpose()?;
+                self.scan(weights, inputs, state, steps, &mut y, rows.as_mut())?;
+                Ok(match rows {
+                    Some(rows) => Written::Rounded(y, rows),
+                    None => Written::Floats(y),
+                })
             }
         }
-        Ok(y)
     }
 
     /// A launch of a block for each value head's matrix, a thread for a row group of a column.
@@ -500,7 +515,7 @@ impl<'g> Delta<'g> {
 
     /// The tokens of `inputs` a token at a time, what takes the state back inside them to `steps`
     /// where given: the new state goes to the buffers of the one before the last call, and the
-    /// two trade places.
+    /// two trade places. The outputs go to `y`, and to `rows` in int8 where given.
     fn scan(
         &self,
         weights: &DeltaWeights,
@@ -508,6 +523,7 @@ impl<'g> Delta<'g> {
         state: &mut DeltaState,
         mut steps: Option<&mut DeltaSteps>,
         y: &mut Buffer<f32>,
+        rows: Option<&mut Buffer<u8>>,
     ) -> Result<(), GpuError> {
         let (sizes, tokens) = (self.sizes, inputs.tokens);
         let [key_heads, value_heads, tokens_in] =
@@ -546,12 +562,16 @@ impl<'g> Delta<'g> {
                 .arg(&mut steps.changes),
             None => launch.arg(&null).arg(&null).arg(&null),
         };
+        match rows {
+            Some(rows) => launch.arg(rows),
+            None => launch.arg(&null),
+        };
         let floats =
             2 * sizes.recurrent() + changed + tokens * (sizes.projected() + sizes.output());
         self.gpu
             .timed(c"delta_scan", floats * size_of::<f32>(), || {
                 // SAFETY: a block reads its head's part of each row of `inputs` and the weights,
-                // and writes its own history, matrix, changes and outputs.
+                // and writes its own history, matrix, changes, outputs and their int8 groups.
                 unsafe { launch.launch(self.heads()) }?;
                 Ok(())
             })?;

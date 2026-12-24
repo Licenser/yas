@@ -1615,21 +1615,22 @@ impl<'a> Model<'a> {
                 },
                 LayerState::Delta(state),
             ) => {
-                let (gpu, delta) = (self.gpu, &self.delta);
+                let (gpu, delta, held) = (self.gpu, &self.delta, (state, steps));
+                let int8 = products::read_int8(gpu, &[out], tokens);
                 let y = match projection {
                     Projection::Together(both) => {
                         let [rows, gated] = products::of_each(gpu, [both, gates], x)?;
                         let rows = Projected::Together(&rows);
-                        delta.forward(weights, rows, &gated, tokens, state, steps)
+                        delta.forward(weights, rows, &gated, tokens, held, int8)
                     }
                     Projection::Apart([channels, gate]) => {
                         let matrices = [channels, gate, gates];
                         let [channels, gate, gated] = products::of_each(gpu, matrices, x)?;
                         let rows = Projected::Apart([&channels, &gate]);
-                        delta.forward(weights, rows, &gated, tokens, state, steps)
+                        delta.forward(weights, rows, &gated, tokens, held, int8)
                     }
                 }?;
-                Ok((Written::Floats(y), out))
+                Ok((y, out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {
                 Ok((self.attention(weights, rows, x, start)?, &weights.out))

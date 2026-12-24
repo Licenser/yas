@@ -28,11 +28,23 @@ inline float sum_of(__local const float* at, int n) {
 
 inline float sigmoid_of(float x) { return native_divide(1.0f, 1.0f + native_exp(-x)); }
 
-// Writes the output of the token before `t`, normed by its squares over the head's warps, times `gate`.
-inline void delta_write(__global float* out, int t, int value_heads, int width, __local const float* squares, int warps,
-                        float eps, float o, float scale, float gate) {
+// Writes the output of the token before `t`, normed by its squares over the head's warps, times `gate`, and gives it.
+inline float delta_write(__global float* out, int t, int value_heads, int width, __local const float* squares,
+                         int warps, float eps, float o, float scale, float gate) {
     const float by = rsqrt(sum_of(squares, warps) / width + eps);
-    out[(size_t)(t - 1) * value_heads * width] = o * by * scale * gate;
+    const float value = o * by * scale * gate;
+    out[(size_t)(t - 1) * value_heads * width] = value;
+    return value;
+}
+
+// Rounds the `width` outputs of `head` for token `t`, `written` a barrier before, to their groups of its int8 row.
+inline void delta_round(__local const float* written, __global uchar* rows, int t, int head, int value_heads,
+                        int width) {
+    const int warp = threadIdx_x / 32, lane = threadIdx_x % 32, cols = value_heads * width;
+    if (warp < width / 32) {
+        round_group(written[warp * 32 + lane], rows + t * int8_row_bytes(cols), cols, head * (width / 32) + warp,
+                    lane);
+    }
 }
 
 // The channels a head convolves for a token, a query D wide and U keys and values, D and V wide. Floats of what the
@@ -49,7 +61,8 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
 // of its U keys in turn, decays it before the first and reads it after the last. An output is gated by a sigmoid once
 // it is normed or, with GATES_FIRST, by a SiLU before; a net that gates first norms each head by weights of its own.
 // Outputs normalize behind the next token's barrier. With `changes`, what each token but the last changes goes there
-// and the state after them to `next_history` and `next_state`, else over the one before.
+// and the state after them to `next_history` and `next_state`, else over the one before. With `rows`, a token's outputs
+// also go there as an int8 row, where a head is whole groups of 32.
 #define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATES_FIRST)                                                          \
     KERNEL_OF(GROUPS * V)                                                                                          \
     void delta_scan_##NAME(__global const float* restrict queries, __global const float* restrict keys_in,         \
@@ -61,7 +74,7 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
                            int value_heads, int tokens, int query_width, int key_width, int value_width,           \
                            int gate_width, float key_eps, float eps, float least_decay,                            \
                            __global float* restrict next_history, __global float* restrict next_state,             \
-                           __global float* restrict changes) {                                                     \
+                           __global float* restrict changes, __global uchar* restrict rows) {                      \
         /* Lanes COLUMNS apart hold rows of the same column, a warp COLUMNS columns. */                            \
         const int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, WARPS = V * GROUPS / 32, THREADS = GROUPS * V;         \
         const int LANES = LANES_OF(D), PARTS = D / LANES_OF(D);                                                    \
@@ -74,6 +87,8 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
         __local float squares[2][1 + U][D / LANES_OF(D)];                                                          \
         __local float gated[2][U + 1];                                                                             \
         __local float outputs[2][V * GROUPS / 32];                                                                 \
+        /* Two tokens' outputs by parity, for the warps that round them. */                                        \
+        __local float written[2][V];                                                                               \
         const int head = blockIdx_x, key = head % key_heads, tid = threadIdx_x;                                    \
         const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS;                      \
         const int group = lane / COLUMNS;                                                                          \
@@ -180,8 +195,14 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
             if (writes && t > 0) {                                                                                 \
-                delta_write(out, t, value_heads, V, outputs[(t - 1) & 1], WARPS, eps, o_before, scale,             \
-                            GATES_FIRST ? 1.0f : sigmoid_of(z_before));                                            \
+                const float value = delta_write(out, t, value_heads, V, outputs[(t - 1) & 1], WARPS, eps, o_before,\
+                                                scale, GATES_FIRST ? 1.0f : sigmoid_of(z_before));                 \
+                if (rows != 0) {                                                                                   \
+                    written[(t - 1) & 1][column] = value;                                                          \
+                }                                                                                                  \
+            }                                                                                                      \
+            if (rows != 0 && t > 1) {                                                                              \
+                delta_round(written[t & 1], rows, t - 2, head, value_heads, V);                                    \
             }                                                                                                      \
             const float by_q = query_scale * rsqrt(sum_of(squares[p][0], PARTS) + key_eps);                        \
             __local const float* const q = &keys[p][0][group * STRIDE];                                            \
@@ -246,8 +267,18 @@ inline void delta_write(__global float* out, int t, int value_heads, int width, 
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         if (writes) {                                                                                              \
-            delta_write(out, tokens, value_heads, V, outputs[(tokens - 1) & 1], WARPS, eps, o_before, scale,       \
-                        GATES_FIRST ? 1.0f : sigmoid_of(z_before));                                                \
+            const float value = delta_write(out, tokens, value_heads, V, outputs[(tokens - 1) & 1], WARPS, eps,    \
+                                            o_before, scale, GATES_FIRST ? 1.0f : sigmoid_of(z_before));           \
+            if (rows != 0) {                                                                                       \
+                written[(tokens - 1) & 1][column] = value;                                                         \
+            }                                                                                                      \
+        }                                                                                                          \
+        if (rows != 0) {                                                                                           \
+            if (tokens > 1) {                                                                                      \
+                delta_round(written[tokens & 1], rows, tokens - 2, head, value_heads, V);                          \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            delta_round(written[(tokens - 1) & 1], rows, tokens - 1, head, value_heads, V);                        \
         }                                                                                                          \
     }
 

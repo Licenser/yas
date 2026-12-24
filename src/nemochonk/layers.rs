@@ -154,10 +154,7 @@ impl<'a> Mixed<'a> {
                 probes::mixer_start(c"delta net", self.number, tokens);
                 let int8 = reads(&net.projections.each_ref());
                 let x = self.read.of(rows, streams, int8)?;
-                (
-                    Written::Floats(net.forward(gpu, delta, &x, state, steps)?),
-                    &net.out,
-                )
+                (net.forward(gpu, delta, &x, (state, steps))?, &net.out)
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
@@ -181,15 +178,15 @@ impl Net<'_> {
         gpu: &Gpu,
         delta: &Delta,
         x: &TokenFloats,
-        state: &mut DeltaState,
-        steps: Option<&mut DeltaSteps>,
-    ) -> Result<Buffer<f32>, GpuError> {
+        held: (&mut DeltaState, Option<&mut DeltaSteps>),
+    ) -> Result<Written, GpuError> {
         let tokens = x.floats().len() / self.gates.cols();
         let [q, k, v, gate] = &self.projections;
         let matrices = [q, k, v, gate, &self.gates];
         let [q, k, v, gate, gates] = products::of_each(gpu, matrices, x.tokens())?;
         let each = Projected::Each([&q, &k, &v, &gate]);
-        delta.forward(&self.weights, each, &gates, tokens, state, steps)
+        let int8 = products::read_int8(gpu, &[&self.out], tokens);
+        delta.forward(&self.weights, each, &gates, tokens, held, int8)
     }
 }
 

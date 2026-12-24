@@ -290,7 +290,7 @@ impl Case {
     /// The heads of `groups`, a buffer each on `gpu`, put back by token, those in f16 widened.
     fn by_token(&self, gpu: &Gpu, groups: &[Written], count: usize) -> Vec<f32> {
         let download = |group: &Written| match group {
-            Written::Floats(floats) => gpu.download(floats).unwrap(),
+            Written::Floats(floats) | Written::Rounded(floats, _) => gpu.download(floats).unwrap(),
             Written::Halves(halves) => {
                 let halves = gpu.download(halves).unwrap();
                 halves.into_iter().map(f16::to_f32).collect()
