@@ -66,9 +66,9 @@ impl Before {
 }
 
 /// GGUF's `tokenizer.ggml.token_type` for tokens that steer the model and are never text.
-const CONTROL: i32 = 3;
+const CONTROL: u64 = 3;
 /// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
-const USER_DEFINED: i32 = 4;
+const USER_DEFINED: u64 = 4;
 /// The tokens that mark an answer's reasoning, which its text shows as it does those of its tool
 /// calls, whatever their type.
 pub(crate) const REASONING: [[&str; 2]; 2] = [["<think>", "</think>"], ["[THINK]", "[/THINK]"]];
@@ -295,8 +295,8 @@ impl Tokenizer {
 }
 
 /// The type of each of `tokens`, those that mark parts of an answer's text as text of their own.
-fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<i32>, TokenizerError> {
-    let mut types = ints(metadata, "tokenizer.ggml.token_type")?;
+fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<u64>, TokenizerError> {
+    let mut types = metadata.u64s("tokenizer.ggml.token_type")?;
     if types.len() != tokens.len() {
         return Err(TokenizerError::Types {
             tokens: tokens.len(),
@@ -407,20 +407,6 @@ fn strings<'a>(metadata: &'a Metadata, key: &str) -> Result<Vec<&'a str>, Metada
             _ => Err(MetadataError::Type {
                 key: key.to_owned(),
                 expected: "an array of strings",
-            }),
-        })
-        .collect()
-}
-
-fn ints(metadata: &Metadata, key: &str) -> Result<Vec<i32>, MetadataError> {
-    metadata
-        .array(key)?
-        .iter()
-        .map(|value| match value {
-            Value::I32(n) => Ok(*n),
-            _ => Err(MetadataError::Type {
-                key: key.to_owned(),
-                expected: "an array of i32",
             }),
         })
         .collect()

@@ -186,6 +186,27 @@ fn mistral_takes_a_piece_that_is_a_token_whole() {
     assert!(merged.encode("qzxj").unwrap().len() > 1);
 }
 
+/// Token types mean the same whatever width of integers a file states them in.
+#[test]
+fn token_types_are_read_at_any_width() {
+    let wide = Tokenizer::from_metadata(&metadata(|m| {
+        let types = VOCABULARY
+            .types
+            .iter()
+            .map(|&kind| Value::U64(u64::try_from(kind).unwrap()));
+        set(
+            m,
+            "tokenizer.ggml.token_type",
+            Value::Array(types.collect()),
+        );
+    }))
+    .unwrap();
+    let mut ids = (0..vocabulary_size()).map(TokenId);
+    assert!(ids.all(|id| wide.is_control(id) == TOKENIZER.is_control(id)));
+    let text = "a<think>b</think><|im_end|>c";
+    assert_eq!(wide.encode(text).unwrap(), TOKENIZER.encode(text).unwrap());
+}
+
 /// `<think>` and `</think>` mark an answer's reasoning in its text: a vocabulary that types them
 /// as control tokens shows and matches them whole as one that types them as its own does.
 #[test]
