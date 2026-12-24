@@ -14,7 +14,9 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, _apart)
 
-// Reads of a few tokens of both models' streams through bf16 matrices.
+// Reads of both models' streams through bf16 matrices, of a single token and of a few.
+HYPER_READ_FLOATS(Ampere, 4, 2048, 256)
+HYPER_READ_FLOATS(Ampere, 4, 2560, 320)
 HYPER_READ_FLOATS_FEW(Ampere, 4, 2048, 256)
 HYPER_READ_FLOATS_FEW(Ampere, 4, 2560, 320)
 

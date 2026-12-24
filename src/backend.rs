@@ -271,12 +271,16 @@ pub(crate) struct Reads<K = Entry> {
 }
 
 impl Reads {
-    /// The kernels with what `load` makes of each.
-    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Reads<L>, E> {
+    /// The kernels with what `one` makes of those for a single token, and `few` of that for up to 8.
+    pub(crate) fn load<L, E>(
+        self,
+        one: impl Fn(Entry) -> Result<L, E>,
+        few: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<Reads<L>, E> {
         Ok(Reads {
-            one: self.one.map(&load).transpose()?,
-            few: load(self.few)?,
-            routed: self.routed.map(|routed| routed.load(&load)).transpose()?,
+            one: self.one.map(&one).transpose()?,
+            few: few(self.few)?,
+            routed: self.routed.map(|routed| routed.load(&one)).transpose()?,
             shared: self.shared,
         })
     }
@@ -395,11 +399,14 @@ macro_rules! reads {
 }
 use reads;
 
-/// The shared memory of CUDA's reads of a few `tokens` through `BF16` matrices: the kernels'
-/// `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each.
+/// The shared memory of CUDA's reads of `tokens` tokens through `BF16` matrices: the kernels'
+/// `FLOAT_SHARED`, or `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each of a few.
 #[cfg(feature = "cuda")]
 fn float_reads_shared(tokens: usize) -> u32 {
-    16_512 + 4096 * u32::try_from(tokens).expect("tokens fit in u32")
+    match u32::try_from(tokens).expect("tokens fit in u32") {
+        1 => 73_856,
+        tokens => 16_512 + 4096 * tokens,
+    }
 }
 
 /// The delta nets that have kernels.

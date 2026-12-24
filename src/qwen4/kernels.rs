@@ -240,11 +240,13 @@ impl<'g> Kernels<'g> {
         let functions = (gpu.backend().qwen4()).load(|entry| gpu.function(entry))?;
         let reads = (gpu.backend().reads().iter())
             .map(|(shape, up, reads)| {
-                let load = |entry| match reads.shared {
-                    Some(shared) => gpu.function_sharing(entry, shared(PERSIST_TOKENS)),
-                    None => gpu.function(entry),
+                let load = |tokens| {
+                    move |entry| match reads.shared {
+                        Some(shared) => gpu.function_sharing(entry, shared(tokens)),
+                        None => gpu.function(entry),
+                    }
                 };
-                Ok((*shape, *up, reads.load(load)?))
+                Ok((*shape, *up, reads.load(load(1), load(PERSIST_TOKENS))?))
             })
             .collect::<Result<_, GpuError>>()?;
         let many = (gpu.backend().many_reads().iter()).map(|many| {

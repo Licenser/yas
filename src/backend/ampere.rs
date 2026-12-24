@@ -231,8 +231,8 @@ impl Backend for Ampere {
                 reads!(qwen4, Q8_0, 4 2048 256, one few routed),
                 reads!(qwen4, Q8_0, 4 2560 320, one few),
                 reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
-                reads!(qwen4, BF16, 4 2048 256, few, Some(float_reads_shared)),
-                reads!(qwen4, BF16, 4 2560 320, few, Some(float_reads_shared)),
+                reads!(qwen4, BF16, 4 2048 256, one few, Some(float_reads_shared)),
+                reads!(qwen4, BF16, 4 2560 320, one few, Some(float_reads_shared)),
             ]
         }
     }
