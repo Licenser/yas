@@ -1,8 +1,8 @@
 """Writes chat template test vectors: conversations, and the prompts Hugging Face's transformers
-renders from them with each template in this directory.
+renders from them with each template in this directory and the one above.
 
 deepseek-v4.1.jinja is DeepSeek-V4.1's chat_template.jinja, under DeepSeek's MIT licence in
-third_party/deepseek/LICENSE.
+third_party/deepseek/LICENSE. qwen4.jinja above is the one yas ships.
 
 Run with transformers installed: python generate.py <this directory>
 """
@@ -102,7 +102,7 @@ def as_templates_read(messages):
 
 here = Path(sys.argv[1])
 cases = []
-for template in sorted(here.glob("*.jinja")):
+for template in sorted(here.glob("*.jinja")) + sorted(here.resolve().parent.glob("*.jinja")):
     source = template.read_text()
     conversations = [(messages, None) for messages in CONVERSATIONS]
     conversations += [(messages, TOOLS) for messages in CONVERSATIONS_WITH_TOOLS]

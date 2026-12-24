@@ -1,5 +1,6 @@
 use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
+use crate::chat::QWEN4;
 use crate::model_files::fixture::{Spec, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
@@ -154,6 +155,33 @@ fn a_file_gives_its_settings_and_tensors() {
         settings.str("tokenizer.chat_template").unwrap(),
         "{{ messages }}"
     );
+}
+
+/// A file that names Qwen4's chat format is given that format's template, unless it holds one of its own.
+#[test]
+fn a_file_that_names_its_chat_format_is_given_the_template() {
+    let (sections, _) = model();
+    let from = "\"general.architecture\"";
+    let named = |format: &str| {
+        let to = format!("\"tokenizer.chat_protocol\":\"{format}\",{from}");
+        edited(&sections, "meta", from, &to)
+    };
+    let template = |sections: &[(String, Vec<u8>)]| {
+        let settings = parse(&file(sections)).ok().unwrap().metadata;
+        settings
+            .str("tokenizer.chat_template")
+            .ok()
+            .map(str::to_owned)
+    };
+    let own = template(&named("qwen4"));
+    assert_eq!(own.as_deref(), Some("{{ messages }}"));
+    let bare = |format| {
+        let mut sections = named(format);
+        sections.retain(|(name, _)| !name.starts_with("tokenizer/"));
+        template(&sections)
+    };
+    assert_eq!(bare("qwen4").as_deref(), Some(QWEN4));
+    assert_eq!(bare("other"), None);
 }
 
 /// A file whose head is rows of 8-bit `levels` and, from `apart` bytes on, the `scales` of its rows, as `head`

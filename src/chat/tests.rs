@@ -1,4 +1,4 @@
-use super::{ChatTemplate, tojson};
+use super::{ChatTemplate, QWEN4, tojson};
 use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
@@ -30,6 +30,7 @@ fn source(name: &str) -> &'static str {
     match name {
         "deepseek-v4.1.jinja" => DEEPSEEK,
         "features.jinja" => include_str!("testdata/features.jinja"),
+        "qwen4.jinja" => QWEN4,
         other => panic!("no template {other}"),
     }
 }

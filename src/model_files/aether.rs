@@ -3,6 +3,7 @@
 
 use super::gguf::IDS;
 use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
+use crate::chat::QWEN4;
 use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
@@ -32,6 +33,9 @@ const UNKNOWN: [(usize, &str); 2] = [(40, "NVFP4"), (46, "MXFP8")];
 
 /// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
 const HEAD: &str = "output.weight";
+
+/// The setting that holds the chat template.
+const TEMPLATE: &str = "tokenizer.chat_template";
 
 /// The sections read under their own names, besides those that the list of tensors names.
 const READ: [&str; 5] = ["meta", "dense", "dense.index", "experts", "experts.layout"];
@@ -129,22 +133,38 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if sections.find("experts.layout").is_some() {
         experts(&sections, &meta.gguf_kv, &mut tensors)?;
     }
+    let template = template(&sections, &meta.gguf_kv)?;
     let mut settings = Vec::with_capacity(meta.gguf_kv.len() + 1);
     for (key, json) in meta.gguf_kv {
         let value = value(json).ok_or_else(|| AetherProblem::Setting(key.clone()))?;
         settings.push((key, value));
     }
-    let (template, lies) = ("tokenizer.chat_template", "tokenizer/chat_template.jinja");
-    if sections.find(lies).is_some() && !settings.iter().any(|(key, _)| key == template) {
-        let text = sections.text(lies)?.to_owned();
-        settings.push((template.to_owned(), Value::String(text)));
-    }
+    settings.extend(template.map(|text| (TEMPLATE.to_owned(), Value::String(text.to_owned()))));
     tell_unread(&sections, &read);
     Ok(Header {
         metadata: settings.into_iter().collect(),
         tensors,
         part: None,
     })
+}
+
+/// The chat template of a file whose `settings` hold none: the one in its section, or else the one of the
+/// chat format that it names.
+fn template<'a>(
+    sections: &Sections<'a>,
+    settings: &Map<String, Json>,
+) -> Result<Option<&'a str>, AetherProblem> {
+    let lies = "tokenizer/chat_template.jinja";
+    if settings.contains_key(TEMPLATE) {
+        return Ok(None);
+    }
+    if sections.find(lies).is_some() {
+        return sections.text(lies).map(Some);
+    }
+    let format = settings
+        .get("tokenizer.chat_protocol")
+        .and_then(Json::as_str);
+    Ok((format == Some("qwen4")).then_some(QWEN4))
 }
 
 /// Says in the log which sections besides those in `read` the file has.

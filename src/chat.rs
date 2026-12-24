@@ -11,6 +11,10 @@ use std::io;
 
 const NAME: &str = "chat";
 
+/// Qwen's chat template for Qwen4 with `\n` for its line ends, under Qwen's Apache-2.0 licence in
+/// `third_party/qwen/LICENSE`.
+pub(crate) const QWEN4: &str = include_str!("chat/qwen4.jinja");
+
 /// Why a chat template could not be read or rendered.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
