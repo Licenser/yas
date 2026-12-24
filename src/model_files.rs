@@ -112,7 +112,8 @@ impl ModelFiles {
             model.place(first, header.tensors)?;
             return Ok(model);
         };
-        let paths = shard_paths(path, count).ok_or_else(|| first.invalid(Problem::SplitName))?;
+        let paths = shard_paths(path).filter(|paths| paths.len() as u64 == count);
+        let paths = paths.ok_or_else(|| first.invalid(Problem::SplitName))?;
         let (head, header) = if paths[0] == first.path {
             (first, header)
         } else {
@@ -450,21 +451,22 @@ impl Mapped {
     }
 }
 
-/// The paths of all `count` shards of the split `path` belongs to, named
-/// `<stem>-NNNNN-of-MMMMM` before their extension.
-fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
-    let stem = path.file_stem()?.to_str()?;
+/// The paths of all shards of the split that the one at `path` is of by its name.
+#[must_use]
+pub fn shard_paths(path: &Path) -> Option<Vec<PathBuf>> {
     let extension = path.extension()?.to_str()?;
-    let (rest, of) = stem.rsplit_once("-of-")?;
+    let (prefix, [_, count]) = shard_name(path)?;
+    let shard = |no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.{extension}"));
+    Some((1..=count).map(shard).collect())
+}
+
+/// What the name of a shard at `path` tells: the name of its split, its number from 1 on, and how many there are.
+#[must_use]
+pub fn shard_name(path: &Path) -> Option<(&str, [u64; 2])> {
+    let (rest, of) = path.file_stem()?.to_str()?.rsplit_once("-of-")?;
     let (prefix, no) = rest.rsplit_once('-')?;
-    if of.parse::<u64>().ok()? != count || no.parse::<u64>().ok()? == 0 {
-        return None;
-    }
-    Some(
-        (1..=count)
-            .map(|no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.{extension}")))
-            .collect(),
-    )
+    let number = |text: &str| text.parse().ok().filter(|no| text.len() == 5 && *no > 0);
+    Some((prefix, [number(no)?, number(of)?]))
 }
 
 /// The shards of a split that are not on disk, and how many tensors they hold.
