@@ -2278,12 +2278,17 @@ fn products((group, Matrices { down, .. }): &(&[Pick], Matrices<Matrix>)) -> [us
     [down.cols(), down.rows()].map(|rows| rows * group.len())
 }
 
+/// How many products the experts `held` have in all.
+fn products_of(held: &[(&[Pick], Matrices<Matrix>)]) -> usize {
+    held.iter().flat_map(products).sum()
+}
+
 /// Places in `kept`, which grows to hold them, for the [`products`] of each of the experts `held`.
 fn products_in<'k>(
     kept: &'k mut Vec<AtomicU32>,
     held: &[(&[Pick], Matrices<Matrix>)],
 ) -> Vec<[Floats<'k>; 2]> {
-    let len = held.iter().flat_map(products).sum();
+    let len = products_of(held);
     if kept.len() < len {
         kept.resize_with(len, AtomicU32::default);
     }

@@ -71,7 +71,7 @@ impl Split {
 
     /// The split of `total` work, as [`row_work`] counts it.
     fn of(total: usize) -> Self {
-        let per_task = total.div_ceil(crew().threads() * TASKS_PER_THREAD);
+        let per_task = total.div_ceil(tasks().0);
         Split {
             per_task: per_task.max(TASK_WORK),
         }
@@ -82,6 +82,15 @@ impl Split {
     pub fn rows(self, matrix: &Matrix, tokens: usize) -> usize {
         (self.per_task / row_work(matrix, tokens)).max(1)
     }
+}
+
+/// How many tasks a piece of work is shared in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tasks(pub(crate) usize);
+
+/// The tasks that the crew's threads share a piece of work in.
+pub(crate) fn tasks() -> Tasks {
+    Tasks(crew().threads() * TASKS_PER_THREAD)
 }
 
 /// The work of a row of `matrix`: its bytes for each of `tokens` tokens, and once more to decode it.

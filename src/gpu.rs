@@ -843,19 +843,23 @@ struct Filled {
 }
 
 impl Filled {
-    /// The first `len` values of the memory, which `queue`'s GPU no longer copies from: that kept,
-    /// or where it holds fewer, locked anew.
+    /// The first `len` values of the memory, which `queue`'s GPU no longer copies from.
     fn values(&mut self, queue: &Queue, len: usize) -> Result<&mut [f32], GpuError> {
+        let memory = self.taken(queue, len)?;
+        Ok(&mut self.memory.insert(memory).as_mut_slice()?[..len])
+    }
+
+    /// Memory for `len` values that `queue`'s GPU is done copying from: that kept, or if smaller, new.
+    fn taken(&mut self, queue: &Queue, len: usize) -> Result<Host<f32>, GpuError> {
         if let Some(copied) = self.copied.take() {
             copied.synchronize()?;
         }
-        let memory = match self.memory.take().filter(|memory| memory.len() >= len) {
-            Some(memory) => memory,
+        match self.memory.take().filter(|memory| memory.len() >= len) {
+            Some(memory) => Ok(memory),
             // Cached, as what fills them may read what it writes.
             // SAFETY: the values are written before the GPU copies them.
-            None => unsafe { queue.pinned(len.max(1)) }?,
-        };
-        Ok(&mut self.memory.insert(memory).as_mut_slice()?[..len])
+            None => unsafe { queue.pinned(len.max(1)) },
+        }
     }
 }
 
@@ -2918,14 +2922,19 @@ impl Gpu {
         if size_of_val(values) <= INLINE_FILLED {
             return self.upload_filled(values.len(), |to| to.copy_from_slice(values));
         }
+        let (copy, taken) = self.copied_ahead(values)?;
+        download.landing.taken = Some(taken);
+        self.for_work(copy)
+    }
+
+    /// Copies `values`, unchanged until the event, beside the work where it waits for copies, else in turn.
+    fn copied_ahead(&self, values: &[f32]) -> Result<(Buffer<f32>, Event), GpuError> {
         let (stream, timing) = if self.synced() {
             (&self.copies, &self.copy_timing)
         } else {
             (&self.stream, &self.timing)
         };
-        let (copy, taken) = self.copied_on(stream, timing, values)?;
-        download.landing.taken = Some(taken);
-        self.for_work(copy)
+        self.copied_on(stream, timing, values)
     }
 
     /// Whether work waits for the copies it reads by itself, which it would otherwise outrun.
