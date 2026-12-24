@@ -398,6 +398,7 @@ const UPS: [NumberFormat; 3] = [NumberFormat::Q4_K, NumberFormat::Q6_K, NumberFo
 
 /// Qwen3.8-Flash-Next's streams, their injections among the rows of the down projection.
 const FLASH_NEXT: ReadShape = ReadShape {
+    down: WeightType::Q8_0,
     copies: 4,
     dim: 2560,
     rank: 320,
@@ -463,7 +464,7 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let ReadShape { copies, dim, rank, apart } = shape;
+        let ReadShape { copies, dim, rank, apart, .. } = shape;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let rows = if injects && !apart { rank + copies } else { rank };

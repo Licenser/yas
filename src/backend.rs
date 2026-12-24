@@ -256,7 +256,7 @@ group! {
 }
 
 /// The kernels that read `Qwen4`'s streams in one launch whose blocks wait for each other, through
-/// a down projection of `Q8_0` and an up projection of one type.
+/// projections of one shape and pair of types.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reads<K = Entry> {
     /// A single token, where that outruns separate launches.
@@ -307,10 +307,11 @@ impl<K> RoutedReads<K> {
 }
 
 /// A shape of streams that `Qwen4`'s reads in one launch have kernels for: `copies` streams of `dim`
-/// values, projected through a bottleneck of `rank`, the injections by a matrix of their own where
-/// `apart`.
+/// values, projected through a bottleneck of `rank` by a matrix of the type `down`, the injections by a
+/// matrix of their own where `apart`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadShape {
+    pub(crate) down: WeightType,
     pub(crate) copies: usize,
     pub(crate) dim: usize,
     pub(crate) rank: usize,
@@ -318,12 +319,13 @@ pub(crate) struct ReadShape {
 }
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
-/// and an up projection of `$up` in the module `$qwen4`, with the forms named, beside that shape
-/// and type.
+/// by a down projection of `Q8_0` and an up projection of `$up` in the module `$qwen4`, with the
+/// forms named, beside that shape and the type of up.
 macro_rules! reads {
     ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+) => {
         (
             crate::backend::ReadShape {
+                down: crate::quant::WeightType::Q8_0,
                 copies: $copies,
                 dim: $dim,
                 rank: $rank,

@@ -68,6 +68,7 @@ impl ReadShape {
     /// The shape of reads through `by` of `copies` streams of `dim` values.
     fn through(by: Projections, dim: usize, copies: usize) -> Self {
         Self {
+            down: by.down.kind(),
             copies,
             dim,
             rank: by.up.cols(),
@@ -142,6 +143,7 @@ struct RouteShape {
 /// The shape the routed read has a kernel for.
 const ROUTE_SHAPE: RouteShape = RouteShape {
     read: ReadShape {
+        down: WeightType::Q8_0,
         copies: 4,
         dim: 2048,
         rank: 256,
@@ -494,7 +496,6 @@ impl<'g> Kernels<'g> {
         let injects =
             |m: &GpuMatrix| m.kind() == WeightType::BF16 && (m.cols(), m.rows()) == (width, copies);
         !self.gave_up.load(Ordering::Relaxed)
-            && down.kind() == WeightType::Q8_0
             && self.gpu.takes_int8(down, 1)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= shape.rank
