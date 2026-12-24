@@ -23,6 +23,13 @@ __device__ __forceinline__ float warp_max(float value) {
     return value;
 }
 
+__device__ __forceinline__ unsigned long long warp_max(unsigned long long value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = max(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
 // The sum of `value` over a block of whole warps, in every thread.
 template <typename T>
 __device__ T block_sum(T value) {

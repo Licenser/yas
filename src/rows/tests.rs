@@ -2,10 +2,11 @@ use super::{
     Activated, Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares, StreamRead,
 };
 use crate::experts::activation::Activation;
-use crate::fixture::{assert_close, layer_norm, norm, values};
+use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
     Architecture, Roundings, architecture, each_architecture, in_turn, int8_row_bytes,
 };
+use crate::logits::{Logits, Needs};
 use crate::ops::{rms_norm, sigmoid};
 use crate::quant::Rounding;
 use crate::sampler::greedy;
@@ -14,7 +15,7 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
-use proptest::sample::{select, subsequence};
+use proptest::sample::{Index, select, subsequence};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
@@ -571,6 +572,57 @@ proptest! {
             let chance = if total > 0.0 { (1.0 / total) as f32 } else { 0.0 };
             let off = (got.chance - chance).abs();
             prop_assert!(off <= 1e-4 * chance.max(1e-3), "{} against {chance}", got.chance);
+        }
+    }
+
+    /// Each row comes to the host as far as it is needed: the logits that the host's scans find, however
+    /// many are equal. Few values make ties, peaks put the largest anywhere. Only a greedy pick meets
+    /// both zeros in a row, which are alike to it.
+    #[test]
+    fn rows_come_to_the_host_as_far_as_they_are_needed(
+        architecture in architecture(),
+        rows in select(vec![1_usize, 2, 4]),
+        n in select(vec![1_usize, 200, 4096, 4099, 20_000]),
+        zero in select(vec![-0.0_f32, 0.0]),
+        values in select(vec![
+            vec![f32::NEG_INFINITY, f32::NAN],
+            vec![0.0, f32::NEG_INFINITY],
+            vec![-1e-42, 0.0, 1e-42],
+            vec![-30.0, -1.5, 0.25, f32::NAN],
+            (0..2000_u16).map(|v| f32::from(v) / 100.0 - 25.0).collect(),
+        ]),
+        peaks in vec((any::<Index>(), prop_oneof![9 => 0.5_f32..50.0, 1 => Just(f32::INFINITY)]), 0..40),
+        needs in prop_oneof![
+            1 => Just(Needs::All),
+            2 => Just(Needs::Greedy),
+            4 => (1..=130_usize).prop_map(Needs::Likeliest),
+            1 => Just(Needs::Likeliest(300_000)),
+        ],
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let mut random = StdRng::seed_from_u64(seed);
+        let mut all: Vec<f32> = (0..rows * n)
+            .map(|_| match values[random.random_range(0..values.len())] {
+                0.0 if needs == Needs::Greedy && random.random() => -zero,
+                0.0 => zero,
+                value => value,
+            })
+            .collect();
+        for (row, (at, peak)) in (0..rows).cycle().zip(&peaks) {
+            all[row * n + at.index(n)] = *peak;
+        }
+        let on_gpu = kernels.gpu.upload(&all).unwrap();
+        let got = kernels.queue_logits(&on_gpu, rows, needs).unwrap().read().unwrap();
+        prop_assert_eq!(got.len(), rows);
+        for (row, got) in all.chunks_exact(n).zip(got) {
+            let sent = matches!(needs, Needs::Likeliest(most) if most > n.min(128));
+            let want = needed(row, if sent { Needs::All } else { needs });
+            if let (Logits::All(got), Logits::All(want)) = (&got, &want) {
+                prop_assert!(bits(got) == bits(want));
+            } else {
+                prop_assert_eq!(&got, &want, "{:?}", needs);
+            }
         }
     }
 

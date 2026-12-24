@@ -13,6 +13,8 @@ use crate::gpu::{
     Buffer, DeviceRepr, Download, EachRounding, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig,
     Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
+use crate::logits::{Logits, Needs};
+use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -158,6 +160,67 @@ const LIKELIEST_SPAN: usize = 2048;
 /// GPU, so that each gives a token the same chance.
 const SHARE_SPAN: usize = 4096;
 const MOST_SHARES: usize = 84;
+
+/// Logits of its row a block of `part_likeliest` takes at most, 16 a thread.
+const LIKELIEST_PART: usize = 16 * THREADS as usize;
+
+/// The most tokens `part_likeliest` picks of a row, as it finds them one after another.
+const MOST_LIKELIEST: usize = 128;
+
+/// The logits after some tokens, on their way to the host.
+pub struct QueuedLogits<'g> {
+    queued: Queued<'g>,
+    rows: usize,
+}
+
+/// What of the rows is on its way.
+enum Queued<'g> {
+    All(Download<'g, f32>),
+    /// The keys of `most` tokens of each part of each row.
+    Likeliest {
+        keys: Download<'g, u64>,
+        most: usize,
+    },
+}
+
+impl QueuedLogits<'_> {
+    /// Each row, once they are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU could not do the work.
+    pub fn read(&self) -> Result<Vec<Logits>, GpuError> {
+        Ok(match &self.queued {
+            Queued::All(logits) => {
+                let logits = logits.read()?;
+                let rows = logits.chunks_exact(logits.len() / self.rows).collect();
+                crew().map(rows, |row: &[f32]| Logits::All(row.to_vec()))
+            }
+            Queued::Likeliest { keys, most } => {
+                let keys = keys.read()?;
+                let rows = keys.chunks_exact(keys.len() / self.rows);
+                rows.map(|keys| likeliest_of(keys, *most)).collect()
+            }
+        })
+    }
+}
+
+/// The logits of the `most` highest of `keys`, those of a row's parts.
+fn likeliest_of(keys: &[u64], most: usize) -> Logits {
+    let mut keys: Vec<u64> = keys.iter().copied().filter(|key| *key != 0).collect();
+    if keys.len() > most {
+        keys.select_nth_unstable_by(most - 1, |a, b| b.cmp(a));
+        keys.truncate(most);
+    }
+    if keys.is_empty() {
+        keys.push(0);
+    }
+    keys.sort_unstable_by_key(|&key| token(key).0);
+    Logits::Likeliest {
+        ids: keys.iter().copied().map(token).collect(),
+        logits: keys.iter().copied().map(logit).collect(),
+    }
+}
 
 /// The kernels over rows, loaded onto one GPU.
 #[derive(Debug)]
@@ -982,6 +1045,48 @@ impl<'g> RowKernels<'g> {
         Ok(rows.map(likeliest).collect())
     }
 
+    /// Queues to the host what `needs` names of each of the `rows` rows of `logits`, or all where the
+    /// kernel picks no such number of tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `logits` is not `rows` whole rows, one at least.
+    pub fn queue_logits(
+        &self,
+        logits: &Slice<f32>,
+        rows: usize,
+        needs: Needs,
+    ) -> Result<QueuedLogits<'g>, GpuError> {
+        assert!(rows > 0 && logits.len().is_multiple_of(rows), "whole rows");
+        let n = logits.len() / rows;
+        let most = match needs {
+            Needs::Greedy => 1,
+            Needs::Likeliest(most) if most <= MOST_LIKELIEST.min(n) => most,
+            Needs::Likeliest(_) | Needs::All => {
+                let queued = Queued::All(self.gpu.queue_download(logits)?);
+                return Ok(QueuedLogits { queued, rows });
+            }
+        };
+        let parts = n.div_ceil(LIKELIEST_PART);
+        let keys = self.gpu.queue_written(rows * parts * most, |to| {
+            let [n, most] = [n, most].map(int);
+            let mut launch = self.gpu.launcher(&self.functions.part_likeliest);
+            launch.arg(logits).arg(&n).arg(&most).arg(&to);
+            self.gpu.timed(c"part_likeliest", 0, || {
+                // SAFETY: a block reads its part of its row and writes that part's `most` keys, for
+                // which `queue_written` holds room at `to`.
+                unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
+                Ok(())
+            })
+        })?;
+        let queued = Queued::Likeliest { keys, most };
+        Ok(QueuedLogits { queued, rows })
+    }
+
     /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given.
     fn likeliest_keys(
         &self,
@@ -1028,4 +1133,16 @@ fn parts_of_rows(parts: usize, rows: usize) -> LaunchConfig {
 fn token(key: u64) -> TokenId {
     let low = u32::try_from(key & u64::from(u32::MAX)).expect("half a key");
     TokenId(if key == 0 { 0 } else { !low })
+}
+
+/// The logit of a key of `likeliest`, whose high half is the logit's place in the order of floats; a
+/// zero key stands for minus infinity.
+fn logit(key: u64) -> f32 {
+    const POSITIVE: u32 = 1 << 31;
+    let order = u32::try_from(key >> 32).expect("half a key");
+    f32::from_bits(match order {
+        0 => return f32::NEG_INFINITY,
+        POSITIVE.. => order ^ POSITIVE,
+        _ => !order,
+    })
 }

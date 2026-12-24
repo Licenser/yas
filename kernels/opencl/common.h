@@ -60,6 +60,14 @@ inline float warp_max(float value) {
     return value;
 }
 
+inline ulong warp_max_ul(ulong value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        const uint2 halves = as_uint2(value);
+        value = max(value, as_ulong((uint2)(shfl_xor_u(halves.x, offset), shfl_xor_u(halves.y, offset))));
+    }
+    return value;
+}
+
 // The sum of `value` over a block of whole warps, in every thread; `partial` holds 32 floats of
 // local memory, which the next sum may take again.
 inline float block_sum(float value, __local float* partial) {

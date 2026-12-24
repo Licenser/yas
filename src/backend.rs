@@ -165,6 +165,7 @@ group! {
         add,
         likeliest,
         likeliest_shares,
+        part_likeliest,
         ngram_gate,
         next_rows,
     }

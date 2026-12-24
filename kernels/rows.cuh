@@ -378,6 +378,72 @@ extern "C" __global__ void __launch_bounds__(256) likeliest(float* __restrict__ 
     }
 }
 
+// The logits a thread of part_likeliest holds at most, and the most tokens the kernel picks of a part.
+constexpr int LIKELIEST_HELD = 16, MOST_LIKELIEST = 128;
+
+// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a row, highest first
+// and zeros past the last, into its place in `keys`; as likeliest_key makes them. A round finds one key. Blocks of 256
+// threads.
+extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __restrict__ logits, int n, int most,
+                                                                 unsigned long long* __restrict__ keys) {
+    constexpr int WARPS = 8;
+    // The warps' highest in this round, beside those of the round before, which slower threads may still read.
+    __shared__ unsigned long long highest_of[2][WARPS], found[MOST_LIKELIEST];
+    const int thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
+    const float* row = logits + static_cast<size_t>(blockIdx.y) * n;
+    const int first = blockIdx.x * blockDim.x + thread, step = gridDim.x * blockDim.x;
+    unsigned order[LIKELIEST_HELD];
+    float value[LIKELIEST_HELD];
+#pragma unroll
+    for (int j = 0; j < LIKELIEST_HELD; ++j) {
+        const int i = first + step * j;
+        value[j] = i < n ? row[i] : -INFINITY;
+    }
+#pragma unroll
+    for (int j = 0; j < LIKELIEST_HELD; ++j) {
+        order[j] = static_cast<unsigned>(likeliest_key(value[j], 0u) >> 32);
+    }
+    // The highest of the thread's own keys, and where it holds it.
+    int own_at = 0;
+    const auto own_highest = [&]() {
+        unsigned own = 0u;
+#pragma unroll
+        for (int j = 0; j < LIKELIEST_HELD; ++j) {
+            own_at = order[j] > own ? j : own_at;
+            own = max(own, order[j]);
+        }
+        const unsigned at = static_cast<unsigned>(first + step * own_at);
+        return own == 0u ? 0ull : static_cast<unsigned long long>(own) << 32 | ~at;
+    };
+    unsigned long long own = own_highest();
+    for (int round = 0; round < most; ++round) {
+        const unsigned long long highest = warp_max(own);
+        if (lane == 0) {
+            highest_of[round % 2][warp] = highest;
+        }
+        __syncthreads();
+        unsigned long long top = 0ull;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            top = max(top, highest_of[round % 2][w]);
+        }
+        if (thread == 0) {
+            found[round] = top;
+        }
+        if (own == top) {
+#pragma unroll
+            for (int j = 0; j < LIKELIEST_HELD; ++j) {
+                order[j] = j == own_at ? 0u : order[j];
+            }
+            own = own_highest();
+        }
+    }
+    __syncthreads();
+    if (thread < most) {
+        keys[(static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * most + thread] = found[thread];
+    }
+}
+
 // Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in order on the host.
 extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* __restrict__ logits, int n,
                                                                    const unsigned long long* __restrict__ best,

@@ -358,6 +358,66 @@ KERNEL void likeliest(__global float* restrict logits, __global const float* res
     }
 }
 
+// The logits a thread of part_likeliest holds at most, and the most tokens the kernel picks of a part.
+#define LIKELIEST_HELD 16
+#define MOST_LIKELIEST 128
+
+// The highest key of the logits `order` of a thread, the j-th at `first + step * j` of its row, and in `at` which.
+inline ulong own_highest(const uint* order, int first, int step, int* at) {
+    uint own = 0u;
+    *at = 0;
+    for (int j = 0; j < LIKELIEST_HELD; ++j) {
+        *at = order[j] > own ? j : *at;
+        own = max(own, order[j]);
+    }
+    return own == 0u ? 0ul : (ulong)own << 32 | ~(uint)(first + step * *at);
+}
+
+// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a
+// row, highest first and zeros past the last, into its place in `keys`; as likeliest_key makes them.
+// A round finds one key. Blocks of 256 threads.
+KERNEL void part_likeliest(__global const float* restrict logits, int n, int most,
+                           __global ulong* restrict keys) {
+    // The warps' highest in this round, beside those of the round before, which slower threads may
+    // still read.
+    __local ulong highest_of[2][8];
+    __local ulong found[MOST_LIKELIEST];
+    const int thread = threadIdx_x;
+    __global const float* row = logits + (size_t)blockIdx_y * n;
+    const int first = blockIdx_x * blockDim_x + thread, step = gridDim_x * blockDim_x;
+    uint order[LIKELIEST_HELD];
+    for (int j = 0; j < LIKELIEST_HELD; ++j) {
+        const int i = first + step * j;
+        order[j] = (uint)(likeliest_key(i < n ? row[i] : -INFINITY, 0u) >> 32);
+    }
+    int own_at;
+    ulong own = own_highest(order, first, step, &own_at);
+    for (int round = 0; round < most; ++round) {
+        const ulong highest = warp_max_ul(own);
+        if (LANE == 0) {
+            highest_of[round % 2][WARP] = highest;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        ulong top = 0ul;
+        for (int w = 0; w < 8; ++w) {
+            top = max(top, highest_of[round % 2][w]);
+        }
+        if (thread == 0) {
+            found[round] = top;
+        }
+        if (own == top) {
+            for (int j = 0; j < LIKELIEST_HELD; ++j) {
+                order[j] = j == own_at ? 0u : order[j];
+            }
+            own = own_highest(order, first, step, &own_at);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (thread < most) {
+        keys[((size_t)blockIdx_y * gridDim_x + blockIdx_x) * most + thread] = found[thread];
+    }
+}
+
 // Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in
 // order on the host.
 KERNEL void likeliest_shares(__global const float* restrict logits, int n, __global const ulong* restrict best,
