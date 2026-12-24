@@ -72,6 +72,12 @@ struct Lists {
     counts: Buffer<i32>,
 }
 
+/// What a pass's tokens score the index keys by: their query heads, and what the scores of each weigh.
+struct Asking {
+    queries: Buffer<f32>,
+    weights: Buffer<f32>,
+}
+
 impl Rows {
     /// Those of a sequence of the model `config` describes, before the first token.
     pub fn new(config: &Config) -> Self {
@@ -163,6 +169,16 @@ impl<'a> Attention<'a> {
 }
 
 impl Indexer<'_> {
+    /// The query heads of the `tokens` tokens of `x`, and what the scores of each weigh.
+    fn asking(&self, kernels: &Kernels, x: &Slice<f32>, tokens: usize) -> Result<Asking, GpuError> {
+        let (gpu, rows) = (kernels.rows.gpu, &kernels.rows);
+        let int8 = self.q.takes_int8(gpu, tokens);
+        let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
+        let queries = self.q.apply_on_gpu(gpu, normed.tokens())?;
+        let weights = self.weigh.apply_on_gpu(gpu, x)?;
+        Ok(Asking { queries, weights })
+    }
+
     /// Takes the index keys of the tokens of `x`, from row `start` on, made of their products `new`,
     /// into `keys`; where the last token sees more rows than the budget, the rows each attends over.
     fn lists(
@@ -183,10 +199,7 @@ impl Indexer<'_> {
         if seen <= budget {
             return Ok(None);
         }
-        let int8 = self.q.takes_int8(gpu, tokens);
-        let asking = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
-        let queries = self.q.apply_on_gpu(gpu, asking.tokens())?;
-        let weights = self.weigh.apply_on_gpu(gpu, x)?;
+        let Asking { queries, weights } = self.asking(kernels, x, tokens)?;
         // SAFETY: the picks write each token's count and as many of its slots, all that is read.
         let mut lists = unsafe {
             Lists {

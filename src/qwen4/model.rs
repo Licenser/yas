@@ -1788,22 +1788,7 @@ impl<'a> Model<'a> {
         if seen <= budget {
             return Ok(None);
         }
-        let width = i.heads * i.head_dim;
-        let projected = indexer.q.apply_on_gpu(gpu, x)?;
-        // SAFETY: preparing writes every head of every token.
-        let mut queries = unsafe { gpu.unwritten::<f32>(tokens * width) }?;
-        let heads = HeadsIn::packed(i.heads, i.head_dim);
-        let turned = prepare(Some(&indexer.q_norm), a.rope_dim);
-        k.attention.prepare_heads_f32(
-            &projected,
-            heads,
-            turned,
-            &mut queries,
-            dim,
-            0,
-            start,
-            tokens,
-        )?;
+        let queries = self.index_queries(indexer, x, start)?;
         // SAFETY: the picks write each token's count and as many picks, all the mask reads.
         let (mut picks, mut counts) = unsafe {
             (
@@ -1838,6 +1823,38 @@ impl<'a> Model<'a> {
             .attention
             .pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
         Ok(Some(Index::Mask(mask)))
+    }
+
+    /// The heads by which the tokens of `x`, from position `start` on, score the index keys.
+    fn index_queries(
+        &self,
+        indexer: &Indexer,
+        x: &Slice<f32>,
+        start: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, i) = (self.gpu, &self.config.indexer);
+        let tokens = x.len() / self.config.dim;
+        let projected = indexer.q.apply_on_gpu(gpu, x)?;
+        let turned = Prepare {
+            norm: Some(&indexer.q_norm),
+            rope_dim: self.config.attention.rope_dim,
+            rope_base: self.config.attention.rope_base,
+            eps: self.config.norm_eps,
+        };
+        let heads = HeadsIn::packed(i.heads, i.head_dim);
+        // SAFETY: preparing writes every head of every token.
+        let mut queries = unsafe { gpu.unwritten::<f32>(tokens * i.heads * i.head_dim) }?;
+        self.kernels.attention.prepare_heads_f32(
+            &projected,
+            heads,
+            turned,
+            &mut queries,
+            i.head_dim,
+            0,
+            start,
+            tokens,
+        )?;
+        Ok(queries)
     }
 
     /// Adds the per-layer embedding of the tokens' n-grams, whose rows are `looked_up`, to their
