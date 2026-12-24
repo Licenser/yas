@@ -30,6 +30,9 @@ const STQ: usize = 192;
 /// The names of formats of experts that yas does not know, by their ids.
 const UNKNOWN: [(usize, &str); 2] = [(40, "NVFP4"), (46, "MXFP8")];
 
+/// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
+const HEAD: &str = "output.weight";
+
 /// The sections read under their own names, besides those that the list of tensors names.
 const READ: [&str; 5] = ["meta", "dense", "dense.index", "experts", "experts.layout"];
 
@@ -68,6 +71,20 @@ struct Meta {
     /// The settings, under the names of GGUF.
     gguf_kv: Map<String, Json>,
     tensors: Map<String, Json>,
+    head_i8: Option<Head>,
+}
+
+/// The output head as rows of 8-bit levels, from the start of its section on, and a scale for each row.
+#[derive(Deserialize)]
+struct Head {
+    section: String,
+    #[serde(rename = "in")]
+    cols: u64,
+    #[serde(rename = "out")]
+    rows: u64,
+    /// Where the scales start in the section, and their format.
+    scales_offset: usize,
+    scale: String,
 }
 
 /// A tensor of `meta`, its dimensions innermost first.
@@ -101,6 +118,10 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         if !read.contains(&listed.section) {
             read.push(listed.section);
         }
+    }
+    if let Some(head) = meta.head_i8 {
+        tensors.push(head.parsed(&sections)?);
+        read.push(head.section);
     }
     if sections.find("dense.index").is_some() {
         floats(&sections, &mut tensors)?;
@@ -264,7 +285,40 @@ fn tensor(
         shape: Shape::from(dims.to_vec()),
         bytes,
         order: Order::Blocks,
+        scales: None,
     })
+}
+
+impl Head {
+    /// The tensor of the head, in blocks that repeat the scale of their row.
+    fn parsed(&self, sections: &Sections) -> Result<Parsed, AetherProblem> {
+        let (name, kind) = (HEAD.to_owned(), NumberFormat::Q8_F32);
+        if self.scale != "fp32" {
+            let format = format!("8-bit rows under scales in {}", self.scale);
+            return Err(AetherProblem::Format { name, format });
+        }
+        let Some(within) = sections.find(&self.section) else {
+            return Err(AetherProblem::Elsewhere(name));
+        };
+        let dims = [self.cols, self.rows];
+        if size(kind, &dims).is_none() {
+            return Err(AetherProblem::Shape(name));
+        }
+        let held = |start, dims: &[u64], kind| part(&within, start, size(kind, dims)?);
+        let levels = held(0, &dims, NumberFormat::I8);
+        let scales = held(self.scales_offset, &[self.rows], NumberFormat::F32);
+        let Some((bytes, scales)) = levels.zip(scales) else {
+            return Err(AetherProblem::Truncated(format!("`{name}`")));
+        };
+        Ok(Parsed {
+            name,
+            kind,
+            shape: Shape::from(dims.to_vec()),
+            bytes,
+            order: Order::Blocks,
+            scales: Some(scales),
+        })
+    }
 }
 
 impl Listed {

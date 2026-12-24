@@ -202,6 +202,7 @@ fn tensor(
             NumberFormat::MXFP4 => Order::Planar,
             _ => Order::Blocks,
         },
+        scales: None,
     })
 }
 

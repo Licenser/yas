@@ -18,7 +18,7 @@ mod tests;
 pub use aether::AetherProblem;
 pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
-use listing::{From as Origin, Placed, Span};
+use listing::{From as Origin, Placed, Recipe, Span};
 pub use listing::{Listing, MakeError, Source, TensorRef, Unmade};
 pub use metadata::{Metadata, MetadataError, Value};
 pub use names::NamesError;
@@ -362,16 +362,19 @@ impl ModelFiles {
                     });
                 }
                 Entry::Vacant(slot) => {
+                    let span = |bytes| Span { file, bytes };
+                    let bytes = span(tensor.bytes);
+                    let from = match tensor.scales.map(span) {
+                        Some(scales) => {
+                            let levels = bytes;
+                            Origin::Made(Recipe::Scaled { levels, scales })
+                        }
+                        None => Origin::file(bytes, tensor.order),
+                    };
                     slot.insert(Placed {
                         kind: tensor.kind,
                         shape: tensor.shape,
-                        from: Origin::file(
-                            Span {
-                                file,
-                                bytes: tensor.bytes,
-                            },
-                            tensor.order,
-                        ),
+                        from,
                     });
                 }
             }
@@ -600,4 +603,6 @@ struct Parsed {
     shape: Shape,
     bytes: Range<usize>,
     order: Order,
+    /// The f32 that scale each row, where `bytes` hold rows of 8-bit levels alone.
+    scales: Option<Range<usize>>,
 }

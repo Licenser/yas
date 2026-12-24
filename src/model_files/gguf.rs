@@ -149,6 +149,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
             shape,
             bytes: range,
             order: Order::Blocks,
+            scales: None,
         });
     }
     let part = metadata.split_value("split.count").map(|of| Part {

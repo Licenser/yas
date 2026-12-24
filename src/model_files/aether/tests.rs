@@ -2,11 +2,12 @@ use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
 use crate::model_files::fixture::{Spec, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
+use crate::quant::dequantize;
 use crate::quant::stq::Rate;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use std::fs;
 
 const WIDTH: u64 = 256;
@@ -153,6 +154,82 @@ fn a_file_gives_its_settings_and_tensors() {
         settings.str("tokenizer.chat_template").unwrap(),
         "{{ messages }}"
     );
+}
+
+/// A file whose head is rows of 8-bit `levels` and, from `apart` bytes on, the `scales` of its rows, as `head`
+/// describes it.
+fn headed(head: &Json, levels: &[u8], apart: usize, scales: &[f32]) -> Vec<u8> {
+    let (sections, _) = model();
+    let mut sections = edited(&sections, "meta", "\"output.weight\"", "\"other.weight\"");
+    let (_, meta) = sections
+        .iter_mut()
+        .find(|(name, _)| name == "meta")
+        .unwrap();
+    let mut told: Json = serde_json::from_slice(meta).unwrap();
+    told["head_i8"] = head.clone();
+    *meta = told.to_string().into_bytes();
+    let mut section = levels.to_vec();
+    section.resize(apart, 0);
+    section.extend(scales.iter().flat_map(|scale| scale.to_le_bytes()));
+    sections.push(("head".to_owned(), section));
+    let line = "\noutput.weight 0 0 0 0 64 0 512 5 8 0 32 0 0 0 0 0 0 0\n";
+    file(&edited(&sections, "dense.index", "\n", line))
+}
+
+/// A head of 8-bit rows holds each level times the scale of its row, and is refused where its scales are of
+/// another format, its rows no whole blocks, or its section is too short or not there.
+#[test]
+fn a_head_of_8_bit_rows_holds_its_levels_under_their_scales() {
+    const COLS: usize = 512;
+    let mut rng = StdRng::seed_from_u64(44);
+    let levels: Vec<u8> = (0..5 * COLS).map(|_| rng.random()).collect();
+    let scales: Vec<f32> = (0..5).map(|_| rng.random_range(0.001..0.1)).collect();
+    let apart = levels.len().next_multiple_of(1024);
+    let head = json!({
+        "section": "head", "in": COLS, "out": 5, "scales_offset": apart, "scale": "fp32", "align": 1024,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headed.aether");
+    fs::write(&path, headed(&head, &levels, apart, &scales)).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    let got = model.tensor("output.weight").unwrap();
+    assert_eq!(got.kind, NumberFormat::Q8_F32);
+    assert_eq!(got.shape.dims(), [COLS as u64, 5]);
+    let mut values = vec![0.0; 5 * COLS];
+    dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+    for (at, (value, level)) in values.iter().zip(&levels).enumerate() {
+        assert_eq!(*value, f32::from(level.cast_signed()) * scales[at / COLS]);
+    }
+    let name = || "output.weight".to_owned();
+    let format = "8-bit rows under scales in fp16".to_owned();
+    for (key, value, problem) in [
+        (
+            "scale",
+            json!("fp16"),
+            AetherProblem::Format {
+                name: name(),
+                format,
+            },
+        ),
+        ("in", json!(COLS - 1), AetherProblem::Shape(name())),
+        (
+            "out",
+            json!(6),
+            AetherProblem::Truncated("`output.weight`".to_owned()),
+        ),
+        (
+            "section",
+            json!("elsewhere"),
+            AetherProblem::Elsewhere(name()),
+        ),
+    ] {
+        let mut head = head.clone();
+        head[key] = value;
+        assert_eq!(
+            parse(&headed(&head, &levels, apart, &scales)).err(),
+            Some(problem)
+        );
+    }
 }
 
 /// A format, version or place that yas does not know is named, as only that tells what the file needs.
