@@ -419,6 +419,13 @@ fn whole_blocks(kind: NumberFormat, cols: usize) -> bool {
     kind == NumberFormat::Q8_0 || cols.is_multiple_of(256)
 }
 
+/// The products of the rows of `x` with `matrix`.
+fn product(gpu: &'static Gpu, matrix: &GpuMatrix, x: &Slice<f32>) -> Buffer<f32> {
+    let mut out = gpu.zeros(x.len() / matrix.cols() * matrix.rows()).unwrap();
+    matrix.apply(gpu, x, &mut out).unwrap();
+    out
+}
+
 /// The mix of a token's `normed` streams through `up` after the bottleneck of `projected`, whose
 /// int8 row `up` multiplies, and the mix's int8 row.
 fn mixed_through(
@@ -568,15 +575,10 @@ proptest! {
         let write = written.as_ref().map(|(out, projected, rank)| Write { out, projected, rank: *rank });
 
         let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
-        let product = |matrix: &GpuMatrix, x: &Slice<f32>| {
-            let mut out = gpu.zeros(x.len() / matrix.cols() * matrix.rows()).unwrap();
-            matrix.apply(gpu, x, &mut out).unwrap();
-            out
-        };
-        let projected = product(&down, &normed);
+        let projected = product(gpu, &down, &normed);
         let low = kernels.hyper_low(&projected, down.rows(), rank, copies, None).unwrap();
-        let mixed = kernels.hyper_mix(&normed, &product(&up, &low), dim, copies, None).unwrap();
-        let injected = if apart { product(&own, &normed) } else { projected };
+        let mixed = kernels.hyper_mix(&normed, &product(gpu, &up, &low), dim, copies, None).unwrap();
+        let injected = if apart { product(gpu, &own, &normed) } else { projected };
 
         let read = kernels
             .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6)
