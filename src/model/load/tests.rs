@@ -190,7 +190,7 @@ fn a_load_tells_the_drafters_bytes_too() {
 
 /// The model `gguf` as two files: its trunk, and its next-token layer with the settings a drafter's
 /// file gives.
-pub(super) fn split(gguf: &ModelFiles) -> [ModelFiles; 2] {
+pub(crate) fn split(gguf: &ModelFiles) -> [ModelFiles; 2] {
     let (settings, tensors) = parts(gguf);
     let count = |(key, value): &(String, Value)| match value {
         Value::U32(count) if key.ends_with(".block_count") => Some(*count),

@@ -13,6 +13,7 @@ pub mod config;
 pub mod console;
 pub mod deepseek41;
 pub mod delta;
+pub mod discover;
 pub mod download;
 pub mod downloads;
 pub mod drafting;

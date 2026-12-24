@@ -22,7 +22,7 @@ fn asked(args: &[&str], path: Option<&Path>) -> Result<String, ConfigError> {
 }
 
 /// An option of each command that takes settings, with a value as in the settings and as on the command line.
-const OPTIONS: [(&str, &str, &str, &str); 17] = [
+const OPTIONS: [(&str, &str, &str, &str); 18] = [
     ("run", "host", "\"127.0.0.1\"", "127.0.0.1"),
     ("run", "port", "8083", "8083"),
     ("run", "api-key", "\"secret\"", "secret"),
@@ -40,6 +40,7 @@ const OPTIONS: [(&str, &str, &str, &str); 17] = [
     ("run", "catalog", "{ local = \"/c.toml\" }", "local=/c.toml"),
     ("run", "hub-cache", "\"/hub\"", "/hub"),
     ("install", "hub-cache", "\"/hub\"", "/hub"),
+    ("discover", "model-folder", "\"/models\"", "/models"),
 ];
 
 /// Every option but those of one model does the same in the settings as on the command line, which goes first.

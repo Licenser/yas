@@ -1,6 +1,7 @@
 #![deny(clippy::pedantic)]
 
 use indicatif::DecimalBytes;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use yas::catalog::{self, CatalogError, Catalogs, Item, Offer, SourceError};
 use yas::cli::{self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving};
 use yas::config::{self, ConfigError};
 use yas::console::Console;
+use yas::discover::{self, DiscoverError, silently};
 use yas::download::{DownloadError, Hub};
 use yas::downloads::{self, Downloads, Unfit};
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
@@ -90,6 +92,8 @@ enum StartError {
     Chosen(#[from] ChosenError),
     #[error(transparent)]
     Installed(#[from] InstalledError),
+    #[error(transparent)]
+    Discover(#[from] DiscoverError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
@@ -168,6 +172,21 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
             println!("forgot {name}; its files are where they were");
         }
         Manage::Models => list(&installed)?,
+        Manage::Discover {
+            folder,
+            model_folder,
+            cache,
+            catalogs,
+            ..
+        } => {
+            let folder = folder.or(model_folder);
+            let folder = folder.or_else(|| Some(cache.hub()?.cache().to_owned()));
+            discover(
+                &installed,
+                &folder.ok_or(StartError::NoHome)?,
+                &read(&catalogs)?,
+            )?;
+        }
         Manage::Catalog { catalogs, .. } => list_catalogs(&read(&catalogs)?),
         Manage::Install {
             name,
@@ -306,6 +325,66 @@ fn list(installed: &Installed) -> Result<(), StartError> {
         println!("{family}");
         for (name, told) in lines {
             println!("  {name:width$}  {told}");
+        }
+    }
+    Ok(())
+}
+
+/// Installs the models in `folder` and says what became of each file there.
+fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result<(), StartError> {
+    tracing::info!("looking for models in {}", folder.display());
+    let found = discover::discover(folder, installed, catalogs)?;
+    let within = |path: &Path| {
+        path.strip_prefix(folder)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    };
+    let (mut new, mut unused) = (Vec::new(), Vec::new());
+    let added = found.models.into_par_iter().map(|model| {
+        let entry = &model.entry;
+        let drafter = entry
+            .drafter
+            .iter()
+            .map(|path| format!("\n    drafter {}", within(path)));
+        let tables = entry
+            .tables
+            .iter()
+            .map(|path| format!("\n    tables {}", within(path)));
+        let own = (entry.own_drafts).then(|| "\n    drafts by itself".to_owned());
+        let told: String = own.into_iter().chain(drafter).chain(tables).collect();
+        let path = within(&entry.model);
+        let offer = model.offer.as_ref();
+        match silently(|| add(installed, &model.name, model.entry, None, offer)) {
+            Ok(_) => Ok((model.name.to_string(), path + &told)),
+            Err(err) => Err((path, err.to_string())),
+        }
+    });
+    for added in added.collect::<Vec<_>>() {
+        match added {
+            Ok(model) => new.push(model),
+            Err(left) => unused.push(left),
+        }
+    }
+    let there = found.there.iter();
+    let there = there.map(|(name, path)| (name.to_string(), within(path)));
+    unused.extend(
+        found
+            .unused
+            .iter()
+            .map(|(path, why)| (within(path), why.to_string())),
+    );
+    println!("new models in {}: {}", folder.display(), new.len());
+    for (title, rows) in [
+        ("installed", new),
+        ("installed before", there.collect()),
+        ("left out", unused),
+    ] {
+        if !rows.is_empty() {
+            println!("{title}:");
+        }
+        for (name, told) in rows {
+            println!("  {name}\n    {told}");
         }
     }
     Ok(())

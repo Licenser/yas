@@ -157,6 +157,21 @@ pub enum Manage {
     Remove { name: ModelName },
     /// Lists the installed models and LoRAs.
     Models,
+    /// Installs the models found in a folder and those within it, each with the drafter and tables there that go with
+    /// it. A model of the catalog goes by its name there, any other by its file's.
+    Discover {
+        /// The folder to look in; by default that of --model-folder.
+        folder: Option<PathBuf>,
+        /// The folder that your models are in, for when none is named; by default that of downloads.
+        #[arg(long, env = "YAS_MODEL_FOLDER", value_name = "FOLDER")]
+        model_folder: Option<PathBuf>,
+        #[command(flatten)]
+        cache: Cache,
+        #[command(flatten)]
+        catalogs: CatalogOptions,
+        #[command(flatten)]
+        settings: Settings,
+    },
     /// Lists the models and LoRAs that were tested with yas, by the names that `yas install` takes.
     Catalog {
         #[command(flatten)]

@@ -4,7 +4,9 @@ mod lack;
 #[cfg(feature = "share-weights")]
 mod shared;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+pub use lack::{Kind, Lack};
 
 use super::Model;
 use super::asked::{Answer, Answers, Asked, DraftSource, Drafts};
@@ -402,6 +404,7 @@ pub struct Opened {
     profile: Option<Profile>,
     /// What is asked that the model acts on.
     asked: Asked,
+    lack: Option<Lack>,
 }
 
 /// The GPUs a model loads onto: its own, the first running the blocks, then the drafter's, where it
@@ -435,7 +438,8 @@ impl Opened {
             files.add(tables)?;
         }
         let mut architecture = Architecture::of(files.metadata())?;
-        if let Some(lack) = architecture.lack(&files) {
+        let lack = architecture.lack(&files);
+        if let Some(lack) = &lack {
             tracing::warn!("{}: {lack}", path.display());
         }
         let loras = if asked.loras.is_empty() {
@@ -494,9 +498,16 @@ impl Opened {
             drafter,
             profile,
             asked,
+            lack,
         };
         progress.onto(opened.ordinals().collect());
         Ok((opened, learned))
+    }
+
+    /// What its files lack for it to run, if anything.
+    #[must_use]
+    pub fn into_lack(self) -> Option<Lack> {
+        self.lack
     }
 
     /// The files the model is read from, its own first.

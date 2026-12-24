@@ -33,7 +33,7 @@ use memmap2::{Advice, Mmap};
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -311,9 +311,10 @@ impl ModelFiles {
         self.absent.as_ref()
     }
 
-    /// Whether there is a tensor `name`, which does not count as looking it up.
-    pub(crate) fn has(&self, name: &str) -> bool {
-        self.tensors.has(name)
+    /// The length of the rows of tensor `name`, if there is one, which does not count as looking it up.
+    pub(crate) fn row(&self, name: &str) -> Option<u64> {
+        let placed = self.tensors.0.get(name)?;
+        placed.shape.dims().first().copied()
     }
 
     /// Every tensor's name, in no particular order.
@@ -467,6 +468,28 @@ pub fn shard_name(path: &Path) -> Option<(&str, [u64; 2])> {
     let (prefix, no) = rest.rsplit_once('-')?;
     let number = |text: &str| text.parse().ok().filter(|no| text.len() == 5 && *no > 0);
     Some((prefix, [number(no)?, number(of)?]))
+}
+
+/// Whether the file at `path` starts as one of a container that yas reads, whatever it is called.
+///
+/// # Errors
+///
+/// When it cannot be read.
+pub fn in_container(path: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    File::open(path)?.take(16).read_to_end(&mut start)?;
+    let mut containers = CONTAINERS.iter();
+    Ok(containers.any(|container| start.starts_with(container.magic)))
+}
+
+/// The names of the tensors that the file at `path` holds itself, whatever split it is of.
+///
+/// # Errors
+///
+/// As [`ModelFiles::open`].
+pub fn names_in(path: &Path) -> Result<Vec<String>, FileError> {
+    let tensors = Mapped::open(path)?.parse()?.tensors;
+    Ok(tensors.into_iter().map(|tensor| tensor.name).collect())
 }
 
 /// The shards of a split that are not on disk, and how many tensors they hold.

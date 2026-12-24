@@ -38,7 +38,7 @@ use std::time::Duration;
 use yas_plan::model::LayerType;
 
 /// The `general.architecture` of a drafter's GGUFs, which prefixes its settings.
-const ARCHITECTURE: &str = "dflash";
+pub(crate) const ARCHITECTURE: &str = "dflash";
 
 /// Why a drafter cannot be read.
 #[derive(Debug, thiserror::Error)]

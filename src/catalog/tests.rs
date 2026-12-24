@@ -146,7 +146,7 @@ fn what_is_installed_goes_by_its_family_and_key() {
 }
 
 /// Catalogs by their names, each `named` or yas's own.
-fn catalogs(all: &[(Option<&str>, &str)]) -> Catalogs {
+pub(crate) fn catalogs(all: &[(Option<&str>, &str)]) -> Catalogs {
     let all = all.iter().map(|(name, text)| {
         let name = name.map(|name| Key::try_from(name.to_owned()).unwrap());
         (name, text.parse().unwrap())

@@ -2,7 +2,7 @@
 
 mod sources;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use sources::{Lack, Place, Source, SourceError, Sources};
 
