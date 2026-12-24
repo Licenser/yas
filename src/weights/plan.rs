@@ -140,7 +140,7 @@ impl<'a> Plan<'a> {
     #[must_use]
     pub fn in_memory(&self) -> Bytes {
         let bytes = |slot: &Slot| match slot {
-            Slot::Memory(matrix) => matrix.bytes().len(),
+            Slot::Memory(matrix) => matrix.size().0,
             Slot::Gpu(..) => 0,
         };
         Bytes(self.slots.iter().map(bytes).sum())
@@ -223,7 +223,7 @@ impl<'a> Plan<'a> {
         let places = (slots.iter())
             .map(|slot| match slot {
                 Slot::Memory(matrix) => {
-                    let (place, after) = mem::take(&mut rest).split_at_mut(matrix.bytes().len());
+                    let (place, after) = mem::take(&mut rest).split_at_mut(matrix.size().0);
                     rest = after;
                     Place::Memory(place)
                 }
@@ -296,7 +296,7 @@ impl<'a> Slot<'a> {
 
     /// The GPU that the matrix goes to, and its bytes.
     fn to_gpu(&self) -> Option<(Ordinal, Bytes)> {
-        let bytes = Bytes(self.matrix().bytes().len());
+        let bytes = self.matrix().size();
         self.on_gpu().map(|gpu| (gpu.ordinal(), bytes))
     }
 

@@ -53,7 +53,7 @@ impl Resident {
 
     /// Where its bytes lie in the region.
     fn at(&self) -> Range<usize> {
-        self.at..self.at + self.layout.rows * self.layout.row_bytes
+        self.at..self.at + self.layout.size().0
     }
 }
 
@@ -110,7 +110,7 @@ impl Space {
         let mut rest = &self.memory.bytes[self.at.clone()];
         like.into_iter().map(move |matrix| {
             let (bytes, after) = rest
-                .split_at_checked(matrix.bytes.len())
+                .split_at_checked(matrix.size().0)
                 .expect("matrices the space holds");
             rest = after;
             Matrix {
@@ -156,7 +156,7 @@ impl Region {
         let starts = (matrices.iter())
             .map(|matrix| {
                 let start = total;
-                total += matrix.bytes.len();
+                total += matrix.size().0;
                 start
             })
             .collect();
@@ -234,7 +234,7 @@ fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
     let mut region = Region::new(matrices).expect("memory for matrices");
     for (index, matrix) in matrices.iter().enumerate() {
         let start = region.start(index);
-        matrix.write_blocks(&mut region.bytes_mut()[start..start + matrix.bytes.len()]);
+        matrix.write_blocks(&mut region.bytes_mut()[start..start + matrix.size().0]);
     }
     region.seal(None).expect("memory for matrices")
 }

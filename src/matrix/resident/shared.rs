@@ -8,7 +8,7 @@ use memmap2::MmapMut;
 impl Region {
     /// `memory`, which holds each of `matrices` from its byte of `starts` on.
     pub(crate) fn shared(memory: MmapMut, matrices: &[Matrix<'_>], starts: Vec<usize>) -> Self {
-        let total = matrices.iter().map(|matrix| matrix.bytes.len()).sum();
+        let total = matrices.iter().map(|matrix| matrix.size().0).sum();
         probes::read_in_start(matrices.len(), total);
         Self {
             memory,

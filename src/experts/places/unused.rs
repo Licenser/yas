@@ -282,7 +282,7 @@ impl State<'_> {
         let layer = self.layer(row);
         let paths: Vec<_> = layer.files.paths().collect();
         let part = |matrix: &Matrix| {
-            let (bytes, from) = (matrix.bytes().len(), layer.files.locate(matrix.bytes()));
+            let (bytes, from) = (matrix.size().0, layer.files.locate(matrix.bytes()));
             let Location { file, at } = from.expect("an expert in the model's files");
             let path = paths[file].to_owned();
             (0..bytes).step_by(PIECE).map(move |from| Part {

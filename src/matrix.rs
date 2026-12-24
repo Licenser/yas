@@ -6,6 +6,7 @@ mod tests;
 
 pub use resident::{Region, Resident, Space};
 
+use crate::gpu::Bytes;
 use crate::host;
 use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
@@ -126,6 +127,13 @@ struct Layout {
     rows: usize,
     cols: usize,
     row_bytes: usize,
+}
+
+impl Layout {
+    /// The memory a matrix laid out so takes.
+    fn size(&self) -> Bytes {
+        Bytes(self.rows * self.row_bytes)
+    }
 }
 
 /// Why bytes do not form a table or a matrix.
@@ -400,6 +408,12 @@ impl<'a> Matrix<'a> {
         self.bytes
     }
 
+    /// The memory it takes where it is placed.
+    #[must_use]
+    pub fn size(&self) -> Bytes {
+        self.layout.size()
+    }
+
     /// The matrix's rows in BF16, where it holds f32 values that are all values of BF16 too.
     #[must_use]
     pub fn in_bf16(&self) -> Option<Vec<u8>> {
@@ -442,12 +456,7 @@ impl<'a> Matrix<'a> {
         );
         let tokens = x.len() / self.layout.cols;
         assert_eq!(out.len(), tokens * self.layout.rows, "{tokens} outputs");
-        probes::matrix_start(
-            self.layout.rows,
-            self.layout.cols,
-            tokens,
-            self.layout.rows * self.layout.row_bytes,
-        );
+        probes::matrix_start(self.layout.rows, self.layout.cols, tokens, self.size().0);
         if tokens == 1 {
             self.by_row(x, out);
         } else {

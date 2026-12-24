@@ -2342,14 +2342,14 @@ fn traced(held: &[(&[Pick], Matrices<Matrix>)]) -> (usize, usize, usize, usize) 
     };
     let rows = all().map(|(m, _)| m.rows()).sum();
     let tokens = all().map(|(_, tokens)| tokens).sum();
-    let bytes = all().map(|(m, _)| m.bytes().len()).sum();
+    let bytes = all().map(|(m, _)| m.size().0).sum();
     (rows, held[0].1.down.rows(), tokens, bytes)
 }
 
 /// Writes the products of `count` rows of `matrix` from row `first` on with `tokens` into `out`.
 fn multiply_rows(matrix: Matrix, first: usize, count: usize, tokens: &Tokens, out: &Floats) {
     let per_row = out.len() / matrix.rows();
-    probes::rows_start(first, count, count * matrix.bytes().len() / matrix.rows());
+    probes::rows_start(first, count, count * matrix.size().0 / matrix.rows());
     SCRATCH.with_borrow_mut(|[products, _]| {
         products.clear();
         products.resize(count * per_row, 0.0);
@@ -2371,7 +2371,7 @@ fn activate_rows(
     out: &Floats,
 ) {
     let per_row = group.len();
-    let row_bytes = |matrix: &Matrix| matrix.bytes().len() / matrix.rows();
+    let row_bytes = |matrix: &Matrix| matrix.size().0 / matrix.rows();
     probes::rows_start(
         first,
         count,

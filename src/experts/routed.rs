@@ -74,7 +74,7 @@ impl<'a> Routed<'a> {
 
     /// The bytes of each of expert `id`'s matrices.
     pub(super) fn sizes(&self, id: ExpertId) -> Matrices<Bytes> {
-        (self.file[id.0].each_ref()).map(|matrix| Bytes(matrix.bytes().len()))
+        (self.file[id.0].each_ref()).map(Matrix::size)
     }
 
     /// The bytes expert `id` takes at most of a memory that [`copy_layers`] fills, whose matrices
@@ -335,7 +335,7 @@ impl Coming {
                 let (region, mut end) = space.in_region();
                 held.extend(matrices.each().enumerate().map(|(m, matrix)| {
                     let start = end;
-                    end += matrix.bytes().len();
+                    end += matrix.size().0;
                     Part {
                         of: ((layer, id), m),
                         matrix,

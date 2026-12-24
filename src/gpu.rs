@@ -3544,7 +3544,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot hold it.
     pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let (rows, cols) = Self::shape(matrix)?;
-        let len = matrix.bytes().len();
+        let len = matrix.size().0;
         Ok(GpuMatrix {
             kind: matrix.kind(),
             rows,
@@ -3568,7 +3568,7 @@ impl Gpu {
     /// As [`Gpu::reserve`].
     pub unsafe fn copy_matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let (rows, cols) = Self::shape(matrix)?;
-        let len = matrix.bytes().len();
+        let len = matrix.size().0;
         // SAFETY: the copy queued next writes every byte before any later work reads them.
         let mut bytes = retrying(
             || unsafe { self.copies.alloc::<u8>(len) },
@@ -3622,14 +3622,14 @@ impl Gpu {
                 .expect("a matrix within a span");
             let offset = bytes.start.addr() - span.as_ptr().addr();
             assert!(
-                offset + matrix.bytes().len() <= span.len(),
+                offset + matrix.size().0 <= span.len(),
                 "a matrix within its span"
             );
             assert!(
                 offset.is_multiple_of(MATRIX_ALIGN),
                 "a matrix aligned within its span"
             );
-            start + offset..start + offset + matrix.bytes().len()
+            start + offset..start + offset + matrix.size().0
         };
         let laid = |matrix: &Matrix| Ok((matrix.kind(), Self::shape(matrix)?, place(matrix)));
         let matrices = (matrices.iter().map(laid)).collect::<Result<_, GpuError>>()?;
