@@ -1073,6 +1073,15 @@ pub(crate) struct TokenPicks<'a> {
     pub(crate) awaited: bool,
 }
 
+/// A kernel that multiplies the picked matrices of one type, in blocks of rows of one pick each.
+struct PickedLaunch<'a> {
+    kernel: &'a Kernel,
+    /// The blocks a pick takes.
+    blocks: u32,
+    /// What the kernel takes after the arguments of all of them.
+    last: Option<i32>,
+}
+
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
 /// GPU, for a kernel of each type to pick among there.
 pub(crate) struct MatrixTable {
@@ -2242,14 +2251,13 @@ impl Gpu {
         once: impl Fn(Bytes) -> bool,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let named = picks;
         let TokenPicks {
-            ids,
             tokens,
             per_row,
             awaited,
-        } = named;
-        let count = ids.len();
+            ..
+        } = picks;
+        let count = picks.ids.len();
         assert!(
             (1..=FEW_TOKENS).contains(&tokens) && count.is_multiple_of(tokens),
             "as many picks for each of a few tokens"
@@ -2267,10 +2275,6 @@ impl Gpu {
         assert!(count > 0 && per_row > 0, "some picks");
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
-        let picks = u32::try_from(runs * count).expect("picks fit in u32");
-        let row_bytes = i32::try_from(stride).expect("a row's bytes fit in i32");
-        let [per_row_arg, count_arg, span] =
-            [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
         for of in &table.kinds {
             let rounded: &Slice<u8> = rounded.get(of.kind.rounding());
             assert!(
@@ -2280,14 +2284,14 @@ impl Gpu {
             if stride == int8_row_bytes(cols)
                 && let Some(spreading) = self.spreading_picked(table, of, (count, per_row, runs))
             {
-                self.spread_picked(&spreading, (table, of), named, rounded, runs, out)?;
+                self.spread_picked(&spreading, (table, of), picks, rounded, runs, out)?;
                 continue;
             }
             let bytes = runs * count * of.all_bytes() / matrices;
             // Packed rows leave no lanes idle and share a read among up to four picks of their matrix.
             let packed = idles(cols) || once(Bytes(bytes));
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
-            let (kernel, blocks) = if packed {
+            let launch = if packed {
                 // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
                 // launches would come before the products that wait for these.
                 let kernel = if tokens == 1 && !awaited {
@@ -2295,42 +2299,75 @@ impl Gpu {
                 } else {
                     &kernels.picked_packed
                 };
-                (kernel, rows.div_ceil(kernel.threads / lanes))
+                PickedLaunch {
+                    kernel,
+                    blocks: rows.div_ceil(kernel.threads / lanes),
+                    last: Some(lanes.cast_signed()),
+                }
             } else {
-                let kernel = &kernels.picked;
-                (kernel, single_blocks(kernel, rows as usize, cols))
+                PickedLaunch {
+                    kernel: &kernels.picked,
+                    blocks: single_blocks(&kernels.picked, rows as usize, cols),
+                    last: None,
+                }
             };
-            let config = LaunchConfig {
-                grid_dim: (blocks, picks, 1),
-                block_dim: (kernel.threads, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut launch = self.launcher(&kernel.function);
-            launch
-                .arg(&*of.on_gpu)
-                .arg(ids)
-                .arg(rounded)
-                .arg(&mut *out)
-                .arg(&table.rows)
-                .arg(&table.cols)
-                .arg(&row_bytes)
-                .arg(&per_row_arg)
-                .arg(&count_arg)
-                .arg(&span);
-            let lanes = lanes.cast_signed();
-            if packed {
-                launch.arg(&lanes);
-            }
-            self.timed(kernel.name, bytes, || {
-                // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
-                // rows of `cols` values of the kernel's type, or none where that is of another, and the
-                // int8 rows of `rounded` of the picks it takes, and writes the `rows` floats of `out` of
-                // each of them, which no other block of any launch takes.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })?;
+            self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)?;
         }
         Ok(())
+    }
+
+    /// Multiplies the matrices `of` a type of `table` that `picks` name in each of its `runs` runs
+    /// with the kernel given, as [`Gpu::picked_int8_products`], which checks the picks.
+    fn launch_picked(
+        &self,
+        PickedLaunch {
+            kernel,
+            blocks,
+            last,
+        }: PickedLaunch<'_>,
+        (table, of): (&MatrixTable, &OfKind),
+        picks: TokenPicks,
+        (rounded, stride): (&Slice<u8>, usize),
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let count = picks.ids.len();
+        let config = LaunchConfig {
+            grid_dim: (
+                blocks,
+                u32::try_from(runs * count).expect("picks fit in u32"),
+                1,
+            ),
+            block_dim: (kernel.threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [row_bytes, per_row, count_arg, span] =
+            [stride, picks.per_row, count, table.len() / runs]
+                .map(|n| i32::try_from(n).expect("fits in i32"));
+        let mut launch = self.launcher(&kernel.function);
+        launch
+            .arg(&*of.on_gpu)
+            .arg(picks.ids)
+            .arg(rounded)
+            .arg(out)
+            .arg(&table.rows)
+            .arg(&table.cols)
+            .arg(&row_bytes)
+            .arg(&per_row)
+            .arg(&count_arg)
+            .arg(&span);
+        if let Some(last) = &last {
+            launch.arg(last);
+        }
+        let bytes = runs * count * of.all_bytes() / table.len();
+        self.timed(kernel.name, bytes, || {
+            // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
+            // rows of `cols` values of the kernel's type, or none where that is of another, and the
+            // int8 rows of `rounded` of the picks it takes, and writes the `rows` floats of `out` of
+            // each of them, which no other block of any launch takes.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// Whether [`Gpu::grouped_half_products`] takes matrices of `kind`, and then outruns
