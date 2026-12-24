@@ -196,6 +196,8 @@ fn answer(cli: &Cli, model: &Model, prompt: &[TokenId]) -> Result<Vec<TokenId>, 
     match fs::read(path) {
         Ok(bytes) => from_bytes(&bytes).ok_or_else(|| BenchError::Answer(path.clone())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // The greedy answer's steps move experts by plans, as a server's answer does.
+            model.places().answers();
             let answer = greedy(model, prompt, TokenCount(cli.tokens));
             fs::write(path, to_bytes(&answer)).map_err(unusable)?;
             println!("wrote a greedy answer of {} tokens", answer.len());
