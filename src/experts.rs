@@ -794,6 +794,20 @@ impl Steps {
     }
 }
 
+/// The steps of a kind that a crew job has left.
+struct Left(AtomicUsize);
+
+impl Left {
+    fn of(steps: usize) -> Self {
+        Self(AtomicUsize::new(steps))
+    }
+
+    /// Counts a step as done; whether it was the last.
+    fn one_done(&self) -> bool {
+        self.0.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+}
+
 /// Marks a job failed when dropped by a step that unwinds.
 struct Failing<'f>(&'f AtomicBool);
 
@@ -1968,21 +1982,11 @@ impl<'a> Moe<'a> {
         }
         let added = !adds.is_empty();
         let (mut steps, split) = steps_of(held);
-        let downs = AtomicUsize::new(
-            steps
-                .iter()
-                .filter(|s| matches!(s, Step::Down { .. }))
-                .count(),
-        );
+        let is_down = |step: &&Step| matches!(step, Step::Down { .. });
+        let downs = Left::of(steps.iter().filter(is_down).count());
         let all_down = OnceLock::new();
         steps.extend(adds.into_iter().map(Step::Add));
-        // Per expert, its tasks of inner rows still to run.
-        let left: Vec<AtomicUsize> = (held.iter())
-            .map(|(group, matrices)| {
-                let first = &matrices.inner()[0];
-                AtomicUsize::new(first.rows().div_ceil(split.rows(first, group.len())))
-            })
-            .collect();
+        let inner_left = inner_steps(held, split);
         let (inputs, hidden) = (
             unset::<Cow<[f32]>>(held.len()),
             unset::<Vec<f32>>(held.len()),
@@ -2011,7 +2015,7 @@ impl<'a> Moe<'a> {
                     let activation = self.routed.activation(group[0].0);
                     activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
                     // The task of an expert's last inner rows makes its down's input.
-                    if left[e].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if inner_left[e].one_done() {
                         let h = hidden[e]
                             .get_or_init(|| by_token(&outs[e][0].read(), each, group.len()));
                         let _ = down_tokens[e].set(down.prepare(h));
@@ -2022,7 +2026,7 @@ impl<'a> Moe<'a> {
                     let tokens = job.wait(&down_tokens[e]);
                     let count = split.rows(down, group.len()).min(down.rows() - first);
                     multiply_rows(*down, first, count, tokens, &outs[e][1]);
-                    if downs.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if downs.one_done() {
                         let _ = all_down.set(());
                     }
                 }
@@ -2183,6 +2187,15 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> (Vec<Step<'o>>, Split) 
         steps.extend(firsts.map(|first| Step::Down { expert, first }));
     }
     (steps, split)
+}
+
+/// Of each of the experts `held` in memory, the steps of its inner rows, split as `split` says.
+fn inner_steps(held: &[(&[Pick], Matrices<Matrix>)], split: Split) -> Vec<Left> {
+    let steps = |(group, matrices): &(&[Pick], Matrices<Matrix>)| {
+        let first = &matrices.inner()[0];
+        Left::of(first.rows().div_ceil(split.rows(first, group.len())))
+    };
+    held.iter().map(steps).collect()
 }
 
 /// The rows, columns of the first matrix, tokens and bytes of the matrices of experts `held`
