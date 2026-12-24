@@ -76,8 +76,8 @@ impl fmt::Display for Hash {
 /// Whether a replay hashes the logits, between the timed passes.
 #[derive(Clone, Copy, Debug)]
 pub enum Logits<'a> {
-    /// Hashes them once these GPUs finished all their work, copies of experts included, so that
-    /// where a step runs each expert does not hang on how fast its copies went.
+    /// Hashes them once these GPUs finished all their work, copies of experts included. A differing
+    /// hash counts only where one card holds every expert: elsewhere a step takes a plan once made.
     Hash(&'a [Gpu]),
     Skip,
 }

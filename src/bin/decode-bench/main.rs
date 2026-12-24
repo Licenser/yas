@@ -51,15 +51,16 @@ struct Cli {
     /// How many times the answer is replayed; with `--ab`, how many pairs of replays.
     #[arg(long, default_value_t = 4)]
     repeat: usize,
-    /// Prints a hash of the logits after the prompt and after all steps, from a replay of its own
-    /// before the timed ones: two builds that print the same compute the same.
+    /// Prints a hash of the logits after the prompt and after all steps of a replay of its own, to
+    /// compare builds by: a differing hash counts only where one card holds every expert.
     #[arg(long)]
     hash: bool,
     /// Decodes the answer once, drafting from every token as far as the drafter goes, for
     /// `tools/trace/picks.bt` to record what each choice of drafts would have met.
     #[arg(long, conflicts_with = "ab")]
     record: bool,
-    /// Times versions A and B of the code in turn, after comparing their logits.
+    /// Times versions A and B of the code in turn, after comparing their logits, whose difference
+    /// counts only where one card holds every expert.
     #[arg(long)]
     ab: bool,
 }
