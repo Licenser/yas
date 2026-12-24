@@ -49,7 +49,7 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
             &[0, 2]
         }
         NumberFormat::Q6_K => &[208],
-        NumberFormat::IQ1_M | NumberFormat::MXFP4 => &[],
+        NumberFormat::IQ1_M | NumberFormat::MXFP4 | NumberFormat::Q8_F32 => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
@@ -100,6 +100,10 @@ pub fn drawn_within(
                 let word = word | (scale >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
+        }
+        if kind == NumberFormat::Q8_F32 {
+            let scale: f32 = rng.random_range(-bound..bound);
+            block[..4].copy_from_slice(&scale.to_le_bytes());
         }
         if kind == NumberFormat::MXFP4 {
             // The block's scale is two to the power of its first byte less 128.

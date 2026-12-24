@@ -17,6 +17,11 @@ typedef struct {
 } Block_q8_0;
 
 typedef struct {
+    float d;
+    char qs[256];
+} Block_q8_f32;
+
+typedef struct {
     ushort d;
     uchar qs[16];
 } Block_q4_0;
@@ -487,6 +492,20 @@ inline void decode_q8_0(__global const Block_q8_0* blocks, int col, int* q, floa
     unpack_q8_0(w, col, q, d, m);
 }
 
+#define Q8_F32_VALUES 256
+#define Q8_F32_SCALE 32
+#define Q8_F32_MINIMUMS 0
+#define Q8_F32_ROWS 1
+#define Q8_F32_DOTS 0
+inline void decode_q8_f32(__global const Block_q8_f32* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_q8_f32* block = blocks + col / 256;
+    d[0] = d[1] = block->d;
+    __global const int* words = (__global const int*)block->qs + col % 256 / 4;
+    for (int k = 0; k < 16; ++k) {
+        q[k] = words[k];
+    }
+}
+
 // The `n` words of bytes from `at`, 2-byte aligned, which may end their allocation: no word past them is read.
 inline void closing_words(__global const uchar* at, uint* out, int n) {
     const uint misaligned = (uint)((size_t)at & 2);
@@ -854,6 +873,7 @@ inline int reversed(int n, int count) {
 #define DOTS_Q5_K dots_by_decode_q5_k
 #define DOTS_Q6_K dots_by_decode_q6_k
 #define DOTS_Q8_0 dots_by_decode_q8_0
+#define DOTS_Q8_F32 dots_by_decode_q8_f32
 #define DOTS_Q4_0 dots_by_decode_q4_0
 #define DOTS_Q4_1 dots_by_decode_q4_1
 #define DOTS_Q5_0 dots_by_decode_q5_0
@@ -869,6 +889,7 @@ LEVEL_PRODUCTS(q4_k, Q4_K)
 LEVEL_PRODUCTS(q5_k, Q5_K)
 LEVEL_PRODUCTS(q6_k, Q6_K)
 LEVEL_PRODUCTS(q8_0, Q8_0)
+LEVEL_PRODUCTS(q8_f32, Q8_F32)
 LEVEL_PRODUCTS(q4_0, Q4_0)
 LEVEL_PRODUCTS(q4_1, Q4_1)
 LEVEL_PRODUCTS(q5_0, Q5_0)

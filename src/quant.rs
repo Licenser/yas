@@ -57,7 +57,7 @@ macro_rules! weight_types {
 weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
-    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P
+    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32
 }
 
 impl WeightType {
@@ -94,7 +94,8 @@ impl WeightType {
             | Self::Q4_1
             | Self::Q5_0
             | Self::Q5_1
-            | Self::Q2_0 => Rounding::Plain,
+            | Self::Q2_0
+            | Self::Q8_F32 => Rounding::Plain,
             Self::S8_K | Self::S6_K | Self::S3_K | Self::S2_E8P => Rounding::Rotated,
         }
     }
@@ -126,7 +127,8 @@ impl WeightType {
             | Self::S8_K
             | Self::S6_K
             | Self::S3_K
-            | Self::S2_E8P => Minimums::None,
+            | Self::S2_E8P
+            | Self::Q8_F32 => Minimums::None,
         }
     }
 }
@@ -185,6 +187,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::Q5_0 => |bytes, out| each(bytes, out, q5_0),
         WeightType::Q5_1 => |bytes, out| each(bytes, out, q5_1),
         WeightType::Q2_0 => |bytes, out| each(bytes, out, q2_0),
+        WeightType::Q8_F32 => |bytes, out| each(bytes, out, q8_f32),
         WeightType::S8_K => |bytes, out| rotated(bytes, out, s8_k),
         WeightType::S6_K => |bytes, out| rotated(bytes, out, s6_k),
         WeightType::S3_K => |bytes, out| rotated(bytes, out, s3_k),
@@ -313,6 +316,15 @@ fn u16_at(block: &[u8], at: usize) -> u16 {
 fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
     let d = f16_at(block, 0);
     for (value, &q) in out.iter_mut().zip(&block[2..]) {
+        *value = f32::from(q.cast_signed()) * d;
+    }
+}
+
+/// `d: f32, qs: [i8; 256]`.
+fn q8_f32(block: &[u8; 260], out: &mut [f32; 256]) {
+    let (d, qs) = block.split_first_chunk::<4>().expect("a scale and levels");
+    let d = f32::from_le_bytes(*d);
+    for (value, &q) in out.iter_mut().zip(qs) {
         *value = f32::from(q.cast_signed()) * d;
     }
 }

@@ -936,6 +936,30 @@ unsafe fn q8_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { small_blocks::<S, 34>(row, tokens, out, scale, levels) }
 }
 
+/// Products of `Q8_F32` rows: per 256 values, an f32 scale and 8-bit signed levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q8_f32<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |[block]: &[[u8; 260]; 1], _: usize| {
+        let (scale, _) = block.split_first_chunk().expect("a scale and levels");
+        f32::from_le_bytes(*scale)
+    };
+    let levels = |[block]: &[[u8; 260]; 1], ib: usize| {
+        let (words, _) = block[4 + SUB * ib..].as_chunks::<8>();
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, 260, 1>(row, tokens, out, scale, levels) }
+}
+
 /// The scale of sub-block `ib` of a block that starts `d: f16, scales: [u8; 4]`, a scale in steps of `d`
 /// times `step` to each 64 values.
 ///
@@ -1629,7 +1653,7 @@ macro_rules! products_in {
         // The types of [`products`] have a loop for each count of tokens, the others one for all.
         products_in!(#[$features] $simd:
             one_apart[IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_XS]
-            integers[Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P]);
+            integers[Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32]);
     };
     (#[$features:meta] $simd:ident: $($compiled:ident[$($kind:ident)*])*) => {
         pastey::paste! {

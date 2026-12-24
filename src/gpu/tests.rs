@@ -1522,7 +1522,7 @@ const OWN_SUMS: [NumberFormat; 3] = [
 ];
 
 /// The types of the matrices that are multiplied together, one of them twice.
-const TOGETHER: [NumberFormat; 26] = [
+const TOGETHER: [NumberFormat; 27] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ1_M,
     NumberFormat::IQ2_XXS,
@@ -1549,6 +1549,7 @@ const TOGETHER: [NumberFormat; 26] = [
     NumberFormat::S6_K,
     NumberFormat::S3_K,
     NumberFormat::S2_E8P,
+    NumberFormat::Q8_F32,
 ];
 
 /// Matrices of several types multiplied together on `gpu` each give the products they give alone, or the
@@ -1589,9 +1590,10 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (576, 33),
         (609, 5),
         (614, 40),
+        (654, 34),
     ];
     assert_eq!(spans.len(), TOGETHER.len(), "a span a matrix");
-    let tokens = 654;
+    let tokens = 688;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

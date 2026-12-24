@@ -104,6 +104,14 @@ impl Backend for Ampere {
             WeightType::Q5_K => by_row!(Q5_K),
             WeightType::Q6_K => by_row!(Q6_K),
             WeightType::Q8_0 => by_row!(Q8_0),
+            WeightType::Q8_F32 => levels!(
+                matrix,
+                Q8_F32,
+                None,
+                decoded!(Q8_F32),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q8_F32)
+            ),
             WeightType::MXFP4 => levels!(
                 matrix,
                 MXFP4,

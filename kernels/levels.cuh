@@ -21,6 +21,13 @@ struct BlockQ8_0 {
 };
 static_assert(sizeof(BlockQ8_0) == 34, "a Q8_0 block is 34 bytes");
 
+// 256 values: a scale, then each value's level.
+struct BlockQ8_F32 {
+    float d;
+    int8_t qs[256];
+};
+static_assert(sizeof(BlockQ8_F32) == 260, "a Q8_F32 block is 260 bytes");
+
 // 256 values in 8 sub-blocks of 32: scales, mins, and each value's low 4 bits and fifth bit.
 struct BlockQ5_K {
     __half d;
@@ -405,6 +412,24 @@ struct Q8_0Levels {
         Words w;
         load(blocks, col, w);
         unpack(w, col, q, d, m);
+    }
+};
+
+// Q8_F32's levels are its bytes, with a scale to each block of 256.
+struct Q8F32Levels {
+    using Block = BlockQ8_F32;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        d[0] = d[1] = block.d;
+        const int* words = reinterpret_cast<const int*>(block.qs) + col % 256 / 4;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            q[k] = words[k];
+        }
     }
 };
 

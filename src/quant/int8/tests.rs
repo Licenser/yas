@@ -33,6 +33,9 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
                 let word = word | (scale.to_bits() >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
+        } else if kind == WeightType::Q8_F32 {
+            // A third of an f16 is mostly none itself.
+            block[..4].copy_from_slice(&(scale.to_f32() / 3.0).to_le_bytes());
         } else if kind == WeightType::Q2_K {
             block[80..82].copy_from_slice(&scale.to_le_bytes());
             block[82..].copy_from_slice(&scale.to_le_bytes());

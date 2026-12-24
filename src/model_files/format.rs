@@ -69,6 +69,7 @@ number_formats! {
     Q5_K 256 176,
     Q6_K 256 210,
     Q8_K 256 292,
+    Q8_F32 256 260,
     IQ2_XXS 256 66,
     IQ2_XS 256 74,
     IQ3_XXS 256 98,

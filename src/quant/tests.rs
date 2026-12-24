@@ -360,6 +360,15 @@ proptest! {
         }
     }
 
+    /// The f32 scale is taken as it is, where f16 would round it.
+    #[test]
+    fn q8_f32_values_are_their_levels_times_the_scale(scale in -1.0_f32..1.0, levels in vec(any::<i8>(), 256)) {
+        let mut block = scale.to_le_bytes().to_vec();
+        block.extend(levels.iter().map(|level| level.cast_unsigned()));
+        let values: Vec<f32> = levels.iter().map(|&level| f32::from(level) * scale).collect();
+        prop_assert_eq!(decode(NumberFormat::Q8_F32, &block), values);
+    }
+
     /// Blocks decode on their own: a run of blocks decodes as each block does alone.
     #[test]
     fn blocks_decode_independently(blocks in vec(vec(any::<u8>(), 56), 1..4)) {
