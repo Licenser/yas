@@ -83,6 +83,8 @@ pub struct MoeSizes {
     pub scale: f32,
     /// What the router's bias is added to.
     pub biased: Biased,
+    /// Whether the file holds routed experts in STQ.
+    pub in_stq: bool,
 }
 
 /// The indexer that picks the rows attention reads once there are many.
@@ -265,6 +267,7 @@ fn moe(read: &Settings, hidden: usize) -> Result<MoeSizes, ConfigError> {
         latent: read.size("moe_latent_size")?,
         scale: read.float("expert_weights_scale")?,
         biased,
+        in_stq: false,
     })
 }
 

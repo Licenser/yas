@@ -30,6 +30,7 @@ use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
     Lane, Roundings, Slice, TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
+    stq_product_bytes,
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
@@ -2208,9 +2209,18 @@ fn steps_in<'m>(matrices: &[Matrices<&'m GpuMatrix>]) -> Vec<Vec<&'m GpuMatrix>>
 }
 
 /// GPU memory that a token's picks take while they run: `used` experts of `hidden` activations, for
-/// rows `dim` wide.
-pub(crate) fn token_bytes(dim: usize, hidden: usize, used: usize) -> usize {
-    used * ((2 * hidden + dim) * size_of::<f32>() + int8_row_bytes(hidden))
+/// rows `dim` wide, some of them `in_stq` or none.
+pub(crate) fn token_bytes(dim: usize, hidden: usize, used: usize, in_stq: bool) -> usize {
+    let floats = |count: usize| count * size_of::<f32>();
+    let each = if in_stq {
+        // The gate and the up run together, the down after them.
+        let inner = 2 * (stq_product_bytes(hidden, dim) + floats(hidden));
+        let down = floats(hidden) + stq_product_bytes(dim, hidden) + floats(dim);
+        inner.max(down)
+    } else {
+        floats(2 * hidden + dim) + int8_row_bytes(hidden)
+    };
+    used * each
 }
 
 /// The expert of each of `groups` and how many tokens picked it.

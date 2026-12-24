@@ -274,6 +274,12 @@ impl Piece {
     }
 }
 
+/// GPU memory beside its input and output that a token's product takes with a matrix in STQ of `rows` by `cols`:
+/// its input in f16 and its sums. Launches of few tokens add a few MiB in all for their columns' parts.
+pub(crate) fn stq_product_bytes(rows: usize, cols: usize) -> usize {
+    cols * size_of::<f16>() + rows * size_of::<f32>()
+}
+
 /// A launch of blocks that each take [`ROW_VALUES`] of one of `rows` rows of `width` values.
 fn by_row(rows: usize, width: usize) -> LaunchConfig {
     LaunchConfig {

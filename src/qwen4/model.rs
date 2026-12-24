@@ -353,7 +353,8 @@ impl<'a> Model<'a> {
             profile,
             ..Settings::default()
         };
-        let config = Config::from_metadata(files.metadata())?;
+        let mut config = Config::from_metadata(files.metadata())?;
+        config.moe.in_stq = files.in_stq();
         Self::load_among(files, None, config, drafts, Places::new(gpus, settings)?)
     }
 

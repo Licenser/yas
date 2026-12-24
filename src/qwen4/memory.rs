@@ -49,7 +49,7 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     let index = floats(2 * i.heads * i.head_dim + i.top_k / i.ratio + 1);
     let attention = heads * a.head_dim + index + listed_bytes(i.top_k / i.ratio, i.ratio);
     // The outputs, and the tokens' rows and sums of the experts elsewhere.
-    let moe = floats(3 * dim) + experts::token_bytes(dim, m.hidden, m.used);
+    let moe = floats(3 * dim) + experts::token_bytes(dim, m.hidden, m.used, m.in_stq);
     let parts = [read, ngrams, config.delta.token_bytes(), attention, moe];
     let layer = input + parts.into_iter().max().unwrap_or(0);
     if !next {

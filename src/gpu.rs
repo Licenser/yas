@@ -32,6 +32,7 @@ use handles::{Host, Waits};
 use picked::{Picked, PickedBy};
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
+pub(crate) use stq::stq_product_bytes;
 pub use values::{DeviceRepr, ValidAsZeroBits};
 
 #[cfg(test)]

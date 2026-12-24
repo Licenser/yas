@@ -197,6 +197,21 @@ impl Architecture {
         }
     }
 
+    /// The architecture, its experts stored as `files` hold them.
+    fn stored_as(self, files: &ModelFiles) -> Self {
+        match self {
+            Self::Qwen4(mut config) => {
+                config.moe.in_stq = files.in_stq();
+                Self::Qwen4(config)
+            }
+            Self::NemoChonk(mut config) => {
+                config.moe.in_stq = files.in_stq();
+                Self::NemoChonk(config)
+            }
+            Self::DeepSeek(_) => self,
+        }
+    }
+
     /// The number of the next-token layer, where the model can have one: that after its own.
     fn next_layer(&self) -> Option<usize> {
         match self {
@@ -456,6 +471,7 @@ impl Opened {
             ) => architecture.join(&mut files, path, drafter)?,
             _ => None,
         };
+        architecture = architecture.stored_as(&files);
         if let Some(loras) = &loras {
             loras.fit(&files)?;
         }

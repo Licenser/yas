@@ -9,10 +9,11 @@ use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::logits::Needs;
 use crate::model::asked::tests::nothing;
 use crate::model::{self, Model, Sequence};
-use crate::model_files::fixture::{model, parts};
+use crate::model_files::fixture::{model, parts, spec};
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
+use crate::quant::stq::Rate;
 use crate::tokens::TokenId;
 use crate::{nemochonk, qwen4};
 use std::fs;
@@ -54,6 +55,34 @@ fn an_unknown_architecture_is_refused_by_name() {
         error.to_string(),
         "yas does not run the model's architecture perceptron, only deepseek41, qwen4exp, nemochonk"
     );
+}
+
+/// The longest pass of a model whose files hold experts in STQ is given more room than that of the same model
+/// with all experts in rows.
+#[test]
+fn experts_in_stq_widen_the_room_of_a_pass() {
+    let holding = |kind: NumberFormat| {
+        let bytes = 256 / kind.layout().block * kind.layout().bytes;
+        model(
+            &[],
+            &[spec("blk.0.ffn_up.0.weight", kind, &[256], vec![0; bytes])],
+        )
+    };
+    let in_rows = holding(NumberFormat::Q4_K);
+    let in_stq = holding(NumberFormat::STQ(Rate::new(48).unwrap()));
+    for (settings, used) in [
+        (qwen4::fixture::metadata(), "qwen4exp.expert_used_count"),
+        (
+            nemochonk::fixture::metadata("score"),
+            "nemochonk.expert_used_count",
+        ),
+    ] {
+        // As many picks as make the experts the widest part of a layer.
+        let settings = Metadata::from_iter(settings).with(used, Value::U32(8));
+        let room = |files| Architecture::of(&settings).unwrap().stored_as(files).room();
+        assert_eq!(room(&in_rows), Architecture::of(&settings).unwrap().room());
+        assert!(room(&in_stq) > room(&in_rows));
+    }
 }
 
 /// Opens the tiny model with what is `asked`.

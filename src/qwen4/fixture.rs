@@ -53,7 +53,7 @@ const BUCKET: u64 = 251;
 /// The settings of the made model: an attention layer, which adds the per-layer embedding, between
 /// two delta nets, and an attention layer that predicts the next token. Counts and widths that mean
 /// different things are different numbers where the kernels let them.
-fn metadata() -> Vec<(String, Value)> {
+pub fn metadata() -> Vec<(String, Value)> {
     let u32s = |values: &[u32]| Value::Array(values.iter().copied().map(Value::U32).collect());
     let u64s = |values: &[u64]| Value::Array(values.iter().copied().map(Value::U64).collect());
     let delta = [true, false, true, false];

@@ -74,7 +74,7 @@ pub const EXPERTS: usize = 10;
 /// The settings of the made model: a dense layer, two blocks that end in experts, one after an
 /// attention layer and one after a delta net and a bare layer, a dense layer, and the next-token
 /// layer. The bias of its routers goes to the `space` named.
-fn metadata(space: &str) -> Vec<(String, Value)> {
+pub fn metadata(space: &str) -> Vec<(String, Value)> {
     let each = |values: [u32; 6]| Value::Array(values.map(Value::U32).to_vec());
     let mut pairs = vec![(
         "general.architecture".into(),

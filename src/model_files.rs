@@ -310,6 +310,12 @@ impl ModelFiles {
         self.absent.as_ref()
     }
 
+    /// Whether some of the tensors are in STQ.
+    pub(crate) fn in_stq(&self) -> bool {
+        let mut kinds = self.tensors.0.values().map(|placed| placed.kind);
+        kinds.any(|kind| matches!(kind, NumberFormat::STQ(_)))
+    }
+
     /// Every tensor, by name, in no particular order.
     pub fn tensors(&self) -> impl Iterator<Item = (&str, TensorRef<'_>)> {
         self.tensors

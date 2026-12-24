@@ -81,6 +81,8 @@ pub struct MoeSizes {
     pub used: usize,
     pub hidden: usize,
     pub shared_hidden: usize,
+    /// Whether the file holds routed experts in STQ.
+    pub in_stq: bool,
 }
 
 /// The copies of the residual stream and the rank of the gates that read them.
@@ -285,6 +287,7 @@ fn moe(read: &Settings) -> Result<MoeSizes, ConfigError> {
         used,
         hidden: read.size("expert_feed_forward_length")?,
         shared_hidden: read.size("expert_shared_feed_forward_length")?,
+        in_stq: false,
     })
 }
 

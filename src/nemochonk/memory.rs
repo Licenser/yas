@@ -49,8 +49,9 @@ pub(super) fn token_bytes(config: &Config, next: bool) -> usize {
         Some(Feed::Dense { hidden }) => Some(network(hidden)),
         _ => None,
     });
-    let routed =
-        experts::token_bytes(m.latent, m.hidden, m.used) + both(2 * m.latent) + floats(dim);
+    let routed = experts::token_bytes(m.latent, m.hidden, m.used, m.in_stq)
+        + both(2 * m.latent)
+        + floats(dim);
     let experts = network(m.hidden).max(floats(dim) + routed);
     let streams = floats(config.streams * dim);
     let trunk = both(m.latent) + dense.chain([mixer, experts]).max().unwrap_or(0);
