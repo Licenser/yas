@@ -1,3 +1,4 @@
+use super::picked::Picked;
 use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix,
     INLINE_FILLED, INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES, OfKind,
@@ -398,6 +399,67 @@ pub(super) fn rows_for(
     (roundings.each(|rounding| gpu.rounded(rounding, x, cols))).unwrap()
 }
 
+/// Asserts that the products of `picked`, one token's picks of matrices of `kind`, are the floats of
+/// the matrices' own single-token kernels.
+pub(super) fn assert_picked_as_alone(gpu: &Gpu, kind: NumberFormat, picked: Picked) {
+    const PLACES: usize = 16;
+    let Picked {
+        rows,
+        cols,
+        count,
+        runs,
+        tokens,
+        per_row,
+        awaited,
+        ..
+    } = picked;
+    assert_eq!(tokens, 1);
+    let mut rng = StdRng::seed_from_u64(7);
+    let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+    let on: [GpuMatrix; 3] = std::array::from_fn(|_| {
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+            .unwrap()
+    });
+    let at = |place: usize| &on[place % on.len()];
+    let there: Vec<_> = (0..runs * PLACES).map(|place| Some(at(place))).collect();
+    let table = gpu.matrix_table(&there, None).unwrap();
+    let picks = sample(&mut rng, PLACES, count).into_vec();
+    let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
+    let x: Vec<f32> = (0..count / per_row * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let rounded = rows_for(gpu, &on.each_ref(), &gpu.upload(&x).unwrap(), cols);
+    let named = TokenPicks {
+        ids: &gpu.upload(&ids).unwrap(),
+        tokens,
+        per_row,
+        awaited,
+    };
+    let mut got = gpu.zeros(runs * count * rows).unwrap();
+    gpu.picked_int8_products(
+        &table,
+        named,
+        (&rounded, int8_row_bytes(cols)),
+        runs,
+        &mut got,
+    )
+    .unwrap();
+    let bits = |b: &Slice<f32>| -> Vec<u32> {
+        let floats = gpu.download(b).unwrap();
+        floats.iter().map(|v| v.to_bits()).collect()
+    };
+    for (i, got) in bits(&got).chunks_exact(rows).enumerate() {
+        let (run, pick) = (i / count, i % count);
+        let token = gpu.upload(&x[pick / per_row * cols..][..cols]).unwrap();
+        let mut alone = gpu.zeros(rows).unwrap();
+        at(run * PLACES + picks[pick])
+            .apply(gpu, &token, &mut alone)
+            .unwrap();
+        assert!(got == bits(&alone), "{kind:?}, product {i}");
+    }
+}
+
 fn int8_kind() -> impl Strategy<Value = NumberFormat> {
     select(&KINDS[1][..])
 }
@@ -682,7 +744,7 @@ proptest! {
 
 proptest! {
     // Each case starts kernels on the GPU.
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(ProptestConfig::with_cases(24))]
 
     /// Matrices that tokens pick on the GPU from a table give the floats the same matrices give when
     /// picked on the host, bit for bit, whichever tokens pick the same one, whether that is read once for
@@ -691,7 +753,11 @@ proptest! {
     #[test]
     fn matrices_picked_from_a_table_give_what_those_matrices_give(
         architecture in architecture(),
-        kinds in proptest::collection::vec(int8_kind(), 1..4),
+        // One token's kernel of `IQ4_NL` loads its words ahead.
+        kinds in prop_oneof![
+            1 => Just(vec![NumberFormat::IQ4_NL]),
+            2 => proptest::collection::vec(int8_kind(), 1..4),
+        ],
         count in 1..=MOST_MATRICES,
         used in 1..=MOST_MATRICES,
         // A token alone has a kernel of its own.

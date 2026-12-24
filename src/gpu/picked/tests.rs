@@ -1,5 +1,7 @@
 use super::{LANES, Picked, PickedBy, ROWS, rounds_of};
-use crate::gpu::packed_lanes;
+use crate::gpu::tests::assert_picked_as_alone;
+use crate::gpu::{in_turn, packed_lanes};
+use crate::model_files::NumberFormat;
 use proptest::prelude::*;
 
 /// Bytes of shared memory a block may take, those of the tables of `IQ2_S`, and none for `IQ4_NL`.
@@ -133,6 +135,17 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
 fn rows_that_spread_have_a_chunk_for_every_turn() {
     for cols in (64..=1 << 15).step_by(64) {
         assert!(packed_lanes(cols) != LANES || cols / 64 >= 32, "{cols}");
+    }
+}
+
+/// One token's downs of Flash-Next are the floats of their own single-token kernels, in the types its
+/// files hold them in.
+#[test]
+fn a_tokens_downs_are_the_single_token_kernels() {
+    for gpu in in_turn() {
+        for kind in [NumberFormat::IQ4_NL, NumberFormat::Q2_0] {
+            assert_picked_as_alone(gpu, kind, FLASH_NEXT_DOWNS);
+        }
     }
 }
 

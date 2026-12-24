@@ -1,6 +1,6 @@
 use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
 use crate::gpu::picked::{Picked, PickedBy};
-use crate::gpu::tests::rows_for;
+use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
     FEW_TOKENS, Form, Gpu, GpuMatrix, Roundings, TokenPicks, each_architecture, gpu_of, spreading,
 };
@@ -368,4 +368,30 @@ fn grouped(
     let out = gpu.download(&out).unwrap();
     let of = |&(first, take): &(usize, usize)| bits(&out[first * rows..(first + take) * rows]);
     spans.iter().map(of).collect()
+}
+
+/// One token's twenty gates and ups of Flash-Next spread to the floats of their own single-token
+/// kernels, in each type: more rows than a launch's warps take at once, so that some take a second.
+#[test]
+fn a_tokens_gates_and_ups_are_the_single_token_kernels() {
+    let picked = Picked {
+        rows: 640,
+        cols: 2560,
+        count: 10,
+        runs: 2,
+        tokens: 1,
+        per_row: 10,
+        awaited: true,
+        aside: None,
+    };
+    for gpu in each_architecture() {
+        for kind in FEW_BIT {
+            let weights = WeightType::of(kind).unwrap();
+            if gpu.spreads_picked(weights).is_none() {
+                continue;
+            }
+            assert!(spreads(gpu, picked, weights), "{kind:?}");
+            assert_picked_as_alone(gpu, kind, picked);
+        }
+    }
 }
