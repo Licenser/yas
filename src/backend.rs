@@ -265,6 +265,9 @@ group! {
         stq_few,
         stq_many,
         stq_finish,
+        stq_prepare_picked,
+        stq_few_picked,
+        stq_finish_picked,
     }
 }
 

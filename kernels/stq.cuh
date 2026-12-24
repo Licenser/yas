@@ -47,18 +47,30 @@ struct StqPiece {
     uint32_t words, factor, turn, masks[2];
 };
 
+// The piece of pick `pick`, a token's of its own: each run of `count` picks takes from the next `span` matrices of
+// `table`, pieces of a token each, or of none where there is no matrix, those that `ids` names.
+__device__ __forceinline__ StqPiece stq_picked(const StqPiece* table, const uint32_t* ids, uint32_t pick, int count,
+                                               int span) {
+    StqPiece piece = table[pick / count * span + ids[pick % count]];
+    piece.first = pick;
+    return piece;
+}
+
+// The f16 that scale the columns of the piece's matrix, before those that scale its rows.
+__device__ __forceinline__ const __half* stq_scales(const StqPiece& piece, int rows, int cols) {
+    return reinterpret_cast<const __half*>(piece.tiles) + static_cast<size_t>(rows) * cols / 128 * piece.words;
+}
+
 // The most words of a tile whose lanes each find their four windows within 32 bits.
 constexpr uint32_t STQ_NARROW = 21;
 
-// Block (row of `out`, 1,024 values), a warp 128 of them: the tokens that `rows` names, scaled and rotated, as f16. Of
-// each 32 columns those that a lane holds of two tiles' fragments lie together: 0, 1, 8, 9, 16, 17, 24, 25, 2 ...
-extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const float* x, const StqRow* rows,
-                                                              int cols) {
+// Block (row of `out`, 1,024 values), a warp 128 of them: the token `from`, scaled and rotated, as f16. Of each 32
+// columns those that a lane holds of two tiles' fragments lie together: 0, 1, 8, 9, 16, 17, 24, 25, 2 ...
+__device__ __forceinline__ void stq_prepare_row(__half* out, const float* x, StqRow from, int cols) {
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS, lane = threadIdx.x % 32;
     if (at - lane * NEIGHBOURS >= cols) {
         return;
     }
-    const StqRow from = rows[blockIdx.x];
     float values[NEIGHBOURS];
     load_neighbours(x + static_cast<size_t>(from.row) * cols, cols, at, values);
     stq_scale(values, from.scales + at);
@@ -71,16 +83,36 @@ extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const
     }
 }
 
+// The tokens that `rows` names.
+extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const float* x, const StqRow* rows,
+                                                              int cols) {
+    stq_prepare_row(out, x, rows[blockIdx.x], cols);
+}
+
+// The tokens of the picks that have a matrix, `per_row` picks in turn the same one's.
+extern "C" __global__ void __launch_bounds__(256) stq_prepare_picked(__half* out, const float* x, const StqPiece* table,
+                                                                     const uint32_t* ids, int rows, int cols,
+                                                                     int per_row, int count, int span) {
+    const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);
+    if (piece.count > 0) {
+        stq_prepare_row(out, x, {stq_scales(piece, rows, cols), blockIdx.x % count / per_row}, cols);
+    }
+}
+
 // Block (row of `sums`, 1,024 values), a warp 128 of them: the row, in `parts` parts `stride` floats apart, added up,
-// rotated and scaled into the row of `out` that `rows` names.
-extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows,
-                                                             int width, int parts, size_t stride) {
+// rotated and scaled into the row `to` of `out`, zeros where `to` has no scales.
+__device__ __forceinline__ void stq_finish_row(float* out, const float* sums, StqRow to, int width, int parts,
+                                               size_t stride) {
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS, lane = threadIdx.x % 32;
     if (at - lane * NEIGHBOURS >= width) {
         return;
     }
-    const StqRow to = rows[blockIdx.x];
     float values[NEIGHBOURS] = {};
+    float4* into = reinterpret_cast<float4*>(out + static_cast<size_t>(to.row) * width + at);
+    if (to.scales == nullptr) {
+        *into = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     for (int p = 0; p < parts; ++p) {
         float its[NEIGHBOURS];
         load_neighbours(sums + p * stride + static_cast<size_t>(blockIdx.x) * width, width, at, its);
@@ -91,8 +123,23 @@ extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const f
     }
     rotate_run(values, lane);
     stq_scale(values, to.scales + at);
-    *reinterpret_cast<float4*>(out + static_cast<size_t>(to.row) * width + at) =
-        make_float4(values[0], values[1], values[2], values[3]);
+    *into = make_float4(values[0], values[1], values[2], values[3]);
+}
+
+// Into the rows of `out` that `rows` names.
+extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows,
+                                                             int width, int parts, size_t stride) {
+    stq_finish_row(out, sums, rows[blockIdx.x], width, parts, stride);
+}
+
+// Into a row of `out` for each pick, zeros for one that has no matrix.
+extern "C" __global__ void __launch_bounds__(256) stq_finish_picked(float* out, const float* sums,
+                                                                    const StqPiece* table, const uint32_t* ids,
+                                                                    int width, int cols, int parts, size_t stride,
+                                                                    int count, int span) {
+    const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);
+    const __half* scales = piece.count > 0 ? stq_scales(piece, width, cols) + cols : nullptr;
+    stq_finish_row(out, sums, {scales, blockIdx.x}, width, parts, stride);
 }
 
 // Where a lane finds its four windows in a tile: the two words that hold each 4 / SPANS of them, how far down the 32
@@ -253,21 +300,40 @@ __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x,
     }
 }
 
+// The sums of a piece at any rate.
+template <Architecture Arch, int EIGHTS>
+__device__ __forceinline__ void stq_piece(StqPiece piece, const __half* x, float* out, int rows, int cols,
+                                          int parts, size_t stride, uint4 (&chunk)[64]) {
+    if (piece.words <= STQ_NARROW) {
+        stq_sums<Arch, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, chunk);
+    } else {
+        stq_sums<Arch, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, chunk);
+    }
+}
+
 // The sums of pieces of up to 8 EIGHTS tokens, whatever their rates, in blocks of a warp, BLOCKS of them at once on a
 // multiprocessor: as many as leave a lane registers for what it fetches ahead.
 #define STQ_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                      \
     extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                      \
         name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride) { \
         __shared__ uint4 chunk[64];                                                                               \
-        const StqPiece piece = pieces[blockIdx.y];                                                                \
-        if (piece.words <= STQ_NARROW) {                                                                          \
-            stq_sums<Arch, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, chunk);                           \
-        } else {                                                                                                  \
-            stq_sums<Arch, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, chunk);                           \
-        }                                                                                                         \
+        stq_piece<Arch, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride, chunk);                    \
     }
 
-// The kernels of an architecture for up to 8 and up to 32 tokens a piece.
-#define STQ_KERNELS(Arch)          \
-    STQ_SUMS(Arch, stq_few, 1, 16) \
-    STQ_SUMS(Arch, stq_many, 4, 10)
+// The sums of the picks that have a matrix.
+#define STQ_PICKED_SUMS(Arch, name, BLOCKS)                                                                         \
+    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                        \
+        name(const StqPiece* table, const uint32_t* ids, const __half* x, float* out, int rows, int cols, int parts, \
+             size_t stride, int count, int span) {                                                                  \
+        __shared__ uint4 chunk[64];                                                                                 \
+        const StqPiece piece = stq_picked(table, ids, blockIdx.y, count, span);                                     \
+        if (piece.count > 0) {                                                                                      \
+            stq_piece<Arch, 1>(piece, x, out, rows, cols, parts, stride, chunk);                                    \
+        }                                                                                                           \
+    }
+
+// The kernels of an architecture for up to 8 and up to 32 tokens a piece, and for picks.
+#define STQ_KERNELS(Arch)           \
+    STQ_SUMS(Arch, stq_few, 1, 16)  \
+    STQ_SUMS(Arch, stq_many, 4, 10) \
+    STQ_PICKED_SUMS(Arch, stq_few_picked, 16)

@@ -28,14 +28,26 @@ inline float4 stq_scaled(float4 values, ulong scales, int at) {
     return values * vload_half4(0, (__global const half*)scales + at);
 }
 
-// Block (row of `out`, 1,024 values), a warp 128 of them: the tokens that `rows` names, scaled and rotated, as f16. Of
-// each 32 columns those that a lane multiplies in two tiles lie together: 0, 1, 8, 9, 16, 17, 24, 25, 2 ...
-KERNEL void stq_prepare(__global ushort* out, __global const float* x, __global const StqRow* rows, int cols) {
+// The piece of pick `pick`, a token's of its own: each run of `count` picks takes from the next `span` matrices of
+// `table`, pieces of a token each, or of none where there is no matrix, those that `ids` names.
+inline StqPiece stq_picked(__global const StqPiece* table, __global const uint* ids, uint pick, int count, int span) {
+    StqPiece piece = table[pick / count * span + ids[pick % count]];
+    piece.first = pick;
+    return piece;
+}
+
+// The address of the f16 that scale the columns of the piece's matrix, before those that scale its rows.
+inline ulong stq_scales(const StqPiece* piece, int rows, int cols) {
+    return piece->tiles + (ulong)rows * cols / 64 * piece->words;
+}
+
+// Block (row of `out`, 1,024 values), a warp 128 of them: the token `from`, scaled and rotated, as f16. Of each 32
+// columns those that a lane multiplies in two tiles lie together: 0, 1, 8, 9, 16, 17, 24, 25, 2 ...
+inline void stq_prepare_row(__global ushort* out, __global const float* x, StqRow from, int cols) {
     const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
     if (at - LANE * NEIGHBOURS >= cols) {
         return;
     }
-    const StqRow from = rows[blockIdx_x];
     float4 values = load_neighbours(x + (size_t)from.row * cols, cols, at);
     values = rotate_run(stq_scaled(values, from.scales, at), LANE);
     __global ushort* to = out + (size_t)blockIdx_x * cols + at / 32 * 32;
@@ -46,20 +58,54 @@ KERNEL void stq_prepare(__global ushort* out, __global const float* x, __global 
     }
 }
 
+// The tokens that `rows` names.
+KERNEL void stq_prepare(__global ushort* out, __global const float* x, __global const StqRow* rows, int cols) {
+    stq_prepare_row(out, x, rows[blockIdx_x], cols);
+}
+
+// The tokens of the picks that have a matrix, `per_row` picks in turn the same one's.
+KERNEL void stq_prepare_picked(__global ushort* out, __global const float* x, __global const StqPiece* table,
+                               __global const uint* ids, int rows, int cols, int per_row, int count, int span) {
+    const StqPiece piece = stq_picked(table, ids, blockIdx_x, count, span);
+    if (piece.count > 0) {
+        const StqRow from = {stq_scales(&piece, rows, cols), blockIdx_x % count / per_row};
+        stq_prepare_row(out, x, from, cols);
+    }
+}
+
 // Block (row of `sums`, 1,024 values), a warp 128 of them: the row, in `parts` parts `stride` floats apart, added up,
-// rotated and scaled into the row of `out` that `rows` names.
-KERNEL void stq_finish(__global float* out, __global const float* sums, __global const StqRow* rows, int width,
-                       int parts, ulong stride) {
+// rotated and scaled into the row `to` of `out`, zeros where `to` has no scales.
+inline void stq_finish_row(__global float* out, __global const float* sums, StqRow to, int width, int parts,
+                           ulong stride) {
     const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
     if (at - LANE * NEIGHBOURS >= width) {
         return;
     }
-    const StqRow to = rows[blockIdx_x];
     float4 values = (float4)(0.0f);
+    __global float* into = out + (size_t)to.row * width + at;
+    if (to.scales == 0) {
+        vstore4(values, 0, into);
+        return;
+    }
     for (int p = 0; p < parts; ++p) {
         values += load_neighbours(sums + p * stride + (size_t)blockIdx_x * width, width, at);
     }
-    vstore4(stq_scaled(rotate_run(values, LANE), to.scales, at), 0, out + (size_t)to.row * width + at);
+    vstore4(stq_scaled(rotate_run(values, LANE), to.scales, at), 0, into);
+}
+
+// Into the rows of `out` that `rows` names.
+KERNEL void stq_finish(__global float* out, __global const float* sums, __global const StqRow* rows, int width,
+                       int parts, ulong stride) {
+    stq_finish_row(out, sums, rows[blockIdx_x], width, parts, stride);
+}
+
+// Into a row of `out` for each pick, zeros for one that has no matrix.
+KERNEL void stq_finish_picked(__global float* out, __global const float* sums, __global const StqPiece* table,
+                              __global const uint* ids, int width, int cols, int parts, ulong stride, int count,
+                              int span) {
+    const StqPiece piece = stq_picked(table, ids, blockIdx_x, count, span);
+    const StqRow to = {piece.count > 0 ? stq_scales(&piece, width, cols) + 2 * cols : 0, blockIdx_x};
+    stq_finish_row(out, sums, to, width, parts, stride);
 }
 
 // The two weights of `window`.
@@ -143,3 +189,14 @@ inline void stq_sums(const StqPiece* piece, uint eight, __global const ushort* x
 
 STQ_SUMS(stq_few)
 STQ_SUMS(stq_many)
+
+// The sums of the picks that have a matrix.
+KERNEL_HOLDING void stq_few_picked(__global const StqPiece* table, __global const uint* ids, __global const ushort* x,
+                                   __global float* out, int rows, int cols, int parts, ulong stride, int count,
+                                   int span) {
+    __local uint chunk[256];
+    const StqPiece piece = stq_picked(table, ids, blockIdx_y, count, span);
+    if (piece.count > 0) {
+        stq_sums(&piece, 0, x, out, rows, cols, parts, stride, chunk);
+    }
+}

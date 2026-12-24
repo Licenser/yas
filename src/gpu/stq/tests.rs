@@ -1,6 +1,6 @@
 use super::{CHUNK, MOST_PARTS, StqKernels};
-use crate::gpu::GpuMatrix;
 use crate::gpu::fixture::each_architecture;
+use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
 use crate::matrix::Matrix;
 use crate::quant::TURNED;
 use crate::quant::fixture::drawn_stq;
@@ -10,6 +10,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
+use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 
 /// What a row of products that no matrix gives holds before and after.
@@ -89,6 +90,52 @@ proptest! {
                 }
                 end = first + tokens;
             }
+        }
+    }
+    /// The matrices of any rates that a few tokens' picks name in each run of a table give the picks' rows, one a
+    /// token or one a pick, the very products they give by themselves, and zeros where a place has none.
+    #[test]
+    fn picked_products_are_those_of_the_matrices_named(
+        sides in [1_usize..4, 1_usize..4],
+        places in vec(prop::option::weighted(0.8, rate()), 4..12),
+        (runs, tokens, used) in (1_usize..3, 1..=FEW_TOKENS, 1_usize..5),
+        one_row: bool,
+        parts in 1..=MOST_PARTS,
+        seed: u64,
+    ) {
+        let [rows, cols] = sides.map(|runs| runs * TURNED);
+        let rng = &mut StdRng::seed_from_u64(seed);
+        let (span, count) = (places.len(), tokens * used);
+        // One place always has a matrix, as a table holds one at least.
+        let first = Rate::new(48);
+        let rates = (0..runs * span).map(|place| if place == 0 { first } else { places[place % span] });
+        let drawn: Vec<_> = rates.map(|rate| Some((rate?, drawn_stq(1.0, rate?, [cols, rows], rng)))).collect();
+        let picks: Vec<usize> = (0..tokens).flat_map(|_| sample(rng, span, used).into_vec()).collect();
+        let ids: Vec<u32> = picks.iter().map(|&pick| u32::try_from(pick).unwrap()).collect();
+        let per_row = if one_row { used } else { 1 };
+        let x: Vec<f32> = (0..count / per_row * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let listed: Vec<u32> = (0..runs * count).map(|at| u32::try_from(at % count / per_row).unwrap()).collect();
+        let parts = Some(parts.min(cols / CHUNK));
+        for gpu in each_architecture() {
+            let matrix = |(rate, [tiles, scales]): &(Rate, [Vec<u8>; 2])| {
+                gpu.matrix(&Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap()).unwrap()
+            };
+            let matrices: Vec<Option<GpuMatrix>> = drawn.iter().map(|drawn| drawn.as_ref().map(matrix)).collect();
+            let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
+            let table = gpu.matrix_table(&matrices, None).unwrap();
+            let kernels = StqKernels { gpu, functions: gpu.stq_kernels().unwrap() };
+            let (ids, x) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
+            let named = TokenPicks { ids, tokens, per_row, awaited: false };
+            let mut got = gpu.upload(&vec![LEFT; runs * count * rows]).unwrap();
+            kernels.picked(parts, &table, named, x, runs, &mut got).unwrap();
+            let there: Vec<_> = (0..runs * count)
+                .filter_map(|at| Some((matrices[at / count * span + picks[at % count]]?, (at, 1))))
+                .collect();
+            let mut want = gpu.zeros(runs * count * rows).unwrap();
+            kernels.products(parts, &there, (x, Some(&listed)), &mut want).unwrap();
+            let [got, want] = [got, want].map(|out| gpu.download(&out).unwrap());
+            let bits = |out: Vec<f32>| out.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            prop_assert_eq!(bits(got), bits(want));
         }
     }
 }

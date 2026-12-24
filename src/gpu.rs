@@ -1091,10 +1091,12 @@ struct PickedLaunch<'a> {
 }
 
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
-/// GPU, for a kernel of each type to pick among there.
+/// GPU, for a kernel of each type to pick among there, or matrices in STQ of one shape.
 pub(crate) struct MatrixTable {
-    /// The types there are.
+    /// The types there are, none for matrices in STQ.
     kinds: Vec<OfKind>,
+    /// Its matrices where they are in STQ.
+    stq: Option<stq::Listed>,
     rows: i32,
     cols: i32,
     /// The memory each place points into, held as long as its matrix is in the table; none for a gap.
@@ -1134,8 +1136,13 @@ impl MatrixTable {
     }
 
     /// Columns of each matrix.
-    fn cols(&self) -> usize {
+    pub(crate) fn cols(&self) -> usize {
         self.cols.unsigned_abs() as usize
+    }
+
+    /// Whether its matrices are in STQ, for [`Gpu::picked_stq_products`].
+    pub(crate) fn is_in_stq(&self) -> bool {
+        self.stq.is_some()
     }
 
     /// The zeros that stand for a matrix that is none: as many as one of the smallest type has bytes.
@@ -1145,16 +1152,39 @@ impl MatrixTable {
 
     /// The bytes of the matrices of all places, a gap's zeros included.
     pub(crate) fn all_bytes(&self) -> usize {
-        self.kinds.iter().map(OfKind::all_bytes).sum()
+        let in_stq = (self.stq.as_ref()).map_or(0, |stq| stq.all_bytes(self.rows(), self.cols()));
+        self.kinds.iter().map(OfKind::all_bytes).sum::<usize>() + in_stq
     }
 
-    /// Whether `matrix` is of the table's shape and one of its types.
+    /// Whether `matrix` is of the table's shape and one of its types, or in STQ as the others.
     pub(crate) fn takes(&self, matrix: &GpuMatrix) -> bool {
-        (matrix.rows, matrix.cols) == (self.rows, self.cols)
-            && self
-                .kinds
-                .iter()
-                .any(|of| Kind::Rows(of.kind) == matrix.kind)
+        let kind = match matrix.kind {
+            Kind::Rows(kind) => self.kinds.iter().any(|of| of.kind == kind),
+            Kind::Stq(_) => self.is_in_stq(),
+        };
+        (matrix.rows, matrix.cols) == (self.rows, self.cols) && kind
+    }
+
+    /// How many matrices each of its `runs` equal runs has, for the picks of a few tokens to name in each.
+    ///
+    /// # Panics
+    ///
+    /// When `picks` is empty or not as many for each of at most [`FEW_TOKENS`] tokens, or the table lacks a matrix
+    /// let go of or is not `runs` equal runs.
+    fn run_for(&self, picks: &TokenPicks, runs: usize) -> usize {
+        let count = picks.ids.len();
+        assert!(
+            (1..=FEW_TOKENS).contains(&picks.tokens) && count.is_multiple_of(picks.tokens),
+            "as many picks for each of a few tokens"
+        );
+        assert!(count > 0 && picks.per_row > 0, "some picks");
+        assert!(self.is_whole(), "a matrix in every place");
+        let matrices = self.len();
+        assert!(
+            runs > 0 && matrices.is_multiple_of(runs),
+            "{runs} equal runs of {matrices} matrices"
+        );
+        matrices / runs
     }
 
     /// Lets go of the matrix at `place` and of its memory: no kernel picks from the table until
@@ -1906,6 +1936,16 @@ impl Gpu {
         })
     }
 
+    /// Whether [`Gpu::matrix_table`] takes `matrices`: those that [`Gpu::multiplies_singles`] takes, or ones in
+    /// STQ of one shape.
+    pub(crate) fn picks_among(&self, matrices: &[&GpuMatrix]) -> bool {
+        let in_stq = |first: &&GpuMatrix| {
+            let alike = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
+            matrices.iter().all(|m| m.is_in_stq() && alike(m))
+        };
+        self.multiplies_singles(matrices) || matrices.first().is_some_and(in_stq)
+    }
+
     /// Multiplies each of `matrices` with an int8 row of `rounded`, `stride` bytes after the row of
     /// the matrix before, into its rows of `out`, a matrix's after another's: in the fewest launches
     /// their types and number allow.
@@ -2140,8 +2180,9 @@ impl Gpu {
     }
 
     /// The table of `matrices`, of one shape that the GPU multiplies a single token with in int8, for
-    /// [`Gpu::picked_int8_products`] to pick among on the GPU. `gap`, zeros at least as many as a
-    /// matrix of the smallest type has bytes, stands for each that is none: its products are zeros.
+    /// [`Gpu::picked_int8_products`] to pick among on the GPU, or in STQ, for [`Gpu::picked_stq_products`]. The
+    /// products of each that is none are zeros: multiplied in int8, `gap` stands for it, zeros at least as many
+    /// as a matrix of the smallest type has bytes.
     ///
     /// # Errors
     ///
@@ -2158,13 +2199,12 @@ impl Gpu {
     ) -> Result<MatrixTable, GpuError> {
         let there: Vec<&GpuMatrix> = matrices.iter().copied().flatten().collect();
         let first = *there.first().expect("a matrix for the table");
-        assert!(
-            self.multiplies_singles(&there),
-            "int8 matrices of one shape"
-        );
+        assert!(self.picks_among(&there), "matrices of one shape to pick");
+        let stq = (first.is_in_stq())
+            .then(|| stq::Listed::of(self, matrices.len()))
+            .transpose()?;
         let mut kinds: Vec<OfKind> = Vec::new();
-        for matrix in there {
-            let kind = matrix.row_type();
+        for (matrix, kind) in there.iter().filter_map(|m| Some((m, m.kind()?))) {
             if kinds.iter().all(|of| of.kind != kind) {
                 kinds.push(OfKind {
                     kind,
@@ -2178,6 +2218,7 @@ impl Gpu {
         kinds.sort_by_key(|of| of.bytes);
         let mut table = MatrixTable {
             kinds,
+            stq,
             rows: first.rows,
             cols: first.cols,
             held: vec![None; matrices.len()],
@@ -2207,11 +2248,15 @@ impl Gpu {
         for &place in &table.open {
             let matrix = matrix(place);
             table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
+            assert!(
+                matrix.is_none_or(|matrix| table.takes(matrix)),
+                "a matrix of the table's shape and types"
+            );
+            if let Some(stq) = &mut table.stq {
+                stq.put(self, place, matrix);
+                continue;
+            }
             let (kind, address) = if let Some(matrix) = matrix {
-                assert!(
-                    table.takes(matrix),
-                    "a matrix of the table's shape and types"
-                );
                 let base = matrix.memory.device_ptr(&self.stream).0;
                 (matrix.row_type(), base + matrix.at.start as u64)
             } else {
@@ -2228,6 +2273,9 @@ impl Gpu {
         // Small enough to pass the copies of experts that are queued.
         for of in &mut table.kinds {
             self.upload_into(&of.addresses, &mut of.on_gpu.slice_mut(..))?;
+        }
+        if let Some(stq) = &mut table.stq {
+            stq.send(self)?;
         }
         table.open.clear();
         Ok(())
@@ -2278,18 +2326,8 @@ impl Gpu {
             ..
         } = picks;
         let count = picks.ids.len();
-        assert!(
-            (1..=FEW_TOKENS).contains(&tokens) && count.is_multiple_of(tokens),
-            "as many picks for each of a few tokens"
-        );
-        assert!(table.is_whole(), "a matrix in every place");
-        let matrices = table.len();
-        assert!(
-            runs > 0 && matrices.is_multiple_of(runs),
-            "{runs} equal runs of {matrices} matrices"
-        );
+        let span = table.run_for(&picks, runs);
         let (rows, cols) = (table.rows.unsigned_abs(), table.cols());
-        assert!(count > 0 && per_row > 0, "some picks");
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
         let picked = Picked {
             rows: rows as usize,
@@ -2311,7 +2349,7 @@ impl Gpu {
             let spreads = (stride == int8_row_bytes(cols))
                 .then(|| self.spreads_picked(of.kind))
                 .flatten();
-            let bytes = runs * count * of.all_bytes() / matrices;
+            let bytes = count * of.all_bytes() / span;
             let by = match picked.by(spreads.map(|spreads| spreads.tables), self.spread_shared) {
                 // Packed rows also share a read among up to four picks of their matrix.
                 PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => PickedBy::Packed {

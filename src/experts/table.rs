@@ -5,7 +5,8 @@ use crate::experts::activation::Activation;
 use crate::experts::card::Card;
 use crate::experts::matrices::Matrices;
 use crate::experts::{
-    Choice, Copies, ExpertId, Inputs, Moe, Pick, Picked, Spread, Sums, activated_to_int8, picked_of,
+    Choice, Copies, ExpertId, Inputs, Moe, Pick, Picked, Spread, Sums, activate_steps,
+    activated_to_int8, picked_of,
 };
 use crate::gpu::{
     Beside, Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
@@ -13,7 +14,7 @@ use crate::gpu::{
 };
 #[cfg(feature = "glados-program")]
 use crate::program;
-use crate::rows::RowKernels;
+use crate::rows::{Activated, RowKernels};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,8 @@ pub(super) struct Table {
 
 impl Table {
     /// The table of `copies` on `gpu`, when there are some and the GPU multiplies a single token with
-    /// them in int8, all of one shape, whatever their types; `gap` holds the zeros of every table, grown where short.
+    /// them in int8, whatever their types, or in STQ at any rates, all of one shape; `gap` holds the zeros of every
+    /// table, grown where short.
     ///
     /// # Errors
     ///
@@ -56,7 +58,7 @@ impl Table {
             matrices.iter().map(|m| Some(m.as_ref()?.down)).collect();
         let together = |matrices: &[Option<&GpuMatrix>]| {
             let there: Vec<&GpuMatrix> = matrices.iter().copied().flatten().collect();
-            gpu.multiplies_singles(&there)
+            gpu.picks_among(&there)
         };
         let one = there().all(|expert| expert.activation == activation);
         if !(one && together(&inner) && together(&downs)) {
@@ -64,7 +66,8 @@ impl Table {
         }
         if copies.count() < copies.experts.len() {
             let matrices = inner.iter().chain(&downs).flatten();
-            let most = matrices.map(|m| m.bytes().len()).max().unwrap_or(0);
+            let by_zeros = matrices.filter(|matrix| !matrix.is_in_stq());
+            let most = by_zeros.map(|m| m.bytes().len()).max().unwrap_or(0);
             grow(gap, gpu, most)?;
         }
         Ok(Some(Self {
@@ -133,12 +136,22 @@ impl Table {
         Ok(true)
     }
 
+    /// The tokens of `x`, each `dim` values, as the inner matrices read them.
+    fn read<'t>(&self, gpu: &Gpu, x: Tokens<'t>, dim: usize) -> Result<Rows<'t>, GpuError> {
+        if self.inner.is_in_stq() {
+            return Ok(Rows::Floats(x.floats().expect("the tokens in f32")));
+        }
+        let roundings = self.inner.roundings();
+        let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;
+        Ok(Rows::Int8(rounded))
+    }
+
     /// The outputs of the experts that `picks` name, each times its one of `weights`: the picks read
-    /// the rows of `rounded`, `stride` bytes apart.
+    /// the tokens' `rows`.
     fn products(
         &self,
         kernels: &RowKernels,
-        (rounded, stride): (&EachRounding<Int8Rows>, usize),
+        rows: &Rows,
         picks: TokenPicks,
         weights: &Slice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -147,19 +160,25 @@ impl Table {
         let steps = self.activation.inner();
         // SAFETY: the products write every float before the activation reads it.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(steps * count * hidden) }?;
-        gpu.picked_int8_products(&self.inner, picks, (rounded, stride), steps, &mut hiddens)?;
-        let stride = int8_row_bytes(hidden);
+        rows.picked(gpu, &self.inner, picks, steps, &mut hiddens)?;
         let (weights, by) = (weights.slice(..), self.activation);
-        let activated = activated_to_int8(
-            kernels,
-            &mut hiddens,
-            hidden,
-            &weights,
-            by,
-            self.downs.roundings(),
-            None,
-            count,
-        )?;
+        let activated = if self.downs.is_in_stq() {
+            let to = Activated::InPlace(None);
+            activate_steps(kernels, &mut hiddens, hidden, &weights, by, to)?;
+            Rows::Floats(&hiddens)
+        } else {
+            let roundings = self.downs.roundings();
+            Rows::Int8(activated_to_int8(
+                kernels,
+                &mut hiddens,
+                hidden,
+                &weights,
+                by,
+                roundings,
+                None,
+                count,
+            )?)
+        };
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
         let picks = TokenPicks {
@@ -167,14 +186,42 @@ impl Table {
             awaited: false,
             ..picks
         };
-        gpu.picked_int8_products(&self.downs, picks, (&activated, stride), 1, &mut products)?;
+        activated.picked(gpu, &self.downs, picks, 1, &mut products)?;
         Ok(products)
+    }
+}
+
+/// Rows one after another, as the matrices of a [`MatrixTable`] read them.
+enum Rows<'t> {
+    Int8(EachRounding<Int8Rows<'t>>),
+    /// For matrices in STQ.
+    Floats(&'t Slice<f32>),
+}
+
+impl Rows<'_> {
+    /// Writes into `out` the products of the matrices of `table` that `picks` name in each of its `runs`, each
+    /// with its row of these.
+    fn picked(
+        &self,
+        gpu: &Gpu,
+        table: &MatrixTable,
+        picks: TokenPicks,
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        match self {
+            Self::Int8(rounded) => {
+                let stride = int8_row_bytes(table.cols());
+                gpu.picked_int8_products(table, picks, (rounded, stride), runs, out)
+            }
+            Self::Floats(x) => gpu.picked_stq_products(table, picks, x, runs, out),
+        }
     }
 }
 
 /// Has `gap` hold at least `bytes` zeros on `gpu`.
 fn grow(gap: &mut Option<Arc<Buffer<u8>>>, gpu: &Gpu, bytes: usize) -> Result<(), GpuError> {
-    if gap.as_ref().is_none_or(|gap| gap.len() < bytes) {
+    if gap.as_ref().map_or(0, |gap| gap.len()) < bytes {
         *gap = Some(Arc::new(gpu.lasting_zeros(bytes)?));
     }
     Ok(())
@@ -245,17 +292,15 @@ impl<'a> Moe<'a> {
         let back = learns.then(|| gpu.fork(back)).transpose()?;
         let back = back.map(Beside::leave);
         let table = card.table(self.row).expect("a layer with a table");
-        let roundings = table.inner.roundings();
-        let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;
+        let rows = table.read(gpu, x, dim)?;
         let picks = TokenPicks {
             ids,
             tokens,
             per_row: used,
             awaited: true,
         };
-        let rows = (&rounded, int8_row_bytes(dim));
         let bytes = table.over(tokens, used);
-        let products = || table.products(&card.kernels, rows, picks, weights);
+        let products = || table.products(&card.kernels, &rows, picks, weights);
         Ok(Picking {
             products: (card.timings(tokens)).time(gpu, Lane::Work, bytes, products)?,
             used,
