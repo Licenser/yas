@@ -674,11 +674,12 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        for (state, steps) in held.layers.iter_mut().zip(&held.steps) {
-            if let (LayerState::Delta(state), Some(steps)) = (state, steps) {
-                self.delta.take_back(steps, kept.len(), state)?;
-            }
-        }
+        let layers = held.layers.iter_mut().zip(&held.steps);
+        let back = layers.filter_map(|(state, steps)| match (state, steps) {
+            (LayerState::Delta(state), Some(steps)) => Some((steps, state)),
+            _ => None,
+        });
+        self.delta.take_back(back, kept.len())?;
         held.notes.passed(&kept);
         Ok(true)
     }

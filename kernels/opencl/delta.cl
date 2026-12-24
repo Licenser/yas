@@ -289,13 +289,22 @@ DELTA_SCAN(128_64_3, 128, 64, 3, 4, 8, 1)
 // Most tokens whose changes `delta_replay` takes.
 #define REPLAYED 15
 
-// The state after the first `tokens` tokens of a call from that before it and the tokens' `changes`, the bits
-// `delta_scan` had then; a block of GROUPS * V threads a value head.
+// Where `delta_replay` takes a layer's state from and where it goes, as delta.rs lays it out: addresses of floats.
+typedef struct {
+    ulong history, state, changes, next_history, next_state;
+} ReplayedLayer;
+
+// The state of layer `blockIdx_y` of `layers` after the first `tokens` tokens of a call from that before it and the
+// tokens' `changes`, the bits `delta_scan` had then; a block of GROUPS * V threads a value head.
 #define DELTA_REPLAY(NAME, D, V, U, K, GROUPS)                                                                     \
     KERNEL_OF(GROUPS * V)                                                                                          \
-    void delta_replay_##NAME(__global const float* restrict history, __global const float* restrict state,         \
-                             __global const float* restrict changes, __global float* restrict next_history,        \
-                             __global float* restrict next_state, int value_heads, int tokens) {                   \
+    void delta_replay_##NAME(__global const ReplayedLayer* restrict layers, int value_heads, int tokens) {         \
+        const ReplayedLayer layer = layers[blockIdx_y];                                                            \
+        __global const float* const history = (__global const float*)layer.history;                                \
+        __global const float* const state = (__global const float*)layer.state;                                    \
+        __global const float* const changes = (__global const float*)layer.changes;                                \
+        __global float* const next_history = (__global float*)layer.next_history;                                  \
+        __global float* const next_state = (__global float*)layer.next_state;                                      \
         const int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, THREADS = GROUPS * V, ALL = CHANNELS(D, V, U);         \
         /* A token's keys by row group, the groups apart as in `delta_scan`, then the gains and the decay. */      \
         const int STRIDE = D / GROUPS + 4, KEY = GROUPS * (D / GROUPS + 4), GAINS = U * GROUPS * (D / GROUPS + 4); \

@@ -7,7 +7,8 @@ mod tests;
 
 use crate::backend::{DeltaMany, DeltaNet};
 use crate::gpu::{
-    Buffer, Bytes, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Slice, View, int8_row_bytes,
+    Buffer, Bytes, DeviceRepr, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue, Slice,
+    View, int8_row_bytes,
 };
 use crate::products::Written;
 use crate::sequence::{Part, Walk};
@@ -285,6 +286,21 @@ impl DeltaSteps {
     }
 }
 
+/// The addresses of a layer's [`DeltaSteps`], which the kernels take its state back from, and of its
+/// [`DeltaState`], where it goes; laid out as the kernels' `ReplayedLayer`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ReplayedLayer {
+    history: u64,
+    recurrent: u64,
+    changes: u64,
+    next_history: u64,
+    next_recurrent: u64,
+}
+
+// SAFETY: addresses, which the kernels read as they lie.
+unsafe impl DeviceRepr for ReplayedLayer {}
+
 /// A delta net's kernels on a GPU.
 #[derive(Debug)]
 pub struct Delta<'g> {
@@ -295,7 +311,7 @@ pub struct Delta<'g> {
     groups: usize,
     /// Runs a call's tokens in order, a block a value head.
     scan: Function,
-    /// Takes a state through the changes of a call's first tokens, a block a value head.
+    /// Takes layers' states through the changes of a call's first tokens, a block a value head.
     replay: Function,
     /// How it runs many tokens.
     many: DeltaMany<Function>,
@@ -406,7 +422,8 @@ impl<'g> Delta<'g> {
         })
     }
 
-    /// Takes `state` back to after the first `kept` tokens of the last call, which kept `steps`.
+    /// Takes the state of each layer of `back` back to after the first `kept` tokens of its last call,
+    /// which kept the steps beside it, all layers in one launch.
     ///
     /// # Errors
     ///
@@ -415,31 +432,53 @@ impl<'g> Delta<'g> {
     /// # Panics
     ///
     /// When `kept` is 0 or more than the steps tell of.
-    pub fn take_back(
+    pub fn take_back<'s>(
         &self,
-        steps: &DeltaSteps,
+        back: impl IntoIterator<Item = (&'s DeltaSteps, &'s mut DeltaState)>,
         kept: usize,
-        state: &mut DeltaState,
     ) -> Result<(), GpuError> {
-        assert!(
-            kept > 0 && kept < steps.tokens,
-            "a token kept and one dropped"
-        );
+        // SAFETY: the states and their steps are a sequence's, which the work's queue alone uses, and
+        // the thread that takes a sequence back is the only one on its GPU.
+        unsafe { self.gpu.unshared(|queue| self.replay_on(queue, back, kept)) }
+    }
+
+    /// [`Delta::take_back`], on the GPU whose queue of work is `queue`.
+    fn replay_on<'s>(
+        &self,
+        queue: &Queue,
+        back: impl IntoIterator<Item = (&'s DeltaSteps, &'s mut DeltaState)>,
+        kept: usize,
+    ) -> Result<(), GpuError> {
+        let layer = |(steps, state): (&DeltaSteps, &mut DeltaState)| {
+            assert!(
+                kept > 0 && kept < steps.tokens,
+                "a token kept and one dropped"
+            );
+            ReplayedLayer {
+                history: steps.history.device_ptr(queue).0,
+                recurrent: steps.recurrent.device_ptr(queue).0,
+                changes: steps.changes.device_ptr(queue).0,
+                next_history: state.history.on_gpu_mut().device_ptr_mut(queue).0,
+                next_recurrent: state.recurrent.on_gpu_mut().device_ptr_mut(queue).0,
+            }
+        };
+        let layers: Vec<ReplayedLayer> = back.into_iter().map(layer).collect();
+        if layers.is_empty() {
+            return Ok(());
+        }
         let sizes = self.sizes;
+        let on_gpu = self.gpu.upload(&layers)?;
         let [value_heads, replayed] = [sizes.value_heads, kept].map(int);
         let mut launch = self.gpu.launcher(&self.replay);
-        launch
-            .arg(&steps.history)
-            .arg(&steps.recurrent)
-            .arg(&steps.changes)
-            .arg(state.history.on_gpu_mut())
-            .arg(state.recurrent.on_gpu_mut());
-        launch.arg(&value_heads).arg(&replayed);
+        launch.arg(&on_gpu).arg(&value_heads).arg(&replayed);
+        let mut config = self.heads();
+        config.grid_dim.1 = count(layers.len());
         let floats = 2 * (sizes.history() + sizes.recurrent()) + kept * sizes.change();
-        let bytes = floats * size_of::<f32>();
+        let bytes = layers.len() * floats * size_of::<f32>();
         self.gpu.timed(c"delta_replay", bytes, || {
-            // SAFETY: a block reads its head's part of the steps and writes that of the state.
-            unsafe { launch.launch(self.heads()) }?;
+            // SAFETY: a block reads its head's part of its layer's steps and writes that of the
+            // layer's state, at the addresses `layers` holds.
+            unsafe { launch.launch(config) }?;
             Ok(())
         })
     }

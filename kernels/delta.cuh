@@ -394,11 +394,19 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
     }
 }
 
+// Where `delta_replay` takes a layer's state from and where it goes, as delta.rs lays it out.
+struct ReplayedLayer {
+    const float *history, *state, *changes;
+    float *next_history, *next_state;
+};
+
+// `delta_replay` of layer `blockIdx.y` of `layers`, value head `blockIdx.x` of it.
 #define DELTA_REPLAY(NAME, D, V, U, K, GROUPS)                                                                       \
-    extern "C" __global__ void __launch_bounds__(GROUPS * V) delta_replay_##NAME(                                    \
-        const float* __restrict__ history, const float* __restrict__ state, const float* __restrict__ changes,       \
-        float* __restrict__ next_history, float* __restrict__ next_state, int value_heads, int tokens) {             \
-        delta_replay<D, V, U, K, GROUPS>(history, state, changes, next_history, next_state, value_heads, tokens);    \
+    extern "C" __global__ void __launch_bounds__(GROUPS * V)                                                         \
+        delta_replay_##NAME(const ReplayedLayer* __restrict__ layers, int value_heads, int tokens) {                 \
+        const ReplayedLayer layer = layers[blockIdx.y];                                                              \
+        delta_replay<D, V, U, K, GROUPS>(layer.history, layer.state, layer.changes, layer.next_history,              \
+                                         layer.next_state, value_heads, tokens);                                     \
     }
 
 DELTA_REPLAY(16, 16, 16, 1, 4, 4)

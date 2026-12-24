@@ -552,6 +552,16 @@ impl Drop for Untracked<'_> {
     }
 }
 
+/// Has the API sync a GPU's queues, or not, as it did before, once dropped.
+struct TrackedAsBefore<'g>(&'g Gpu, bool);
+
+impl Drop for TrackedAsBefore<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the slices made meanwhile are on the work's queue alone.
+        unsafe { self.0.set_tracking(self.1) };
+    }
+}
+
 /// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while an
 /// untracked pass runs.
 pub struct Buffer<T> {
@@ -3668,6 +3678,19 @@ impl Gpu {
             .unwrap_or_else(PoisonError::into_inner)
             .open();
         Untracked(self)
+    }
+
+    /// What `work` gives, which queues on the work's queue alone: its uses of slices record no events
+    /// for other queues to wait by.
+    ///
+    /// # Safety
+    ///
+    /// No other queue uses the memory that `work` uses or makes, and no other thread this GPU meanwhile.
+    pub(crate) unsafe fn unshared<R>(&self, work: impl FnOnce(&Queue) -> R) -> R {
+        let _before = TrackedAsBefore(self, self.tracks());
+        // SAFETY: the work's queue runs in order, and the caller lets no other use the memory.
+        unsafe { self.set_tracking(false) };
+        work(&self.stream)
     }
 
     /// Whether the API syncs the queues of work and copies, as it does outside [`Gpu::untracked`].
