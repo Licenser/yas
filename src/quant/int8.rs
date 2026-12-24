@@ -82,16 +82,21 @@ fn quantized(x: &[f32]) -> Q8Token {
         .iter_mut()
         .zip(&mut scales);
     for (block, (values, scale)) in blocks.iter().zip(quantized) {
-        let mut max = 0.0_f32;
-        for v in block {
-            max = max.max(v.abs());
+        // The largest of each lane, which vectors find side by side.
+        let mut lanes = [0.0_f32; 16];
+        for values in block.as_chunks::<16>().0 {
+            for (max, v) in lanes.iter_mut().zip(values) {
+                *max = if v.abs() > *max { v.abs() } else { *max };
+            }
         }
+        let max = lanes.into_iter().fold(0.0, f32::max);
         let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
         for (q, v) in values.iter_mut().zip(block) {
-            // The scale bounds every value to ±127, and the cast saturates past it.
-            #[expect(clippy::cast_possible_truncation, reason = "within i8 by the scale")]
-            let rounded = (v * inverse).round_ties_even() as i8;
-            *q = rounded;
+            // Cut, as the inverse of a tiny largest value is infinite.
+            let step = (v * inverse).clamp(-128.0, 127.0);
+            // Added to 1.5 * 2^23, it leaves the integer nearest to it, ties to even, in the low bits.
+            let [low, ..] = (step + 12_582_912.0).to_bits().to_le_bytes();
+            *q = low.cast_signed();
         }
         *scale = max / 127.0;
     }

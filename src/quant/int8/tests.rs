@@ -67,6 +67,11 @@ fn case(tokens: Range<usize>) -> impl Strategy<Value = (WeightType, Vec<u8>, Vec
     })
 }
 
+/// The largest magnitude in `x`.
+fn largest(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |m, v| m.max(v.abs()))
+}
+
 /// The values `token` stands for.
 fn decoded(token: &Q8Token) -> Vec<f32> {
     let (values, _) = token.values.as_chunks::<BLOCK>();
@@ -84,7 +89,7 @@ proptest! {
         let token = Q8Token::new(&x);
         let (values, _) = token.values.as_chunks::<BLOCK>();
         for ((x, values), &scale) in x.as_chunks::<BLOCK>().0.iter().zip(values).zip(&token.scales) {
-            let max = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            let max = largest(x);
             prop_assert_eq!(scale.to_bits(), (max / 127.0).to_bits());
             prop_assert_eq!(values.iter().map(|q| q.unsigned_abs()).max(), Some(127));
             for (x, q) in x.iter().zip(values) {
@@ -92,6 +97,25 @@ proptest! {
                 prop_assert!(off <= 0.5 * scale + 4.0 * f32::EPSILON * max, "{x} as {q} × {scale}");
             }
         }
+    }
+
+    /// Each value is its step rounded to even, bit for bit, also where its inverse scale is infinite.
+    #[test]
+    fn values_round_to_even((mut x, exponent, ties) in (activations(1), -149_i32..100, any::<bool>())) {
+        // In two factors, as `powi` inverts 2^149, which is beyond f32.
+        let step = 2.0_f32.powi(exponent / 2) * 2.0_f32.powi(exponent - exponent / 2);
+        let max = largest(&x);
+        for v in &mut x {
+            // Halves of a step of the largest magnitude, 127, are ties.
+            let steps = *v / max * 127.0;
+            *v = if ties { (steps * 2.0).round() / 2.0 } else { steps } * step;
+        }
+        let max = largest(&x);
+        let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
+        #[expect(clippy::cast_possible_truncation, reason = "saturates")]
+        let want: Vec<i8> = x.iter().map(|v| (v * inverse).round_ties_even() as i8).collect();
+        prop_assert_eq!(&Q8Token::new(&x).values, &want);
+        prop_assert_eq!(quantized(&x).values, want);
     }
 
     /// A row's integer product with each token is its decoded values' dot product with the
