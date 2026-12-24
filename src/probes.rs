@@ -256,7 +256,7 @@ pub fn learn_done() {
     probe!(yas, learn_done);
 }
 
-/// A `rows` × `cols` matrix of `bytes` bytes multiplies `tokens` tokens.
+/// A `rows` × `cols` matrix of `bytes` bytes multiplies `tokens` tokens, once their rows are there.
 #[inline(always)]
 pub fn matrix_start(rows: usize, cols: usize, tokens: usize, bytes: usize) {
     probe!(yas, matrix_start, rows, cols, tokens, bytes);

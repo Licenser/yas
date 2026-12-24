@@ -48,6 +48,7 @@ pub(crate) use limits::{DECODED, STEP_TOKENS};
 pub use places::Planning;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::hint::spin_loop;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -783,8 +784,8 @@ impl Steps {
         step()
     }
 
-    /// The value an earlier step sets in `value`, once it has.
-    fn wait<'v, T>(&self, value: &'v OnceLock<T>) -> &'v T {
+    /// The value an earlier step sets in `value`, once it has, `idle` run over and over until then.
+    fn wait<'v, T>(&self, value: &'v OnceLock<T>, idle: impl Fn()) -> &'v T {
         loop {
             if let Some(value) = value.get() {
                 return value;
@@ -793,22 +794,104 @@ impl Steps {
                 !self.failed.load(Ordering::Acquire),
                 "a step this one waits on failed"
             );
-            std::hint::spin_loop();
+            idle();
         }
     }
 }
 
 /// The steps of a kind that a crew job has left.
-struct Left(AtomicUsize);
+struct Left {
+    steps: AtomicUsize,
+    /// When the last was done.
+    done: OnceLock<Instant>,
+}
 
 impl Left {
     fn of(steps: usize) -> Self {
-        Self(AtomicUsize::new(steps))
+        Self {
+            steps: AtomicUsize::new(steps),
+            done: OnceLock::new(),
+        }
     }
 
     /// Counts a step as done; whether it was the last.
     fn one_done(&self) -> bool {
-        self.0.fetch_sub(1, Ordering::AcqRel) == 1
+        let last = self.steps.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            let _ = self.done.set(Instant::now());
+        }
+        last
+    }
+}
+
+/// The rows that experts in memory read.
+#[derive(Clone, Copy)]
+enum Inputs<'x> {
+    There(&'x [f32]),
+    /// On their way, and what waits for them.
+    Coming(&'x (dyn Fn() -> Result<&'x [f32], GpuError> + Sync)),
+}
+
+impl<'x> Inputs<'x> {
+    /// The rows, once they are there.
+    fn read(self) -> Result<&'x [f32], GpuError> {
+        match self {
+            Self::There(rows) => Ok(rows),
+            Self::Coming(read) => read(),
+        }
+    }
+}
+
+/// The rows a crew job reads, and since when they are there.
+struct Landed<'x> {
+    inputs: Inputs<'x>,
+    there: OnceLock<Result<(&'x [f32], Instant), GpuError>>,
+}
+
+impl<'x> Landed<'x> {
+    fn of(inputs: Inputs<'x>) -> Self {
+        let there = OnceLock::new();
+        if let Inputs::There(rows) = inputs {
+            let _ = there.set(Ok((rows, Instant::now())));
+        }
+        Self { inputs, there }
+    }
+
+    /// The rows for a step of `job`, none if they failed; the `first` waits for them, the others for it.
+    fn rows(&self, job: &Steps, first: bool) -> Option<&'x [f32]> {
+        if let (Inputs::Coming(read), true) = (self.inputs, first) {
+            let _ = self.there.set(read().map(|rows| (rows, Instant::now())));
+        }
+        let there = job.wait(&self.there, thread::yield_now);
+        there.as_ref().ok().map(|(rows, _)| *rows)
+    }
+
+    /// Since when they are there, once the job is done.
+    fn since(self) -> Result<Instant, GpuError> {
+        let there = self.there.into_inner();
+        Ok(there.expect("the first step waited for the rows")?.1)
+    }
+}
+
+/// What a crew job of the experts held in memory gives.
+struct InMemory<R> {
+    /// Each expert's products, a row's together, unless the job added them up.
+    products: Vec<Vec<f32>>,
+    /// What the work beside it gave.
+    beside: R,
+    /// How long the crew took once the rows were there.
+    took: Duration,
+}
+
+impl<R> InMemory<R> {
+    /// What no experts give.
+    fn none(beside: R) -> Self {
+        let (products, took) = (Vec::new(), Duration::ZERO);
+        Self {
+            products,
+            beside,
+            took,
+        }
     }
 }
 
@@ -980,6 +1063,11 @@ impl<'g> OnHost<'g> {
 struct Listed(Option<(Vec<u32>, Buffer<u32>)>);
 
 impl Listed {
+    /// How many rows they are, of `tokens` tokens in all.
+    fn count(&self, tokens: usize) -> usize {
+        (self.0.as_ref()).map_or(tokens, |(listed, _)| listed.len())
+    }
+
     /// Which of the rows is token `token`'s.
     fn row(&self, token: usize) -> usize {
         let Some((listed, _)) = &self.0 else {
@@ -1156,7 +1244,8 @@ impl<'a> Moe<'a> {
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
-        self.add_routed(&groups, x, |token| token, out, &spread, || Ok(()))?;
+        let rows = Inputs::There(x);
+        self.add_routed(&groups, rows, |token| token, out, &spread, || Ok(()))?;
         let Some(expert) = &self.shared else {
             return Ok(());
         };
@@ -1301,22 +1390,13 @@ impl<'a> Moe<'a> {
             let (out, timed) = gpu.time(Lane::Copies, queue)?;
             Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
         };
-        // A few tokens' rows are there, so the crew starts on the host's experts while this thread
-        // queues the GPUs' work; a chunk's are on their way while it queues the work here.
-        let (queued, work) = if early {
-            (None, Some(work))
-        } else {
-            (Some(work()?), None)
-        };
-        let mut ahead = next(told);
-        if let Some(OnHost { rows, .. }) = &on_host {
-            hand_over(ahead.as_mut(), rows)?;
-        }
+        let mut ahead = None;
         let beside = || {
-            let here = match (queued, work) {
-                (Some(here), _) => here,
-                (None, work) => work.expect("work still to queue")()?,
-            };
+            let here = work()?;
+            ahead = next(told);
+            if let Some(OnHost { rows, .. }) = &on_host {
+                hand_over(ahead.as_mut(), rows)?;
+            }
             let back = self.run_apart(apart, spread.row, ahead.as_mut())?;
             #[cfg(feature = "glados-program")]
             program::queued(gpu);
@@ -1328,18 +1408,24 @@ impl<'a> Moe<'a> {
             timed: Timed { copies, host },
             ahead: ahead.and_then(|handing| handing.ahead),
         };
-        let Some(OnHost { rows, listed }) = on_host else {
+        let Some(OnHost { rows, listed }) = &on_host else {
             let ((mut out, copies), back) = beside()?;
             #[cfg(feature = "glados-program")]
             program::queues(gpu);
             Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
             return Ok(finished(out, copies, None, ahead));
         };
-        let rows = rows.read()?;
-        let mut sums = vec![0.0; rows.len()];
+        // The crew starts while this thread queues the GPUs' work, and waits by itself for a chunk's rows.
+        let read = || rows.read();
+        let x = if early {
+            Inputs::There(read()?)
+        } else {
+            Inputs::Coming(&read)
+        };
+        let mut sums = vec![0.0; listed.count(tokens) * self.width()];
         let row = |token| listed.row(token);
         let (((mut out, copies), back), took) =
-            self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
+            self.add_routed(&elsewhere, x, row, &mut sums, &spread, beside)?;
         #[cfg(feature = "glados-program")]
         program::queues(gpu);
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
@@ -1832,11 +1918,11 @@ impl<'a> Moe<'a> {
     ///
     /// # Errors
     ///
-    /// Those of `beside`, and [`GpuError::Driver`] when a card cannot do the work.
-    fn add_routed<R>(
+    /// Those of `x` and `beside`, and [`GpuError::Driver`] when a card cannot do the work.
+    fn add_routed<'x, R>(
         &self,
         groups: &[&[Pick]],
-        x: &[f32],
+        x: Inputs<'x>,
         row: impl Fn(usize) -> usize + Sync,
         out: &mut [f32],
         spread: &Spread<'_, 'a>,
@@ -1845,7 +1931,7 @@ impl<'a> Moe<'a> {
         let dim = self.width();
         let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
         // A single token's row is read where it lies, sparing a slow copy across cores.
-        let rows = |group: &[Pick]| -> Cow<'_, [f32]> {
+        let rows = |x: &'x [f32], group: &[Pick]| -> Cow<'x, [f32]> {
             match group {
                 [(_, token, _)] => Cow::Borrowed(&x[at(*token)]),
                 _ => Cow::Owned(
@@ -1869,16 +1955,10 @@ impl<'a> Moe<'a> {
         } else {
             Vec::new()
         };
-        let began = Instant::now();
-        let (by_row, queued) = self.run_in_memory(&rows, &held, adds, || {
+        let ran = self.run_in_memory(x, &rows, &held, adds, || {
             Ok::<_, GpuError>((beside()?, self.queue_others(spread, groups, x, &row)?))
-        });
-        let took = began.elapsed();
-        #[cfg(feature = "glados-program")]
-        if !held.is_empty() {
-            program::host_ran(began);
-        }
-        let (value, queued) = queued?;
+        })?;
+        let (took, (value, queued)) = (ran.took, ran.beside?);
         if whole {
             return Ok((value, took));
         }
@@ -1890,7 +1970,7 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        for ((group, _), products) in held.iter().zip(by_row) {
+        for ((group, _), products) in held.iter().zip(ran.products) {
             let tokens = group.len();
             for (i, (_, token, _)) in group.iter().enumerate() {
                 let out = &mut out[at(*token)];
@@ -1909,7 +1989,7 @@ impl<'a> Moe<'a> {
         &self,
         spread: &Spread<'c, 'a>,
         groups: &[&[Pick]],
-        x: &[f32],
+        x: Inputs,
         row: &impl Fn(usize) -> usize,
     ) -> Result<Vec<Queued<'a>>, GpuError> {
         let dim = self.width();
@@ -1926,6 +2006,7 @@ impl<'a> Moe<'a> {
             let mut tokens: Vec<usize> = picks.map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
             tokens.dedup();
+            let x = x.read()?;
             let inputs = card
                 .gpu
                 .upload_filled(tokens.len() * dim, |to: &mut [f32]| {
@@ -1971,24 +2052,28 @@ impl<'a> Moe<'a> {
         card.gpu.queue_download(&sums)
     }
 
-    /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a
-    /// row's products together, none when `adds` add them up: all their steps run as one job over
-    /// the crew, beside which the calling thread runs `beside`. Gives what `beside` gives too.
+    /// Runs the experts `held` in memory on their `rows` of `x`, then `adds`, as one job beside `beside`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `x`, once `beside` ran.
     fn run_in_memory<'x, R>(
         &self,
-        rows: &(impl Fn(&[Pick]) -> Cow<'x, [f32]> + Sync),
+        x: Inputs<'x>,
+        rows: &(impl Fn(&'x [f32], &[Pick]) -> Cow<'x, [f32]> + Sync),
         held: &[(&[Pick], Matrices<Matrix>)],
         adds: Vec<Add>,
         beside: impl FnOnce() -> R,
-    ) -> (Vec<Vec<f32>>, R) {
+    ) -> Result<InMemory<R>, GpuError> {
         if held.is_empty() {
-            return (Vec::new(), beside());
+            return Ok(InMemory::none(beside()));
         }
+        let landed = Landed::of(x);
         let added = !adds.is_empty();
         let (mut steps, split) = steps_of(held);
         let is_down = |step: &&Step| matches!(step, Step::Down { .. });
         let downs = Left::of(steps.iter().filter(is_down).count());
-        let all_down = OnceLock::new();
+        let adding = Left::of(adds.len());
         steps.extend(adds.into_iter().map(Step::Add));
         let inner_left = inner_steps(held, split);
         let (inputs, hidden) = (
@@ -2001,50 +2086,54 @@ impl<'a> Moe<'a> {
         let outs = products_in(&mut kept, held);
         let job = Steps::default();
         let task = |step: Step| {
-            job.run(|| match step {
-                Step::Prepare(e) => {
-                    let (group, matrices) = &held[e];
-                    let (first, up) = (&matrices.inner()[0], matrices.inner().get(1));
-                    let x = inputs[e].get_or_init(|| rows(group));
-                    let up = (up.filter(|up| up.kind() != first.kind())).map(|up| up.prepare(x));
-                    let _ = prepared[e].set((first.prepare(x), up));
-                }
-                Step::Inner { expert: e, first } => {
-                    let (group, matrices) = &held[e];
-                    let (inner, down) = (matrices.inner(), &matrices.down);
-                    let (tokens, up_tokens) = job.wait(&prepared[e]);
-                    let tokens = [tokens, up_tokens.as_ref().unwrap_or(tokens)];
-                    let each = inner[0].rows();
-                    let count = split.rows(&inner[0], group.len()).min(each - first);
-                    let activation = self.routed.activation(group[0].0);
-                    activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
-                    // The task of an expert's last inner rows makes its down's input.
-                    if inner_left[e].one_done() {
-                        let h = hidden[e]
-                            .get_or_init(|| by_token(&outs[e][0].read(), each, group.len()));
-                        let _ = down_tokens[e].set(down.prepare(h));
+            job.run(|| {
+                let Some(x) = landed.rows(&job, matches!(step, Step::Prepare(0))) else {
+                    return;
+                };
+                match step {
+                    Step::Prepare(e) => {
+                        let (group, matrices) = &held[e];
+                        let (first, up) = (&matrices.inner()[0], matrices.inner().get(1));
+                        let x = inputs[e].get_or_init(|| rows(x, group));
+                        let up = up.filter(|up| up.kind() != first.kind());
+                        let _ = prepared[e].set((first.prepare(x), up.map(|up| up.prepare(x))));
                     }
-                }
-                Step::Down { expert: e, first } => {
-                    let (group, Matrices { down, .. }) = &held[e];
-                    let tokens = job.wait(&down_tokens[e]);
-                    let count = split.rows(down, group.len()).min(down.rows() - first);
-                    multiply_rows(*down, first, count, tokens, &outs[e][1]);
-                    if downs.one_done() {
-                        let _ = all_down.set(());
+                    Step::Inner { expert: e, first } => {
+                        let (group, matrices) = &held[e];
+                        let (inner, down) = (matrices.inner(), &matrices.down);
+                        let (tokens, up_tokens) = job.wait(&prepared[e], spin_loop);
+                        let tokens = [tokens, up_tokens.as_ref().unwrap_or(tokens)];
+                        let each = inner[0].rows();
+                        let count = split.rows(&inner[0], group.len()).min(each - first);
+                        let activation = self.routed.activation(group[0].0);
+                        activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
+                        // The task of an expert's last inner rows makes its down's input.
+                        if inner_left[e].one_done() {
+                            let h = hidden[e]
+                                .get_or_init(|| by_token(&outs[e][0].read(), each, group.len()));
+                            let _ = down_tokens[e].set(down.prepare(h));
+                        }
                     }
-                }
-                Step::Add(add) => {
-                    job.wait(&all_down);
-                    add.run(held, &outs);
+                    Step::Down { expert: e, first } => {
+                        let (group, Matrices { down, .. }) = &held[e];
+                        let tokens = job.wait(&down_tokens[e], spin_loop);
+                        let count = split.rows(down, group.len()).min(down.rows() - first);
+                        multiply_rows(*down, first, count, tokens, &outs[e][1]);
+                        downs.one_done();
+                    }
+                    Step::Add(add) => {
+                        job.wait(&downs.done, spin_loop);
+                        add.run(held, &outs);
+                        adding.one_done();
+                    }
                 }
             });
         };
         let (total_rows, cols, tokens, bytes) = traced(held);
         probes::matrix_start(total_rows, cols, tokens, bytes);
-        let value = crew().for_each_beside(steps, task, beside);
+        let beside = crew().for_each_beside(steps, task, beside);
         probes::matrix_done(total_rows);
-        let downs = if added {
+        let products = if added {
             Vec::new()
         } else {
             downs_in(&mut kept, held)
@@ -2052,7 +2141,16 @@ impl<'a> Moe<'a> {
         if kept.len() <= KEPT_PRODUCTS.max(KEPT_OVER * products_of(held)) {
             PRODUCTS.set(kept);
         }
-        (downs, value)
+        let began = landed.since()?;
+        #[cfg(feature = "glados-program")]
+        program::host_ran(began);
+        let ended = adding.done.into_inner().or(downs.done.into_inner());
+        let took = ended.expect("every step ran").duration_since(began);
+        Ok(InMemory {
+            products,
+            beside,
+            took,
+        })
     }
 }
 

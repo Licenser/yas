@@ -5,15 +5,15 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picked, PickedIn,
-    Picking, Picks, Router, Routes, Spread, Steps, added_at_once, picked_of, picks, sqrt_softplus,
-    together_on,
+    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, Moe, Pick, Picked,
+    PickedIn, Picking, Picks, Router, Routes, Spread, Steps, added_at_once, picked_of, picks,
+    sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
-use crate::gpu::{Each, Gpu, Slice, Tokens, architecture};
+use crate::gpu::{Each, Gpu, GpuError, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident, Tasks};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
@@ -30,7 +30,10 @@ use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The kernels on a GPU of each architecture.
 static KERNELS: LazyLock<Each<RowKernels<'static>>> =
@@ -727,7 +730,7 @@ fn a_failed_step_fails_the_steps_waiting_on_it() {
         crew().for_each(vec![0, 1], |step| {
             steps.run(|| {
                 assert!(step != 0, "the first step fails");
-                steps.wait(&value);
+                steps.wait(&value, thread::yield_now);
             });
         });
     }));
@@ -747,6 +750,79 @@ proptest! {
         let tokens = tokens as usize;
         prop_assert!(tokens * dim.div_ceil(at_once) < tasks + tokens);
     }
+}
+
+/// Two tokens' picks of the experts of a layer in memory, two of them shared.
+fn shared_picks() -> Vec<Pick> {
+    let choice = |(expert, weight)| Choice {
+        expert: ExpertId(expert),
+        weight,
+    };
+    let routes = [[(0, 0.5), (3, -1.0)], [(3, 0.25), (5, 2.0)]];
+    picks(&routes.map(|route| route.map(choice).to_vec()), 8)
+}
+
+/// Waits until `flag` is set, for as long as a loaded machine may take.
+fn wait_for(flag: &AtomicBool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !flag.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the flag is set");
+        thread::yield_now();
+    }
+}
+
+/// Runs the picks of [`shared_picks`] on their rows of `x`, beside the work `beside`; gives their sums.
+fn summed_beside(x: Inputs, beside: impl FnOnce()) -> Result<Vec<f32>, GpuError> {
+    IN_MEMORY.with(|Laid { moe, .. }| {
+        let picks = shared_picks();
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let mut sums = vec![0.0; 2 * moe.width()];
+        let beside = || {
+            beside();
+            Ok(())
+        };
+        moe.add_routed(&groups, x, |t| t, &mut sums, &Spread::default(), beside)?;
+        Ok(sums)
+    })
+}
+
+/// The work beside the experts is done while their rows are on their way, and their floats stay the same.
+#[test]
+fn work_beside_experts_does_not_wait_for_their_rows() {
+    let rows = evenly(2 * 256, &mut StdRng::seed_from_u64(46));
+    let queued = AtomicBool::new(false);
+    let read = || {
+        wait_for(&queued);
+        Ok(&rows[..])
+    };
+    let late = summed_beside(Inputs::Coming(&read), || {
+        queued.store(true, Ordering::SeqCst);
+    });
+    let there = summed_beside(Inputs::There(&rows), || ());
+    assert_eq!(bits(&late.unwrap()), bits(&there.unwrap()));
+}
+
+/// The crew takes in the rows of the host's experts while the work beside them still goes on.
+#[test]
+fn experts_take_their_rows_in_before_the_work_beside_is_done() {
+    if crew().threads() == 1 {
+        return;
+    }
+    let rows = evenly(2 * 256, &mut StdRng::seed_from_u64(47));
+    let taken = AtomicBool::new(false);
+    let read = || {
+        taken.store(true, Ordering::SeqCst);
+        Ok(&rows[..])
+    };
+    summed_beside(Inputs::Coming(&read), || wait_for(&taken)).unwrap();
+}
+
+/// Rows that do not arrive fail the layer with their error, and the crew takes the next job.
+#[test]
+fn rows_that_fail_to_land_fail_their_layer() {
+    let lost = summed_beside(Inputs::Coming(&|| Err(GpuError::GaveUp)), || ());
+    assert!(matches!(lost, Err(GpuError::GaveUp)), "{lost:?}");
+    assert_eq!(crew().map(vec![1, 2], |i: u32| i * 2), [2, 4]);
 }
 
 /// Without a limit the activations pass unclamped, as with an infinite one.
@@ -1065,7 +1141,8 @@ proptest! {
             let mut together = start.to_vec();
             let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
             let spread = Spread::default();
-            moe.add_routed(&groups, x, |t| t, &mut together, &spread, || Ok(())).unwrap();
+            let rows = Inputs::There(x);
+            moe.add_routed(&groups, rows, |t| t, &mut together, &spread, || Ok(())).unwrap();
             let mut each = start.to_vec();
             for group in groups {
                 let inputs: Vec<f32> = (group.iter())
