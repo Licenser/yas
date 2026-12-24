@@ -328,7 +328,8 @@ pub type Sequence = sequence::Sequence<Remembered>;
 /// A conversation in host memory.
 pub type Saved = sequence::Saved<Notes>;
 
-const TABLE: &str = "per_layer_token_embd.weight";
+/// The table of the rows that n-grams look up.
+pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 
 /// The GPU memory that the longest pass of the model `config` describes and its sequence take, with
 /// drafts.

@@ -38,7 +38,7 @@ fn weights_leave_what_was_asked_or_a_share() {
 }
 
 /// The file `name` of the tiny model and what belongs to it.
-fn file(name: &str) -> PathBuf {
+pub(super) fn file(name: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     root.join("src/deepseek41/testdata").join(name)
 }
@@ -190,7 +190,7 @@ fn a_load_tells_the_drafters_bytes_too() {
 
 /// The model `gguf` as two files: its trunk, and its next-token layer with the settings a drafter's
 /// file gives.
-fn split(gguf: &ModelFiles) -> [ModelFiles; 2] {
+pub(super) fn split(gguf: &ModelFiles) -> [ModelFiles; 2] {
     let (settings, tensors) = parts(gguf);
     let count = |(key, value): &(String, Value)| match value {
         Value::U32(count) if key.ends_with(".block_count") => Some(*count),

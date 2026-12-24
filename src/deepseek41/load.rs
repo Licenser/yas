@@ -60,6 +60,19 @@ pub enum LoadError {
 /// The tensor older conversions store the engram's token map in.
 const TOKEN_MAP: &str = "engram_token_map.weight";
 
+/// The name of the table that layer `layer`'s engram looks rows up in.
+fn table(layer: usize) -> String {
+    format!("blk.{layer}.engram_embd.weight")
+}
+
+/// The names of the tables that the engrams of the model `config` describes look rows up in.
+pub(crate) fn tables(config: &Config) -> impl Iterator<Item = String> {
+    let layers = config.layers.iter().enumerate();
+    layers
+        .filter(|(_, its)| its.engram)
+        .map(|(layer, _)| table(layer))
+}
+
 /// The sublayers a block wraps in hyper-connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sublayer {
@@ -604,7 +617,7 @@ impl<'a> Loader<'a> {
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
         let kv = self.tensors.first(&[name("kv"), name("wkv")])?;
         let weights = EngramWeights {
-            table: (self.tensors).table(&name("embd"), sizes.head_dim, ngrams.reach(index))?,
+            table: (self.tensors).table(&table(layer), sizes.head_dim, ngrams.reach(index))?,
             kv: self
                 .tensors
                 .weights(&kv, looked_up, (copies + 1) * config.dim)?,

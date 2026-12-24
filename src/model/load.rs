@@ -1,5 +1,6 @@
 //! Loads the model a file names, with everything the command line asks of it in one value.
 
+mod lack;
 #[cfg(feature = "share-weights")]
 mod shared;
 #[cfg(test)]
@@ -427,13 +428,16 @@ impl Opened {
         progress: &Arc<LoadProgress>,
     ) -> Result<(Self, Option<Learned>), LoadError> {
         let mut files = ModelFiles::open(path)?.telling(Arc::clone(progress));
-        if let Some(absent) = files.absent() {
-            tracing::warn!("{absent}");
+        if let Some(lack) = lack::before_settings(&files) {
+            tracing::warn!("{}: {lack}", path.display());
         }
         for tables in &asked.tables {
             files.add(tables)?;
         }
         let mut architecture = Architecture::of(files.metadata())?;
+        if let Some(lack) = architecture.lack(&files) {
+            tracing::warn!("{}: {lack}", path.display());
+        }
         let loras = if asked.loras.is_empty() {
             None
         } else {

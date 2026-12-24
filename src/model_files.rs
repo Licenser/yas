@@ -310,6 +310,16 @@ impl ModelFiles {
         self.absent.as_ref()
     }
 
+    /// Whether there is a tensor `name`, which does not count as looking it up.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.tensors.has(name)
+    }
+
+    /// Every tensor's name, in no particular order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.names()
+    }
+
     /// Whether some of the tensors are in STQ.
     pub(crate) fn in_stq(&self) -> bool {
         let mut kinds = self.tensors.0.values().map(|placed| placed.kind);
@@ -470,13 +480,20 @@ pub struct Absent {
     present: u64,
 }
 
+impl Absent {
+    /// How many tensors they hold, when the split says.
+    #[must_use]
+    pub fn tensors(&self) -> Option<u64> {
+        self.total.map(|total| total - self.present)
+    }
+}
+
 impl fmt::Display for Absent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.paths.len();
         let verb = if count == 1 { "is" } else { "are" };
         write!(f, "{count} of {} shards {verb} not on disk", self.shards)?;
-        if let Some(total) = self.total {
-            let held = total - self.present;
+        if let Some((total, held)) = self.total.zip(self.tensors()) {
             write!(f, ", with {held} of the model's {total} tensors")?;
         }
         for (at, path) in self.paths.iter().enumerate() {
