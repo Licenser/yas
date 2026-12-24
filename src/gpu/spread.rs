@@ -4,9 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{
-    Gpu, GpuError, GpuMatrix, MatrixTable, OfKind, TokenPicks, int8_row_bytes, packed_lanes,
-};
+use super::{Gpu, GpuError, GpuMatrix, MatrixTable, OfKind, TokenPicks, int8_row_bytes};
 use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
@@ -30,7 +28,7 @@ const FEW: usize = 4;
 const MOST: usize = 8;
 
 /// Threads in a block, the kernels' `SPREAD_THREADS`.
-const THREADS: u32 = 24 * 32;
+pub(super) const THREADS: u32 = 24 * 32;
 
 /// Lanes of a warp.
 const LANES: usize = 32;
@@ -39,18 +37,7 @@ const LANES: usize = 32;
 const STAGED_ALIGN: usize = 64;
 
 /// Bytes of shared memory a block takes past its tables and staged rows.
-const POSITIVE: usize = size_of::<u32>();
-
-/// Most picks of a run that the picked kernels take, the kernels' `PICKED_MOST`.
-const PICKED: usize = 128;
-
-/// Lanes that a row takes in the picked kernels, and rows a warp, the kernels' `PICKED_LANES`.
-const PICKED_LANES: usize = 8;
-const PICKED_ROWS: usize = LANES / PICKED_LANES;
-
-/// Bytes of shared memory a block of the picked kernels takes past its tables and staged rows, the
-/// size of the kernels' `PickedRun`.
-const PICKED_RUN: usize = 2720;
+pub(super) const POSITIVE: usize = size_of::<u32>();
 
 /// Columns the kernels take a whole number of.
 const COLUMNS: usize = 256;
@@ -76,7 +63,7 @@ impl Sums {
     }
 
     /// Bytes a token's row of `cols` values takes in a block's shared memory.
-    const fn staged_bytes(self, cols: usize) -> usize {
+    pub(super) const fn staged_bytes(self, cols: usize) -> usize {
         self.row_bytes(cols).next_multiple_of(STAGED_ALIGN)
     }
 }
@@ -99,14 +86,14 @@ struct Spreading<'a> {
     single: bool,
 }
 
-/// Bytes of shared memory a block of the picked kernels of one token takes for a matrix's address.
-const PICKED_ADDRESS: usize = size_of::<u64>();
-
-/// What multiplies the matrices that tokens pick from a table on the GPU.
-pub(super) struct SpreadingPicked<'a> {
-    kernel: &'a Kernel,
-    /// Bytes of shared memory a block takes.
-    shared: usize,
+/// The kernels that spread matrices of one type that tokens pick from a table on the GPU.
+#[derive(Clone, Copy)]
+pub(super) struct SpreadsPicked<'a> {
+    pub(super) few: &'a Kernel,
+    /// For one token whose picks read one row.
+    pub(super) single: &'a Kernel,
+    /// Bytes of shared memory a block's tables take.
+    pub(super) tables: usize,
 }
 
 impl Levels<Kernel> {
@@ -409,47 +396,32 @@ impl Gpu {
         Ok(())
     }
 
-    /// What spreads the matrices `of` a type of `table` that `count` picks name in each of `runs` runs,
-    /// `per_row` of them in turn for one int8 row; none where the GPU has no kernel for the type and shape.
-    pub(super) fn spreading_picked(
-        &self,
-        table: &MatrixTable,
-        of: &OfKind,
-        (count, per_row, runs): (usize, usize, usize),
-    ) -> Option<SpreadingPicked<'_>> {
-        let Few::Rows {
-            picked,
-            picked_single,
-            tables,
-            ..
-        } = &self.levels_of(of.kind)?.few
-        else {
-            return None;
-        };
-        let cols = table.cols();
-        // One row is one token's, which picks no matrix twice.
-        let (kernel, noted) = if count == per_row && runs * count <= THREADS as usize {
-            (picked_single, runs * count * PICKED_ADDRESS + POSITIVE)
-        } else {
-            (picked, PICKED_RUN)
-        };
-        let shared = tables + count / per_row * Sums::Single.staged_bytes(cols) + noted;
-        (packed_lanes(cols) == PICKED_LANES
-            && table.rows().is_multiple_of(PICKED_ROWS)
-            && count <= PICKED
-            && shared <= self.spread_shared)
-            .then_some(SpreadingPicked { kernel, shared })
+    /// What spreads the matrices of `kind` that tokens pick from a table; none where no kernel does.
+    pub(super) fn spreads_picked(&self, kind: WeightType) -> Option<SpreadsPicked<'_>> {
+        match &self.levels_of(kind)?.few {
+            Few::Rows {
+                picked,
+                picked_single,
+                tables,
+                ..
+            } => Some(SpreadsPicked {
+                few: picked,
+                single: picked_single,
+                tables: *tables,
+            }),
+            _ => None,
+        }
     }
 
     /// Multiplies the matrices `of` a type of `table` that `picks` name as [`Gpu::picked_int8_products`] does, the
-    /// rows of `rounded` one after another.
+    /// rows of `rounded` one after another, in blocks of `kernel` with `shared` bytes of shared memory.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub(super) fn spread_picked(
         &self,
-        &SpreadingPicked { kernel, shared }: &SpreadingPicked,
+        (kernel, shared): (&Kernel, usize),
         (table, of): (&MatrixTable, &OfKind),
         picks: TokenPicks,
         rounded: &Slice<u8>,

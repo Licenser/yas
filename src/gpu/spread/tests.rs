@@ -1,4 +1,5 @@
 use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
+use crate::gpu::picked::{Picked, PickedBy};
 use crate::gpu::tests::rows_for;
 use crate::gpu::{
     FEW_TOKENS, Form, Gpu, GpuMatrix, Roundings, TokenPicks, each_architecture, gpu_of, spreading,
@@ -145,6 +146,15 @@ fn each(kinds: &[NumberFormat], tokens: usize) -> impl Strategy<Value = (NumberF
     (select(kinds.to_vec()), 0..=tokens)
 }
 
+/// Whether `gpu` spreads the `picked` matrices of `kind`.
+fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
+    let tables = gpu.spreads_picked(kind).map(|spreads| spreads.tables);
+    matches!(
+        picked.by(tables, gpu.spread_shared),
+        PickedBy::Spread { .. }
+    )
+}
+
 proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
@@ -221,7 +231,8 @@ proptest! {
         let (n, per_row) = (picks.len(), if one_row { used } else { 1 });
         let staged = n / per_row;
         // Rows of their own for many picks are more than a block holds.
-        prop_assume!(table.kinds.iter().all(|of| gpu.spreading_picked(&table, of, (n, per_row, runs)).is_some()));
+        let picked = Picked { rows, cols, count: n, runs, tokens, per_row, awaited };
+        prop_assume!(table.kinds.iter().all(|of| spreads(gpu, picked, of.kind)));
         let x = self::tokens(staged, cols, &mut rng);
         let on_gpu: Vec<&GpuMatrix> = on.iter().collect();
         let rounded = rows_for(gpu, &on_gpu, &gpu.upload(&x).unwrap(), cols);

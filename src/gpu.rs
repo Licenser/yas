@@ -13,6 +13,7 @@ mod handles;
 #[cfg(feature = "arc")]
 pub mod opencl;
 mod pci;
+mod picked;
 mod rounded;
 mod slots;
 mod spare;
@@ -27,6 +28,7 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Host, Waits};
+use picked::{Picked, PickedBy};
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
 pub use values::{DeviceRepr, ValidAsZeroBits};
@@ -1069,7 +1071,7 @@ pub(crate) struct TokenPicks<'a> {
     pub(crate) tokens: usize,
     /// How many picks in turn read the same int8 row.
     pub(crate) per_row: usize,
-    /// Whether further products wait for these.
+    /// Whether the picks' next products wait for these, as an expert's downs do for its ups.
     pub(crate) awaited: bool,
 }
 
@@ -2268,12 +2270,18 @@ impl Gpu {
             runs > 0 && matrices.is_multiple_of(runs),
             "{runs} equal runs of {matrices} matrices"
         );
-        let (rows, cols) = (
-            table.rows.unsigned_abs(),
-            table.cols.unsigned_abs() as usize,
-        );
+        let (rows, cols) = (table.rows.unsigned_abs(), table.cols());
         assert!(count > 0 && per_row > 0, "some picks");
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
+        let picked = Picked {
+            rows: rows as usize,
+            cols,
+            count,
+            runs,
+            tokens,
+            per_row,
+            awaited,
+        };
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
         for of in &table.kinds {
             let rounded: &Slice<u8> = rounded.get(of.kind.rounding());
@@ -2281,35 +2289,42 @@ impl Gpu {
                 rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
                 "an int8 row for each pick"
             );
-            if stride == int8_row_bytes(cols)
-                && let Some(spreading) = self.spreading_picked(table, of, (count, per_row, runs))
-            {
-                self.spread_picked(&spreading, (table, of), picks, rounded, runs, out)?;
-                continue;
-            }
+            let spreads = (stride == int8_row_bytes(cols))
+                .then(|| self.spreads_picked(of.kind))
+                .flatten();
             let bytes = runs * count * of.all_bytes() / matrices;
-            // Packed rows leave no lanes idle and share a read among up to four picks of their matrix.
-            let packed = idles(cols) || once(Bytes(bytes));
+            let by = match picked.by(spreads.map(|spreads| spreads.tables), self.spread_shared) {
+                // Packed rows also share a read among up to four picks of their matrix.
+                PickedBy::Rows if once(Bytes(bytes)) => PickedBy::Packed {
+                    single: tokens == 1 && !awaited,
+                },
+                by => by,
+            };
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
-            let launch = if packed {
-                // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
-                // launches would come before the products that wait for these.
-                let kernel = if tokens == 1 && !awaited {
-                    &kernels.picked_packed_single
-                } else {
-                    &kernels.picked_packed
-                };
-                PickedLaunch {
-                    kernel,
-                    blocks: rows.div_ceil(kernel.threads / lanes),
-                    last: Some(lanes.cast_signed()),
+            let launch = match by {
+                PickedBy::Spread { single, shared } => {
+                    let spreads = spreads.expect("a type with kernels that spread");
+                    let kernel = if single { spreads.single } else { spreads.few };
+                    self.spread_picked((kernel, shared), (table, of), picks, rounded, runs, out)?;
+                    continue;
                 }
-            } else {
-                PickedLaunch {
+                PickedBy::Packed { single } => {
+                    let kernel = if single {
+                        &kernels.picked_packed_single
+                    } else {
+                        &kernels.picked_packed
+                    };
+                    PickedLaunch {
+                        kernel,
+                        blocks: rows.div_ceil(kernel.threads / lanes),
+                        last: Some(lanes.cast_signed()),
+                    }
+                }
+                PickedBy::Rows => PickedLaunch {
                     kernel: &kernels.picked,
                     blocks: single_blocks(&kernels.picked, rows as usize, cols),
                     last: None,
-                }
+                },
             };
             self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)?;
         }
