@@ -29,9 +29,9 @@ pub(super) fn translate(metadata: &Metadata, tensors: &Listing) -> Result<Named,
         // A load opens the file once for its settings and once for its tensors.
         static TOLD: Once = Once::new();
         TOLD.call_once(|| {
-        tracing::warn!(
-            "the drafter's file adds to the next-token layer what drafts several tokens at once \
-             (`{ADDED}*`), which yas leaves out: it drafts with the layer alone"
+        tracing::info!(
+            "the drafter's next-token layer drafts every token, each from the last; the file's adapters \
+             for several at once (`{ADDED}*`) are not used"
         );
         });
     }
