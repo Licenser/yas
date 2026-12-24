@@ -42,21 +42,21 @@ Strata and Maya on my machine (obviously YMMV).
 | tok/s on an A40, drafts on | read 3-4K | read 12-16K | answer a question | answer with thinking |
 | -------------------------- | --------: | ----------: | ----------------: | -------------------: |
 | **DeepSeek** ¹             |           |             |                   |                      |
-| yas 0.2.0                  |     1,948 |       2,903 |                65 |                   65 |
+| yas 0.3.2                  |     2,000 |       2,942 |                67 |                   65 |
 | Maya 1.2.16                |       693 |       1,512 |                46 |                   49 |
 | **Qwen4** ²                |           |             |                   |                      |
-| yas 0.2.0                  |     6,298 |       6,747 |               251 |                  210 |
+| yas 0.3.2                  |     6,354 |       6,813 |               276 |                  232 |
 | Maya 1.2.16                |     3,597 |       3,877 |               216 |                  175 |
 | Strata 0.2.26              |     3,652 |       4,018 |               214 |                  202 |
 | **Flash-Next** ³           |           |             |                   |                      |
-| yas 0.2.0                  |     3,509 |       3,571 |               170 |                  128 |
-| yas 0.2.0, full drafter ⁴  |     3,479 |       3,560 |               164 |                  126 |
+| yas 0.3.2                  |     3,555 |       3,556 |               203 |                  139 |
+| yas 0.3.2, full drafter ⁴  |     3,537 |       3,605 |               195 |                  138 |
 | Maya 1.2.16                |     2,168 |       2,627 |                69 |                   58 |
 | Strata 0.2.26              |     2,608 |       3,250 |               152 |                  118 |
 | **Mistral 5 Nano** ⁵       |           |             |                   |                      |
-| yas 0.3.0, Maya-S          |     3,722 |       4,131 |                 – |                  140 |
+| yas 0.3.2, Maya-S          |     3,743 |       4,133 |                 – |                  151 |
 | Maya 1.2.33, Maya-S        |     2,764 |       2,759 |                 – |                  109 |
-| yas 0.3.0, Compact         |     3,453 |       3,642 |                 – |                  124 |
+| yas 0.3.2, Compact         |     3,473 |       3,642 |                 – |                  130 |
 | Strata 0.2.35, Compact     |     3,174 |       3,063 |                 – |                  108 |
 
 ¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
