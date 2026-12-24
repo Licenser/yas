@@ -271,6 +271,38 @@ fn a_drafters_file_brings_the_next_token_layer() {
     }
 }
 
+/// A model opens with the next-token layer made for it and refuses another model's drafter, whether it has such a layer
+/// itself or not.
+#[test]
+fn another_models_drafter_is_refused() {
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let wholes = [&qwen4, &*nemochonk::fixture::LEVELLED_LOGIT];
+    let files = wholes.map(split);
+    let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();
+    let opens = |its: &Path, drafter: &ModelFiles| {
+        let drafts = Drafts {
+            from: DraftSource::File(path(drafter)),
+            full_precision: false,
+            card: None,
+        };
+        let asked = Asked {
+            drafts: Some(drafts),
+            ..nothing()
+        };
+        Opened::open(its, asked, &Arc::default()).is_ok()
+    };
+    for (own, other) in [(0, 1), (1, 0)] {
+        let [trunk, layer] = &files[own];
+        // Its layer has the number of the model's own, as those of models as deep do.
+        let others = model(&parts(&files[other][1]).0, &parts(layer).1);
+        for its in [wholes[own], trunk].map(path) {
+            assert!(opens(&its, layer), "{own}");
+            assert!(!opens(&its, &others), "{own}");
+        }
+        assert!(!opens(&file("tiny.gguf"), layer), "DeepSeek");
+    }
+}
+
 /// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
 #[test]
 fn a_model_keeps_the_cache_in_the_precision_asked_for() {

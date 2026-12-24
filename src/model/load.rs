@@ -170,19 +170,17 @@ impl Architecture {
         read(metadata).map_err(LoadError::Config)
     }
 
-    /// The architecture, its next-token layer that of the file `drafter` where the model has none.
+    /// The architecture, its next-token layer that of the file `drafter` where it drafts with one, which has to continue
+    /// the model's layers.
     fn drafted_by(self, drafter: &ModelFiles) -> Result<Self, LoadError> {
-        match self {
-            Self::Qwen4(config) if config.next.is_none() => {
-                (config.with_next_of(drafter.metadata()).map(Self::Qwen4))
-                    .map_err(|err| LoadError::weights("drafter", drafter, err))
+        let joined = match self {
+            Self::Qwen4(config) => config.with_next_of(drafter.metadata()).map(Self::Qwen4),
+            Self::NemoChonk(config) => {
+                (config.with_next_of(drafter.metadata())).map(Self::NemoChonk)
             }
-            Self::NemoChonk(config) if !config.next => {
-                (config.with_next_of(drafter.metadata()).map(Self::NemoChonk))
-                    .map_err(|err| LoadError::weights("drafter", drafter, err))
-            }
-            other => Ok(other),
-        }
+            Self::DeepSeek(_) => return Ok(self),
+        };
+        joined.map_err(|err| LoadError::weights("drafter", drafter, err))
     }
 
     /// The architecture, its keys and values kept in `precision`.
