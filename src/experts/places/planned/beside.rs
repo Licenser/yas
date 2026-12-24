@@ -1,5 +1,8 @@
 //! The planner on a thread of its own, beside the steps.
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::stats::glados::Watch;
@@ -133,6 +136,13 @@ impl Beside {
         if !self.asked {
             self.asked = self.asks.send(ask()).is_ok();
         }
+    }
+
+    /// Takes its answer to be that no expert moves, in place of asking it.
+    pub(super) fn rest(&mut self) {
+        debug_assert!(!self.asked, "an ask is under way");
+        self.asked = true;
+        self.came = Some(None);
     }
 
     /// Whether it plans by an ask it has not answered yet.

@@ -2,6 +2,7 @@
 //! the places make the moves.
 
 mod beside;
+mod layouts;
 mod ledger;
 pub(super) mod shown;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use crate::program;
 use crate::threads::crew;
 use crate::weights::plan::ReadError;
 use beside::{Ask, Beside};
+use layouts::Layouts;
 use ledger::{Ledger, Order};
 use shown::{Log, Planning};
 use std::cmp::Reverse;
@@ -44,7 +46,7 @@ use yas_plan::live::{HOST, card_of, machine_of, pool_of};
 use yas_plan::machine::Alike;
 use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Item, Plan, Transition};
-use yas_plan::units::{self, ExpertSet, Experts, MoveCount, PoolId};
+use yas_plan::units::{self, ExpertSet, Experts, Layers, MoveCount, PoolId};
 
 /// Places that hold no expert.
 #[derive(Debug, Default)]
@@ -171,8 +173,8 @@ pub(super) struct Planned<'a> {
 #[derive(Debug)]
 enum HeatsOf {
     Steps,
-    /// These, of reads.
-    Reads(Heats),
+    /// These, of reads, with the layouts the planner was asked from since readying began.
+    Reads(Heats, Layouts),
 }
 
 /// Why steps cannot go by a plan.
@@ -491,7 +493,7 @@ impl<'a> State<'a> {
             return Ok(false);
         }
         if let Some(mut planned) = self.planned.take() {
-            planned.by = HeatsOf::Reads(self.told_reads(&planned));
+            planned.by = HeatsOf::Reads(self.told_reads(&planned), planned.layouts());
             self.planned = Some(planned);
         }
         Ok(true)
@@ -535,7 +537,7 @@ impl<'a> State<'a> {
 
     /// Whether a plan readies the places for a read.
     fn readies(&self) -> bool {
-        (self.planned.as_ref()).is_some_and(|planned| matches!(planned.by, HeatsOf::Reads(_)))
+        (self.planned.as_ref()).is_some_and(|planned| matches!(planned.by, HeatsOf::Reads(..)))
     }
 
     /// Takes in what came of the plan's moves; gives whether more are on their way.
@@ -683,6 +685,7 @@ impl<'a> Planned<'a> {
                             tracing::debug!("a plan moves {} experts", once.moves.len());
                             self.log.plans.0 += 1;
                             self.log.once = once;
+                            self.end_round();
                         }
                         // The next would be the same as long as no step changes the heats.
                         Err(err) => {
@@ -699,7 +702,7 @@ impl<'a> Planned<'a> {
         let rows = ledger.rows();
         let heats = match &self.by {
             HeatsOf::Steps => state.step_heats.told(rows, self.experts),
-            HeatsOf::Reads(heats) => heats.clone(),
+            HeatsOf::Reads(heats, _) => heats.clone(),
         };
         self.planner.ask(|| Ask {
             told: state.told(rows, self.memory.clone(), self.cards.clone()),
@@ -711,6 +714,29 @@ impl<'a> Planned<'a> {
             most: state.most_step,
         });
         Ok(rest)
+    }
+
+    /// The layouts of a readying that begins with the experts where the moves given so far leave them.
+    fn layouts(&self) -> Layouts {
+        let layers = u32::try_from(self.ledger.rows().len()).expect("a model's layers");
+        let held = self.ledger.executor().ahead();
+        Layouts::new(&held, Layers(layers), self.experts, self.cards.len())
+    }
+
+    /// Ends readying where the plan taken last leads to a layout the planner was asked from before.
+    fn end_round(&mut self) {
+        let HeatsOf::Reads(_, layouts) = &mut self.by else {
+            return;
+        };
+        let plans = self.log.plans;
+        if let Some(before) = layouts.again(&self.ledger.executor().ahead(), plans) {
+            tracing::info!(
+                "readying ends as the planner's plans went round: after {} plans the experts lie as after {}",
+                plans.0,
+                before.0
+            );
+            self.planner.rest();
+        }
     }
 
     /// Goes on with the moves where no steps run, as if they did: the planner's next ones at each step's end once the
