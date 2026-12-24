@@ -116,7 +116,8 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
 template <Architecture Arch>
 __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
                                                 int tokens) {
-    const auto row_at = [&](int first_row, int r) { return min(first_row + r, rows - 1); };
+    // Past the last row a block loads rows from the first on, as blocks that all load one row wait for each other.
+    const auto row_at = [&](int first_row, int r) { return first_row + r < rows ? first_row + r : r % rows; };
     const auto put = [&](const float (&acc)[4][8][4], int first_row, int first_token, int count) {
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
         const int wm = (warp / 2) * 64, wn = (warp % 2) * 64;
