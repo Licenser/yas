@@ -282,6 +282,57 @@ fn cuts() -> impl Strategy<Value = Cuts> {
     })
 }
 
+/// A `min_p`, a temperature and rows of logits: the maximum, then tokens within floats of the lowest
+/// logit `min_p` keeps, ties among them, and others of which it keeps every one, none or some.
+fn min_p_logits() -> impl Strategy<Value = (f32, f32, Vec<Vec<f32>>)> {
+    let min_p = prop_oneof![
+        Just(0.005_f32),
+        Just(1.0),
+        1e-8_f32..1e-4,
+        1e-4_f32..0.1,
+        0.1_f32..=1.0
+    ];
+    let temperature = prop_oneof![Just(1.0_f32), 0.05_f32..=2.0];
+    let row = |edge: f32| {
+        let kept = 0.0..=-edge;
+        let cut = -edge + 0.01..60.0_f32;
+        let others = prop_oneof![
+            kept.clone().prop_map(Some),
+            cut.clone().prop_map(Some),
+            Just(None)
+        ];
+        let others = prop_oneof![
+            vec(kept.prop_map(Some), 0..200),
+            vec(cut.prop_map(Some), 0..200),
+            vec(others, 0..200),
+        ];
+        (-30.0_f32..30.0, vec(-4..=4, 0..100), others, any::<Index>())
+    };
+    (min_p, temperature).prop_flat_map(move |(min_p, temperature)| {
+        let edge = min_p.ln();
+        let rows = row(edge).prop_map(move |(top, near, others, at)| {
+            let near = near
+                .iter()
+                .map(|&steps| nudge(top + edge * temperature, steps));
+            let others = others.iter().enumerate().map(|(i, below)| match below {
+                Some(below) => top - below * temperature,
+                None if i % 2 == 0 => f32::NAN,
+                None => f32::NEG_INFINITY,
+            });
+            let mut logits: Vec<f32> = others
+                .chain(near)
+                .map(|l| if l > top { top } else { l })
+                .collect();
+            // The tokens at the edge lie among the others.
+            let middle = at.index(logits.len() + 1);
+            logits.rotate_left(middle);
+            logits.insert(middle, top);
+            logits
+        });
+        (Just(min_p), Just(temperature), vec(rows, 1..5))
+    })
+}
+
 /// Settings that pick the likeliest token after these penalties.
 fn penalized(presence: f32, frequency: f32, repetition: f32) -> Settings {
     Settings {
@@ -562,6 +613,28 @@ proptest! {
             pick_cut(&logits, temperature, cuts, u, &mut candidates),
             sorted_cut_pick(&logits, temperature, cuts, u)
         );
+    }
+
+    /// `min_p` alone keeps the tokens whose rounded weight reaches it, those at its edge too, and
+    /// each seed's draws fall among them as where every token is weighed.
+    #[test]
+    fn min_p_alone_draws_among_the_tokens_whose_weights_reach_it(
+        (min_p, temperature, rows) in min_p_logits(),
+        seed in any::<i64>(),
+    ) {
+        let settings = Settings {
+            temperature: Temperature::try_from(temperature).unwrap(),
+            min_p: MinP::try_from(min_p).unwrap(),
+            seed: Some(Seed(seed)),
+            ..Settings::default()
+        };
+        let mut sampler = Sampler::new(settings, &[]);
+        let mut numbers = StdRng::seed_from_u64(seed.cast_unsigned());
+        let cuts = Cuts { top_k: usize::MAX, top_p: 1.0, min_p };
+        for logits in rows {
+            let want = sorted_cut_pick(&logits, temperature, cuts, numbers.random());
+            prop_assert_eq!(sampler.sample(&mut logits.clone()), want);
+        }
     }
 
     /// Cuts that leave every token draw what is drawn without them.

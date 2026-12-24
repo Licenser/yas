@@ -22,6 +22,10 @@ const FIRST_CANDIDATES: usize = 64;
 /// a draw is first answered from the heavy tokens' weights alone.
 const CUT: f32 = 20.0;
 
+/// How far below `ln(min_p)`, in temperatures, tokens are still weighed: hundreds of times what
+/// `ln` and `exp` round.
+const MIN_P_MARGIN: f32 = 0.001;
+
 /// How many logits the scans for the likeliest and the heavy tokens check at once.
 const RUN: usize = 16;
 
@@ -431,9 +435,15 @@ fn pick_cut(
         return first;
     }
     let weight = |logit: f32| ((logit - max) / temperature).exp().max(0.0);
-    // Where `min_p` cuts every light token, those of a whole vocabulary are left unweighed.
+    // Where `min_p` cuts every light token, those of a whole vocabulary are left unweighed; and
+    // unless `top_p` needs the mass of the heavy ones, so are those `min_p` cuts by far.
     let heavy_only = top_k >= logits.len() && f64::from(min_p) > light_weight();
-    let floor = floor_at(max, temperature, CUT).filter(|_| heavy_only);
+    let depth = if top_p >= 1.0 {
+        MIN_P_MARGIN - min_p.ln()
+    } else {
+        CUT
+    };
+    let floor = floor_at(max, temperature, depth).filter(|_| heavy_only);
     let below = floor.map_or(f32::NEG_INFINITY, f32::next_down);
     likeliest(logits, below, top_k, candidates);
     for candidate in candidates.iter_mut() {
