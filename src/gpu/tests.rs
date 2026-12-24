@@ -231,7 +231,7 @@ proptest! {
         let gpu = gpu_of(architecture);
         let weights = gpu.matrix(&matrix).unwrap();
         let x = gpu.upload(&x).unwrap();
-        let rounding = weights.rounding();
+        let rounding = weights.rounding().unwrap();
         let rounded = gpu.rounded(rounding, &x, cols).unwrap();
         let mut alone = gpu.zeros(tokens * rows).unwrap();
         weights.apply(gpu, &x, &mut alone).unwrap();
@@ -537,7 +537,7 @@ proptest! {
         let on: Vec<&GpuMatrix> = on.iter().collect();
         prop_assert!(gpu.multiplies_one_row(&on, tokens));
         let all: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let rounded = gpu.rounded(on[0].rounding(), &gpu.upload(&all).unwrap(), cols).unwrap();
+        let rounded = gpu.rounded(on[0].rounding().unwrap(), &gpu.upload(&all).unwrap(), cols).unwrap();
         let mut outs: Vec<Buffer<f32>> = rows.iter().map(|&r| gpu.zeros(tokens * r).unwrap()).collect();
         let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
         gpu.one_row_int8_products(&on, &rounded, tokens, &mut each).unwrap();

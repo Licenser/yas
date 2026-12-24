@@ -62,7 +62,7 @@ impl Slot {
         (memory.0.as_ref()).is_some_and(|memory| Arc::ptr_eq(memory, &self.memory))
     }
 
-    /// `matrices` in it as they will be once their bytes are written there.
+    /// `matrices` in it, on `gpu`, as they will be once their bytes are written there.
     ///
     /// # Errors
     ///
@@ -73,11 +73,12 @@ impl Slot {
     /// When the matrices take more bytes than it has.
     pub fn reserve<'m, 'b: 'm>(
         &self,
+        gpu: &Gpu,
         matrices: impl IntoIterator<Item = &'m Matrix<'b>>,
     ) -> Result<Vec<GpuMatrix>, GpuError> {
         let mut end = self.at.start;
         let place = |matrix: &Matrix| {
-            let (kind, rows, cols) = Gpu::shape(matrix)?;
+            let (kind, rows, cols) = gpu.shape(matrix)?;
             let at = end..end + matrix.size().0;
             end = at.end.next_multiple_of(MATRIX_ALIGN);
             Ok(GpuMatrix {
@@ -114,7 +115,7 @@ impl Slot {
         gpu: &Gpu,
         matrices: impl IntoIterator<Item = &'m Matrix<'b>> + Clone,
     ) -> Result<Vec<GpuMatrix>, GpuError> {
-        let copies = self.reserve(matrices.clone())?;
+        let copies = self.reserve(gpu, matrices.clone())?;
         gpu.copies.join(&gpu.stream)?;
         let (memory, _read) = self.memory.device_ptr(&gpu.copies);
         for (matrix, copy) in matrices.into_iter().zip(&copies) {

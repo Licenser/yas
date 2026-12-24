@@ -488,8 +488,7 @@ proptest! {
         let ups = |shape: ReadShape, tokens| {
             let whole = UPS.into_iter().filter(move |&kind| whole_blocks(kind, shape.rank));
             whole.filter(move |&kind| {
-                let kind = WeightType::of(kind).unwrap();
-                kernels.persistent_read(kind, shape, tokens).is_some()
+                kernels.persistent_read(WeightType::of(kind), shape, tokens).is_some()
             })
         };
         let down_rows = |shape: ReadShape| {

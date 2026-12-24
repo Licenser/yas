@@ -6,11 +6,10 @@
 mod tests;
 
 use super::handles::Function;
-use super::{Buffer, DeviceRepr, Gpu, GpuError, LaunchConfig, Slice};
-use crate::backend;
-use crate::quant::stq::{Rate, Stq};
+use super::{DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, Slice};
+use crate::backend::Stq;
+use crate::quant::stq::Rate;
 use half::f16;
-use std::ops::Range;
 
 /// Most tokens of a piece that `stq_few` takes, and that `stq_many` does.
 const FEW: usize = 8;
@@ -32,16 +31,6 @@ const BUSY: usize = 16;
 
 /// The most parts that columns are split into, as each is a row of sums more to add up.
 const MOST_PARTS: usize = 8;
-
-/// A matrix in STQ in GPU memory.
-#[derive(Debug)]
-pub struct GpuStq {
-    rate: Rate,
-    rows: usize,
-    cols: usize,
-    /// Its tiles, the f16 that scale its rows, and those of its columns.
-    memory: Buffer<u8>,
-}
 
 /// Row `row` of the tokens or of the products, and the address of the f16 that scale its values: the kernels'
 /// `StqRow`.
@@ -71,40 +60,31 @@ struct Piece {
 // SAFETY: an address and numbers, which the kernels read.
 unsafe impl DeviceRepr for Piece {}
 
-/// The kernels that multiply matrices in STQ, loaded onto one GPU.
-#[derive(Debug)]
-pub struct StqKernels<'g> {
+/// A matrix in STQ, and the first of its rows of products and how many it has, one a token.
+pub(super) type Spanned<'m> = (&'m GpuMatrix, (usize, usize));
+
+/// The kernels that multiply matrices in STQ, and the GPU they are loaded onto.
+struct StqKernels<'g> {
     gpu: &'g Gpu,
-    functions: backend::Stq<Function>,
+    functions: &'g Stq<Function>,
 }
 
-impl<'g> StqKernels<'g> {
-    /// Loads the kernels onto `gpu`.
+impl Gpu {
+    /// The kernels that multiply matrices in STQ, loaded when first asked for.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot load them.
-    pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let functions = gpu.backend().stq().load(|entry| gpu.function(entry))?;
-        Ok(Self { gpu, functions })
+    pub(super) fn stq_kernels(&self) -> Result<&Stq<Function>, GpuError> {
+        if let Some(functions) = self.stq.get() {
+            return Ok(functions);
+        }
+        let functions = self.backend().stq().load(|entry| self.function(entry))?;
+        Ok(self.stq.get_or_init(|| functions))
     }
 
-    /// Copies `matrix` into GPU memory.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
-    pub fn matrix(&self, matrix: &Stq) -> Result<GpuStq, GpuError> {
-        Ok(GpuStq {
-            rate: matrix.rate(),
-            rows: matrix.rows(),
-            cols: matrix.cols(),
-            memory: self.gpu.upload(&matrix.parts().concat())?,
-        })
-    }
-
-    /// Multiplies each of `matrices`, all of one shape, with the tokens of `x` that its range names, into the
-    /// same rows of `out`, which the ranges share out.
+    /// Multiplies each of `matrices`, in STQ at any rates and of one shape, with a token for each row of its span
+    /// of `out`: that row of `x`, or the one that `listed` names for it.
     ///
     /// # Errors
     ///
@@ -112,48 +92,63 @@ impl<'g> StqKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the matrices differ in shape, or `x` or `out` does not hold a row for each token.
-    pub fn products(
+    /// When a matrix is not in STQ or not of the shape, or `x` or `out` does not hold the rows.
+    pub(super) fn stq_products(
         &self,
-        matrices: &[(&GpuStq, Range<usize>)],
+        matrices: &[Spanned],
         x: &Slice<f32>,
+        listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        self.products_in(None, matrices, x, out)
+        let functions = self.stq_kernels()?;
+        let gpu = self;
+        StqKernels { gpu, functions }.products(None, matrices, (x, listed), out)
     }
+}
 
-    /// [`StqKernels::products`] with columns split into `parts`, or else into as many as keep the GPU busy.
-    fn products_in(
+impl StqKernels<'_> {
+    /// [`Gpu::stq_products`] with columns split into `parts`, or else into as many as keep the GPU busy.
+    fn products(
         &self,
         parts: Option<usize>,
-        matrices: &[(&GpuStq, Range<usize>)],
-        x: &Slice<f32>,
+        matrices: &[Spanned],
+        (x, listed): (&Slice<f32>, Option<&[u32]>),
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let Some(&(&GpuStq { rows, cols, .. }, _)) = matrices.first() else {
+        let Some(&(like, _)) = matrices.first() else {
             return Ok(());
         };
+        let (rows, cols) = (like.rows(), like.cols());
         let (mut read, mut inputs, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
         let [mut few, mut many] = [Vec::new(), Vec::new()];
-        for (matrix, tokens) in matrices {
-            assert_eq!((matrix.rows, matrix.cols), (rows, cols), "one shape");
-            let held = tokens.end * cols <= x.len() && tokens.end * rows <= out.len();
-            assert!(held, "a row of tokens and of products a token");
-            let (tiles, sync) = matrix.memory.device_ptr(&self.gpu.stream);
+        for &(matrix, (start, tokens)) in matrices {
+            assert_eq!((matrix.rows(), matrix.cols()), (rows, cols), "one shape");
+            let Kind::Stq(rate) = matrix.kind else {
+                panic!("a matrix in STQ");
+            };
+            assert!(
+                (start + tokens) * rows <= out.len(),
+                "a row of products a token"
+            );
+            let (base, sync) = matrix.memory.device_ptr(&self.gpu.stream);
             read.push(sync);
-            let col_scales = tiles + (matrix.memory.len() - cols * size_of::<f16>()) as u64;
-            let row_scales = col_scales - (rows * size_of::<f16>()) as u64;
-            for row in tokens.clone().map(fits) {
+            let tiles = base + matrix.at.start as u64;
+            let [tile_bytes, _] = rate.matrix_bytes([rows, cols]);
+            let col_scales = tiles + tile_bytes as u64;
+            let row_scales = col_scales + (cols * size_of::<f16>()) as u64;
+            let mut first = inputs.len();
+            for row in start..start + tokens {
+                let token = listed.map_or(row, |listed| listed[row] as usize);
+                assert!((token + 1) * cols <= x.len(), "a token that is there");
                 inputs.push(Row {
                     scales: col_scales,
-                    row,
+                    row: fits(token),
                 });
                 outputs.push(Row {
                     scales: row_scales,
-                    row,
+                    row: fits(row),
                 });
             }
-            let mut first = inputs.len() - tokens.len();
             while first < inputs.len() {
                 let left = inputs.len() - first;
                 let (pieces, most) = if left > FEW {
@@ -162,7 +157,7 @@ impl<'g> StqKernels<'g> {
                     (&mut few, FEW)
                 };
                 let count = left.min(most);
-                pieces.push(matrix.piece(tiles, first, count));
+                pieces.push(Piece::new(rate, tiles, (first, count)));
                 first += count;
             }
         }
@@ -258,23 +253,21 @@ impl<'g> StqKernels<'g> {
     }
 }
 
-impl GpuStq {
-    /// The matrix, whose tiles lie at `tiles`, with `count` prepared tokens from `first` on.
-    fn piece(&self, tiles: u64, first: usize, count: usize) -> Piece {
-        let codebook = self.rate.codebook();
-        Piece {
+impl Piece {
+    /// The matrix at `rate` whose tiles lie at `tiles`, with `count` of the prepared tokens from `first` on.
+    fn new(rate: Rate, tiles: u64, (first, count): (usize, usize)) -> Self {
+        let codebook = rate.codebook();
+        Self {
             tiles,
             first: fits(first),
             count: fits(count),
-            words: fits(self.rate.tile_bytes() / size_of::<u32>()),
+            words: fits(rate.tile_bytes() / size_of::<u32>()),
             factor: codebook.factor,
             turn: codebook.turn,
             masks: codebook.masks,
         }
     }
-}
 
-impl Piece {
     /// The bytes of the tiles of its matrix of `rows` rows of `cols` columns.
     fn bytes(&self, rows: usize, cols: usize) -> usize {
         rows * cols / 256 * self.words as usize * size_of::<u32>()

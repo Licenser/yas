@@ -4,8 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, Slice, Sums, int8_row_bytes};
-use crate::quant::WeightType;
+use super::{Gpu, GpuError, GpuMatrix, Kind, Slice, Sums, int8_row_bytes};
 use crate::quickest::{Quickest, Run};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -28,7 +27,7 @@ pub(super) struct Alone(Vec<Shape>);
 
 /// What is known of those of one type and shape.
 struct Shape {
-    kind: WeightType,
+    kind: Kind,
     rows: i32,
     cols: i32,
     /// Those to time, each by its memory, which may be freed, and its place there.
@@ -170,7 +169,7 @@ impl Gpu {
             ..
         } = trial;
         let (rows, cols) = (matrices[0].rows(), matrices[0].cols());
-        let kernels = (self.int8_for(matrices[0].kind, cols)).expect("matrices that spread");
+        let kernels = self.int8_of(&matrices[0]).expect("matrices that spread");
         self.synchronize()?;
         // SAFETY: nothing else is queued, and the guard drops after the last use of the products.
         let _untracked = unsafe { self.untracked() };

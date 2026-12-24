@@ -354,7 +354,7 @@ proptest! {
         place_routers(&gguf, gpu, &mut routers, cut).unwrap();
         prop_assert_eq!(gguf.read_in_place(), Bytes(0));
         for ((router, stored), kind) in (routers.iter().zip(stored)).zip([WeightType::BF16, WeightType::F32]) {
-            prop_assert_eq!(router.matrix_on(gpu).unwrap().kind(), kind);
+            prop_assert_eq!(router.matrix_on(gpu).unwrap().kind(), Some(kind));
             let whole = Weights::Gpu(gpu, cut.of(gpu.matrix(&stored).unwrap()));
             let [got, want] = [router, &whole].map(|weights| -> Vec<u32> {
                 let out = gpu.download(&weights.apply_on_gpu(gpu, &x).unwrap()).unwrap();

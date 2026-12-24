@@ -277,7 +277,7 @@ impl<'a> Weights<'a> {
     /// they do so.
     pub(crate) fn rounding_on(&self, gpu: &Gpu, tokens: usize) -> Option<Rounding> {
         let matrix = self.change_on(gpu).0.matrix_on(gpu)?;
-        gpu.rounding_of(matrix.kind(), matrix.cols(), tokens)
+        gpu.rounding_of(matrix.kind()?, matrix.cols(), tokens)
     }
 
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the

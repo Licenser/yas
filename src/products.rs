@@ -210,8 +210,8 @@ pub(crate) fn of_all(
         matrices.iter().map(|w| w.change_on(gpu)).unzip();
     let int8 = |matrix: &&Weights| {
         let on = matrix.matrix_on(gpu)?;
-        let rounding = gpu.rounding_of(on.kind(), on.cols(), tokens);
-        rounding.map(|_| on.kind())
+        let kind = on.kind()?;
+        gpu.rounding_of(kind, on.cols(), tokens).map(|_| kind)
     };
     let launches = launches(&matrices.iter().map(int8).collect::<Vec<_>>(), tokens);
     let rounded = shared(&launches).each(|rounding| x.int8_rows(gpu, cols, rounding))?;

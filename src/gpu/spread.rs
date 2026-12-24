@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, MatrixTable, OfKind, TokenPicks, int8_row_bytes};
+use super::{Gpu, GpuError, GpuMatrix, Kind, MatrixTable, OfKind, TokenPicks, int8_row_bytes};
 use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
@@ -283,16 +283,20 @@ impl Gpu {
         (self.levels_of(kind)?).spreading(sums, (rows, cols), self.spread_shared)
     }
 
+    /// What gives `sums` of matrices like `matrix`.
+    fn spreading_of(&self, sums: Sums, matrix: &GpuMatrix) -> Option<Spreading<'_>> {
+        self.spreading(sums, matrix.kind()?, (matrix.rows(), matrix.cols()))
+    }
+
     /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix`.
     pub(super) fn takes_spread(&self, sums: Sums, matrix: &GpuMatrix) -> bool {
-        (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols()))).is_some()
+        self.spreading_of(sums, matrix).is_some()
     }
 
     /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix` with `tokens` tokens
     /// in all, and sooner than the kernels that give each matrix blocks of its own.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
-        (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols())))
-            .is_some_and(|spreading| tokens > 1 || spreading.single)
+        (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
     /// Multiplies those of `matrices`, all of one shape, whose spans of the rows that `x` gives for
@@ -311,7 +315,7 @@ impl Gpu {
         out: &mut Slice<f32>,
     ) -> Result<Spans<'m>, GpuError> {
         let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
-            (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols())))
+            (self.spreading_of(sums, matrix))
                 .is_some_and(|spreading| tokens <= spreading.most_tokens)
         };
         let all = matrices.iter().copied().zip(spans);
@@ -347,7 +351,10 @@ impl Gpu {
         };
         let (rows, cols) = (like.rows(), like.cols());
         for &kind in WeightType::ALL {
-            if !matrices.iter().any(|matrix| matrix.kind == kind) {
+            if !matrices
+                .iter()
+                .any(|matrix| matrix.kind == Kind::Rows(kind))
+            {
                 continue;
             }
             let x = x(kind);
@@ -357,7 +364,7 @@ impl Gpu {
             let mut read = Vec::new();
             let mut pieces = Vec::new();
             for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
-                if matrix.kind != kind || tokens == 0 {
+                if matrix.kind != Kind::Rows(kind) || tokens == 0 {
                     continue;
                 }
                 assert_eq!((matrix.rows(), matrix.cols()), (rows, cols), "one shape");

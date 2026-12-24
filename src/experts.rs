@@ -580,6 +580,11 @@ impl<'a> Expert<'a> {
         self.matrices.iter_mut()
     }
 
+    /// Whether its matrices are on `gpu`, one of them or more in STQ.
+    fn is_in_stq(&self, gpu: &Gpu) -> bool {
+        (self.matrices_on(gpu)).is_some_and(|m| m.iter().any(|matrix| matrix.is_in_stq()))
+    }
+
     /// Its matrices, when all of them are on `gpu`.
     fn matrices_on(&self, gpu: &Gpu) -> Option<Matrices<&GpuMatrix>> {
         fn on<'w>(weights: &'w Weights, gpu: &Gpu) -> Option<&'w GpuMatrix> {
@@ -1631,9 +1636,10 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / self.width();
         let arrives = |id: ExpertId| coming.and_then(|coming| coming.get(id));
         let on = |id: ExpertId| arrives(id).or_else(|| spread.here(id));
-        // A chunk's experts on the GPU run together.
+        // A chunk's experts on the GPU run together, and so do a single token's in STQ.
+        let at_once = |expert: &Expert| tokens > 1 || expert.is_in_stq(gpu);
         let (together, rest): (Vec<&[Pick]>, Vec<&[Pick]>) =
-            (groups.iter()).partition(|group| tokens > 1 && on(group[0].0).is_some());
+            (groups.iter()).partition(|group| on(group[0].0).is_some_and(at_once));
         let run = |groups: Vec<&[Pick]>, out: &mut Slice<f32>| {
             let grouped = |group: &&[Pick]| {
                 let matrices = on(group[0].0).and_then(|expert| expert.matrices_on(gpu));
@@ -1771,7 +1777,7 @@ impl<'a> Moe<'a> {
         let weights = groups.iter().map(|g| g[0].2);
         let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
         let taken = Roundings::taken_by(downs.iter().copied());
-        let by_pick = (downs.iter().filter(|_| taken.several())).map(|down| down.rounding());
+        let by_pick = (downs.iter().filter(|_| taken.several())).filter_map(|down| down.rounding());
         let sent = Weighed::sent(gpu, weights, by_pick, in_order)?;
         let roundings = Roundings::taken_by(inner.iter().copied());
         let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;
@@ -1842,7 +1848,8 @@ impl<'a> Moe<'a> {
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
         let several = matches!(gpu.form(&downs), Form::Int8(taken) if taken.several());
         let by_pick = (downs.iter().zip(&spans).filter(|_| several))
-            .flat_map(|(down, &(_, picks))| std::iter::repeat_n(down.rounding(), picks));
+            .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
+            .flatten();
         let sent = Weighed::sent(gpu, weights, by_pick, picks)?;
         let hidden = matrices[0].down.cols();
         let steps = steps_in(&matrices);

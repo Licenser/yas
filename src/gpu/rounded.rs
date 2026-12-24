@@ -14,9 +14,9 @@ pub(crate) struct EachRounding<T> {
 pub(crate) type Roundings = EachRounding<()>;
 
 impl Roundings {
-    /// Those that `matrices` take.
+    /// Those that `matrices` take, of which some may take none.
     pub(crate) fn taken_by<'m>(matrices: impl IntoIterator<Item = &'m GpuMatrix>) -> Self {
-        Self::among(matrices.into_iter().map(GpuMatrix::rounding))
+        Self::among(matrices.into_iter().filter_map(GpuMatrix::rounding))
     }
 
     /// Those among `roundings`.

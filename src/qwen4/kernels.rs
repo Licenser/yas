@@ -65,15 +65,16 @@ pub const PERSIST_TOKENS: usize = 8;
 const NORM_WARPS: usize = THREADS as usize / 32;
 
 impl ReadShape {
-    /// The shape of reads through `by` of `copies` streams of `dim` values.
-    fn through(by: Projections, dim: usize, copies: usize) -> Self {
-        Self {
-            down: by.down.kind(),
+    /// The shape of reads through `by` of `copies` streams of `dim` values, where the down
+    /// projection holds rows of a type.
+    fn through(by: Projections, dim: usize, copies: usize) -> Option<Self> {
+        Some(Self {
+            down: by.down.kind()?,
             copies,
             dim,
             rank: by.up.cols(),
             apart: by.inject.is_some(),
-        }
+        })
     }
 
     /// Whether the blocks multiply floats as they are, else int8 levels.
@@ -402,8 +403,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// The kernel that reads an up projection of `kind`, where it has one.
-    fn read_up(&self, kind: WeightType) -> Option<&Function> {
-        match kind {
+    fn read_up(&self, kind: Option<WeightType>) -> Option<&Function> {
+        match kind? {
             WeightType::Q4_K => Some(&self.functions.hyper_read_up_q4_k),
             WeightType::Q5_K => Some(&self.functions.hyper_read_up_q5_k),
             WeightType::Q6_K => Some(&self.functions.hyper_read_up_q6_k),
@@ -513,9 +514,13 @@ impl<'g> Kernels<'g> {
         tokens: usize,
     ) -> bool {
         let Projections { down, up, inject } = by;
-        let (width, shape) = (copies * dim, ReadShape::through(by, dim, copies));
-        let injects =
-            |m: &GpuMatrix| m.kind() == WeightType::BF16 && (m.cols(), m.rows()) == (width, copies);
+        let width = copies * dim;
+        let Some(shape) = ReadShape::through(by, dim, copies) else {
+            return false;
+        };
+        let injects = |m: &GpuMatrix| {
+            m.kind() == Some(WeightType::BF16) && (m.cols(), m.rows()) == (width, copies)
+        };
         !self.gave_up.load(Ordering::Relaxed)
             && (shape.floats() || self.gpu.takes_int8(down, 1))
             && (down.cols(), up.rows()) == (width, width)
@@ -535,7 +540,7 @@ impl<'g> Kernels<'g> {
     ) -> Option<String> {
         (!self.reads_persistent(by, dim, copies, PERSIST_TOKENS)).then(|| {
             let matrices = [Some(by.down), Some(by.up), by.inject];
-            let kinds: Vec<_> = matrices.iter().flatten().map(|m| m.kind()).collect();
+            let kinds: Vec<_> = matrices.iter().flatten().map(|m| m.format()).collect();
             let rank = by.up.cols();
             format!("reads of {copies} streams {dim} wide through {kinds:?} matrices {rank} wide")
         })
@@ -568,7 +573,7 @@ impl<'g> Kernels<'g> {
         let merges = !self.many.is_empty();
         (merges && !self.reads_many(by, dim, copies, PREFETCH_TOKENS)).then(|| {
             let matrices = [Some(by.down), Some(by.up), by.inject];
-            let kinds: Vec<_> = matrices.iter().flatten().map(|m| m.kind()).collect();
+            let kinds: Vec<_> = matrices.iter().flatten().map(|m| m.format()).collect();
             format!("long prompts' reads of {copies} streams {dim} wide through {kinds:?} matrices")
         })
     }
@@ -688,8 +693,8 @@ impl<'g> Kernels<'g> {
 
     /// The kernels that read `shape` in one launch through an up projection of type `up`, where
     /// there are some.
-    fn reads_through(&self, up: WeightType, shape: ReadShape) -> Option<&Reads<Function>> {
-        let mut reads = self.reads.iter();
+    fn reads_through(&self, up: Option<WeightType>, shape: ReadShape) -> Option<&Reads<Function>> {
+        let (up, mut reads) = (up?, self.reads.iter());
         let held = reads.find(|(read, kind, _)| (*read, *kind) == (shape, up));
         held.map(|(.., reads)| reads)
     }
@@ -698,7 +703,7 @@ impl<'g> Kernels<'g> {
     /// `up`, where it has one.
     fn persistent_read(
         &self,
-        up: WeightType,
+        up: Option<WeightType>,
         shape: ReadShape,
         tokens: usize,
     ) -> Option<&Function> {
@@ -737,7 +742,7 @@ impl<'g> Kernels<'g> {
     ) -> Result<HyperRead, GpuError> {
         let Projections { down, up, inject } = by;
         let (width, down_rows) = (copies * dim, down.rows());
-        let shape = ReadShape::through(by, dim, copies);
+        let shape = ReadShape::through(by, dim, copies).expect("a down projection in rows");
         assert_eq!(norm.len(), width, "a weight a value");
         assert!(streams.len().is_multiple_of(width), "whole tokens");
         let tokens = streams.len() / width;
@@ -829,7 +834,9 @@ impl<'g> Kernels<'g> {
         copies: usize,
         used: usize,
     ) -> bool {
-        let read = ReadShape::through(by, dim, copies);
+        let Some(read) = ReadShape::through(by, dim, copies) else {
+            return false;
+        };
         let shape = RouteShape {
             read,
             experts: router.rows(),
@@ -867,7 +874,7 @@ impl<'g> Kernels<'g> {
         copies: usize,
         used: usize,
     ) -> Option<String> {
-        let (dim, experts, kind) = (router.cols(), router.rows(), router.kind());
+        let (dim, experts, kind) = (router.cols(), router.rows(), router.format());
         let apart = self.reads_persistent(by, dim, copies, 1)
             && !self.routes_in_read(by, router, dim, copies, used);
         apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
@@ -877,12 +884,12 @@ impl<'g> Kernels<'g> {
     /// type `router`, where it has one.
     fn routed_read(
         &self,
-        up: WeightType,
-        router: WeightType,
+        up: Option<WeightType>,
+        router: Option<WeightType>,
         shape: RouteShape,
     ) -> Option<&Function> {
         let reads = self.reads_through(up, shape.read)?;
-        (reads.routed.as_ref()?.by(router)).filter(|_| shape == ROUTE_SHAPE)
+        (reads.routed.as_ref()?.by(router?)).filter(|_| shape == ROUTE_SHAPE)
     }
 
     /// A token's persistent read, then the bits of its mix's product with `router` and its route.
@@ -921,7 +928,7 @@ impl<'g> Kernels<'g> {
         let Projections { down, up, .. } = by;
         let (width, down_rows) = (copies * dim, down.rows());
         let shape = RouteShape {
-            read: ReadShape::through(by, dim, copies),
+            read: ReadShape::through(by, dim, copies).expect("a down projection in rows"),
             experts: router.rows(),
             used,
         };
@@ -996,13 +1003,13 @@ impl<'g> Kernels<'g> {
     /// Names a single token's products with `out` added to `copies` streams where
     /// [`Kernels::writes_out`] refuses them.
     pub(crate) fn general_write(&self, out: &GpuMatrix, copies: usize) -> Option<String> {
-        let kind = out.kind();
+        let kind = out.format();
         (!self.writes_out(out, copies)).then(|| format!("writes to the streams through {kind:?}"))
     }
 
     /// The kernel that reads an out projection of `kind`, where it has one.
-    fn write_out(&self, kind: WeightType) -> Option<&Function> {
-        match kind {
+    fn write_out(&self, kind: Option<WeightType>) -> Option<&Function> {
+        match kind? {
             WeightType::Q4_K => Some(&self.functions.hyper_write_out_q4_k),
             WeightType::Q5_K => Some(&self.functions.hyper_write_out_q5_k),
             WeightType::Q6_K => Some(&self.functions.hyper_write_out_q6_k),

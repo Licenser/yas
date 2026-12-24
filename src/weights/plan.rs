@@ -228,7 +228,12 @@ impl<'a> Plan<'a> {
                     rest = after;
                     Place::Memory(place)
                 })),
-                Slot::Gpu(gpu, _, copy) => places.push(Place::Gpu(gpu, copy)),
+                Slot::Gpu(gpu, matrix, copy) => {
+                    places.extend(matrix.parts().scan(0, |end, part| {
+                        let start = mem::replace(end, *end + part.len());
+                        Some(Place::Gpu(gpu, copy, start))
+                    }));
+                }
             }
         }
         let progress = apart.as_ref().unwrap_or(files.progress());

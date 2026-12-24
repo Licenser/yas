@@ -113,7 +113,7 @@ impl<'a> Plan<'a> {
                     let from = Share::locate(start);
                     let len = matrix.size().0;
                     let order = Order::Blocks;
-                    Some((Piece { from, len, order }, Place::Gpu(gpu, copy)))
+                    Some((Piece { from, len, order }, Place::Gpu(gpu, copy, 0)))
                 }
                 Slot::Memory(_) => None,
             })

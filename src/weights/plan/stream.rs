@@ -37,7 +37,8 @@ impl Readers {
 /// Where the bytes of a piece go.
 pub enum Place<'s> {
     Memory(&'s mut [u8]),
-    Gpu(&'s Gpu, &'s Mutex<GpuMatrix>),
+    /// A matrix on a GPU, from its byte of this number on.
+    Gpu(&'s Gpu, &'s Mutex<GpuMatrix>, usize),
     /// Host memory where a piece in [`Order::Planar`] gathers, to be woven once it is whole.
     Gathered(Arc<Gathered<'s>>),
 }
@@ -94,7 +95,7 @@ impl Place<'_> {
                 *rest = left;
                 Self::Memory(next)
             }
-            Self::Gpu(gpu, copy) => Self::Gpu(gpu, copy),
+            Self::Gpu(gpu, copy, start) => Self::Gpu(gpu, copy, *start),
             Self::Gathered(gathered) => Self::Gathered(Arc::clone(gathered)),
         }
     }
@@ -156,7 +157,7 @@ impl<'s> Stream<'s> {
         progress: &'s LoadProgress,
     ) -> Self {
         let pinning = places.iter().find_map(|place| match place {
-            Place::Gpu(gpu, _) => Some(*gpu),
+            Place::Gpu(gpu, ..) => Some(*gpu),
             Place::Memory(_) | Place::Gathered(_) => None,
         });
         let places = (pieces.iter().zip(places))
@@ -346,8 +347,8 @@ impl<'s> Stream<'s> {
                     copies.push((to, bytes));
                     in_memory += bytes.len();
                 }
-                Place::Gpu(gpu, copy) => {
-                    let queued = copying.queue(gpu, copy, bytes, at, &self.queueing);
+                Place::Gpu(gpu, copy, start) => {
+                    let queued = copying.queue(gpu, copy, bytes, start + at, &self.queueing);
                     if let Err(error) = queued {
                         return Some(Err(ReadError::Gpu(error)));
                     }
@@ -461,12 +462,12 @@ impl Memory {
 #[derive(Default)]
 struct Copying<'b> {
     gpus: Vec<&'b Gpu>,
-    /// The first copy of a whole matrix to each of them.
+    /// The first copy of most of a matrix to each of them.
     timed: Vec<Timed>,
     bytes: PhantomData<&'b [u8]>,
 }
 
-/// A copy of a matrix of `bytes` to GPU `gpu` that is timed there.
+/// A copy of `bytes` to GPU `gpu` that is timed there.
 struct Timed {
     gpu: Ordinal,
     bytes: Bytes,
@@ -487,8 +488,8 @@ impl<'b> Copying<'b> {
             self.gpus.push(gpu);
         }
         let mut copy = copy.lock().unwrap_or_else(PoisonError::into_inner);
-        let (ordinal, whole) = (gpu.ordinal(), bytes.len() == copy.bytes().len());
-        let timed = whole && self.timed.iter().all(|timed| timed.gpu != ordinal);
+        let (ordinal, most) = (gpu.ordinal(), 2 * bytes.len() > copy.bytes().len());
+        let timed = most && self.timed.iter().all(|timed| timed.gpu != ordinal);
         let _alone = queueing.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the bytes stay as they are while this borrows them, and it drops only once the
         // GPU is past their copies.

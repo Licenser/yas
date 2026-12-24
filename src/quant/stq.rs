@@ -218,24 +218,6 @@ impl<'a> Stq<'a> {
         })
     }
 
-    pub(crate) fn rate(&self) -> Rate {
-        self.rate
-    }
-
-    pub(crate) fn rows(&self) -> usize {
-        self.row_scales.len()
-    }
-
-    pub(crate) fn cols(&self) -> usize {
-        self.cols
-    }
-
-    /// The bytes of its tiles, then of the scales of its rows and of its columns.
-    pub(crate) fn parts(&self) -> [&'a [u8]; 3] {
-        let scales = [self.row_scales, self.col_scales].map(<[_]>::as_flattened);
-        [self.tiles, scales[0], scales[1]]
-    }
-
     /// Decodes the matrix into `out`, row by row.
     ///
     /// # Panics

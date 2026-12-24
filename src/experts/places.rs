@@ -1246,7 +1246,7 @@ impl<'a> State<'a> {
             let card = seat.card.map(|c| {
                 let slot = slots[c].next().expect("a slot for each expert on the card");
                 let gpu = self.cards[c].gpu;
-                let copies = slot.reserve(matrices.iter())?;
+                let copies = slot.reserve(gpu, matrices.iter())?;
                 let planned = (matrices.iter().zip(copies))
                     .map(|(matrix, copy)| plan.gpu_in(gpu, *matrix, copy));
                 let planned = matrices.with(planned);

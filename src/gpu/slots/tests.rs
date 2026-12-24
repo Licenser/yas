@@ -77,7 +77,7 @@ fn a_slot_holds_no_more_than_its_bytes() {
     for gpu in own_with_stand_ins() {
         let memory = CopyMemory::new(&gpu, MATRIX_ALIGN).unwrap();
         let slots = memory.slots([Bytes(MATRIX_ALIGN)]);
-        let reserve = || slots[0].reserve(&[matrix(&bytes)]).map(drop);
+        let reserve = || slots[0].reserve(&gpu, &[matrix(&bytes)]).map(drop);
         let refusal = catch_unwind(AssertUnwindSafe(reserve)).unwrap_err();
         assert_eq!(refusal.downcast_ref(), Some(&"matrices the slot holds"));
     }
