@@ -52,6 +52,10 @@ struct Cli {
     /// How many times the answer is replayed; with `--ab`, how many pairs of replays.
     #[arg(long, default_value_t = 4)]
     repeat: usize,
+    /// Has the model give the logits that a request with this `top_k` needs, 0 for all of them, in
+    /// place of those of one at temperature 0.
+    #[arg(long)]
+    top_k: Option<usize>,
     /// Prints a hash of the logits after the prompt and after all steps of a replay of its own, to
     /// compare builds by: a differing hash counts only where one card holds every expert.
     #[arg(long)]
@@ -117,6 +121,7 @@ struct Bench<'m, 'a> {
     prompter: &'m Prompter,
     prompt: &'m Prompt,
     answer: &'m [TokenId],
+    needs: Needs,
     repeats: usize,
 }
 
@@ -157,6 +162,11 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         prompter: &prompter,
         prompt: &prompt,
         answer: &answer,
+        needs: match cli.top_k {
+            None => Needs::Greedy,
+            Some(0) => Needs::All,
+            Some(top_k) => Needs::Likeliest(top_k),
+        },
         repeats: cli.repeat,
     };
     if cli.ab {
@@ -237,7 +247,7 @@ impl Bench<'_, '_> {
         }
         let mut replays = Vec::new();
         for repeat in 1..=self.repeats {
-            let replayed = self.replay(drafting, Logits::Read(Needs::Greedy))?;
+            let replayed = self.replay(drafting, Logits::Read(self.needs))?;
             println!(
                 "repeat {repeat}{with}: prompt of {} tokens at {:.1} tok/s in {:.1} ms; decode of {} tokens at {}, {}",
                 self.prompt.tokens.len(),
@@ -287,7 +297,7 @@ impl Bench<'_, '_> {
         let mut timed = Vec::new();
         for (repeat, variant) in variant::alternating(self.repeats).enumerate() {
             variant::set(variant);
-            let replayed = self.replay(None, Logits::Read(Needs::Greedy))?;
+            let replayed = self.replay(None, Logits::Read(self.needs))?;
             let read = speed(self.prompt.tokens.len(), replayed.prompt);
             let ms = per_token(&replayed.steps);
             let agreed = replayed.agreed.0;
