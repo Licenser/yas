@@ -259,7 +259,7 @@ group! {
 /// projections of one shape and pair of types.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reads<K = Entry> {
-    /// A single token, where that outruns separate launches.
+    /// A single token, where there is a kernel for one.
     pub(crate) one: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,

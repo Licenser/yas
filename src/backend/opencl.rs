@@ -161,6 +161,8 @@ macro_rules! opencl_backend {
                         reads!(qwen4, Q8_0, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0, 4 2560 320, one few),
                         reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
+                        reads!(qwen4, BF16, 4 2048 256, one few, None),
+                        reads!(qwen4, BF16, 4 2560 320, one few, None),
                     ]
                 }
             }

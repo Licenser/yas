@@ -276,8 +276,8 @@ impl<'g> Kernels<'g> {
     ///
     /// # Errors
     ///
-    /// [`GpuError::GaveUp`] when blocks of one gave up waiting for the others; reads take the three
-    /// kernels from then on. [`GpuError::Driver`] when the GPU cannot do the work.
+    /// [`GpuError::GaveUp`] when blocks of one gave up waiting for the others; reads take the
+    /// kernels of each step from then on. [`GpuError::Driver`] when the GPU cannot do the work.
     pub fn check_reads(&self) -> Result<(), GpuError> {
         let ran = self.unchecked.swap(false, Ordering::Relaxed);
         if !ran || self.gpu.download(&self.arrived)?[GAVE_UP] == 0 {
