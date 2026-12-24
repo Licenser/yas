@@ -1,6 +1,7 @@
-use super::{NamesError, layers};
+use super::{NamesError, Parameters, layers};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::names::tekken;
+use crate::model_files::strata::KNOWN;
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, Value};
 use crate::nemochonk::fixture::LEVELLED;
 use std::collections::BTreeMap;
@@ -286,6 +287,20 @@ fn a_model_yas_does_not_run_is_named() {
         error.ends_with("a model whose output gate is other, only mamba2"),
         "{error}"
     );
+}
+
+/// The parameters that yas knows name all it reads, of a model it runs.
+#[test]
+fn known_parameters_are_whole() {
+    for (architecture, known) in KNOWN {
+        let settings = [(
+            "nemochonk.params_json".to_owned(),
+            Value::String(known.into()),
+        )];
+        let parameters = Parameters::of(&settings.into_iter().collect());
+        let layers = layers(&parameters.unwrap().hybrid_layer_pattern);
+        assert_eq!(layers.unwrap().len(), 40, "{architecture}");
+    }
 }
 
 #[test]

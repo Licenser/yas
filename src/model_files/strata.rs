@@ -28,6 +28,15 @@ const IN_PARTS: u32 = 0x100;
 /// The version of the format that yas reads.
 const VERSION: &str = "strata_v3.1_c1.2";
 
+/// Mistral's parameters of Mistral 5 Nano that yas reads.
+const MISTRAL_5_NANO: &str = include_str!("strata/mistral-5-nano.json");
+
+/// The parameters of models by the architecture their manifest names, for folders without `params.json`.
+pub(super) const KNOWN: [(&str, &str); 2] = [
+    ("nemochonk_mistral5_nano_95b_a7b", MISTRAL_5_NANO),
+    ("nemochonk_mistral5_nano_95b_a7b_dmtp5", MISTRAL_5_NANO),
+];
+
 /// The sections by their ids.
 #[derive(Clone, Copy)]
 enum Section {
@@ -82,6 +91,8 @@ pub enum StrataProblem {
 /// What yas reads of the manifest.
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    architecture: String,
     format_version: String,
     trunk_tensors: Vec<Listed>,
     /// The layers that have experts, in the directory's order; the next-token layer has them where none is
@@ -126,7 +137,7 @@ pub(super) fn parse(path: &Path, file: &[u8]) -> Result<Header, StrataProblem> {
     }
     let experts = experts(file, &manifest)?;
     tensors.extend(experts);
-    let metadata = beside(path)?.into_iter().collect();
+    let metadata = beside(path, &manifest.architecture)?.into_iter().collect();
     Ok(Header {
         metadata,
         tensors,
@@ -257,8 +268,9 @@ fn experts(file: &[u8], manifest: &Manifest) -> Result<Vec<Parsed>, StrataProble
     Ok(tensors)
 }
 
-/// The settings that the folder beside the file at `path` holds, under the names of GGUF.
-fn beside(path: &Path) -> Result<Vec<(String, Value)>, StrataProblem> {
+/// The settings that the folder beside the file at `path` holds, under the names of GGUF; the parameters of a known
+/// `architecture` need not be there.
+fn beside(path: &Path, architecture: &str) -> Result<Vec<(String, Value)>, StrataProblem> {
     let folder = path.with_file_name(FOLDER);
     let read = |name: &str| {
         let path = folder.join(name);
@@ -273,10 +285,15 @@ fn beside(path: &Path) -> Result<Vec<(String, Value)>, StrataProblem> {
         let why = err.to_string();
         StrataProblem::Beside { path, why }
     })?;
+    let parameters = read("params.json").or_else(|missing| {
+        let mut known = KNOWN.iter();
+        let known = known.find(|(named, _)| *named == architecture);
+        known.map(|(_, text)| (*text).to_owned()).ok_or(missing)
+    })?;
     let texts = [
         ("general.architecture", "nemochonk".to_owned()),
         ("general.name", name.into_owned()),
-        ("nemochonk.params_json", read("params.json")?),
+        ("nemochonk.params_json", parameters),
         ("tokenizer.chat_template", read("chat_template.jinja")?),
     ];
     settings.extend(texts.map(|(key, text)| (key.to_owned(), Value::String(text))));

@@ -1,5 +1,5 @@
 use super::fixture::written;
-use super::{FOLDER, StrataProblem, parse};
+use super::{FOLDER, KNOWN, StrataProblem, beside, parse};
 use crate::catalog::Catalogs;
 use crate::model_files::fixture::{Spec, planes, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
@@ -100,6 +100,23 @@ fn a_file_that_cannot_be_read_says_why() {
     fs::remove_file(path.with_file_name(FOLDER).join("params.json")).unwrap();
     let error = why(&bytes).to_string();
     assert!(error.contains("tokenizer/params.json"), "{error}");
+}
+
+/// The parameters beside a file go before those yas knows, which stand in where there are none.
+#[test]
+fn a_known_model_opens_without_its_parameters() {
+    let (_dir, path, _) = file();
+    let parameters = |architecture: &str| {
+        let settings = beside(&path, architecture).unwrap();
+        let mut texts = settings.into_iter();
+        texts.find(|(key, _)| key == "nemochonk.params_json")
+    };
+    let is = |text: &str| Some(("nemochonk.params_json".into(), Value::String(text.into())));
+    assert_eq!(parameters(KNOWN[0].0), is("{}"));
+    fs::remove_file(path.with_file_name(FOLDER).join("params.json")).unwrap();
+    for (architecture, known) in KNOWN {
+        assert_eq!(parameters(architecture), is(known));
+    }
 }
 
 /// yas opens a model of the catalog with nothing beside it but what the catalog lists.
