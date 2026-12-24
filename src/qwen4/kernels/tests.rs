@@ -411,6 +411,18 @@ const FLASH_NEXT_APART: ReadShape = ReadShape {
     ..FLASH_NEXT
 };
 
+/// Both models' streams through [`WeightType::BF16`] matrices.
+const FLOATS: [ReadShape; 2] = [
+    ReadShape {
+        down: WeightType::BF16,
+        ..ROUTE_SHAPE.read
+    },
+    ReadShape {
+        down: WeightType::BF16,
+        ..FLASH_NEXT
+    },
+];
+
 /// The shapes of streams that a launch reads a few tokens of on every architecture.
 const SHAPES: [ReadShape; 3] = [ROUTE_SHAPE.read, FLASH_NEXT, FLASH_NEXT_APART];
 
@@ -538,6 +550,61 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// The hyper reads of 1 to 8 tokens through BF16 projections in one persistent launch give the bits
+    /// and int8 rows of the norm, the down projection, the bottleneck, the up projection and the mix one
+    /// after another.
+    #[test]
+    fn a_few_tokens_read_through_floats_in_one_launch_as_in_five(
+        architecture in architecture(),
+        shape in prop::sample::select(FLOATS.as_slice()),
+        injects in any::<bool>(),
+        rounds in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let ReadShape { copies, dim, rank, .. } = shape;
+        let width = copies * dim;
+        let drawn = |rows, cols, n| drawn_to_size(gpu, NumberFormat::BF16, rows, cols, seed ^ n);
+        let down = drawn(if injects { rank + copies } else { rank }, width, 1);
+        let up = drawn(width, rank, 2);
+        let by = through(&down, &up);
+        let weight = gpu.upload(&values(seed ^ 4, width, 1.5)).unwrap();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for tokens in 1..=PERSIST_TOKENS {
+            if kernels.persistent_read(up.kind(), shape, tokens).is_none()
+                || !runs_at_once(kernels, shape, down.rows())
+            {
+                continue;
+            }
+            prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
+            let streams = gpu.upload(&values(seed ^ 3, tokens * width, 3.0)).unwrap();
+            let [mut want_rows, mut got_rows] = [(); 2].map(|()| int8_rows(gpu, tokens * dim, dim));
+
+            let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
+            let projected = product(gpu, &down, &normed);
+            let low = kernels.hyper_low(&projected, down.rows(), rank, copies, None).unwrap();
+            let gates = product(gpu, &up, &low);
+            let rows = rounds.then_some(&mut *want_rows);
+            let mixed = kernels.hyper_mix(&normed, &gates, dim, copies, rows).unwrap();
+
+            let rows = rounds.then_some(&mut *got_rows);
+            let got = kernels
+                .hyper_read_persistent(&streams, &weight, by, dim, copies, 1e-6, rows)
+                .unwrap();
+            prop_assert!(bits(&got.projected) == bits(&projected), "projected of {tokens}");
+            prop_assert!(bits(&got.mixed) == bits(&mixed), "mixed of {tokens}");
+            prop_assert!(got.injected.is_none());
+            let [got_rows, want_rows] =
+                [&got_rows, &want_rows].map(|rows| gpu.download(rows).unwrap());
+            prop_assert!(got_rows == want_rows, "int8 rows of {tokens}");
+        }
+    }
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(4))]
 
     /// Many tokens' read in f16 gives the bits of the kernels it merges, with the injections in rows of the down
@@ -607,9 +674,8 @@ fn through<'m>(down: &'m GpuMatrix, up: &'m GpuMatrix) -> Projections<'m> {
     }
 }
 
-/// The persistent read takes a [`NumberFormat::Q8_0`] down projection and the up projections of the
-/// shapes and types it has a kernel for, where the GPU runs its blocks at once, and leaves the
-/// rest to the three kernels.
+/// The persistent read takes the projections of the shapes and pairs of types it has a kernel for, where
+/// the GPU runs its blocks at once, and leaves the rest to the kernels of each step.
 #[test]
 fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     for kernels in KERNELS.each() {

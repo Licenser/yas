@@ -76,9 +76,16 @@ impl ReadShape {
         }
     }
 
-    /// Warps of a block of the persistent read that work: the kernel's `persist_warps`.
+    /// Whether the blocks multiply floats as they are, else int8 levels.
+    const fn floats(self) -> bool {
+        matches!(self.down, WeightType::BF16)
+    }
+
+    /// Warps of a block of the persistent read that work: the kernel's `persist_warps`, or with
+    /// floats `FloatRead`'s `WARPS`.
     const fn warps(self) -> usize {
-        self.copies * (self.rank / 64)
+        let each = if self.floats() { 4 } else { self.rank / 64 };
+        self.copies * each
     }
 
     /// The threads of a block of the persistent read, with the warp that waits at the grid's
@@ -88,10 +95,14 @@ impl ReadShape {
     }
 
     /// The blocks of the persistent read that wait at its barriers: enough for the `down_rows` rows
-    /// of the down projection, the block's warps a step each, for the 32 columns of the mix each
-    /// takes, and for each stream's warps of norm sums.
+    /// of the down projection, the block's warps a step each or with floats a row a copy, for the 32
+    /// columns of the mix each takes, and for each stream's warps of norm sums.
     fn blocks(self, down_rows: usize) -> usize {
-        let rows = self.warps() / (self.copies * self.dim / DOWN_STEP);
+        let rows = if self.floats() {
+            self.copies
+        } else {
+            self.warps() / (self.copies * self.dim / DOWN_STEP)
+        };
         (down_rows.div_ceil(rows))
             .max(self.dim / 32)
             .max(self.copies * NORM_WARPS)
@@ -228,7 +239,13 @@ impl<'g> Kernels<'g> {
     pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let functions = (gpu.backend().qwen4()).load(|entry| gpu.function(entry))?;
         let reads = (gpu.backend().reads().iter())
-            .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
+            .map(|(shape, up, reads)| {
+                let load = |entry| match reads.shared {
+                    Some(shared) => gpu.function_sharing(entry, shared(PERSIST_TOKENS)),
+                    None => gpu.function(entry),
+                };
+                Ok((*shape, *up, reads.load(load)?))
+            })
             .collect::<Result<_, GpuError>>()?;
         let many = (gpu.backend().many_reads().iter()).map(|many| {
             Ok(ManyReads {
@@ -480,9 +497,10 @@ impl<'g> Kernels<'g> {
     }
 
     /// Whether [`Kernels::hyper_read_persistent`] reads the `copies` streams of `dim` values of
-    /// `tokens` tokens through `by`: projections the GPU multiplies a token with in int8, of types
-    /// and a shape it has a kernel for, injections of their own in bf16, and no more blocks to wait
-    /// at the barriers than the GPU runs at once, as long as none gave up waiting.
+    /// `tokens` tokens through `by`: projections of types and a shape it has a kernel for, `down` in
+    /// floats or one the GPU multiplies a token with in int8, injections of their own in bf16, and
+    /// no more blocks to wait at the barriers than the GPU runs at once, as long as none gave up
+    /// waiting.
     #[must_use]
     pub fn reads_persistent(
         &self,
@@ -496,7 +514,7 @@ impl<'g> Kernels<'g> {
         let injects =
             |m: &GpuMatrix| m.kind() == WeightType::BF16 && (m.cols(), m.rows()) == (width, copies);
         !self.gave_up.load(Ordering::Relaxed)
-            && self.gpu.takes_int8(down, 1)
+            && (shape.floats() || self.gpu.takes_int8(down, 1))
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= shape.rank
             && inject.is_none_or(injects)
@@ -689,8 +707,8 @@ impl<'g> Kernels<'g> {
         }
     }
 
-    /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of
-    /// [`RowKernels::normed_rows`], the down projection's product and [`Kernels::hyper_read_up`].
+    /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels
+    /// of each step.
     ///
     /// # Errors
     ///
@@ -737,7 +755,9 @@ impl<'g> Kernels<'g> {
             (
                 self.gpu.unwritten::<f32>(tokens * dim)?,
                 self.gpu.unwritten::<f32>(tokens * down_rows)?,
-                self.gpu.unwritten::<u8>(tokens * int8_row_bytes(width))?,
+                ((!shape.floats())
+                    .then(|| self.gpu.unwritten::<u8>(tokens * int8_row_bytes(width))))
+                .transpose()?,
                 self.gpu
                     .unwritten::<f32>(tokens * copies * (NORM_WARPS + parts))?,
                 (inject.map(|_| self.gpu.unwritten::<f32>(tokens * copies))).transpose()?,
@@ -747,7 +767,8 @@ impl<'g> Kernels<'g> {
         let inject = inject.map(GpuMatrix::bytes);
         let sizes = [down_rows, blocks].map(int);
         let count = int(tokens);
-        let config = self.cooperative(function, shape);
+        let shared = (self.reads_through(up.kind(), shape)).and_then(|reads| reads.shared);
+        let config = self.cooperative(function, shape, shared.map_or(0, |shared| shared(tokens)));
         let bytes = weights.iter().chain(&inject).map(View::len).sum();
         let mut launch = self.gpu.launcher(function);
         launch
@@ -770,7 +791,11 @@ impl<'g> Kernels<'g> {
             None => launch.arg(&null),
         };
         // Each launch leaves the barrier's count ready for the next, so all launches share it.
-        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
+        match &mut x_row {
+            Some(x_row) => launch.arg(x_row),
+            None => launch.arg(&null),
+        };
+        launch.arg(&mut sums).arg(&*self.arrived);
         for size in &sizes {
             launch.arg(size);
         }
@@ -820,13 +845,13 @@ impl<'g> Kernels<'g> {
     }
 
     /// The launch of a persistent kernel `function` for `shape` in as many blocks as the GPU runs at
-    /// once.
-    fn cooperative(&self, function: &Function, shape: ReadShape) -> LaunchConfig {
+    /// once, each with `shared` bytes of shared memory beside what the kernel declares.
+    fn cooperative(&self, function: &Function, shape: ReadShape, shared: u32) -> LaunchConfig {
         let threads = shape.threads();
         LaunchConfig {
             grid_dim: (self.gpu.blocks_at_once(function, threads), 1, 1),
             block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: shared,
         }
     }
 
@@ -938,7 +963,7 @@ impl<'g> Kernels<'g> {
             launch.arg(size);
         }
         launch.arg(&eps);
-        let config = self.cooperative(function, shape.read);
+        let config = self.cooperative(function, shape.read, 0);
         let bytes = matrices.iter().map(View::len).sum();
         self.gpu.timed(c"hyper_read_routed", bytes, || {
             // SAFETY: the blocks read what the blocks wrote before the barrier or ticket they

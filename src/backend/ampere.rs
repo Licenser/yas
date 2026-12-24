@@ -2,8 +2,8 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats,
-    levels, reads, rotated, row_and_tiles,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit,
+    float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -231,6 +231,8 @@ impl Backend for Ampere {
                 reads!(qwen4, Q8_0, 4 2048 256, one few routed),
                 reads!(qwen4, Q8_0, 4 2560 320, one few),
                 reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
+                reads!(qwen4, BF16, 4 2048 256, few, Some(float_reads_shared)),
+                reads!(qwen4, BF16, 4 2560 320, few, Some(float_reads_shared)),
             ]
         }
     }

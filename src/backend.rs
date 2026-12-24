@@ -265,6 +265,9 @@ pub(crate) struct Reads<K = Entry> {
     pub(crate) few: K,
     /// A single token and its route.
     pub(crate) routed: Option<RoutedReads<K>>,
+    /// The bytes of shared memory a launch of `one` or `few` for so many tokens gives a block, where the
+    /// kernels leave that to it.
+    pub(crate) shared: Option<fn(usize) -> u32>,
 }
 
 impl Reads {
@@ -274,6 +277,7 @@ impl Reads {
             one: self.one.map(&load).transpose()?,
             few: load(self.few)?,
             routed: self.routed.map(|routed| routed.load(&load)).transpose()?,
+            shared: self.shared,
         })
     }
 }
@@ -319,21 +323,39 @@ pub(crate) struct ReadShape {
 }
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
-/// by a down projection of `Q8_0` and an up projection of `$up` in the module `$qwen4`, with the
-/// forms named, beside that shape and the type of up.
+/// by an up projection of `$up` and the down projection its kernels take in the module `$qwen4`, with
+/// the forms named and, for `BF16`, the `shared` given, beside that shape and the type of up.
 macro_rules! reads {
-    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+) => {
+    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)?) => {
         (
             crate::backend::ReadShape {
-                down: crate::quant::WeightType::Q8_0,
+                down: crate::backend::reads!(@ down $up),
                 copies: $copies,
                 dim: $dim,
                 rank: $rank,
                 apart: crate::backend::reads!(@ $($apart)?),
             },
             crate::quant::WeightType::$up,
-            crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank $($apart)?, $($form)+),
+            crate::backend::Reads {
+                shared: crate::backend::reads!(@ shared $up $(, $shared)?),
+                ..crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank $($apart)?, $($form)+)
+            },
         )
+    };
+    (@ down BF16) => {
+        crate::quant::WeightType::BF16
+    };
+    (@ down $up:ident) => {
+        crate::quant::WeightType::Q8_0
+    };
+    (@ shared BF16, $shared:expr) => {
+        $shared
+    };
+    (@ shared BF16) => {
+        compile_error!("a row of BF16 says what shared memory its launches give")
+    };
+    (@ shared $up:ident) => {
+        None
     };
     (@) => {
         false
@@ -347,6 +369,7 @@ macro_rules! reads {
                 one: None,
                 few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
                 routed: None,
+                shared: None,
             }
         }
     };
@@ -371,6 +394,13 @@ macro_rules! reads {
     };
 }
 use reads;
+
+/// The shared memory of CUDA's reads of a few `tokens` through `BF16` matrices: the kernels'
+/// `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each.
+#[cfg(feature = "cuda")]
+fn float_reads_shared(tokens: usize) -> u32 {
+    16_512 + 4096 * u32::try_from(tokens).expect("tokens fit in u32")
+}
 
 /// The delta nets that have kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

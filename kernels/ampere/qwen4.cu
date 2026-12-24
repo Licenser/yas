@@ -14,6 +14,10 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, _apart)
 
+// Reads of a few tokens of both models' streams through bf16 matrices.
+HYPER_READ_FLOATS_FEW(Ampere, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Ampere, 4, 2560, 320)
+
 // Those reads with the route of its router, f32 or bf16: 256 experts, 8 picked a token.
 HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8, f32, float)
 HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8, bf16, uint16_t)

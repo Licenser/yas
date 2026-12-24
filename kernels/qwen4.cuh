@@ -755,6 +755,268 @@ HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
 
+// The shared memory a block of a few tokens' read through bf16 matrices takes, in bytes, with that for each token.
+constexpr size_t FLOATS_SHARED = 16512, FLOATS_SHARED_EACH = 4096;
+
+// Reads through bf16 matrices: `down` by steps of STEP columns from a ring in shared memory, `up` from registers.
+template <typename Arch, int COPIES, int DIM, int RANK>
+struct FloatRead {
+    // Steps of `down` in flight or in use.
+    static constexpr int FEW_RING = 2;
+    static constexpr int WARPS = 4 * COPIES, THREADS = 32 * WARPS, WIDTH = COPIES * DIM, PARTS = DIM / 32;
+    static constexpr int STEP = 512, STEPS = WIDTH / STEP, UPS = RANK / 32;
+    // Quads of 16 bytes of a step's weights.
+    static constexpr int WEIGHTS = COPIES * STEP / 8;
+    static_assert(COPIES % 2 == 0 && DIM % STEP == 0 && RANK % 32 == 0 && WEIGHTS <= THREADS, "whole steps and rows");
+
+    // A token's bottleneck, and its gates of the block's columns.
+    struct Mix {
+        float low[RANK], gates[COPIES][32];
+    };
+
+    // What a block shares for a few: the norms' factors, the normed values the block mixes, and the ring's weights and
+    // columns, for each step a line of scales and one a token, whose place the mixes take.
+    struct FewShared {
+        float factors[PERSIST_TOKENS][COPIES], normed[PERSIST_TOKENS][COPIES][32];
+        uint4 ring[FEW_RING][WEIGHTS];
+        float columns[][STEP];
+    };
+    static_assert(offsetof(FewShared, columns) + sizeof(float) * STEP * FEW_RING <= FLOATS_SHARED &&
+                      sizeof(float) * STEP * FEW_RING <= FLOATS_SHARED_EACH && sizeof(Mix) <= FLOATS_SHARED_EACH,
+                  "what a launch gives a block");
+
+    // Copies the thread's quad of `step`'s columns of the block's rows of `down`, which has `rows`, to its place in the
+    // ring.
+    template <int SLOTS>
+    __device__ __forceinline__ static void copy_weights(uint4 (&ring)[SLOTS][WEIGHTS], const uint16_t* down, int rows,
+                                                        int step) {
+        const int at = threadIdx.x, row = COPIES * blockIdx.x + at / (STEP / 8);
+        if (step < STEPS && at < WEIGHTS && row < rows) {
+            const size_t from = static_cast<size_t>(row) * WIDTH + STEP * step + at % (STEP / 8) * 8;
+            Arch::copy_16(&ring[step % SLOTS][at], down + from, 16);
+        }
+    }
+
+    // Loads the thread's values of the block's rows of `up`, 8 neighbours of every 32 columns, for the 32s in
+    // `first..end`.
+    __device__ __forceinline__ static void load_up(const uint16_t* up, uint4 (&held)[UPS], int first, int end) {
+        const int at = threadIdx.x / 4;
+        const size_t row = static_cast<size_t>(at / 32) * DIM + 32 * blockIdx.x + at % 32;
+        const uint4* from = reinterpret_cast<const uint4*>(up + row * RANK) + threadIdx.x % 4;
+        const bool here = threadIdx.x < THREADS && blockIdx.x < PARTS;
+#pragma unroll
+        for (int k = first; k < end; ++k) {
+            held[k] = here ? __ldcg(from + 4 * k) : make_uint4(0, 0, 0, 0);
+        }
+    }
+
+    // The gate of the thread's row of `up` before its sigmoid, alike in the row's 4 threads: the row's `held` values
+    // times the bottleneck `low`, with the bits of matrix_bf16, whose lane 8 (threadIdx.x % 4) + i sums as `sums[i]`.
+    __device__ __forceinline__ static float gate(const uint4 (&held)[UPS], const float* low) {
+        const float4* from = reinterpret_cast<const float4*>(low) + threadIdx.x % 4 * 2;
+        float sums[8] = {};
+#pragma unroll
+        for (int k = 0; k < UPS; ++k) {
+            const float4 a = from[8 * k], b = from[8 * k + 1];
+            const float x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            const uint32_t pairs[4] = {held[k].x, held[k].y, held[k].z, held[k].w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t pair = pairs[i / 2];
+                sums[i] = fmaf(__uint_as_float(i % 2 == 0 ? pair << 16 : pair & 0xFFFF0000u), x[i], sums[i]);
+            }
+        }
+        // The sums join in warp_sum's order: 16 and 8 lanes apart in the row's other threads, then within the thread.
+#pragma unroll
+        for (int offset = 2; offset > 0; offset /= 2) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], offset);
+            }
+        }
+#pragma unroll
+        for (int half = 4; half > 0; half /= 2) {
+#pragma unroll
+            for (int i = 0; i < half; ++i) {
+                sums[i] += sums[i + half];
+            }
+        }
+        return sums[0];
+    }
+
+    // Puts a row's `gate` from the first of its 4 threads into its place among the token's gates.
+    __device__ __forceinline__ static void put_gate(float (&gates)[COPIES][32], float gate) {
+        if (threadIdx.x % 4 == 0) {
+            gates[threadIdx.x / 128][threadIdx.x / 4 % 32] = gate;
+        }
+    }
+
+    // A warp: a token's mix of the block's columns, as hyper_mix gives it, into its row of `mixed`, and their int8
+    // group unless `rows` is null; `normed` gives the lane's value of each copy's normed stream.
+    __device__ __forceinline__ static void mix(const float (&gates)[COPIES][32], float* mixed, uint8_t* rows,
+                                               const auto& normed) {
+        const int lane = threadIdx.x % 32;
+        float total = 0.0f;
+#pragma unroll
+        for (int c = 0; c < COPIES; ++c) {
+            total = fmaf(normed(c), sigmoid(gates[c][lane]), total);
+        }
+        const float value = total / COPIES;
+        mixed[32 * blockIdx.x + lane] = value;
+        if (rows != nullptr) {
+            round_group(value, rows, DIM, blockIdx.x, lane);
+        }
+    }
+};
+
+// A read of up to PERSIST_TOKENS tokens through bf16 `down` and `up`, the bits of norm_rows, matrix_bf16, hyper_low and
+// hyper_mix. The threads norm a step's columns in place, then each multiplies 2 neighbours of every 32 columns of a
+// token with ROWS rows.
+template <typename Arch, int COPIES, int DIM, int RANK>
+__device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ streams,
+                                                      const float* __restrict__ weight,
+                                                      const uint16_t* __restrict__ down,
+                                                      const uint16_t* __restrict__ up, float* projected,
+                                                      float* __restrict__ mixed, uint8_t* __restrict__ rows,
+                                                      float* sums, unsigned* arrived, int down_rows, int blocks,
+                                                      float eps, int tokens) {
+    using Read = FloatRead<Arch, COPIES, DIM, RANK>;
+    using Mix = typename Read::Mix;
+    constexpr int ROWS = 2, GROUPS = COPIES / ROWS, PAIRS = 16, QUADS = Read::STEP / 4;
+    constexpr int RING = Read::FEW_RING, STEP = Read::STEP, STEPS = Read::STEPS;
+    constexpr int WARPS = Read::WARPS, THREADS = Read::THREADS, WAITER = THREADS;
+    static_assert(PAIRS * GROUPS * PERSIST_TOKENS <= THREADS, "a thread for each token's rows and pair of columns");
+    extern __shared__ __align__(16) uint8_t memory[];
+    auto& shared = *reinterpret_cast<typename Read::FewShared*>(memory);
+    const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    if (b >= blocks) {
+        return;
+    }
+    const bool works = warp < WARPS;
+    unsigned sense = tid == WAITER ? barrier_sense(arrived) : 0u;
+    // A step's columns in the ring: line 0 holds the scales, line 1 + t token t's streams.
+    const auto columns = [&](int step, int line) { return shared.columns[step % RING * (1 + tokens) + line]; };
+    // The columns go ahead of the weights, as a multiprocessor's loads arrive in order and the L2 holds the columns.
+    const auto copy = [&](int step) {
+        for (int at = tid; works && step < STEPS && at < (1 + tokens) * QUADS; at += THREADS) {
+            const int line = at / QUADS;
+            const float* from = line == 0 ? weight : streams + static_cast<size_t>(line - 1) * Read::WIDTH;
+            Arch::copy_16(columns(step, line) + at % QUADS * 4, from + STEP * step + at % QUADS * 4, 16);
+        }
+        Read::copy_weights(shared.ring, down, down_rows, step);
+        Arch::copies_grouped();
+    };
+    persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [&] {
+        for (int s = 0; s < RING; ++s) {
+            copy(s);
+        }
+    });
+    grid_barrier(arrived, sense, blocks, WAITER);
+#pragma unroll
+    for (int i = 0; i < PERSIST_TOKENS * COPIES; i += WARPS) {
+        const int stream = i + warp;
+        const bool here = works && stream < tokens * COPIES;
+        const float part = here && lane < NORM_WARPS ? __ldcg(sums + NORM_WARPS * stream + lane) : 0.0f;
+        const float factor = rsqrtf(warp_sum(part) / DIM + eps);
+        if (here && lane == 0) {
+            shared.factors[stream / COPIES][stream % COPIES] = factor;
+        }
+    }
+    const int mixes = warp * DIM + 32 * b;
+    const int role = tid / PAIRS, pair = tid % PAIRS, token = role / GROUPS, group = role % GROUPS;
+    const bool multiplies = works && token < tokens;
+    float products[ROWS][2] = {};
+    const auto take = [&](int step) {
+        Arch::template copies_pending<RING - 1>();
+        __syncthreads();
+        for (int at = tid; works && at < tokens * QUADS; at += THREADS) {
+            const int t = at / QUADS, quad = at % QUADS;
+            float4* to = reinterpret_cast<float4*>(columns(step, 1 + t)) + quad;
+            const float4 v = *to, by = reinterpret_cast<const float4*>(columns(step, 0))[quad];
+            const float factor = shared.factors[t][STEP * step / DIM];
+            *to = make_float4(renormed(v.x, factor, by.x), renormed(v.y, factor, by.y), renormed(v.z, factor, by.z),
+                              renormed(v.w, factor, by.w));
+        }
+        __syncthreads();
+        if (multiplies) {
+            const float2* x = reinterpret_cast<const float2*>(columns(step, 1 + token)) + pair;
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(shared.ring[step % RING]);
+            w += group * ROWS * (STEP / 2) + pair;
+#pragma unroll
+            for (int k = 0; k < STEP / 32; ++k) {
+                const float2 v = x[PAIRS * k];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    const uint32_t two = w[r * (STEP / 2) + PAIRS * k];
+                    products[r][0] = fmaf(__uint_as_float(two << 16), v.x, products[r][0]);
+                    products[r][1] = fmaf(__uint_as_float(two & 0xFFFF0000u), v.y, products[r][1]);
+                }
+            }
+        }
+        if (warp < COPIES && b < Read::PARTS && mixes / STEP == step) {
+            for (int t = 0; t < tokens; ++t) {
+                shared.normed[t][warp][lane] = columns(step, 1 + t)[mixes % STEP + lane];
+            }
+        }
+        __syncthreads();
+    };
+    for (int s = 0; s < STEPS - RING; ++s) {
+        take(s);
+        copy(s + RING);
+    }
+    uint4 held[Read::UPS];
+    Read::load_up(up, held, 0, Read::UPS);
+    for (int s = STEPS - RING; s < STEPS; ++s) {
+        take(s);
+        // An empty group, as copies_pending counts one a step.
+        Arch::copies_grouped();
+    }
+    // The sums join in warp_sum's order: 16, 8, 4 and 2 lanes apart in the row's other threads, then in the thread.
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int offset = PAIRS / 2; offset > 0; offset /= 2) {
+            products[r][0] += __shfl_xor_sync(0xffffffffu, products[r][0], offset);
+            products[r][1] += __shfl_xor_sync(0xffffffffu, products[r][1], offset);
+        }
+        const int row = COPIES * b + group * ROWS + r;
+        if (multiplies && pair == 0 && row < down_rows) {
+            projected[static_cast<size_t>(token) * down_rows + row] = products[r][0] + products[r][1];
+        }
+    }
+    grid_barrier(arrived, sense, blocks, WAITER);
+    if (b >= Read::PARTS) {
+        return;
+    }
+    Mix* mix = reinterpret_cast<Mix*>(shared.ring);
+    for (int i = tid; works && i < tokens * RANK; i += THREADS) {
+        const int t = i / RANK, col = i % RANK;
+        mix[t].low[col] = silu(__ldcg(projected + static_cast<size_t>(t) * down_rows + col) / COPIES);
+    }
+    __syncthreads();
+    for (int t = 0; works && t < tokens; ++t) {
+        Read::put_gate(mix[t].gates, Read::gate(held, mix[t].low));
+    }
+    __syncthreads();
+    if (warp < tokens) {
+        uint8_t* its_rows = rows == nullptr ? nullptr : rows + warp * int8_row_bytes(DIM);
+        Read::mix(mix[warp].gates, mixed + static_cast<size_t>(warp) * DIM, its_rows,
+                  [&](int c) { return shared.normed[warp][c][lane]; });
+    }
+}
+
+// HYPER_READ_PERSISTENT of up to PERSIST_TOKENS tokens through bf16 `down`, which holds the injections too, and `up`.
+#define HYPER_READ_FLOATS_FEW(Arch, copies, dim, rank)                                                                 \
+    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, copies, dim, rank>::THREADS + 32, 1)                  \
+        hyper_read_persistent_bf16_##copies##_##dim##_##rank##_few(                                                    \
+            const float* __restrict__ streams, const float* __restrict__ weight, const uint16_t* __restrict__ down,    \
+            const uint16_t* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,             \
+            uint8_t* __restrict__ rows, float*, uint8_t*, float* sums, unsigned* arrived, int down_rows, int blocks,   \
+            float eps, int tokens) {                                                                                   \
+        hyper_read_floats_few<Arch, copies, dim, rank>(streams, weight, down, up, projected, mixed, rows, sums,        \
+                                                       arrived, down_rows, blocks, eps, tokens);                       \
+    }
+
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.
 constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;
 
