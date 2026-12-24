@@ -103,9 +103,7 @@ impl<'a> Moe<'a> {
             Started::Picked { picking, tokens } => {
                 let used = self.routed.router().used();
                 let picked = held.finish_picks(&self.routed, picking, tokens)?;
-                let mut sums = gpu.zeros(tokens * width)?;
-                kernels.add_picks(&picked, &order.slice(..tokens * used), &mut sums, used)?;
-                sums
+                kernels.sum_picks(&picked, &order.slice(..tokens * used), used, width)?
             }
         };
         let norm = Norm {

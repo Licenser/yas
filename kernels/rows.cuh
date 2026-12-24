@@ -229,15 +229,15 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
 // Picks a thread of `add_picks` loads at once.
 constexpr int PICKS_AHEAD = 8;
 
-// Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count` ends them.
+// Adds a token's `picks` rows of `from` in order to its row of `to`, `from_zero` to zeros; one past `count` ends them.
 extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
-                                     int width, int tokens) {
+                                     int width, int tokens, int from_zero) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(tokens) * width) {
         return;
     }
     const size_t token = i / width, column = i % width;
-    float sum = to[i];
+    float sum = from_zero ? 0.0f : to[i];
     bool more = true;
     for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
         unsigned rows[PICKS_AHEAD];

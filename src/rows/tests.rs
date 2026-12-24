@@ -257,7 +257,8 @@ proptest! {
     }
 
     /// Each row adds to the row its name gives, which no other row of the list names; the rows not
-    /// named keep their values. Picked rows add to their token's row in the order picked.
+    /// named keep their values. Picked rows add to their token's row, or up from zero, in the order
+    /// picked.
     #[test]
     fn rows_add_to_the_rows_they_name(
         architecture in architecture(),
@@ -269,7 +270,9 @@ proptest! {
         )).prop_flat_map(|(width, to, list)| {
             let (len, rows) = (list.len() * width, to.len() / width);
             let owners = vec(0..rows, list.len());
-            (Just(width), Just(to), Just(list), vec(-1e3_f32..1e3, len), owners)
+            // A sum from zero of nothing but -0.0 is 0.0.
+            let value = prop_oneof![3 => -1e3_f32..1e3, 1 => Just(-0.0)];
+            (Just(width), Just(to), Just(list), vec(value, len), owners)
         }),
     ) {
         let kernels = kernels_of(architecture);
@@ -278,25 +281,30 @@ proptest! {
         for (row, &owner) in owners.iter().enumerate() {
             picks[owner].push(u32::try_from(row).unwrap());
         }
-        let mut want = to.clone();
-        for (token, picks) in picks.iter().enumerate() {
-            for &pick in picks {
-                let from = &from[pick as usize * width..][..width];
-                for (to, from) in want[token * width..].iter_mut().zip(from) {
-                    *to += from;
+        let summed = |mut to: Vec<f32>| {
+            for (token, picks) in picks.iter().enumerate() {
+                for &pick in picks {
+                    let from = &from[pick as usize * width..][..width];
+                    for (to, from) in to[token * width..].iter_mut().zip(from) {
+                        *to += from;
+                    }
                 }
             }
-        }
+            to
+        };
         let most = picks.iter().map(Vec::len).max().unwrap_or(0).max(1);
         let padded: Vec<u32> = (picks.iter())
             .flat_map(|p| p.iter().copied().chain(std::iter::repeat(u32::MAX)).take(most))
             .collect();
-        let mut got = gpu.upload(&to).unwrap();
         if !from.is_empty() {
             let (from, padded) = (gpu.upload(&from).unwrap(), gpu.upload(&padded).unwrap());
+            let mut got = gpu.upload(&to).unwrap();
             kernels.add_picks(&from, &padded.slice(..), &mut got, most).unwrap();
+            prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&summed(to.clone())));
+            let got = kernels.sum_picks(&from, &padded.slice(..), most, width).unwrap();
+            let want = summed(vec![0.0; to.len()]);
+            prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
         }
-        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
 
         let mut want = to.clone();
         for (&row, from) in list.iter().zip(from.chunks_exact(width)) {

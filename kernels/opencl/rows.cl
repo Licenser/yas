@@ -216,16 +216,15 @@ KERNEL void route(__global const float* logits, __global const float* bias, __gl
 // Picks a thread of `add_picks` loads at once.
 #define PICKS_AHEAD 8
 
-// Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count`
-// ends them.
+// Adds a token's `picks` rows of `from` in order to its row of `to`, `from_zero` to zeros; one past `count` ends them.
 KERNEL void add_picks(__global const float* from, __global const uint* picks, __global float* to,
-                      int per_token, int count, int width, int tokens) {
+                      int per_token, int count, int width, int tokens, int from_zero) {
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
     if (i >= (size_t)tokens * width) {
         return;
     }
     const size_t token = i / width, column = i % width;
-    float sum = to[i];
+    float sum = from_zero ? 0.0f : to[i];
     bool more = true;
     for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
         uint rows[PICKS_AHEAD];

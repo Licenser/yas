@@ -759,11 +759,43 @@ impl<'g> RowKernels<'g> {
         to: &mut Slice<f32>,
         per_token: usize,
     ) -> Result<(), GpuError> {
+        self.queue_picks(from, picks, to, per_token, false)
+    }
+
+    /// The sum of the rows of `from`, `width` floats each, that each token's `per_token` entries of
+    /// `picks` name, in order; an entry past the rows of `from` ends a token's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn sum_picks(
+        &self,
+        from: &Slice<f32>,
+        picks: &View<u32>,
+        per_token: usize,
+        width: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        // SAFETY: the kernel writes every sum, which it begins at zero.
+        let mut to = unsafe { self.gpu.unwritten(picks.len() / per_token * width) }?;
+        self.queue_picks(from, picks, &mut to, per_token, true)?;
+        Ok(to)
+    }
+
+    /// Queues the sums of picked rows into `to`, `from_zero` or from the values there.
+    fn queue_picks(
+        &self,
+        from: &Slice<f32>,
+        picks: &View<u32>,
+        to: &mut Slice<f32>,
+        per_token: usize,
+        from_zero: bool,
+    ) -> Result<(), GpuError> {
         let tokens = picks.len() / per_token;
         let width = to.len() / tokens;
         let count = from.len() / width;
         let config = spread(to.len());
-        let [per_token, count, width, tokens] = [per_token, count, width, tokens].map(int);
+        let [per_token, count, width, tokens, from_zero] =
+            [per_token, count, width, tokens, usize::from(from_zero)].map(int);
         let mut launch = self.gpu.launcher(&self.functions.add_picks);
         launch
             .arg(from)
@@ -772,7 +804,8 @@ impl<'g> RowKernels<'g> {
             .arg(&per_token)
             .arg(&count)
             .arg(&width)
-            .arg(&tokens);
+            .arg(&tokens)
+            .arg(&from_zero);
         self.gpu.timed(c"add_picks", 0, || {
             // SAFETY: a thread reads its token's picked rows of `from` and writes one value of `to`.
             unsafe { launch.launch(config) }?;
