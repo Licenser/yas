@@ -2,6 +2,7 @@
 
 use super::GpuMatrix;
 use crate::quant::Rounding;
+use std::ops::BitOr;
 
 /// Something for each rounding that is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +15,11 @@ pub(crate) struct EachRounding<T> {
 pub(crate) type Roundings = EachRounding<()>;
 
 impl Roundings {
+    pub(crate) const NONE: Self = Self {
+        plain: None,
+        rotated: None,
+    };
+
     /// Those that `matrices` take, of which some may take none.
     pub(crate) fn taken_by<'m>(matrices: impl IntoIterator<Item = &'m GpuMatrix>) -> Self {
         Self::among(matrices.into_iter().filter_map(GpuMatrix::rounding))
@@ -21,10 +27,7 @@ impl Roundings {
 
     /// Those among `roundings`.
     pub(crate) fn among(roundings: impl IntoIterator<Item = Rounding>) -> Self {
-        let mut taken = Self {
-            plain: None,
-            rotated: None,
-        };
+        let mut taken = Self::NONE;
         for rounding in roundings {
             match rounding {
                 Rounding::Plain => taken.plain = Some(()),
@@ -53,6 +56,18 @@ impl Roundings {
             plain: of(self.plain, Rounding::Plain)?,
             rotated: of(self.rotated, Rounding::Rotated)?,
         })
+    }
+}
+
+impl BitOr for Roundings {
+    type Output = Self;
+
+    /// Those that either takes.
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            plain: self.plain.or(other.plain),
+            rotated: self.rotated.or(other.rotated),
+        }
     }
 }
 

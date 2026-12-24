@@ -6,7 +6,7 @@ pub mod plan;
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
+use crate::gpu::{Buffer, Forms, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, MatrixError, Resident};
 use crate::model_files::{ModelFiles, NumberFormat, Unmade};
 use crate::products;
@@ -278,6 +278,18 @@ impl<'a> Weights<'a> {
     pub(crate) fn rounding_on(&self, gpu: &Gpu, tokens: usize) -> Option<Rounding> {
         let matrix = self.change_on(gpu).0.matrix_on(gpu)?;
         gpu.rounding_of(matrix.kind()?, matrix.cols(), tokens)
+    }
+
+    /// The forms in which [`Weights::apply_on_gpu`] reads `tokens` tokens on `gpu`.
+    pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        let (weights, change) = self.change_on(gpu);
+        let own = weights.matrix_on(gpu);
+        let own = own.map_or(Forms::FLOATS, |matrix| matrix.reads(gpu, tokens));
+        if change.is_some() {
+            own | Forms::FLOATS
+        } else {
+            own
+        }
     }
 
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the

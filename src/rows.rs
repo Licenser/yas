@@ -10,10 +10,11 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::Rows;
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, DeviceRepr, Download, EachRounding, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig,
-    Slice, TokenFloats, View, ViewMut, int8_row_bytes,
+    Buffer, DeviceRepr, Download, EachRounding, Formed, Function, Gpu, GpuError, INT8_GROUP,
+    LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
+use crate::quant::Rounding;
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
@@ -33,8 +34,8 @@ const ACTIVATED_AT_ONCE: usize = 4;
 
 /// Where a GPU writes the rows it activates: the form that the matrix after reads them in.
 pub(crate) enum Activated<'r, 'm> {
-    /// As floats where the products were, and where given rounded plainly to int8 rows too.
-    InPlace(Option<&'r mut ViewMut<'m, u8>>),
+    /// As floats where the products were.
+    InPlace,
     /// As f16, at the start of these.
     Half(&'r mut ViewMut<'m, f16>),
     /// As int8 rows at the start of those of each rounding; where each row's [`Rounding`] is given,
@@ -42,6 +43,8 @@ pub(crate) enum Activated<'r, 'm> {
     ///
     /// [`Rounding`]: crate::quant::Rounding
     Int8(&'r mut EachRounding<Buffer<u8>>, Option<&'r View<'m, u32>>),
+    /// In every form that `to` has room for, and where `in_place` as floats where the products were.
+    Formed { to: &'r mut Formed, in_place: bool },
 }
 
 /// `n` as the kernels take sizes.
@@ -913,42 +916,34 @@ impl<'g> RowKernels<'g> {
             assert_eq!(up.len(), len, "a row per weight");
             launch.arg(up);
         }
-        let (null, int_hidden) = (0_u64, int(hidden));
-        let (in_place, elsewhere) = (1_i32, 0_i32);
+        let int_hidden = int(hidden);
         launch.arg(weights).arg(&int_hidden).arg(&limit);
-        let holds = |bytes: usize| {
-            assert!(hidden.is_multiple_of(INT8_GROUP), "whole groups");
-            assert!(bytes >= rows * int8_row_bytes(hidden), "the int8 rows");
+        let holds = |rounded: &EachRounding<Buffer<u8>>| {
+            let bytes = rows * int8_row_bytes(hidden);
+            let each = [Rounding::Plain, Rounding::Rotated].map(|by| rounded.find(by));
+            for held in each.into_iter().flatten() {
+                assert!(hidden.is_multiple_of(INT8_GROUP), "whole groups");
+                assert!(held.len() >= bytes, "the int8 rows");
+            }
         };
+        let (null, yes, no) = (0_u64, 1_i32, 0_i32);
         match to {
-            Activated::InPlace(rounded) => {
-                launch.arg(&in_place).arg(&null);
-                match rounded {
-                    Some(rounded) => {
-                        holds(rounded.len());
-                        launch.arg(rounded)
-                    }
-                    None => launch.arg(&null),
-                };
-                launch.arg(&null).arg(&null);
+            Activated::InPlace => {
+                launch.arg(&yes);
+                for _ in 0..4 {
+                    launch.arg(&null);
+                }
             }
             Activated::Half(halves) => {
                 assert!(halves.len() >= len, "a half for each value");
-                launch.arg(&elsewhere).arg(halves);
+                launch.arg(&no).arg(halves);
                 launch.arg(&null).arg(&null).arg(&null);
             }
             Activated::Int8(rounded, taken) => {
-                launch.arg(&elsewhere).arg(&null);
+                holds(rounded);
+                launch.arg(&no).arg(&null);
                 let [plain, rotated] = rounded.both_mut();
-                for rounded in [plain, rotated] {
-                    match rounded {
-                        Some(rounded) => {
-                            holds(rounded.len());
-                            launch.arg(rounded)
-                        }
-                        None => launch.arg(&null),
-                    };
-                }
+                launch.arg(plain).arg(rotated);
                 match taken {
                     Some(taken) => {
                         assert_eq!(taken.len(), rows, "a rounding for each row");
@@ -956,6 +951,14 @@ impl<'g> RowKernels<'g> {
                     }
                     None => launch.arg(&null),
                 };
+            }
+            Activated::Formed { to, in_place } => {
+                assert!(to.len() == len && to.floats.is_none(), "as the products");
+                holds(&to.int8);
+                launch.arg(if in_place { &yes } else { &no });
+                let [plain, rotated] = to.int8.both_mut();
+                launch.arg(to.halves.as_mut()).arg(plain).arg(rotated);
+                launch.arg(&null);
             }
         }
         self.gpu.timed(c"activate", 0, || {

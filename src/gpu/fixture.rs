@@ -1,7 +1,7 @@
 //! The GPUs the tests run on: one of each architecture the machine has, as each runs kernels of its
 //! own.
 
-use super::{Architecture, Bytes, Gpu, Ordinal};
+use super::{Architecture, Bytes, Formed, Forms, Gpu, Ordinal, Slice};
 use crate::backend::Few;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
@@ -31,6 +31,25 @@ impl Gpu {
         let landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
         let fit = landings.iter().filter(|l| l.memory.len() >= bytes.0);
         fit.count()
+    }
+}
+
+impl Formed {
+    /// The tokens of `x`, `cols` values each, in `forms` alone.
+    pub(crate) fn of(gpu: &Gpu, x: &Slice<f32>, cols: usize, forms: Forms) -> Self {
+        let tokens = x.len() / cols;
+        // SAFETY: what holds rows is replaced by rows below.
+        let mut formed = unsafe { Self::unwritten(gpu, tokens, cols, forms) }.unwrap();
+        if forms.floats {
+            formed.floats = Some(gpu.upload(&gpu.download(x).unwrap()).unwrap());
+        }
+        if forms.halves {
+            formed.halves = Some(gpu.halved(&x.slice(..), x.len()).unwrap());
+        }
+        formed.int8 = (forms.int8)
+            .each(|rounding| gpu.rounded(rounding, x, cols))
+            .unwrap();
+        formed
     }
 }
 

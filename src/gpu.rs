@@ -8,6 +8,7 @@ mod tests;
 mod alone;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
+mod formed;
 mod graph;
 mod handles;
 #[cfg(feature = "arc")]
@@ -24,6 +25,8 @@ mod values;
 use alone::Alone;
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
+pub use formed::Formed;
+pub(crate) use formed::Forms;
 pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
@@ -667,6 +670,16 @@ impl<'a, 'b: 'a, T> Arg<'a> for &'b mut Buffer<T> {
     }
 }
 
+/// Null where there is no memory.
+impl<'a, 'b: 'a, T> Arg<'a> for Option<&'b mut Buffer<T>> {
+    fn push(self, launch: &mut Launch<'a>) {
+        match self {
+            Some(buffer) => buffer.push(launch),
+            None => (&0_u64).push(launch),
+        }
+    }
+}
+
 /// Memory of the work's queue freed during untracked passes, for the allocations of the next.
 struct Spare {
     stream: Queue,
@@ -1300,8 +1313,8 @@ impl Deref for Int8Rows<'_> {
 }
 
 /// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, in
-/// both, or in f32 with their int8 rows as [`Gpu::rounded_to_int8`] gives them, or
-/// [`Gpu::rounded`] by [`Rounding::Rotated`].
+/// both, in f32 with their int8 rows as [`Gpu::rounded_to_int8`] gives them, or
+/// [`Gpu::rounded`] by [`Rounding::Rotated`], or in the forms that what reads them takes.
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
     Floats(&'a Slice<f32>),
@@ -1311,6 +1324,7 @@ pub enum Tokens<'a> {
     Both(&'a Slice<f32>, &'a Slice<f16>),
     Rounded(&'a Slice<f32>, &'a Slice<u8>),
     Rotated(&'a Slice<f32>, &'a Slice<u8>),
+    Formed(&'a Formed),
 }
 
 impl<'a> Tokens<'a> {
@@ -1327,6 +1341,7 @@ impl<'a> Tokens<'a> {
             | Self::Rounded(floats, _)
             | Self::Rotated(floats, _) => floats.len(),
             Self::Halves(halves) => halves.len(),
+            Self::Formed(formed) => formed.len(),
             Self::Both(floats, halves) => {
                 assert_eq!(floats.len(), halves.len(), "an f16 a float");
                 floats.len()
@@ -1344,6 +1359,7 @@ impl<'a> Tokens<'a> {
             | Self::Rounded(floats, _)
             | Self::Rotated(floats, _) => Some(floats),
             Self::Halves(_) => None,
+            Self::Formed(formed) => formed.floats.as_deref(),
         }
     }
 
@@ -1355,20 +1371,24 @@ impl<'a> Tokens<'a> {
     ///
     /// # Panics
     ///
-    /// When the tokens are in f16 alone.
+    /// When the tokens are given neither so nor in f32.
     pub(crate) fn int8_rows(
         self,
         gpu: &Gpu,
         cols: usize,
         rounding: Rounding,
     ) -> Result<Int8Rows<'a>, GpuError> {
-        Ok(match (self, rounding) {
+        let given = match (self, rounding) {
             (Self::Rounded(_, rows), Rounding::Plain)
-            | (Self::Rotated(_, rows), Rounding::Rotated) => Int8Rows::Given(rows),
-            _ => {
-                let floats = self.floats().expect("tokens in f32 to round");
-                Int8Rows::Own(gpu.rounded(rounding, floats, cols)?)
-            }
+            | (Self::Rotated(_, rows), Rounding::Rotated) => Some(rows),
+            (Self::Formed(formed), _) => formed.int8.find(rounding).map(|rows| &**rows),
+            _ => None,
+        };
+        Ok(if let Some(rows) = given {
+            Int8Rows::Given(rows)
+        } else {
+            let floats = self.floats().expect("tokens in f32 to round");
+            Int8Rows::Own(gpu.rounded(rounding, floats, cols)?)
         })
     }
 
@@ -1389,6 +1409,7 @@ impl<'a> Tokens<'a> {
     pub fn halves(self) -> Option<&'a Slice<f16>> {
         match self {
             Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
+            Self::Formed(formed) => formed.halves.as_deref(),
             Self::Floats(_) | Self::Full(_) | Self::Rounded(..) | Self::Rotated(..) => None,
         }
     }
@@ -4540,6 +4561,20 @@ impl GpuMatrix {
         self.kind().and_then(kernels).is_some()
     }
 
+    /// The forms in which [`GpuMatrix::apply`] reads `tokens` tokens on `gpu`.
+    pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        let Some(kind) = self.kind() else {
+            return Forms::FLOATS;
+        };
+        if gpu.decode_half_for(kind, tokens, self.cols()).is_some() {
+            Forms::HALVES
+        } else if gpu.int8_for(kind, self.cols()).is_some() {
+            Forms::int8(kind.rounding())
+        } else {
+            Forms::FLOATS
+        }
+    }
+
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
     /// outputs after another's.
     ///
@@ -4641,14 +4676,14 @@ impl GpuMatrix {
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
-        let converted = match x {
-            Tokens::Floats(floats)
-            | Tokens::Full(floats)
-            | Tokens::Rounded(floats, _)
-            | Tokens::Rotated(floats, _) => Some(gpu.halved(&floats.slice(..), floats.len())?),
-            Tokens::Halves(_) | Tokens::Both(..) => None,
+        let converted;
+        let half = if let Some(halves) = x.halves() {
+            halves
+        } else {
+            let floats = x.floats().expect("tokens in f16 or f32");
+            converted = gpu.halved(&floats.slice(..), floats.len())?;
+            &converted
         };
-        let half = (converted.as_deref().or(x.halves())).expect("tokens in f16 or converted");
         // SAFETY: the decoding writes every value before the product reads them.
         let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
         self.decode_in_half(gpu, decode, &mut weights.slice_mut(..))?;

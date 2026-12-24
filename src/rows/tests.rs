@@ -4,7 +4,8 @@ use super::{
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
-    Architecture, Roundings, architecture, each_architecture, in_turn, int8_row_bytes,
+    Architecture, Formed, Forms, Roundings, architecture, each_architecture, in_turn,
+    int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
 use crate::ops::{rms_norm, sigmoid};
@@ -38,6 +39,17 @@ fn kernels_of(architecture: Architecture) -> &'static RowKernels<'static> {
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Any of the forms in which products read rows.
+fn forms() -> impl Strategy<Value = Forms> {
+    let roundings = subsequence(vec![Rounding::Plain, Rounding::Rotated], 0..=2);
+    let forms = (any::<bool>(), any::<bool>(), roundings);
+    forms.prop_map(|(floats, halves, roundings)| Forms {
+        floats,
+        halves,
+        int8: Roundings::among(roundings),
+    })
 }
 
 /// The weights of outputs taken whole: a one for each token, uploaded again only for a pass of
@@ -343,7 +355,7 @@ proptest! {
         let weights = gpu.upload(&weights).unwrap();
         let up = gpu.upload(&up).unwrap();
         kernels
-            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, Activated::InPlace(None))
+            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, Activated::InPlace)
             .unwrap();
         assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, "activations");
     }
@@ -364,6 +376,7 @@ proptest! {
             Activation::SwiGlu { limit: 7.0 },
             Activation::SquaredRelu { limit: 16.0 },
         ]),
+        forms in forms(),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
@@ -375,20 +388,30 @@ proptest! {
             first
         };
         let room = || gpu.zeroed::<u8>(taken.len() * int8_row_bytes(hidden));
-        let floats = activated(Activated::InPlace(None));
+        let floats = activated(Activated::InPlace);
         let [plain, rotated] = [Rounding::Plain, Rounding::Rotated]
             .map(|rounding| gpu.download(&gpu.rounded(rounding, &floats, hidden).unwrap()).unwrap());
-
-        let mut beside = room().unwrap();
-        let again = activated(Activated::InPlace(Some(&mut beside.slice_mut(..))));
-        let bits_of = |v| bits(&gpu.download(v).unwrap());
-        prop_assert_eq!(bits_of(&again), bits_of(&floats), "floats");
-        prop_assert_eq!(&gpu.download(&beside).unwrap(), &plain, "beside the floats");
 
         let mut halves = gpu.zeroed::<f16>(gate.len()).unwrap();
         activated(Activated::Half(&mut halves.slice_mut(..)));
         let converted = gpu.halved(&floats.slice(..), gate.len()).unwrap();
-        prop_assert_eq!(gpu.download(&halves).unwrap(), gpu.download(&converted).unwrap(), "halves");
+        let converted = gpu.download(&converted).unwrap();
+        prop_assert_eq!(&gpu.download(&halves).unwrap(), &converted, "halves");
+
+        let beside = Forms { floats: false, ..forms };
+        // SAFETY: the activation below writes the rows.
+        let mut to = unsafe { Formed::unwritten(gpu, taken.len(), hidden, beside) }.unwrap();
+        let first = activated(Activated::Formed { to: &mut to, in_place: forms.floats });
+        let bits_of = |v| bits(&gpu.download(v).unwrap());
+        let want = if forms.floats { bits_of(&floats) } else { bits(&gate) };
+        prop_assert_eq!(bits_of(&first), want, "the products' place, {:?}", forms);
+        let halves = to.halves.map(|halves| gpu.download(&halves).unwrap());
+        prop_assert_eq!(halves, forms.halves.then_some(converted), "halves, {:?}", forms);
+        for (rounding, want) in [(Rounding::Plain, &plain), (Rounding::Rotated, &rotated)] {
+            if let Some(rows) = to.int8.find(rounding) {
+                prop_assert_eq!(&gpu.download(rows).unwrap(), want, "{:?} of {:?}", rounding, forms);
+            }
+        }
 
         let both = Roundings::among([Rounding::Plain, Rounding::Rotated]);
         let mut rows = both.each(|_| room()).unwrap();

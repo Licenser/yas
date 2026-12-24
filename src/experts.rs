@@ -28,9 +28,9 @@ use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
-    Lane, Roundings, Slice, TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
-    stq_product_bytes,
+    Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
+    GpuMatrix, Int8Rows, Lane, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
+    int8_row_bytes, stq_product_bytes,
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
@@ -553,21 +553,28 @@ impl<'a> Expert<'a> {
         let mut products = products::of_all(gpu, &inner, x)?.into_iter();
         let mut first = products.next().expect("an inner matrix");
         let up = products.next();
-        // The activation writes the int8 rows the down reads.
-        let bytes = weights.len() * int8_row_bytes(self.hidden());
-        let mut rounded = (self.matrices.down.takes_int8(gpu, weights.len()))
-            // SAFETY: the activation writes every byte before the product reads it.
-            .then(|| unsafe { gpu.unwritten::<u8>(bytes) })
-            .transpose()?;
+        // The activation writes the rows in the forms the down reads.
+        let reads = self.matrices.down.reads(gpu, weights.len());
+        let beside = Forms {
+            floats: false,
+            ..reads
+        };
+        // SAFETY: the activation writes every row before the product reads it.
+        let mut rows = unsafe { Formed::unwritten(gpu, weights.len(), self.hidden(), beside) }?;
+        let to = Activated::Formed {
+            to: &mut rows,
+            in_place: reads.floats,
+        };
         kernels.activate(
             &mut first.slice_mut(..),
             up.as_ref().map(|up| up.slice(..)).as_ref(),
             weights,
             self.activation,
-            Activated::InPlace((rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut()),
+            to,
         )?;
-        let floats = first;
-        (self.matrices.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
+        rows.floats = reads.floats.then_some(first);
+        drop(up);
+        self.matrices.down.apply_on_gpu(gpu, rows.tokens())
     }
 
     /// Whether what writes `tokens` tokens for it on `gpu` is to write their int8 rows too.
@@ -762,7 +769,7 @@ fn activated_rows(
             Ok(TokenRows::Half(halves))
         }
         Form::Floats => {
-            let to = Activated::InPlace(None);
+            let to = Activated::InPlace;
             activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
             let activated = hiddens.slice(..weights.len() * hidden);
             gpu.token_rows(&activated, hidden, capacity, form)

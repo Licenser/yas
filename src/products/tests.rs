@@ -1,6 +1,6 @@
 use super::{launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Roundings, Slice, Tokens};
+use crate::gpu::{Formed, Forms, Roundings, Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -43,8 +43,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     /// Matrices that read the same tokens give the bits each gives alone, whatever their types,
-    /// their rows and the count of tokens, with and without the tokens' int8 rows, also where one
-    /// lies in memory.
+    /// their rows and the count of tokens, the tokens given in f32, with their int8 rows or in the
+    /// forms the matrices read alone, also where one lies in memory.
     #[test]
     fn matrices_reading_the_same_tokens_give_what_each_gives_alone(
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
@@ -53,7 +53,8 @@ proptest! {
         ])),
         rows in [1_usize..40, 1_usize..40, 1_usize..40],
         tokens in prop_oneof![1_usize..10, 10_usize..80],
-        (given, in_memory) in any::<(bool, bool)>(),
+        given in 0..3,
+        in_memory in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -70,7 +71,13 @@ proptest! {
         let x: Vec<f32> = (0..tokens * COLS).map(|_| rng.random_range(-1.0..1.0)).collect();
         let x = gpu.upload(&x).unwrap();
         let rounded = gpu.rounded_to_int8(&x, COLS).unwrap();
-        let tokens = if given { Tokens::Rounded(&x, &rounded) } else { Tokens::Floats(&x) };
+        let forms = matrices.iter().map(|matrix| matrix.reads(gpu, tokens));
+        let formed = Formed::of(gpu, &x, COLS, forms.fold(Forms::NONE, |all, of| all | of));
+        let tokens = match given {
+            0 => Tokens::Floats(&x),
+            1 => Tokens::Rounded(&x, &rounded),
+            _ => formed.tokens(),
+        };
         let bits = |out: &Slice<f32>| gpu.download(out).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = of_each(gpu, matrices.each_ref(), tokens).unwrap();
         for (i, (matrix, got)) in matrices.iter().zip(&got).enumerate() {

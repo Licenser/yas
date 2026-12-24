@@ -163,7 +163,7 @@ impl Table {
         rows.picked(gpu, &self.inner, picks, steps, &mut hiddens)?;
         let (weights, by) = (weights.slice(..), self.activation);
         let activated = if self.downs.is_in_stq() {
-            let to = Activated::InPlace(None);
+            let to = Activated::InPlace;
             activate_steps(kernels, &mut hiddens, hidden, &weights, by, to)?;
             Rows::Floats(&hiddens)
         } else {
