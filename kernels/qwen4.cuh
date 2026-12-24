@@ -644,7 +644,9 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
         const size_t quads[2] = {quads_of<Q8_0Levels, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
-        warm_l2(weights, quads, blocks, arrived + 1);
+        // One token's read takes a line a load, so that its spare blocks have a larger matrix in flight at once.
+        // More loads than 12 a thread would end after it.
+        warm_l2<MOST == 1 ? LINE_QUADS : 1, MOST == 1 ? 12 : WARM_LOADS>(weights, quads, blocks, arrived + 1);
         return 0;
     }
     static_assert(MOST <= PERSIST_TOKENS && MOST <= WARPS, "tokens whose sums a block's warps add");
@@ -1189,7 +1191,7 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
                                    reinterpret_cast<const uint4*>(router)};
         const size_t quads[3] = {quads_of<Q8_0Levels, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
                                  static_cast<size_t>(EXPERTS) * DIM * sizeof(Router) / 16};
-        warm_l2(regions, quads, blocks, arrived + 1);
+        warm_l2<LINE_QUADS, WARM_LOADS>(regions, quads, blocks, arrived + 1);
         return;
     }
     unsigned sense = hyper_read_persistent<Up, COPIES, DIM, RANK, false, 1>(

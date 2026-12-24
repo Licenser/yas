@@ -476,22 +476,40 @@ proptest! {
     #[test]
     fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
         architecture in architecture(),
-        tokens in 1..=PERSIST_TOKENS,
-        shape in prop::sample::select(SHAPES.as_slice()),
+        shape in any::<prop::sample::Index>(),
+        // A token alone has a kernel of its own on some architectures.
+        alone in any::<bool>(),
+        few in 2..=PERSIST_TOKENS,
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
+        let ups = |shape: ReadShape, tokens| {
+            let whole = UPS.into_iter().filter(move |&kind| whole_blocks(kind, shape.rank));
+            whole.filter(move |&kind| {
+                let kind = WeightType::of(kind).unwrap();
+                kernels.persistent_read(kind, shape, tokens).is_some()
+            })
+        };
+        let down_rows = |shape: ReadShape| {
+            shape.rank + if injects && !shape.apart { shape.copies } else { 0 }
+        };
+        let shapes = (SHAPES.into_iter())
+            .filter(|&shape| ups(shape, few).next().is_some())
+            .filter(|&shape| runs_at_once(kernels, shape, down_rows(shape)))
+            .collect::<Vec<_>>();
+        if shapes.is_empty() {
+            return Ok(());
+        }
+        let shape = *shape.get(&shapes);
+        let tokens = if alone && ups(shape, 1).next().is_some() { 1 } else { few };
         let ReadShape { copies, dim, rank, apart, .. } = shape;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
-        let rows = if injects && !apart { rank + copies } else { rank };
+        let rows = down_rows(shape);
         let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
         let apart = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 4));
-        if !runs_at_once(kernels, shape, down.rows()) {
-            return Ok(());
-        }
         let all = values(seed ^ 2, tokens * width, 3.0);
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
         let parts = (all.chunks_exact(width))
@@ -505,11 +523,8 @@ proptest! {
             .collect::<Vec<_>>();
         let streams = gpu.upload(&all).unwrap();
 
-        for kind in UPS.into_iter().filter(|&kind| whole_blocks(kind, rank)) {
+        for kind in ups(shape, tokens) {
             let up = drawn_to_size(gpu, kind, width, rank, seed ^ 1);
-            if kernels.persistent_read(up.kind(), shape, tokens).is_none() {
-                continue;
-            }
             let by = Projections { down: &down, up: &up, inject: apart.as_ref() };
             prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
             let mut got_rows = int8_rows(gpu, tokens * dim, dim);
