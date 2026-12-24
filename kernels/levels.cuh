@@ -627,24 +627,23 @@ __device__ __forceinline__ float row_sum(float sum, int lanes) {
     return sum;
 }
 
-// Block `block` of `Levels::ROWS` warps, `single_lanes` lanes a row: the product of the matrix's row `row` with one
-// token's int8 row `x`, in each of the row's lanes. Each lane decodes 64 columns a step, every `single_lanes`th step,
-// and adds their levels' dot product with the token's, a scale's worth at a time, times both scales.
-template <typename Levels>
-__device__ __forceinline__ float single_product(const typename Levels::Block* w, const uint8_t* x, int rows, int cols,
-                                                int block, int& row) {
-    // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
-    constexpr bool STAGE = HasDots<Levels>::value;
-    __shared__ int4 staged[STAGE ? STAGED_COLS / 16 : 1];
-    const bool staging = STAGE && cols <= STAGED_COLS;
-    if (staging) {
-        const int4* from = reinterpret_cast<const int4*>(x);
-        // Each 16 bytes go where a quarter warp's reads fall in distinct banks.
-        for (int c = threadIdx.x; c < cols / 16; c += blockDim.x) {
-            staged[c ^ ((c >> 3) & 3)] = from[c];
-        }
-        __syncthreads();
+// Puts the `cols` levels of the int8 row `x` in the block's shared memory at `staged`.
+__device__ __forceinline__ void stage_levels(const uint8_t* x, int cols, int4* staged) {
+    const int4* from = reinterpret_cast<const int4*>(x);
+    // Each 16 bytes go where a quarter warp's reads fall in distinct banks.
+    for (int c = threadIdx.x; c < cols / 16; c += blockDim.x) {
+        staged[c ^ ((c >> 3) & 3)] = from[c];
     }
+    __syncthreads();
+}
+
+// Block `block` of `Levels::ROWS` warps, `single_lanes` lanes a row: the product of the matrix's row `row` with one
+// token's int8 row `x`, in each of the row's lanes, its levels read from `staged` where `staging`. Each lane decodes
+// 64 columns a step, every `single_lanes`th step, and adds their levels' dot product with the token's, a scale's worth
+// at a time, times both scales.
+template <typename Levels>
+__device__ __forceinline__ float staged_product(const typename Levels::Block* w, const uint8_t* x, const int4* staged,
+                                                bool staging, int rows, int cols, int block, int& row) {
     const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
     row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
     const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
@@ -658,6 +657,20 @@ __device__ __forceinline__ float single_product(const typename Levels::Block* w,
         add_step<Levels>(blocks, col, levels, x_scales, x_sums, sum);
     }
     return row_sum(sum, lanes);
+}
+
+// `staged_product` of a block that stages the token itself, for the types that take it from shared memory.
+template <typename Levels>
+__device__ __forceinline__ float single_product(const typename Levels::Block* w, const uint8_t* x, int rows, int cols,
+                                                int block, int& row) {
+    // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
+    constexpr bool STAGE = HasDots<Levels>::value;
+    __shared__ int4 staged[STAGE ? STAGED_COLS / 16 : 1];
+    const bool staging = STAGE && cols <= STAGED_COLS;
+    if (staging) {
+        stage_levels(x, cols, staged);
+    }
+    return staged_product<Levels>(w, x, staged, staging, rows, cols, block, row);
 }
 
 // Most tokens a launch of the few-token int8 kernels multiplies.
