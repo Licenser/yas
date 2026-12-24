@@ -350,7 +350,7 @@ pub struct Gpu {
     copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     filled: Mutex<Filled>,
-    /// The page-locked memory of the uploads on `copies`.
+    /// The page-locked memory of the uploads on `copies`, and of [`Gpu::filling`].
     copies_filled: Mutex<Filled>,
     /// Page-locked memory that queued downloads copy into, kept for later ones.
     landings: Mutex<Vec<Landing>>,
@@ -834,8 +834,7 @@ impl Drop for Staging {
     }
 }
 
-/// Page-locked memory that [`Gpu::upload_filled`] fills, kept for the next upload, and when the
-/// GPU is done copying out of it.
+/// Page-locked memory of uploads, kept for the next, and when the GPU is done copying out of it.
 #[derive(Default)]
 struct Filled {
     memory: Option<Host<f32>>,
@@ -869,6 +868,56 @@ impl Drop for Filled {
         if let Some(copied) = &self.copied {
             copied.synchronize().ok();
         }
+    }
+}
+
+/// Values that the host writes while the GPU is at other work, for [`Filling::sent`] to send there.
+pub(crate) struct Filling<'g> {
+    gpu: &'g Gpu,
+    len: usize,
+    memory: FillingIn,
+}
+
+/// The memory of a [`Filling`]: page-locked where the values are more than [`INLINE_FILLED`] bytes.
+enum FillingIn {
+    Few(Vec<f32>),
+    Locked(Host<f32>),
+}
+
+impl Filling<'_> {
+    /// The values, which hold anything until they are written.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the driver cannot hand them out.
+    pub(crate) fn values(&mut self) -> Result<&mut [f32], GpuError> {
+        match &mut self.memory {
+            FillingIn::Few(values) => Ok(values),
+            FillingIn::Locked(memory) => Ok(&mut memory.as_mut_slice()?[..self.len]),
+        }
+    }
+
+    /// Copies the values into GPU memory for the work queued next, ahead of later copies of matrices.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
+    pub(crate) fn sent(self) -> Result<Buffer<f32>, GpuError> {
+        let Self { gpu, len, memory } = self;
+        let memory = match memory {
+            FillingIn::Few(values) => return gpu.upload(&values),
+            FillingIn::Locked(memory) => memory,
+        };
+        let mut filled = (gpu.copies_filled.lock()).unwrap_or_else(PoisonError::into_inner);
+        // Another upload may have locked memory of its own meanwhile, which goes once it is copied.
+        if let Some(copied) = filled.copied.take() {
+            copied.synchronize()?;
+        }
+        let values = &filled.memory.insert(memory).as_slice()?[..len];
+        let (copy, copied) = gpu.copied_ahead(values)?;
+        filled.copied = Some(copied);
+        drop(filled);
+        gpu.for_work(copy)
     }
 }
 
@@ -2834,7 +2883,7 @@ impl Gpu {
     }
 
     /// Locks memory for uploads of up to `work` values by [`Gpu::upload_filled`] and of up to
-    /// `copies` by [`Gpu::copy_filled`], which lock their own only where they are of more.
+    /// `copies` by [`Gpu::copy_filled`] or [`Gpu::filling`], which lock their own only for more.
     ///
     /// # Errors
     ///
@@ -2893,26 +2942,23 @@ impl Gpu {
         )
     }
 
-    /// [`Gpu::upload_filled`] for the work queued next, ahead of the copies of matrices queued after,
-    /// which the work's queue would reach only behind them.
+    /// Memory for `len` values that the host writes while the GPU works, page-locked unless they are few.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
-    pub fn upload_ahead(
-        &self,
-        len: usize,
-        fill: impl FnOnce(&mut [f32]),
-    ) -> Result<Buffer<f32>, GpuError> {
-        if len * size_of::<f32>() <= INLINE_FILLED {
-            return self.upload_filled(len, fill);
-        }
-        let copy = self.copy_filled(len, fill)?;
-        self.for_work(copy)
+    /// [`GpuError::Driver`] when the memory cannot be locked.
+    pub(crate) fn filling(&self, len: usize) -> Result<Filling<'_>, GpuError> {
+        let memory = if len * size_of::<f32>() <= INLINE_FILLED {
+            FillingIn::Few(vec![0.0; len])
+        } else {
+            let mut filled = (self.copies_filled.lock()).unwrap_or_else(PoisonError::into_inner);
+            FillingIn::Locked(filled.taken(&self.stream, len)?)
+        };
+        let gpu = self;
+        Ok(Filling { gpu, len, memory })
     }
 
-    /// Copies the values of `download`, another GPU's or this one's, into GPU memory once they
-    /// landed, from where they lie, for the work queued next, as [`Gpu::upload_ahead`] does.
+    /// Copies the values of any GPU's `download`, once landed, for the work queued next, from where they lie.
     ///
     /// # Errors
     ///

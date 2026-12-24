@@ -5,7 +5,7 @@ use crate::experts::activation::Activation;
 use crate::experts::card::Card;
 use crate::experts::matrices::Matrices;
 use crate::experts::{
-    Choice, Copies, ExpertId, Inputs, Moe, Pick, Picked, Spread, activated_to_int8, picked_of,
+    Choice, Copies, ExpertId, Inputs, Moe, Pick, Picked, Spread, Sums, activated_to_int8, picked_of,
 };
 use crate::gpu::{
     Beside, Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
@@ -311,7 +311,7 @@ impl<'a> Moe<'a> {
                 &elsewhere,
                 Inputs::There(rows),
                 |token| token,
-                &mut sums,
+                Sums::Onto(&mut sums),
                 &spread,
                 || Ok(()),
             )?;

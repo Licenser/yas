@@ -873,6 +873,14 @@ impl<'x> Landed<'x> {
     }
 }
 
+/// Rows that experts' outputs add up in, a token each.
+enum Sums<'o> {
+    /// Added to what the rows hold.
+    Onto(&'o mut [f32]),
+    /// Written over what the rows hold.
+    Over(&'o mut [f32]),
+}
+
 /// What a crew job of the experts held in memory gives.
 struct InMemory<R> {
     /// Each expert's products, a row's together, unless the job added them up.
@@ -1245,7 +1253,8 @@ impl<'a> Moe<'a> {
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
         let rows = Inputs::There(x);
-        self.add_routed(&groups, rows, |token| token, out, &spread, || Ok(()))?;
+        let sums = Sums::Onto(out);
+        self.add_routed(&groups, rows, |token| token, sums, &spread, || Ok(()))?;
         let Some(expert) = &self.shared else {
             return Ok(());
         };
@@ -1422,14 +1431,13 @@ impl<'a> Moe<'a> {
         } else {
             Inputs::Coming(&read)
         };
-        let mut sums = vec![0.0; listed.count(tokens) * self.width()];
-        let row = |token| listed.row(token);
+        let mut sums = gpu.filling(listed.count(tokens) * self.width())?;
+        let (row, over) = (|token| listed.row(token), Sums::Over(sums.values()?));
         let (((mut out, copies), back), took) =
-            self.add_routed(&elsewhere, x, row, &mut sums, &spread, beside)?;
+            self.add_routed(&elsewhere, x, row, over, &spread, beside)?;
         #[cfg(feature = "glados-program")]
         program::queues(gpu);
-        let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
-        listed.add(kernels, &sums, &mut out)?;
+        listed.add(kernels, &sums.sent()?, &mut out)?;
         Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
         let host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
         Ok(finished(out, copies, host, ahead))
@@ -1924,7 +1932,7 @@ impl<'a> Moe<'a> {
         groups: &[&[Pick]],
         x: Inputs<'x>,
         row: impl Fn(usize) -> usize + Sync,
-        out: &mut [f32],
+        out: Sums,
         spread: &Spread<'_, 'a>,
         beside: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<(R, Duration), GpuError> {
@@ -1949,10 +1957,17 @@ impl<'a> Moe<'a> {
             .map(|group| (*group, in_memory(group[0].0)))
             .collect();
         // With every expert on the host the crew adds up their products too.
-        let whole = held.len() == groups.len();
+        let whole = !held.is_empty() && held.len() == groups.len();
+        let (out, fresh) = match out {
+            Sums::Onto(out) => (out, false),
+            Sums::Over(out) => (out, true),
+        };
         let adds = if whole {
-            adds_of(&held, &row, dim, out)
+            adds_of(&held, &row, dim, out, fresh)
         } else {
+            if fresh {
+                out.fill(0.0);
+            }
             Vec::new()
         };
         let ran = self.run_in_memory(x, &rows, &held, adds, || {
@@ -2233,11 +2248,16 @@ struct Add<'o> {
     first: usize,
     /// The token's experts, each by its place in the job and the token's among its tokens.
     places: Arc<[(usize, usize)]>,
+    /// Whether the sums start from zero, whatever `out` holds.
+    fresh: bool,
 }
 
 impl Add<'_> {
     /// Adds the down products `outs` of the experts `held`, in the experts' order.
     fn run(self, held: &[(&[Pick], Matrices<Matrix>)], outs: &[[Floats; 2]]) {
+        if self.fresh {
+            self.out.fill(0.0);
+        }
         for &(expert, token) in &*self.places {
             let tokens = held[expert].0.len();
             let products = &outs[expert][1].0[self.first * tokens..][..self.out.len() * tokens];
@@ -2252,13 +2272,13 @@ impl Add<'_> {
     }
 }
 
-/// The sums of the products of the experts `held` into `out`, `dim` floats a token, a token's
-/// floats the ones `row` gives.
+/// The steps that add up the products of `held` in `out`, a token's `dim` floats in the row `row` gives.
 fn adds_of<'o>(
     held: &[(&[Pick], Matrices<Matrix>)],
     row: &impl Fn(usize) -> usize,
     dim: usize,
     out: &'o mut [f32],
+    fresh: bool,
 ) -> Vec<Add<'o>> {
     let tokens = out.len() / dim;
     let mut places = vec![Vec::new(); tokens];
@@ -2273,7 +2293,12 @@ fn adds_of<'o>(
         let places: Arc<[_]> = places.into();
         for (i, out) in out.chunks_mut(at_once).enumerate() {
             let (first, places) = (i * at_once, places.clone());
-            adds.push(Add { out, first, places });
+            adds.push(Add {
+                out,
+                first,
+                places,
+                fresh,
+            });
         }
     }
     adds

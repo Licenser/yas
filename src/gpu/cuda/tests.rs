@@ -208,9 +208,9 @@ fn values_uploaded_ahead_pass_the_work_before() {
     alone(|| {
         for gpu in own_of_each_cuda_architecture() {
             let hold = held(gpu.stream.cuda().stream());
-            let fill = |to: &mut [f32]| to.copy_from_slice(&values);
-            let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
-            let read = gpu.queue_download(&ahead).unwrap();
+            let mut ahead = gpu.filling(values.len()).unwrap();
+            ahead.values().unwrap().copy_from_slice(&values);
+            let read = gpu.queue_download(&ahead.sent().unwrap()).unwrap();
             gpu.copy_filled(4, |to| to.fill(1.0)).unwrap();
             let copied = gpu.mark_copies().unwrap();
             let passed = within_hang(|| copied.reached().unwrap());

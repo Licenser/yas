@@ -5,9 +5,9 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, Moe, Pick, Picked,
-    PickedIn, Picking, Picks, Router, Routes, Spread, Steps, added_at_once, picked_of, picks,
-    sqrt_softplus, together_on,
+    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, Moe,
+    PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, Spread, Steps, Sums,
+    added_at_once, adds_of, picked_of, picks, sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -737,6 +737,37 @@ fn a_failed_step_fails_the_steps_waiting_on_it() {
     assert!(job.is_err());
 }
 
+/// Runs every expert of a layer in memory for `tokens` tokens; how many products' memory it leaves.
+fn kept_after(tokens: usize) -> usize {
+    IN_MEMORY.with(|Laid { moe, .. }| {
+        let every = (0..8).map(|expert| Choice {
+            expert: ExpertId(expert),
+            weight: 1.0,
+        });
+        let picks = picks(&vec![every.collect(); tokens], 8);
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let x = vec![0.5; tokens * moe.width()];
+        let (rows, mut sums) = (Inputs::There(&x), vec![0.0; x.len()]);
+        let (out, spread) = (Sums::Over(&mut sums), Spread::default());
+        moe.add_routed(&groups, rows, |t| t, out, &spread, || Ok(()))
+            .unwrap();
+    });
+    let kept = PRODUCTS.take();
+    let len = kept.len();
+    PRODUCTS.set(kept);
+    len
+}
+
+/// A read's smaller layers leave the memory of its largest, which goes with the first step after it.
+#[test]
+fn a_reads_products_stay_until_its_steps() {
+    let read = kept_after(300);
+    assert!(read > KEPT_PRODUCTS, "{read} products of a read");
+    assert_eq!(kept_after(100), read, "after a smaller layer");
+    assert_eq!(kept_after(1), 0, "after a step");
+    assert_ne!(kept_after(1), 0, "a step's own");
+}
+
 proptest! {
     /// The sums make at most a step a token more than they are to, none too small to be worth one.
     #[test]
@@ -749,6 +780,22 @@ proptest! {
         prop_assert!(at_once >= ADDED);
         let tokens = tokens as usize;
         prop_assert!(tokens * dim.div_ceil(at_once) < tasks + tokens);
+    }
+
+    /// The steps cover each token's floats once, each step from its own place in the token's row.
+    #[test]
+    fn steps_of_sums_cover_each_float_at_its_place(dim in 1_usize..8192, tokens in 1_usize..64) {
+        let mut out: Vec<f32> = (0..).take(dim * tokens).map(f32::from_bits).collect();
+        let mut next = 0;
+        for add in adds_of(&[], &|token| token, dim, &mut out, false) {
+            let (first, count) = (add.first, add.out.len());
+            prop_assert_eq!(first, next % dim);
+            prop_assert!(first + count <= dim, "{count} floats from {first} on of {dim}");
+            let covered = add.out.iter().map(|float| float.to_bits() as usize);
+            prop_assert!(covered.eq(next..next + count), "{count} floats from {next} on");
+            next += count;
+        }
+        prop_assert_eq!(next, dim * tokens);
     }
 }
 
@@ -781,7 +828,8 @@ fn summed_beside(x: Inputs, beside: impl FnOnce()) -> Result<Vec<f32>, GpuError>
             beside();
             Ok(())
         };
-        moe.add_routed(&groups, x, |t| t, &mut sums, &Spread::default(), beside)?;
+        let (out, spread) = (Sums::Over(&mut sums), Spread::default());
+        moe.add_routed(&groups, x, |t| t, out, &spread, beside)?;
         Ok(sums)
     })
 }
@@ -1122,7 +1170,7 @@ proptest! {
     /// token's row the floats each adds alone, in the order of their picks.
     #[test]
     fn experts_in_memory_add_the_floats_of_each_alone(
-        picked in vec(subsequence((0..8).collect::<Vec<usize>>(), 1..=4), 1..=3),
+        picked in vec(subsequence((0..8).collect::<Vec<usize>>(), 0..=4), 1..=3),
         weights in vec(-2.0_f32..2.0, 3 * 8),
         x in vec(-1.0_f32..1.0, 3 * 256),
         start in vec(-1.0_f32..1.0, 3 * 256),
@@ -1142,7 +1190,13 @@ proptest! {
             let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
             let spread = Spread::default();
             let rows = Inputs::There(x);
-            moe.add_routed(&groups, rows, |t| t, &mut together, &spread, || Ok(())).unwrap();
+            moe.add_routed(&groups, rows, |t| t, Sums::Onto(&mut together), &spread, || Ok(()))
+                .unwrap();
+            let [mut from_zero, mut over] = [vec![0.0; start.len()], start.to_vec()];
+            for sums in [Sums::Onto(&mut from_zero), Sums::Over(&mut over)] {
+                moe.add_routed(&groups, rows, |t| t, sums, &spread, || Ok(())).unwrap();
+            }
+            prop_assert_eq!(bits(&over), bits(&from_zero), "whatever the rows held");
             let mut each = start.to_vec();
             for group in groups {
                 let inputs: Vec<f32> = (group.iter())
