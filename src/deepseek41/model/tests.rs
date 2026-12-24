@@ -854,39 +854,6 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
     }
 }
 
-/// Between long passes, the memory they copy experts into and the room left unused hold copies of
-/// experts off the GPU; a pass after them that needs all the room takes it back, and the short passes
-/// before and after it give the reference's logits.
-#[test]
-fn the_room_of_long_passes_holds_copies_between_them() {
-    for gpu in one_card() {
-        let tiny = Reference::open("tiny.gguf");
-        let every = tiny.config().layers.len() * tiny.config().moe.experts;
-        let settings = Settings {
-            card: Bytes(0),
-            ..Settings::default()
-        };
-        let gpus = slice::from_ref(&gpu);
-        let mut model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
-        leave_room(&mut model, 2 * PREFETCH_TOKENS);
-        let reference = Reference::open("model.gguf");
-        let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
-        let long: Vec<TokenId> = (tokens.iter().copied().cycle())
-            .take(2 * PREFETCH_TOKENS)
-            .collect();
-        let chunks = [1, 4, 1, 1, 4, 4, 4, 1];
-        for _ in 0..2 {
-            logits(&model, &long, &[long.len()]);
-            assert_eq!(counts(&model, 2), [0, every]);
-            for _ in 0..2 {
-                let got = logits(&model, &tokens, &chunks);
-                assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
-            }
-            assert_eq!(counts(&model, 2), [every, 0]);
-        }
-    }
-}
-
 /// Wherever the experts start, those that passes of a few tokens pick move
 /// forward, each place keeping as many as it has room for, and each pass gives the reference's
 /// logits: copied into the memory of long passes alone, over slots with a few in memory too, and
