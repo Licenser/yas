@@ -6,6 +6,8 @@ pub(crate) mod fixture;
 pub mod load;
 
 mod drafting;
+#[cfg(test)]
+mod tests;
 
 use crate::deepseek41;
 use crate::experts::places::Places;
