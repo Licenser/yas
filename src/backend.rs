@@ -933,8 +933,6 @@ pub(crate) struct RowShare {
     pub(crate) alone: u32,
     /// Tokens a block takes before another block shares them.
     pub(crate) tokens: u32,
-    /// Blocks a multiprocessor runs at once.
-    pub(crate) resident: u32,
 }
 
 /// The kernels that multiply tokens in f32 in tiles and add up in the order of [`Int8::floats`], so that they

@@ -4807,11 +4807,13 @@ fn group_blocks(row_blocks: u32, tokens: u32, resident: u32) -> u32 {
 
 /// Blocks along a float row kernel's second grid dimension for `tokens` tokens on `multiprocessors`,
 /// beside `row_blocks` blocks of rows: a token each while `share.alone` blocks a multiprocessor hold
-/// them, else up to `share.tokens` tokens each within `share.resident` blocks a multiprocessor.
+/// them, else up to `share.tokens` tokens each within the blocks a multiprocessor runs at once.
 fn token_blocks(row_blocks: u32, tokens: u32, multiprocessors: u32, share: RowShare) -> u32 {
     let room = |blocks: u32| (multiprocessors * blocks / row_blocks).max(1);
     let single = tokens.min(room(share.alone));
-    let shared = tokens.div_ceil(share.tokens).min(room(share.resident));
+    let shared = tokens
+        .div_ceil(share.tokens)
+        .min(room(BLOCKS_PER_MULTIPROCESSOR));
     // The kernel gives each block an even share, whole warps' loads past one.
     let each = tokens.div_ceil(single.max(shared).max(1));
     let each = if each > TOKENS_PER_WARP {

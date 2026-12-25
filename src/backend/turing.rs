@@ -267,7 +267,6 @@ impl Backend for Turing {
         RowShare {
             alone: 2,
             tokens: 4,
-            resident: 4,
         }
     }
 

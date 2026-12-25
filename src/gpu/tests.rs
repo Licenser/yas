@@ -1,13 +1,13 @@
 use super::picked::Picked;
 use super::{
-    Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu,
-    GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
-    INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK,
-    Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM,
-    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
-    gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, parts_order, reads_once, tile_for, tiles_of, token_blocks,
-    wider_blocks,
+    BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
+    Formed, Forms, Gpu, GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE,
+    INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES,
+    OfKind, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS,
+    TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
+    each_architecture, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
+    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, tile_for, tiles_of,
+    token_blocks, wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1222,19 +1222,20 @@ proptest! {
         row_blocks in 1u32..600,
         tokens in 1u32..300,
         multiprocessors in 1u32..200,
-        (alone, most, more) in (1u32..=4, 1u32..=TOKENS_PER_WARP, 0u32..=3),
+        (alone, most) in (1u32..=BLOCKS_PER_MULTIPROCESSOR, 1u32..=TOKENS_PER_WARP),
     ) {
-        let share = RowShare { alone, tokens: most, resident: alone + more };
+        let share = RowShare { alone, tokens: most };
         let blocks = token_blocks(row_blocks, tokens, multiprocessors, share);
         let each = token_share(tokens, blocks);
         prop_assert!(blocks * each >= tokens, "every token");
         prop_assert!((blocks - 1) * each < tokens, "tokens for each block");
         let room = |held: u32| (multiprocessors * held / row_blocks).max(1);
-        prop_assert!(blocks <= room(share.resident), "{} blocks at once", blocks);
+        let resident = room(BLOCKS_PER_MULTIPROCESSOR);
+        prop_assert!(blocks <= resident, "{} blocks at once", blocks);
         if tokens <= room(alone) {
             prop_assert_eq!(blocks, tokens, "a token a block");
         }
-        if tokens.div_ceil(most) <= room(share.resident) {
+        if tokens.div_ceil(most) <= resident {
             prop_assert!(each <= most, "{} tokens a block", each);
         }
     }
