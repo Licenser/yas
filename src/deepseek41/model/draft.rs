@@ -370,6 +370,12 @@ impl DraftSettings {
     }
 }
 
+/// Whether `layers` names each of its layers once, as a pass hands out what it taps of a layer once.
+fn each_once(layers: &[usize]) -> bool {
+    let mut before = layers.iter().enumerate();
+    before.all(|(i, layer)| !layers[..i].contains(layer))
+}
+
 /// The kind of the drafter `read` describes, and the layers of `backbone` its `stages` stages read.
 fn targets(
     read: &Settings,
@@ -394,8 +400,10 @@ fn targets(
         let targets = read.sizes("target_layers")?;
         read.check(
             "target_layers",
-            !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
-            "must name layers of the backbone",
+            !targets.is_empty()
+                && targets.iter().all(|t| *t < backbone.layers.len())
+                && each_once(&targets),
+            "must name layers of the backbone, each once",
         )?;
         return Ok((kind, targets));
     }
@@ -411,8 +419,8 @@ fn targets(
     };
     read.check(
         "target_kv_layers",
-        targets.len() == stages && targets.iter().all(compressed),
-        "must name a compressed layer of the backbone for each stage",
+        targets.len() == stages && targets.iter().all(compressed) && each_once(&targets),
+        "must name a compressed layer of the backbone for each stage, each once",
     )?;
     Ok((kind, targets))
 }

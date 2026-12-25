@@ -300,6 +300,38 @@ fn settings_the_stages_do_not_calculate_are_refused() {
     }
 }
 
+/// A drafter that reads a layer of the backbone twice is refused by the setting that names it.
+#[test]
+fn a_target_layer_named_twice_is_refused() {
+    let backbone = Reference::open("tiny.gguf").config();
+    let layers = |layers: &[u32]| Value::Array(layers.iter().copied().map(Value::U32).collect());
+    for (file, names, once, twice) in [
+        ("draft.gguf", &["target_layers"][..], [2, 4, 6], [2, 4, 2]),
+        (
+            "dfly2-draft.gguf",
+            &["target_index_layers", "target_kv_layers"],
+            [6, 2, 4],
+            [2, 4, 4],
+        ),
+    ] {
+        let file = Reference::open(file);
+        let keys: Vec<String> = names.iter().map(|name| format!("dflash.{name}")).collect();
+        let read = |named: &[u32]| {
+            let mut metadata = file.gguf().metadata().with(&keys[0], layers(named));
+            for key in &keys[1..] {
+                metadata = metadata.with(key, layers(named));
+            }
+            DraftSettings::from_metadata(&metadata, &backbone)
+        };
+        let targets: Vec<usize> = once.map(|layer| layer as usize).to_vec();
+        assert_eq!(read(&once).unwrap().targets, targets);
+        match read(&twice) {
+            Err(ConfigError::Invalid { key, .. }) => assert_eq!(Some(&key), keys.last()),
+            other => panic!("{keys:?}: {other:?}"),
+        }
+    }
+}
+
 /// Handed the backbone's last row at each position as its head read it, and the keys and picks of
 /// the target layers there, `DFly2` drafts the reference's tokens with its logits and chances, and no
 /// further than after the first whose chance is below what its plan makes another from.
