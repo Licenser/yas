@@ -18,7 +18,7 @@ use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
 use yas::catalog::{self, CatalogError, Catalogs, Item, Offer, SourceError};
 use yas::cli::{self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving};
-use yas::config::{self, ConfigError};
+use yas::config::{self, ConfigError, Kept};
 use yas::console::Console;
 use yas::discover::{self, DiscoverError, silently};
 use yas::download::{DownloadError, Hub};
@@ -728,6 +728,7 @@ impl Host {
             opened,
             learned,
             log,
+            kept: self.serving.kept(),
             tokenizer,
         };
         Ok(Fit {
@@ -875,6 +876,8 @@ struct Loading {
     learned: Option<Learned>,
     /// Where the engine thread logs each answered request.
     log: Option<CallLog>,
+    /// Where it keeps what it timed on the cards.
+    kept: Option<Kept>,
     tokenizer: Arc<Tokenizer>,
 }
 
@@ -895,6 +898,9 @@ impl Loading {
                 return;
             }
         };
+        if let Some(kept) = &self.kept {
+            engine::know_tiles(&cards.0, kept);
+        }
         let Loaded {
             mut model,
             drafter,
@@ -927,6 +933,7 @@ impl Loading {
             drafts.as_ref(),
             teller,
             &cards.0,
+            self.kept,
         );
     }
 }

@@ -16,7 +16,7 @@ use crate::kernels;
 use cudarc::driver::sys::{self, CUdevice_attribute};
 use cudarc::driver::{CudaContext, CudaStream, result};
 use std::sync::Arc;
-use std::{fmt, mem, ptr};
+use std::{fmt, fs, mem, ptr};
 
 /// A GPU's compute capability: the version of its instruction set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +114,17 @@ fn listed(of: fn(Capability) -> Option<Architecture>) -> Result<Vec<Described>, 
         Ok((memory, of(Capability::of(device)?)))
     };
     (0..count()?).map(described).collect()
+}
+
+/// The version of NVIDIA's driver, or where Linux tells none, of the CUDA that it runs.
+pub(super) fn driver() -> Result<String, DriverError> {
+    if let Ok(version) = fs::read_to_string("/sys/module/nvidia/version") {
+        return Ok(version.trim().to_owned());
+    }
+    let mut version = 0;
+    // SAFETY: CUDA writes one number to where it is told.
+    unsafe { sys::cuDriverGetVersion(&raw mut version) }.result()?;
+    Ok(format!("CUDA {version}"))
 }
 
 /// Opens the GPU CUDA numbers `ordinal`, with the kernels of the architecture `of` gives its

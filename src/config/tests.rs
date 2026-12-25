@@ -178,3 +178,21 @@ fn settings_are_kept_in_the_users_folder() {
     assert_eq!(at(Some("x"), Some("/home/me")), own);
     assert_eq!(at(None, None), None);
 }
+
+/// The part that yas writes itself sets no option, whatever stands in it.
+#[test]
+fn what_yas_keeps_of_the_cards_is_no_option() {
+    let line = "port = 8083\n";
+    let args = ["yas", "run", "model.gguf"];
+    let (_dir, plain) = settings(line);
+    for part in [
+        "[kernels.\"NVIDIA A40\"]\ndriver = \"1\"\n",
+        "kernels = 5\n",
+    ] {
+        let (_dir, path) = settings(&format!("{line}{part}"));
+        assert_eq!(
+            asked(&args, Some(&path)).unwrap(),
+            asked(&args, Some(&plain)).unwrap()
+        );
+    }
+}

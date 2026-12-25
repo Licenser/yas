@@ -23,8 +23,8 @@ impl Loader {
     fn built(&self, entry: Entry) -> Result<Arc<Kernel>, GpuError> {
         on_api!(Module = entry.module =>
             Cuda(_) { unreachable!("an OpenCL device's architecture names OpenCL's kernels") }
-            OpenCl(source) {
-                let program = self.context.program(source, &self.options)?;
+            OpenCl(made) {
+                let program = self.context.program(made.code, &self.options)?;
                 Ok(Arc::new(program.kernel(entry.name)?))
             }
         )

@@ -11,9 +11,22 @@ use std::ffi::CStr;
 /// the device builds.
 pub enum Module {
     #[cfg(feature = "cuda")]
-    Cuda(&'static [u8]),
+    Cuda(Made<[u8]>),
     #[cfg(feature = "arc")]
-    OpenCl(&'static str),
+    OpenCl(Made<str>),
+}
+
+/// The code of a module, with a mark that another build of it has where it is made of the same.
+pub struct Made<Code: ?Sized + 'static> {
+    pub(crate) code: &'static Code,
+    pub(crate) build: &'static str,
+}
+
+impl Module {
+    /// The mark of what it is made of.
+    pub(crate) fn build(&self) -> &'static str {
+        on_api!(Module(made) = self => made.build)
+    }
 }
 
 /// A kernel of a compiled module, by its name there.

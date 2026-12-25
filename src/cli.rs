@@ -6,6 +6,7 @@ mod tests;
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
 use crate::catalog::{Source, SourceError, Sources};
+use crate::config::{self, Kept};
 use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
@@ -710,6 +711,12 @@ impl Chosen {
 }
 
 impl Serving {
+    /// What yas keeps of the cards in the settings.
+    #[must_use]
+    pub fn kept(&self) -> Option<Kept> {
+        config::kept(self.settings.config.as_ref())
+    }
+
     /// The key requests must carry, if one is set.
     #[must_use]
     pub fn api_key(&self) -> Option<&ApiKey> {

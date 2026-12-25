@@ -152,6 +152,11 @@ impl Card {
         self.context.device().name.clone()
     }
 
+    /// The version of its driver.
+    pub(in crate::gpu) fn driver(&self) -> String {
+        self.context.device().driver.clone()
+    }
+
     /// Its free bytes of memory, and all: OpenCL tells no free memory, so what the process has not
     /// taken of it is free.
     pub(in crate::gpu) fn memory(&self) -> (usize, usize) {

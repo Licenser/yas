@@ -211,6 +211,7 @@ const CL_DEVICE_MAX_MEM_ALLOC_SIZE: u32 = 0x1010;
 const CL_DEVICE_GLOBAL_MEM_SIZE: u32 = 0x101F;
 const CL_DEVICE_LOCAL_MEM_SIZE: u32 = 0x1023;
 const CL_DEVICE_NAME: u32 = 0x102B;
+const CL_DRIVER_VERSION: u32 = 0x102D;
 const CL_DEVICE_EXTENSIONS: u32 = 0x1030;
 const CL_DEVICE_OPENCL_C_VERSION: u32 = 0x103D;
 const CL_DEVICE_HOST_UNIFIED_MEMORY: u32 = 0x1035;
@@ -300,6 +301,7 @@ pub struct Device {
     /// The vendor of the platform that lists it.
     pub platform_vendor: String,
     pub name: String,
+    pub driver: String,
     pub extensions: String,
     /// The version of OpenCL C its compiler takes, as `OpenCL C <major>.<minor> ...`.
     pub opencl_c: String,
@@ -435,6 +437,7 @@ fn described(
         platform,
         platform_vendor,
         name: text(&info(CL_DEVICE_NAME)?),
+        driver: text(&info(CL_DRIVER_VERSION)?),
         extensions: text(&info(CL_DEVICE_EXTENSIONS)?),
         opencl_c: text(&info(CL_DEVICE_OPENCL_C_VERSION)?),
         compute_units: match xe_cores {

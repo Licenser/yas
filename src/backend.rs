@@ -835,6 +835,17 @@ impl<K> Product<K> {
     }
 }
 
+impl Product {
+    /// The mark of the build of its kernels.
+    pub(crate) fn build(&self) -> &'static str {
+        let entry = match self {
+            Self::Floats(floats) => &floats.rows,
+            Self::Levels(levels) => &levels.int8.wide.words,
+        };
+        entry.module.build()
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl Product {
     /// The product, of int8 levels, with `kernels` for many tokens in f32.

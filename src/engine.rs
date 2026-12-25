@@ -20,6 +20,7 @@ pub use queue::Queue;
 pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
+use crate::config::Kept;
 use crate::drafting::DraftCounts;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
@@ -54,6 +55,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant, SystemTime};
 use tiles::Tiles;
+pub use tiles::know as know_tiles;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unused::Unused;
 
@@ -1049,7 +1051,7 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// the answers. While no job waits it does the work between answers, in the order of its list: it
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
 /// host memory, and times the forms of the GPUs' tiles, the products that the answers made and the ways
-/// experts go that the last one left unused.
+/// experts go that the last one left unused. What it timed of the tiles goes to `kept`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1064,8 +1066,9 @@ pub fn serve(
     drafts: Option<&Drafting>,
     mut teller: Teller,
     cards: &[Gpu],
+    kept: Option<Kept>,
 ) {
-    let mut tiles = Tiles::new(cards);
+    let mut tiles = Tiles::new(cards, kept);
     let mut products = Products::new(cards);
     let mut unused = Unused::new();
     let idle = Idle::new(holding);

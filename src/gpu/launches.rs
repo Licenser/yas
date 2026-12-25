@@ -36,6 +36,7 @@ pub enum Launched {
 type Kept = (Weak<Slice<u8>>, Range<usize>);
 
 /// What is known of the launches that passes multiplied a few tokens with.
+// TODO: keep it in the settings for the next start, as `config::kept` does the forms of tiles.
 #[derive(Default)]
 pub(super) struct Launches(Vec<Shape>);
 

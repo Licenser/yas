@@ -1,6 +1,7 @@
 //! The user's settings: a TOML file of yas's options by their names, which hold where neither the command line nor
-//! the environment says otherwise.
+//! the environment says otherwise, and a part that yas writes itself.
 
+mod kept;
 #[cfg(test)]
 mod tests;
 
@@ -9,6 +10,7 @@ use crate::attention::kept::Precision;
 use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts};
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
+pub use kept::{KeepError, Kept};
 use std::any::TypeId;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
@@ -78,7 +80,8 @@ impl Config {
 
     /// The subcommand `chosen` of `command` with these as the defaults of its options, all of them checked.
     fn set(&self, mut command: Command, chosen: &str) -> Result<Command, ConfigError> {
-        for (key, value) in &self.settings {
+        let options = (self.settings.iter()).filter(|(key, _)| *key != kept::KERNELS);
+        for (key, value) in options {
             let (path, key) = (self.path.clone(), key.clone());
             if of_one_model(&key) {
                 return Err(ConfigError::OfOneModel { path, key });
@@ -246,6 +249,13 @@ fn parse_with(args: &[OsString], usual: Option<PathBuf>) -> Result<Cli, ConfigEr
     let matches = config.set(command, name)?.try_get_matches_from(args)?;
     tracing::info!("settings from {}", config.path.display());
     Ok(Cli::from_arg_matches(&matches)?)
+}
+
+/// What the settings in the file `named`, or in the user's own, keep of the cards, unless there is no home folder.
+#[must_use]
+pub fn kept(named: Option<&PathBuf>) -> Option<Kept> {
+    let usual = || usual(env::var_os("XDG_CONFIG_HOME"), env::home_dir());
+    named.cloned().or_else(usual).map(Kept::open)
 }
 
 /// What the command line asks for, with the user's settings.

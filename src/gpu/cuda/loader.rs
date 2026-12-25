@@ -33,7 +33,7 @@ impl Loader {
             Arc::clone(module)
         } else {
             let binary = on_api!(Module = entry.module =>
-                Cuda(binary) { Ptx::from_binary(binary.to_vec()) }
+                Cuda(made) { Ptx::from_binary(made.code.to_vec()) }
                 OpenCl(_) { unreachable!("a CUDA GPU's architecture names CUDA's kernels") }
             );
             let module = self.context.load_module(binary)?;

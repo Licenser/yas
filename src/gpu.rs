@@ -439,6 +439,15 @@ pub struct Gpu {
     capture: graph::Capture,
 }
 
+/// A kind of GPU with what it runs, on which times of its kernels hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub driver: String,
+    /// The mark of the kernels that multiply matrices.
+    pub build: String,
+}
+
 /// The API that runs a GPU, with what only it has.
 enum Api {
     #[cfg(feature = "cuda")]
@@ -3413,6 +3422,23 @@ impl Gpu {
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn name(&self) -> Result<String, GpuError> {
         on_api!(Api = &self.api => Cuda(device) { Ok(device.name()?) } OpenCl(card) { Ok(card.name()) })
+    }
+
+    /// What tells whether times taken on a GPU hold on this one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn identity(&self) -> Result<Identity, GpuError> {
+        let driver = on_api!(Api = &self.api =>
+            Cuda(_) { cuda::driver()? }
+            OpenCl(card) { card.driver() }
+        );
+        Ok(Identity {
+            name: self.name()?,
+            driver,
+            build: self.backend().product(WeightType::Q8_0).build().to_owned(),
+        })
     }
 
     /// How many GPUs the machine has.

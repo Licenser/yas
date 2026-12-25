@@ -198,12 +198,16 @@ fn preprocessed(source: &Path, defines: &[&str], generated: &Path, sources: &Pat
     let dialect = fs::read_to_string("kernels/opencl/dialect.h").expect("the kernels' dialect");
     let name = source.file_stem().expect("a named kernel source");
     let whole = sources.join(name).with_extension("cl");
-    fs::write(&whole, dialect + "\n" + &text).expect("a file for the preprocessed source");
+    let code = dialect + "\n" + &text;
+    let mut build = DefaultHasher::new();
+    code.hash(&mut build);
+    let build = format!("{:016x}", build.finish());
+    fs::write(&whole, code).expect("a file for the preprocessed source");
     let kernels = opencl_kernels(&text);
     assert!(!kernels.is_empty(), "no kernels in {}", source.display());
     listed(
         source,
-        &format!("Module::OpenCl(include_str!({whole:?}))"),
+        &format!("Module::OpenCl(Made {{ code: include_str!({whole:?}), build: {build:?} }})"),
         &kernels,
     )
 }
@@ -280,8 +284,8 @@ fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Str
     let name = source.file_stem().expect("a named kernel source");
     let binary = binaries.join(name).with_extension("fatbin");
     let made_of = binary.with_extension("inputs");
-    let inputs = inputs(source, targets, nvcc);
-    let made = fs::read_to_string(&made_of).is_ok_and(|made| made == inputs) && binary.exists();
+    let Inputs { all, build } = inputs(source, targets, nvcc);
+    let made = fs::read_to_string(&made_of).is_ok_and(|made| made == all) && binary.exists();
     if !made {
         // Removed first, so a compile that stops halfway leaves no word of what the binary is of.
         let _ = fs::remove_file(&made_of);
@@ -296,22 +300,31 @@ fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Str
             "nvcc failed on {}",
             source.display()
         );
-        fs::write(&made_of, inputs).expect("a file for the binary's inputs");
+        fs::write(&made_of, all).expect("a file for the binary's inputs");
     }
     let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
     listed(
         source,
-        &format!("Module::Cuda(include_bytes!({binary:?}))"),
+        &format!("Module::Cuda(Made {{ code: include_bytes!({binary:?}), build: {build:?} }})"),
         &kernels,
     )
 }
 
-/// A hash of all that a binary is made of: nvcc's version, its arguments, and the text of `source`
-/// and of each of our files it includes, which nvcc lists as a make rule.
-fn inputs(source: &Path, targets: &[&str], nvcc: &Nvcc) -> String {
+/// Hashes of what a binary is made of: nvcc's version, its arguments, and the text of its source and of each
+/// of our files it includes.
+struct Inputs {
+    /// Of these with the files' names.
+    all: String,
+    /// Of what the kernels come from alone, the same wherever the files lie.
+    build: String,
+}
+
+/// What a binary of `source` for `targets` is made of; nvcc lists the files as a make rule.
+fn inputs(source: &Path, targets: &[&str], nvcc: &Nvcc) -> Inputs {
     let mut command = nvcc.command(source, targets);
-    let mut hasher = DefaultHasher::new();
-    (&nvcc.version, format!("{command:?}")).hash(&mut hasher);
+    let [mut all, mut build] = [(); 2].map(|()| DefaultHasher::new());
+    (&nvcc.version, format!("{command:?}")).hash(&mut all);
+    (&nvcc.version, targets).hash(&mut build);
     let listed = command.arg("-MM").stderr(Stdio::inherit()).output();
     let rule = String::from_utf8(listed.expect("nvcc runs").stdout).expect("file names in UTF-8");
     let (_, files) = rule
@@ -319,9 +332,13 @@ fn inputs(source: &Path, targets: &[&str], nvcc: &Nvcc) -> String {
         .expect("a rule of the source's files");
     for file in files.split_whitespace().filter(|&word| word != "\\") {
         let text = fs::read(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
-        (file, text).hash(&mut hasher);
+        text.hash(&mut build);
+        (file, text).hash(&mut all);
     }
-    hasher.finish().to_string()
+    Inputs {
+        all: all.finish().to_string(),
+        build: format!("{:016x}", build.finish()),
+    }
 }
 
 /// The names of the kernels in the fat binary at `binary`, as `cuobjdump` lists its symbols.
@@ -346,7 +363,7 @@ fn kernels_in(binary: &Path, cuobjdump: &Path) -> BTreeSet<String> {
 fn listed(source: &Path, module: &str, kernels: &BTreeSet<String>) -> String {
     let name = source.file_stem().expect("a named kernel source").display();
     let mut module = format!(
-        "/// The kernels of `{}`.\npub mod {name} {{\nuse crate::kernels::{{Entry, Module}};\n\
+        "/// The kernels of `{}`.\npub mod {name} {{\nuse crate::kernels::{{Entry, Made, Module}};\n\
          static MODULE: Module = {module};\n",
         source.display()
     );
