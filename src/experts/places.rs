@@ -321,7 +321,7 @@ struct State<'a> {
     wanted: Vec<Owner>,
     /// Whether slots may hold copies of experts that run on a card before too.
     vacated: bool,
-    /// The hottest that the last passes found blocked.
+    /// The hottest that the last passes found blocked, for the trades by picks.
     blocked: Vec<Blocked>,
     /// The hottest of them for each card, which the running pass tries again at its end.
     retries: Vec<Blocked>,
@@ -2031,10 +2031,9 @@ impl<'a> State<'a> {
                 None => self.take_coldest(c, Backed::No, span..),
             };
             let over = colder.or(alone.filter(|&(heat, _)| heat < self.heats.of(expert)));
-            if over.is_some() && blocked < READY {
+            if over.is_some() && blocked < READY && self.moves == Moves::Picks {
                 blocked += 1;
                 let card = c;
-                // TODO: bound the list where plans move experts, as only choose_trades empties it.
                 self.blocked.push(Blocked { card, expert });
             }
             let why = over.map_or(Refusal::Hotter, |_| Refusal::Alone);
