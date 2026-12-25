@@ -581,6 +581,10 @@ ATTEND_LISTS(attend_lists_bytes, true)
 ATTEND_SHARED(attend_shared, false)
 ATTEND_SHARED(attend_shared_bytes, true)
 
+// The most parts of a head that merge_groups takes, and those whose outputs a thread loads at once.
+#define MOST_PARTS 512
+#define PARTS_AHEAD 8
+
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, or attend_lists where there
 // are `slots`, `splits` slots of up to `part` rows each, over the rows that the token at `start + token` attends over;
 // the output, gated as attend_groups gates it, goes to its head of `out`.
@@ -592,15 +596,31 @@ KERNEL void merge_groups(__global const float* restrict parts, __global const fl
     const int picked = counts != 0 ? counts[token] : slots;
     const int used = (rows_of(start + token, slots > 0, picked, block_rows) + part - 1) / part;
     __global const float* slot = parts + ((size_t)token * heads + head) * splits * SLOT;
+    // The maximum and the sum of each part, which every thread needs: a thread loads one of them.
+    __local float2 of_part[MOST_PARTS];
+    for (int z = d; z < used; z += GROUP_DIM) {
+        of_part[z] = (float2)(slot[z * SLOT], slot[z * SLOT + 1]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
     float top = -INFINITY;
     for (int z = 0; z < used; z++) {
-        top = fmax(top, slot[z * SLOT]);
+        top = fmax(top, of_part[z].x);
     }
     float total = 0.0f, sum = 0.0f;
-    for (int z = 0; z < used; z++) {
-        const float weight = exp2(slot[z * SLOT] - top);
-        total += weight * slot[z * SLOT + 1];
-        sum += weight * slot[z * SLOT + 2 + d];
+    for (int first = 0; first < used; first += PARTS_AHEAD) {
+        float outputs[PARTS_AHEAD];
+        #pragma unroll
+        for (int i = 0; i < PARTS_AHEAD; i++) {
+            outputs[i] = first + i < used ? slot[(first + i) * SLOT + 2 + d] : 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < PARTS_AHEAD; i++) {
+            if (first + i < used) {
+                const float weight = exp2(of_part[first + i].x - top);
+                total += weight * of_part[first + i].y;
+                sum += weight * outputs[i];
+            }
+        }
     }
     const size_t at = (size_t)token * heads + head;
     const float gate = gates != 0 ? sigmoid(gates[at * gate_stride + gate_offset + d]) : 1.0f;

@@ -136,6 +136,7 @@ macro_rules! opencl_backend {
 
             fn attention(&self) -> Attention {
                 // TODO: time `attend_lists` on an Arc card, for a token alone against `attend_groups` too.
+                // TODO: time the merge's parts ahead on an Arc card.
                 Attention::$groups
             }
 

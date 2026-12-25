@@ -842,6 +842,9 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     ATTEND_SHARED_OF(Arch, attend_shared, HalfHeads)                                                              \
     ATTEND_SHARED_OF(Arch, attend_shared_bytes, ByteHeads)
 
+// The most parts of a head that merge_groups takes, and those whose outputs a thread loads at once.
+constexpr int MOST_PARTS = 512, PARTS_AHEAD = 8;
+
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, or attend_lists where there are
 // `slots`, `splits` slots of up to `part` rows each, over the rows that the token at `start + token` attends over; the
 // output, gated as attend_groups gates it, goes to its head of `out`.
@@ -854,15 +857,40 @@ extern "C" __global__ void merge_groups(const float* __restrict__ parts, const f
     const int picked = counts != nullptr ? counts[token] : slots;
     const int used = (rows_of(start + token, slots > 0, picked, block_rows) + part - 1) / part;
     const float* slot = parts + (static_cast<size_t>(token) * heads + head) * splits * SLOT;
+    // The maximum and the sum of each part, which every thread needs: a thread loads one of them.
+    __shared__ float2 of_part[MOST_PARTS];
+    for (int z = d; z < used; z += GROUP_DIM) {
+        of_part[z] = make_float2(slot[z * SLOT], slot[z * SLOT + 1]);
+    }
+    float next[PARTS_AHEAD];
+    const auto load = [&](int first) {
+#pragma unroll
+        for (int i = 0; i < PARTS_AHEAD; i++) {
+            next[i] = first + i < used ? slot[(first + i) * SLOT + 2 + d] : 0.0f;
+        }
+    };
+    load(0);
+    __syncthreads();
     float top = -INFINITY;
     for (int z = 0; z < used; z++) {
-        top = fmaxf(top, slot[z * SLOT]);
+        top = fmaxf(top, of_part[z].x);
     }
     float total = 0.0f, sum = 0.0f;
-    for (int z = 0; z < used; z++) {
-        const float weight = exp2f(slot[z * SLOT] - top);
-        total += weight * slot[z * SLOT + 1];
-        sum += weight * slot[z * SLOT + 2 + d];
+    for (int first = 0; first < used; first += PARTS_AHEAD) {
+        float outputs[PARTS_AHEAD];
+#pragma unroll
+        for (int i = 0; i < PARTS_AHEAD; i++) {
+            outputs[i] = next[i];
+        }
+        load(first + PARTS_AHEAD);
+#pragma unroll
+        for (int i = 0; i < PARTS_AHEAD; i++) {
+            if (first + i < used) {
+                const float weight = exp2f(of_part[first + i].x - top);
+                total += weight * of_part[first + i].y;
+                sum += weight * outputs[i];
+            }
+        }
     }
     const size_t at = static_cast<size_t>(token) * heads + head;
     const float gate = gates != nullptr ? sigmoid(gates[at * gate_stride + gate_offset + d]) : 1.0f;

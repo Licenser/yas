@@ -35,6 +35,9 @@ const MASK_TOKENS: usize = 8;
 /// The queries a block of `attend_lists` takes, all of one token.
 const LIST_QUERIES: usize = 16;
 
+/// The most parts of a head's rows that `merge_groups` takes.
+const MOST_PARTS: usize = 512;
+
 /// The rows each token attends over, a bit for [`MASK_BLOCK`] of them: a byte a tile of
 /// [`GROUP_KEYS`] rows and token, `stride` tokens a tile.
 #[derive(Debug)]
@@ -870,6 +873,7 @@ impl<'g> AttentionKernels<'g> {
         let found = Picks::found(picked, tokens, heads / kv_heads, rows);
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
+        assert!(splits <= MOST_PARTS, "parts that the merge takes");
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
         let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * head_dim, halves) }?;
         let slots = tokens * heads * splits * (GROUP_DIM + 2);
