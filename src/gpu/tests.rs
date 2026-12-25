@@ -201,7 +201,6 @@ proptest! {
     /// Tokens never mix on the GPU: a batch gives each token what it gets beside copies of itself
     /// in a batch the same kernels take, bit for bit, however its blocks share the tokens.
     #[test]
-    // TODO: give the copies the batch's kernel: Turing's differ for 285 tokens of 367 rows.
     fn tokens_of_a_batch_multiply_as_in_any_other(
         architecture in architecture(),
         kind in kind(),
@@ -224,8 +223,15 @@ proptest! {
             gpu.download(&out).unwrap()
         };
         let batch = products(&x);
+        // Many tokens of a matrix in floats take one of two kernels, by how many they are.
+        let floats = weights.kind().filter(|kind| gpu.floats_of(*kind).is_some());
+        let tiled = |tokens| {
+            floats.is_some_and(|kind| gpu.tiled_kernel(kind, rows, cols, tokens, 0).is_some())
+        };
+        let least = if tokens > FEW_TOKENS { FEW_TOKENS + 1 } else { 2 };
+        let same = (least..tokens).find(|&copies| tiled(copies) == tiled(tokens));
+        let copies = same.unwrap_or(tokens.max(least));
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let copies = if tokens > FEW_TOKENS { FEW_TOKENS + 1 } else { 2 };
             let pair = products(&token.repeat(copies));
             let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             let (got, want) = (&batch[t * rows..(t + 1) * rows], &pair[..rows]);

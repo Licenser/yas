@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc caf5ce9032b9c60e4a00e81958efa554b294e01db9fc5ab0d0e2748ce35f2403 # shrinks to architecture = Ampere, kind = GgmlType(13), (rows, wanted) = (1, 1), tokens = 9, seed = 0
+cc 6b1868b349767a1dcedf10ffb703c3a0b6422091df4bebd55b0545b507f0194f # shrinks to architecture = Turing, kind = F32, (rows, wanted) = (367, 32), tokens = 285, seed = 0
