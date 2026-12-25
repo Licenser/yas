@@ -1,6 +1,6 @@
 use super::{
-    AtOnce, COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Launches, Picked, Ring,
-    Split, Turn, averaged,
+    APART_KEYS, AtOnce, COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Launches,
+    PART_KEYS, Picked, Ring, Split, Turn, averaged,
 };
 use crate::attention::fours;
 use crate::backend::AttendWide;
@@ -16,6 +16,8 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -67,6 +69,14 @@ fn head_shapes() -> impl Strategy<Value = (usize, usize)> {
     select(vec![(32, 16), (64, 16), (64, 64), (512, 64), (96, 2)])
 }
 
+/// The real model's heads.
+const REAL: Heads = Heads {
+    count: 64,
+    dim: 512,
+    rope: 64,
+    scale: 1.0,
+};
+
 /// A chunk's attention: its queries, the ring, the chunk's keys, compressed rows and each token's
 /// list of rows, with the sizes they come in.
 #[derive(Clone, Debug)]
@@ -87,40 +97,38 @@ struct Case {
 }
 
 fn cases() -> impl Strategy<Value = Case> {
-    cases_of(select(vec![1_usize, 4, 9, 64]), head_shapes(), 0..10, None)
+    let heads = select(vec![1_usize, 4, 9, 64]);
+    cases_of(heads, head_shapes(), 1..4, 0..10, None)
+}
+
+/// Head shapes `attend_tiles` takes: the real model's, and with fewer values that turn.
+fn tile_shapes() -> impl Strategy<Value = (usize, usize)> {
+    select(vec![(512, 64), (512, 32), (512, 4)])
 }
 
 /// Cases `attend_tiles` takes: heads 512 wide, 32 to a block, with lists past a tile of 16 keys.
 fn tile_cases() -> impl Strategy<Value = Case> {
-    cases_of(select(vec![32_usize, 64]), Just((512, 64)), 0..40, None)
+    let heads = select(vec![32_usize, 64]);
+    cases_of(heads, tile_shapes(), 1..4, 0..40, None)
 }
 
-/// Cases `attend_scores` and `attend_sums` take, with lists as long as they take.
-fn long_cases() -> impl Strategy<Value = Case> {
-    cases_of(
-        select(vec![32_usize, 64]),
-        Just((512, 64)),
-        0..40,
-        Some(640),
-    )
+/// Cases of `tokens` tokens that `attend_scores` and `attend_sums` take, with lists as long as they
+/// take.
+fn long_cases(tokens: Range<usize>) -> impl Strategy<Value = Case> {
+    let heads = select(vec![32_usize, 64]);
+    cases_of(heads, tile_shapes(), tokens, 0..40, Some(APART_KEYS))
 }
 
-/// Cases of `heads` heads of `shapes`, with `compressed` compressed rows and lists of up to `keys`
-/// keys, or of each row once at most.
+/// Cases of `tokens` tokens with `heads` heads of `shapes`, with `compressed` compressed rows and
+/// lists of up to `keys` keys, or of each row once at most.
 fn cases_of(
     heads: impl Strategy<Value = usize>,
     shapes: impl Strategy<Value = (usize, usize)>,
+    tokens: Range<usize>,
     compressed: Range<usize>,
     keys: Option<usize>,
 ) -> impl Strategy<Value = Case> {
-    let sizes = (
-        heads,
-        shapes,
-        1_usize..6,
-        1_usize..4,
-        compressed,
-        0_u32..1000,
-    );
+    let sizes = (heads, shapes, 1_usize..6, tokens, compressed, 0_u32..1000);
     sizes.prop_flat_map(
         move |(heads, (head_dim, rope), window, tokens, compressed, start)| {
             let rows = window + tokens + compressed;
@@ -326,6 +334,18 @@ impl Case {
         })
     }
 
+    /// What the tensor cores make of the case in two launches.
+    fn on_tiles_apart(&self, kernels: &Kernels) -> Vec<f32> {
+        self.attended(kernels, |keys, queries, sinks, rotations, heads| {
+            let to = HeadsTo::Groups {
+                count: 1,
+                halves: false,
+            };
+            let out = kernels.attend_apart(queries, keys, sinks, rotations, heads, false, to);
+            self.by_token(kernels.gpu, &out.unwrap(), 1)
+        })
+    }
+
     /// The heads of `groups`, a buffer each on `gpu`, put back by token, those in f16 widened.
     fn by_token(&self, gpu: &Gpu, groups: &HeadRows, count: usize) -> Vec<f32> {
         let HeadRows::Groups(groups) = groups else {
@@ -413,12 +433,6 @@ impl Case {
 /// one.
 #[test]
 fn launches_follow_the_blocks_a_gpu_runs_at_once() {
-    let heads = Heads {
-        count: 64,
-        dim: 512,
-        rope: 64,
-        scale: 1.0,
-    };
     // As an A40 runs them, then as an RTX 2080 Ti.
     let (ampere, turing) = ((84, 168), (68, 68));
     // The most tokens in parts and the most in two launches, no more than those where none are.
@@ -439,8 +453,40 @@ fn launches_follow_the_blocks_a_gpu_runs_at_once() {
                 _ if tokens <= two => Launches::Two,
                 _ => Launches::One,
             };
-            let got = Launches::of(TokenCount(tokens), heads, keys, AtOnce { tiles, sums });
+            let got = Launches::of(TokenCount(tokens), REAL, keys, AtOnce { tiles, sums });
             assert_eq!(got, want, "{tokens} tokens, {keys} keys, {tiles} blocks");
+        }
+    }
+}
+
+/// Over 640 keys the fewest tokens that take each form of attention's launches attend as on the
+/// host within f16's error, and their int8 rows are those heads rounded.
+#[test]
+fn each_form_of_launches_attends_as_on_the_host() {
+    let mut runner = TestRunner::deterministic();
+    let tiled = |kernels: &&Kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. });
+    for kernels in KERNELS.iter().filter(tiled) {
+        let drawn = |tokens: usize| {
+            let (heads, shape) = (Just(REAL.count), Just((REAL.dim, REAL.rope)));
+            let cases = cases_of(heads, shape, tokens..tokens + 1, 1..40, Some(40));
+            cases.new_tree(&mut runner).unwrap().current()
+        };
+        let at_once = kernels.at_once();
+        let form = |tokens| Launches::of(TokenCount::of(tokens), REAL, APART_KEYS, at_once);
+        let mut counts: Vec<usize> = (1..100).collect();
+        counts.dedup_by_key(|tokens| form(*tokens));
+        for mut case in counts.into_iter().map(drawn) {
+            // The first token reads its keys again and again, up to the longest list.
+            let list = case.lists[0].clone();
+            case.lists[0] = list.into_iter().cycle().take(APART_KEYS).collect();
+            let what = format!("{:?}", form(case.tokens()));
+            let got = case.on_gpu(kernels, false, None);
+            assert_close(&got, &case.on_host(false), F16_ERROR, &what);
+            let (gpu, rounded) = (kernels.gpu, case.on_gpu(kernels, true, None));
+            let rounded = gpu.upload(&rounded).unwrap();
+            let want = gpu.rounded_to_int8(&rounded, 4096).unwrap();
+            let want = gpu.download(&want).unwrap();
+            assert!(case.on_gpu_in_int8(kernels, 4096) == want, "int8: {what}");
         }
     }
 }
@@ -587,11 +633,11 @@ proptest! {
     }
 
     /// Heads written as int8 rows are the rows a rounding makes of the same heads in f32, whether
-    /// the tensor cores take them or not.
+    /// the tensor cores take them or not, and merged from one part of their keys or from several.
     #[test]
     fn heads_in_int8_are_the_heads_rounded(
         architecture in architecture(),
-        case in prop_oneof![cases(), tile_cases()],
+        case in prop_oneof![cases(), tile_cases(), long_cases(1..4)],
         groups in select(vec![1_usize, 2, 4]),
     ) {
         let kernels = kernels_of(architecture);
@@ -688,7 +734,7 @@ proptest! {
     #[test]
     fn tiles_attend_in_two_launches_as_in_one(
         kernels in kernels_in_tiles(),
-        case in long_cases(),
+        case in long_cases(1..4),
         to in prop_oneof![
             (select(vec![1_usize, 2, 8]), any::<bool>())
                 .prop_map(|(count, halves)| HeadsTo::Groups { count, halves }),
@@ -785,6 +831,26 @@ proptest! {
         let chunk = gpu.upload(&chunk).unwrap();
         kernels.store_window(&mut got, &chunk.slice(..), Position(start), slots).unwrap();
         prop_assert_eq!(gpu.download(&got).unwrap(), want);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// Over lists of up to 640 keys the tensor cores attend as the host does within f16's error, in
+    /// one launch, in parts and in two launches.
+    #[test]
+    fn tiles_attend_over_long_lists_as_on_the_host(
+        kernels in kernels_in_tiles(),
+        case in long_cases(1..3),
+    ) {
+        let Some(kernels) = kernels else { return Ok(()) };
+        let want = case.on_host(false);
+        for split in [None, Some(PART_KEYS)] {
+            let got = case.on_tiles(kernels, false, 1, split, false);
+            assert_close(&got, &want, F16_ERROR, &format!("a block {split:?} keys"));
+        }
+        assert_close(&case.on_tiles_apart(kernels), &want, F16_ERROR, "two launches");
     }
 }
 
