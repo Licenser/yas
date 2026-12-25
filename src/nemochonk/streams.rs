@@ -49,12 +49,14 @@ impl Read {
 pub(super) struct Write(pub Buffer<f32>);
 
 /// The streams of a pass's tokens. From the token count that the GPU's backend names on, the last write
-/// to them waits for the next read, which makes it in its own launch.
+/// to them waits for the next read, which makes it in its own launch, unless writes are made at once.
 pub(super) struct TokenStreams<'w> {
     values: Buffer<f32>,
     /// Floats of a token's streams.
     width: usize,
     waiting: Option<Waiting<'w>>,
+    /// Whether each write is made at once, into the memory the streams lie in.
+    at_once: bool,
 }
 
 /// A write that waits: the sum of `update`'s rows and those `beside` them, a row for each token.
@@ -81,7 +83,19 @@ impl<'w> TokenStreams<'w> {
             values,
             width,
             waiting: None,
+            at_once: false,
         }
+    }
+
+    /// Has each write made at once, into the memory the streams lie in, or lets writes wait again. At
+    /// once is for work captured ahead: writes queued after it run before it, and it reads what they leave.
+    ///
+    /// # Panics
+    ///
+    /// When a write waits that is to be made at once.
+    pub fn write_at_once(&mut self, at_once: bool) {
+        assert!(!at_once || self.waiting.is_none(), "no write waits");
+        self.at_once = at_once;
     }
 
     /// How many tokens they are of.
@@ -91,7 +105,8 @@ impl<'w> TokenStreams<'w> {
 
     /// Whether a write waits for the read after it, which then makes both in one launch.
     pub fn joins(&self, kernels: &RowKernels) -> bool {
-        TokenCount::of(self.tokens()) >= kernels.gpu.backend().joined_streams_from()
+        let from = kernels.gpu.backend().joined_streams_from();
+        !self.at_once && TokenCount::of(self.tokens()) >= from
     }
 
     /// Writes the rows of `update`, those `beside` them added, to them by `write`.

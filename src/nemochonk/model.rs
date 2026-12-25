@@ -581,7 +581,6 @@ impl<'a> Model<'a> {
             states: layers,
             steps: if back { steps } else { &mut [] },
             streams: TokenStreams::new(streams, self.head.width()),
-            captured: captures,
         };
         let mut none = LookedUp::new(gpu, held.lane(), []);
         pass::run(gpu, &mut pass, &mut none, held, graphs.as_deref_mut())?;
@@ -759,7 +758,6 @@ impl<'a> Model<'a> {
             states: slice::from_mut(state),
             steps: &mut [],
             streams: TokenStreams::new(streams, next.head.width()),
-            captured: false,
         };
         if let Some(waiting) = pass.start_block(&next.layer, held)? {
             pass.gather(&next.layer, waiting, held)?;
@@ -795,9 +793,6 @@ struct Pass<'p, 'a> {
     /// By layer from the first, the room for a delta net's steps, where it can be taken back inside.
     steps: &'p mut [Option<DeltaSteps>],
     streams: TokenStreams<'p>,
-    /// Whether a block's work up to its routes may be captured, on the streams as they lie, before the
-    /// rest of the one before it is queued.
-    captured: bool,
 }
 
 impl<'p, 'a> Pass<'p, 'a> {
@@ -911,9 +906,6 @@ impl<'p, 'a> Pass<'p, 'a> {
         let update = block.moe.finish(rows, held, routed, &model.order)?;
         self.streams
             .write(rows, update, Some(shared), &block.write)?;
-        if self.captured {
-            self.streams.settle(rows)?;
-        }
         probes::moe_done(block.mixed.number);
         Ok(())
     }
@@ -956,9 +948,12 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
     fn start(
         &mut self,
         block: usize,
-        _: Option<&Self::Started>,
+        after: Option<&Self::Started>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Self::Started, GpuError> {
+        // A block that waits for its routes writes to the streams after this one's work is captured.
+        let ahead = after.is_some_and(Option::is_some);
+        self.streams.write_at_once(ahead);
         self.start_block(&self.model.trunk.blocks[block], held)
     }
 
@@ -969,10 +964,12 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
         let block = &self.model.trunk.blocks[block];
-        match started {
-            Some(waiting) => self.gather(block, waiting, held),
-            None => Ok(()),
+        if let Some(waiting) = started {
+            self.gather(block, waiting, held)?;
         }
+        // The work captured ahead is launched next, so what is queued from here on runs in its order.
+        self.streams.write_at_once(false);
+        Ok(())
     }
 
     fn keep(&mut self, block: usize) -> Result<(), GpuError> {
