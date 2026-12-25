@@ -3111,6 +3111,7 @@ impl Gpu {
 
     /// The tile of `kernels`, those of `kind`, that a launch of `count` tokens takes, in `form` where it has
     /// more tokens than a tile of [`INT8_NARROW`].
+    // TODO: time two narrow tiles against a wide one for 33 to 64 tokens, as `Gpu::time_tiles` does the wide forms.
     fn int8_tile<'a>(
         &'a self,
         kernels: &'a Int8<Kernel>,

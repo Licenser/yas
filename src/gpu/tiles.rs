@@ -49,6 +49,7 @@ pub struct TileCount(pub u32);
 
 impl TileCount {
     /// Those that hold `tokens` tokens of one matrix.
+    // TODO: tell apart how full the last tile is: a 2080 Ti took 200 tokens up to 5% longer in one of 256.
     pub(super) const fn holding(tokens: u32) -> Self {
         Self(tokens.div_ceil(INT8_WIDE))
     }
