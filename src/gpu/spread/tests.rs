@@ -3,6 +3,8 @@ use super::{
     same_tokens,
 };
 use crate::backend::Warps;
+#[cfg(feature = "cuda")]
+use crate::backend::{Ada, Ampere, Backend, Blackwell, Turing};
 use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
@@ -51,6 +53,26 @@ fn only_pieces_of_one_run_read_the_same_tokens() {
     assert_eq!(same_tokens(Sums::Single, &[], 1), None);
 }
 
+/// Turing's blocks take 24 warps for the rows a 2080 Ti spread sooner with them, and 12 for the others.
+#[cfg(feature = "cuda")]
+#[test]
+fn turing_takes_24_warps_for_narrow_rows_of_q4_k_and_q5_k() {
+    let most = |kind, cols| Turing.spread_warps(kind, cols).0;
+    // DeepSeek 1214's 32,768 rows of 1,280 columns in Q5_K.
+    assert_eq!(most(WeightType::Q5_K, 1280), 24);
+    assert_eq!(
+        [3072, 4096].map(|cols| most(WeightType::Q5_K, cols)),
+        [24, 12]
+    );
+    assert_eq!(
+        [2304, 3072].map(|cols| most(WeightType::Q4_K, cols)),
+        [24, 12]
+    );
+    for kind in [WeightType::Q8_0, WeightType::S8_K, WeightType::Q6_K] {
+        assert_eq!(most(kind, 1280), 12, "{kind:?}");
+    }
+}
+
 proptest! {
     /// The launches give each matrix its products once, in order: at its address, for its tokens'
     /// rows, at its place; their groups hold as many matrices and stage as many rows each, no more
@@ -96,6 +118,32 @@ proptest! {
         prop_assert!((fewest..=most).contains(&warps));
         prop_assert_eq!(rounds(warps), rounds(most));
         prop_assert!(warps == fewest || rounds(warps - 1) > rounds(warps));
+    }
+
+    /// No architecture gives a block more warps than its threads hold, for any type and width.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_blocks_most_warps_fit_its_threads(
+        kind in select(WeightType::ALL.to_vec()),
+        cols in 1..20_000_usize,
+    ) {
+        for backend in [&Ampere as &dyn Backend, &Turing, &Ada, &Blackwell] {
+            let Warps(most) = backend.spread_warps(kind, cols);
+            prop_assert!((1..=super::THREADS / 32).contains(&most));
+        }
+    }
+
+    /// On Turing a wider row of a type takes no more warps a block than a narrower one.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn turing_gives_wider_rows_no_more_warps(
+        kind in select(WeightType::ALL.to_vec()),
+        cols in 1..20_000_usize,
+        wider in 0..20_000_usize,
+    ) {
+        let Warps(narrow) = Turing.spread_warps(kind, cols);
+        let Warps(wide) = Turing.spread_warps(kind, cols + wider);
+        prop_assert!(wide <= narrow);
     }
 
     /// Matrices that each read as many rows of their own as half a block holds go in one launch,

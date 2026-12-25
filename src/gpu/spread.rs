@@ -461,8 +461,7 @@ impl Gpu {
                 let shared = spreading.tables + rows * sums.staged_bytes(cols) + POSITIVE;
                 // Kernels of a warp to a row without tables stage the tokens with any warps.
                 let even = sums == Sums::Single && spreading.tables == 0;
-                let most = even.then(|| self.backend().spread_warps());
-                self.launch_spread(kernel, &launch, (like, step), (shared, most), x, out)?;
+                self.launch_spread(kernel, &launch, (like, step), (shared, even), x, out)?;
             }
             drop(read);
         }
@@ -530,9 +529,20 @@ impl Gpu {
         })
     }
 
-    /// The blocks that deal `rows` rows for [`Gpu::one_row_spread`]'s kernel, each with `shared` memory.
-    pub(super) fn one_row_blocks(&self, rows: usize, shared: Bytes) -> LaunchConfig {
-        let warps = even_warps(rows, self.multiprocessors, self.backend().spread_warps());
+    /// [`even_warps`] of `blocks` blocks that deal `rows` rows like `like`'s, up to the architecture's most.
+    fn block_warps(&self, like: &GpuMatrix, rows: usize, blocks: u32) -> Warps {
+        let most = (self.backend()).spread_warps(like.row_type(), like.cols());
+        even_warps(rows, blocks, most)
+    }
+
+    /// [`Gpu::one_row_spread`]'s blocks for `rows` rows like `like`'s, each with `shared` memory.
+    pub(super) fn one_row_blocks(
+        &self,
+        like: &GpuMatrix,
+        rows: usize,
+        shared: Bytes,
+    ) -> LaunchConfig {
+        let warps = self.block_warps(like, rows, self.multiprocessors);
         LaunchConfig {
             grid_dim: (self.multiprocessors, 1, 1),
             block_dim: (warps.threads(), 1, 1),
@@ -576,7 +586,7 @@ impl Gpu {
         self.timed(kernel.name, pieces.len() * like.at.len(), || {
             // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
             // each piece's products of its tokens, which `out` holds.
-            unsafe { launch.launch(self.one_row_blocks(pieces.len() * rows, shared)) }?;
+            unsafe { launch.launch(self.one_row_blocks(like, pieces.len() * rows, shared)) }?;
             Ok(())
         })?;
         drop(written);
@@ -584,20 +594,21 @@ impl Gpu {
     }
 
     /// Runs `launch` of matrices like `like`, a matrix's products `step` rows apart, in blocks with
-    /// `shared` bytes of shared memory and [`THREADS`] threads, or the even warps up to `most`.
+    /// `shared` bytes of shared memory and [`THREADS`] threads, or where `even` [`Gpu::block_warps`].
     fn launch_spread<T: DeviceRepr>(
         &self,
         Kernel { name, function, .. }: &Kernel,
         launch: &Launch,
         (like, step): (&GpuMatrix, usize),
-        (shared, most): (usize, Option<Warps>),
+        (shared, even): (usize, bool),
         x: &Slice<T>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let groups = u32::try_from(launch.groups).expect("at most MATRICES");
         let blocks = (self.multiprocessors / groups).max(1);
         let dealt = like.rows() * launch.matrices / launch.groups;
-        let threads = most.map_or(THREADS, |most| even_warps(dealt, blocks, most).threads());
+        let warps = even.then(|| self.block_warps(like, dealt, blocks));
+        let threads = warps.map_or(THREADS, Warps::threads);
         let config = LaunchConfig {
             grid_dim: (blocks, groups, 1),
             block_dim: (threads, 1, 1),

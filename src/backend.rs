@@ -47,8 +47,8 @@ pub(crate) trait Backend: Sync {
     /// matrix or of several in a launch: the choice until a GPU has timed its own launches.
     fn kept_tokens(&self) -> usize;
 
-    /// The most warps a block of [`Few`]'s kernels that decode without tables takes.
-    fn spread_warps(&self) -> Warps;
+    /// The most warps of a block of [`Few`]'s kernels without tables for rows of `kind` with `cols` columns.
+    fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps;
 
     /// The bytes of experts that a pass's tokens past the first pick on the GPU from which on reading an
     /// expert once for its picks outruns reading it for each.

@@ -20,6 +20,12 @@ const DECODED_FROM: usize = 512;
 /// and 128 rows, 32 f16 columns a step.
 const DECODED_SHARED: u32 = 2 * 2 * 128 * 32 * 2;
 
+/// The most columns of a row in `Q4_K` that blocks of 24 warps spread sooner than blocks of 12.
+const Q4_K_NARROW: usize = 2304;
+
+/// The most columns of a row in `Q5_K` that blocks of 24 warps spread sooner than blocks of 12.
+const Q5_K_NARROW: usize = 3072;
+
 /// [`Many::Decoded`] of `$kind`.
 // TODO: for the int8 types, tiles of 256 tokens below `DECODED_FROM`, of 192 where 256 take over a block's 64 KB.
 macro_rules! decoded {
@@ -212,9 +218,13 @@ impl Backend for Turing {
         1
     }
 
-    fn spread_warps(&self) -> Warps {
-        // Timed on a 2080 Ti against blocks of 24, 8 and 4 warps.
-        Warps(12)
+    fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
+        // Timed on a 2080 Ti in seven types in blocks of 24, 12, 8 and 4 warps.
+        match kind {
+            WeightType::Q4_K if cols <= Q4_K_NARROW => Warps(24),
+            WeightType::Q5_K if cols <= Q5_K_NARROW => Warps(24),
+            _ => Warps(12),
+        }
     }
 
     fn read_once_from(&self) -> Bytes {

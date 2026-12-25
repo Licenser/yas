@@ -109,7 +109,7 @@ macro_rules! opencl_backend {
                 1
             }
 
-            fn spread_warps(&self) -> Warps {
+            fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
                 // TODO: time the warps of a block once OpenCL has kernels that spread a few tokens' rows.
                 Warps(24)
             }

@@ -26,9 +26,9 @@ impl Backend for Blackwell {
         Ampere.kept_tokens()
     }
 
-    fn spread_warps(&self) -> Warps {
+    fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
         // TODO: time the warps of a block on a Blackwell card.
-        Ampere.spread_warps()
+        Ampere.spread_warps(kind, cols)
     }
 
     fn read_once_from(&self) -> Bytes {
