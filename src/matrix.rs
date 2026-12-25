@@ -58,11 +58,11 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
-/// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks: even ones are
-/// about [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
+/// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks.
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
     threads: usize,
+    /// The work of a task of an equal split into [`TASKS_PER_THREAD`], at least [`TASK_WORK`].
     per_task: usize,
 }
 
@@ -88,8 +88,7 @@ impl Split {
         Split { threads, per_task }
     }
 
-    /// The tasks of `matrices`, each beside how many tokens it multiplies, in their order: a
-    /// matrix's index and some of its rows, whole runs of those that multiply together.
+    /// Each task's matrix and rows, whole runs of those that multiply together.
     #[must_use]
     pub fn cut(self, matrices: &[(Matrix, TokenCount)]) -> Vec<(usize, Range<usize>)> {
         let work =
@@ -111,8 +110,7 @@ impl Split {
         tasks
     }
 
-    /// The work of the next task where `left` is left: a thread's share, so the last tasks are
-    /// small and the threads end together.
+    /// The next task's work: a thread's share of what is `left`, within limits (guided scheduling).
     fn share(self, left: usize) -> usize {
         let least = (self.per_task / 4).max(TASK_WORK);
         (left / self.threads).clamp(least, self.per_task.max(SHARE_WORK))
@@ -606,8 +604,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
-    /// Room for `tokens` tokens that several threads prepare in blocks of [`int8::BLOCK`] values,
-    /// where it takes them quantized.
+    /// Room for `tokens` tokens that several threads round in blocks, where it takes them so.
     #[must_use]
     pub fn prepared_in_blocks(&self, tokens: TokenCount) -> Option<Q8Blocks> {
         let blocks = self.layout.cols / int8::BLOCK;

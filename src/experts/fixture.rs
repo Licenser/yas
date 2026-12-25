@@ -61,10 +61,7 @@ pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
     firsts.iter().zip(seconds).map(|(a, b)| [a, b])
 }
 
-/// The file of a layer of `experts` experts and a shared one, `dim` wide with `hidden` activations,
-/// drawn from `seed` small enough for a few layers' sums: expert `e`'s gate, up and down of the
-/// types `kinds(e)` gives, the shared expert's those of `kinds(experts)`, each tensor passed
-/// through `map`.
+/// A drawn layer's file: experts of `kinds(e)`, the last one shared, their tensors through `map`.
 fn drawn_with(
     experts: usize,
     seed: u64,

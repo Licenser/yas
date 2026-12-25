@@ -124,8 +124,7 @@ proptest! {
         prop_assert_eq!(quantized(&x).values, want);
     }
 
-    /// Tokens rounded a block at a time, in any order, are the tokens rounded whole, which the last
-    /// block gives.
+    /// Tokens rounded a block at a time, in any order, are the tokens rounded whole.
     #[test]
     fn blocks_round_as_whole_tokens(
         kind in prop::sample::select(&KINDS[..]),
@@ -235,8 +234,7 @@ fn one_thread_rounds_each_block() {
     }
 }
 
-/// The largest levels with tokens of the largest values, 127 and -128, give the scalar products bit
-/// for bit, so every sum fits the width it is added in.
+/// No sum overflows: the largest levels with values of 127 and -128 give the scalar products.
 #[test]
 fn the_largest_sums_are_the_scalar_sums() {
     for &kind in KINDS.iter() {

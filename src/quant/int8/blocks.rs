@@ -59,8 +59,7 @@ impl Q8Blocks {
         }
     }
 
-    /// Rounds block `block` of every token from `x`, the block's values of one token after
-    /// another's; gives the tokens where it was the last block.
+    /// Rounds the block of every token from `x`, token after token; the last block gives them all.
     ///
     /// # Panics
     ///

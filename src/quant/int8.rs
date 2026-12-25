@@ -204,8 +204,7 @@ trait Simd {
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> Self::Bytes;
     /// The products of unsigned `magnitudes` with `values`, each two neighbours' summed.
     unsafe fn pairs(magnitudes: Self::Bytes, values: Self::Bytes) -> Self::Pairs;
-    /// The sums of four sub-blocks' `pairs` of magnitudes of `LARGEST` at most, for
-    /// [`Simd::joined`].
+    /// The sums over four sub-blocks of `pairs` of magnitudes of `LARGEST` at most.
     unsafe fn fours<const LARGEST: u8>(pairs: [Self::Pairs; 4]) -> Self::Fours;
     /// [`Simd::fours`] of nothing.
     unsafe fn no_fours() -> Self::Fours;
@@ -303,8 +302,7 @@ static IQ2_XXS_SIGNS: Signs = Signs::at(32, 7);
 /// `IQ2_XS` signs: each 16-bit word's top seven bits.
 static IQ2_XS_SIGNS: Signs = Signs::at(9, 16);
 
-/// Fills `$out` for each group of `$tokens`: with `$counted` where `$simd` has a loop for its count, else
-/// by `$any`.
+/// Fills `$out` by groups of `$tokens`: `$counted` where `$simd` has a loop for the count, else `$any`.
 macro_rules! by_count {
     ($simd:ident, |$tokens:ident, $out:ident| $counted:expr, $any:expr) => {
         const { assert!($simd::COUNTED <= 8, "a loop for each count") }
@@ -637,9 +635,7 @@ fn scaled_total(totals: [i32; 8], d: &[f32; 8]) -> f32 {
     (pairs[0] + pairs[2]) + (pairs[1] + pairs[3])
 }
 
-/// Products of rows of blocks of `B` bytes, `N` to 256 values: `scales` gives the scale of each 32
-/// values and `levels` those of sub-block `ib`, signed and `LARGEST` at most. Each sub-block's
-/// integer total takes its scale in floats.
+/// Products of rows of blocks of `B` bytes, `N` to 256 values, with levels of `LARGEST` at most.
 ///
 /// # Safety
 ///
@@ -653,7 +649,9 @@ unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize, const LARGEST: 
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
+    // Gives the scale of each 32 of the 256 values.
     scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
+    // Gives the signed levels of a sub-block.
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes + Copy,
 ) {
     by_count!(
@@ -801,7 +799,7 @@ unsafe fn scaled_blocks_of<
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes,
 ) -> [f32; T] {
     let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
-    // Written out for each token, as the compiler keeps the sums of a loop in memory.
+    // Runs `$then` for each token, unrolled so that the sums stay in registers.
     macro_rules! each_token {
         (|$t:ident| $then:expr) => { each_token!(0 1 2 3 4 5 6 7: |$t| $then) };
         ($($at:literal)*: |$t:ident| $then:expr) => {
@@ -1200,8 +1198,7 @@ const fn twice_each([a, b, c, d]: [f32; 4]) -> [f32; 8] {
     [a, a, b, b, c, c, d, d]
 }
 
-/// The scales of the sub-blocks of a block that starts `d: f16, scales: [u8; 4]`, a scale in steps
-/// of `d` times `step` to each 64 values.
+/// The sub-blocks' scales of a block that starts `d: f16, scales: [u8; 4]`, in steps of `d * step`.
 ///
 /// # Safety
 ///
@@ -1812,8 +1809,7 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
-/// The product `$product` in `$simd`'s operations, compiled with `$features`: one token apart from
-/// several, so its loop keeps its constants in registers.
+/// `$product` in `$simd`'s operations: one token compiled apart, so its constants stay in registers.
 macro_rules! integers {
     (#[$features:meta] $simd:ty, $product:ident) => {{
         #[$features]

@@ -470,8 +470,7 @@ impl Simd for Avx2 {
     }
 }
 
-/// Ones in the byte of each set bit of the bytes that `spread` holds eight times in a row, the
-/// lowest first.
+/// All ones in each byte `j` of `spread` whose bit `j % 8` is set, zeros in the others.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn set_bits(spread: __m256i) -> __m256i {

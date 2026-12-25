@@ -6,8 +6,8 @@ use super::fixture::{
 use super::places::Settings;
 use super::{
     ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, Moe,
-    PRODUCTS, Parts, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, Spread, Steps, Sums,
-    added_at_once, adds_of, picked_of, picks, sqrt_softplus, together_on,
+    PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks, Spread, Steps,
+    Sums, added_at_once, adds_of, picked_of, picks, sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -1193,30 +1193,28 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
 }
 
 proptest! {
-    /// Whatever steps write a matrix's rows, in whatever order, each part goes on once, with the
-    /// step that writes the last of its rows.
+    /// Tasks that write rows in any order complete each chunk once, with the last of its rows.
     #[test]
-    fn each_part_goes_on_with_its_last_rows(
-        (rows, part, steps) in (1_usize..2000, 1_usize..600, 1_usize..300).prop_flat_map(|(rows, part, step)| {
-            let steps: Vec<_> = (0..rows).step_by(step).map(|first| first..(first + step).min(rows)).collect();
-            (Just(rows), Just(part), Just(steps).prop_shuffle())
+    fn each_chunk_is_completed_by_the_last_of_its_rows(
+        (rows, chunk, tasks) in (1_usize..2000, 1_usize..600, 1_usize..300).prop_flat_map(|(rows, chunk, task)| {
+            let tasks: Vec<_> = (0..rows).step_by(task).map(|first| first..(first + task).min(rows)).collect();
+            (Just(rows), Just(chunk), Just(tasks).prop_shuffle())
         }),
     ) {
-        let parts = Parts::of(rows, part);
-        let (mut written, mut on) = (vec![false; rows], vec![false; rows]);
-        for step in steps {
-            written[step.clone()].fill(true);
-            parts.there(step, |whole| {
-                assert!(whole.start.is_multiple_of(part) && whole.end == (whole.start + part).min(rows));
-                assert!(written[whole.clone()].iter().all(|written| *written), "rows of {whole:?} lack");
-                assert!(on[whole.clone()].iter().all(|on| !on), "{whole:?} again");
-                on[whole].fill(true);
+        let chunks = RowChunks::new(rows, chunk);
+        let (mut written, mut completed) = (vec![false; rows], vec![false; rows]);
+        for task in tasks {
+            written[task.clone()].fill(true);
+            chunks.written(task, |whole| {
+                assert!(whole.start.is_multiple_of(chunk) && whole.end == (whole.start + chunk).min(rows));
+                assert!(!completed[whole.start], "{whole:?} again");
+                completed[whole].fill(true);
             });
-            let whole = |rows: &&mut [bool]| rows.iter().all(|written| *written);
-            let went_on = written.chunks_mut(part).filter(whole).count();
-            prop_assert_eq!(on.iter().step_by(part).filter(|on| **on).count(), went_on);
+            for (written, completed) in written.chunks(chunk).zip(completed.chunks(chunk)) {
+                let whole = written.iter().all(|written| *written);
+                prop_assert!(completed.iter().all(|completed| *completed == whole));
+            }
         }
-        prop_assert!(on.iter().all(|on| *on));
     }
 
     /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.
@@ -1249,8 +1247,7 @@ thread_local! {
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };
 
-    /// As [`IN_MEMORY`], the downs' inputs of several blocks, for downs that take them plain,
-    /// rotated, with sums and as floats.
+    /// As [`IN_MEMORY`], the downs' inputs of several blocks: plain, rotated, with sums and as floats.
     static BLOCKS_IN_MEMORY: Laid<'static> = {
         let kinds = [NumberFormat::IQ2_XXS, NumberFormat::S8_K, NumberFormat::Q4_1, NumberFormat::BF16];
         let kinds = |e: usize| [NumberFormat::IQ2_XXS, NumberFormat::IQ2_XXS, kinds[e % kinds.len()]];

@@ -910,32 +910,32 @@ impl Left {
     }
 }
 
-/// Rows that steps of a crew job write, in parts that one step each goes on with.
-struct Parts {
+/// Counts the rows that several tasks write, in chunks that are read once they are complete.
+struct RowChunks {
     rows: usize,
-    /// Rows of a part, the last one's maybe fewer.
-    part: usize,
-    /// How many of its rows each part lacks.
-    lacks: Vec<AtomicUsize>,
+    /// Rows of each chunk but the last, which may have fewer.
+    chunk: usize,
+    /// How many of its rows each chunk still waits for.
+    unwritten: Vec<AtomicUsize>,
 }
 
-impl Parts {
-    fn of(rows: usize, part: usize) -> Self {
-        let lacks = |first| AtomicUsize::new(part.min(rows - first));
+impl RowChunks {
+    fn new(rows: usize, chunk: usize) -> Self {
+        let unwritten = |first| AtomicUsize::new(chunk.min(rows - first));
         Self {
             rows,
-            part,
-            lacks: (0..rows).step_by(part).map(lacks).collect(),
+            chunk,
+            unwritten: (0..rows).step_by(chunk).map(unwritten).collect(),
         }
     }
 
-    /// Counts `rows` as written; `go_on` with the rows of each part that lacks none since.
-    fn there(&self, rows: Range<usize>, mut go_on: impl FnMut(Range<usize>)) {
-        for part in rows.start / self.part..rows.end.div_ceil(self.part) {
-            let whole = part * self.part..((part + 1) * self.part).min(self.rows);
-            let here = rows.end.min(whole.end) - rows.start.max(whole.start);
-            if self.lacks[part].fetch_sub(here, Ordering::AcqRel) == here {
-                go_on(whole);
+    /// Counts `rows` as written and calls `on_complete` with the rows of each chunk they complete.
+    fn written(&self, rows: Range<usize>, mut on_complete: impl FnMut(Range<usize>)) {
+        for at in rows.start / self.chunk..rows.end.div_ceil(self.chunk) {
+            let chunk = at * self.chunk..((at + 1) * self.chunk).min(self.rows);
+            let here = rows.end.min(chunk.end) - rows.start.max(chunk.start);
+            if self.unwritten[at].fetch_sub(here, Ordering::AcqRel) == here {
+                on_complete(chunk);
             }
         }
     }
@@ -2236,8 +2236,8 @@ impl<'a> Moe<'a> {
             unset::<Vec<f32>>(held.len()),
         );
         let prepared = unset::<(Tokens, Option<Tokens>)>(held.len());
-        // The down's input in blocks of rows where its products take it so, else whole.
-        let by_parts = unset::<(Parts, Option<Q8Blocks>)>(held.len());
+        // Chunks of a block of inner rows where the down takes its input in blocks, else one chunk.
+        let inner_chunks = unset::<(RowChunks, Option<Q8Blocks>)>(held.len());
         let down_tokens = unset::<Tokens>(held.len());
         let mut kept = PRODUCTS.take();
         let outs = products_in(&mut kept, held);
@@ -2257,8 +2257,8 @@ impl<'a> Moe<'a> {
                         let tokens = TokenCount::of(group.len());
                         let blocks = matrices.down.prepared_in_blocks(tokens);
                         let rows = first.rows();
-                        let part = if blocks.is_some() { BLOCK } else { rows };
-                        let _ = by_parts[e].set((Parts::of(rows, part), blocks));
+                        let chunk = if blocks.is_some() { BLOCK } else { rows };
+                        let _ = inner_chunks[e].set((RowChunks::new(rows, chunk), blocks));
                     }
                     Step::Inner { expert: e, rows } => {
                         let (group, matrices) = &held[e];
@@ -2268,15 +2268,15 @@ impl<'a> Moe<'a> {
                         let (first, count) = (rows.start, rows.len());
                         let activation = self.routed.activation(group[0].0);
                         activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
-                        // The task of a part's last rows prepares it as its down's input.
-                        let (parts, blocks) = job.wait(&by_parts[e], spin_loop);
-                        parts.there(rows, |part| {
+                        // The task that completes a chunk prepares it as the down's input.
+                        let (chunks, blocks) = job.wait(&inner_chunks[e], spin_loop);
+                        chunks.written(rows, |chunk| {
                             let picks = group.len();
-                            let by_row = outs[e][0].read(part.start * picks..part.end * picks);
-                            let h = by_token(&by_row, part.len(), picks);
+                            let by_row = outs[e][0].read(chunk.start * picks..chunk.end * picks);
+                            let h = by_token(&by_row, chunk.len(), picks);
                             let tokens = match blocks {
                                 Some(blocks) => {
-                                    let tokens = blocks.round(part.start / BLOCK, &h);
+                                    let tokens = blocks.round(chunk.start / BLOCK, &h);
                                     tokens.map(Tokens::Quantized)
                                 }
                                 None => Some(down.prepare(hidden[e].get_or_init(|| h))),
