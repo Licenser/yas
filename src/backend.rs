@@ -247,8 +247,7 @@ macro_rules! group {
 }
 
 group! {
-    /// The kernels of `kernels/matrix.cuh` that round and convert tokens, and gather rows, and those of
-    /// `kernels/picked_mixed.cuh`, for one token and for up to 8.
+    /// The kernels of `kernels/matrix.cuh` for any type, and those of `kernels/picked_mixed.cuh` .
     Common in matrix {
         round_to_int8,
         round_to_int8_rotated,

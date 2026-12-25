@@ -10,8 +10,7 @@ use crate::quant::WeightType;
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
 
-/// Columns below which the spread kernels take rows whose steps eight lanes do not divide, with four lanes each;
-/// timed at 768 and 2304.
+/// Columns below which the spread kernels take rows of four lanes; timed at 768 and 2304.
 // TODO: take 2,304 columns on Turing, where 5,120 rows of IQ2_S come 38% sooner than packed on a 2080 Ti.
 const FOUR_LANES: usize = 1536;
 
@@ -39,13 +38,13 @@ const NARROW: usize = 768;
 /// several tokens in the types with spread kernels too.
 const READ_ONCE: usize = 96;
 
-/// Bytes of 256 weights above which 768 packed columns take four lanes for more than [`FEW`] tokens too, and
+/// Bytes of 256 weights above which 768 packed columns take four lanes for more than [`FOUR_LANE_TOKENS`] tokens too, and
 /// those from which 640 do, whose last turn then idles; timed on an A40 and a 2080 Ti.
 const LIGHT: usize = 102;
 const HEAVY: usize = 176;
 
 /// Tokens up to which four lanes to 768 packed columns outrun two in every type.
-const FEW: usize = 2;
+const FOUR_LANE_TOKENS: usize = 2;
 
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +120,15 @@ impl Picked {
         self.packed(of)
     }
 
+    /// Threads a row takes in the kernels of the mixed types: four to 768 columns up to two tokens, timed there.
+    // TODO: time 512 and 2,048 columns, and there against a launch for each type.
+    pub(super) fn mixed_lanes(self) -> usize {
+        match (self.cols, self.tokens) {
+            (768, ..=FOUR_LANE_TOKENS) => 4,
+            _ => packed_lanes(self.cols),
+        }
+    }
+
     /// Packed rows of the type `of`.
     pub(super) fn packed(self, of: Kind) -> PickedBy {
         let lanes = self.lanes(of);
@@ -134,7 +142,7 @@ impl Picked {
     fn lanes(self, of: Kind) -> usize {
         let (steps, lanes) = (self.cols / 64, packed_lanes(self.cols));
         let four = if steps.is_multiple_of(4) {
-            self.tokens <= FEW || of.bytes > LIGHT
+            self.tokens <= FOUR_LANE_TOKENS || of.bytes > LIGHT
         } else {
             steps > 4 && of.bytes >= HEAVY
         };

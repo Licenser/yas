@@ -4,8 +4,7 @@
 
 #include "matrix.cuh"
 
-// Where a table holds its matrices of each type by place, null at a place of another type, and null for a type it has
-// none of; then the tokens' int8 rows, rotated and plain, null where no type of the table reads them.
+// Each type's matrices by place in the table, and the tokens' int8 rows, rotated and plain; null for what it lacks.
 struct MixedPicks {
     const BlockS2_E8P* const* s2_e8p;
     const BlockS3_K* const* s3_k;
@@ -14,8 +13,7 @@ struct MixedPicks {
     const uint8_t* plain;
 };
 
-// As the packed picked kernels, each block with the decoder of the type of its pick's matrix; `ONE` for a single token,
-// whose picks each name a matrix of their own.
+// As the packed picked kernels, with the decoder of the type of the block's matrix; `ONE` for a single token.
 template <bool ONE>
 __device__ __forceinline__ void mixed_products(const MixedPicks& from, const unsigned* picks, float* out, int rows,
                                                int cols, int x_stride, int per_row, int count, int span, int lanes) {

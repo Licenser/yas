@@ -105,9 +105,7 @@ fn of(tokens: usize, picked: Picked) -> Picked {
     }
 }
 
-/// Experts' matrices go to the kernels that the models run fastest with: one token's own kernels
-/// spread Flash-Next's gates and ups and pack its downs of few bits, and the ups of Mistral 5 spread in the types of
-/// few bits. Rows of 4096 columns or more take a warp each for one token, and in the types of few bits for several.
+/// Experts' matrices go to the kernels that the models run fastest with.
 #[test]
 fn experts_take_the_kernels_that_suit_their_layer() {
     let packed = |lanes| PickedBy::Packed {

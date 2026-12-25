@@ -2457,8 +2457,7 @@ __device__ __forceinline__ void packed_products(const typename Levels::Block* w,
 // Threads of a block of the packed picked kernels, timed against 256.
 constexpr int PACKED_THREADS = 128;
 
-// `packed_products` of `w` with the int8 rows of the `naming` picks `same`, at most `FEW_TOKENS`, its rows decoded once for
-// each four.
+// `packed_products` of `w` for the `naming` picks `same`, at most `FEW_TOKENS`, its rows decoded once for each four.
 template <typename Levels>
 __device__ __forceinline__ void shared_products(const typename Levels::Block* w, const int (&same)[FEW_TOKENS],
                                                 int naming, const uint8_t* x, float* out, int rows, int cols,

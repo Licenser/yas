@@ -699,6 +699,7 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 // `lanes` threads to a row, the first of the picks that name a matrix takes all of those; the packed one of one token
 // takes picks that each name a matrix of their own. `shared_products` multiplies `w` with the int8 rows of the `naming`
 // picks `same`, at most FEW_TOKENS, its rows decoded once for each four.
+// TODO: time the packed ones' blocks of 128 threads against 256 on an Intel card.
 #define FEW_PRODUCTS(name, NAME)                                                                                   \
     PACKED_PRODUCT(name, NAME, 1)                                                                                  \
     PACKED_PRODUCT(name, NAME, 2)                                                                                  \
@@ -1171,15 +1172,13 @@ ALL_INT8(s6_k, S6_K)
 ALL_INT8(s3_k, S3_K)
 ALL_INT8(s2_e8p, S2_E8P)
 
-// Where a table holds its matrices of each type that Strata's files mix by place, 0 at a place of another type, and 0
-// for a type it has none of; then the tokens' int8 rows, rotated and plain, 0 where no type of the table reads them.
+// Each type's matrices by place in the table, and the tokens' int8 rows, rotated and plain; 0 for what it lacks.
 typedef struct {
     ulong s2_e8p, s3_k, mxfp4;
     ulong rotated, plain;
 } MixedPicks;
 
-// The products of pick `pick` with its matrix, and those of the `naming` picks `same` that name it too, where `table`
-// has it.
+// The products of the `naming` picks `same` with their matrix, where `table` has it.
 #define MIXED_TYPE(name, table, x)                                                                                 \
     if (table != 0) {                                                                                              \
         __global const Block_##name* w = (__global const Block_##name*)((__global const ulong*)table)[place];      \
@@ -1190,8 +1189,7 @@ typedef struct {
         }                                                                                                          \
     }
 
-// As the packed picked kernels, all types of the table in one launch, each block with the decoder of the type of its
-// pick's matrix; a single token's picks each name a matrix of their own.
+// As the packed picked kernels, with the decoder of the type of the block's matrix; `ONE` for a single token.
 #define PICKED_MIXED(tokens, ONE)                                                                                  \
     KERNEL_OF(128)                                                                                                 \
     void int8_picked_mixed_##tokens(MixedPicks from, __global const uint* picks, __global float* out, int rows,    \

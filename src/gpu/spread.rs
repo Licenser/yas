@@ -404,6 +404,7 @@ impl Gpu {
             return Ok(());
         };
         let (rows, cols) = (like.rows(), like.cols());
+        // TODO: time one launch for the types that Strata's files mix, as for the picks of a table.
         for &kind in WeightType::ALL {
             if !matrices
                 .iter()

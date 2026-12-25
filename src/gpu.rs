@@ -206,15 +206,6 @@ fn packed_lanes(cols: usize) -> usize {
     alike.min(1 << most.ilog2())
 }
 
-/// Threads a row of `cols` columns takes in the mixed picked kernels for `tokens` tokens: those of
-/// [`packed_lanes`], but four to 768 columns up to two tokens; timed at 768 and 4096.
-fn mixed_lanes(cols: usize, tokens: usize) -> usize {
-    match (cols, tokens) {
-        (768, 1..=2) => 4,
-        _ => packed_lanes(cols),
-    }
-}
-
 /// Whether matrices of `cols` columns, of which `tokens` tokens pick `picked` bytes, are better read once for
 /// their picks, as they are `from` so many bytes past the first token's: only up to 2048 columns, where a
 /// warp takes a row in one step; timed at 512 and 2048.
@@ -1304,15 +1295,13 @@ struct Matrices {
 // SAFETY: addresses, which the kernel takes by value.
 unsafe impl DeviceRepr for Matrices {}
 
-/// The types of matrices that one launch of the mixed picked kernels multiplies, which Strata's files mix
-/// in a layer's experts, in the order of [`MixedPicks`].
+/// The types that Strata's files mix in a layer's experts, in the order of [`MixedPicks`].
 const MIXED: [WeightType; 3] = [WeightType::S2_E8P, WeightType::S3_K, WeightType::MXFP4];
 
 /// Threads in a block of the mixed picked kernels.
 const MIXED_THREADS: u32 = 128;
 
-/// Where a launch of the mixed picked kernels finds the matrices of each of [`MIXED`], and the tokens' int8
-/// rows as each [`Rounding`] gives them, as the kernels' `MixedPicks`: 0 for what the table has none of.
+/// The kernels' `MixedPicks`: addresses of each type's matrices and of the int8 rows, 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct MixedPicks {
@@ -2431,7 +2420,7 @@ impl Gpu {
 
     /// Multiplies the matrix of `table` that each of `picks` names with the pick's int8 row of
     /// `rounded`, `stride` bytes after the row before, into its rows of `out`, a pick's after
-    /// another's: a launch for each type of them. The picks name matrices in each of `runs` equal runs of `table` in
+    /// another's: one launch for the [`MIXED`] types, one for each other type. The picks name matrices in each of `runs` equal runs of `table` in
     /// turn, a run's products after the run's before.
     ///
     /// # Errors
@@ -2456,8 +2445,8 @@ impl Gpu {
         self.picked_products(table, picks, rows, runs, once, out)
     }
 
-    /// [`Gpu::picked_int8_products`], reading a matrix once for several of its picks where that leaves no
-    /// lanes idle or `once` tells so of the bytes picked of a type.
+    /// [`Gpu::picked_int8_products`], reading a matrix once for several of its picks where [`Picked::by`] packs
+    /// rows or `once` tells so of the bytes picked of a type.
     fn picked_products(
         &self,
         table: &MatrixTable,
@@ -2489,7 +2478,8 @@ impl Gpu {
         };
         let mixed = table.is_mixed();
         if mixed {
-            self.picked_mixed(table, picks, (rounded, stride), runs, out)?;
+            let lanes = picked.mixed_lanes();
+            self.picked_mixed(table, picks, lanes, (rounded, stride), runs, out)?;
         }
         let apart = |of: &&OfKind| !(mixed && MIXED.contains(&of.kind));
         for of in table.kinds.iter().filter(apart) {
@@ -2552,12 +2542,12 @@ impl Gpu {
         Ok(())
     }
 
-    /// Multiplies the matrices of the [`MIXED`] types of `table` that `picks` name in each of its `runs` runs in
-    /// one launch, as [`Gpu::picked_int8_products`], which checks the picks.
+    /// [`Gpu::picked_int8_products`] of the [`MIXED`] types, in one launch with `lanes` threads to a row.
     fn picked_mixed(
         &self,
         table: &MatrixTable,
         picks: TokenPicks,
+        lanes: usize,
         (rounded, stride): (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
         runs: usize,
         out: &mut Slice<f32>,
@@ -2590,7 +2580,6 @@ impl Gpu {
             held.extend([read, rows_read]);
             bytes += runs * count * of.all_bytes() / table.len();
         }
-        let lanes = mixed_lanes(table.cols(), picks.tokens);
         let [lanes_arg, row_bytes, per_row, count_arg, span] =
             [lanes, stride, picks.per_row, count, table.len() / runs]
                 .map(|n| i32::try_from(n).expect("fits in i32"));
