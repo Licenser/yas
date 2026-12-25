@@ -2227,6 +2227,20 @@ impl Gpu {
         tokens: usize,
         outs: &mut [&mut Slice<f32>],
     ) -> Result<(), GpuError> {
+        let spreads = self.spreads_together(matrices, tokens);
+        self.one_row_products_by(spreads, matrices, rounded, tokens, outs)
+    }
+
+    /// [`Gpu::one_row_int8_products`] with the rows spread over the GPU where it `spreads` and a
+    /// kernel does so, else with a warp to each row.
+    fn one_row_products_by(
+        &self,
+        spreads: bool,
+        matrices: &[&GpuMatrix],
+        rounded: &Slice<u8>,
+        tokens: usize,
+        outs: &mut [&mut Slice<f32>],
+    ) -> Result<(), GpuError> {
         assert!(
             self.multiplies_one_row(matrices, tokens),
             "int8 matrices of one type and width, and a few tokens"
@@ -2245,8 +2259,6 @@ impl Gpu {
             first: [i32::MAX; MOST_MATRICES],
         };
         let kernels = self.int8_of(first).expect("checked above");
-        // More tokens than a multiprocessor's caches keep come sooner from a block's shared memory.
-        let spreads = tokens > self.backend().kept_tokens();
         let spread = (self.one_row_spread(matrices, tokens)).filter(|_| spreads);
         let kernel = match spread {
             Some((kernel, _)) => kernel,

@@ -1,6 +1,8 @@
-use super::{Alone, SPREAD};
+use super::{Alone, Launched, SPREAD};
 use crate::gpu::fixture::some_of;
-use crate::gpu::{Gpu, GpuMatrix, architecture, each_architecture, gpu_of, opened, spreads_all};
+use crate::gpu::{
+    Buffer, Gpu, GpuMatrix, Slice, architecture, each_architecture, gpu_of, opened, spreads_all,
+};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -44,7 +46,7 @@ proptest! {
 
     /// On a GPU that spreads them, products are the same bits before their ways were timed and
     /// after, the timing comes to an end, and the sooner way gets known for every count of tokens
-    /// that keeps coming.
+    /// that keeps coming: of matrices alone, and of matrices `together` in one launch.
     #[test]
     fn timing_changes_no_product(
         gpu in some_of((0..OWN.len()).filter(|&gpu| spreads_all(&OWN[gpu], &KINDS)).collect()),
@@ -52,28 +54,49 @@ proptest! {
         (count, warps) in (1..4_usize, 1..5_usize),
         cols in select(vec![256_usize, 1024, 2304]),
         tokens in btree_set(2..=8_usize, 1..4),
+        together in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let Some(gpu) = gpu.map(|gpu| &OWN[gpu]) else { return Ok(()) };
         let mut rng = StdRng::seed_from_u64(seed);
         let on = matrices(gpu, kind, (count, warps * 8, cols), &mut rng);
+        let all: Vec<&GpuMatrix> = on.iter().collect();
         let most = tokens.last().unwrap() * cols;
         let x: Vec<f32> = (0..most).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let products = || -> Vec<Vec<u32>> {
-            let mut all = Vec::new();
-            for (matrix, tokens) in on.iter().flat_map(|m| tokens.iter().map(move |n| (m, n))) {
+        let bits = |out: &Buffer<f32>| -> Vec<u32> {
+            gpu.download(out).unwrap().iter().map(|value| value.to_bits()).collect()
+        };
+        let alone = |tokens: usize| -> Vec<Vec<u32>> {
+            let x = gpu.upload(&x[..tokens * cols]).unwrap();
+            let product = |matrix: &GpuMatrix| {
                 let mut out = gpu.zeros(tokens * matrix.rows()).unwrap();
-                let x = gpu.upload(&x[..tokens * cols]).unwrap();
                 matrix.apply(gpu, &x, &mut out).unwrap();
-                let got = gpu.download(&out).unwrap();
-                all.push(got.iter().map(|value| value.to_bits()).collect());
-            }
-            all
+                bits(&out)
+            };
+            on.iter().map(product).collect()
+        };
+        let in_one = |tokens: usize| -> Vec<Vec<u32>> {
+            let x = gpu.upload(&x[..tokens * cols]).unwrap();
+            let rounded = gpu.rounded(on[0].rounding().unwrap(), &x, cols).unwrap();
+            let room = |matrix: &GpuMatrix| gpu.zeros(tokens * matrix.rows()).unwrap();
+            let mut outs: Vec<Buffer<f32>> = on.iter().map(room).collect();
+            let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+            gpu.one_row_int8_products(&all, &rounded, tokens, &mut each).unwrap();
+            outs.iter().map(bits).collect()
+        };
+        let products = || -> Vec<Vec<u32>> {
+            let each = tokens.iter().map(|&n| if together { in_one(n) } else { alone(n) });
+            each.flatten().collect()
         };
         let before = products();
         let unknown = || -> Vec<usize> {
             let asked = tokens.iter().copied();
-            asked.filter(|&tokens| gpu.alone().spreads(&on[0], tokens).is_none()).collect()
+            let (launched, of) = if together {
+                (Launched::Together, &all[..])
+            } else {
+                (Launched::Alone, &all[..1])
+            };
+            asked.filter(|&tokens| gpu.alone().spreads(launched, of, tokens).is_none()).collect()
         };
         // Times of one count may put in doubt what is said of another, until that one comes again;
         // a count with a time of each way stays known.
@@ -102,16 +125,17 @@ proptest! {
         let on = matrices(gpu, NumberFormat::Q8_0, (1, 8, 256), &mut rng);
         let mut alone = Alone::default();
         for &tokens in &counts {
-            prop_assert_eq!(alone.spreads(&on[0], tokens), None);
+            prop_assert_eq!(alone.spreads(Launched::Alone, &[&on[0]], tokens), None);
         }
         let mut timed = BTreeSet::new();
         while let Some(trial) = alone.due() {
             let tokens = trial.tokens;
             for &later in counts.range(tokens + 1..) {
-                prop_assert_eq!(alone.spreads(&on[0], later), None, "{} tokens", later);
+                let told = alone.spreads(Launched::Alone, &[&on[0]], later);
+                prop_assert_eq!(told, None, "{} tokens", later);
             }
             let both = [0, 1].iter().all(|&way| timed.contains(&(tokens, way)));
-            let told = alone.spreads(&on[0], tokens);
+            let told = alone.spreads(Launched::Alone, &[&on[0]], tokens);
             if both {
                 prop_assert!(told.is_some(), "{tokens} tokens");
             } else if let Some(spreads) = told {
@@ -124,7 +148,7 @@ proptest! {
         }
         for &tokens in &counts {
             let [row, spread] = [1 - SPREAD, SPREAD].map(|way| micros(way, tokens));
-            let told = alone.spreads(&on[0], tokens);
+            let told = alone.spreads(Launched::Alone, &[&on[0]], tokens);
             prop_assert!(told.is_some());
             if row.abs_diff(spread) * 4 > row.max(spread) {
                 prop_assert_eq!(told, Some(spread < row), "{} tokens", tokens);
@@ -144,7 +168,7 @@ fn freed_matrices_are_forgotten() {
         &mut StdRng::seed_from_u64(0),
     );
     let mut alone = Alone::default();
-    alone.spreads(&on[0], 2);
+    alone.spreads(Launched::Alone, &[&on[0]], 2);
     drop(on);
     assert!(alone.due().is_none());
 }

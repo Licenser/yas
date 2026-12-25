@@ -1,10 +1,11 @@
-//! How a matrix alone multiplies a few tokens the sooner: spread over the GPU, or with a warp to each
-//! row. Both give the same floats, so they are timed between passes, on the matrices passes took.
+//! How a launch multiplies a few tokens the sooner, of a matrix alone or of several that read the same
+//! tokens: spread over the GPU, or with a warp to each row. Both give the same floats, so they are
+//! timed between passes, on the matrices passes took.
 
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, Kind, Slice, Sums, int8_row_bytes};
+use super::{Buffer, Gpu, GpuError, GpuMatrix, Kind, Slice, Sums, int8_row_bytes};
 use crate::quickest::{Quickest, Run};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -17,48 +18,73 @@ const SPREAD: usize = 1;
 /// The fewest launches a time is taken over.
 const LAUNCHES: usize = 8;
 
-/// The most matrices of a shape that are timed: enough that, as in a pass, the GPU's caches hold
-/// none of a launch's matrix yet.
-const MATRICES: usize = 64;
+/// The most launches of a shape that are timed: enough that, as in a pass, the GPU's caches hold
+/// none of a launch's matrices yet.
+const KEPT: usize = 64;
 
-/// What is known of the matrices that passes multiplied alone with a few tokens.
+/// Whose kernels a launch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launched {
+    /// Those of a matrix alone.
+    Alone,
+    /// Those of matrices that read the same tokens.
+    Together,
+}
+
+/// A matrix by its memory, which may be freed, and its place there.
+type Kept = (Weak<Slice<u8>>, Range<usize>);
+
+/// What is known of the launches that passes multiplied a few tokens with.
 #[derive(Default)]
 pub(super) struct Alone(Vec<Shape>);
 
-/// What is known of those of one type and shape.
+/// What is known of the launches of one kind, of matrices of one type and width, with the same rows.
 struct Shape {
+    launched: Launched,
     kind: Kind,
-    rows: i32,
     cols: i32,
-    /// Those to time, each by its memory, which may be freed, and its place there.
-    matrices: Vec<(Weak<Slice<u8>>, Range<usize>)>,
+    /// The rows of each matrix of a launch.
+    rows: Vec<i32>,
+    /// Those to time, each by its matrices.
+    launches: Vec<Vec<Kept>>,
     /// The counts of tokens passes multiplied since they were last looked at.
     asked: BTreeSet<usize>,
     /// Which way is the sooner, by the count of tokens.
     ways: Quickest<2>,
 }
 
-/// A way of multiplying `tokens` tokens that is to be timed on `matrices`, all of one shape.
+/// A way of multiplying `tokens` tokens that is to be timed on `launches`, all of one shape.
 struct Trial {
     /// The place of their shape among those known.
     shape: usize,
-    matrices: Vec<GpuMatrix>,
+    launched: Launched,
+    launches: Vec<Vec<GpuMatrix>>,
     tokens: usize,
     run: Run,
 }
 
 impl Alone {
-    /// Whether a pass had better spread the product of `matrix` with `tokens` tokens, as far as known.
-    fn spreads(&mut self, matrix: &GpuMatrix, tokens: usize) -> Option<bool> {
+    /// Whether a pass had better spread the products with `tokens` tokens of a launch of `matrices`,
+    /// of one type and width, as far as known.
+    fn spreads(
+        &mut self,
+        launched: Launched,
+        matrices: &[&GpuMatrix],
+        tokens: usize,
+    ) -> Option<bool> {
+        let first = matrices.first()?;
+        let rows = || matrices.iter().map(|matrix| matrix.rows);
         let alike = |shape: &Shape| {
-            (shape.kind, shape.rows, shape.cols) == (matrix.kind, matrix.rows, matrix.cols)
+            (shape.launched, shape.kind, shape.cols) == (launched, first.kind, first.cols)
+                && shape.rows.iter().copied().eq(rows())
         };
         let at = self.0.iter().position(alike).unwrap_or_else(|| {
             self.0.push(Shape {
-                kind: matrix.kind,
-                rows: matrix.rows,
-                cols: matrix.cols,
-                matrices: Vec::new(),
+                launched,
+                kind: first.kind,
+                cols: first.cols,
+                rows: rows().collect(),
+                launches: Vec::new(),
                 asked: BTreeSet::new(),
                 ways: Quickest::default(),
             });
@@ -67,8 +93,8 @@ impl Alone {
         let shape = &mut self.0[at];
         shape.asked.insert(tokens);
         let quickest = shape.ways.quickest(tokens);
-        if quickest.is_none() || shape.matrices.is_empty() {
-            shape.meet(matrix);
+        if quickest.is_none() || shape.launches.is_empty() {
+            shape.meet(matrices);
         }
         quickest.map(|way| way == SPREAD)
     }
@@ -77,12 +103,13 @@ impl Alone {
     fn due(&mut self) -> Option<Trial> {
         for (at, shape) in self.0.iter_mut().enumerate() {
             while let Some(&tokens) = shape.asked.first() {
-                let matrices = shape.live();
-                let run = (!matrices.is_empty()).then(|| shape.ways.pick(tokens));
+                let launches = shape.live();
+                let run = (!launches.is_empty()).then(|| shape.ways.pick(tokens));
                 if let Some(run) = run.filter(|run| run.timed) {
                     return Some(Trial {
                         shape: at,
-                        matrices,
+                        launched: shape.launched,
+                        launches,
                         tokens,
                         run,
                     });
@@ -100,33 +127,35 @@ impl Alone {
 }
 
 impl Shape {
-    /// Keeps `matrix` to time, where it is a further one.
-    fn meet(&mut self, matrix: &GpuMatrix) {
-        let held = |(memory, at): &(Weak<Slice<u8>>, Range<usize>)| {
+    /// Keeps the launch of `matrices` to time, where it is a further one.
+    fn meet(&mut self, matrices: &[&GpuMatrix]) {
+        let same = |((memory, at), matrix): (&Kept, &&GpuMatrix)| {
             *at == matrix.at && memory.as_ptr() == Arc::as_ptr(&matrix.memory)
         };
-        if self.matrices.len() < MATRICES && !self.matrices.iter().any(held) {
-            let memory = Arc::downgrade(&matrix.memory);
-            self.matrices.push((memory, matrix.at.clone()));
+        let held = |launch: &Vec<Kept>| launch.iter().zip(matrices).all(same);
+        if self.launches.len() < KEPT && !self.launches.iter().any(held) {
+            let kept = |matrix: &&GpuMatrix| (Arc::downgrade(&matrix.memory), matrix.at.clone());
+            self.launches.push(matrices.iter().map(kept).collect());
         }
     }
 
-    /// The matrices to time whose memory is still held, the others forgotten.
-    fn live(&mut self) -> Vec<GpuMatrix> {
-        self.matrices
-            .retain(|(memory, _)| memory.strong_count() > 0);
-        let held = self.matrices.iter();
-        held.filter_map(|(memory, at)| {
+    /// The launches to time whose matrices' memory is still held, the others forgotten.
+    fn live(&mut self) -> Vec<Vec<GpuMatrix>> {
+        let held = |(memory, _): &Kept| memory.strong_count() > 0;
+        self.launches.retain(|launch| launch.iter().all(held));
+        let matrix = |((memory, at), &rows): (&Kept, &i32)| {
             Some(GpuMatrix {
                 kind: self.kind,
-                rows: self.rows,
+                rows,
                 cols: self.cols,
                 memory: memory.upgrade()?,
                 at: at.clone(),
                 column_parts: 1,
             })
-        })
-        .collect()
+        };
+        let launches = self.launches.iter();
+        let live = |launch: &Vec<Kept>| launch.iter().zip(&self.rows).map(matrix).collect();
+        launches.filter_map(live).collect()
     }
 }
 
@@ -137,11 +166,21 @@ impl Gpu {
         // A single token is read once either way, from caches or from shared memory.
         tokens > 1
             && self.spreads(Sums::Single, matrix, tokens)
-            && (self.alone().spreads(matrix, tokens))
+            && (self.alone().spreads(Launched::Alone, &[matrix], tokens))
                 .unwrap_or_else(|| tokens > self.backend().kept_tokens())
     }
 
-    /// Times one way of multiplying a few tokens with matrices that passes multiplied alone, where
+    /// Whether a launch that spreads the rows of `matrices`, which all read the same `tokens` tokens,
+    /// gives their products sooner than a warp to each row does: as timed, and until then as on the
+    /// GPUs the architecture's count is from.
+    pub(super) fn spreads_together(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
+        tokens > 1
+            && self.one_row_spread(matrices, tokens).is_some()
+            && (self.alone().spreads(Launched::Together, matrices, tokens))
+                .unwrap_or_else(|| tokens > self.backend().kept_tokens())
+    }
+
+    /// Times one way of multiplying a few tokens with the matrices of a launch that passes took, where
     /// the times known do not tell the sooner one, and gives whether there was one to time.
     ///
     /// # Errors
@@ -163,32 +202,48 @@ impl Gpu {
     /// The time a launch of `trial` takes among others.
     fn time_trial(&self, trial: &Trial) -> Result<Duration, GpuError> {
         let Trial {
-            matrices,
+            launched,
+            launches,
             tokens,
             run,
             ..
         } = trial;
-        let (rows, cols) = (matrices[0].rows(), matrices[0].cols());
-        let kernels = self.int8_of(&matrices[0]).expect("matrices that spread");
+        let first = &launches[0];
+        let cols = first[0].cols();
+        let kernels = self.int8_of(&first[0]).expect("matrices that spread");
         self.synchronize()?;
         // SAFETY: nothing else is queued, and the guard drops after the last use of the products.
         let _untracked = unsafe { self.untracked() };
         let rounded = self.zeroed::<u8>(tokens * int8_row_bytes(cols))?;
-        // SAFETY: the products are written and never read.
-        let mut out = unsafe { self.unwritten::<f32>(tokens * rows) }?;
-        self.synchronize()?;
-        let launches = matrices.len().max(LAUNCHES);
-        let began = Instant::now();
-        for matrix in matrices.iter().cycle().take(launches) {
-            let spreads = run.way == SPREAD;
-            matrix.few_in_int8(self, kernels, (&rounded, *tokens), spreads, &mut out)?;
+        let mut outs: Vec<Buffer<f32>> = Vec::with_capacity(first.len());
+        for matrix in first {
+            // SAFETY: the products are written and never read.
+            outs.push(unsafe { self.unwritten(tokens * matrix.rows()) }?);
         }
         self.synchronize()?;
-        let launches = u32::try_from(launches).expect("a few launches");
-        Ok(began.elapsed() / launches)
+        let count = launches.len().max(LAUNCHES);
+        let spreads = run.way == SPREAD;
+        let began = Instant::now();
+        for launch in launches.iter().cycle().take(count) {
+            match launched {
+                Launched::Alone => {
+                    let x = (&*rounded, *tokens);
+                    launch[0].few_in_int8(self, kernels, x, spreads, &mut outs[0])?;
+                }
+                Launched::Together => {
+                    let on: Vec<&GpuMatrix> = launch.iter().collect();
+                    let mut each: Vec<&mut Slice<f32>> =
+                        outs.iter_mut().map(|out| &mut **out).collect();
+                    self.one_row_products_by(spreads, &on, &rounded, *tokens, &mut each)?;
+                }
+            }
+        }
+        self.synchronize()?;
+        let count = u32::try_from(count).expect("a few launches");
+        Ok(began.elapsed() / count)
     }
 
-    /// What is known of the matrices multiplied alone.
+    /// What is known of the launches that multiplied a few tokens.
     fn alone(&self) -> MutexGuard<'_, Alone> {
         self.alone.lock().unwrap_or_else(PoisonError::into_inner)
     }
