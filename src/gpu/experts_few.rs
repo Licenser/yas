@@ -20,7 +20,10 @@ const COLUMNS: usize = 128;
 const POSITIVE: usize = 16;
 
 /// The kernels for each type, at its place in [`WeightType::ALL`].
-pub(super) struct ExpertsFewKernels(Vec<Option<ExpertsFew<Kernel>>>);
+pub(super) struct ExpertsFewKernels {
+    int8: Vec<Option<ExpertsFew<Kernel>>>,
+    halves: Vec<Option<ExpertsFew<Kernel>>>,
+}
 
 impl ExpertsFewKernels {
     /// Those of `backend` loaded by `loader`, for blocks of up to `shared` bytes of shared memory.
@@ -29,14 +32,19 @@ impl ExpertsFewKernels {
         loader: &Loader,
         shared: u32,
     ) -> Result<Self, GpuError> {
-        let on_gpu = |&kind: &WeightType| {
-            (backend.experts_few(kind))
-                .map(|few| few.load(|entry| loader.kernel_sharing(entry, shared)))
+        let on_gpu = |few: Option<ExpertsFew>| {
+            few.map(|few| few.load(|entry| loader.kernel_sharing(entry, shared)))
                 .transpose()
         };
-        (WeightType::ALL.iter().map(on_gpu))
-            .collect::<Result<_, _>>()
-            .map(Self)
+        let of_each = |choice: &dyn Fn(WeightType) -> Option<ExpertsFew>| {
+            (WeightType::ALL.iter())
+                .map(|&kind| on_gpu(choice(kind)))
+                .collect::<Result<_, _>>()
+        };
+        Ok(Self {
+            int8: of_each(&|kind| backend.experts_few(kind))?,
+            halves: of_each(&|kind| backend.experts_few_halves(kind))?,
+        })
     }
 }
 
@@ -110,7 +118,11 @@ impl Gpu {
     /// the other kernels.
     fn few_of(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> Option<&FewBlocks<Kernel>> {
         let (kind, cols) = (matrix.kind()?, matrix.cols());
-        let few = self.experts_few.0[kind as usize].as_ref()?;
+        let kernels = match sums {
+            Sums::Halves => &self.experts_few.halves,
+            Sums::Single | Sums::Grouped => &self.experts_few.int8,
+        };
+        let few = kernels[kind as usize].as_ref()?;
         let blocks = if cols < few.wide_from {
             &few.narrow
         } else {

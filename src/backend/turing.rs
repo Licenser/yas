@@ -357,6 +357,10 @@ impl Backend for Turing {
         }
     }
 
+    fn experts_few_halves(&self, _kind: WeightType) -> Option<ExpertsFew> {
+        None
+    }
+
     fn rows(&self) -> Rows {
         Rows::TURING
     }

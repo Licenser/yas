@@ -85,3 +85,7 @@ EXPERTS_FEW(Ampere, 256, 16, FewOf<8, Q4KLevels>, FewOf<12, Mxfp4Levels>, FewOf<
             FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>,
             FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>,
             FewOf<27, S2E8PLevels>)
+
+HALF_EXPERTS_FEW(Ampere, iq3_xxs, Iq3XxsHalves)
+HALF_EXPERTS_FEW(Ampere, iq1_s, Iq1SHalves)
+HALF_EXPERTS_FEW(Ampere, iq2_s, Iq2SHalves)

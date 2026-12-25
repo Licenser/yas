@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "spread.cuh"
+#include "spread_halves.cuh"
 
 // A matrix with tokens of its own: its products with the rows of `x` that the launch's list names in the `count` places
 // from `first` on, into the rows of products from `to` on. `type` is its type's place in the crate's `WeightType::ALL`.
@@ -257,6 +257,83 @@ __device__ __noinline__ void few_warps(const FewTile& tile, const unsigned* x_ro
     }
 }
 
+// Block of a warp to 16 rows: the products of the tile's rows with its tokens' f16 rows, as the grouped f16 kernels
+// give them, a multiple of 256 columns. Each lane loads a chunk of two rows' blocks, and the four lanes of those rows
+// give one another its words, from which each decodes its fragment of the rows, the tensor cores' left operand.
+template <Architecture Arch, typename Decoder, int MOST>
+__device__ __forceinline__ void few_halves(const FewTile& tile, const unsigned* x_rows, float* out, int rows,
+                                           int cols) {
+    using Int8 = typename Decoder::Int8;
+    constexpr int TILES = MOST / 8;
+    const uint32_t lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, bytes = cols * sizeof(__half);
+    const uint32_t stride = few_stride(bytes, 0), row_bytes = cols / 256 * Decoder::BYTES;
+    const int count = tile.count, first_row = 16 * (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
+    stage_rows<Arch>(Decoder::TABLES, tile.x, bytes, x_rows + tile.first, count, stride);
+    fill_tables<Decoder>();
+    Arch::copies_landed();
+    __syncthreads();
+    if (first_row >= rows) {
+        return;
+    }
+    const uint8_t* w = tile.w;
+    __builtin_assume(__isGlobal(w));
+    uint32_t at[2];
+    float sums[TILES][4] = {};
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        at[r] = min(first_row + static_cast<int>(g) + 8 * r, rows - 1) * row_bytes;
+    }
+    uint32_t token = Decoder::TABLES + 4 * t;
+#pragma unroll 1
+    for (int col = 0; col < cols; col += 256, token += 512) {
+        uint32_t held[2][Decoder::HELD];
+        __half2 d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const typename Int8::Chunk chunk = Int8::load(w, at[r], t);
+            Decoder::hold(chunk, at[r], held[r]);
+            d[r] = __half2half2(__ushort_as_half(chunk.d));
+            at[r] += Decoder::BYTES;
+        }
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            uint32_t h[2][4][2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                uint32_t its[Decoder::HELD];
+#pragma unroll
+                for (int i = 0; i < Decoder::HELD; ++i) {
+                    its[i] = __shfl_sync(0xffffffffu, held[r][i], part, 4);
+                }
+                Decoder::pairs(its, d[r], t, h[r]);
+            }
+#pragma unroll
+            for (int n = 0; n < TILES; ++n) {
+                if (8 * n >= count) {
+                    break;
+                }
+                const uint32_t its = token + (8 * n + g < count ? 8 * n + g : 0) * stride + 128 * part;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a[4] = {h[0][i][0], h[1][i][0], h[0][i][1], h[1][i][1]};
+                    const uint32_t from = its + 32 * i;
+                    Arch::mma_f16(sums[n], a, shared_at<uint32_t>(from), shared_at<uint32_t>(from + 16));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < TILES; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int at = 8 * n + 2 * t + i % 2, r = first_row + g + 8 * (i / 2);
+            if (at < count && r < rows) {
+                out[static_cast<size_t>(tile.to + at) * rows + r] = sums[n][i];
+            }
+        }
+    }
+}
+
 // A type of the int8 kernels: its place in the crate's `WeightType::ALL` and its decoder.
 template <int AT, typename Levels>
 struct FewOf {
@@ -281,4 +358,11 @@ struct FewTables {
              ...);                                                                                                 \
         };                                                                                                         \
         run.template operator()<__VA_ARGS__>(tiles[blockIdx.y]);                                                   \
+    }
+
+// The same with up to 16 f16 tokens.
+#define HALF_EXPERTS_FEW(Arch, name, Decoder)                                                                      \
+    extern "C" __global__ void __launch_bounds__(512, 1) half_experts_few_##name(                                  \
+        const FewTile* tiles, const unsigned* x_rows, float* out, int rows, int cols) {                            \
+        few_halves<Arch, Decoder, 16>(tiles[blockIdx.y], x_rows, out, rows, cols);                                 \
     }

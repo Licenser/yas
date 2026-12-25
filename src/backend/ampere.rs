@@ -50,6 +50,11 @@ macro_rules! whole {
     };
 }
 
+/// Bytes of shared memory that a block's tables of f16 levels and signs take, by type.
+const IQ3_XXS_HALVES: usize = 256 * 8 + 128 * 16;
+const IQ1_S_HALVES: usize = 2048 * 8;
+const IQ2_S_HALVES: usize = 1024 * 16;
+
 /// [`Grouped::Halves`] of `$kind`, the tables that spread it of `$tables` bytes.
 macro_rules! halves {
     ($kind:ident, $tables:expr) => {
@@ -141,11 +146,11 @@ impl Backend for Ampere {
             )
             .in_order(in_order!(matrix, MXFP4)),
             WeightType::IQ3_XXS => {
-                few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, 256 * 8 + 128 * 16), TILES)
+                few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, IQ3_XXS_HALVES), TILES)
             }
-            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, 2048 * 8), TILES),
+            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, IQ1_S_HALVES), TILES),
             WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
-            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, 1024 * 16), TILES),
+            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, IQ2_S_HALVES), TILES),
             WeightType::IQ4_NL => levels!(
                 matrix,
                 IQ4_NL,
@@ -267,6 +272,29 @@ impl Backend for Ampere {
             | WeightType::IQ1_S
             | WeightType::IQ2_S => None,
         }
+    }
+
+    fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
+        let (kernel, tables) = match kind {
+            WeightType::IQ3_XXS => (matrix::HALF_EXPERTS_FEW_IQ3_XXS, IQ3_XXS_HALVES),
+            WeightType::IQ1_S => (matrix::HALF_EXPERTS_FEW_IQ1_S, IQ1_S_HALVES),
+            WeightType::IQ2_S => (matrix::HALF_EXPERTS_FEW_IQ2_S, IQ2_S_HALVES),
+            _ => return None,
+        };
+        let blocks = FewBlocks {
+            kernel,
+            most: 16,
+            warps: 16,
+            warp_bytes: 0,
+            tables,
+            shared: usize::MAX,
+        };
+        Some(ExpertsFew {
+            narrow: FewBlocks { warps: 8, ..blocks },
+            wide: blocks,
+            wide_from: 1024,
+            outruns_spread: true,
+        })
     }
 
     fn rows(&self) -> Rows {

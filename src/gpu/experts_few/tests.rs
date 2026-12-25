@@ -44,16 +44,20 @@ proptest! {
     }
 }
 
-/// The types of which `gpu` multiplies some experts in these launches.
-fn taken(gpu: &Gpu) -> Vec<NumberFormat> {
-    let taken = |kind| gpu.experts_few.0[WeightType::of(kind).unwrap() as usize].is_some();
+/// The types of which `gpu` multiplies some experts' `sums` in these launches.
+fn taken(gpu: &Gpu, sums: Sums) -> Vec<NumberFormat> {
+    let kernels = match sums {
+        Sums::Halves => &gpu.experts_few.halves,
+        Sums::Single | Sums::Grouped => &gpu.experts_few.int8,
+    };
+    let taken = |kind| kernels[WeightType::of(kind).unwrap() as usize].is_some();
     TOGETHER.into_iter().filter(|&kind| taken(kind)).collect()
 }
 
 /// The bits of the products of matrices of `kinds` with the first `picks` tokens of [`TILED`] each, and
 /// those that the tiles give all of them.
 fn few_and_tiled(
-    gpu: &Gpu,
+    (gpu, sums): (&Gpu, Sums),
     kinds: &[NumberFormat],
     (rows, cols): (usize, usize),
     picks: &[Index],
@@ -71,7 +75,10 @@ fn few_and_tiled(
     let x: Vec<f32> = (0..TILED * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    let form = Form::Int8(Roundings::taken_by(on.iter().copied()));
+    let form = match sums {
+        Sums::Halves => Form::Half,
+        Sums::Single | Sums::Grouped => Form::Int8(Roundings::taken_by(on.iter().copied())),
+    };
     let x = gpu.upload(&x).unwrap();
     let x = gpu.token_rows(&x.slice(..), cols, TILED, form).unwrap();
     // Each matrix reads the tokens' rows from one of its own on.
@@ -93,7 +100,7 @@ fn few_and_tiled(
     };
     let most = |matrix: &GpuMatrix| {
         (1..TILED)
-            .rfind(|&tokens| gpu.few_of(Sums::Grouped, matrix, tokens).is_some())
+            .rfind(|&tokens| gpu.few_of(sums, matrix, tokens).is_some())
             .unwrap_or(0)
     };
     let few: Vec<usize> = on
@@ -122,7 +129,7 @@ proptest! {
     fn int8_products_are_the_tiles(
         architecture in some_of(
             (each_architecture().iter())
-                .filter(|gpu| !taken(gpu).is_empty())
+                .filter(|gpu| !taken(gpu, Sums::Grouped).is_empty())
                 .map(Gpu::architecture)
                 .collect(),
         ),
@@ -133,11 +140,34 @@ proptest! {
     ) {
         let Some(architecture) = architecture else { return Ok(()) };
         let gpu = gpu_of(architecture);
-        let taken = taken(gpu).into_iter();
+        let taken = taken(gpu, Sums::Grouped).into_iter();
         let taken: Vec<_> = taken.filter(|kind| cols.is_multiple_of(kind.layout().block)).collect();
         let (kinds, picks): (Vec<_>, Vec<_>) =
             places.iter().map(|(kind, pick)| (*kind.get(&taken), *pick)).unzip();
-        let [few, tiled] = few_and_tiled(gpu, &kinds, (rows, cols), &picks, seed);
+        let [few, tiled] = few_and_tiled((gpu, Sums::Grouped), &kinds, (rows, cols), &picks, seed);
+        assert_as_tiled(&few, &tiled, &kinds);
+    }
+
+    /// The same of f16 tokens and the f16 tiles.
+    #[test]
+    fn f16_products_are_the_f16_tiles(
+        architecture in some_of(
+            (each_architecture().iter())
+                .filter(|gpu| !taken(gpu, Sums::Halves).is_empty())
+                .map(Gpu::architecture)
+                .collect(),
+        ),
+        places in vec((any::<Index>(), any::<Index>()), 1..12),
+        rows in 1..300_usize,
+        cols in select(vec![256_usize, 512, 2304, 2560]),
+        seed in any::<u64>(),
+    ) {
+        let Some(architecture) = architecture else { return Ok(()) };
+        let gpu = gpu_of(architecture);
+        let taken = taken(gpu, Sums::Halves);
+        let (kinds, picks): (Vec<_>, Vec<_>) =
+            places.iter().map(|(kind, pick)| (*kind.get(&taken), *pick)).unzip();
+        let [few, tiled] = few_and_tiled((gpu, Sums::Halves), &kinds, (rows, cols), &picks, seed);
         assert_as_tiled(&few, &tiled, &kinds);
     }
 }

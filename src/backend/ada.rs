@@ -58,6 +58,10 @@ impl Backend for Ada {
         Ampere.experts_few(kind)
     }
 
+    fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
+        Ampere.experts_few_halves(kind)
+    }
+
     fn rows(&self) -> Rows {
         Ampere.rows()
     }

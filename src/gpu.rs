@@ -3149,8 +3149,9 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let (matrices, spans) =
-            self.spread_few(Sums::Halves, (matrices, spans), &|_| x, listed, out)?;
+        let (sums, all) = (Sums::Halves, (matrices, spans));
+        let (matrices, spans) = self.multiply_experts_few(sums, all, &|_| x, listed, out)?;
+        let (matrices, spans) = self.spread_few(sums, (&matrices, &spans), &|_| x, listed, out)?;
         self.grouped_with(&matrices, &spans, &|_| x, listed, out, |kind| {
             let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
             let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {

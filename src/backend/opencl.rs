@@ -150,6 +150,10 @@ macro_rules! opencl_backend {
                 None
             }
 
+            fn experts_few_halves(&self, _kind: WeightType) -> Option<ExpertsFew> {
+                None
+            }
+
             fn rows(&self) -> Rows {
                 Rows::$groups
             }

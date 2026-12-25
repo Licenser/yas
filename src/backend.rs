@@ -70,6 +70,9 @@ pub(crate) trait Backend: Sync {
     /// that outruns the kernels of [`Backend::product`].
     fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew>;
 
+    /// [`Backend::experts_few`] in f16, for the types with [`Grouped::Halves`].
+    fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew>;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
