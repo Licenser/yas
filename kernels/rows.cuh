@@ -650,29 +650,39 @@ extern "C" __global__ void ngram_gate(const float* __restrict__ keys, int key_st
     }
 }
 
-// Block (copy, token): the next-token layer's input, the token's embedding normed by `enorm` beside stream `copy`
-// normed by its part of `hnorm`; its int8 row goes to `rows` unless null.
-extern "C" __global__ void next_rows(const float* __restrict__ embedded, const float* __restrict__ streams,
-                                     const float* __restrict__ enorm, const float* __restrict__ hnorm,
-                                     float* __restrict__ out, int dim, float eps, uint8_t* rows) {
+// Block (copy, token, part), a thread four neighbours: a half of the next-token layer's input, in the even parts the
+// token's embedding normed by `enorm`, in the odd ones stream `copy` normed by its part of `hnorm`, which lies behind it
+// in the row; its int8 row goes to `rows` unless null. The parts of a half share it as those of norm_rows share a row,
+// whose sum it takes.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    next_rows(const float* __restrict__ embedded, const float* __restrict__ streams, const float* __restrict__ enorm,
+              const float* __restrict__ hnorm, float* __restrict__ out, int dim, float eps, uint8_t* rows) {
     const size_t copy = blockIdx.x, token = blockIdx.y, row = token * gridDim.x + copy;
-    const float* e = embedded + token * dim;
-    const float* h = streams + row * dim;
-    float e_squares = 0.0f, h_squares = 0.0f;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        e_squares += e[j] * e[j];
-        h_squares += h[j] * h[j];
-    }
-    const float e_factor = rsqrtf(block_sum(e_squares) / dim + eps);
-    const float h_factor = rsqrtf(block_sum(h_squares) / dim + eps);
-    const int cols = 2 * dim;
-    float* to = out + row * cols;
+    const int half = blockIdx.z % 2, parts = gridDim.z / 2, lane = threadIdx.x % 32, cols = 2 * dim;
+    const float* from = half == 0 ? embedded + token * dim : streams + row * dim;
+    const float* by = half == 0 ? enorm : hnorm + copy * dim;
+    const int first = (blockIdx.z / 2 * blockDim.x + threadIdx.x) * NEIGHBOURS;
+    // Loaded ahead of the sum, which waits for its own loads.
+    float values[NEIGHBOURS], scales[NEIGHBOURS];
+    load_neighbours(from, dim, first, values);
+    load_neighbours(by, dim, first, scales);
+    const float factor = rsqrtf(norm_squares<float>(from, dim) / dim + eps);
     uint8_t* int8_row = rows == nullptr ? nullptr : rows + row * int8_row_bytes(cols);
-    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
-        const float value = j < dim ? e[j] * e_factor * enorm[j] : h[j - dim] * h_factor * hnorm[copy * dim + j - dim];
-        to[j] = value;
+    for (int j = first; j - lane * NEIGHBOURS < dim; j += parts * blockDim.x * NEIGHBOURS) {
+        if (j > first) {
+            load_neighbours(from, dim, j, values);
+            load_neighbours(by, dim, j, scales);
+        }
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            values[k] = __fmul_rn(__fmul_rn(values[k], factor), scales[k]);
+        }
+        const int at = j < dim ? half * dim + j : cols;
+        if (at < cols) {
+            *reinterpret_cast<float4*>(out + row * cols + at) = {values[0], values[1], values[2], values[3]};
+        }
         if (int8_row != nullptr) {
-            round_group(value, int8_row, cols, j / 32, threadIdx.x % 32);
+            round_groups(values, int8_row, cols, at, lane);
         }
     }
 }

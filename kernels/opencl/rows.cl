@@ -571,30 +571,32 @@ KERNEL void ngram_gate(__global const float* restrict keys, int key_stride, __gl
     }
 }
 
-// Block (copy, token): the next-token layer's input, the token's embedding normed by `enorm` beside stream `copy`
-// normed by its part of `hnorm`; its int8 row goes to `rows` unless null.
+// Block (copy, token, part), a thread four neighbours: a half of the next-token layer's input, in the even parts the
+// token's embedding normed by `enorm`, in the odd ones stream `copy` normed by its part of `hnorm`, which lies behind it
+// in the row; its int8 row goes to `rows` unless null. The parts of a half share it as those of norm_rows share a row.
 KERNEL void next_rows(__global const float* restrict embedded, __global const float* restrict streams,
                       __global const float* restrict enorm, __global const float* restrict hnorm,
                       __global float* restrict out, int dim, float eps, __global uchar* rows) {
     __local float partial[32];
     const size_t copy = blockIdx_x, token = blockIdx_y, row = token * gridDim_x + copy;
-    __global const float* e = embedded + token * dim;
-    __global const float* h = streams + row * dim;
-    float e_squares = 0.0f, h_squares = 0.0f;
+    const int half_at = blockIdx_z % 2 * dim, parts = gridDim_z / 2, cols = 2 * dim;
+    __global const float* from = half_at == 0 ? embedded + token * dim : streams + row * dim;
+    __global const float* by = half_at == 0 ? enorm : hnorm + copy * dim;
+    float squares = 0.0f;
     for (int j = threadIdx_x; j < dim; j += blockDim_x) {
-        e_squares += e[j] * e[j];
-        h_squares += h[j] * h[j];
+        squares += from[j] * from[j];
     }
-    const float e_factor = rsqrt(block_sum(e_squares, partial) / dim + eps);
-    const float h_factor = rsqrt(block_sum(h_squares, partial) / dim + eps);
-    const int cols = 2 * dim;
-    __global float* to = out + row * cols;
+    const float factor = rsqrt(block_sum(squares, partial) / dim + eps);
     __global uchar* int8_row = rows == 0 ? 0 : rows + row * int8_row_bytes(cols);
-    for (int j = threadIdx_x; j < cols; j += blockDim_x) {
-        const float value = j < dim ? e[j] * e_factor * enorm[j] : h[j - dim] * h_factor * hnorm[copy * dim + j - dim];
-        to[j] = value;
+    const int first = (blockIdx_z / 2 * blockDim_x + threadIdx_x) * NEIGHBOURS;
+    for (int j = first; j - LANE * NEIGHBOURS < dim; j += parts * blockDim_x * NEIGHBOURS) {
+        const float4 values = load_neighbours(from, dim, j) * factor * load_neighbours(by, dim, j);
+        const int at = j < dim ? half_at + j : cols;
+        if (at < cols) {
+            vstore4(values, 0, out + row * cols + at);
+        }
         if (int8_row != 0) {
-            round_group(value, int8_row, cols, j / 32, threadIdx_x % 32);
+            round_groups(values, int8_row, cols, at, LANE);
         }
     }
 }

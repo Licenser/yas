@@ -29,6 +29,9 @@ const READ_AT_ONCE: usize = 4;
 /// Floats of a stream that a thread of `write_streams` takes.
 const WRITTEN_AT_ONCE: usize = 2;
 
+/// Neighbours of a row that a thread takes at once.
+const NEIGHBOURS: usize = 4;
+
 /// Values of a row that a thread of the activations takes.
 const ACTIVATED_AT_ONCE: usize = 4;
 
@@ -533,7 +536,11 @@ impl<'g> RowKernels<'g> {
             let bytes = rounded.then(|| gpu.unwritten::<u8>(bytes));
             (gpu.unwritten::<f32>(2 * streams.len())?, bytes.transpose()?)
         };
-        let config = blocks((count, tokens));
+        // Each half of a row has blocks of its own, whose threads take neighbours, so fewer parts.
+        let idle = gpu.multiprocessors() as usize / (2 * tokens * count).max(1);
+        let parts = idle.clamp(1, dim.div_ceil(THREADS as usize * NEIGHBOURS));
+        let mut config = blocks((count, tokens));
+        config.grid_dim.2 = u32::try_from(2 * parts).expect("parts fit in u32");
         let (dim, null) = (int(dim), 0_u64);
         let mut launch = gpu.launcher(&self.functions.next_rows);
         launch.arg(embedded).arg(streams).arg(enorm).arg(hnorm);
@@ -543,8 +550,8 @@ impl<'g> RowKernels<'g> {
             None => launch.arg(&null),
         };
         gpu.timed(c"next_rows", 0, || {
-            // SAFETY: a block reads its token's embedding, its stream and the norms, and writes its
-            // own row and int8 row.
+            // SAFETY: a block reads its token's embedding or its stream and the norm, and writes its
+            // part of that half of the row and of the int8 row.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
