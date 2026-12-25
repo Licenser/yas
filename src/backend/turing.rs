@@ -244,6 +244,9 @@ impl Backend for Turing {
             all: deepseek::ATTEND_TILES,
             few: deepseek::ATTEND_TILES_FEW,
             shared: ATTEND_SHARED,
+            scores: deepseek::ATTEND_SCORES,
+            sums: deepseek::ATTEND_SUMS,
+            held: 1,
         }
     }
 

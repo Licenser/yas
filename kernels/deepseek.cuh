@@ -1292,10 +1292,393 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     }
 }
 
+// The tiles of a list that attend_scores and attend_sums take at most; the dims a block of attend_sums sums and the
+// ring of tiles it sums them from, as small as lets two blocks share a multiprocessor on Ampere.
+constexpr int LIST_TILES = 20, SUM_DIMS = 128, HELD = 2;
+
+// Block (token's 32 heads, part): the scores attend_tiles_block gives the `part` keys of the list from its part on.
+// A tile's 16 heads take 128 threads' four each in `scores`, 16 heads' LIST_TILES tiles after another's.
+template <Architecture Arch>
+__device__ __forceinline__ void attend_scores_block(float4* scores, const float* queries, const uint16_t* keys,
+                                                    const uint8_t* compressed, int own, const unsigned* lists,
+                                                    const int* counts, int stride, const float* rotations, int rope,
+                                                    int heads, float scale, int part) {
+    using A = TileAttention<Arch, 32>;
+    extern __shared__ __align__(16) float sm[];
+    A a(sm);
+    const int blocks = heads / 32, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * 32;
+    const int skip = blockIdx.y * part, room = stride - skip;
+    const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
+    const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
+    const typename A::Rows rows[2] = {a.key_rows(sel, room), a.key_rows(sel + A::T, room - A::T)};
+    const int n = min(counts[t] - skip, part);
+    if (n <= 0) {
+        return;
+    }
+    typename A::Fours fours[2];
+    if constexpr (A::TILES > 1) {
+        fours[0] = a.load_keys(tile(0), keys, compressed, own, rows[0], n);
+        Arch::copies_grouped();
+        fours[1] = a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
+        Arch::copies_grouped();
+    }
+    typename A::Rows ahead = A::TILES > 1 ? a.key_rows(sel + 2 * A::T, n - 2 * A::T) : rows[0];
+    uint32_t q[32][4];
+    a.load_queries(queries + (static_cast<size_t>(t) * heads + h0) * A::D, rotations + static_cast<size_t>(t) * rope,
+                   rope, scale, tile(A::TILES - 1), q);
+    float4* to = scores + ((static_cast<size_t>(t) * heads + h0) / 16 + a.half) * LIST_TILES * 128 +
+                 skip / A::T * 128 + 32 * a.quarter + a.lane;
+    const auto put = [&](int j, const float(&s)[4]) { to[128 * j] = make_float4(s[0], s[1], s[2], s[3]); };
+    float s[4];
+    if constexpr (A::TILES > 1) {
+        a.store_fours(tile(0), fours[0]);
+        a.store_fours(tile(1), fours[1]);
+        Arch::template copies_pending<1>();
+        __syncthreads();
+        // Each pass: the scores of tile j, then tile j + 2 into the place of tile j - 1.
+#pragma unroll 1
+        for (int j = 0; j * A::T < n; j++) {
+            a.score(tile(j), q, n - j * A::T, s);
+            put(j, s);
+            const int later = n - (j + 2) * A::T;
+            __syncthreads();
+            if (later > 0) {
+                a.store_fours(tile(j + 2), a.load_keys(tile(j + 2), keys, compressed, own, ahead, later));
+            }
+            Arch::copies_grouped();
+            ahead = a.key_rows(sel + (j + 3) * A::T, later - A::T);
+            Arch::template copies_pending<1>();
+            __syncthreads();
+        }
+    } else {
+#pragma unroll 1
+        for (int j = 0; j * A::T < n; j++) {
+            const int here = n - j * A::T;
+            __syncthreads();
+            a.store_fours(tile(j), a.load_keys(tile(j), keys, compressed, own, ahead, here));
+            ahead = a.key_rows(sel + (j + 1) * A::T, here - A::T);
+            __syncthreads();
+            a.score(tile(j), q, here, s);
+            put(j, s);
+        }
+    }
+}
+
+// attend_sums' shared memory (BYTES), a thread's place in its block of 4 warps, each with SUM_DIMS / 4 dims of 16
+// heads, and the ring of HELD tiles of values it sums from.
+template <Architecture Arch>
+struct TileSums {
+    using A = TileAttention<Arch, 16>;
+    static constexpr int D = A::D, T = A::T, ENTRIES = LIST_TILES * T;
+    static constexpr int BYTES = HELD * T * SUM_DIMS * 2 + LIST_TILES * (16 * T * 2 + 64 * 4 + 16 * 4 + T * 4);
+    uint16_t *vs, *ps;     // [HELD][T][SUM_DIMS] values, [LIST_TILES][16][T] softmax
+    float *red, *al;       // [LIST_TILES][4][16] maxima by quarter and head, [LIST_TILES][16] factors
+    unsigned* listed;      // [ENTRIES] the token's list
+    int tid, lane, warp, tq, g, r8, c8;
+    // The row of a tile the thread copies its share of, and which 32 of its dims.
+    int row, u;
+    __device__ __forceinline__ explicit TileSums(float* sm) {
+        vs = reinterpret_cast<uint16_t*>(sm);
+        ps = vs + HELD * T * SUM_DIMS;
+        red = reinterpret_cast<float*>(ps + LIST_TILES * 16 * T);
+        al = red + LIST_TILES * 64;
+        listed = reinterpret_cast<unsigned*>(al + LIST_TILES * 16);
+        tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tq = lane & 3, g = lane >> 2;
+        r8 = (lane & 7) + 8 * ((lane >> 3) & 1), c8 = lane >> 4;
+        row = tid >> 2, u = tid & 3;
+    }
+    // As TileAttention's places, for rows of SUM_DIMS values.
+    __device__ __forceinline__ static int at(int r, int c) { return r * SUM_DIMS + 8 * (c ^ (r & 7)); }
+    __device__ __forceinline__ uint16_t* tile(int j) const { return vs + j % HELD * T * SUM_DIMS; }
+    // The thread's 32 values of a compressed row, in 4 bits, with their scales; or which row of f16 it copies.
+    struct Values {
+        uint4 codes;
+        uint32_t scales;
+        unsigned at;
+        bool fours;
+    };
+    // Reads the thread's share, from dim `from` on, of row `at` of the list's, where it is a compressed one.
+    __device__ __forceinline__ Values codes(const uint8_t* compressed, unsigned own, unsigned at, bool in,
+                                            int from) const {
+        Values v{};
+        v.at = in ? at : 0u;
+        v.fours = in && at >= own;
+        if (v.fours) {
+            const uint8_t* bytes = compressed + (at - own) * fours_bytes(D);
+            v.codes = reinterpret_cast<const uint4*>(bytes + from / 2)[u];
+            v.scales = reinterpret_cast<const uint16_t*>(bytes + D / 2 + from / 16)[u];
+        }
+        return v;
+    }
+    // Starts to copy the thread's share of tile j, where it is of a row in f16.
+    __device__ __forceinline__ void copy(int j, const uint16_t* keys, const Values& v, bool in, int from) const {
+        if (v.fours) {
+            return;
+        }
+        const uint16_t* row_at = keys + static_cast<size_t>(v.at) * D + from + 8 * u;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            Arch::copy_16(tile(j) + at(row, 4 * i + u), row_at + 32 * i, in ? 16 : 0);
+        }
+    }
+    // Writes the thread's share of tile j, where it is of a compressed row, as f16, by turns of distinct banks.
+    __device__ __forceinline__ void store(int j, const Values& v) const {
+        if (!v.fours) {
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int chunk = k ^ u;
+            const uint32_t word = chunk == 0 ? v.codes.x : chunk == 1 ? v.codes.y : chunk == 2 ? v.codes.z : v.codes.w;
+            const __half code = __ushort_as_half(((v.scales >> (8 * (chunk / 2))) & 0xff) << 7);
+            const __half2 scale = __half2half2(__hmul(code, __ushort_as_half(0x5C00)));
+            const uint2 low = A::four_fours(word, scale), high = A::four_fours(word >> 16, scale);
+            *reinterpret_cast<uint4*>(tile(j) + at(row, 4 * u + chunk)) = make_uint4(low.x, low.y, high.x, high.y);
+        }
+    }
+    // The softmax of `tiles` tiles of scores into ps, one after another as TileAttention's, after the sinks in mx;
+    // gives the lane's share of the sums. Needs every tile's maxima in red.
+    __device__ __forceinline__ void softmax(const float4 (&s)[LIST_TILES], int tiles, float (&mx)[2],
+                                            float (&sum)[2]) const {
+        sum[0] = sum[1] = warp == 0 && tq == 0 ? 1.0f : 0.0f;
+#pragma unroll
+        for (int j = 0; j < LIST_TILES; j++) {
+            if (j >= tiles) {
+                continue;
+            }
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int h = g + 8 * i;
+                const float* r = red + 64 * j + h;
+                const float top = fmaxf(fmaxf(mx[i], fmaxf(r[0], r[16])), fmaxf(r[32], r[48]));
+                const float a = __expf(mx[i] - top);
+                const float p0 = __expf((i == 0 ? s[j].x : s[j].z) - top), p1 = __expf((i == 0 ? s[j].y : s[j].w) - top);
+                mx[i] = top;
+                sum[i] = sum[i] * a + (p0 + p1);
+                *reinterpret_cast<uint32_t*>(ps + j * 16 * T + A::at_p(h, warp) + 2 * tq) = pack_halves(p0, p1);
+                if (warp == 0 && tq == 0) {
+                    al[16 * j + h] = a;
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 1);
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
+        }
+    }
+    // Each head's maximum of its scores of the warp's keys, a tile after another, into red.
+    __device__ __forceinline__ void maxima(const float4 (&s)[LIST_TILES]) const {
+#pragma unroll
+        for (int j = 0; j < LIST_TILES; j++) {
+            float m[2] = {fmaxf(s[j].x, s[j].y), fmaxf(s[j].z, s[j].w)};
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                m[i] = fmaxf(m[i], __shfl_xor_sync(0xffffffffu, m[i], 1));
+                m[i] = fmaxf(m[i], __shfl_xor_sync(0xffffffffu, m[i], 2));
+                if (tq == 0) {
+                    red[64 * j + 16 * warp + g + 8 * i] = m[i];
+                }
+            }
+        }
+    }
+    // acc = acc rescaled + P V of tile j, the warp's 32 dims, as TileAttention's.
+    __device__ __forceinline__ void add_values(int j, float (&acc)[4][4]) const {
+        const float lo = al[16 * j + g], hi = al[16 * j + g + 8];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            acc[c][0] *= lo;
+            acc[c][1] *= lo;
+            acc[c][2] *= hi;
+            acc[c][3] *= hi;
+        }
+#pragma unroll
+        for (int k = 0; k < T; k += 16) {
+            uint32_t pa[4];
+            Arch::ldmatrix_x4(pa, ps + j * 16 * T + A::at_p(r8, k / 8 + c8));
+#pragma unroll
+            for (int c = 0; c < 4; c += 2) {
+                uint32_t v[4];
+                Arch::ldmatrix_x4_trans(v, tile(j) + at(k + r8, 4 * warp + c + c8));
+                Arch::mma_f16(acc[c], pa, v[0], v[1]);
+                Arch::mma_f16(acc[c + 1], pa, v[2], v[3]);
+            }
+        }
+    }
+};
+
+// Block (token's 16 heads, SUM_DIMS dims): those dims of the outputs attend_tiles_block gives, from the `scores`
+// attend_scores left, with its bits: the same tiles in the same order. Into the heads' group's rows of `out`, or,
+// given `rows`, into the token's plain int8 rows, `cols` values of neighbouring heads each.
+template <Architecture Arch>
+__device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t* rows, int cols,
+                                                  const float4* scores, const uint16_t* keys,
+                                                  const uint8_t* compressed, int own, const unsigned* lists,
+                                                  const int* counts, int stride, const float* sinks,
+                                                  const float* rotations, int rope, int heads, int round) {
+    using S = TileSums<Arch>;
+    constexpr int T = S::T, D = S::D;
+    extern __shared__ __align__(16) float sm[];
+    const S a(sm);
+    const int blocks = heads / 16, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * 16;
+    const int from = blockIdx.y * SUM_DIMS;
+    const unsigned* sel = lists + static_cast<size_t>(t) * stride;
+    scores += (static_cast<size_t>(t) * blocks + h0 / 16) * LIST_TILES * 128 + a.tid;
+    // The scores, the list and the first tiles' rows load at once.
+    float4 s[LIST_TILES];
+#pragma unroll
+    for (int j = 0; j < LIST_TILES; j++) {
+        s[j] = scores[j * 128];
+    }
+    unsigned row_of[2 * HELD], entries[S::ENTRIES / 128];
+#pragma unroll
+    for (int j = 0; j < 2 * HELD; j++) {
+        const int k = j * T + a.row;
+        row_of[j] = k < stride ? sel[k] : 0u;
+    }
+#pragma unroll
+    for (int j = 0; j < S::ENTRIES / 128; j++) {
+        entries[j] = 128 * j + a.tid < stride ? sel[128 * j + a.tid] : 0u;
+    }
+    float mx[2] = {sinks[h0 + a.g], sinks[h0 + a.g + 8]};
+    const int n = counts[t], tiles = (n + T - 1) / T;
+    const auto in = [&](int j) { return j * T + a.row < n; };
+#pragma unroll
+    for (int j = 0; j < LIST_TILES; j++) {
+        s[j] = j < tiles ? s[j] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    }
+    // The first tiles land as f16; the codes of as many after them wait in registers.
+    typename S::Values first[HELD], next[HELD];
+#pragma unroll
+    for (int j = 0; j < HELD; j++) {
+        first[j] = a.codes(compressed, own, row_of[j], in(j), from);
+        a.copy(j, keys, first[j], in(j), from);
+        Arch::copies_grouped();
+    }
+#pragma unroll
+    for (int j = 0; j < HELD; j++) {
+        next[j] = a.codes(compressed, own, row_of[HELD + j], in(HELD + j), from);
+    }
+#pragma unroll
+    for (int j = 0; j < S::ENTRIES / 128; j++) {
+        a.listed[128 * j + a.tid] = entries[j];
+    }
+    a.maxima(s);
+#pragma unroll
+    for (int j = 0; j < HELD; j++) {
+        a.store(j, first[j]);
+    }
+    __syncthreads();
+    float sum[2], acc[4][4] = {};
+    a.softmax(s, tiles, mx, sum);
+    Arch::template copies_pending<HELD - 1>();
+    __syncthreads();
+    // Each pass: the sums of tile j, then tile j + HELD into its place.
+#pragma unroll 1
+    for (int base = 0; base < tiles; base += HELD) {
+#pragma unroll
+        for (int i = 0; i < HELD; i++) {
+            const int j = base + i, later = j + 2 * HELD;
+            if (j < tiles) {
+                a.add_values(j, acc);
+                __syncthreads();
+                a.store(j + HELD, next[i]);
+                a.copy(j + HELD, keys, next[i], in(j + HELD), from);
+                next[i] = a.codes(compressed, own, later < LIST_TILES ? a.listed[later * T + a.row] : 0u, in(later), from);
+                Arch::copies_grouped();
+                Arch::template copies_pending<HELD - 1>();
+                __syncthreads();
+            }
+        }
+    }
+    __syncthreads();
+    if (a.tq == 0) {
+        a.red[16 * a.warp + a.g] = sum[0];
+        a.red[16 * a.warp + a.g + 8] = sum[1];
+    }
+    __syncthreads();
+    const float* cs = rotations + static_cast<size_t>(t) * rope;
+    const auto largest = [](const float(&o)[4][2]) {
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            amax = fmaxf(amax, fabsf(o[k / 2][k % 2]));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        return fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    };
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        const int head = a.g + 8 * r, dims = from + 32 * a.warp;
+        const float f = 1.f / ((a.red[head] + a.red[16 + head]) + (a.red[32 + head] + a.red[48 + head]));
+        float o[4][2];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int d = dims + 8 * j + 2 * a.tq, off = D - rope;
+            const float v0 = acc[j][2 * r] * f, v1 = acc[j][2 * r + 1] * f;
+            const float2 by = d >= off ? *reinterpret_cast<const float2*>(cs + d - off) : make_float2(1.f, 0.f);
+            o[j][0] = v0 * by.x + v1 * by.y;
+            o[j][1] = v1 * by.x - v0 * by.y;
+        }
+        if (round) {
+            const float scale = pow2_ceil(fmaxf(largest(o), 1e-4f) * (1.0f / FP8_MAX));
+            const float inverse = pow2_inverse(scale);
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                float& value = o[k / 2][k % 2];
+                value = e4m3(fminf(fmaxf(value * inverse, -FP8_MAX), FP8_MAX)) * scale;
+            }
+        }
+        if (rows == nullptr) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                out.put_pair(t, h0 + head, D, dims + 8 * j + 2 * a.tq, o[j][0], o[j][1]);
+            }
+        } else {
+            // The group of 32 values as round_group rounds it, eight of them a lane.
+            const size_t at = (static_cast<size_t>(t) * heads + h0 + head) * D + dims;
+            uint8_t* row = rows + at / cols * int8_row_bytes(cols);
+            const int first = static_cast<int>(at % cols);
+            const float amax = largest(o), scale = amax / 127.0f;
+            float levels = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int one = amax == 0.0f ? 0 : __float2int_rn(o[j][0] / scale);
+                const int two = amax == 0.0f ? 0 : __float2int_rn(o[j][1] / scale);
+                levels += static_cast<float>(one + two);
+                *reinterpret_cast<uint16_t*>(row + first + 8 * j + 2 * a.tq) =
+                    static_cast<uint16_t>((one & 0xff) | (two & 0xff) << 8);
+            }
+            levels += __shfl_xor_sync(0xffffffffu, levels, 1);
+            levels += __shfl_xor_sync(0xffffffffu, levels, 2);
+            if (a.tq == 0) {
+                float* scales = reinterpret_cast<float*>(row + cols);
+                scales[first / 32] = scale;
+                scales[cols / 32 + first / 32] = levels * scale;
+            }
+        }
+    }
+}
+
 // A block takes 32 heads, or 16 for launches with a multiprocessor for each of their blocks.
 #define ATTEND_TILES(Arch)                                                                                       \
     ATTEND_TILES_OF(Arch, attend_tiles, 32)                                                                      \
-    ATTEND_TILES_OF(Arch, attend_tiles_few, 16)
+    ATTEND_TILES_OF(Arch, attend_tiles_few, 16)                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
+        attend_scores(float4* scores, const float* queries, const uint16_t* keys, const uint8_t* compressed,     \
+                      int own, const unsigned* lists, const int* counts, int stride, const float* rotations,     \
+                      int rope, int heads, float scale, int part) {                                              \
+        attend_scores_block<Arch>(scores, queries, keys, compressed, own, lists, counts, stride, rotations,      \
+                                  rope, heads, scale, part);                                                     \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(128)                                                            \
+        attend_sums(const __grid_constant__ HeadGroups out, uint8_t* rows, int cols, const float4* scores,       \
+                    const uint16_t* keys, const uint8_t* compressed, int own, const unsigned* lists,             \
+                    const int* counts, int stride, const float* sinks, const float* rotations, int rope,         \
+                    int heads, int round) {                                                                      \
+        attend_sums_block<Arch>(out, rows, cols, scores, keys, compressed, own, lists, counts, stride, sinks,    \
+                                rotations, rope, heads, round);                                                  \
+    }
 #define ATTEND_TILES_OF(Arch, name, HEADS)                                                                       \
     extern "C" __global__ void __launch_bounds__(HEADS * 8, 1)                                                   \
         name(const __grid_constant__ HeadGroups out, const float* queries, const uint16_t* keys,                 \

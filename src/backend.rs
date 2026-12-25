@@ -560,8 +560,18 @@ pub(crate) enum DeltaMany<K = Entry> {
 )]
 pub(crate) enum AttendWide<K = Entry> {
     /// In f16 on the tensor cores, a block 32 heads, or 16 in `few` while each block has a
-    /// multiprocessor of its own, either with `shared` bytes of shared memory.
-    Tiles { all: K, few: K, shared: u32 },
+    /// multiprocessor of its own, either with `shared` bytes of shared memory. A few tokens with
+    /// long lists go in two launches while all blocks of each run at once: `scores`, with as many
+    /// bytes, a block a part of a token's keys for 32 heads, then `sums`, a block some dims of 16
+    /// heads, of which a multiprocessor holds `held`.
+    Tiles {
+        all: K,
+        few: K,
+        shared: u32,
+        scores: K,
+        sums: K,
+        held: usize,
+    },
     /// In f32 as heads of any other width, in parts merged after.
     Parts,
 }

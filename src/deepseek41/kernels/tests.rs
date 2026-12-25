@@ -87,19 +87,31 @@ struct Case {
 }
 
 fn cases() -> impl Strategy<Value = Case> {
-    cases_of(select(vec![1_usize, 4, 9, 64]), head_shapes(), 0..10)
+    cases_of(select(vec![1_usize, 4, 9, 64]), head_shapes(), 0..10, None)
 }
 
 /// Cases `attend_tiles` takes: heads 512 wide, 32 to a block, with lists past a tile of 16 keys.
 fn tile_cases() -> impl Strategy<Value = Case> {
-    cases_of(select(vec![32_usize, 64]), Just((512, 64)), 0..40)
+    cases_of(select(vec![32_usize, 64]), Just((512, 64)), 0..40, None)
 }
 
-/// Cases of `heads` heads of `shapes`, with `compressed` compressed rows.
+/// Cases `attend_scores` and `attend_sums` take, with lists as long as they take.
+fn long_cases() -> impl Strategy<Value = Case> {
+    cases_of(
+        select(vec![32_usize, 64]),
+        Just((512, 64)),
+        0..40,
+        Some(640),
+    )
+}
+
+/// Cases of `heads` heads of `shapes`, with `compressed` compressed rows and lists of up to `keys`
+/// keys, or of each row once at most.
 fn cases_of(
     heads: impl Strategy<Value = usize>,
     shapes: impl Strategy<Value = (usize, usize)>,
     compressed: Range<usize>,
+    keys: Option<usize>,
 ) -> impl Strategy<Value = Case> {
     let sizes = (
         heads,
@@ -110,9 +122,9 @@ fn cases_of(
         0_u32..1000,
     );
     sizes.prop_flat_map(
-        |(heads, (head_dim, rope), window, tokens, compressed, start)| {
+        move |(heads, (head_dim, rope), window, tokens, compressed, start)| {
             let rows = window + tokens + compressed;
-            let list = vec(0..u32::try_from(rows).unwrap(), 1..=rows);
+            let list = vec(0..u32::try_from(rows).unwrap(), 1..=keys.unwrap_or(rows));
             (
                 vec(-1.0_f32..1.0, tokens * heads * head_dim),
                 vec(-1.0_f32..1.0, window * head_dim),
@@ -632,6 +644,41 @@ proptest! {
         let mut rounded = got;
         rounding::fp8(&mut rounded);
         prop_assert_eq!(bits(&case.on_tiles(kernels, true, 1, split, false)), bits(&rounded));
+    }
+
+    /// In two launches, the scores and then the sums, the tensor cores give the bits they give in
+    /// one, in groups, in f16 and as int8 rows.
+    #[test]
+    fn tiles_attend_in_two_launches_as_in_one(
+        kernels in kernels_in_tiles(),
+        case in long_cases(),
+        to in prop_oneof![
+            (select(vec![1_usize, 2, 8]), any::<bool>())
+                .prop_map(|(count, halves)| HeadsTo::Groups { count, halves }),
+            select(vec![512_usize, 4096]).prop_map(|width| HeadsTo::Int8 { width }),
+        ],
+        round in any::<bool>(),
+    ) {
+        let Some(kernels) = kernels else { return Ok(()) };
+        let bytes = |out: HeadRows| match out {
+            HeadRows::Int8 { rows, .. } => vec![kernels.gpu.download(&rows).unwrap()],
+            HeadRows::Groups(groups) => groups.iter().map(|group| match group {
+                Written::Halves(halves) => {
+                    let halves = kernels.gpu.download(halves).unwrap();
+                    halves.iter().flat_map(|v| v.to_le_bytes()).collect()
+                }
+                Written::Floats(floats) | Written::Rounded(floats, _) => {
+                    let floats = kernels.gpu.download(floats).unwrap();
+                    floats.iter().flat_map(|v| v.to_le_bytes()).collect()
+                }
+            }).collect(),
+        };
+        case.attended(kernels, |keys, queries, sinks, rotations, heads| {
+            let one = kernels.attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, None);
+            let two = kernels.attend_apart(queries, keys, sinks, rotations, heads, round, to);
+            assert!(bytes(one.unwrap()) == bytes(two.unwrap()), "the same bits in {to:?}");
+            Vec::new()
+        });
     }
 
     /// Written in f16, the tensor cores' groups hold their f32 outputs each rounded to the nearest
