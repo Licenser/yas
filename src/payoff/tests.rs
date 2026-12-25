@@ -76,34 +76,52 @@ fn drafted(plan: &Plan, chances: &[f32]) -> [usize; 2] {
     [made, plan.reads(&chances[..made])]
 }
 
-/// Milliseconds a token of `tokens` tokens of `text` on `machine`, read by `reader`.
-fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed: u64) -> f64 {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let (mut time, mut given) = (0.0, 0);
-    let mut after = false;
-    for at in 0.. {
-        if given >= tokens {
-            break;
+/// A text being decoded on a machine: where it stands.
+struct Decoding {
+    machine: Machine,
+    text: Text,
+    rng: StdRng,
+    /// The steps taken.
+    at: usize,
+    /// Whether the last step ran the drafter.
+    after: bool,
+}
+
+impl Decoding {
+    fn new(machine: Machine, text: Text, seed: u64) -> Self {
+        Self {
+            machine,
+            text,
+            rng: StdRng::seed_from_u64(seed),
+            at: 0,
+            after: false,
         }
-        let hits: [f64; BLOCK] = std::array::from_fn(|_| rng.random::<f64>().powf(1.0 / text.ease));
+    }
+
+    /// Takes a step that `reader` decides and learns from: its plan, the tokens it gave and its milliseconds.
+    fn step(&mut self, reader: &mut Reader) -> (Option<Plan>, usize, f64) {
+        let rng = &mut self.rng;
+        let ease = self.text.ease;
+        let hits: [f64; BLOCK] = std::array::from_fn(|_| rng.random::<f64>().powf(1.0 / ease));
         let kept_at_most = hits.iter().take_while(|p| rng.random_bool(**p)).count();
         let mut all = 1.0;
         let chances = hits.map(|p| {
-            all *= p.powf(text.boast);
+            all *= p.powf(self.text.boast);
             #[allow(clippy::cast_possible_truncation)]
             let chance = all as f32;
             chance
         });
-        let plan = match &reader {
+        let plan = match &*reader {
             Reader::Rule(rule) => rule.clone(),
             Reader::Payoff(payoff) => payoff.plan(BLOCK, None),
         };
         let drafts = plan.as_ref().map(|plan| drafted(plan, &chances));
         let [made, read] = drafts.unwrap_or([0, 0]);
         let kept = kept_at_most.min(read);
-        let took = machine.step(at, drafts, after, &mut rng);
-        after = drafts.is_some();
-        if let Reader::Payoff(payoff) = &mut reader {
+        let took = self.machine.step(self.at, drafts, self.after, rng);
+        self.after = drafts.is_some();
+        self.at += 1;
+        if let Reader::Payoff(payoff) = reader {
             payoff.push(Step {
                 plan: plan.as_ref(),
                 chances: drafts.map(|_| &chances[..made]),
@@ -111,11 +129,21 @@ fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed:
                 kept,
                 time: Duration::from_secs_f64(took / 1e3),
                 first: Duration::ZERO,
-                further: Duration::from_secs_f64(machine.further(made) / 1e3),
+                further: Duration::from_secs_f64(self.machine.further(made) / 1e3),
             });
         }
+        (plan, 1 + kept, took)
+    }
+}
+
+/// Milliseconds a token of `tokens` tokens of `text` on `machine`, read by `reader`.
+fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed: u64) -> f64 {
+    let mut decoding = Decoding::new(machine, text, seed);
+    let (mut time, mut given) = (0.0, 0);
+    while given < tokens {
+        let (_, gave, took) = decoding.step(&mut reader);
         time += took;
-        given += 1 + kept;
+        given += gave;
     }
     time / count(given)
 }
