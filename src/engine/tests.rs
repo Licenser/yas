@@ -1,4 +1,4 @@
-use super::ahead::Copying;
+use super::ahead::{Copying, copy_piece};
 use super::between::{Work, next};
 use super::learned::START;
 use super::queue::{Entry, queue};
@@ -704,16 +704,16 @@ fn a_conversation_copied_in_part_leaves_whole() {
     });
 }
 
-/// Copies made ahead while clients send a job in every other piece, and go once all are made.
+/// Copies made ahead in pieces of a given size while clients send a job in every other piece, and go once all are made.
 struct Interrupted {
-    copying: Copying,
+    most: Bytes,
     jobs: Option<Entry<usize>>,
     pieces: usize,
 }
 
 impl Work<Desk<'_, '_, '_, '_>> for Interrupted {
     fn slice(&mut self, desk: &mut Desk) -> bool {
-        if !self.copying.slice(desk) {
+        if copy_piece(desk, self.most).is_none() {
             self.jobs = None;
             return false;
         }
@@ -724,29 +724,34 @@ impl Work<Desk<'_, '_, '_, '_>> for Interrupted {
         true
     }
 
-    fn give_way(&mut self) {
-        self.copying.give_way();
-    }
+    fn give_way(&mut self) {}
 }
 
-/// A job that comes while a piece of a copy is made is taken right after that piece; the copy goes on after the job
-/// from where it stood, so that it takes no more pieces than one made without a break.
+/// A conversation that rests in its only slot, and the size of a piece that no large part of its copy fits in.
+fn resting<'m, 'g>(model: &'m mut Model<'g>) -> (Desk<'m, 'g, 'static, 'static>, Bytes) {
+    let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+    let mut read = having_read(model, &[0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3], &[6]);
+    let most = Bytes(read.sequence.copy_bytes().0 / 100);
+    idle.put(read, model);
+    (Desk { model, idle }, most)
+}
+
+/// A job that comes while a piece of a copy is made is taken right after that piece, also inside a part; the copy goes
+/// on after the job from where it stood, so that it takes no more pieces than one made without a break.
 #[test]
 fn a_job_waits_for_one_piece_of_a_copy() {
     on_each(|tiny| {
-        let model = &mut tiny.model;
-        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
-        idle.put(having_read(model, &read, &[6]), model);
-        let mut desk = Desk { model, idle };
-        let mut copying = Copying::new();
-        let whole = iter::from_fn(|| copying.slice(&mut desk).then_some(())).count();
+        let (mut desk, most) = resting(&mut tiny.model);
+        let parts = iter::from_fn(|| copy_piece(&mut desk, Bytes(usize::MAX))).count();
         let copied = desk.idle.taken();
+        desk.idle.gpu[0].conversation.sequence.drop_copy();
+        let whole = iter::from_fn(|| copy_piece(&mut desk, most)).count();
+        assert!(whole > parts, "{whole} pieces of {parts} parts and marks");
         desk.idle.gpu[0].conversation.sequence.drop_copy();
 
         let (entry, queue) = queue(1);
         let mut interrupted = Interrupted {
-            copying: Copying::new(),
+            most,
             jobs: Some(entry),
             pieces: 0,
         };
@@ -764,21 +769,17 @@ fn a_job_waits_for_one_piece_of_a_copy() {
 }
 
 /// A conversation is copied in pieces as long as no prompt waits, and at once where one takes its place: all of it
-/// where no piece was made, else what the pieces left.
+/// where no piece was made, else what the pieces left, also inside a part.
 #[test]
 fn a_copy_is_made_at_once_where_a_prompt_waits_for_it() {
     let files = deepseek41_files();
     let mut tiny = deepseek41(&files, &[]);
     let mut after = |pieces: usize| {
-        let model = &mut tiny.model;
-        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
-        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-        idle.put(having_read(model, &read, &[6]), model);
-        let mut desk = Desk { model, idle };
-        let mut copying = Copying::new();
+        let (mut desk, most) = resting(&mut tiny.model);
         steps();
-        let made = iter::from_fn(|| copying.slice(&mut desk).then_some(())).take(pieces);
-        let made = made.count();
+        let made = iter::from_fn(|| copy_piece(&mut desk, most))
+            .take(pieces)
+            .count();
         assert_eq!(
             steps(),
             Steps {
@@ -795,13 +796,17 @@ fn a_copy_is_made_at_once_where_a_prompt_waits_for_it() {
         assert_eq!(pieces, 0, "a prompt waits");
         (made, wholes, desk.idle.host[0].1)
     };
-    let (_, all, bytes) = after(0);
-    assert!(all > 2);
-    // The tiny model's parts have fewer bytes than a piece may.
-    for pieces in 1..=all {
-        assert_eq!(after(pieces), (pieces, all - pieces, bytes));
+    let (_, parts, bytes) = after(0);
+    let (all, none, same) = after(usize::MAX);
+    assert_eq!((none, same), (0, bytes));
+    assert!(all > parts, "{all} pieces of {parts} parts and marks");
+    let mut before = parts;
+    for pieces in 1..all {
+        let (made, wholes, same) = after(pieces);
+        assert_eq!((made, same), (pieces, bytes));
+        assert!((1..=before).contains(&wholes), "{wholes} left of {before}");
+        before = wholes;
     }
-    assert_eq!(after(usize::MAX), (all, 0, bytes));
 }
 
 /// A copy that is brought up to date counts all the memory it takes from its first piece on, so that no other copy

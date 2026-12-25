@@ -99,18 +99,24 @@ impl Copying {
     }
 }
 
+/// Copies at most `most` bytes more of a conversation that rests in `desk`, and gives how many; `None` where there is
+/// nothing to copy, or no room for it.
+pub(super) fn copy_piece(desk: &mut Desk, most: Bytes) -> Option<Bytes> {
+    let idle = &mut desk.idle;
+    // The system is asked for its memory once a copy, as that takes longer than a small piece.
+    let free = if idle.gpu.iter().any(Resting::begins) {
+        Bytes(idle.room().0.saturating_sub(idle.taken().0))
+    } else {
+        Bytes(0)
+    };
+    let mut resting = idle.gpu.iter_mut();
+    resting.find_map(|resting| resting.copy_piece(desk.model, free, most))
+}
+
 impl Work<Desk<'_, '_, '_, '_>> for Copying {
     fn slice(&mut self, desk: &mut Desk) -> bool {
-        let idle = &mut desk.idle;
-        // The system is asked for its memory once a copy, as that takes longer than a small piece.
-        let free = if idle.gpu.iter().any(Resting::begins) {
-            Bytes(idle.room().0.saturating_sub(idle.taken().0))
-        } else {
-            Bytes(0)
-        };
-        let (began, most) = (Instant::now(), self.pace.piece);
-        let mut resting = idle.gpu.iter_mut();
-        let copied = resting.find_map(|resting| resting.copy_piece(desk.model, free, most));
+        let began = Instant::now();
+        let copied = copy_piece(desk, self.pace.piece);
         if let Some(copied) = copied {
             self.pace.took(copied, began.elapsed());
         }
