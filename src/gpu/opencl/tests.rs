@@ -144,3 +144,34 @@ fn a_queue_waits_for_another() {
     second.wait(&[&filled]).unwrap();
     assert_eq!(downloaded(&second, at, 1 << 16), vec![3.0; 1 << 16]);
 }
+
+/// Two kernels, `late` writing a one after `steps` steps of a generator, `copy` copying a value.
+const LATE: &str = "
+__kernel void late(__global float* value, uint steps) {
+    uint next = 1u;
+    for (uint i = 0u; i < steps; ++i) {
+        next = next * 1664525u + 1013904223u;
+    }
+    *value = next == 0u ? 2.0f : 1.0f;
+}
+__kernel void copy(__global const float* from, __global float* to) { *to = *from; }
+";
+
+/// A launch alone starts once the last one of another queue has ended: it reads what that one wrote last.
+#[test]
+fn launches_alone_run_one_after_another() {
+    let Some(device) = device() else { return };
+    let context = Context::new(&device).unwrap();
+    let [first, second] = [(); 2].map(|()| Queue::new(&context, &Tracking::on(), false).unwrap());
+    let program = Arc::new(Program::build(&context, LATE, "").unwrap());
+    let [late, copy] = [c"late", c"copy"].map(|name| program.kernel(name).unwrap());
+    let [value, copied] = [&first, &second].map(|queue| uploaded(queue, &[0.0]));
+    let steps = Arg::Value((1_u32 << 22).to_le_bytes().to_vec());
+    // SAFETY: the arguments are the kernel's, its memory a float.
+    unsafe { first.launch_alone(&late, &[Arg::Memory(value), steps], [1; 3], [1; 3], 0) }.unwrap();
+    first.flush().unwrap();
+    let args = [Arg::Memory(value), Arg::Memory(copied)];
+    // SAFETY: as above.
+    unsafe { second.launch_alone(&copy, &args, [1; 3], [1; 3], 0) }.unwrap();
+    assert_eq!(downloaded(&second, copied, 1), [1.0]);
+}
