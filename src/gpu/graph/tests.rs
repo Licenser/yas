@@ -575,6 +575,29 @@ fn work_aside_that_fails_ends_there() {
     }
 }
 
+/// A GPU too full for an allocation hands the memory kept from earlier work back before it gives up, also where work
+/// beside other work asks.
+#[test]
+fn work_aside_hands_memory_back_on_a_full_gpu() {
+    let gpu = own_of_each_cuda_architecture().next().expect("a GPU");
+    let more_than_all = gpu.memory().unwrap().total.0;
+    let kept = || gpu.spare().kept.bytes();
+    let ask = || Ok::<_, GpuError>(gpu.zeroed::<u32>(more_than_all).err());
+    for aside in [false, true] {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        drop(gpu.zeroed::<u32>(256).unwrap());
+        assert!(kept() > Bytes(0), "aside: {aside}");
+        let refused = if aside {
+            gpu.fork(ask).unwrap().join()
+        } else {
+            ask()
+        };
+        assert!(refused.unwrap().is_some_and(|error| error.is_full()));
+        assert_eq!(kept(), Bytes(0), "aside: {aside}");
+    }
+}
+
 /// Work forked off queues no capture, whose launch would not wait for it.
 #[test]
 #[should_panic(expected = "a capture beside no work")]

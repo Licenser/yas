@@ -3552,11 +3552,9 @@ impl Gpu {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
             Some(at) => unsafe { stream.upgrade(at, len) },
             None if self.is_capturing() || self.stream.is_aside() => {
-                // SAFETY: the caller writes each value before reading it.
-                let slice = unsafe { self.capture.allocating.alloc::<T>(len) }?;
-                self.capture.allocating.synchronize()?;
+                let memory = self.memory_apart::<T>(len)?;
                 // SAFETY: the memory is `len` values, allocated before any work queued after.
-                unsafe { stream.upgrade(slice.leak(), len) }
+                unsafe { stream.upgrade(memory, len) }
             }
             // SAFETY: the caller writes each value before reading it.
             None => retrying(
@@ -3566,6 +3564,23 @@ impl Gpu {
             )?,
         };
         Ok(self.buffer(slice))
+    }
+
+    /// Memory for `len` values, there for work of any of this GPU's streams once given; a full GPU waits as in
+    /// [`Gpu::alloc_or`].
+    fn memory_apart<T: DeviceRepr>(&self, len: usize) -> Result<u64, GpuError> {
+        let allocating = &self.capture.allocating;
+        // SAFETY: the memory is given as an address, whose values its taker writes before reading them.
+        let alloc = || unsafe { allocating.alloc::<T>(len) };
+        let slice = if self.is_capturing() {
+            // TODO: have a pass whose capture meets a full GPU queued directly, as the stream of a running capture
+            // cannot be waited for.
+            alloc()?
+        } else {
+            retrying(alloc, || self.stream.synchronize(), || self.hand_back())?
+        };
+        allocating.synchronize()?;
+        Ok(slice.leak())
     }
 
     /// `slice` as a buffer of this GPU.
