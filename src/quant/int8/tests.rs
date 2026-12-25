@@ -1,5 +1,6 @@
 use super::{BLOCK, GROUP, Q8Blocks, Q8Token, native, product, quantized};
 use crate::quant::{Minimums, Rounding, WeightType, dequantize, rotate};
+use crate::tokens::TokenCount;
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -133,7 +134,7 @@ proptest! {
             vec(activations(blocks), 1..4),
         )),
     ) {
-        let blocks = Q8Blocks::new(kind, order.len(), tokens.len());
+        let blocks = Q8Blocks::new(kind, order.len(), TokenCount::of(tokens.len()));
         let mut got = None;
         for block in order {
             prop_assert!(got.is_none(), "tokens before the last block");
@@ -208,7 +209,7 @@ fn one_thread_rounds_each_block() {
             .collect()
     });
     let of_block = |block: usize| x.each_ref().map(|x| &x[block * BLOCK..][..BLOCK]).concat();
-    let blocks = Q8Blocks::new(kind, BLOCKS, x.len());
+    let blocks = Q8Blocks::new(kind, BLOCKS, TokenCount::of(x.len()));
     let at_once = Barrier::new(3);
     let round = |block: usize| {
         let x = of_block(block);

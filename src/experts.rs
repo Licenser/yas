@@ -2254,8 +2254,9 @@ impl<'a> Moe<'a> {
                         let x = inputs[e].get_or_init(|| rows(x, group));
                         let up = up.filter(|up| !up.reads_as(first));
                         let _ = prepared[e].set((first.prepare(x), up.map(|up| up.prepare(x))));
-                        let (blocks, rows) =
-                            (matrices.down.prepared_in_blocks(group.len()), first.rows());
+                        let tokens = TokenCount::of(group.len());
+                        let blocks = matrices.down.prepared_in_blocks(tokens);
+                        let rows = first.rows();
                         let part = if blocks.is_some() { BLOCK } else { rows };
                         let _ = by_parts[e].set((Parts::of(rows, part), blocks));
                     }
@@ -2471,14 +2472,13 @@ fn adds_of<'o>(
 /// The steps of the job of the experts `held` in memory, each expert's inner rows before any
 /// down rows.
 fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
-    let shapes = held
-        .iter()
-        .flat_map(|(group, m)| m.iter().map(|m| (*m, group.len())));
-    let split = Split::new(shapes);
+    let tokens = |group: &[Pick]| TokenCount::of(group.len());
+    let all = (held.iter()).flat_map(|(group, m)| m.iter().map(|m| (*m, tokens(group))));
+    let split = Split::new(all);
     let mut steps: Vec<Step> = (0..held.len()).map(Step::Prepare).collect();
     // A task's limits count the gate alone: with the up beside it, it reads about twice as much.
-    let inners: Vec<_> = (held.iter().map(|(group, m)| (m.inner()[0], group.len()))).collect();
-    let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, group.len()))).collect();
+    let inners: Vec<_> = (held.iter().map(|(group, m)| (m.inner()[0], tokens(group)))).collect();
+    let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, tokens(group)))).collect();
     let inner = |(expert, rows)| Step::Inner { expert, rows };
     let down = |(expert, rows)| Step::Down { expert, rows };
     steps.extend(split.cut(&inners).into_iter().map(inner));

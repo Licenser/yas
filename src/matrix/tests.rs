@@ -4,6 +4,7 @@ use crate::quant::fixture::drawn_stq;
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::stq::{Rate, Stq};
 use crate::quant::{TURNED, WeightType, dequantize};
+use crate::tokens::TokenCount;
 use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -198,7 +199,7 @@ proptest! {
         let matrices: Vec<_> = (shapes.iter())
             .map(|&(rows, blocks, tokens)| {
                 let bytes = &bytes[..rows * blocks * 34];
-                (Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap(), tokens)
+                (Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap(), TokenCount::of(tokens))
             })
             .collect();
         let row = |at: usize| shapes[at].1 * 34 * (shapes[at].2 + 1);
@@ -310,7 +311,8 @@ proptest! {
                     prop_assert_eq!(bits(got[t * rows + r]), bits(*want));
                 }
             }
-            let tasks = Split::new([(matrix, count)]).cut(&[(matrix, count)]);
+            let each = TokenCount::of(count);
+            let tasks = Split::new([(matrix, each)]).cut(&[(matrix, each)]);
             prop_assert!(tasks.iter().all(|(_, rows)| rows.start.is_multiple_of(TURNED)));
         }
     }
@@ -335,7 +337,8 @@ proptest! {
         let bytes: Vec<u8> = (0..rows * row).map(|_| rng.random()).collect();
         let x: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-2.0..2.0)).collect();
         let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
-        prop_assert!(Split::new([(matrix, count)]).cut(&[(matrix, count)]).len() > 1);
+        let each = TokenCount::of(count);
+        prop_assert!(Split::new([(matrix, each)]).cut(&[(matrix, each)]).len() > 1);
         let tokens = matrix.prepare(&x);
         let [mut alone, mut spread] = [0, 1].map(|_| vec![f32::NAN; rows * count]);
         matrix.products(0, &tokens, &mut alone);

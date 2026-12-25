@@ -16,6 +16,7 @@ use crate::quant::stq::{self, Rate, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of, weave};
 use crate::quickest::Quickest;
 use crate::threads::crew;
+use crate::tokens::TokenCount;
 use half::f16;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -67,7 +68,7 @@ pub struct Split {
 
 impl Split {
     /// The split of `matrices`, each beside how many tokens it multiplies, as one piece of work.
-    pub fn new<'m>(matrices: impl IntoIterator<Item = (Matrix<'m>, usize)>) -> Self {
+    pub fn new<'m>(matrices: impl IntoIterator<Item = (Matrix<'m>, TokenCount)>) -> Self {
         let total: usize = (matrices.into_iter())
             .map(|(matrix, tokens)| matrix.rows() * row_work(&matrix, tokens))
             .sum();
@@ -90,8 +91,9 @@ impl Split {
     /// The tasks of `matrices`, each beside how many tokens it multiplies, in their order: a
     /// matrix's index and some of its rows, whole runs of those that multiply together.
     #[must_use]
-    pub fn cut(self, matrices: &[(Matrix, usize)]) -> Vec<(usize, Range<usize>)> {
-        let work = |(matrix, tokens): &(Matrix, usize)| matrix.rows() * row_work(matrix, *tokens);
+    pub fn cut(self, matrices: &[(Matrix, TokenCount)]) -> Vec<(usize, Range<usize>)> {
+        let work =
+            |(matrix, tokens): &(Matrix, TokenCount)| matrix.rows() * row_work(matrix, *tokens);
         let mut left: usize = matrices.iter().map(work).sum();
         let mut tasks = Vec::new();
         for (at, (matrix, tokens)) in matrices.iter().enumerate() {
@@ -127,8 +129,8 @@ pub(crate) fn tasks() -> Tasks {
 }
 
 /// The work of a row of `matrix`: its bytes for each of `tokens` tokens, and once more to decode it.
-fn row_work(matrix: &Matrix, tokens: usize) -> usize {
-    matrix.layout.row_bytes() * (tokens + 1)
+fn row_work(matrix: &Matrix, tokens: TokenCount) -> usize {
+    matrix.layout.row_bytes() * (tokens.0 as usize + 1)
 }
 
 /// `rows` rows of `cols` values to decode, each row a run of whole blocks of one type.
@@ -607,7 +609,7 @@ impl<'a> Matrix<'a> {
     /// Room for `tokens` tokens that several threads prepare in blocks of [`int8::BLOCK`] values,
     /// where it takes them quantized.
     #[must_use]
-    pub fn prepared_in_blocks(&self, tokens: usize) -> Option<Q8Blocks> {
+    pub fn prepared_in_blocks(&self, tokens: TokenCount) -> Option<Q8Blocks> {
         let blocks = self.layout.cols / int8::BLOCK;
         match self.layout.form {
             Form::Rows(rows) if rows.product.is_some() => {
@@ -692,7 +694,8 @@ impl<'a> Matrix<'a> {
             self.products(0, &tokens, out);
             return;
         }
-        let run = self.learned(|quickest| quickest.pick(self.layout.rows * row_work(self, count)));
+        let work = self.layout.rows * row_work(self, TokenCount::of(count));
+        let run = self.learned(|quickest| quickest.pick(work));
         let started = run.timed.then(Instant::now);
         if run.way == ALONE {
             self.products(0, &tokens, out);
@@ -719,9 +722,10 @@ impl<'a> Matrix<'a> {
 
     /// Fills `out` with each row's products with `count` `tokens`, over the [`crew`].
     fn spread(&self, count: usize, tokens: &Tokens, out: &mut [f32]) {
-        let split = Split::new([(*self, count)]);
+        let each = TokenCount::of(count);
+        let split = Split::new([(*self, each)]);
         let mut rest = out;
-        let tasks = split.cut(&[(*self, count)]).into_iter().map(|(_, rows)| {
+        let tasks = split.cut(&[(*self, each)]).into_iter().map(|(_, rows)| {
             let (out, after) = mem::take(&mut rest).split_at_mut(rows.len() * count);
             rest = after;
             (rows, out)

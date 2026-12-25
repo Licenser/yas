@@ -2,6 +2,7 @@
 
 use super::{BLOCK, Q8Token};
 use crate::quant::{Minimums, WeightType};
+use crate::tokens::TokenCount;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -35,9 +36,9 @@ unsafe impl Sync for Places {}
 impl Q8Blocks {
     /// Room for `tokens` tokens of `blocks` blocks each, as [`Q8Token::of`] rounds them for `kind`.
     #[must_use]
-    pub fn new(kind: WeightType, blocks: usize, tokens: usize) -> Self {
+    pub fn new(kind: WeightType, blocks: usize, tokens: TokenCount) -> Self {
         // Left unwritten, so a block's memory moves only to the core that rounds it.
-        let mut tokens: Vec<Q8Token> = (0..tokens)
+        let mut tokens: Vec<Q8Token> = (0..tokens.0)
             .map(|_| Q8Token {
                 values: Vec::with_capacity(blocks * BLOCK),
                 scales: Vec::with_capacity(blocks),
