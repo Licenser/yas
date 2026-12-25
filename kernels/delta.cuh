@@ -66,6 +66,19 @@ struct Channel {
     float x, w[K], window[K - 1];
 };
 
+// Floats from a value head's matrix to the one of the next row of a row group in the same column, and from the head's
+// first to that of `row` and `column`: matrices lie row by row, but those of three updates a token as the scan's warps
+// hold them, whose 32 lanes load a line of 8 groups' rows, 4 columns each, at a time.
+template <int V, int U>
+constexpr int MATRIX_ROW = U == 3 ? 32 : V;
+template <int V, int U>
+__device__ __forceinline__ size_t matrix_at(int row, int column) {
+    if constexpr (U == 3) {
+        return column / 4 * 512 + row % 16 * 32 + row / 16 * 4 + column % 4;
+    }
+    return static_cast<size_t>(row) * V + column;
+}
+
 // One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. Outputs normalize behind the next
@@ -117,10 +130,9 @@ __device__ __forceinline__ void delta_scan(
             one.step = keyed ? (1 + U) * GROUPS * STRIDE : U * V;
             one.held = history + static_cast<size_t>(head) * (K - 1) * ALL + c;
             one.x = *one.in;
-#pragma unroll
-            for (int i = 0; i < K; ++i) {
-                one.w[i] = conv[channel * K + i];
-            }
+            static_assert(K == 4, "a channel's taps in one load");
+            const float4 taps = reinterpret_cast<const float4*>(conv)[channel];
+            one.w[0] = taps.x, one.w[1] = taps.y, one.w[2] = taps.z, one.w[3] = taps.w;
 #pragma unroll
             for (int i = 0; i < K - 1; ++i) {
                 one.window[i] = one.held[i * ALL];
@@ -133,11 +145,11 @@ __device__ __forceinline__ void delta_scan(
     const int beta_at = update * value_heads + head, decay_at = U * value_heads + head;
     const float bias = decays ? dt[head] : 0.0f, rate = decays ? a[head] : 0.0f;
 
-    float* const matrix = state + static_cast<size_t>(head) * D * V + static_cast<size_t>(group) * ROWS * V + column;
+    float* const matrix = state + static_cast<size_t>(head) * D * V + matrix_at<V, U>(group * ROWS, column);
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        m[r] = matrix[static_cast<size_t>(r) * V];
+        m[r] = matrix[r * MATRIX_ROW<V, U>];
     }
     const bool writes = group == 0;
     const float scale = writes ? norm[(GATE == Gate::FIRST ? head * V : 0) + column] : 0.0f;
@@ -289,7 +301,7 @@ __device__ __forceinline__ void delta_scan(
     float* const matrix_after = changes != nullptr ? next_state + (matrix - state) : matrix;
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        matrix_after[static_cast<size_t>(r) * V] = m[r];
+        matrix_after[r * MATRIX_ROW<V, U>] = m[r];
     }
 #pragma unroll
     for (int n = 0; n < PASSES; ++n) {
@@ -370,11 +382,11 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
             }
         }
     }
-    const size_t matrix = static_cast<size_t>(head) * D * V + static_cast<size_t>(group) * ROWS * V + column;
+    const size_t matrix = static_cast<size_t>(head) * D * V + matrix_at<V, U>(group * ROWS, column);
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        m[r] = state[matrix + static_cast<size_t>(r) * V];
+        m[r] = state[matrix + r * MATRIX_ROW<V, U>];
     }
     __syncthreads();
     for (int t = 0; t < tokens; ++t) {
@@ -391,7 +403,7 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
     }
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        next_state[matrix + static_cast<size_t>(r) * V] = m[r];
+        next_state[matrix + r * MATRIX_ROW<V, U>] = m[r];
     }
 }
 
@@ -832,7 +844,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         for (int n = 0; n < TILES; ++n) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                m[n][e] = matrix[(8 * n + 2 * tig + (e & 1)) * V + columns[e / 2]];
+                m[n][e] = matrix[matrix_at<V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])];
             }
         }
     }
@@ -1137,7 +1149,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
     for (int n = 0; n < TILES; ++n) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            matrix[(8 * n + 2 * tig + (e & 1)) * V + columns[e / 2]] = m[n][e];
+            matrix[matrix_at<V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])] = m[n][e];
         }
     }
     // The history: the last K - 1 rows' query, key and value channels.

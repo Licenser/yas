@@ -56,6 +56,14 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
 #define PASSES(D, V, U, GROUPS) ((CHANNELS(D, V, U) + (GROUPS) * (V) - 1) / ((GROUPS) * (V)))
 #define LANES_OF(D) ((D) < 32 ? (D) : 32)
 
+// Floats from a value head's matrix to the one of the next row of a row group in the same column, and from the head's
+// first to that of `row` and `column`: matrices lie row by row, but those of three updates a token as the scan's warps
+// hold them, whose 32 lanes load a line of 8 groups' rows, 4 columns each, at a time.
+#define MATRIX_ROW(V, U) ((U) == 3 ? 32 : (V))
+#define MATRIX_AT(V, U, row, column)                                                                               \
+    ((U) == 3 ? (size_t)((column) / 4 * 512 + (row) % 16 * 32 + (row) / 16 * 4 + (column) % 4)                     \
+              : (size_t)(row) * (V) + (column))
+
 // One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. An output is gated by a sigmoid once
@@ -113,9 +121,9 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
                 step[n] = keyed ? (1 + U) * GROUPS * STRIDE : U * V;                                               \
                 held[n] = history + (size_t)head * (K - 1) * ALL + c;                                              \
                 x[n] = *in[n];                                                                                     \
-                for (int i = 0; i < K; ++i) {                                                                      \
-                    w[n][i] = conv[channel * K + i];                                                               \
-                }                                                                                                  \
+                /* A channel's taps, K of 4, in one load. */                                                       \
+                const float4 taps = ((__global const float4*)conv)[channel];                                       \
+                w[n][0] = taps.x, w[n][1] = taps.y, w[n][2] = taps.z, w[n][3] = taps.w;                            \
                 for (int i = 0; i < K - 1; ++i) {                                                                  \
                     window[n][i] = held[n][i * ALL];                                                               \
                 }                                                                                                  \
@@ -126,10 +134,10 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
         const bool gates_head = update >= 0 && update < U, decays = update == 0;                                   \
         const int beta_at = update * value_heads + head, decay_at = U * value_heads + head;                        \
         const float bias = decays ? dt[head] : 0.0f, rate = decays ? a[head] : 0.0f;                               \
-        __global float* const matrix = state + (size_t)head * D * V + (size_t)group * ROWS * V + column;           \
+        __global float* const matrix = state + (size_t)head * D * V + MATRIX_AT(V, U, group * ROWS, column);       \
         float m[D / GROUPS];                                                                                       \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
-            m[r] = matrix[(size_t)r * V];                                                                          \
+            m[r] = matrix[r * MATRIX_ROW(V, U)];                                                                   \
         }                                                                                                          \
         const bool writes = group == 0;                                                                            \
         const float scale = writes ? norm[(GATES_FIRST ? head * V : 0) + column] : 0.0f;                           \
@@ -255,7 +263,7 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
         }                                                                                                          \
         __global float* const matrix_after = changes != 0 ? next_state + (matrix - state) : matrix;                \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
-            matrix_after[(size_t)r * V] = m[r];                                                                    \
+            matrix_after[r * MATRIX_ROW(V, U)] = m[r];                                                             \
         }                                                                                                          \
         for (int n = 0; n < PASSES(D, V, U, GROUPS); ++n) {                                                        \
             if (tid + n * THREADS < ALL) {                                                                         \
@@ -328,10 +336,10 @@ typedef struct {
                     from < K - 1 ? history[held + from * ALL] : change[(from - (K - 1)) * to_next + c];            \
             }                                                                                                      \
         }                                                                                                          \
-        const size_t matrix = (size_t)head * D * V + (size_t)group * ROWS * V + column;                            \
+        const size_t matrix = (size_t)head * D * V + MATRIX_AT(V, U, group * ROWS, column);                        \
         float m[D / GROUPS];                                                                                       \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
-            m[r] = state[matrix + (size_t)r * V];                                                                  \
+            m[r] = state[matrix + r * MATRIX_ROW(V, U)];                                                           \
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         for (int t = 0; t < tokens; ++t) {                                                                         \
@@ -345,7 +353,7 @@ typedef struct {
             }                                                                                                      \
         }                                                                                                          \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
-            next_state[matrix + (size_t)r * V] = m[r];                                                             \
+            next_state[matrix + r * MATRIX_ROW(V, U)] = m[r];                                                      \
         }                                                                                                          \
     }
 

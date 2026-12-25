@@ -355,6 +355,26 @@ fn forward(
     gpu.download(&y.into_floats()).unwrap()
 }
 
+/// The matrices of `held`, as the kernels' `matrix_at` lays them, each row by row.
+fn row_by_row(sizes: DeltaSizes, held: &[f32]) -> Vec<f32> {
+    let DeltaSizes {
+        key_dim,
+        value_dim,
+        updates,
+        ..
+    } = sizes;
+    let place = |(row, column): (usize, usize)| match updates {
+        3 => column / 4 * 512 + row % 16 * 32 + row / 16 * 4 + column % 4,
+        _ => row * value_dim + column,
+    };
+    let places = (0..key_dim).flat_map(|row| (0..value_dim).map(move |column| (row, column)));
+    let places: Vec<usize> = places.map(place).collect();
+    let heads = held.chunks_exact(places.len());
+    heads
+        .flat_map(|head| places.iter().map(|&at| head[at]))
+        .collect()
+}
+
 /// Calls of `calls` tokens one after another on each GPU match the reference's outputs and its
 /// state after the last.
 fn matches_the_reference(net: Net, calls: &[usize], tolerance: Tolerance) {
@@ -392,7 +412,7 @@ fn matches_the_reference(net: Net, calls: &[usize], tolerance: Tolerance) {
             from = range.end;
         }
         let recurrent = gpu.download(state.parts().held.recurrent.on_gpu()).unwrap();
-        let error = normalized_max(&recurrent, &reference.recurrent);
+        let error = normalized_max(&row_by_row(sizes, &recurrent), &reference.recurrent);
         assert!(
             error < tolerance.state,
             "{:?} {sizes:?} state: {error}",

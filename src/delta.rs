@@ -250,7 +250,8 @@ pub struct DeltaWeights {
 pub struct DeltaState {
     /// Per value head, by tap, the inputs of its query, key and value channels, oldest first.
     history: Part<f32>,
-    /// Per value head, its matrix, a row a key dimension.
+    /// Per value head, its matrix, a row a key dimension, or where a token updates it by three keys as
+    /// the kernels' `matrix_at` has it.
     recurrent: Part<f32>,
 }
 
