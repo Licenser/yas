@@ -10,7 +10,7 @@ use crate::gpu::{
     Buffer, Bytes, DeviceRepr, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue, Slice,
     View, int8_row_bytes,
 };
-use crate::products::Written;
+use crate::products::{ReadAs, Written};
 use crate::sequence::{Part, Walk};
 use half::f16;
 use std::mem;
@@ -486,8 +486,8 @@ impl<'g> Delta<'g> {
 
     /// The outputs of `tokens` tokens of a sequence in order, a row a token, from their rows of
     /// `projected` and `gates`, carrying `state` from the token before the first to the last; what
-    /// takes it back inside the call goes to `steps` where given. Where the outputs are read in
-    /// `int8`, a call whose kernel can round them along gives their int8 rows too.
+    /// takes it back inside the call goes to `steps` where given. The outputs come as the next product
+    /// is to `read_as` where the call's kernels write them so: in f16, or with their int8 rows.
     ///
     /// # Errors
     ///
@@ -503,13 +503,12 @@ impl<'g> Delta<'g> {
         gates: &Slice<f32>,
         tokens: usize,
         (state, steps): (&mut DeltaState, Option<&mut DeltaSteps>),
-        int8: bool,
+        read_as: ReadAs,
     ) -> Result<Written, GpuError> {
         let sizes = self.sizes;
         assert!(tokens > 0, "a token");
         let inputs = &Inputs::new(sizes, projected, gates, tokens);
-        // SAFETY: either form writes every token's every output.
-        let mut y = unsafe { self.gpu.unwritten(tokens * sizes.output()) }?;
+        let outputs = tokens * sizes.output();
         match (&self.many, steps) {
             (
                 DeltaMany::Chunks {
@@ -520,8 +519,11 @@ impl<'g> Delta<'g> {
                 },
                 None,
             ) if tokens >= *from => {
+                let halves = read_as == ReadAs::Halves;
+                // SAFETY: the walk writes every token's every output.
+                let mut y = unsafe { Written::unwritten(self.gpu, outputs, halves) }?;
                 self.walk((prep, walk, *shared), weights, inputs, state, &mut y)?;
-                Ok(Written::Floats(y))
+                Ok(y)
             }
             (_, steps) => {
                 assert!(
@@ -529,7 +531,9 @@ impl<'g> Delta<'g> {
                     "room for the steps"
                 );
                 // A block rounds the groups of its head alone.
-                let rounds = int8 && sizes.value_dim.is_multiple_of(INT8_GROUP);
+                let rounds = read_as == ReadAs::Int8 && sizes.value_dim.is_multiple_of(INT8_GROUP);
+                // SAFETY: the scan writes every token's every output.
+                let mut y = unsafe { self.gpu.unwritten(outputs) }?;
                 // SAFETY: the scan writes every byte of every token's row.
                 let rows = rounds.then(|| unsafe {
                     (self.gpu).unwritten::<u8>(tokens * int8_row_bytes(sizes.output()))
@@ -630,7 +634,7 @@ impl<'g> Delta<'g> {
         weights: &DeltaWeights,
         inputs: &Inputs,
         state: &mut DeltaState,
-        y: &mut Buffer<f32>,
+        y: &mut Written,
     ) -> Result<(), GpuError> {
         let (sizes, tokens) = (self.sizes, inputs.tokens);
         let (chunks, steps) = (tokens.div_ceil(sizes.chunk_tokens()), sizes.chunk_updates());
@@ -675,6 +679,8 @@ impl<'g> Delta<'g> {
             unsafe { prep.launch(config) }?;
             Ok(())
         })?;
+        let queue = y.queue();
+        let (y_at, written) = y.argument(&queue);
         let mut walk = self.gpu.launcher(walk);
         for rows in &inputs.rows {
             walk.arg(rows);
@@ -683,7 +689,7 @@ impl<'g> Delta<'g> {
         walk.arg(&images).arg(&matrices).arg(&scalars).arg(&ends);
         walk.arg(state.history.on_gpu_mut())
             .arg(state.recurrent.on_gpu_mut())
-            .arg(y);
+            .arg(&y_at);
         walk.arg(&key_heads).arg(&value_heads).arg(&tokens_in);
         for stride in &inputs.strides {
             walk.arg(stride);
@@ -701,7 +707,9 @@ impl<'g> Delta<'g> {
             // and writes its own history, matrix and outputs.
             unsafe { walk.launch(config) }?;
             Ok(())
-        })
+        })?;
+        drop(written);
+        Ok(())
     }
 }
 

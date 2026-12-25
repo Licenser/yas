@@ -35,7 +35,7 @@ use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
-use crate::products::{self, Written};
+use crate::products::{self, ReadAs, Written};
 use crate::quant::Rounding;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{Kernels, MoeParts, Projections, Route, RoutedRead, Write};
@@ -1650,18 +1650,18 @@ impl<'a> Model<'a> {
                 LayerState::Delta(state),
             ) => {
                 let (gpu, delta, held) = (self.gpu, &self.delta, (state, steps));
-                let int8 = products::read_int8(gpu, &[out], tokens);
+                let read_as = ReadAs::of(gpu, out, tokens);
                 let y = match projection {
                     Projection::Together(both) => {
                         let [rows, gated] = products::of_each(gpu, [both, gates], x)?;
                         let rows = Projected::Together(&rows);
-                        delta.forward(weights, rows, &gated, tokens, held, int8)
+                        delta.forward(weights, rows, &gated, tokens, held, read_as)
                     }
                     Projection::Apart([channels, gate]) => {
                         let matrices = [channels, gate, gates];
                         let [channels, gate, gated] = products::of_each(gpu, matrices, x)?;
                         let rows = Projected::Apart([&channels, &gate]);
-                        delta.forward(weights, rows, &gated, tokens, held, int8)
+                        delta.forward(weights, rows, &gated, tokens, held, read_as)
                     }
                 }?;
                 Ok((y, out))

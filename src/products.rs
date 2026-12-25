@@ -99,6 +99,28 @@ impl Written {
     }
 }
 
+/// The form in which a product reads tokens that a kernel can write in several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadAs {
+    Floats,
+    /// In plain int8 rows.
+    Int8,
+    Halves,
+}
+
+impl ReadAs {
+    /// The form in which `matrix` reads `tokens` tokens on `gpu`.
+    pub(crate) fn of(gpu: &Gpu, matrix: &Weights, tokens: usize) -> Self {
+        if matrix.takes_halves(gpu, tokens) {
+            Self::Halves
+        } else if matrix.takes_int8(gpu, tokens) {
+            Self::Int8
+        } else {
+            Self::Floats
+        }
+    }
+}
+
 /// Whether what writes `tokens` tokens for `matrices`, which all read them on `gpu`, is to write their
 /// plain int8 rows too: where one multiplies them from those, and none reads them in f16.
 pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {

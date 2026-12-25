@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "architecture.cuh"
+#include "halves.cuh"
 #include "int8.cuh"
 #include "reduce.cuh"
 
@@ -780,7 +781,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                                              const float* __restrict__ norm, const __half* __restrict__ keys,
                                              const __half* __restrict__ mats, const float4* __restrict__ scalars,
                                              const float2* __restrict__ ends, float* __restrict__ history,
-                                             float* __restrict__ state, float* __restrict__ y, int key_heads,
+                                             float* __restrict__ state, Written y, int key_heads,
                                              int value_heads, int tokens, size_t query_width, size_t key_width,
                                              size_t value_width, size_t gate_width, float eps) {
     constexpr int C = CHUNK<U>, L = STEPS<U>, HALF = C / 2, WARPS = V / 16, THREADS = 32 * WARPS, TILES = D / 8;
@@ -1065,11 +1066,12 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                 const int t = 8 * nt + 2 * tig + e;
                 if (t < n) {
                     const float by = rsqrtf(sum_of<WARPS>(partials + t * WARPS) / V + eps);
-                    float* const out = y + (t0 + t) * static_cast<size_t>(value_heads) * V + head * V;
+                    const size_t out = (t0 + t) * static_cast<size_t>(value_heads) * V + head * V;
 #pragma unroll
                     for (int side = 0; side < 2; ++side) {
                         const float normed = qs[nt][e + 2 * side] * by * scale[side];
-                        out[columns[side]] = GATE == Gate::LAST ? normed * sigmoid_of(z[nt][e + 2 * side]) : normed;
+                        y.put(out + columns[side],
+                              GATE == Gate::LAST ? normed * sigmoid_of(z[nt][e + 2 * side]) : normed);
                     }
                 }
             }
@@ -1170,7 +1172,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                             const float* __restrict__ conv, const float* __restrict__ norm,                          \
                             const __half* __restrict__ keys, const __half* __restrict__ mats,                        \
                             const float4* __restrict__ scalars, const float2* __restrict__ ends,                     \
-                            float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,           \
+                            float* __restrict__ history, float* __restrict__ state, Written y,                       \
                             int key_heads, int value_heads, int tokens, int query_width, int key_width,              \
                             int value_width, int gate_width, float eps) {                                            \
         delta_chunks<Arch, D, V, U, K, GATE>(queries, keys_in, values_in, output_gates, conv, norm, keys, mats,      \

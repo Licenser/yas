@@ -11,7 +11,7 @@ use crate::experts::matrices::Matrices;
 use crate::experts::{self, Expert, Picking, Router};
 use crate::gpu::{Buffer, DeviceRepr, Formed, Forms, Gpu, GpuError};
 use crate::probes;
-use crate::products::{self, Written};
+use crate::products::{self, ReadAs, Written};
 use crate::rows::Score;
 use crate::sequence::Walk;
 use crate::tensors::{TensorError, Tensors};
@@ -204,8 +204,8 @@ impl<'a> Net<'a> {
         let tokens = x.tokens().len() / self.gates.cols();
         let [q, k, v, gate, gates] = products::of_each(gpu, self.reading(), x.tokens())?;
         let each = Projected::Each([&q, &k, &v, &gate]);
-        let int8 = products::read_int8(gpu, &[&self.out], tokens);
-        delta.forward(&self.weights, each, &gates, tokens, held, int8)
+        let read_as = ReadAs::of(gpu, &self.out, tokens);
+        delta.forward(&self.weights, each, &gates, tokens, held, read_as)
     }
 }
 

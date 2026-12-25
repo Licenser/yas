@@ -1,9 +1,11 @@
 use super::{Delta, DeltaRules, DeltaSizes, DeltaState, DeltaWeights, OutputGate, Projected};
+use crate::backend::DeltaMany;
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
-use crate::products::Written;
+use crate::products::{ReadAs, Written};
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{STEP, Sequence};
 use crate::tokens::Position;
+use half::f16;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -347,7 +349,7 @@ fn forward(
             &gates,
             tokens.len(),
             (state, None),
-            false,
+            ReadAs::Floats,
         )
         .unwrap();
     gpu.download(&y.into_floats()).unwrap()
@@ -463,7 +465,14 @@ fn projections_apart_give_the_same_bits() {
                 let mut state = state(&delta);
                 let held = &mut state.parts_mut().held;
                 let y = delta
-                    .forward(&on_gpu, projected, &gates, tokens, (held, None), false)
+                    .forward(
+                        &on_gpu,
+                        projected,
+                        &gates,
+                        tokens,
+                        (held, None),
+                        ReadAs::Floats,
+                    )
                     .unwrap();
                 [
                     y.tokens().floats().unwrap(),
@@ -503,18 +512,57 @@ proptest! {
         let delta = Delta::new(gpu, sizes, rules).unwrap();
         let on_gpu = weights.on(gpu);
         let (projected, gates) = (gpu.upload(&projected).unwrap(), gpu.upload(&gates).unwrap());
-        let ran = |int8| {
+        let ran = |read_as| {
             let mut state = state(&delta);
             let held = &mut state.parts_mut().held;
             let rows = Projected::Together(&projected);
-            let y = delta.forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), int8).unwrap();
+            let y = delta.forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), read_as).unwrap();
             let kept = [y.tokens().floats().unwrap(), held.history.on_gpu(), held.recurrent.on_gpu()]
                 .map(|values| bits(&gpu.download(values).unwrap()));
             (y, kept)
         };
-        let ((_, want), (y, got)) = (ran(false), ran(true));
+        let ((_, want), (y, got)) = (ran(ReadAs::Floats), ran(ReadAs::Int8));
         prop_assert!(got == want, "{:?}", sizes);
         prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
+    }
+}
+
+/// Outputs that a call of many tokens writes in f16 are its floats rounded, and leave the history and the
+/// matrices at the same bits; a GPU that runs them a token at a time gives floats.
+#[test]
+fn halves_written_are_the_floats_rounded() {
+    let mut rng = StdRng::seed_from_u64(9);
+    for (sizes, rules) in [MODEL, THRICE] {
+        let tokens = 70;
+        let weights = Weights::drawn((sizes, rules), &mut rng);
+        let (projected, gates) = inputs(sizes, tokens, &mut rng);
+        for gpu in each_architecture() {
+            let delta = Delta::new(gpu, sizes, rules).unwrap();
+            let on_gpu = weights.on(gpu);
+            let [projected, gates] = [&projected, &gates].map(|rows| gpu.upload(rows).unwrap());
+            let ran = |read_as| {
+                let mut state = state(&delta);
+                let held = &mut state.parts_mut().held;
+                let rows = Projected::Together(&projected);
+                let y = delta
+                    .forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), read_as)
+                    .unwrap();
+                let kept = [held.history.on_gpu(), held.recurrent.on_gpu()]
+                    .map(|part| bits(&gpu.download(part).unwrap()));
+                (y, kept)
+            };
+            let ((floats, want), (halves, got)) = (ran(ReadAs::Floats), ran(ReadAs::Halves));
+            let floats = gpu.download(&floats.into_floats()).unwrap();
+            match (&halves, &delta.many) {
+                (Written::Halves(halves), _) => {
+                    let rounded: Vec<_> = floats.into_iter().map(f16::from_f32).collect();
+                    assert!(gpu.download(halves).unwrap() == rounded, "{sizes:?}");
+                }
+                (_, DeltaMany::Steps) => {}
+                _ => panic!("outputs in f16"),
+            }
+            assert!(got == want, "{sizes:?}");
+        }
     }
 }
 
@@ -626,7 +674,7 @@ proptest! {
                         (&mut state.parts_mut().held, Some(steps)),
                     );
                     let y = delta
-                        .forward(&on_gpu, projected, &gates, tokens, held, true)
+                        .forward(&on_gpu, projected, &gates, tokens, held, ReadAs::Int8)
                         .unwrap();
                     prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
                     let outputs = gpu.download(&y.into_floats()).unwrap();
