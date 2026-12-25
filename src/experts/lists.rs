@@ -166,6 +166,42 @@ impl PicksByExpert {
     }
 }
 
+/// The tokens of a pass that pick some of its experts, in order, each with a row of its own.
+pub(super) struct PickedTokens {
+    pub(super) tokens: List<u32>,
+    /// The row of each token of the pass, [`u32::MAX`] for one without.
+    rows: List<u32>,
+}
+
+impl PickedTokens {
+    /// Those of a pass of `tokens` tokens that `groups` are the picks of.
+    pub(super) fn of(groups: &[&[Pick]], tokens: usize) -> Self {
+        let mut rows = List::of_words();
+        rows.resize(tokens, u32::MAX);
+        for (_, token, _) in groups.iter().copied().flatten() {
+            rows[*token] = 0;
+        }
+        let mut picked = List::of_words();
+        for (token, row) in rows.iter_mut().enumerate() {
+            if *row == 0 {
+                *row = as_u32(picked.len());
+                picked.push(as_u32(token));
+            }
+        }
+        Self {
+            tokens: picked,
+            rows,
+        }
+    }
+
+    /// The row of `token`, one of them.
+    pub(super) fn row(&self, token: usize) -> usize {
+        let row = self.rows[token];
+        assert!(row != u32::MAX, "a row for each token");
+        row as usize
+    }
+}
+
 /// A token or a pick as the kernels count them.
 fn as_u32(at: usize) -> u32 {
     u32::try_from(at).expect("tokens and picks fit in u32")

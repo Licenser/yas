@@ -1,7 +1,8 @@
-use super::{List, PicksByExpert, by_expert};
+use super::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::{Choice, ExpertId, Pick, each_pick};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 
 proptest! {
     /// The flat lists of some experts' picks hold every pick in the experts' order, and each token's
@@ -38,6 +39,29 @@ proptest! {
             prop_assert_eq!(order, want);
         }
         prop_assert_eq!(each, most);
+    }
+
+    /// The tokens of some experts' picks are those that pick one of them, in order, and the row of
+    /// each is its place among them.
+    #[test]
+    fn picked_tokens_have_the_rows_of_their_order(
+        routes in vec(btree_set(0_u8..16, 0..4), 0..40),
+        left_out in btree_set(0_usize..16, 0..16),
+    ) {
+        let choice = |&e: &u8| Choice { expert: ExpertId(e.into()), weight: 1.0 };
+        let routes: Vec<Vec<Choice>> = (routes.iter())
+            .map(|experts| experts.iter().map(choice).collect())
+            .collect();
+        let picks = by_expert(each_pick(&routes), 16);
+        let groups: Vec<&[Pick]> = (picks.chunk_by(|a, b| a.0 == b.0))
+            .filter(|group| !left_out.contains(&group[0].0.0))
+            .collect();
+        let want: BTreeSet<usize> = groups.iter().copied().flatten().map(|pick| pick.1).collect();
+        let picked = PickedTokens::of(&groups, routes.len());
+        prop_assert!(picked.tokens.iter().map(|&token| token as usize).eq(want.iter().copied()));
+        for (row, &token) in want.iter().enumerate() {
+            prop_assert_eq!(picked.row(token), row);
+        }
     }
 
     /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.

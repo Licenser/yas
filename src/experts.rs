@@ -25,7 +25,7 @@ use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
 use crate::experts::limits::EARLY_TOKENS;
-use crate::experts::lists::{List, PicksByExpert, by_expert};
+use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
@@ -1163,16 +1163,14 @@ impl<'g> OnHost<'g> {
     ) -> Result<Self, GpuError> {
         let gpu = kernels.gpu;
         let floats = x.floats().expect("the tokens in f32");
-        let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
-        let mut listed: Vec<u32> = groups.iter().flat_map(|g| g.iter().map(token)).collect();
-        listed.sort_unstable();
-        listed.dedup();
-        if listed.len() == x.len() / dim {
+        let tokens = x.len() / dim;
+        let listed = PickedTokens::of(groups, tokens);
+        if listed.tokens.len() == tokens {
             let rows = gpu.queue_download(floats)?;
             let listed = Listed(None);
             return Ok(Self { rows, listed });
         }
-        let on_gpu = gpu.upload(&listed)?;
+        let on_gpu = gpu.upload(&listed.tokens)?;
         let rows = gpu.queue_download(&*kernels.gather_rows(floats, &on_gpu.slice(..), dim)?)?;
         let listed = Listed(Some((listed, on_gpu)));
         Ok(Self { rows, listed })
@@ -1180,21 +1178,17 @@ impl<'g> OnHost<'g> {
 }
 
 /// The tokens some rows are of, in order, here and on the GPU; every token when none.
-struct Listed(Option<(Vec<u32>, Buffer<u32>)>);
+struct Listed(Option<(PickedTokens, Buffer<u32>)>);
 
 impl Listed {
     /// How many rows they are, of `tokens` tokens in all.
     fn count(&self, tokens: usize) -> usize {
-        (self.0.as_ref()).map_or(tokens, |(listed, _)| listed.len())
+        (self.0.as_ref()).map_or(tokens, |(listed, _)| listed.tokens.len())
     }
 
     /// Which of the rows is token `token`'s.
     fn row(&self, token: usize) -> usize {
-        let Some((listed, _)) = &self.0 else {
-            return token;
-        };
-        let token = u32::try_from(token).expect("tokens fit in u32");
-        listed.binary_search(&token).expect("a row for each token")
+        (self.0.as_ref()).map_or(token, |(listed, _)| listed.row(token))
     }
 
     /// Adds `sums`, a row for each of the tokens, to their rows of `out` on the GPU of `kernels`.
