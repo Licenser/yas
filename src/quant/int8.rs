@@ -280,6 +280,26 @@ static IQ2_XXS_SIGNS: Signs = Signs::at(32, 7);
 /// `IQ2_XS` signs: each 16-bit word's top seven bits.
 static IQ2_XS_SIGNS: Signs = Signs::at(9, 16);
 
+/// Fills `$out` for each group of `$tokens`: with `$counted` where `$simd` has a loop for its count, else
+/// by `$any`.
+macro_rules! by_count {
+    ($simd:ident, |$tokens:ident, $out:ident| $counted:expr, $any:expr) => {
+        const { assert!($simd::COUNTED <= 8, "a loop for each count") }
+        for ($tokens, $out) in $tokens.chunks(GROUP).zip($out.chunks_mut(GROUP)) {
+            by_count!(1 2 3 4 5 6 7 8: $simd, $tokens, $out, $counted, $any);
+        }
+    };
+    ($($n:literal)*: $simd:ident, $tokens:ident, $out:ident, $counted:expr, $any:expr) => {
+        match $tokens.len() {
+            $($n if $n <= $simd::COUNTED => {
+                let $tokens = $tokens.first_chunk::<$n>().expect("a group's tokens");
+                $out.copy_from_slice(&$counted);
+            })*
+            _ => $any,
+        }
+    };
+}
+
 /// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's f16 scale,
 /// `unpack` what its sub-blocks share and `decode` its sub-blocks.
 ///
@@ -299,25 +319,14 @@ unsafe fn products<S: Simd, const B: usize, U>(
     unpack: impl Fn(&[u8; B]) -> U + Copy,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S> + Copy,
 ) {
-    const { assert!(S::COUNTED <= 8, "a loop for each count") }
-    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        macro_rules! counted {
-            ($($n:literal)*) => {
-                // The closures are moved in, so each inlines into the instruction set's wrapper.
-                match tokens.len() {
-                    $($n if $n <= S::COUNTED => {
-                        let tokens = tokens.first_chunk::<$n>().expect("a group's tokens");
-                        // SAFETY: the CPU has `S`'s instruction set.
-                        let products = unsafe { products_of(row, tokens, scale, unpack, decode) };
-                        out.copy_from_slice(&products);
-                    })*
-                    // SAFETY: the CPU has `S`'s instruction set.
-                    _ => unsafe { products_of_any(row, tokens, out, scale, unpack, decode) },
-                }
-            };
-        }
-        counted!(1 2 3 4 5 6 7 8);
-    }
+    // The closures are moved in, so each inlines into the instruction set's wrapper.
+    by_count!(
+        S,
+        // SAFETY: the CPU has `S`'s instruction set.
+        |tokens, out| unsafe { products_of(row, tokens, scale, unpack, decode) },
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { products_of_any(row, tokens, out, scale, unpack, decode) }
+    );
 }
 
 /// The [`products`] of `row` with a group of any count of tokens.
@@ -600,29 +609,50 @@ unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
+    scale: impl Fn(&[[u8; B]; N], usize) -> f32 + Copy,
+    levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes + Copy,
+) {
+    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { scaled_blocks_of_any::<S, B, N>(row, tokens, out, scale, levels) };
+    }
+}
+
+/// The products of [`scaled_blocks`] of a group of any count of tokens.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn scaled_blocks_of_any<S: Simd, const B: usize, const N: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
     scale: impl Fn(&[[u8; B]; N], usize) -> f32,
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes,
 ) {
     let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
-    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        let mut sums = [0.0_f32; GROUP];
-        for (b, blocks) in spans.iter().enumerate() {
-            let d: [f32; 8] = std::array::from_fn(|ib| scale(blocks, ib));
-            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(blocks, ib));
-            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
-            for (sum, token) in sums.iter_mut().zip(tokens) {
-                let (values, _) = token.values.as_chunks::<SUB>();
-                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
-                let totals = std::array::from_fn(|ib| unsafe {
-                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
-                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
-                });
-                *sum += token.scales[b] * scaled_total(unsafe { S::sums(totals) }, &d);
-            }
+    let mut sums = [0.0_f32; GROUP];
+    for (b, blocks) in spans.iter().enumerate() {
+        let d: [f32; 8] = std::array::from_fn(|ib| scale(blocks, ib));
+        let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(blocks, ib));
+        // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+        let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
+        for (sum, token) in sums.iter_mut().zip(tokens) {
+            let (values, _) = token.values.as_chunks::<SUB>();
+            let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
+            let totals = std::array::from_fn(|ib| unsafe {
+                let signed = S::sign(S::load(&values[ib]), levels[ib]);
+                S::add(S::zero(), magnitudes[ib], signed, S::ones())
+            });
+            *sum += token.scales[b] * scaled_total(unsafe { S::sums(totals) }, &d);
         }
-        out.copy_from_slice(&sums[..out.len()]);
     }
+    out.copy_from_slice(&sums[..out.len()]);
 }
 
 /// Products of rows of blocks of `B` bytes and 32 values: `scale` gives a block's scale and
@@ -640,11 +670,11 @@ unsafe fn small_blocks<S: Simd, const B: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    scale: impl Fn(&[u8; B]) -> f32,
-    levels: impl Fn(&[u8; B]) -> S::Bytes,
+    scale: impl Fn(&[u8; B]) -> f32 + Copy,
+    levels: impl Fn(&[u8; B]) -> S::Bytes + Copy,
 ) {
-    let scale = |blocks: &[[u8; B]; 8], ib: usize| scale(&blocks[ib]);
-    let levels = |blocks: &[[u8; B]; 8], ib: usize| levels(&blocks[ib]);
+    let scale = move |blocks: &[[u8; B]; 8], ib: usize| scale(&blocks[ib]);
+    let levels = move |blocks: &[[u8; B]; 8], ib: usize| levels(&blocks[ib]);
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, B, 8>(row, tokens, out, scale, levels) }
 }
