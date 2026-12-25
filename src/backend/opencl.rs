@@ -247,7 +247,8 @@ macro_rules! opencl_backend {
                 const {
                     &[
                         // Parts come without gates, which only a launch beside the experts makes ahead.
-                        // TODO: time them on an Arc card; the token counts are those of the NVIDIA cards.
+                        // TODO: time them on an Arc card: the counts are a 2080 Ti's for Qwen4-35B-A3B, whose write and read
+                        // took an A40 less apart, and an A40's for Flash-Next.
                         write_reads!(qwen4, Q4_K, 4 2048 256, 8, Some(2), None),
                         write_reads!(qwen4, Q6_K, 4 2048 256, 8, Some(2), None),
                         write_reads!(qwen4, Q8_0, 4 2048 256, 8, Some(2), None),

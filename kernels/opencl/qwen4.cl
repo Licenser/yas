@@ -119,6 +119,13 @@ HYPER_READ_UP(q8_0, Q8_0)
 // 16-byte loads of a round's int8 rows a thread makes, and the groups of its bottlenecks' rows it rounds.
 #define ROUND_LOADS 5
 #define ROUND_TURNS 2
+// Fails to compile where they are too few for a shape of streams.
+#define ROUND_FITS(COPIES, DIM, RANK)                                                                              \
+    typedef char RoundFits_##COPIES##_##DIM##_##RANK                                                               \
+        [PERSIST_ROUND * INT8_ROW_CHUNKS(COPIES * DIM) <= ROUND_LOADS * 32 * PERSIST_WARPS(COPIES, RANK) &&        \
+                 PERSIST_ROUND * ((RANK) / 32) <= ROUND_TURNS * PERSIST_WARPS(COPIES, RANK)                        \
+             ? 1                                                                                                   \
+             : -1];
 
 // The sense of the barrier's count `arrived`, read before the block first arrives: its top bit, flipped by each
 // barrier.
@@ -232,7 +239,6 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
         int4 low[INT8_ROW_BYTES(RANK) / 16];                                                                       \
         float sums[UP_SUMS(COPIES, RANK) * 32];                                                                    \
         float normed[COPIES * 32];                                                                                 \
-        float fresh[COPIES * NORM_RUNS(DIM) * 32];                                                                 \
     };
 
 // Pieces of 16 bytes of an int8 row's levels and scales.
@@ -244,7 +250,6 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
 // the mix each token's int8 row of the bottleneck and sums, and the normed streams.
 #define PERSIST_FEW(COPIES, DIM, RANK)                                                                             \
     union PersistFew_##COPIES##_##DIM##_##RANK {                                                                   \
-        float fresh[COPIES * NORM_RUNS(DIM) * 32];                                                                 \
         float normed[PERSIST_TOKENS * COPIES * 32];                                                                \
         int4 staged[PERSIST_ROUND * INT8_ROW_CHUNKS(COPIES * DIM)];                                                \
         float2 steps[(PERSIST_ROUND + 1) * PERSIST_WARPS(COPIES, RANK) * 32];                                      \
@@ -259,6 +264,8 @@ PERSIST_ONE(4, 2048, 256)
 PERSIST_ONE(4, 2560, 320)
 PERSIST_FEW(4, 2048, 256)
 PERSIST_FEW(4, 2560, 320)
+ROUND_FITS(4, 2048, 256)
+ROUND_FITS(4, 2560, 320)
 
 // The row of a block's copies' columns, 32 a copy, that a thread of `persist_mix` works on, `steps` times 64 columns of
 // the bottleneck long, and its first column: a row's steps in neighbouring lanes where a warp holds whole rows, else a
@@ -694,7 +701,8 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
             into[c] = APART && deals ? from_bf16(inject[copy * WIDTH + c * DIM + first_col]) : 0.0f;               \
         }                                                                                                          \
         if (WRITES) {                                                                                              \
-            persist_write_sums(write, streams, sums, DIM, COPIES, tokens, WARPS, holds, values, s->fresh);         \
+            persist_write_sums(write, streams, sums, DIM, COPIES, tokens, WARPS, holds, values,                    \
+                               (__local float*)s->staged);                                                         \
         } else {                                                                                                   \
             persist_norm_sums(streams, sums, DIM, COPIES, tokens);                                                 \
         }                                                                                                          \
