@@ -1,4 +1,4 @@
-use super::{Columns, Heads, Kernels, KeyRows, Picked, Split, Turn};
+use super::{COPIES, Columns, Heads, Kernels, KeyRows, Picked, Split, Turn, averaged};
 use crate::attention::fours;
 use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
@@ -605,6 +605,31 @@ proptest! {
         prop_assert_eq!(bits(&case.on_tiles(kernels, round, groups, split, true)), bits(&want));
     }
 
+    /// The copies of tokens' streams average on the GPU to the host's bits, into the columns named
+    /// and no others.
+    #[test]
+    fn streams_average_as_on_the_host(
+        architecture in architecture(),
+        tokens in 1_usize..5,
+        dim in select(vec![32_usize, 96, 256]),
+        (before, after) in (0_usize..3, 0_usize..3),
+        seed in vec(-4.0_f32..4.0, 4 * 4 * 256),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let streams = &seed[..tokens * COPIES * dim];
+        let at = Columns { width: (before + 1 + after) * dim, offset: before * dim };
+        let mut want = vec![-0.5; tokens * at.width];
+        let rows = averaged(streams, COPIES, dim);
+        for (row, out) in rows.chunks_exact(dim).zip(want.chunks_exact_mut(at.width)) {
+            out[at.offset..at.offset + dim].copy_from_slice(row);
+        }
+        let mut got = gpu.upload(&vec![-0.5; tokens * at.width]).unwrap();
+        let streams = gpu.upload(streams).unwrap();
+        kernels.average_streams(&streams.slice(..), dim, &mut got, at).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+    }
+
     /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of
     /// their positions, and the other slots keep theirs.
     #[test]
@@ -626,7 +651,8 @@ proptest! {
                 .copy_from_slice(&chunk[t * head_dim..(t + 1) * head_dim]);
         }
         let mut got = gpu.upload(&ring).unwrap();
-        kernels.store_window(&mut got, &gpu.upload(&chunk).unwrap(), Position(start), window).unwrap();
+        let chunk = gpu.upload(&chunk).unwrap();
+        kernels.store_window(&mut got, &chunk.slice(..), Position(start), window).unwrap();
         prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
 }

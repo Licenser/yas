@@ -1,4 +1,4 @@
-use super::{Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
+use super::{Hidden, Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
 use crate::deepseek41::config::{ARCHITECTURE, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -151,9 +151,10 @@ fn tapped(
             tokens: tapped.min(chunk),
             ..Taps::default()
         };
-        let got = model.forward_tapped(&tokens[start..start + chunk], &mut sequence, rows, taps);
+        let reader = &mut |rows: Hidden| hidden.extend(rows.on_host().unwrap());
+        let chunk_tokens = &tokens[start..start + chunk];
+        let got = model.forward_tapped(chunk_tokens, &mut sequence, rows, taps, reader);
         logits.extend(got.logits.into_iter().flat_map(Logits::into_all));
-        hidden.extend(got.hidden);
         start += chunk;
     }
     (logits, hidden)
@@ -214,7 +215,7 @@ fn handed(
             ..Taps::default()
         };
         let chunk = &tokens[start..start + chunk];
-        let got = model.forward_tapped(chunk, &mut sequence, Rows::Each, taps);
+        let got = model.forward_tapped(chunk, &mut sequence, Rows::Each, taps, &mut |_| ());
         for token in got.picks {
             for (layer, token) in picks.iter_mut().zip(token) {
                 layer.push(token);

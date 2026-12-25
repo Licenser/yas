@@ -12,7 +12,8 @@ use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
-    Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, int8_row_bytes,
+    Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, View,
+    int8_row_bytes,
 };
 use crate::products::{self, Written};
 use crate::rows::{Norm, RowKernels};
@@ -291,7 +292,8 @@ impl Attention<'_> {
             in_halves,
         )?;
         let ring = memory.windows[self.layer].on_gpu_mut();
-        let stored = gpu.fork(|| kernels.store_window(ring, &keys.floats, start, window))?;
+        let stored =
+            gpu.fork(|| kernels.store_window(ring, &keys.floats.slice(..), start, window))?;
         let out = self.project_out_on_gpu(kernels, &parts)?;
         stored.join()?;
         Ok(out)
@@ -437,8 +439,8 @@ impl Attention<'_> {
         }
     }
 
-    /// [`Attention::remember`] on the GPU of `kernels`, the layer's `vectors` and `memory` there;
-    /// `rotations` are those of the tokens' positions.
+    /// The keys [`Attention::remember`] stores of the tokens `x` from `start` on, on the GPU of
+    /// `kernels` with the layer's `vectors`; `rotations` are those of the tokens' positions.
     ///
     /// # Errors
     ///
@@ -446,22 +448,41 @@ impl Attention<'_> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or `memory` is not for this layer's stages.
-    pub fn remember_on_gpu(
+    /// When `x` is not whole tokens.
+    pub fn main_keys_on_gpu(
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
         x: &Slice<f32>,
         start: Position,
         rotations: &mut GpuTables,
-        memory: &mut Memory,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.len() / self.weights.kv.cols();
         let rotations = rotations.of(kernels.gpu, &self.rope, start, tokens)?;
         let mut keys = self.weights.kv.apply_on_gpu(kernels.gpu, x)?;
         self.finish_keys(kernels, vectors, &mut keys, &rotations, None)?;
+        Ok(keys)
+    }
+
+    /// Stores the `keys` of the tokens from `start` on in the layer's window of `memory`, on the
+    /// GPU of `kernels`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `keys` is not whole keys or `memory` is not for this layer's stages.
+    pub fn store_on_gpu(
+        &self,
+        kernels: &Kernels,
+        keys: &View<f32>,
+        start: Position,
+        memory: &mut Memory,
+    ) -> Result<(), GpuError> {
         let ring = memory.windows[self.layer].on_gpu_mut();
-        kernels.store_window(ring, &keys, start, self.sizes.window)
+        kernels.store_window(ring, keys, start, self.sizes.window)
     }
 
     /// [`Attention::draft`] of the tokens `x` of `block` on the GPU of `kernels`, the layer's

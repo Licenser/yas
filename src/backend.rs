@@ -279,6 +279,7 @@ group! {
         copy_columns,
         attend_part,
         attend_merge,
+        average_streams,
         store_window,
         fp4_rows,
         write_fours,

@@ -1081,6 +1081,42 @@ impl<'g> Kernels<'g> {
         Ok(out)
     }
 
+    /// Averages each token's [`COPIES`] copies in `streams`, as [`averaged`] does, into its row of
+    /// `out`, at the columns `at`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `streams` is not whole tokens, or `out` not a row for each.
+    pub(crate) fn average_streams(
+        &self,
+        streams: &View<f32>,
+        dim: usize,
+        out: &mut Slice<f32>,
+        at: Columns,
+    ) -> Result<(), GpuError> {
+        let tokens = streams.len() / (COPIES * dim);
+        assert_eq!(streams.len(), tokens * COPIES * dim, "whole tokens");
+        assert_eq!(out.len(), tokens * at.width, "a row a token");
+        assert!(at.offset + dim <= at.width, "columns within a row");
+        let sizes = [tokens, COPIES, dim, at.width].map(int);
+        let mut out = out.slice_mut(at.offset..);
+        let mut launch = self.gpu.launcher(&self.functions.average_streams);
+        launch.arg(streams).arg(&mut out);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(c"average_streams", 0, || {
+            // SAFETY: a thread reads a column of its token's streams and writes it to the token's
+            // row, which lies within `out`.
+            unsafe { launch.launch(spread(tokens * dim)) }?;
+            Ok(())
+        })
+    }
+
     /// Writes the keys in `chunk` of the tokens from `start`, the last `window` of them, into their
     /// slots of `ring`.
     ///
@@ -1094,7 +1130,7 @@ impl<'g> Kernels<'g> {
     pub fn store_window(
         &self,
         ring: &mut Slice<f32>,
-        chunk: &Slice<f32>,
+        chunk: &View<f32>,
         start: Position,
         window: usize,
     ) -> Result<(), GpuError> {
@@ -1115,6 +1151,22 @@ impl<'g> Kernels<'g> {
             Ok(())
         })
     }
+}
+
+/// The average of the `copies` copies, `dim` values each, of each token in `streams`.
+pub(crate) fn averaged(streams: &[f32], copies: usize, dim: usize) -> Vec<f32> {
+    let mut rows = vec![0.0; streams.len() / copies];
+    let count = f32::from(u8::try_from(copies).expect("copies are few"));
+    let tokens = streams.chunks_exact(copies * dim);
+    for (token, row) in tokens.zip(rows.chunks_exact_mut(dim)) {
+        for copy in token.chunks_exact(dim) {
+            (row.iter_mut().zip(copy)).for_each(|(row, value)| *row += value);
+        }
+        for value in row {
+            *value /= count;
+        }
+    }
+    rows
 }
 
 /// What `attend_merge` folds: the parts of `part` keys a token's head, `most_parts` slots each,

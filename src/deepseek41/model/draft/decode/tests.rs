@@ -8,6 +8,7 @@ use crate::payoff::{Chooser, Phase, Plan};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::slice;
 
 /// Room for a test's tokens and the drafts ahead of them.
 const CONTEXT: TokenCount = TokenCount(64);
@@ -154,6 +155,37 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
 fn on_card<'a>(tiny: &Reference, draft: &'a Reference, model: &Model, gpu: &'a Gpu) -> Drafter<'a> {
     let config = tiny.config();
     Drafter::load(draft.gguf(), &config, model.vocab(), Some(gpu)).unwrap()
+}
+
+/// A drafter on the GPU that runs the model drafts from what the passes leave there, a prompt's in
+/// one pass or several and a step's with drafts kept and refused, as one in memory beside the model
+/// in memory.
+#[test]
+fn a_drafter_reads_the_passes_on_its_gpu_as_in_memory() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (in_memory, spark) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let drafts = |model: &Model, drafter: &Drafter| {
+        let mut sequence = model.sequence();
+        let mut drafting = Drafting::new(drafter, Chooser::Always(Plan::Count(3)), CONTEXT);
+        drafting.read(model, &mut sequence, &tokens[..6]).unwrap();
+        let steps = tokens[6..].iter().map(|token| {
+            let next = drafting.next(model, &mut sequence, *token, Phase::Answer, Needs::All);
+            next.unwrap();
+            drafting.ahead().to_vec()
+        });
+        steps.collect::<Vec<_>>()
+    };
+    let want = drafts(&in_memory, &spark);
+    for gpu in one_card() {
+        for pass in [CONTEXT, TokenCount(4)] {
+            let gpus = slice::from_ref(&*gpu);
+            let config = tiny_model.config();
+            let model = Model::load(tiny_model.gguf(), config, gpus, pass, None).unwrap();
+            let drafter = on_card(&tiny_model, &draft_model, &model, &gpus[0]);
+            assert_eq!(drafts(&model, &drafter), want, "passes of {pass:?}");
+        }
+    }
 }
 
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that

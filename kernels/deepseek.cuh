@@ -608,6 +608,22 @@ extern "C" __global__ void __launch_bounds__(256)
     out.put(token, head, head_dim, d, value);
 }
 
+// Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's
+// row of `out`, `stride` floats a token. A thread a column.
+extern "C" __global__ void average_streams(const float* streams, float* out, int tokens, int copies, int dim,
+                                           int stride) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(tokens) * dim) {
+        return;
+    }
+    const size_t t = i / dim, j = i % dim;
+    float sum = 0.0f;
+    for (int copy = 0; copy < copies; ++copy) {
+        sum += streams[(t * copies + copy) * dim + j];
+    }
+    out[t * stride + j] = sum / static_cast<float>(copies);
+}
+
 // Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A
 // thread a float.
 extern "C" __global__ void store_window(float* ring, const float* chunk, int start, int tokens, int window,

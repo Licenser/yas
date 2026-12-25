@@ -9,7 +9,7 @@ mod tests;
 
 pub use fly::{Correction, FlyWeights, Fusion};
 
-use super::{Block, Model, OnGpu, Pending, Sequence, Taps, first_alone};
+use super::{Block, Hidden, Model, OnGpu, Pending, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::{DraftBlock, Memory};
 use crate::deepseek41::config::{self, AttentionSizes, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
@@ -224,18 +224,42 @@ impl Parts for Kept {
 /// A conversation as its drafter keeps it.
 pub type DraftMemory = sequence::Sequence<Kept>;
 
-/// What a pass hands the drafter for its last tokens.
+/// What a pass hands a `DFly2` drafter at a token.
 #[derive(Clone, Copy, Debug)]
 pub struct Handout<'h> {
-    /// The position of the last token.
+    /// The token's position.
     pub last: Position,
-    /// Each token's inputs to the target layers, as [`crate::deepseek41::model::Tapped`] holds
-    /// them.
-    pub hidden: &'h [f32],
-    /// The last token's row as the head read it.
+    /// The token's row as the head read it.
     pub normed: &'h [f32],
-    /// The last token's picks at the target layers.
+    /// The token's picks at the target layers.
     pub picks: &'h [Vec<usize>],
+}
+
+/// What a `DSpark` drafter reads of the tokens of a pass, for its windows.
+#[derive(Debug)]
+pub struct Read {
+    /// The position of the first token.
+    start: Position,
+    tokens: usize,
+    rows: ReadRows,
+}
+
+impl Read {
+    /// The positions of its tokens.
+    #[must_use]
+    pub(crate) fn positions(&self) -> Range<Position> {
+        let tokens = u32::try_from(self.tokens).expect("chunks fit in u32");
+        self.start..Position(self.start.0 + tokens)
+    }
+}
+
+/// The rows of [`Read`], one a token.
+#[derive(Debug)]
+enum ReadRows {
+    /// The tokens' inputs to the target layers.
+    Host(Vec<f32>),
+    /// Each stage's main keys, on the stages' card.
+    Card(Vec<Buffer<f32>>),
 }
 
 /// A draft block: the tokens the stages guess after the token the backbone picked, as far as they
@@ -592,24 +616,18 @@ impl<'a> Drafter<'a> {
         }
     }
 
-    /// Keeps in `memory` what the backbone handed out for its last tokens.
+    /// Keeps in `memory` what the backbone handed out at its last token.
     ///
     /// # Panics
     ///
-    /// As [`Drafter::remember`].
+    /// When the drafter is not [`Kind::DFly2`].
     pub fn keep(&self, handout: Handout, memory: &mut DraftMemory) {
-        let next = Position(handout.last.0 + 1);
-        if self.settings.kind == Kind::DSpark {
-            let width = self.settings.targets.len() * self.settings.stages.dim;
-            let tokens = u32::try_from(handout.hidden.len() / width).expect("chunks fit in u32");
-            self.remember(handout.hidden, Position(next.0 - tokens), memory);
-        } else {
-            memory.parts_mut().handed = Some(Handed {
-                normed: handout.normed.to_vec(),
-                picks: handout.picks.to_vec(),
-            });
-            memory.read_to(next);
-        }
+        assert_eq!(self.settings.kind, Kind::DFly2, "a DFly2 drafter");
+        memory.parts_mut().handed = Some(Handed {
+            normed: handout.normed.to_vec(),
+            picks: handout.picks.to_vec(),
+        });
+        memory.read_to(Position(handout.last.0 + 1));
     }
 
     /// The block the drafter drafts from `anchor`, the token the backbone picked after the last
@@ -638,30 +656,80 @@ impl<'a> Drafter<'a> {
         Some(self.fly(model, sequence, anchor, handed, plan))
     }
 
-    /// Writes into each stage's window the main keys of the tokens whose inputs to the target
-    /// layers `hidden` holds, as the backbone hands them out, at positions from `start` on.
+    /// Reads the tokens from `start` on, whose inputs to the target layers `hidden` holds, for
+    /// [`Drafter::remember`]: on a card the work is queued there.
     ///
     /// # Panics
     ///
-    /// When `hidden` is not whole tokens, `memory` is not this drafter's, or the card fails.
-    pub fn remember(&self, hidden: &[f32], start: Position, memory: &mut DraftMemory) {
-        if hidden.is_empty() {
-            return;
-        }
+    /// When `hidden` is not whole tokens, the drafter is not [`Kind::DSpark`], or a GPU fails.
+    #[must_use]
+    pub fn read_tokens(&self, hidden: Hidden, start: Position) -> Read {
         let Around::DSpark(weights) = &self.around else {
             panic!("a DSpark drafter");
         };
-        let width = weights.main.cols();
-        let tokens = u32::try_from(hidden.len() / width).expect("chunks fit in u32");
-        let next = Position(start.0 + tokens);
-        (memory.make_room(self.gpu(), next)).expect("the card holds the windows");
-        memory.read_to(next);
+        let rows = if let Some(card) = &self.on_card {
+            let keys = self.main_keys_on_card(card, weights, hidden, start);
+            ReadRows::Card(keys.expect("the card makes the keys"))
+        } else {
+            ReadRows::Host(hidden.on_host().expect("the GPU hands its rows over"))
+        };
+        let tokens = match &rows {
+            ReadRows::Host(hidden) => hidden.len() / weights.main.cols(),
+            ReadRows::Card(keys) => keys[0].len() / self.settings.stages.attention.head_dim,
+        };
+        Read {
+            start,
+            tokens,
+            rows,
+        }
+    }
+
+    /// Writes into each stage's window of `memory` the main keys of the tokens of `read` at
+    /// `positions`.
+    ///
+    /// # Panics
+    ///
+    /// When `read` lacks one of them, `memory` is not this drafter's, or the card fails.
+    pub fn remember(&self, read: &Read, positions: Range<Position>, memory: &mut DraftMemory) {
+        let Around::DSpark(weights) = &self.around else {
+            panic!("a DSpark drafter");
+        };
+        let start = positions.start;
+        let row = |at: Position| (at.0 - read.start.0) as usize;
+        let rows = row(start)..row(positions.end);
+        assert!(rows.end <= read.tokens, "tokens that were read");
+        (memory.make_room(self.gpu(), positions.end)).expect("the card holds the windows");
+        memory.read_to(positions.end);
         let windows = memory.parts_mut().windows.as_mut();
         let windows = windows.expect("a DSpark drafter's memory");
-        if let Some(card) = &self.on_card {
-            let kept = self.remember_on_card(card, weights, hidden, start, windows);
-            return kept.expect("the card keeps the windows");
+        match &read.rows {
+            ReadRows::Host(hidden) => {
+                let width = weights.main.cols();
+                let hidden = &hidden[rows.start * width..rows.end * width];
+                self.remember_in_memory(weights, hidden, start, windows);
+            }
+            ReadRows::Card(keys) => {
+                let card = self.on_card.as_ref().expect("the card of the keys");
+                let width = self.settings.stages.attention.head_dim;
+                for (stage, keys) in self.stages.iter().zip(keys) {
+                    let keys = keys.slice(rows.start * width..rows.end * width);
+                    (stage.attention)
+                        .store_on_gpu(&card.stages.kernels, &keys, start, windows)
+                        .expect("the card keeps the windows");
+                }
+            }
         }
+    }
+
+    /// Writes into each stage's window the main keys of the tokens from `start` on, whose inputs to
+    /// the target layers `hidden` holds, multiplied in memory.
+    fn remember_in_memory(
+        &self,
+        weights: &DraftWeights,
+        hidden: &[f32],
+        start: Position,
+        windows: &mut Memory,
+    ) {
         let main = &weights.main;
         let mut projected = vec![0.0; hidden.len() / main.cols() * main.rows()];
         main.apply(hidden, &mut projected);
@@ -676,15 +744,15 @@ impl<'a> Drafter<'a> {
         }
     }
 
-    /// [`Drafter::remember`] for `windows` on the card, queued there.
-    fn remember_on_card(
+    /// Each stage's main keys of the tokens from `start` on, whose inputs to the target layers
+    /// `hidden` holds, queued on the card.
+    fn main_keys_on_card(
         &self,
         card: &OnCard,
         weights: &DraftWeights,
-        hidden: &[f32],
+        hidden: Hidden,
         start: Position,
-        windows: &mut Memory,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Vec<Buffer<f32>>, GpuError> {
         let OnGpu {
             kernels,
             attention,
@@ -692,15 +760,14 @@ impl<'a> Drafter<'a> {
             ..
         } = &card.stages;
         let gpu = kernels.gpu;
-        let hidden = gpu.upload_filled(hidden.len(), |to| to.copy_from_slice(hidden))?;
-        let mut x = weights.main.apply_on_gpu(gpu, &hidden)?;
+        let mut x = weights.main.apply_on_gpu(gpu, &hidden.on_gpu(gpu)?)?;
         (kernels.rows).norm_rows(&mut x, &Norm::as_host(&card.main_norm, *eps))?;
         let mut rotations = GpuTables::default();
-        for (stage, vectors) in self.stages.iter().zip(attention) {
-            let attention = &stage.attention;
-            attention.remember_on_gpu(kernels, vectors, &x, start, &mut rotations, windows)?;
-        }
-        Ok(())
+        (self.stages.iter().zip(attention))
+            .map(|(stage, vectors)| {
+                (stage.attention).main_keys_on_gpu(kernels, vectors, &x, start, &mut rotations)
+            })
+            .collect()
     }
 
     /// The block the stages draft after `last`, the last position the windows of `memory` hold,

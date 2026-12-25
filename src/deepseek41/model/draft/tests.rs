@@ -1,8 +1,8 @@
 use super::decode::chances;
-use super::{Draft, DraftSettings, Drafter, Handed, Kind};
+use super::{Draft, DraftMemory, DraftSettings, Drafter, Handed, Kind};
 use crate::deepseek41::config::{self, ConfigError};
 use crate::deepseek41::fixture::{Reference, assert_close};
-use crate::deepseek41::model::Model;
+use crate::deepseek41::model::{Hidden, Model};
 use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
@@ -11,6 +11,7 @@ use crate::model_files::Value;
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
 use crate::tokens::{Position, TokenCount, TokenId};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The tiny model and its drafter.
@@ -40,14 +41,17 @@ fn drafts(drafter: &Drafter, model: &Model, prefilled: usize, plan: &Plan) -> Ve
     let tokens = tokens(&Reference::open("model.gguf"));
     let width = hidden.len() / tokens.len();
     let mut memory = drafter.memory();
-    drafter.remember(&hidden[..prefilled * width], Position(0), &mut memory);
+    let remember = |tokens: Range<usize>, memory: &mut DraftMemory| {
+        let rows = hidden[tokens.start * width..tokens.end * width].to_vec();
+        let read = drafter.read_tokens(Hidden::Host(rows), position(tokens.start));
+        drafter.remember(&read, read.positions(), memory);
+    };
+    if prefilled > 0 {
+        remember(0..prefilled, &mut memory);
+    }
     let mut drafts = Vec::new();
     for p in prefilled..tokens.len() {
-        drafter.remember(
-            &hidden[p * width..(p + 1) * width],
-            position(p),
-            &mut memory,
-        );
+        remember(p..p + 1, &mut memory);
         if p >= 1 && p + 1 < tokens.len() {
             drafts.push(drafter.draft(model, tokens[p + 1], position(p), &memory, plan));
         }

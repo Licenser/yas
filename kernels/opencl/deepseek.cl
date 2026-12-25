@@ -568,6 +568,22 @@ KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global c
     put(written, ((size_t)token * out.heads + head % out.heads) * head_dim + d, value);
 }
 
+// Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's
+// row of `out`, `stride` floats a token. A thread a column.
+KERNEL void average_streams(__global const float* streams, __global float* out, int tokens, int copies, int dim,
+                            int stride) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i >= (size_t)tokens * dim) {
+        return;
+    }
+    const size_t t = i / dim, j = i % dim;
+    float sum = 0.0f;
+    for (int copy = 0; copy < copies; ++copy) {
+        sum += streams[(t * copies + copy) * dim + j];
+    }
+    out[t * stride + j] = sum / (float)copies;
+}
+
 // Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A thread a
 // float.
 KERNEL void store_window(__global float* ring, __global const float* chunk, int start, int tokens, int window,
