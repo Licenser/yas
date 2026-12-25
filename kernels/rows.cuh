@@ -256,14 +256,16 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
 
 // Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
 // unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
-// read_streams does.
+// read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows of that read.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     write_and_read_streams(float* streams, const float* update, const float* beside, const float* turns,
-                           const float* weights, const float* norm, int count, int n, float eps, float* floats,
-                           __half* halves, uint8_t* plain, uint8_t* rotated) {
+                           int count, int n, const float* weights, const float* norm, float eps, float* floats,
+                           __half* halves, uint8_t* plain, uint8_t* rotated, const float* other_weights,
+                           const float* other_norm, float other_eps, float* other_floats, __half* other_halves,
+                           uint8_t* other_plain, uint8_t* other_rotated) {
     const size_t token = blockIdx.x;
     float* at = streams + token * count * n;
-    StreamRead read(weights, count);
+    StreamRead read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
     each_step(n, [&]<int STEP>(int j) {
         float held[MOST_STREAMS][NEIGHBOURS], added[NEIGHBOURS], turned[MOST_STREAMS][NEIGHBOURS];
         load_streams(at, count, n, j, held);
@@ -290,8 +292,15 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
             }
         }
         read.take<STEP>(turned, count);
+        if (other_weights != nullptr) {
+            other.take<STEP>(turned, count);
+        }
     });
     read.write(at, norm, token, count, n, eps, 0, 1, floats, halves, plain, rotated);
+    if (other_weights != nullptr) {
+        other.write(at, other_norm, token, count, n, other_eps, 0, 1, other_floats, other_halves, other_plain,
+                    other_rotated);
+    }
 }
 
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in

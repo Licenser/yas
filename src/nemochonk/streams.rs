@@ -60,6 +60,16 @@ struct Waiting<'w> {
     write: &'w Write,
 }
 
+impl Waiting<'_> {
+    fn as_kernels_take_it(&self) -> StreamWrite<'_> {
+        StreamWrite {
+            update: &self.update,
+            beside: self.beside.as_deref(),
+            weights: &self.write.0,
+        }
+    }
+}
+
 impl<'w> TokenStreams<'w> {
     /// The streams in `values`, `width` floats for each token.
     pub fn new(values: Buffer<f32>, width: usize) -> Self {
@@ -110,13 +120,29 @@ impl<'w> TokenStreams<'w> {
         let Some(waiting) = self.waiting.take() else {
             return read.of(kernels, &self.values, forms);
         };
-        let write = StreamWrite {
-            update: &waiting.update,
-            beside: waiting.beside.as_deref(),
-            weights: &waiting.write.0,
-        };
+        let write = waiting.as_kernels_take_it();
         let read = read.as_kernels_take_it();
-        kernels.write_and_read_streams(&mut self.values, &write, &read, forms)
+        let reads = [(read, forms)];
+        let [rows] = kernels.write_and_read_streams(&mut self.values, &write, reads)?;
+        Ok(rows)
+    }
+
+    /// The rows each of `reads` reads from them, in the forms given with it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn read_twice(
+        &mut self,
+        kernels: &RowKernels,
+        reads: [(&Read, Forms); 2],
+    ) -> Result<[Formed; 2], GpuError> {
+        let Some(waiting) = self.waiting.take() else {
+            let [first, second] = reads.map(|(read, forms)| read.of(kernels, &self.values, forms));
+            return Ok([first?, second?]);
+        };
+        let reads = reads.map(|(read, forms)| (read.as_kernels_take_it(), forms));
+        kernels.write_and_read_streams(&mut self.values, &waiting.as_kernels_take_it(), reads)
     }
 
     /// Makes the write that waits, if any.

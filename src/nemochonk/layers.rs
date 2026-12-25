@@ -33,7 +33,7 @@ pub enum LayerError {
 pub(super) struct Mixed<'a> {
     /// Where the layer stands among the model's.
     pub number: usize,
-    read: Read,
+    pub read: Read,
     mix: Mix<'a>,
     write: Write,
 }
@@ -131,8 +131,16 @@ impl<'a> Mixed<'a> {
         }
     }
 
-    /// Runs it with its `state` on the streams of tokens from position `start` on, a delta net's steps
-    /// kept where it is given room for them.
+    /// The forms in which it reads the `tokens` tokens from position `start` on, on `gpu`.
+    pub fn reads(&self, gpu: &Gpu, config: &Config, start: usize, tokens: usize) -> Forms {
+        match &self.mix {
+            Mix::Delta(net) => net.reads(gpu, tokens),
+            Mix::Attention(attention) => attention.reads(gpu, config, start, tokens),
+        }
+    }
+
+    /// Runs it with its `state` on the streams of tokens from position `start` on, or on `x` where they
+    /// are read already, a delta net's steps kept where it is given room for them.
     ///
     /// # Errors
     ///
@@ -143,21 +151,24 @@ impl<'a> Mixed<'a> {
         delta: &Delta,
         config: &Config,
         (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut TokenStreams<'w>,
+        (streams, x): (&mut TokenStreams<'w>, Option<Formed>),
         start: usize,
     ) -> Result<(), GpuError> {
         let (rows, gpu) = (&kernels.rows, kernels.rows.gpu);
         let tokens = streams.tokens();
+        let read = || match x {
+            Some(x) => Ok(x),
+            None => streams.read(rows, &self.read, self.reads(gpu, config, start, tokens)),
+        };
         let (y, out) = match (&self.mix, state) {
             (Mix::Delta(net), LayerState::Delta(state)) => {
                 probes::mixer_start(c"delta net", self.number, tokens);
-                let x = streams.read(rows, &self.read, net.reads(gpu, tokens))?;
+                let x = read()?;
                 (net.forward(gpu, delta, &x, (state, steps))?, &net.out)
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
-                let forms = attention.reads(gpu, config, start, tokens);
-                let x = streams.read(rows, &self.read, forms)?;
+                let x = read()?;
                 let y = attention.forward(kernels, config, held, x.tokens(), start)?;
                 (y, &attention.out)
             }

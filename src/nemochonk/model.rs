@@ -801,35 +801,47 @@ struct Pass<'p, 'a> {
 }
 
 impl<'p, 'a> Pass<'p, 'a> {
-    /// Runs the mixer of `mixed`.
-    fn mix(&mut self, mixed: &'p Mixed<'a>) -> Result<(), GpuError> {
+    /// Runs the mixer of `mixed`, on `x` where the streams are read for it already.
+    fn mix(&mut self, mixed: &'p Mixed<'a>, x: Option<Formed>) -> Result<(), GpuError> {
         let (model, at) = (self.model, mixed.number - self.first);
         let (kernels, delta, config) = (&model.kernels, &model.delta, &model.config);
         let steps = self.steps.get_mut(at).and_then(Option::as_mut);
         let state = (&mut self.states[at], steps);
-        mixed.run(kernels, delta, config, state, &mut self.streams, self.start)
+        let streams = (&mut self.streams, x);
+        mixed.run(kernels, delta, config, state, streams, self.start)
     }
 
     /// Runs a layer without experts, its mixer alone where nothing reads what it gives.
     fn run_plain(&mut self, layer: &'p Plain<'a>) -> Result<(), GpuError> {
-        self.mix(&layer.mixed)?;
+        self.mix(&layer.mixed, None)?;
         if self.reaches[layer.mixed.number - self.first].experts == 0 {
             return Ok(());
         }
         layer.run_dense(&self.model.kernels, &mut self.streams)
     }
 
-    /// Runs the mixer of `block` and then its shared expert, whose outputs it gives.
-    fn mix_and_share(&mut self, block: &'p Block<'a>) -> Result<Buffer<f32>, GpuError> {
+    /// Runs the mixer of `block`, on `x` as [`Pass::mix`], and then its shared expert, whose outputs it
+    /// gives.
+    fn mix_and_share(
+        &mut self,
+        block: &'p Block<'a>,
+        x: Option<Formed>,
+    ) -> Result<Buffer<f32>, GpuError> {
         let (moe, rows) = (&block.moe, &self.model.kernels.rows);
         let forms = moe.shared.reads(rows.gpu, self.tokens());
-        let x = self.mix_and_read(block, forms)?;
+        let x = self.mix_and_read(block, x, forms)?;
         moe.shared.alone_on_gpu(rows, x.tokens())
     }
 
-    /// Runs the mixer of `block` and gives what its shared expert reads after it, in `forms`.
-    fn mix_and_read(&mut self, block: &'p Block<'a>, forms: Forms) -> Result<Formed, GpuError> {
-        self.mix(&block.mixed)?;
+    /// Runs the mixer of `block`, on `x` as [`Pass::mix`], and gives what its shared expert reads after
+    /// it, in `forms`.
+    fn mix_and_read(
+        &mut self,
+        block: &'p Block<'a>,
+        x: Option<Formed>,
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
+        self.mix(&block.mixed, x)?;
         probes::moe_start(block.mixed.number, self.tokens());
         let rows = &self.model.kernels.rows;
         self.streams.read(rows, &block.moe.read_shared, forms)
@@ -853,18 +865,23 @@ impl<'p, 'a> Pass<'p, 'a> {
         let (rows, order) = (&model.kernels.rows, &model.order);
         let forms = moe.reads(rows.gpu, tokens);
         let (routed, shared) = if let Some(read) = &moe.read {
-            let x = self.streams.read(rows, read, forms)?;
             if held.picks_here(&moe.routed, tokens) {
                 // The routed experts read the streams before the mixer, so they run beside it.
+                let mixed = &block.mixed;
+                let next = mixed.reads(rows.gpu, &model.config, self.start, tokens);
+                let reads = [(read, forms), (&mixed.read, next)];
+                let [x, next] = self.streams.read_twice(rows, reads)?;
                 let routed = || moe.start(rows, held, &x, order);
-                rows.gpu.beside(routed, || self.mix_and_share(block))?
+                rows.gpu
+                    .beside(routed, || self.mix_and_share(block, Some(next)))?
             } else {
+                let x = self.streams.read(rows, read, forms)?;
                 let routed = moe.start(rows, held, &x, order)?;
-                (routed, self.mix_and_share(block)?)
+                (routed, self.mix_and_share(block, None)?)
             }
         } else {
             let forms = forms | moe.shared.reads(rows.gpu, tokens);
-            let x = self.mix_and_read(block, forms)?;
+            let x = self.mix_and_read(block, None, forms)?;
             let routed = moe.start(rows, held, &x, order)?;
             (routed, moe.shared.alone_on_gpu(rows, x.tokens())?)
         };
@@ -957,6 +974,6 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         for layer in &block.before {
             self.run_plain(layer)?;
         }
-        self.mix(&block.mixed)
+        self.mix(&block.mixed, None)
     }
 }

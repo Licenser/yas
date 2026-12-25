@@ -219,18 +219,22 @@ KERNEL void write_streams(__global float* streams, __global const float* update,
 
 // Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
 // unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
-// read_streams does.
+// read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows of that read.
 KERNEL void write_and_read_streams(__global float* streams, __global const float* update,
-                                   __global const float* beside, __global const float* turns,
-                                   __global const float* weights, __global const float* norm, int count, int n,
-                                   float eps, __global float* floats, __global ushort* halves, __global uchar* plain,
-                                   __global uchar* rotated) {
+                                   __global const float* beside, __global const float* turns, int count, int n,
+                                   __global const float* weights, __global const float* norm, float eps,
+                                   __global float* floats, __global ushort* halves, __global uchar* plain,
+                                   __global uchar* rotated, __global const float* other_weights,
+                                   __global const float* other_norm, float other_eps, __global float* other_floats,
+                                   __global ushort* other_halves, __global uchar* other_plain,
+                                   __global uchar* other_rotated) {
     __local float partial[32];
     const size_t token = blockIdx_x;
     const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
     __global float* at = streams + token * count * n;
-    struct Reading read;
+    struct Reading read, other;
     begin_reading(&read, weights, count);
+    begin_reading(&other, other_weights, other_weights == 0 ? 0 : count);
     for (int step = 0; first + step * stretch < n; ++step) {
         const int j = first + step * stretch;
         float4 held[MOST_STREAMS];
@@ -242,7 +246,7 @@ KERNEL void write_and_read_streams(__global float* streams, __global const float
         if (beside != 0) {
             added = fadd4_rn(added, vload4(0, beside + token * n + j));
         }
-        float4 sums = (float4)(0.0f);
+        float4 sums = (float4)(0.0f), other_sums = (float4)(0.0f);
         for (int to = 0; to < count; ++to) {
             __global const float* by = turns + to * (count + 1);
             float4 turned = fmul4_rn((float4)(by[count]), added);
@@ -251,10 +255,16 @@ KERNEL void write_and_read_streams(__global float* streams, __global const float
             }
             vstore4(turned, 0, at + (size_t)to * n + j);
             sums = fma((float4)(read.by[to]), turned, sums);
+            other_sums = fma((float4)(other.by[to]), turned, other_sums);
         }
         take_sums(&read, sums, step);
+        take_sums(&other, other_sums, step);
     }
     write_reading(&read, at, norm, token, count, n, eps, 0, 1, partial, floats, halves, plain, rotated);
+    if (other_weights != 0) {
+        write_reading(&other, at, other_norm, token, count, n, other_eps, 0, 1, partial, other_floats, other_halves,
+                      other_plain, other_rotated);
+    }
 }
 
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in

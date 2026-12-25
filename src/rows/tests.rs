@@ -237,13 +237,13 @@ proptest! {
         assert_close(&gpu.download(&on_gpu).unwrap(), &written, 1e-5, "written");
     }
 
-    /// Rows and those beside them, written to the streams and then read in one launch, leave the streams
-    /// and give the rows of an addition, a write and a read, bit for bit.
+    /// Rows and those beside them, written to the streams and then read once or twice in one launch,
+    /// leave the streams and give the rows of an addition, a write and reads, bit for bit.
     #[test]
     fn streams_are_written_and_read_in_one_launch_as_in_several(
         architecture in architecture(),
         (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..9),
-        (forms, besides) in (forms(), any::<bool>()),
+        (forms, besides) in ([forms(), forms()], any::<bool>()),
         seed in any::<u64>(),
     ) {
         let kernels = kernels_of(architecture);
@@ -252,20 +252,28 @@ proptest! {
         let streams = || drawn(0, tokens * count * n, 3.0);
         let mut update = drawn(1, tokens * n, 3.0);
         let beside = besides.then(|| drawn(2, tokens * n, 3.0));
-        let (turns, by, norm) = (drawn(3, count * (count + 1), 1.5), drawn(4, count, 2.0), drawn(5, n, 1.5));
-        let read = StreamRead { weights: &by, norm: &norm, eps: 1e-5 };
-        let forms = rounded_in_whole_runs(forms, n);
-        let (mut apart, mut at_once) = (streams(), streams());
+        let turns = drawn(3, count * (count + 1), 1.5);
+        let (by, norm) = ([4, 5].map(|nth| drawn(nth, count, 2.0)), [6, 7].map(|nth| drawn(nth, n, 1.5)));
+        let read = |nth: usize, eps| {
+            let read = StreamRead { weights: &by[nth], norm: &norm[nth], eps };
+            (read, rounded_in_whole_runs(forms[nth], n))
+        };
+        let reads = || [read(0, 1e-5), read(1, 1e-2)];
+        let (mut apart, mut at_once, mut once) = (streams(), streams(), streams());
         let write = StreamWrite { update: &update, beside: beside.as_deref(), weights: &turns };
-        let got = kernels.write_and_read_streams(&mut at_once, &write, &read, forms).unwrap();
+        let got = kernels.write_and_read_streams(&mut at_once, &write, reads()).unwrap();
+        let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)]).unwrap();
         if let Some(beside) = &beside {
             kernels.add(&mut update, beside).unwrap();
         }
         kernels.write_streams(&mut apart, &update, &turns, n).unwrap();
-        let want = kernels.read_streams(&apart, &read, forms).unwrap();
-        prop_assert_eq!(rows_in(gpu, &got), rows_in(gpu, &want), "read, {:?}", forms);
-        let [got, want] = [&at_once, &apart].map(|streams| bits(&gpu.download(streams).unwrap()));
-        prop_assert_eq!(got, want, "written");
+        let want = reads().map(|(read, forms)| kernels.read_streams(&apart, &read, forms).unwrap());
+        let [got, want] = [got, want].map(|rows| rows.map(|rows| rows_in(gpu, &rows)));
+        prop_assert_eq!(&got, &want, "read, {:?}", forms);
+        prop_assert_eq!(&rows_in(gpu, &alone), &want[0], "read once, {:?}", forms[0]);
+        let written = [&at_once, &once, &apart].map(|streams| bits(&gpu.download(streams).unwrap()));
+        prop_assert_eq!(&written[0], &written[2], "written");
+        prop_assert_eq!(&written[1], &written[2], "written, read once");
     }
 
     /// A stream's input row pairs the normed embedding with the stream normed by its own part, and the
