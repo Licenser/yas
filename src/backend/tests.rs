@@ -1,4 +1,12 @@
 use super::AttendHeld;
+#[cfg(feature = "cuda")]
+use super::{Ada, Ampere, Backend, Blackwell, ExpertsFew, FewBlocks, Turing, Warps, kib};
+#[cfg(feature = "cuda")]
+use crate::kernels::ampere::matrix::INT8_EXPERTS_FEW_128;
+#[cfg(feature = "cuda")]
+use crate::quant::WeightType;
+#[cfg(feature = "cuda")]
+use crate::tokens::TokenCount;
 
 /// A pass runs with its queries in registers past the whole blocks a multiprocessor that its backend
 /// states for the precision of the rows and for one key head or more.
@@ -15,4 +23,41 @@ fn queries_go_to_registers_past_the_stated_blocks() {
         assert_eq!(held.outrun(bytes, key_heads, 10), [true, false]);
         assert_eq!(held.outrun(bytes + 1, key_heads, 10), [true, true]);
     }
+}
+
+/// Every choice of blocks for a prompt's experts of few tokens has the threads that its tables need.
+#[cfg(feature = "cuda")]
+#[test]
+fn chosen_blocks_fill_their_tables() {
+    let backends: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada, &Blackwell];
+    for backend in backends {
+        for &kind in WeightType::ALL {
+            for few in [backend.experts_few(kind), backend.experts_few_halves(kind)] {
+                let loaded = few.map(|few| few.load(Ok::<_, ()>).unwrap());
+                assert_eq!(loaded.is_some(), few.is_some(), "{kind:?}");
+            }
+        }
+    }
+}
+
+/// Blocks of 4 warps leave half of a table of 256 signs empty, so they do not load.
+#[cfg(feature = "cuda")]
+#[test]
+#[should_panic(expected = "256 threads fill the tables")]
+fn blocks_too_small_for_their_tables_do_not_load() {
+    let blocks = FewBlocks {
+        kernel: INT8_EXPERTS_FEW_128,
+        most: TokenCount(32),
+        warps: Warps(4),
+        warp_bytes: kib(3),
+        tables: kib(4),
+        shared: kib(100),
+    };
+    let few = ExpertsFew {
+        narrow: blocks,
+        wide: blocks,
+        wide_from: 1024,
+        outruns_spread: true,
+    };
+    let _ = few.load(Ok::<_, ()>);
 }

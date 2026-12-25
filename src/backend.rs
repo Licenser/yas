@@ -222,13 +222,32 @@ pub(crate) struct FewBlocks<K = Entry> {
     pub(crate) shared: Bytes,
 }
 
+/// The most entries of a decoder's table of signs, of which each thread of a block writes one.
+const SIGN_ENTRIES: u32 = 256;
+
+impl<K> FewBlocks<K> {
+    /// Whether a block has the threads to fill the tables that it decodes with.
+    const fn fills_tables(&self) -> bool {
+        self.tables.0 == 0 || self.warps.threads() >= SIGN_ENTRIES
+    }
+}
+
 impl ExpertsFew {
     /// The kernels with what `load` makes of them.
+    ///
+    /// # Panics
+    ///
+    /// When a block has fewer threads than its tables need: its products would be wrong.
     pub(crate) fn load<L, E>(
         self,
         load: impl Fn(Entry) -> Result<L, E>,
     ) -> Result<ExpertsFew<L>, E> {
         let loaded = |blocks: FewBlocks| {
+            assert!(
+                blocks.fills_tables(),
+                "{SIGN_ENTRIES} threads fill the tables, not those of {:?}",
+                blocks.warps
+            );
             Ok(FewBlocks {
                 kernel: load(blocks.kernel)?,
                 most: blocks.most,
