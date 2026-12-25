@@ -165,9 +165,9 @@ impl<'w> TokenStreams<'w> {
         self.values.len() / self.width
     }
 
-    /// Whether a write waits for the read after it, which then makes both in one launch.
-    pub fn joins(&self, kernels: &RowKernels) -> bool {
-        !self.writes.at_once && self.joined(kernels)
+    /// Whether a write waits for the reads after it.
+    pub fn waits(&self) -> bool {
+        self.writes.waits()
     }
 
     /// Whether a pass of their tokens makes a write in the launch of the reads after it.

@@ -47,6 +47,34 @@ fn a_waiting_write_is_not_made_at_once_afterwards() {
     writes.make_at_once(true);
 }
 
+/// A block captured after one whose writes were made at once finds none waiting, and its own wait again.
+#[test]
+fn no_write_waits_for_a_block_after_one_captured_ahead() {
+    let mut writes = Writes::default();
+    // The first block is queued up to its routes: its mixer's write is made by the shared expert's read.
+    assert_eq!(writes.before_reads(true), Waited::Nothing);
+    assert_eq!(writes.write("first mixer"), None);
+    assert_eq!(writes.before_reads(true), Waited::Joined("first mixer"));
+    // The second is captured while the first waits for its routes, and runs whole.
+    writes.make_at_once(true);
+    assert_eq!(writes.before_reads(true), Waited::Nothing);
+    assert_eq!(writes.write("second mixer"), Some("second mixer"));
+    assert_eq!(writes.before_reads(true), Waited::Nothing);
+    assert_eq!(writes.write("second experts"), Some("second experts"));
+    // The first block's routes are back: its experts' write is queued, then the capture is launched.
+    assert_eq!(writes.write("first experts"), Some("first experts"));
+    writes.make_at_once(false);
+    // The third is captured after the second: its experts' read is a launch alone, its mixer's another.
+    assert!(!writes.waits());
+    assert_eq!(writes.before_reads(true), Waited::Nothing);
+    assert_eq!(writes.write("third mixer"), None);
+    assert_eq!(writes.before_reads(true), Waited::Joined("third mixer"));
+    assert_eq!(writes.write("third experts"), None);
+    // The fourth reads for its experts and its mixer in the launch that makes that write.
+    assert!(writes.waits());
+    assert_eq!(writes.before_reads(true), Waited::Joined("third experts"));
+}
+
 /// What a pass does with its streams, one step at a time.
 #[derive(Clone, Copy, Debug)]
 enum Step {

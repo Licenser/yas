@@ -884,7 +884,8 @@ impl<'p, 'a> Pass<'p, 'a> {
         let (routed, shared) = if let Some(read) = &moe.read {
             // The routed experts read the streams before the mixer writes, so they can run beside it.
             let mixed = &block.mixed;
-            let (x, next) = if self.streams.joins(rows) {
+            let (x, next) = if self.streams.waits() {
+                // The launch that makes the write reads for the mixer too.
                 let next = mixed.reads(rows.gpu, &model.config, self.start, tokens);
                 let reads = [(read, forms), (&mixed.read, next)];
                 let [x, next] = self.streams.read_twice(rows, reads)?;
