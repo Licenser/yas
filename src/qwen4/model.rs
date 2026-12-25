@@ -132,12 +132,7 @@ enum Mix<'a> {
 impl<'a> Mix<'a> {
     /// The forms in which it reads `tokens` tokens on `gpu`.
     fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
-        let multiplied = products::forms(gpu, &self.reading(), tokens);
-        match self {
-            Self::Delta { .. } => multiplied,
-            // The index reads f32.
-            Self::Attention(_) => multiplied | Forms::FLOATS,
-        }
+        products::forms(gpu, &self.reading(), tokens)
     }
 
     /// The matrices that read its input.
@@ -146,7 +141,7 @@ impl<'a> Mix<'a> {
             Self::Delta {
                 projection, gates, ..
             } => projection.matrices().iter().chain([gates]).collect(),
-            Self::Attention(a) => vec![&a.q, &a.k, &a.v],
+            Self::Attention(a) => vec![&a.q, &a.k, &a.v, &a.indexer.q, &a.indexer.k],
         }
     }
 }
@@ -1710,9 +1705,8 @@ impl<'a> Model<'a> {
         let alone = (2..=FEW).contains(&tokens);
         // So do more whose picked blocks no mask tells apart.
         let lists = alone || !AttentionKernels::masks(self.config.indexer.ratio);
-        let floats = x.floats().expect("the tokens in f32");
         // The index reads the tokens alone, so a capture runs it beside the heads.
-        let index = gpu.fork(|| self.index(indexer, floats, index_keys, blocks, start, lists))?;
+        let index = gpu.fork(|| self.index(indexer, x, index_keys, blocks, start, lists))?;
         let [full, new_keys, new_values] = products::of_each(gpu, [q, k, v], x)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -1800,7 +1794,7 @@ impl<'a> Model<'a> {
     fn index(
         &self,
         indexer: &Indexer,
-        x: &Slice<f32>,
+        x: Tokens,
         index_keys: &mut Part<f16>,
         blocks: &mut Buffer<f32>,
         start: usize,
@@ -1877,7 +1871,7 @@ impl<'a> Model<'a> {
     fn index_queries(
         &self,
         indexer: &Indexer,
-        x: &Slice<f32>,
+        x: Tokens,
         start: usize,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, i) = (self.gpu, &self.config.indexer);
