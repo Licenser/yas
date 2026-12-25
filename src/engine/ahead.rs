@@ -39,12 +39,14 @@ impl<'d, 'a> Resting<'d, 'a> {
                 return false;
             }
         }
-        model.save_part(sequence).unwrap_or_else(|err| {
+        let copied = model.save_piece(sequence, Bytes(usize::MAX));
+        let copied = copied.unwrap_or_else(|err| {
             tracing::warn!("cannot copy a conversation ahead of time: {err}");
             sequence.drop_copy();
             self.copies = false;
-            false
-        })
+            None
+        });
+        copied.is_some()
     }
 }
 

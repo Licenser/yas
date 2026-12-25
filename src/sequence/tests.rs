@@ -218,8 +218,8 @@ enum Event {
     Mark,
     /// Back to the last mark at or before this share of the tokens read.
     Rewind(f64),
-    /// So many parts of its copy in host memory brought up to date.
-    Copy(usize),
+    /// So many pieces of its copy in host memory made, of as many bytes at most.
+    Copy(usize, Bytes),
     /// To host memory and back.
     Away,
 }
@@ -230,7 +230,7 @@ fn event() -> impl Strategy<Value = Event> {
         3 => (2..=STEP, 0.0..1.0).prop_map(|(tokens, kept)| Event::Step(tokens, kept)),
         2 => Just(Event::Mark),
         1 => (0.0..1.2).prop_map(Event::Rewind),
-        2 => (0_usize..12).prop_map(Event::Copy),
+        2 => (0_usize..12, 1_usize..2000).prop_map(|(pieces, most)| Event::Copy(pieces, Bytes(most))),
         1 => Just(Event::Away),
     ]
 }
@@ -297,10 +297,16 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
                     marks.retain(|mark| *mark <= back);
                 }
             }
-            Event::Copy(parts) => {
-                let more = (0..parts).all(|_| sequence.save_part(gpu).unwrap());
-                prop_assert!(parts == 0 || sequence.saving(), "under way or done");
-                if !more {
+            Event::Copy(pieces, most) => {
+                let mut left = pieces;
+                while left > 0
+                    && let Some(copied) = sequence.save_piece(gpu, most).unwrap()
+                {
+                    prop_assert!(copied.0 <= most.0.max(size_of::<f32>()));
+                    left -= 1;
+                }
+                prop_assert!(pieces == 0 || sequence.saving(), "under way or done");
+                if left > 0 {
                     prop_assert_eq!(sequence.copied(), sequence.copy_bytes());
                 }
             }
@@ -309,6 +315,7 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
                 let saved = sequence.save(gpu).unwrap();
                 prop_assert_eq!(saved.marks(), sequence.marks());
                 prop_assert_eq!(saved.bytes(), bytes);
+                prop_assert_eq!(&saved, &sequence.save(gpu).unwrap(), "as copied at once");
                 sequence = fresh();
                 sequence.load(gpu, saved).unwrap();
             }
@@ -440,7 +447,7 @@ fn a_later_copy_copies_the_rows_added_since() {
     read(&mut sequence, None, &[], &tokens[..10], false);
     sequence.mark(None).unwrap();
     read(&mut sequence, None, &tokens[..10], &tokens[10..30], false);
-    while sequence.save_part(None).unwrap() {}
+    while sequence.save_piece(None, Bytes(50)).unwrap().is_some() {}
     assert_eq!(
         sequence.rewind(None, Position(12)).unwrap(),
         Some(Position(10))
@@ -459,6 +466,64 @@ fn a_later_copy_copies_the_rows_added_since() {
     let copied = back.parts().each.on_host();
     assert_eq!(copied[same.clone()], held[same], "as in the first copy");
     assert_eq!(copied[added], [-1.0; WIDTH], "copied with the second");
+}
+
+proptest! {
+    /// A copy that a pass broke off at any piece goes on from the rows and the marks it holds: they are not copied
+    /// again, what the pass wrote over is, and it ends as one made at once.
+    #[test]
+    fn a_copy_broken_off_goes_on_from_what_still_holds(
+        (first, more) in (1_usize..200, 1_usize..60),
+        most in 1_usize..500,
+        broken in 0_usize..400,
+    ) {
+        let mut sequence = Sequence::new(Toy::new(), TokenCount(MOST.try_into().unwrap()));
+        let tokens: Vec<TokenId> = (0..).map(TokenId).take(first + more).collect();
+        read(&mut sequence, None, &[], &tokens[..first], false);
+        sequence.mark(None).unwrap();
+        let piece = |sequence: &mut Sequence<Toy>| sequence.save_piece(None, Bytes(most)).unwrap();
+        for _ in 0..broken {
+            piece(&mut sequence);
+        }
+        // The parts before the window grow and marks stay; the others are written over.
+        let kept = sequence.copy.as_ref().map_or(0, |copy| {
+            let rows = copy.saved.parts.iter().take(2);
+            rows.chain(copy.saved.marks.iter().map(|mark| &mark.held)).map(Vec::len).sum()
+        });
+        read(&mut sequence, None, &tokens[..first], &tokens[first..], false);
+        let whole = sequence.copy_bytes().0;
+        let mut copied = 0;
+        while let Some(bytes) = piece(&mut sequence) {
+            copied += bytes.0;
+        }
+        prop_assert_eq!(copied, whole - kept);
+        let saved = sequence.save(None).unwrap();
+        prop_assert_eq!(saved, sequence.save(None).unwrap());
+    }
+}
+
+/// Once a sequence lets go of a mark, the copy of its next one lies in the memory of that mark's copy.
+#[test]
+fn a_marks_copy_takes_the_memory_of_one_let_go() {
+    let mut sequence = Sequence::new(Toy::new(), TokenCount(1 << 20));
+    let tokens: Vec<TokenId> = (0..60).map(TokenId).collect();
+    let marked = |sequence: &mut Sequence<Toy>, at: usize| {
+        read(sequence, None, &tokens[..at], &tokens[at..=at], false);
+        sequence.mark(None).unwrap();
+        while sequence.save_piece(None, Bytes(50)).unwrap().is_some() {}
+    };
+    for at in 0..MARKS {
+        marked(&mut sequence, at);
+    }
+    // Room that no other copy of a mark has tells the memory.
+    let room = 100_000;
+    let first = &mut sequence.copy.as_mut().unwrap().saved.marks[0].held;
+    first.reserve(room);
+    marked(&mut sequence, MARKS);
+    let marks = &sequence.copy.as_ref().unwrap().saved.marks;
+    let roomy = marks.iter().map(|mark| mark.held.capacity() >= room);
+    let last: Vec<bool> = (1..=MARKS).map(|n| n == MARKS).collect();
+    assert_eq!(roomy.collect::<Vec<_>>(), last);
 }
 
 /// A sequence's marks take as much memory however often it marks, and what is gone with a sequence's

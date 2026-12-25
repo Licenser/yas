@@ -180,14 +180,31 @@ impl<T: Number> Values<T> {
         }
     }
 
-    /// The bytes of its values at `span`, in host memory.
-    fn save(&self, gpu: Option<&Gpu>, span: Range<usize>) -> Result<Vec<u8>, GpuError> {
+    /// Goes on with `saved`, the first bytes of its values at `span`, by those of whole values, at most `most` of
+    /// them but at least one value's; gives how many bytes it added.
+    fn save(
+        &self,
+        gpu: Option<&Gpu>,
+        span: Range<usize>,
+        most: Bytes,
+        saved: &mut Vec<u8>,
+    ) -> Result<Bytes, GpuError> {
+        let size = size_of::<T>();
+        let start = span.start + saved.len() / size;
+        let end = start.saturating_add((most.0 / size).max(1)).min(span.end);
+        if start >= end {
+            return Ok(Bytes(0));
+        }
+        // New memory comes in the system's small pages: a large one can take longer than the piece waits.
+        saved.reserve(span.len() * size - saved.len());
         match (self, gpu) {
-            (Self::Host(values), _) => Ok(bytes_of(&values[span]).to_vec()),
-            (Self::Gpu(_), _) if span.is_empty() => Ok(Vec::new()),
-            (Self::Gpu(values), Some(gpu)) => gpu.download_view(&viewed(&values.slice(span))),
+            (Self::Host(values), _) => saved.extend_from_slice(bytes_of(&values[start..end])),
+            (Self::Gpu(values), Some(gpu)) => {
+                gpu.download_onto(&viewed(&values.slice(start..end)), saved)?;
+            }
             (Self::Gpu(_), None) => panic!("the GPU of the part"),
         }
+        Ok(Bytes((end - start) * size))
     }
 
     /// Takes `saved`, the bytes of its first values.
@@ -444,29 +461,14 @@ impl<T: Number> Part<T> {
         (self.shape == Shape::State { again: true }).then_some(0..self.width)
     }
 
-    /// Brings `saved`, the bytes of what it held before, to what it holds after `at` positions: of
-    /// rows that grow, whose first for the positions before `same` are the same, the others alone.
-    fn save(
-        &self,
-        gpu: Option<&Gpu>,
-        at: usize,
-        same: usize,
-        saved: &mut Vec<u8>,
-    ) -> Result<(), GpuError> {
-        let mut held = self.held(at, true);
+    /// Cuts `saved`, the first bytes of what it held before, to those it holds after `at` positions too: of rows
+    /// that grow the first, as those for the positions before `same` are the same.
+    fn keep(&self, at: usize, same: usize, saved: &mut Vec<u8>) {
         let same = match self.shape {
-            Shape::Rows { per } => (same / per).saturating_mul(self.width).min(held.end),
+            Shape::Rows { per } => (same.min(at) / per) * self.width,
             _ => 0,
         };
         saved.truncate(same * size_of::<T>());
-        held.start += saved.len() / size_of::<T>();
-        let new = self.values.save(gpu, held)?;
-        if saved.is_empty() {
-            *saved = new;
-        } else {
-            saved.extend(new);
-        }
-        Ok(())
     }
 
     /// The rows an unfinished group of `ratio` has room for.
@@ -779,13 +781,20 @@ enum Doing<'w> {
         from: &'w Values<u8>,
         end: usize,
     },
-    /// Brings `saved`, the copy of part `part` in host memory whose rows of the positions before
-    /// `same` are the part's, to what the part holds.
-    Save {
-        part: usize,
+    /// Cuts the copy of each part in host memory, the first bytes of what it held, to those that it holds still,
+    /// its rows of the positions before `same` among them.
+    Keep {
         same: usize,
         seen: usize,
+        saved: &'w mut Vec<Vec<u8>>,
+    },
+    /// Goes on with `saved`, the first bytes of what part `part` holds, by at most `most`, and counts them.
+    Save {
+        part: usize,
+        most: Bytes,
+        seen: usize,
         saved: &'w mut Vec<u8>,
+        copied: Bytes,
     },
     /// Takes what each part held from host memory.
     Load {
@@ -869,14 +878,22 @@ impl Walk<'_> {
                     *end += len;
                 }
             }
+            Doing::Keep { same, seen, saved } => {
+                if saved.len() == *seen {
+                    saved.push(Vec::new());
+                }
+                part.keep(at, *same, &mut saved[*seen]);
+                *seen += 1;
+            }
             Doing::Save {
                 part: n,
-                same,
+                most,
                 seen,
                 saved,
+                copied,
             } => {
                 if *seen == *n {
-                    part.save(gpu, at, *same, saved)?;
+                    *copied = part.values.save(gpu, part.held(at, true), *most, saved)?;
                 }
                 *seen += 1;
             }
@@ -929,18 +946,22 @@ pub struct Sequence<P: Parts> {
     copy: Option<Box<Copied<P::Notes>>>,
 }
 
-/// A sequence's copy in host memory: as it was when last copied, or on the way to what it is.
+/// A sequence's copy in host memory: as it was when last copied, or on the way to what it is, each part and mark
+/// then the first bytes of the sequence's.
 #[derive(Debug)]
 struct Copied<N> {
     saved: Saved<N>,
-    /// The positions whose rows the sequence has kept since.
+    /// The positions whose rows the sequence has kept since the copy began or last went on.
     same: usize,
     /// How many of its parts are up to date; `None` once the sequence has changed.
     done: Option<usize>,
+    /// The memory of the marks that the sequence has let go, for those that the copy lacks: new memory is cleared
+    /// page by page as a copy first writes it.
+    spare: Vec<Vec<u8>>,
 }
 
 /// A sequence in host memory, with the places it can go back to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved<N> {
     next: usize,
     notes: N,
@@ -951,7 +972,7 @@ pub struct Saved<N> {
 }
 
 /// A mark in host memory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SavedMark<N> {
     at: usize,
     notes: N,
@@ -1304,75 +1325,103 @@ impl<P: Parts> Sequence<P> {
     }
 
     /// Whether its copy in host memory is under way or done: it has not changed since
-    /// [`Sequence::save_part`] began it.
+    /// [`Sequence::save_piece`] began it.
     #[must_use]
     pub fn saving(&self) -> bool {
         self.copy.as_ref().is_some_and(|copy| copy.done.is_some())
     }
 
-    /// Brings its copy in host memory a part or a mark nearer to what it holds, and gives whether
-    /// one was left. Of rows that a copy before holds already, only those added since are copied.
+    /// Adds at most `most` bytes, but at least one number, of a part or a mark to its copy in host memory, and gives
+    /// how many; `None` where the copy is up to date. The marks and the rows that the copy holds from before are not
+    /// copied again, whether it was brought to its end or not.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn save_part(&mut self, gpu: Option<&Gpu>) -> Result<bool, GpuError> {
+    pub fn save_piece(
+        &mut self,
+        gpu: Option<&Gpu>,
+        most: Bytes,
+    ) -> Result<Option<Bytes>, GpuError> {
         probes::save_start(self.next());
         let mut copy = self.take_copy();
-        let copied = self.save_next(gpu, &mut copy);
+        let copied = self.save_next(gpu, &mut copy, most);
         self.copy = Some(copy);
         probes::save_done();
         copied
     }
 
-    /// Brings `copy` a part or a mark nearer to what it holds, and gives whether one was left.
+    /// Brings `copy` nearer to what it holds, as [`Sequence::save_piece`] says.
     fn save_next(
         &mut self,
         gpu: Option<&Gpu>,
         copy: &mut Copied<P::Notes>,
-    ) -> Result<bool, GpuError> {
-        let Copied { saved, same, done } = copy;
-        let part = if let Some(part) = *done {
-            part
-        } else {
-            saved.next = self.next;
-            saved.notes.clone_from(self.parts.notes());
-            let held = |at: usize| self.marks.iter().any(|mark| mark.at == at);
-            saved.marks.retain(|mark| mark.at <= *same && held(mark.at));
-            0
-        };
-        *done = Some(part);
-        if saved.parts.len() == part {
-            saved.parts.push(Vec::new());
+        most: Bytes,
+    ) -> Result<Option<Bytes>, GpuError> {
+        if copy.done.is_none() {
+            self.keep_same(copy)?;
         }
-        let save = Doing::Save {
-            part,
-            same: *same,
-            seen: 0,
-            saved: &mut saved.parts[part],
-        };
-        if let Doing::Save { seen, .. } = self.walk(gpu, save)?
-            && part < seen
-        {
-            *done = Some(part + 1);
-            return Ok(true);
+        let Copied {
+            saved, done, spare, ..
+        } = copy;
+        let mut part = done.unwrap_or(0);
+        while let Some(to) = saved.parts.get_mut(part) {
+            let save = Doing::Save {
+                part,
+                most,
+                seen: 0,
+                saved: to,
+                copied: Bytes(0),
+            };
+            if let Doing::Save { copied, .. } = self.walk(gpu, save)?
+                && copied > Bytes(0)
+            {
+                return Ok(Some(copied));
+            }
+            part += 1;
+            *done = Some(part);
         }
-        // Every part is up to date, and the place past the last holds none.
-        saved.parts.truncate(part);
-        *same = usize::MAX;
-        let lacks = |(n, mark): &(usize, &Mark<P::Notes>)| {
-            saved.marks.get(*n).is_none_or(|saved| saved.at != mark.at)
+        let there =
+            |n: usize, mark: &Mark<_>| saved.marks.get(n).filter(|saved| saved.at == mark.at);
+        let lacks = |(n, mark): &(usize, &Mark<_>)| {
+            there(*n, mark).is_none_or(|saved| saved.held.len() < mark.held.len())
         };
         let Some((n, mark)) = self.marks.iter().enumerate().find(lacks) else {
-            return Ok(false);
+            spare.clear();
+            return Ok(None);
         };
-        let mark = SavedMark {
-            at: mark.at,
-            notes: mark.notes.clone(),
-            held: mark.held.save(gpu, 0..mark.held.len())?,
+        if there(n, mark).is_none() {
+            let mut held = spare.pop().unwrap_or_default();
+            held.clear();
+            let (at, notes) = (mark.at, mark.notes.clone());
+            saved.marks.insert(n, SavedMark { at, notes, held });
+        }
+        let held = &mut saved.marks[n].held;
+        (mark.held.save(gpu, 0..mark.held.len(), most, held)).map(Some)
+    }
+
+    /// Cuts `copy` to what the sequence, which has changed, still holds of it.
+    fn keep_same(&mut self, copy: &mut Copied<P::Notes>) -> Result<(), GpuError> {
+        let Copied {
+            saved,
+            same,
+            done,
+            spare,
+        } = copy;
+        saved.next = self.next;
+        saved.notes.clone_from(self.parts.notes());
+        let held = |at: usize| self.marks.iter().any(|mark| mark.at == at);
+        let gone = (saved.marks).extract_if(.., |mark| mark.at > *same || !held(mark.at));
+        spare.extend(gone.map(|mark| mark.held));
+        let keep = Doing::Keep {
+            same: *same,
+            seen: 0,
+            saved: &mut saved.parts,
         };
-        saved.marks.insert(n, mark);
-        Ok(true)
+        self.walk(None, keep)?;
+        *same = usize::MAX;
+        *done = Some(0);
+        Ok(())
     }
 
     /// Its copy in host memory, with its marks, the parts that it lacks copied; the sequence keeps
@@ -1384,7 +1433,7 @@ impl<P: Parts> Sequence<P> {
     pub fn save(&mut self, gpu: Option<&Gpu>) -> Result<Saved<P::Notes>, GpuError> {
         probes::save_start(self.next());
         let mut copy = self.take_copy();
-        while self.save_next(gpu, &mut copy)? {}
+        while (self.save_next(gpu, &mut copy, Bytes(usize::MAX))?).is_some() {}
         probes::save_done();
         Ok(copy.saved)
     }
@@ -1401,6 +1450,7 @@ impl<P: Parts> Sequence<P> {
                 },
                 same: 0,
                 done: None,
+                spare: Vec::new(),
             })
         })
     }
@@ -1408,7 +1458,10 @@ impl<P: Parts> Sequence<P> {
     /// Host memory that its copy takes.
     #[must_use]
     pub fn copied(&self) -> Bytes {
-        (self.copy.as_ref()).map_or(Bytes(0), |copy| copy.saved.bytes())
+        (self.copy.as_ref()).map_or(Bytes(0), |copy| {
+            let spare: usize = copy.spare.iter().map(Vec::len).sum();
+            Bytes(copy.saved.bytes().0 + spare)
+        })
     }
 
     /// Lets go of its copy in host memory.
@@ -1453,6 +1506,7 @@ impl<P: Parts> Sequence<P> {
             saved,
             same: usize::MAX,
             done: None,
+            spare: Vec::new(),
         }));
         probes::restore_done(self.next());
         Ok(())

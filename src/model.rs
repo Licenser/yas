@@ -50,7 +50,7 @@ impl Sequence {
         }
     }
 
-    /// Whether its copy in host memory is under way or done, as [`Model::save_part`] began it.
+    /// Whether its copy in host memory is under way or done, as [`Model::save_piece`] began it.
     #[must_use]
     pub fn saving(&self) -> bool {
         match self {
@@ -302,8 +302,8 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Brings the copy of `sequence` in host memory a part nearer to what it holds, about a layer's,
-    /// and gives whether one was left; of rows that only grow, those added since the last copy.
+    /// Brings the copy of `sequence` in host memory at most `most` bytes nearer to what it holds, and gives how
+    /// many; `None` where it is up to date. What the last copy holds already is not copied again.
     ///
     /// # Errors
     ///
@@ -312,18 +312,22 @@ impl<'a> Model<'a> {
     /// # Panics
     ///
     /// When `sequence` is of another model.
-    pub fn save_part(&self, sequence: &mut Sequence) -> Result<bool, GpuError> {
+    pub fn save_piece(
+        &self,
+        sequence: &mut Sequence,
+        most: Bytes,
+    ) -> Result<Option<Bytes>, GpuError> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
-                sequence.save_part(model.gpu())
+                sequence.save_piece(model.gpu(), most)
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
                 model.settle_states(sequence)?;
-                sequence.save_part(Some(model.gpu()))
+                sequence.save_piece(Some(model.gpu()), most)
             }
             (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
                 model.settle_states(sequence)?;
-                sequence.save_part(Some(model.gpu()))
+                sequence.save_piece(Some(model.gpu()), most)
             }
             _ => panic!("a sequence of another model"),
         }

@@ -757,7 +757,11 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             let save = |sequence: &mut Sequence| sequence.save(Some(model.gpu())).unwrap();
             let saved = save(&mut marked);
             // The later copy takes what this one holds and adds what is read since.
-            while marked.save_part(Some(model.gpu())).unwrap() {}
+            while (marked
+                .save_piece(Some(model.gpu()), Bytes(1 << 12))
+                .unwrap())
+            .is_some()
+            {}
             read(model, &mut marked, &detour, &[2, 28]);
             marked.mark(Some(model.gpu())).unwrap();
             let further = save(&mut marked);
