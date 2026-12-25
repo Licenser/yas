@@ -10,7 +10,7 @@ use crate::experts::places::tests::{
     DIM, assert_within, laid_by, laid_in, layer, lend, loaded, one_card, span, tokens,
 };
 use crate::experts::places::{Lending, Places, Settings, State};
-use crate::experts::{ExpertId, Moe, Owner, PlaceId};
+use crate::experts::{ExpertBonus, ExpertId, Moe, Owner, PlaceId};
 use crate::gpu::{Bytes, Gpu, Tokens, opened_for_models};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::rows::RowKernels;
@@ -265,35 +265,42 @@ fn steps_by_a_plan_give_what_they_give_with_every_expert_on_the_card() {
     }
 }
 
-/// Steps whose layers' work is captured ahead, while a plan's moves change the tables it picks by, give what steps
-/// give with every expert on the card. The card is the test's own, as a capture takes its queue from all others.
+/// Steps whose layers' work is captured ahead, while a plan's moves change where their experts lie, give what steps
+/// give with every expert on the card, whether the card picks by its tables or the host by the routes. The card is
+/// the test's own, as a capture takes its queue from all others.
 #[test]
-fn work_captured_ahead_of_a_plans_moves_picks_the_experts_they_leave() {
+fn work_captured_ahead_of_a_plans_moves_runs_the_experts_where_they_leave_them() {
     static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(opened_for_models);
     let mut rng = StdRng::seed_from_u64(83);
     for gpu in OWN.iter().filter(|gpu| gpu.captures()).take(1) {
-        let [(places, layers), (all, whole)] = laid(&[gpu]);
-        plan(&places, &layers, &mut rng);
-        let mut ahead = 0;
-        // When moves come depends on how fast the card is, so steps go on until some met a layer captured ahead.
-        for at in 0..1000 {
-            if at >= 40 && ahead > 0 {
-                break;
+        // The host picks where a bonus steers, and one of nothing leaves the picks as they are.
+        for bonus in [None, Some(ExpertBonus(0.0))] {
+            let [(places, mut layers), (all, whole)] = laid(&[gpu]);
+            for moe in &mut layers {
+                moe.bonus = bonus;
             }
-            // The picks change every few steps, and the plan brings the new ones.
-            let mut picks = StdRng::seed_from_u64(at / 3);
-            let x = tokens(1, &mut picks);
-            let want = step(&all, &whole, &x);
-            // SAFETY: a step's work reads a copy only once it is there, as in a model's pass.
-            let untracked = unsafe { gpu.untracked() };
-            let (got, moving) = step_ahead(&places, 0, &layers, &x);
-            drop(untracked);
-            ahead += moving;
-            for (got, want) in sums(&got).iter().zip(sums(&want)) {
-                assert_within(ROUNDING, got, &want, &format!("step {at}"));
+            plan(&places, &layers, &mut rng);
+            let mut ahead = 0;
+            // When moves come depends on how fast the card is, so steps go on until some met a layer captured ahead.
+            for at in 0..1000 {
+                if at >= 40 && ahead > 0 {
+                    break;
+                }
+                // The picks change every few steps, and the plan brings the new ones.
+                let mut picks = StdRng::seed_from_u64(at / 3);
+                let x = tokens(1, &mut picks);
+                let want = step(&all, &whole, &x);
+                // SAFETY: a step's work reads a copy only once it is there, as in a model's pass.
+                let untracked = unsafe { gpu.untracked() };
+                let (got, moving) = step_ahead(&places, 0, &layers, &x);
+                drop(untracked);
+                ahead += moving;
+                for (got, want) in sums(&got).iter().zip(sums(&want)) {
+                    assert_within(ROUNDING, got, &want, &format!("{bonus:?}, step {at}"));
+                }
             }
+            assert!(ahead > 0, "{bonus:?}: moves of layers captured ahead");
         }
-        assert!(ahead > 0, "moves of layers captured ahead");
     }
 }
 

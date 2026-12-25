@@ -4,7 +4,8 @@ use super::activation::Activation;
 use super::matrices::Matrices;
 use super::placement::Seat;
 use super::places::{Blocks, Held, Places, Settings};
-use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
+use super::table;
+use super::{Copies, Early, Expert, ExpertId, Moe, Picking, Router};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::fixture::{Spec, model, parts, spec};
@@ -256,6 +257,14 @@ pub(super) fn step_from<'a>(
     step_ahead(places, first, layers, x).0
 }
 
+/// A layer's work before its picks are known to the host.
+enum Started<'a> {
+    /// The card picks among its experts by itself.
+    Picked(table::Picking<'a>),
+    /// The host reads the routes.
+    Routed(Early<'a>),
+}
+
 /// As [`step_from`], and how many layers were captured ahead whose experts a plan still had to move.
 pub(super) fn step_ahead<'a>(
     places: &Places<'a>,
@@ -270,41 +279,37 @@ pub(super) fn step_ahead<'a>(
     let mut held = (places.pass(Some(gpu), rows, tokens, None)).unwrap();
     held.ready(layers).unwrap();
     let x = gpu.upload(x).unwrap();
+    let rows = || Tokens::Floats(&x);
     let start = |moe: &Moe<'a>, held: &Held<'_, 'a>| {
-        let (ids, weights) = moe
-            .router()
-            .pick_on_gpu(&kernels, Tokens::Floats(&x))
-            .unwrap();
-        held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights))
+        if !held.picks_here(moe, tokens) {
+            return held.start(moe, rows(), rows()).map(Started::Routed);
+        }
+        let (ids, weights) = moe.router().pick_on_gpu(&kernels, rows())?;
+        (held.start_picks(moe, rows(), (&ids, &weights))).map(Started::Picked)
     };
     let mut graphs: Vec<Graph> = layers.iter().map(|_| Graph::default()).collect();
     let (mut captured, mut moving) = (None, 0);
     let outs = layers.iter().enumerate().map(|(at, moe)| {
         held.enter(Some(moe)).unwrap();
-        let picking = if let Some(picking) = captured.take() {
+        let started = if let Some(started) = captured.take() {
             gpu.launch(&mut graphs[at]).unwrap();
-            picking
-        } else if held.picks_here(moe, tokens) {
-            start(moe, &held).unwrap()
+            started
         } else {
-            let early = held
-                .start(moe, Tokens::Floats(&x), Tokens::Floats(&x))
-                .unwrap();
-            return held.finish(moe, Tokens::Floats(&x), early).unwrap();
+            start(moe, &held).unwrap()
         };
-        let next = layers.get(at + 1).filter(|next| {
-            !gpu.tracks()
-                && gpu.captures()
-                && held.captures(next, tokens)
-                && held.picks_here(next, tokens)
-        });
+        let next = (layers.get(at + 1))
+            .filter(|next| !gpu.tracks() && gpu.captures() && held.captures(next, tokens));
         if let Some(next) = next {
             held.keep_up().unwrap();
             moving += usize::from(!held.still(next));
             let work = || start(next, &held);
             captured = Some(gpu.capture(&mut graphs[at + 1], work).unwrap());
         }
-        held.finish_picks(moe, picking, tokens).unwrap()
+        match started {
+            Started::Picked(picking) => held.finish_picks(moe, picking, tokens),
+            Started::Routed(early) => held.finish(moe, rows(), early),
+        }
+        .unwrap()
     });
     let outs: Vec<Buffer<f32>> = outs.collect();
     held.enter(None).unwrap();
