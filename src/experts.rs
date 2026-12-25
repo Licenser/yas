@@ -2253,6 +2253,7 @@ impl<'a> Moe<'a> {
                         let (first, up) = (&matrices.inner()[0], matrices.inner().get(1));
                         let x = inputs[e].get_or_init(|| rows(x, group));
                         let up = up.filter(|up| !up.reads_as(first));
+                        // TODO: round this input in blocks too, as the down's; one thread does it whole.
                         let _ = prepared[e].set((first.prepare(x), up.map(|up| up.prepare(x))));
                         let tokens = TokenCount::of(group.len());
                         let blocks = matrices.down.prepared_in_blocks(tokens);

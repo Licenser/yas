@@ -686,6 +686,7 @@ impl<'a> Matrix<'a> {
     /// Fills `out` with each row's products, one per token.
     fn by_row(&self, x: &[f32], out: &mut [f32]) {
         let count = x.len() / self.layout.cols;
+        // TODO: round many tokens over the crew too; the calling thread does it alone.
         let tokens = self.prepare(x);
         if !crew().spreads() {
             self.products(0, &tokens, out);

@@ -1611,6 +1611,7 @@ unsafe fn less_minimums<S: Simd, const B: usize, const N: usize>(
     out: &mut [f32],
     minimums: impl Fn(&[u8; B]) -> (u16, [u8; N]),
 ) {
+    // TODO: a loop for each of 2 to 4 tokens: 5 to 11% less on rows of 4,096, up to 5% more on 768.
     let (blocks, _) = row.as_chunks::<B>();
     for (b, block) in blocks.iter().enumerate() {
         let (unit, minimums) = minimums(block);
