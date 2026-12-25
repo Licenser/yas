@@ -2,12 +2,11 @@
 //! on Ampere.
 
 use super::{
-    Ampere, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta, DeltaMany,
-    DeltaNet, Index, IndexWide, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows,
-    ScoreBlock, Stq,
+    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
+    DeltaMany, DeltaNet, Index, IndexWide, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
+    Rows, ScoreBlock, Stq,
 };
 use crate::gpu::Bytes;
-use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 
@@ -55,8 +54,8 @@ impl Backend for Blackwell {
         Ampere.attention_shared()
     }
 
-    fn attend_eight(&self) -> Option<[Entry; 2]> {
-        Ampere.attend_eight()
+    fn attend_held(&self) -> Option<AttendHeld> {
+        Ampere.attend_held()
     }
 
     fn delta(&self) -> Delta {

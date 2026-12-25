@@ -15,6 +15,8 @@ concept Architecture = requires(void* to, const void* from, int bytes, uint32_t 
     { Arch::STAGES } -> std::convertible_to<int>;
     // Whether a block's threads read a tile of int8 levels 16 bytes a turn, a warp taking neighbouring ones.
     { Arch::CHUNKED_LEVELS } -> std::convertible_to<bool>;
+    // The bytes of shared memory that the blocks beside each other on a multiprocessor have together.
+    { Arch::SHARED_MEMORY } -> std::convertible_to<int>;
     // Tile loads into shared memory: 16 bytes cached in L2 alone, zeros where `bytes` is 0; 8 bytes cached in L1 too.
     Arch::copy_16(to, from, bytes);
     Arch::copy_8(to, from);

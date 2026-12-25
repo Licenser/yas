@@ -193,6 +193,12 @@ extern "C" __global__ void pick_mask(const unsigned* __restrict__ picks, const i
 // other in the shared memory saved.
 constexpr int SHARED_KEYS = 16, SHARED_BLOCKS = SHARED_KEYS / MASK_BLOCK;
 
+// Whether a multiprocessor has the shared memory for `count` blocks beside each other of `rows` rows of a head each.
+template <Architecture Arch>
+__device__ constexpr bool fit_beside(int count, int rows) {
+    return count * rows * GROUP_DIM * static_cast<int>(sizeof(uint16_t)) <= Arch::SHARED_MEMORY;
+}
+
 // The blocks of MASK_BLOCK rows that each `per` tokens attend over together: unit u's `counts[u]` entries from
 // `lists + u * most` on, filled up to whole tiles. An entry holds a block's number, and from bit SHARED_TOKENS on a bit
 // for each of the tokens that attends over it.
@@ -355,7 +361,8 @@ __device__ __forceinline__ void leave_head(const float (&o)[COLUMNS][4], int i, 
 // `gate_offset` on), goes to its head of `out`; split, the block leaves each head's running maximum (in base 2), sum and
 // output in its slot of `parts` for merge_groups.
 // Where SHARED, a block takes the queries of a unit of `shared` instead, over the unit's blocks, unsplit.
-template <Architecture Arch, typename Heads, bool SHARED>
+// Queries HELD lie in registers, which leaves a multiprocessor the shared memory for two blocks.
+template <Architecture Arch, typename Heads, bool SHARED, bool HELD>
 __device__ __forceinline__ void attend_groups_block(int group, const __half* queries, Heads keys, Heads values,
                                                     const float* gates, int gate_stride,
                                                     int gate_offset, Written out, int heads, int kv_heads, int tokens,
@@ -364,9 +371,9 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     constexpr int D = GROUP_DIM, T = SHARED ? SHARED_KEYS : GROUP_KEYS, M = GROUP_QUERIES, CHUNKS = D / 8;
     constexpr int THREADS = 32 * GROUP_WARPS;
     extern __shared__ __align__(16) uint16_t group_tiles[];
-    uint16_t* qs = group_tiles;  // [M][D] the queries
-    uint16_t* ks = qs + M * D;   // [T][D] a tile of keys
-    uint16_t* vs = ks + T * D;   // [T][D] a tile of values
+    uint16_t* qs = group_tiles;              // [M][D] the queries, unless HELD
+    uint16_t* ks = qs + (HELD ? 0 : M * D);  // [T][D] a tile of keys
+    uint16_t* vs = ks + T * D;               // [T][D] a tile of values
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     // The row and the chunk the lane names for ldmatrix_x4 of a 16 x 16 tile.
     const int r8 = (lane & 7) + 8 * ((lane >> 3) & 1), c8 = lane >> 4;
@@ -379,13 +386,33 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
     if (begin >= end) {
         return;
     }
-#pragma unroll
-    for (int k = 0; k < M * CHUNKS / THREADS; k++) {
-        const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS;
+    // Row r of the block's queries, and whether it is one: zeros fill the block past the last.
+    const auto query_at = [&](int r, bool& in) {
         const int t = (query + r) / group, head = kv * group + (query + r) % group;
-        const bool in = t < tokens && r < taken;
-        const __half* from = queries + (static_cast<size_t>(in ? t : 0) * heads + head) * D + 8 * c;
-        Arch::copy_16(qs + chunk_at(r, c), from, in ? 16 : 0);
+        in = t < tokens && r < taken;
+        return queries + (static_cast<size_t>(in ? t : 0) * heads + head) * D;
+    };
+    // The queries as operands of the products.
+    uint32_t held[D / 32][2][4];
+    if constexpr (HELD) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            bool in;
+            const __half* from = query_at(16 * warp + g + 8 * (i & 1), in);
+#pragma unroll
+            for (int kk = 0; kk < D / 16; kk++) {
+                const int d = 16 * kk + 8 * (i >> 1) + 2 * tq;
+                held[kk / 2][kk % 2][i] = in ? *reinterpret_cast<const uint32_t*>(from + d) : 0u;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < M * CHUNKS / THREADS; k++) {
+            const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS;
+            bool in;
+            const __half* from = query_at(r, in);
+            Arch::copy_16(qs + chunk_at(r, c), from + 8 * c, in ? 16 : 0);
+        }
     }
     // The entries of the unit's blocks in the tile from `first`.
     const auto entries_at = [&](int first) {
@@ -468,15 +495,18 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
         float s[T / 8][4] = {};
 #pragma unroll
         for (int kk = 0; kk < D / 32; kk++) {
-            uint32_t a0[4], a1[4];
-            Arch::ldmatrix_x4(a0, qs + chunk_at(16 * warp + r8, 4 * kk + c8));
-            Arch::ldmatrix_x4(a1, qs + chunk_at(16 * warp + r8, 4 * kk + 2 + c8));
+            uint32_t loaded[2][4];
+            if constexpr (!HELD) {
+                Arch::ldmatrix_x4(loaded[0], qs + chunk_at(16 * warp + r8, 4 * kk + c8));
+                Arch::ldmatrix_x4(loaded[1], qs + chunk_at(16 * warp + r8, 4 * kk + 2 + c8));
+            }
+            const uint32_t(&a)[2][4] = HELD ? held[kk] : loaded;
 #pragma unroll
             for (int n = 0; n < T / 8; n++) {
                 uint32_t b[4];
                 Arch::ldmatrix_x4(b, ks + chunk_at(8 * n + (lane & 7), 4 * kk + (lane >> 3)));
-                Arch::mma_f16(s[n], a0, b[0], b[1]);
-                Arch::mma_f16(s[n], a1, b[2], b[3]);
+                Arch::mma_f16(s[n], a[0], b[0], b[1]);
+                Arch::mma_f16(s[n], a[1], b[2], b[3]);
             }
         }
         __syncthreads();
@@ -749,14 +779,14 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     }
 }
 
-#define ATTEND_GROUPS_OF(Arch, name, group, Heads)                                                                \
-    extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 1)                                             \
+#define ATTEND_GROUPS_OF(Arch, name, Heads, HELD)                                                                 \
+    extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, HELD ? 2 : 1)                                  \
         name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
-             int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start, float scale,           \
-             float* parts, int part, const uint8_t* mask, int mask_stride) {                                      \
-        attend_groups_block<Arch, Heads, false>(group, queries, Heads{keys}, Heads{values}, gates, gate_stride,   \
-                                                gate_offset, out, heads, kv_heads, tokens, start, scale, parts,   \
-                                                part, mask, mask_stride, {});                                     \
+             int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,       \
+             float scale, float* parts, int part, const uint8_t* mask, int mask_stride) {                         \
+        attend_groups_block<Arch, Heads, false, HELD>(heads / kv_heads, queries, Heads{keys}, Heads{values},      \
+                                                      gates, gate_stride, gate_offset, out, heads, kv_heads,      \
+                                                      tokens, start, scale, parts, part, mask, mask_stride, {});  \
     }
 
 // Three blocks beside each other on a multiprocessor.
@@ -776,18 +806,20 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
         name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
              int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,       \
              float scale, const unsigned* lists, const int* counts, int most, int per) {                          \
-        attend_groups_block<Arch, Heads, true>(heads / kv_heads, queries, Heads{keys}, Heads{values}, gates,      \
-                                               gate_stride, gate_offset, out, heads, kv_heads, tokens, start,     \
-                                               scale, nullptr, 0, nullptr, 0, {lists, counts, most, per});        \
+        constexpr bool HELD = !fit_beside<Arch>(2, GROUP_QUERIES + 2 * SHARED_KEYS);                              \
+        attend_groups_block<Arch, Heads, true, HELD>(heads / kv_heads, queries, Heads{keys}, Heads{values},       \
+                                                     gates, gate_stride, gate_offset, out, heads, kv_heads,       \
+                                                     tokens, start, scale, nullptr, 0, nullptr, 0,                \
+                                                     {lists, counts, most, per});                                 \
     }
 
-// attend_groups over rows in f16 and in 8 bits, each for eight query heads a key head too, as the constant saves
-// registers, and attend_lists and attend_shared over both.
-#define ATTEND_GROUPS(Arch)                                                                                       \
-    ATTEND_GROUPS_OF(Arch, attend_groups, heads / kv_heads, HalfHeads)                                            \
-    ATTEND_GROUPS_OF(Arch, attend_groups_8, 8, HalfHeads)                                                         \
-    ATTEND_GROUPS_OF(Arch, attend_groups_bytes, heads / kv_heads, ByteHeads)                                      \
-    ATTEND_GROUPS_OF(Arch, attend_groups_bytes_8, 8, ByteHeads)                                                   \
+// The attention over rows in f16 and in 8 bits: attend_groups with its queries in shared memory and HELD, attend_shared
+// with them HELD where two blocks beside each other need it.
+#define ATTEND(Arch)                                                                                              \
+    ATTEND_GROUPS_OF(Arch, attend_groups, HalfHeads, false)                                                       \
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes, ByteHeads, false)                                                 \
+    ATTEND_GROUPS_OF(Arch, attend_groups_held, HalfHeads, true)                                                   \
+    ATTEND_GROUPS_OF(Arch, attend_groups_held_bytes, ByteHeads, true)                                             \
     ATTEND_LISTS_OF(Arch, attend_lists, HalfHeads)                                                                \
     ATTEND_LISTS_OF(Arch, attend_lists_bytes, ByteHeads)                                                          \
     ATTEND_SHARED_OF(Arch, attend_shared, HalfHeads)                                                              \

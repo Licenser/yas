@@ -63,9 +63,8 @@ pub(crate) trait Backend: Sync {
     /// What a block of each kernel of [`Backend::attention`] that attends takes.
     fn attention_shared(&self) -> AttentionShared;
 
-    /// [`Attention::attend_groups`] and [`Attention::attend_groups_bytes`] for eight query heads to a
-    /// key head, where kernels of that number outrun them.
-    fn attend_eight(&self) -> Option<[Entry; 2]>;
+    /// [`Attention::attend_groups`] with two blocks beside each other on a multiprocessor.
+    fn attend_held(&self) -> Option<AttendHeld>;
 
     /// The delta net a token at a time.
     fn delta(&self) -> Delta;
@@ -128,6 +127,21 @@ pub(crate) struct AttentionShared {
     pub(crate) lists: u32,
     /// Of [`Attention::attend_shared`].
     pub(crate) shared: u32,
+}
+
+/// The attention of long passes over every row of grouped heads, its queries in registers.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures have such kernels")
+)]
+pub(crate) struct AttendHeld<K = Entry> {
+    /// Over rows in f16 and in 8 bits.
+    pub(crate) kernels: [K; 2],
+    /// Bytes of shared memory a block takes.
+    pub(crate) shared: u32,
+    /// The whole blocks a multiprocessor from which on a pass is faster with them.
+    pub(crate) from: usize,
 }
 
 /// Bytes of `rows` rows of a head 256 wide in f16, as the kernels of [`AttentionShared`] tile them.

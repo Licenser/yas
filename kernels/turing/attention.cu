@@ -3,4 +3,4 @@
 #include "../turing.cuh"
 #include "../attention.cuh"
 
-ATTEND_GROUPS(Turing)
+ATTEND(Turing)

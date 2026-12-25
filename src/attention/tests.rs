@@ -639,6 +639,48 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
     }
 }
 
+/// A pass of blocks enough for the queries in registers gives the bits of the same tokens eight at a
+/// time, whose queries lie in shared memory: the kernel is chosen by its speed alone.
+#[test]
+fn long_passes_give_the_bits_of_short_ones() {
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let grouped = Heads {
+            queries: 16,
+            keys: 2,
+            dim: 256,
+        };
+        let from = kernels.attend_held.as_ref().map_or(1, |held| held.from);
+        let width = grouped.queries * grouped.dim;
+        // Eight tokens' queries fill a block of each key head.
+        let tokens = 8 * (from * gpu.multiprocessors() as usize).div_ceil(grouped.keys);
+        let queries = gpu
+            .upload(&halves(&values(8, tokens * width, 3.0)))
+            .unwrap();
+        let rows = [9, 10].map(|seed| values(seed, tokens * grouped.keys * grouped.dim, 1.0));
+        let packed = rows
+            .each_ref()
+            .map(|x| gpu.upload(&in_bytes(x, grouped.dim)).unwrap());
+        let [keys, cache] = rows.map(|x| gpu.upload(&halves(&x)).unwrap());
+        for stored in [
+            Stored::Halves([&keys, &cache]),
+            Stored::Bytes([&packed[0], &packed[1]]),
+        ] {
+            let attended = |first: usize, count: usize| {
+                let own = queries.slice(first * width..(first + count) * width);
+                let out =
+                    kernels.attend_split((&own, stored), grouped, first, None, None, None, false);
+                gpu.download(&out.unwrap().into_floats()).unwrap()
+            };
+            let short = (0..tokens).step_by(8).flat_map(|first| attended(first, 8));
+            assert!(
+                attended(0, tokens) == short.collect::<Vec<_>>(),
+                "{tokens} tokens at once"
+            );
+        }
+    }
+}
+
 /// Any number of query heads share a key head: one, so that a block's queries are of more tokens than
 /// a mask's word holds, numbers that leave a token's queries in two blocks, and more than a block
 /// holds.

@@ -3,4 +3,4 @@
 #include "../ampere.cuh"
 #include "../attention.cuh"
 
-ATTEND_GROUPS(Ampere)
+ATTEND(Ampere)

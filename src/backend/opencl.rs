@@ -3,12 +3,11 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet,
-    Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
-    Rows, ScoreBlock, Stq, floats, levels, reads, rotated,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
+    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
+    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, floats, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
-use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 
@@ -147,7 +146,7 @@ macro_rules! opencl_backend {
                 }
             }
 
-            fn attend_eight(&self) -> Option<[Entry; 2]> {
+            fn attend_held(&self) -> Option<AttendHeld> {
                 None
             }
 

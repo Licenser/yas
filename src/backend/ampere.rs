@@ -1,13 +1,12 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet,
-    Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
-    Rows, ScoreBlock, Stq, few_bit, float_reads_shared, floats, head_rows, levels, reads, rotated,
-    row_and_tiles,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
+    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
+    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, few_bit, float_reads_shared, floats, head_rows,
+    levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
-use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -193,8 +192,16 @@ impl Backend for Ampere {
         }
     }
 
-    fn attend_eight(&self) -> Option<[Entry; 2]> {
-        Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
+    fn attend_held(&self) -> Option<AttendHeld> {
+        Some(AttendHeld {
+            kernels: [
+                attention::ATTEND_GROUPS_HELD,
+                attention::ATTEND_GROUPS_HELD_BYTES,
+            ],
+            // A tile of keys and one of values.
+            shared: head_rows(2 * 32),
+            from: 3,
+        })
     }
 
     fn delta(&self) -> Delta {
