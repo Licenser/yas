@@ -1,6 +1,6 @@
-use super::{Kind, LANES, Picked, PickedBy, ROWS, rounds_of};
+use super::{Kind, Picked, PickedBy, ROWS, rounds_of};
+use crate::gpu::in_turn;
 use crate::gpu::tests::assert_picked_as_alone;
-use crate::gpu::{in_turn, packed_lanes};
 use crate::model_files::NumberFormat;
 use proptest::prelude::*;
 
@@ -55,6 +55,14 @@ const FLASH_NEXT_DOWNS: Picked = Picked {
 const NANO_UPS: Picked = Picked {
     rows: 4096,
     cols: 768,
+    runs: 1,
+    ..FLASH_NEXT_GATES
+};
+
+/// One token's ten ups of Mistral 5 Flash.
+const FLASH_UPS: Picked = Picked {
+    rows: 7168,
+    cols: 1536,
     runs: 1,
     ..FLASH_NEXT_GATES
 };
@@ -137,7 +145,12 @@ fn experts_take_the_kernels_that_suit_their_layer() {
     ] {
         assert_eq!(picked.by(kind, ROOM), by, "{picked:?} of {kind:?}");
     }
-    for (picked, one) in [(FLASH_NEXT_GATES, true), (of(2, FLASH_NEXT_GATES), false)] {
+    for (picked, one) in [
+        (FLASH_NEXT_GATES, true),
+        (of(2, FLASH_NEXT_GATES), false),
+        (FLASH_UPS, true),
+        (of(8, FLASH_UPS), false),
+    ] {
         let by = picked.by(IQ2_S, ROOM);
         assert!(
             matches!(by, PickedBy::Spread { single, .. } if single == one),
@@ -191,15 +204,6 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
         ..FLASH_NEXT_GATES
     };
     assert!(!spreads(uneven, ROOM));
-}
-
-/// A row that spreads has a chunk of 64 columns for each turn of each lane, as the kernel of one token
-/// loads a turn's first chunk unasked.
-#[test]
-fn rows_that_spread_have_a_chunk_for_every_turn() {
-    for cols in (64..=1 << 15).step_by(64) {
-        assert!(packed_lanes(cols) != LANES || cols / 64 >= 32, "{cols}");
-    }
 }
 
 /// One token's downs of Flash-Next are the floats of their own single-token kernels, in the types its

@@ -223,7 +223,7 @@ __device__ __forceinline__ void spread_picked_single(const uint8_t* const* table
     shape.positive = shared_at<uint32_t>(positive_at);
     const uint32_t chunks = shape.cols / 64, each = shape.rows / ROWS, all = matrices * each;
     const uint32_t token[1] = {Decoder::TABLES};
-    // Turns come in the order that shuffles add lanes; a row of 8 lanes has 32 chunks or more, so one for each turn.
+    // Turns come in the order that shuffles add lanes.
     const auto first_chunk = [&](uint32_t n) { return lane + (__brev(n) >> (32 - HALVINGS)) * PICKED_LANES; };
     // Goes to the first rows from the `place.i`th on of a matrix there is.
     const auto begin = [&](PickedPlace& place) {
@@ -253,23 +253,28 @@ __device__ __forceinline__ void spread_picked_single(const uint8_t* const* table
     for (bool more = true; more;) {
         const PickedPlace now = next;
         const typename Decoder::Chunk loaded = coming;
+        // The turn of the next chunk: the last turns of a row of under 32 chunks have none.
+        uint32_t turn = now.n;
         next.chunk += 32;
-        const bool turn_ends = next.chunk >= chunks, rows_end = turn_ends && now.n + 1 == ROWS;
-        if (rows_end) {
+#pragma unroll 1
+        while (next.chunk >= chunks && ++turn < ROWS) {
+            next.chunk = first_chunk(turn);
+        }
+        if (turn == ROWS) {
             next.i += gridDim.x * (SPREAD_THREADS / 32);
             begin(next);
-        } else if (turn_ends) {
-            next.n = now.n + 1;
-            next.chunk = first_chunk(next.n);
+        } else {
+            next.n = turn;
         }
         more = next.i < all;
         if (more) {
             coming = Lanes::load(next.w, next.row_at, next.chunk);
         }
         Lanes::add_loaded(loaded, now.row_at, now.chunk, shape, token, sums);
-        if (turn_ends) {
-            add_turn(now.n, kept, sums);
-            if (rows_end) {
+#pragma unroll 1
+        for (uint32_t n = now.n; n < turn; ++n) {
+            add_turn(n, kept, sums);
+            if (n + 1 == ROWS) {
                 const float sum = row_sum(sums[0], PICKED_LANES);
                 if (lane == 0) {
                     // A matrix's products follow another's, as its rows do.

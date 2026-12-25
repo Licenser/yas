@@ -31,6 +31,9 @@ const BLOCKS_BESIDE: u32 = 3;
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 const WIDE: usize = 4096;
 
+/// Fewest columns that the spread kernels take, timed at 1536, 2048 and 2560.
+const NARROW: usize = 1536;
+
 /// Bytes of 256 weights, 3 bits each, from which wide rows whose last step idles are better read once for
 /// several tokens in the types with spread kernels too.
 const READ_ONCE: usize = 96;
@@ -167,7 +170,8 @@ impl Picked {
             RUN
         };
         let shared = tables + count / self.per_row * Sums::Single.staged_bytes(cols) + noted;
-        (packed_lanes(cols) == LANES
+        ((NARROW..WIDE).contains(&cols)
+            && cols.is_multiple_of(64 * LANES)
             && rows.is_multiple_of(ROWS)
             && count <= MOST
             && shared <= room)
