@@ -2137,8 +2137,8 @@ fn float_rows_give_a_token_its_sums_among_others() {
     let (rows, most) = (9, usize::try_from(TOKENS_PER_WARP).unwrap());
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     for gpu in each_architecture() {
-        // Most lanes take 47 and 20 steps of 32 columns, the first ones a step more.
-        for (&kind, cols) in KINDS[0].iter().flat_map(|kind| [(kind, 1511), (kind, 653)]) {
+        // Most lanes take 47 and 19 steps of 32 columns, the first ones a step more.
+        for (&kind, cols) in KINDS[0].iter().flat_map(|kind| [(kind, 1511), (kind, 621)]) {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
             let weights = gpu
