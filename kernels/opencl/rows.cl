@@ -115,8 +115,7 @@ inline void write_row(float4 values, size_t row, int at, int width, __global flo
 // The most residual streams a token has.
 #define MOST_STREAMS 8
 
-// The sums of the four floats from `j` on of `count` streams of `n` floats, which lie one after another in `from`, each
-// times its float of `by`.
+// The sums of the four floats from `j` on of `count` streams of `n` floats in `from`, each times its float of `by`.
 // TODO: time bodies made for each count of streams on an Arc card, as the CUDA kernels have them.
 inline float4 stream_sums(__global const float* from, const float* by, int count, int n, int j) {
     float4 sums = (float4)(0.0f);
@@ -218,11 +217,8 @@ KERNEL void write_streams(__global float* streams, __global const float* update,
     }
 }
 
-// Block (token, part), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added
-// to it unless null, to its streams at `streams` by the weights `turns` as write_streams does, into those at `written`,
-// and reads them there by `weights` and `norm` as read_streams does; again by `other_weights` and `other_norm`, unless
-// null, into the rows of that read. A block stores every gridDim.y-th step of the streams from its part on, the parts
-// of the rows are as in read_streams; `written` is `streams` only where a token is one block.
+// Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
+// once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
 KERNEL void write_and_read_streams(ulong streams, ulong written, __global const float* update,
                                    __global const float* beside, __global const float* turns, int count, int n,
                                    __global const float* weights, __global const float* norm, float eps,

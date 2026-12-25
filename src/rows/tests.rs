@@ -323,9 +323,7 @@ proptest! {
         prop_assert_eq!(bits(&gpu.download(&on_gpu).unwrap()), bits(&written), "written");
     }
 
-    /// Rows and those beside them, written to the streams and then read once or twice in one launch,
-    /// leave the streams and give the rows of an addition, a write and reads, bit for bit: with
-    /// several blocks to a token, with two where the GPU has them idle, and with one.
+    /// A write joined with its reads gives the bits of an addition, a write and reads, in any count of blocks.
     #[test]
     fn streams_are_written_and_read_in_one_launch_as_in_several(
         architecture in architecture(),

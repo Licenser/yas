@@ -590,10 +590,8 @@ impl<'g> RowKernels<'g> {
         })
     }
 
-    /// [`RowKernels::write_streams`] of the rows `write` adds up by its weights, and then
-    /// [`RowKernels::read_streams`] of what it wrote for each of `reads`, one or two, in one launch,
-    /// which shares a token among as many blocks as that read does; where they are several, the
-    /// streams are written to memory of their own, which `streams` then holds.
+    /// [`RowKernels::write_streams`] of `write`, then [`RowKernels::read_streams`] for each of `reads`, in one
+    /// launch. Where it shares a token among several blocks, `streams` holds other memory afterwards.
     ///
     /// # Errors
     ///
@@ -670,9 +668,8 @@ impl<'g> RowKernels<'g> {
             }
         }
         gpu.timed(c"write_and_read_streams", 0, || {
-            // SAFETY: a block reads its token's streams, its rows to write, the weights and the
-            // norms, and writes its part of the token's streams and of its row of each read in
-            // each form; where a token has several blocks, they write streams that none reads.
+            // SAFETY: a block reads its token's streams, rows to write, weights and norms, and writes its part
+            // of the streams and of each read's rows; blocks that share a token write streams that none reads.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;

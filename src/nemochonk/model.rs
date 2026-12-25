@@ -837,8 +837,7 @@ impl<'p, 'a> Pass<'p, 'a> {
         layer.run_dense(&self.model.kernels, &mut self.streams)
     }
 
-    /// Runs the mixer of `block`, on `x` as [`Pass::mix`], and then the shared expert, whose outputs it
-    /// gives.
+    /// Runs the mixer of `block`, on `x` as [`Pass::mix`], then the shared expert, whose outputs it gives.
     fn mix_and_share(
         &mut self,
         block: &'p Block<'a>,

@@ -98,8 +98,7 @@ __device__ __forceinline__ void write_row(float (&values)[NEIGHBOURS], size_t ro
 // The most residual streams a token has.
 constexpr int MOST_STREAMS = 8;
 
-// Runs `body` for a token of `count` streams with loops as long as that count, for the counts that have a body of their
-// own, else with the longest loops.
+// Runs `body` with loops of `count` streams where that count has a body of its own, else of the most.
 __device__ __forceinline__ void by_streams(int count, const auto& body) {
     switch (count) {
     case 1:
@@ -151,8 +150,7 @@ __device__ __forceinline__ void add_streams(const float (&held)[MOST][NEIGHBOURS
 // Steps through its token's row whose sums a thread keeps from their norm to their write.
 constexpr int KEPT_SUMS = 4;
 
-// A read of a token's `count` streams of `n` floats, at most MOST, on a block of whole warps, a thread four neighbours a
-// step: their sums, each stream times its float of `by`, normed by the `n` floats of `norm`.
+// A thread's read of a token's streams, MOST at most: the sums of four neighbours a step by the weights `by`.
 template <int MOST>
 struct StreamRead {
     float by[MOST];
@@ -284,11 +282,8 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
     });
 }
 
-// Block (token, part), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added
-// to it unless null, to its streams by the weights `turns` as write_streams does, into `written`, and reads them there
-// by `weights` and `norm` as read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows
-// of that read. A block stores every gridDim.y-th step of the streams from its part on, the parts of the rows are as in
-// read_streams; `written` is `streams` only where a token is one block.
+// Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
+// once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     write_and_read_streams(const float* streams, float* written, const float* update, const float* beside,
                            const float* turns, int count, int n, const float* weights, const float* norm, float eps,
@@ -301,7 +296,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         const float* from = streams + token * count * n;
         float* to = written + token * count * n;
         StreamRead<MOST> read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
-        // Each stream's weights of them all and then of the update, held where no store makes a thread load them again.
+        // Each stream's weights of them all and then of the update, loaded once.
         float by[MOST][MOST + 1];
 #pragma unroll
         for (int c = 0; c < MOST; ++c) {
