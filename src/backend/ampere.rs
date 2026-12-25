@@ -1,9 +1,10 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows,
-    ScoreBlock, Stq, few_bit, float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
+    AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet,
+    Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
+    Rows, ScoreBlock, Stq, few_bit, float_reads_shared, floats, head_rows, levels, reads, rotated,
+    row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -179,6 +180,17 @@ impl Backend for Ampere {
 
     fn attention(&self) -> Attention {
         Attention::AMPERE
+    }
+
+    fn attention_shared(&self) -> AttentionShared {
+        AttentionShared {
+            // The queries, a tile of keys and one of values.
+            groups: head_rows(64 + 2 * 32),
+            // A tile of keys and one of values.
+            lists: head_rows(2 * 32),
+            // The queries, a tile of keys and one of values.
+            shared: head_rows(64 + 2 * 16),
+        }
     }
 
     fn attend_eight(&self) -> Option<[Entry; 2]> {

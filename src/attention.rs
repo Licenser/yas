@@ -7,7 +7,7 @@ pub mod kept;
 #[cfg(test)]
 mod tests;
 
-use crate::backend::Attention;
+use crate::backend::{Attention, AttentionShared};
 use crate::gpu::{
     Arg, Buffer, DeviceRepr, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View,
 };
@@ -226,19 +226,6 @@ pub struct Gates<'a> {
     pub layout: HeadsIn,
 }
 
-/// Shared memory of a block of `attend_groups`: its queries, a tile of keys and one of values.
-const GROUP_BYTES: u32 = (64 + 2 * 32) * 256 * 2;
-const _: () = assert!(
-    GROUP_BYTES as usize == (GROUP_QUERIES + 2 * GROUP_KEYS) * GROUP_DIM * size_of::<f16>()
-);
-
-/// Shared memory of a block of `attend_lists`: a tile of keys and one of values.
-const LIST_BYTES: u32 = 2 * 32 * 256 * 2;
-const _: () = assert!(LIST_BYTES as usize == 2 * GROUP_KEYS * GROUP_DIM * size_of::<f16>());
-
-/// Shared memory of a block of `attend_shared`: its queries, a tile of keys and one of values.
-const SHARED_BYTES: u32 = (64 + 2 * 16) * 256 * 2;
-
 /// Where a pass's heads lie in a buffer: a head every `stride` floats from `offset` on, `heads` of
 /// those strides a token.
 #[derive(Clone, Copy, Debug)]
@@ -304,6 +291,8 @@ pub struct Prepare<'w> {
 pub struct AttentionKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Attention<Function>,
+    /// What a block of those that attend takes.
+    shared: AttentionShared,
     /// The attention of eight query heads to a key head over rows in f16 and in 8 bits, where it has
     /// kernels of its own.
     attend_eight: Option<[Function; 2]>,
@@ -316,24 +305,26 @@ impl<'g> AttentionKernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let entries = gpu.backend().attention();
+        let (entries, shared) = (gpu.backend().attention(), gpu.backend().attention_shared());
         let mut functions = entries.load(|entry| gpu.function(entry))?;
-        let sharing = |entry| gpu.function_sharing(entry, GROUP_BYTES);
-        functions.attend_groups = sharing(entries.attend_groups)?;
-        functions.attend_groups_bytes = sharing(entries.attend_groups_bytes)?;
-        let sharing_less = |entry| gpu.function_sharing(entry, SHARED_BYTES);
-        functions.attend_shared = sharing_less(entries.attend_shared)?;
-        functions.attend_shared_bytes = sharing_less(entries.attend_shared_bytes)?;
-        let sharing_tiles = |entry| gpu.function_sharing(entry, LIST_BYTES);
-        functions.attend_lists = sharing_tiles(entries.attend_lists)?;
-        functions.attend_lists_bytes = sharing_tiles(entries.attend_lists_bytes)?;
+        let sharing = |entry, bytes| gpu.function_sharing(entry, bytes);
+        functions.attend_groups = sharing(entries.attend_groups, shared.groups)?;
+        functions.attend_groups_bytes = sharing(entries.attend_groups_bytes, shared.groups)?;
+        functions.attend_lists = sharing(entries.attend_lists, shared.lists)?;
+        functions.attend_lists_bytes = sharing(entries.attend_lists_bytes, shared.lists)?;
+        functions.attend_shared = sharing(entries.attend_shared, shared.shared)?;
+        functions.attend_shared_bytes = sharing(entries.attend_shared_bytes, shared.shared)?;
         let attend_eight = match gpu.backend().attend_eight() {
-            Some([halves, bytes]) => Some([sharing(halves)?, sharing(bytes)?]),
+            Some(both) => {
+                let [halves, bytes] = both.map(|entry| sharing(entry, shared.groups));
+                Some([halves?, bytes?])
+            }
             None => None,
         };
         Ok(Self {
             gpu,
             functions,
+            shared,
             attend_eight,
         })
     }
@@ -792,7 +783,7 @@ impl<'g> AttentionKernels<'g> {
         let config = LaunchConfig {
             grid_dim: (dim(tokens.div_ceil(shared.per)), dim(kv_heads), 1),
             block_dim: (dim(32 * GROUP_WARPS), 1, 1),
-            shared_mem_bytes: SHARED_BYTES,
+            shared_mem_bytes: self.shared.shared,
         };
         self.gpu.timed(c"attend_shared", 0, || {
             // SAFETY: a block reads its queries and the rows of its unit's blocks, and writes their heads.
@@ -830,14 +821,14 @@ impl<'g> AttentionKernels<'g> {
                 Stored::Halves(_) => &any.attend_lists,
                 Stored::Bytes(_) => &any.attend_lists_bytes,
             };
-            return (function, LIST_BYTES);
+            return (function, self.shared.lists);
         }
         let eight = (self.attend_eight.as_ref()).filter(|_| heads == 8 * kv_heads);
         let function = match stored {
             Stored::Halves(_) => eight.map_or(&any.attend_groups, |[halves, _]| halves),
             Stored::Bytes(_) => eight.map_or(&any.attend_groups_bytes, |[_, bytes]| bytes),
         };
-        (function, GROUP_BYTES)
+        (function, self.shared.groups)
     }
 
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.

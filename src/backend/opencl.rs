@@ -3,9 +3,9 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows,
-    ScoreBlock, Stq, floats, levels, reads, rotated,
+    AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet,
+    Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
+    Rows, ScoreBlock, Stq, floats, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -136,6 +136,15 @@ macro_rules! opencl_backend {
 
             fn attention(&self) -> Attention {
                 Attention::$groups
+            }
+
+            fn attention_shared(&self) -> AttentionShared {
+                // Its kernels declare what they take.
+                AttentionShared {
+                    groups: 0,
+                    lists: 0,
+                    shared: 0,
+                }
             }
 
             fn attend_eight(&self) -> Option<[Entry; 2]> {

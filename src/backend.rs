@@ -60,6 +60,9 @@ pub(crate) trait Backend: Sync {
     /// The attention over grouped heads that any model runs.
     fn attention(&self) -> Attention;
 
+    /// What a block of each kernel of [`Backend::attention`] that attends takes.
+    fn attention_shared(&self) -> AttentionShared;
+
     /// [`Attention::attend_groups`] and [`Attention::attend_groups_bytes`] for eight query heads to a
     /// key head, where kernels of that number outrun them.
     fn attend_eight(&self) -> Option<[Entry; 2]>;
@@ -113,6 +116,24 @@ impl ScoreBlock {
         tokens: 32,
         shared: 2 * (128 + 32 * 4) * 32 * 4,
     };
+}
+
+/// Bytes of shared memory that a block of the attention over grouped heads takes, over rows in f16
+/// and in 8 bits alike.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttentionShared {
+    /// Of [`Attention::attend_groups`].
+    pub(crate) groups: u32,
+    /// Of [`Attention::attend_lists`].
+    pub(crate) lists: u32,
+    /// Of [`Attention::attend_shared`].
+    pub(crate) shared: u32,
+}
+
+/// Bytes of `rows` rows of a head 256 wide in f16, as the kernels of [`AttentionShared`] tile them.
+#[cfg(feature = "cuda")]
+const fn head_rows(rows: u32) -> u32 {
+    rows * 256 * 2
 }
 
 /// The kernels that read many tokens' `copies` streams each through projections in f16.
