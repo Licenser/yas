@@ -104,7 +104,12 @@ fn type_of(matrix: &Matrix) -> WeightType {
 /// Where `gpu`'s products `got` of `matrix` with `x` are off the decoded rows' dot products by
 /// more than f32 rounding; a chunk of tokens is rounded to int8 first where `gpu` multiplies the
 /// type in int8, and both are rotated where the type's weights are.
-fn off_from_decoded(gpu: &Gpu, matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
+pub(super) fn off_from_decoded(
+    gpu: &Gpu,
+    matrix: &Matrix,
+    x: &[f32],
+    got: &[f32],
+) -> Option<String> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
     let rounded;
     let rotated = type_of(matrix).rounding() == Rounding::Rotated;
@@ -2071,7 +2076,7 @@ const OWN_SUMS: [NumberFormat; 3] = [
 ];
 
 /// The types of the matrices that are multiplied together, one of them twice.
-pub(super) const TOGETHER: [NumberFormat; 27] = [
+const TOGETHER: [NumberFormat; 27] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ1_M,
     NumberFormat::IQ2_XXS,

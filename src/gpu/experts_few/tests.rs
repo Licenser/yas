@@ -1,11 +1,12 @@
-use super::super::tests::TOGETHER;
+use super::super::tests::off_from_decoded;
 use super::{Launch, Sums, Tile};
-use crate::gpu::fixture::some_of;
-use crate::gpu::{Form, Gpu, GpuMatrix, Roundings, each_architecture, gpu_of};
+use crate::gpu::fixture::in_turn;
+use crate::gpu::{Form, Gpu, GpuMatrix, Roundings, TokenRows};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
+use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
@@ -50,20 +51,144 @@ fn taken(gpu: &Gpu, sums: Sums) -> Vec<NumberFormat> {
         Sums::Halves => &gpu.experts_few.halves,
         Sums::Single | Sums::Grouped => &gpu.experts_few.int8,
     };
-    let taken = |kind| kernels[WeightType::of(kind).unwrap() as usize].is_some();
-    TOGETHER.into_iter().filter(|&kind| taken(kind)).collect()
+    (WeightType::ALL.iter().zip(kernels))
+        .filter(|(_, few)| few.is_some())
+        .map(|(kind, _)| kind.format())
+        .collect()
 }
 
-/// The bits of the products of matrices of `kinds` with the first `picks` tokens of [`TILED`] each, and
-/// those that the tiles give all of them.
+/// [`taken`] where a row of `cols` columns is whole blocks.
+fn taken_at(gpu: &Gpu, sums: Sums, cols: usize) -> Vec<NumberFormat> {
+    let mut kinds = taken(gpu, sums);
+    kinds.retain(|kind| cols.is_multiple_of(kind.layout().block));
+    kinds
+}
+
+/// The most tokens of its own that these launches give `matrix`.
+fn most(gpu: &Gpu, sums: Sums, matrix: &GpuMatrix) -> usize {
+    (1..TILED)
+        .rfind(|&tokens| gpu.few_of(sums, matrix, tokens).is_some())
+        .unwrap_or(0)
+}
+
+/// The rows of `x`, tokens of `cols` values, in the form that `sums` of `matrices` take.
+fn rows(
+    gpu: &Gpu,
+    sums: Sums,
+    matrices: &[&GpuMatrix],
+    x: &[f32],
+    cols: usize,
+) -> TokenRows<'static> {
+    let form = match sums {
+        Sums::Halves => Form::Half,
+        Sums::Single | Sums::Grouped => Form::Int8(Roundings::taken_by(matrices.iter().copied())),
+    };
+    let on = gpu.upload(x).unwrap();
+    gpu.token_rows(&on.slice(..), cols, x.len() / cols, form)
+        .unwrap()
+}
+
+/// `values` as little-endian floats.
+fn floats(values: impl Iterator<Item = f32>) -> Vec<u8> {
+    values.flat_map(f32::to_le_bytes).collect()
+}
+
+/// `value` rounded to f16.
+fn halved(value: f32) -> f32 {
+    f16::from_f32(value).to_f32()
+}
+
+/// Every type that a backend lists, in one call with a matrix for each count of tokens, gives the CPU's
+/// products of the decoded rows: from one token to one more than the launches take, on both sides of the
+/// width where the blocks change, and where the columns end within a step.
+#[test]
+fn every_listed_type_multiplies_its_decoded_rows() {
+    let mut rng = StdRng::seed_from_u64(21);
+    for (gpu, sums) in in_turn().flat_map(|gpu| [(gpu, Sums::Grouped), (gpu, Sums::Halves)]) {
+        let mut multiplied = Vec::new();
+        for (rows, cols) in [(130, 512), (18, 768), (18, 1024), (18, 1152), (18, 5120)] {
+            let mut held = Vec::new();
+            for kind in taken_at(gpu, sums, cols) {
+                let bytes = drawn(kind, rows, cols, &mut rng);
+                let dims = [cols as u64, rows as u64];
+                let on = gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap());
+                let on = on.unwrap();
+                let most = most(gpu, sums, &on);
+                let mut counts = vec![1, 8, 9, 16, 17, most, most + 1];
+                counts.retain(|&count| (1..=most + 1).contains(&count));
+                counts.sort_unstable();
+                counts.dedup();
+                multiplied.extend((most > 0).then_some(kind));
+                held.push((kind, bytes, on, counts));
+            }
+            if held.is_empty() {
+                continue;
+            }
+            let x: Vec<f32> = (0..TILED * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let of_each = held.iter().enumerate();
+            let (which, spans): (Vec<usize>, Vec<(usize, usize)>) = of_each
+                .flat_map(|(i, (.., counts))| counts.iter().map(move |&count| (i, count)))
+                .scan(0, |next, (i, count)| {
+                    *next += count;
+                    Some((i, (*next - count, count)))
+                })
+                .unzip();
+            // Each matrix reads the tokens from one of its own on.
+            let listed: Vec<usize> = (spans.iter().enumerate())
+                .flat_map(|(at, &(_, count))| (0..count).map(move |i| (at + i) % TILED))
+                .collect();
+            let list: Vec<u32> = (listed.iter())
+                .map(|&row| u32::try_from(row).unwrap())
+                .collect();
+            let on: Vec<&GpuMatrix> = which.iter().map(|&i| &held[i].2).collect();
+            let staged = self::rows(gpu, sums, &on, &x, cols);
+            let mut out = gpu.zeros(listed.len() * rows).unwrap();
+            gpu.grouped(&on, &spans, &staged, Some(&list), &mut out)
+                .unwrap();
+            let out = gpu.download(&out).unwrap();
+            for (&i, &(first, count)) in which.iter().zip(&spans) {
+                let (kind, bytes, ..) = &held[i];
+                let dims = [cols as u64, rows as u64];
+                let matrix = Matrix::new(*kind, &dims, bytes).unwrap();
+                let its = (listed[first..first + count].iter())
+                    .flat_map(|&row| x[row * cols..(row + 1) * cols].iter().copied());
+                let got = &out[first * rows..(first + count) * rows];
+                let off = if matches!(sums, Sums::Halves) {
+                    let mut row = vec![0.0; cols];
+                    let decoded = (0..rows).flat_map(|r| {
+                        matrix.row(r, &mut row);
+                        row.iter().copied().map(halved).collect::<Vec<_>>()
+                    });
+                    let decoded = floats(decoded);
+                    let decoded = Matrix::new(NumberFormat::F32, &dims, &decoded).unwrap();
+                    off_from_decoded(gpu, &decoded, &its.map(halved).collect::<Vec<_>>(), got)
+                } else {
+                    off_from_decoded(gpu, &matrix, &its.collect::<Vec<_>>(), got)
+                };
+                assert_eq!(off, None, "{kind:?}, {cols} columns, {count} tokens");
+            }
+        }
+        for kind in taken(gpu, sums) {
+            assert!(multiplied.contains(&kind), "{kind:?} at one of the widths");
+        }
+    }
+}
+
+/// The bits of the products of a matrix of every type that `gpu` lists for `sums` with the first `picks` of
+/// [`TILED`] tokens, up to one more than these launches take, and those that the tiles give all of them.
 fn few_and_tiled(
     (gpu, sums): (&Gpu, Sums),
-    kinds: &[NumberFormat],
     (rows, cols): (usize, usize),
     picks: &[Index],
     seed: u64,
-) -> [Vec<Vec<u32>>; 2] {
+) -> Vec<(NumberFormat, [Vec<u32>; 2])> {
     let mut rng = StdRng::seed_from_u64(seed);
+    let kinds = taken_at(gpu, sums, cols);
+    if kinds.is_empty() {
+        return Vec::new();
+    }
     let dims = [cols as u64, rows as u64];
     let matrix = |&kind: &NumberFormat| {
         let bytes = drawn(kind, rows, cols, &mut rng);
@@ -75,12 +200,7 @@ fn few_and_tiled(
     let x: Vec<f32> = (0..TILED * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    let form = match sums {
-        Sums::Halves => Form::Half,
-        Sums::Single | Sums::Grouped => Form::Int8(Roundings::taken_by(on.iter().copied())),
-    };
-    let x = gpu.upload(&x).unwrap();
-    let x = gpu.token_rows(&x.slice(..), cols, TILED, form).unwrap();
+    let x = self::rows(gpu, sums, &on, &x, cols);
     // Each matrix reads the tokens' rows from one of its own on.
     let listed: Vec<u32> = (0..on.len())
         .flat_map(|m| (0..TILED).map(move |i| u32::try_from((i + m) % TILED).unwrap()))
@@ -98,76 +218,35 @@ fn few_and_tiled(
         };
         spans.iter().map(bits).collect()
     };
-    let most = |matrix: &GpuMatrix| {
-        (1..TILED)
-            .rfind(|&tokens| gpu.few_of(sums, matrix, tokens).is_some())
-            .unwrap_or(0)
-    };
-    let few: Vec<usize> = on
-        .iter()
-        .zip(picks)
-        .map(|(matrix, pick)| pick.index(most(matrix) + 1))
+    let few: Vec<usize> = (on.iter().zip(picks.iter().cycle()))
+        .map(|(matrix, pick)| pick.index(most(gpu, sums, matrix) + 2))
         .collect();
-    [of(&few), of(&vec![TILED; on.len()])]
-}
-
-/// Matrices of any types with a few tokens each give the floats that the tiles give them among more.
-#[track_caller]
-fn assert_as_tiled(few: &[Vec<u32>], tiled: &[Vec<u32>], kinds: &[NumberFormat]) {
-    for ((few, tiled), kind) in few.iter().zip(tiled).zip(kinds) {
-        assert_eq!(few, &tiled[..few.len()], "{kind:?}");
-    }
+    let of_both = of(&few).into_iter().zip(of(&vec![TILED; on.len()]));
+    kinds
+        .into_iter()
+        .zip(of_both.map(|(few, tiled)| [few, tiled]))
+        .collect()
 }
 
 proptest! {
-    // Each case starts kernels on the GPU.
+    // Each case starts kernels on every GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Matrices of any types that a few int8 tokens each read give the floats of the tiles, whatever rows
-    /// the last block takes and wherever the columns end.
+    /// Matrices of every listed type that a few int8 or f16 tokens each read give the floats of the tiles
+    /// of the same form, whatever rows the last block takes and wherever the columns end.
     #[test]
-    fn int8_products_are_the_tiles(
-        architecture in some_of(
-            (each_architecture().iter())
-                .filter(|gpu| !taken(gpu, Sums::Grouped).is_empty())
-                .map(Gpu::architecture)
-                .collect(),
-        ),
-        places in vec((any::<Index>(), any::<Index>()), 1..12),
-        rows in 1..300_usize,
-        cols in select(vec![256_usize, 512, 640, 768, 2048, 2304, 4096]),
+    fn products_are_the_tiles(
+        picks in vec(any::<Index>(), 24),
+        rows in 1..200_usize,
+        cols in select(vec![256_usize, 512, 640, 768, 1024, 1152, 2048, 2304, 4096, 5120]),
         seed in any::<u64>(),
     ) {
-        let Some(architecture) = architecture else { return Ok(()) };
-        let gpu = gpu_of(architecture);
-        let taken = taken(gpu, Sums::Grouped).into_iter();
-        let taken: Vec<_> = taken.filter(|kind| cols.is_multiple_of(kind.layout().block)).collect();
-        let (kinds, picks): (Vec<_>, Vec<_>) =
-            places.iter().map(|(kind, pick)| (*kind.get(&taken), *pick)).unzip();
-        let [few, tiled] = few_and_tiled((gpu, Sums::Grouped), &kinds, (rows, cols), &picks, seed);
-        assert_as_tiled(&few, &tiled, &kinds);
-    }
-
-    /// The same of f16 tokens and the f16 tiles.
-    #[test]
-    fn f16_products_are_the_f16_tiles(
-        architecture in some_of(
-            (each_architecture().iter())
-                .filter(|gpu| !taken(gpu, Sums::Halves).is_empty())
-                .map(Gpu::architecture)
-                .collect(),
-        ),
-        places in vec((any::<Index>(), any::<Index>()), 1..12),
-        rows in 1..300_usize,
-        cols in select(vec![256_usize, 512, 2304, 2560]),
-        seed in any::<u64>(),
-    ) {
-        let Some(architecture) = architecture else { return Ok(()) };
-        let gpu = gpu_of(architecture);
-        let taken = taken(gpu, Sums::Halves);
-        let (kinds, picks): (Vec<_>, Vec<_>) =
-            places.iter().map(|(kind, pick)| (*kind.get(&taken), *pick)).unzip();
-        let [few, tiled] = few_and_tiled((gpu, Sums::Halves), &kinds, (rows, cols), &picks, seed);
-        assert_as_tiled(&few, &tiled, &kinds);
+        for gpu in in_turn() {
+            for sums in [Sums::Grouped, Sums::Halves] {
+                for (kind, [few, tiled]) in few_and_tiled((gpu, sums), (rows, cols), &picks, seed) {
+                    prop_assert_eq!(&few[..], &tiled[..few.len()], "{:?}", kind);
+                }
+            }
+        }
     }
 }
