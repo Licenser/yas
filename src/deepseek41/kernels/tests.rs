@@ -1,4 +1,7 @@
-use super::{COPIES, Columns, Heads, Kernels, KeyRows, Picked, Ring, Split, Turn, averaged};
+use super::{
+    COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Picked, Ring, Split, Turn,
+    averaged,
+};
 use crate::attention::fours;
 use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
@@ -264,11 +267,29 @@ impl Case {
     /// What the GPU makes of the case with the heads in `groups` groups, put back by token.
     fn on_gpu_in_groups(&self, kernels: &Kernels, round: bool, groups: usize) -> Vec<f32> {
         self.attended(kernels, |keys, queries, sinks, rotations, heads| {
-            let parts = kernels
-                .attend_grouped(queries, keys, sinks, rotations, heads, round, groups, false)
-                .unwrap();
-            self.by_token(kernels.gpu, &parts, groups)
+            let to = HeadsTo::Groups {
+                count: groups,
+                halves: false,
+            };
+            let parts = kernels.attend_to(queries, keys, sinks, rotations, heads, round, to);
+            self.by_token(kernels.gpu, &parts.unwrap(), groups)
         })
+    }
+
+    /// The int8 rows, `width` values each, that the GPU makes of the case's heads as the model
+    /// attends.
+    fn on_gpu_in_int8(&self, kernels: &Kernels, width: usize) -> Vec<u8> {
+        let mut rows = Vec::new();
+        self.attended(kernels, |keys, queries, sinks, rotations, heads| {
+            let to = HeadsTo::Int8 { width };
+            let out = kernels.attend_to(queries, keys, sinks, rotations, heads, true, to);
+            let HeadRows::Int8 { rows: out, .. } = out.unwrap() else {
+                panic!("int8 rows");
+            };
+            rows = kernels.gpu.download(&out).unwrap();
+            Vec::new()
+        });
+        rows
     }
 
     /// What the tensor cores make of the case with the heads in `groups` groups, each token's keys
@@ -283,17 +304,21 @@ impl Case {
         halves: bool,
     ) -> Vec<f32> {
         self.attended(kernels, |keys, queries, sinks, rotations, heads| {
-            let parts = kernels
-                .attend_in_tiles(
-                    queries, keys, sinks, rotations, heads, round, groups, split, halves,
-                )
-                .unwrap();
-            self.by_token(kernels.gpu, &parts, groups)
+            let to = HeadsTo::Groups {
+                count: groups,
+                halves,
+            };
+            let parts =
+                kernels.attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, split);
+            self.by_token(kernels.gpu, &parts.unwrap(), groups)
         })
     }
 
     /// The heads of `groups`, a buffer each on `gpu`, put back by token, those in f16 widened.
-    fn by_token(&self, gpu: &Gpu, groups: &[Written], count: usize) -> Vec<f32> {
+    fn by_token(&self, gpu: &Gpu, groups: &HeadRows, count: usize) -> Vec<f32> {
+        let HeadRows::Groups(groups) = groups else {
+            panic!("groups of heads");
+        };
         let download = |group: &Written| match group {
             Written::Floats(floats) | Written::Rounded(floats, _) => gpu.download(floats).unwrap(),
             Written::Halves(halves) => {
@@ -510,6 +535,23 @@ proptest! {
         prop_assume!(case.heads.is_multiple_of(groups));
         let grouped = case.on_gpu_in_groups(kernels, true, groups);
         prop_assert_eq!(bits(&grouped), bits(&case.on_gpu(kernels, true, None)));
+    }
+
+    /// Heads written as int8 rows are the rows a rounding makes of the same heads in f32, whether
+    /// the tensor cores take them or not.
+    #[test]
+    fn heads_in_int8_are_the_heads_rounded(
+        architecture in architecture(),
+        case in prop_oneof![cases(), tile_cases()],
+        groups in select(vec![1_usize, 2, 4]),
+    ) {
+        let kernels = kernels_of(architecture);
+        prop_assume!(case.heads.is_multiple_of(groups));
+        let width = case.heads / groups * case.head_dim;
+        let heads = case.on_gpu(kernels, true, None);
+        let floats = kernels.gpu.upload(&heads).unwrap();
+        let want = kernels.gpu.rounded_to_int8(&floats, width).unwrap();
+        prop_assert_eq!(case.on_gpu_in_int8(kernels, width), kernels.gpu.download(&want).unwrap());
     }
 
     /// The GPU attends over each token's listed rows as the host does, however its work is split

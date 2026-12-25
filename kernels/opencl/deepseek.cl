@@ -528,10 +528,11 @@ typedef struct {
 
 // Block (token, eight heads, 32 dims), a warp a head: folds the parts `attend_part` or a split `attend_tiles` left
 // for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
-// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`.
+// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`, or, given `rows`, into the token's
+// plain int8 rows, `cols` values of neighbouring heads each.
 KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global const int* counts, int part,
                          int most_parts, __global const float* sinks, __global const float* rotations, int heads,
-                         int head_dim, int rope, int round_) {
+                         int head_dim, int rope, int round_, __global uchar* rows, int cols) {
     const int token = blockIdx_x, warp = threadIdx_x / 32, lane = LANE;
     const int head = blockIdx_y * 8 + warp, d = 32 * blockIdx_z + lane;
     if (head >= heads) {
@@ -567,8 +568,13 @@ KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global c
     if (round_) {
         value = fp8(value);
     }
-    const Written written = {out.at[head / out.heads], out.is_half};
-    put(written, ((size_t)token * out.heads + head % out.heads) * head_dim + d, value);
+    if (rows == 0) {
+        const Written written = {out.at[head / out.heads], out.is_half};
+        put(written, ((size_t)token * out.heads + head % out.heads) * head_dim + d, value);
+    } else {
+        const size_t at = ((size_t)token * heads + head) * head_dim + d;
+        round_group(value, rows + at / cols * int8_row_bytes(cols), cols, (int)(at % cols) / 32, lane);
+    }
 }
 
 // Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's

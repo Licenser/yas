@@ -9,13 +9,14 @@ use crate::attention::fours;
 use crate::attention::kept::KeepsRows;
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Ring};
+use crate::deepseek41::kernels::{Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Ring};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
     Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, View,
     int8_row_bytes,
 };
 use crate::products::{self, Written};
+use crate::quant::Rounding;
 use crate::rows::{Norm, RowKernels};
 use crate::sequence::room_for;
 use crate::tokens::Position;
@@ -276,27 +277,22 @@ impl Attention<'_> {
             counts: &counts,
             stride,
         };
-        // The heads go out as one part where one launch multiplies their groups.
-        let together = self.groups_together(gpu, tokens).is_some();
-        let groups = if together { 1 } else { self.sizes.out_groups };
-        // Attention writes its groups in f16 where each group's product reads them so.
-        let in_halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
-        let parts = kernels.attend_grouped(
+        let to = self.heads_to(gpu, tokens);
+        let heads = kernels.attend_to(
             &mut queries,
             &rows,
             &vectors.sinks,
             rotations,
             shape,
             true,
-            groups,
-            in_halves,
+            to,
         )?;
         let (held, stored) = (
             memory.windows[self.layer].on_gpu_mut(),
             keys.floats.slice(..),
         );
         let stored = gpu.fork(|| kernels.store_window(held, &stored, start, ring.slots))?;
-        let out = self.project_out_on_gpu(kernels, &parts)?;
+        let out = self.project_out_on_gpu(kernels, &heads)?;
         stored.join()?;
         Ok(out)
     }
@@ -519,21 +515,17 @@ impl Attention<'_> {
             counts: &block.counts,
             stride: block.stride,
         };
-        // The heads go out as one part where one launch multiplies their groups.
-        let together = self.groups_together(gpu, tokens).is_some();
-        let groups = if together { 1 } else { self.sizes.out_groups };
-        let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
-        let parts = kernels.attend_grouped(
+        let to = self.heads_to(gpu, tokens);
+        let heads = kernels.attend_to(
             &mut queries,
             &rows,
             &vectors.sinks,
             rotations,
             shape,
             true,
-            groups,
-            halves,
+            to,
         )?;
-        self.project_out_on_gpu(kernels, &parts)
+        self.project_out_on_gpu(kernels, &heads)
     }
 
     /// Whether products of `tokens` tokens read their int8 rows on `gpu`.
@@ -584,7 +576,8 @@ impl Attention<'_> {
         let mut heads_out = gpu.upload(heads_out)?;
         kernels.fp8_rows(&mut heads_out)?;
         if self.groups_together(gpu, tokens).is_some() {
-            let out = self.project_out_on_gpu(kernels, &[Written::Floats(heads_out)])?;
+            let whole = HeadRows::Groups(vec![Written::Floats(heads_out)]);
+            let out = self.project_out_on_gpu(kernels, &whole)?;
             return gpu.download(&out);
         }
         let part = |g: usize| {
@@ -601,7 +594,7 @@ impl Attention<'_> {
         let parts = (0..out_groups)
             .map(part)
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let out = self.project_out_on_gpu(kernels, &parts)?;
+        let out = self.project_out_on_gpu(kernels, &HeadRows::Groups(parts))?;
         gpu.download(&out)
     }
 
@@ -612,12 +605,32 @@ impl Attention<'_> {
         (gpu.multiplies_few(&matrices, tokens)).then_some(matrices)
     }
 
-    /// [`Attention::project_out`] on the GPU of `kernels`, of the heads' outputs a group a part,
-    /// or in one part where [`Attention::groups_together`] gives the groups' matrices.
+    /// How the groups' products on `gpu` read the heads of `tokens` tokens: as int8 rows, or in one
+    /// part, where one launch multiplies the groups, else a part a group, in f16 where each reads
+    /// its own so.
+    fn heads_to(&self, gpu: &Gpu, tokens: usize) -> HeadsTo {
+        let Some(matrices) = self.groups_together(gpu, tokens) else {
+            let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
+            let count = self.sizes.out_groups;
+            return HeadsTo::Groups { count, halves };
+        };
+        if Roundings::taken_by(matrices) == Roundings::among([Rounding::Plain]) {
+            let width = self.sizes.heads * self.sizes.head_dim / self.sizes.out_groups;
+            HeadsTo::Int8 { width }
+        } else {
+            HeadsTo::Groups {
+                count: 1,
+                halves: false,
+            }
+        }
+    }
+
+    /// [`Attention::project_out`] on the GPU of `kernels`, of the heads' outputs as
+    /// [`Attention::heads_to`] asks for them.
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
-        parts: &[Written],
+        heads_out: &HeadRows,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
@@ -628,23 +641,39 @@ impl Attention<'_> {
             ..
         } = self.sizes;
         let width = heads * head_dim / out_groups;
-        let values = parts.iter().map(|part| part.tokens().len()).sum::<usize>();
-        let tokens = values / (out_groups * width);
+        let row = int8_row_bytes(width);
+        let rows = match heads_out {
+            HeadRows::Groups(parts) => {
+                parts.iter().map(|part| part.tokens().len()).sum::<usize>() / width
+            }
+            HeadRows::Int8 { rows, .. } => rows.len() / row,
+        };
+        let tokens = rows / out_groups;
         // SAFETY: each group's products or copies write its columns of `grouped`, and together all
         // of them.
         let mut grouped = unsafe { gpu.unwritten(tokens * out_groups * out_rank) }?;
         // A few tokens' groups multiply in one launch, each into its columns of `grouped`, with
         // the int8 rows one rounding makes of their heads.
         if let Some(matrices) = self.groups_together(gpu, tokens) {
-            let [Written::Floats(heads)] = parts else {
-                panic!("a few tokens' heads in one part, in f32");
-            };
             let roundings = Roundings::taken_by(matrices.iter().copied());
-            let rounded = roundings.each(|rounding| gpu.rounded(rounding, heads, width))?;
-            let row = int8_row_bytes(width);
             let out = &mut grouped.slice_mut(..);
-            gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
+            match heads_out {
+                HeadRows::Int8 { rows, .. } => {
+                    let rounded = roundings.each(|_| Ok::<&Slice<u8>, GpuError>(rows))?;
+                    gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
+                }
+                HeadRows::Groups(parts) => {
+                    let [Written::Floats(heads)] = &parts[..] else {
+                        panic!("a few tokens' heads in one part, in f32");
+                    };
+                    let rounded = roundings.each(|rounding| gpu.rounded(rounding, heads, width))?;
+                    gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
+                }
+            }
         } else {
+            let HeadRows::Groups(parts) = heads_out else {
+                panic!("a part a group");
+            };
             for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
                 let whole = |width| Columns { width, offset: 0 };
                 let low_rank = matrix.apply_on_gpu(gpu, part.tokens())?;

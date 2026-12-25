@@ -1,7 +1,7 @@
 use crate::deepseek41::attention::{Attention, window_keys};
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::fixture::{Reference, onto};
-use crate::deepseek41::kernels::{Kernels, Picked, Ring};
+use crate::deepseek41::kernels::{HeadRows, Kernels, Picked, Ring};
 use crate::deepseek41::load::Loader;
 use crate::gpu::{Each, Gpu, architecture};
 use crate::matrix::Matrix;
@@ -191,7 +191,8 @@ fn a_few_tokens_groups_project_together_as_apart() {
                 let heads_out: Vec<f32> = (0..tokens * heads * head_dim)
                     .map(|_| rng.random_range(-1.0..1.0))
                     .collect();
-                let whole = [Written::Floats(gpu.upload(&heads_out).unwrap())];
+                let whole = Written::Floats(gpu.upload(&heads_out).unwrap());
+                let whole = HeadRows::Groups(vec![whole]);
                 let together = attention.project_out_on_gpu(kernels, &whole).unwrap();
                 let mut apart = vec![0.0; tokens * config.dim];
                 let each = heads_out.chunks_exact(heads * head_dim);

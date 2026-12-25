@@ -7,7 +7,8 @@ use crate::attention::fours;
 use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
 use crate::gpu::{
-    self, Access, Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Slice, View, ViewMut,
+    self, Access, Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Queue, Slice, View,
+    ViewMut, int8_row_bytes,
 };
 use crate::index::{IndexKernels, Seen};
 use crate::products::Written;
@@ -63,6 +64,27 @@ struct HeadGroups {
 unsafe impl DeviceRepr for HeadGroups {}
 
 impl HeadGroups {
+    /// The rows of `groups` of `heads` from token `first` on, with the guards that record the work
+    /// on `queue` that writes them once dropped.
+    fn of<'a>(
+        groups: &'a mut [Written],
+        heads: Heads,
+        first: usize,
+        queue: &'a Queue,
+    ) -> (Self, Vec<Access<'a>>) {
+        let per_group = heads.count / groups.len();
+        let half = matches!(groups[0], Written::Halves(_));
+        let value = if half {
+            size_of::<u16>()
+        } else {
+            size_of::<f32>()
+        };
+        let before = (first * per_group * heads.dim * value) as u64;
+        let (at, written): (Vec<u64>, Vec<_>) = groups.iter_mut().map(|g| g.written(queue)).unzip();
+        let at = at.into_iter().map(|address| address + before);
+        (Self::at(at, per_group, half), written)
+    }
+
     /// The rows at `addresses`, a group's each, `heads` heads of a token a row, of f16 where
     /// `half`.
     fn at(addresses: impl IntoIterator<Item = u64>, heads: usize, half: bool) -> Self {
@@ -75,6 +97,45 @@ impl HeadGroups {
             *at = address;
         }
         out
+    }
+}
+
+/// How attention writes its heads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HeadsTo {
+    /// In `count` groups of neighbouring heads, a buffer each, a row of a token's heads of the
+    /// group, in f16 where `halves` and the tensor cores take the heads.
+    Groups { count: usize, halves: bool },
+    /// As plain int8 rows of `width` values of neighbouring heads, a token's after another's.
+    Int8 { width: usize },
+}
+
+/// The heads that attention wrote, as [`HeadsTo`] names them.
+pub(crate) enum HeadRows {
+    Groups(Vec<Written>),
+    Int8 { rows: Buffer<u8>, width: usize },
+}
+
+impl HeadRows {
+    /// The one group of heads, in f32.
+    ///
+    /// # Panics
+    ///
+    /// When the heads are written otherwise.
+    fn into_whole(self) -> Buffer<f32> {
+        let Self::Groups(mut groups) = self else {
+            panic!("heads in f32");
+        };
+        assert_eq!(groups.len(), 1, "the heads in one group");
+        groups.remove(0).into_floats()
+    }
+
+    /// The stream that orders the work on the heads.
+    fn queue(&self) -> Queue {
+        match self {
+            Self::Groups(groups) => groups[0].queue(),
+            Self::Int8 { rows, .. } => rows.queue(),
+        }
     }
 }
 
@@ -684,19 +745,20 @@ impl<'g> Kernels<'g> {
     ) -> Result<Buffer<f32>, GpuError> {
         if self.in_tiles(heads) {
             let split = self.tile_split(queries, keys, heads);
-            let mut out = self.attend_in_tiles(
-                queries, keys, sinks, rotations, heads, round, 1, split, false,
-            )?;
-            return Ok(out.pop().expect("a group").into_floats());
+            let to = HeadsTo::Groups {
+                count: 1,
+                halves: false,
+            };
+            return self
+                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, split)
+                .map(HeadRows::into_whole);
         }
         self.rope_rows(queries, rotations, heads.dim, heads.rope, Turn::Forward)?;
         let split = Split::of(keys.stride, heads.count, heads.dim);
         self.attend_split(queries, keys, sinks, rotations, heads, round, split)
     }
 
-    /// [`Kernels::attend`] with the outputs in `groups` groups of neighbouring heads, a buffer
-    /// each, a row of a token's heads of the group, in f16 where `halves` and the tensor cores
-    /// take the heads.
+    /// [`Kernels::attend`] with the outputs as `to` names them.
     ///
     /// # Errors
     ///
@@ -704,12 +766,13 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// As [`Kernels::attend`] does, and when the heads do not split into `groups`.
+    /// As [`Kernels::attend`] does, and when the heads do not split into the groups or rows of
+    /// `to`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "attend's arguments, the groups and their type"
+        reason = "attend's arguments and where the heads go"
     )]
-    pub(crate) fn attend_grouped(
+    pub(crate) fn attend_to(
         &self,
         queries: &mut Slice<f32>,
         keys: &KeyRows,
@@ -717,23 +780,29 @@ impl<'g> Kernels<'g> {
         rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
-        groups: usize,
-        halves: bool,
-    ) -> Result<Vec<Written>, GpuError> {
+        to: HeadsTo,
+    ) -> Result<HeadRows, GpuError> {
+        let all = heads.count * heads.dim;
+        let groups = match to {
+            HeadsTo::Groups { count, .. } => count,
+            HeadsTo::Int8 { width } => all / width,
+        };
         assert!(
             groups > 0 && heads.count.is_multiple_of(groups),
             "whole groups of heads"
         );
         if self.in_tiles(heads) && groups <= MOST_GROUPS {
             let split = self.tile_split(queries, keys, heads);
-            return self.attend_in_tiles(
-                queries, keys, sinks, rotations, heads, round, groups, split, halves,
-            );
+            return self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, split);
+        }
+        if matches!(to, HeadsTo::Int8 { .. }) {
+            self.rope_rows(queries, rotations, heads.dim, heads.rope, Turn::Forward)?;
+            let split = Split::of(keys.stride, heads.count, heads.dim);
+            return self.attend_in_parts(queries, keys, sinks, rotations, heads, round, to, split);
         }
         let out = self.attend(queries, keys, sinks, rotations, heads, round)?;
-        let all = heads.count * heads.dim;
         let (tokens, width) = (out.len() / all, all / groups);
-        (0..groups)
+        let parts = (0..groups)
             .map(|g| {
                 // SAFETY: the copy writes every column of the part.
                 let mut part = unsafe { self.gpu.unwritten(tokens * width) }?;
@@ -745,7 +814,8 @@ impl<'g> Kernels<'g> {
                 self.copy_columns(&out, from, &mut part, whole, width)?;
                 Ok(Written::Floats(part))
             })
-            .collect()
+            .collect::<Result<_, GpuError>>()?;
+        Ok(HeadRows::Groups(parts))
     }
 
     /// Whether `attend_tiles` takes heads of `heads`.
@@ -763,13 +833,13 @@ impl<'g> Kernels<'g> {
         (parts > 1 && fits).then_some(PART_KEYS)
     }
 
-    /// [`Kernels::attend_grouped`] on the tensor cores in f16, a block a token's 32 heads, over an
+    /// [`Kernels::attend_to`] on the tensor cores in f16, a block a token's 32 heads, over an
     /// f16 copy of the ring's and the chunk's rows and the compressed rows, in the order
     /// the lists number them; with `split`, a block a part of `split` keys of a token's, the parts
     /// then merged.
     #[expect(
         clippy::too_many_arguments,
-        reason = "attend's arguments, the groups, the split and the groups' type"
+        reason = "attend's arguments, where the heads go and the split"
     )]
     pub(crate) fn attend_in_tiles(
         &self,
@@ -779,20 +849,25 @@ impl<'g> Kernels<'g> {
         rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
-        groups: usize,
+        to: HeadsTo,
         split: Option<usize>,
-        halves: bool,
-    ) -> Result<Vec<Written>, GpuError> {
+    ) -> Result<HeadRows, GpuError> {
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
-        let per_group = heads.count / groups;
-        let len = tokens * per_group * heads.dim;
-        let mut outs = (0..groups)
-            // SAFETY: attend_tiles below writes each value, a block each of a token's 32 heads.
-            .map(|_| unsafe { Written::unwritten(self.gpu, len, halves) })
-            .collect::<Result<Vec<Written>, GpuError>>()?;
         if tokens == 0 {
-            return Ok(outs);
+            // SAFETY: no token has values.
+            return unsafe { self.head_room(tokens, heads, to) };
         }
+        // A merge writes int8 rows itself, and heads without one are rounded after they are done.
+        let first_to = match to {
+            HeadsTo::Int8 { .. } if split.is_none() => HeadsTo::Groups {
+                count: 1,
+                halves: false,
+            },
+            _ => to,
+        };
+        // SAFETY: attend_tiles below writes each value, a block each of a token's 32 heads, or
+        // attend_merge does.
+        let mut out = unsafe { self.head_room(tokens, heads, first_to) }?;
         let own = keys.slots + tokens;
         let rows = keys.halves.expect("f16 rows for tiles");
         assert_eq!(
@@ -813,22 +888,7 @@ impl<'g> Kernels<'g> {
         let [own, stride, rope, head_count] = [own, keys.stride, heads.rope, heads.count].map(int);
         let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
-        let AttendWide::Tiles {
-            all,
-            few: fewer,
-            shared,
-        } = &self.attend_wide
-        else {
-            panic!("heads the GPU takes in tiles");
-        };
-        let blocks = |block_heads| tokens * heads.count / block_heads * most_parts;
-        // Blocks of fewer heads are done sooner while each has a multiprocessor of its own.
-        let few = blocks(FEW_TILE_HEADS) <= self.gpu.multiprocessors() as usize;
-        let (attend, block_heads) = if few {
-            (fewer, FEW_TILE_HEADS)
-        } else {
-            (all, TILE_HEADS)
-        };
+        let (attend, block_heads, shared) = self.tiles(tokens * heads.count * most_parts);
         let config = LaunchConfig {
             grid_dim: (
                 u32::try_from(tokens * heads.count / block_heads).expect("blocks fit in u32"),
@@ -840,15 +900,16 @@ impl<'g> Kernels<'g> {
                 1,
                 1,
             ),
-            shared_mem_bytes: *shared,
+            shared_mem_bytes: shared,
         };
-        let queue = outs[0].queue();
-        let (addresses, written): (Vec<u64>, Vec<Access>) =
-            outs.iter_mut().map(|g| g.written(&queue)).unzip();
-        let out = HeadGroups::at(addresses, per_group, halves);
+        let queue = out.queue();
+        let (groups, written) = match &mut out {
+            HeadRows::Groups(groups) => HeadGroups::of(groups, heads, 0, &queue),
+            HeadRows::Int8 { .. } => (HeadGroups::at([], heads.count, false), Vec::new()),
+        };
         let null = 0_u64;
         let mut launch = self.gpu.launcher(attend);
-        launch.arg(&out).arg(queries).arg(rows);
+        launch.arg(&groups).arg(queries).arg(rows);
         match keys.compressed {
             Some(compressed) => launch.arg(compressed),
             None => launch.arg(&null),
@@ -865,11 +926,12 @@ impl<'g> Kernels<'g> {
         self.gpu.timed(c"attend_tiles", 0, || {
             // SAFETY: a block reads its token's query, list and rotation, the rows its list
             // names, numbered across `rows`' `own` and the compressed rows, and its heads' sinks;
-            // it writes its token's rows of its heads' groups in `outs`, whose addresses `out`
+            // it writes its token's rows of its heads' groups in `out`, whose addresses `groups`
             // holds, or with a split its part's slots of its heads in `parts`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
+        drop(written);
         if let Some(parts) = &parts {
             let merge = Merge {
                 parts,
@@ -878,10 +940,55 @@ impl<'g> Kernels<'g> {
                 most_parts,
                 rotations: rotations.slice(..),
             };
-            self.merge(&out, &merge, sinks, heads, round != 0, tokens)?;
+            self.merge((&mut out, 0), &merge, sinks, heads, round != 0, tokens)?;
         }
-        drop(written);
-        Ok(outs)
+        match (to, out) {
+            (HeadsTo::Int8 { width }, out @ HeadRows::Groups(_)) => Ok(HeadRows::Int8 {
+                rows: self.gpu.rounded_to_int8(&out.into_whole(), width)?,
+                width,
+            }),
+            (_, out) => Ok(out),
+        }
+    }
+
+    /// The `attend_tiles` to run for `heads` heads of tokens' parts, how many of them a block of
+    /// it takes and the shared memory it asks for.
+    fn tiles(&self, heads: usize) -> (&Function, usize, u32) {
+        let AttendWide::Tiles { all, few, shared } = &self.attend_wide else {
+            panic!("heads the GPU takes in tiles");
+        };
+        // Blocks of fewer heads are done sooner while each has a multiprocessor of its own.
+        if heads / FEW_TILE_HEADS <= self.gpu.multiprocessors() as usize {
+            (few, FEW_TILE_HEADS, *shared)
+        } else {
+            (all, TILE_HEADS, *shared)
+        }
+    }
+
+    /// Room for `tokens` tokens' `heads` as `to` names them.
+    ///
+    /// # Safety
+    ///
+    /// The heads are written before they are read.
+    unsafe fn head_room(
+        &self,
+        tokens: usize,
+        heads: Heads,
+        to: HeadsTo,
+    ) -> Result<HeadRows, GpuError> {
+        let len = tokens * heads.count * heads.dim;
+        match to {
+            HeadsTo::Groups { count, halves } => (0..count)
+                // SAFETY: the caller writes the heads before reading them.
+                .map(|_| unsafe { Written::unwritten(self.gpu, len / count, halves) })
+                .collect::<Result<_, _>>()
+                .map(HeadRows::Groups),
+            HeadsTo::Int8 { width } => {
+                // SAFETY: as above.
+                let rows = unsafe { self.gpu.unwritten(len / width * int8_row_bytes(width)) }?;
+                Ok(HeadRows::Int8 { rows, width })
+            }
+        }
     }
 
     /// The rows of the `ring`'s `slots` slots in f16 and after them room for those of a chunk of
@@ -953,11 +1060,11 @@ impl<'g> Kernels<'g> {
     }
 
     /// Folds each head's parts in `merge`, in order, into a softmax its sink of `sinks` starts,
-    /// into its row of `out`, turned back by the token's rotation and, when `round`, rounded to
-    /// e4m3: a warp a head's 32 dims.
+    /// into its row of the heads from a token on, turned back by the token's rotation and, when
+    /// `round`, rounded to e4m3: a warp a head's 32 dims.
     fn merge(
         &self,
-        out: &HeadGroups,
+        (out, first): (&mut HeadRows, usize),
         merge: &Merge,
         sinks: &Slice<f32>,
         heads: Heads,
@@ -982,8 +1089,22 @@ impl<'g> Kernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
+        let queue = merge.parts.queue();
+        let null = 0_u64;
+        let (groups, written, mut rows, width) = match out {
+            HeadRows::Groups(groups) => {
+                let (groups, written) = HeadGroups::of(groups, heads, first, &queue);
+                (groups, written, None, 0)
+            }
+            HeadRows::Int8 { rows, width } => {
+                let token = heads.count * heads.dim / *width * int8_row_bytes(*width);
+                let rows = rows.slice_mut(first * token..(first + tokens) * token);
+                let groups = HeadGroups::at([], heads.count, false);
+                (groups, Vec::new(), Some(rows), int(*width))
+            }
+        };
         let mut launch = self.gpu.launcher(&self.functions.attend_merge);
-        launch.arg(out).arg(merge.parts).arg(&merge.counts);
+        launch.arg(&groups).arg(merge.parts).arg(&merge.counts);
         launch
             .arg(&part)
             .arg(&most)
@@ -994,12 +1115,20 @@ impl<'g> Kernels<'g> {
             .arg(&head_dim)
             .arg(&rope)
             .arg(&round);
+        match &mut rows {
+            Some(rows) => launch.arg(rows),
+            None => launch.arg(&null),
+        };
+        launch.arg(&width);
         self.gpu.timed(c"attend_merge", 0, || {
             // SAFETY: a block reads the parts its token's count gives for its heads, each written
-            // before, and writes its token's rows of its heads, whose addresses `out` holds.
+            // before, and writes its token's rows of its heads, whose addresses `groups` holds,
+            // or its token's int8 rows of them in `rows`.
             unsafe { launch.launch(config) }?;
             Ok(())
-        })
+        })?;
+        drop(written);
+        Ok(())
     }
 
     /// [`Kernels::attend`] of `queries` already turned, with its work split as `split` gives: a
@@ -1019,10 +1148,34 @@ impl<'g> Kernels<'g> {
         round: bool,
         split: Split,
     ) -> Result<Buffer<f32>, GpuError> {
+        let to = HeadsTo::Groups {
+            count: 1,
+            halves: false,
+        };
+        self.attend_in_parts(queries, keys, sinks, rotations, heads, round, to, split)
+            .map(HeadRows::into_whole)
+    }
+
+    /// [`Kernels::attend_split`] with the outputs as `to` names them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "attend's arguments, where the heads go and the split"
+    )]
+    fn attend_in_parts(
+        &self,
+        queries: &Slice<f32>,
+        keys: &KeyRows,
+        sinks: &Slice<f32>,
+        rotations: &Slice<f32>,
+        heads: Heads,
+        round: bool,
+        to: HeadsTo,
+        split: Split,
+    ) -> Result<HeadRows, GpuError> {
         let width = heads.count * heads.dim;
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         // SAFETY: the merges below write every head of every token.
-        let mut out = unsafe { self.gpu.unwritten(tokens * width) }?;
+        let mut out = unsafe { self.head_room(tokens, heads, to) }?;
         if tokens == 0 {
             return Ok(out);
         }
@@ -1059,7 +1212,6 @@ impl<'g> Kernels<'g> {
                 .slice(first * keys.stride..(first + here) * keys.stride);
             let counts = keys.counts.slice(first..first + here);
             let rotations = rotations.slice(first * heads.rope..(first + here) * heads.rope);
-            let mut out = out.slice_mut(first * width..(first + here) * width);
             let blocks = u32::try_from(here).expect("tokens fit in u32");
             let grid = |z: usize| LaunchConfig {
                 grid_dim: (
@@ -1092,9 +1244,6 @@ impl<'g> Kernels<'g> {
                 unsafe { launch.launch(grid(most_parts)) }?;
                 Ok(())
             })?;
-            let queue = parts.queue();
-            let (address, written) = out.device_ptr_mut(&queue);
-            let groups = HeadGroups::at([address], heads.count, false);
             let merge = Merge {
                 parts: &parts,
                 counts,
@@ -1102,8 +1251,7 @@ impl<'g> Kernels<'g> {
                 most_parts,
                 rotations,
             };
-            self.merge(&groups, &merge, sinks, heads, round, here)?;
-            drop(written);
+            self.merge((&mut out, first), &merge, sinks, heads, round, here)?;
         }
         Ok(out)
     }

@@ -567,48 +567,76 @@ struct HeadGroups {
 
 // Block (token, eight heads, 32 dims), a warp a head: folds the parts `attend_part` or a split `attend_tiles` left
 // for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
-// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`.
+// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`, or, given `rows`, into the token's
+// plain int8 rows, `cols` values of neighbouring heads each.
 extern "C" __global__ void __launch_bounds__(256)
     attend_merge(const __grid_constant__ HeadGroups out, const float* parts, const int* counts, int part,
                  int most_parts, const float* sinks, const float* rotations, int heads, int head_dim, int rope,
-                 int round) {
+                 int round, uint8_t* rows, int cols) {
+    constexpr int AHEAD = 16;
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int head = blockIdx.y * 8 + warp, d = 32 * blockIdx.z + lane;
     if (head >= heads) {
         return;
     }
-    const int used = (counts[token] + part - 1) / part;
     const float* slots = parts + (static_cast<size_t>(token) * heads + head) * most_parts * part_floats(head_dim);
     const auto slot = [&](int p) { return slots + p * part_floats(head_dim); };
-    // The largest maximum first, so that every part's weight is known before its sums are read.
-    const float sink = sinks[head];
-    float top = sink;
-    for (int p = lane; p < used; p += 32) {
+    // Several parts load at once, the first of them beside the token's count, then add up in order.
+    float most[AHEAD], sum[AHEAD], ahead[AHEAD];
+    const auto load = [&](int first) {
+#pragma unroll
+        for (int k = 0; k < AHEAD; ++k) {
+            const bool in = first + k < most_parts;
+            const float* from = slot(in ? first + k : 0);
+            most[k] = from[0];
+            sum[k] = from[1];
+            ahead[k] = from[2 + d];
+        }
+    };
+    load(0);
+    const float sink = sinks[head], own = slot(lane < most_parts ? lane : 0)[0];
+    const int tail = head_dim - rope;
+    const float* rotation = rotations + static_cast<size_t>(token) * rope;
+    const float2 by = d >= tail ? reinterpret_cast<const float2*>(rotation)[(d - tail) / 2] : make_float2(1.0f, 0.0f);
+    const int used = (counts[token] + part - 1) / part;
+    // The largest maximum first, so that every part's weight is known before its sums are added.
+    float top = lane < used ? fmaxf(sink, own) : sink;
+    for (int p = lane + 32; p < used; p += 32) {
         top = fmaxf(top, slot(p)[0]);
     }
     top = warp_max(top);
     // The sink starts the softmax: its weight is one at its own score.
     float total = expf(sink - top), acc = 0.0f;
-#pragma unroll 4
-    for (int p = 0; p < used; ++p) {
-        const float take = expf(slot(p)[0] - top);
-        total += slot(p)[1] * take;
-        acc += slot(p)[2 + d] * take;
+    for (int first = 0; first < used; first += AHEAD) {
+        if (first > 0) {
+            load(first);
+        }
+#pragma unroll
+        for (int k = 0; k < AHEAD; ++k) {
+            if (first + k < used) {
+                const float take = expf(most[k] - top);
+                total += sum[k] * take;
+                acc += ahead[k] * take;
+            }
+        }
     }
     float value = acc / total;
-    const int tail = head_dim - rope;
     // A rotated pair sits in neighbouring lanes, its first value in the even one.
     const float partner = __shfl_xor_sync(0xffffffffu, value, 1);
     if (d >= tail) {
-        const float* rotation = rotations + static_cast<size_t>(token) * rope + (d - tail) / 2 * 2;
-        const float2 turned = lane % 2 == 0 ? turn(value, partner, rotation[0], rotation[1], -1.0f)
-                                            : turn(partner, value, rotation[0], rotation[1], -1.0f);
+        const float2 turned =
+            lane % 2 == 0 ? turn(value, partner, by.x, by.y, -1.0f) : turn(partner, value, by.x, by.y, -1.0f);
         value = lane % 2 == 0 ? turned.x : turned.y;
     }
     if (round) {
         value = fp8(value);
     }
-    out.put(token, head, head_dim, d, value);
+    if (rows == nullptr) {
+        out.put(token, head, head_dim, d, value);
+    } else {
+        const size_t at = (static_cast<size_t>(token) * heads + head) * head_dim + d;
+        round_group(value, rows + at / cols * int8_row_bytes(cols), cols, static_cast<int>(at % cols) / 32, lane);
+    }
 }
 
 // Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's
