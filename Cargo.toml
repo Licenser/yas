@@ -3,7 +3,7 @@ members = [".", "plan"]
 
 [package]
 name = "yas"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "An LLM inference server with an OpenAI-compatible API"
