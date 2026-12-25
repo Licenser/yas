@@ -8,6 +8,7 @@
 
 #include "ampere.cuh"
 
+// TODO: write the kernels listed in `kernels/ampere/` once for Blackwell too, as `forms!` writes the backend's forms.
 // TODO: time Ampere's rows, stages and chunked levels on a Blackwell card.
 // TODO: copy a tile into shared memory with one bulk copy (`cp.async.bulk`), as Aether's `dec_moe.cuh` does.
 // TODO: behind a flag, as it changes the numbers: sum in f16 on the tensor cores, as Aether's `stq_pair_common.cuh`.
