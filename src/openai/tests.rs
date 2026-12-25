@@ -463,11 +463,13 @@ fn a_tool_choice_that_forces_a_call_is_refused_by_name() {
     }
 }
 
-/// A page offers no thinking, then each level the model tells apart, or thinking alone where it
-/// tells none; the one the model takes by itself; and limits that double up to half of the context.
+/// A page offers no thinking where that can be had, then each level the model tells apart, or
+/// thinking alone where it tells none; the one the model takes by itself; and limits that double up
+/// to half of the context. It offers nothing to choose where the model does the same either way.
 #[test]
 fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
-    let menu = ThinkingMenu::new(&[], Some(ReasoningEffort::None), TokenCount(9000));
+    let none = Some(ReasoningEffort::None);
+    let menu = ThinkingMenu::new(&[], true, none, TokenCount(9000));
     assert_eq!(
         written(&menu),
         json!({
@@ -488,7 +490,7 @@ fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
     let more = [ReasoningEffort::Xhigh, ReasoningEffort::Max];
     let levels = [low, level(ReasoningEffort::Xhigh, &more)];
     assert_eq!(
-        written(&ThinkingMenu::new(&levels, None, TokenCount(1000))),
+        written(&ThinkingMenu::new(&levels, true, None, TokenCount(1000))),
         json!({
             "levels": [
                 {"effort": "none", "name": "Off", "reads": ["none"]},
@@ -499,6 +501,15 @@ fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
             "budgets": [],
         })
     );
+    let always = |levels| {
+        let menu = written(&ThinkingMenu::new(levels, false, None, TokenCount(0)));
+        menu["levels"].as_array().unwrap().clone()
+    };
+    let efforts: Vec<_> = (always(&levels).iter())
+        .map(|level| level["effort"].clone())
+        .collect();
+    assert_eq!(efforts, ["low", "xhigh"]);
+    assert_eq!(always(&[]), Vec::<Value>::new());
 }
 
 proptest! {
@@ -800,7 +811,7 @@ proptest! {
                     owned_by: owned_by.clone(),
                     reasoning_efforts: Vec::new(),
                     loaded: true,
-                    thinking: Some(ThinkingMenu::new(&[], None, TokenCount(0))),
+                    thinking: Some(ThinkingMenu::new(&[], true, None, TokenCount(0))),
                     loras: Vec::new(),
                     family: None,
                     about: None,
@@ -810,7 +821,7 @@ proptest! {
         let data: Vec<Value> = models
             .iter()
             .map(|(id, created, owned_by)| {
-                let thinking = written(&ThinkingMenu::new(&[], None, TokenCount(0)));
+                let thinking = written(&ThinkingMenu::new(&[], true, None, TokenCount(0)));
                 json!({"id": id, "object": "model", "created": created, "owned_by": owned_by,
                     "loaded": true,
                     "thinking": thinking})

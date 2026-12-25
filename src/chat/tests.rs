@@ -179,7 +179,8 @@ fn levels_are_the_efforts_the_template_tells_apart() {
 }
 
 /// What a template does where a request asks nothing is told by the effort that asks for the same:
-/// one it tells apart, else none or any, and nothing where no effort asks for it.
+/// one it tells apart, else none or any where its switch for thinking does something, and nothing
+/// where no effort asks for it.
 #[test]
 fn a_template_tells_what_it_does_by_itself() {
     let messages = [Message::User {
@@ -195,7 +196,7 @@ fn a_template_tells_what_it_does_by_itself() {
         (&switched("true"), high),
         (&switched("false"), none),
         ("{{ reasoning_effort | default('high') }}", high),
-        ("{{ messages[0].content }}", none),
+        ("{{ messages[0].content }}", None),
         (
             "{{ enable_thinking }}{{ reasoning_effort | default(60) }}",
             None,
@@ -210,6 +211,20 @@ fn a_template_tells_what_it_does_by_itself() {
             render(effort.into()),
             "{source}"
         );
+    }
+}
+
+/// Thinking can be turned off only by a template that writes another prompt for it.
+#[test]
+fn a_template_that_ignores_the_switch_cannot_turn_thinking_off() {
+    for (source, turns_off) in [
+        (DEEPSEEK, true),
+        (QWEN4, true),
+        ("{{ reasoning_effort | default('high') }}", false),
+        ("{{ messages[0].content }}", false),
+    ] {
+        let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+        assert_eq!(template.turns_off(), turns_off, "{source}");
     }
 }
 

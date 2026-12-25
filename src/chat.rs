@@ -115,16 +115,28 @@ impl ChatTemplate {
         levels
     }
 
+    /// Whether a request can turn the model's thinking off: some templates write the same prompt
+    /// either way.
+    #[must_use]
+    pub fn turns_off(&self) -> bool {
+        self.greeted(Thinking::Off) != self.greeted(Thinking::On)
+    }
+
     /// The effort that asks for what the template does where nothing is asked: one of its
-    /// [`Self::levels`], else no thinking or any, or nothing where it is none of these.
+    /// [`Self::levels`], else no thinking or any where it [turns thinking off](Self::turns_off), or
+    /// nothing where it is none of these.
     #[must_use]
     pub fn own_effort(&self) -> Option<ReasoningEffort> {
-        let messages = [greeting()];
-        let prompt = |asked: Reasoning| self.render(&messages, &[], true, asked).ok();
-        let own = prompt(Reasoning::default())?;
+        let own = self.greeted(Reasoning::default())?;
+        let switched = [ReasoningEffort::None, ReasoningEffort::High];
         (self.levels().iter().map(|level| level.effort))
-            .chain([ReasoningEffort::None, ReasoningEffort::High])
-            .find(|&effort| prompt(effort.into()).as_ref() == Some(&own))
+            .chain(switched.into_iter().filter(|_| self.turns_off()))
+            .find(|&effort| self.greeted(effort).as_ref() == Some(&own))
+    }
+
+    /// The prompt for a [`greeting`] alone, unless the template refuses it.
+    fn greeted(&self, reasoning: impl Into<Reasoning>) -> Option<String> {
+        self.render(&[greeting()], &[], true, reasoning).ok()
     }
 
     /// The prompt as [`Self::render`] gives it, or the template's refusal of the effort.

@@ -70,6 +70,8 @@ pub struct Prompter {
     opening: Option<Opening>,
     /// The reasoning efforts the template tells apart.
     levels: Vec<Level>,
+    /// Whether a request can turn the model's thinking off.
+    turns_off: bool,
     /// The effort that asks for what the template does by itself.
     own_effort: Option<ReasoningEffort>,
     form: Arc<Form>,
@@ -80,6 +82,7 @@ impl Prompter {
     pub fn new(template: ChatTemplate, tokenizer: Arc<Tokenizer>, context: TokenCount) -> Self {
         let opening = Opening::of(&template, &tokenizer);
         let levels = template.levels();
+        let turns_off = template.turns_off();
         let own_effort = template.own_effort();
         let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
         Self {
@@ -88,6 +91,7 @@ impl Prompter {
             context,
             opening,
             levels,
+            turns_off,
             own_effort,
             form,
         }
@@ -193,7 +197,7 @@ impl Prompter {
     /// What a page offers of the model's thinking.
     #[must_use]
     pub fn menu(&self) -> ThinkingMenu {
-        ThinkingMenu::new(&self.levels, self.own_effort, self.context)
+        ThinkingMenu::new(&self.levels, self.turns_off, self.own_effort, self.context)
     }
 
     /// How the model writes its answers.

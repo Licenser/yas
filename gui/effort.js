@@ -9,13 +9,18 @@ const BUDGET = "yas-thinking-budget";
 const group = document.getElementById("effort");
 const budget = document.getElementById("budget");
 // The effort that asks for no thinking.
-let off;
+const OFF = "none";
 
 // What a request asks of the model's thinking: the effort that is chosen, and the most tokens to
 // think for, 0 for any number.
 export function wanted() {
   const effort = group.querySelector("input:checked")?.value;
-  return { effort, budget: effort === off ? 0 : Number(budget.value) };
+  return { effort, budget: effort === OFF ? 0 : Number(budget.value) };
+}
+
+// Shows the limits where there are any and the model may think.
+function limit() {
+  budget.hidden = budget.options.length < 2 || wanted().effort === OFF;
 }
 
 // Offers the `levels` and the `budgets` of the server's menu, and chooses the ones kept, else the
@@ -23,7 +28,6 @@ export function wanted() {
 export function offer({ levels, budgets, default: own }) {
   const named = (effort) => levels.find((level) => level.reads.includes(effort));
   const chosen = named(localStorage.getItem(EFFORT)) ?? named(own);
-  off = levels[0]?.effort;
   const buttons = levels.map((level) => {
     const button = html("label", "effort__level");
     const input = html("input", "unseen");
@@ -40,12 +44,12 @@ export function offer({ levels, budgets, default: own }) {
   budget.value = localStorage.getItem(BUDGET) ?? "";
   // A kept limit the menu does not offer selects nothing.
   if (budget.selectedIndex === -1) budget.value = "";
-  budget.hidden = chosen?.effort === off;
+  limit();
 }
 
 group.addEventListener("change", () => {
   localStorage.setItem(EFFORT, wanted().effort);
-  budget.hidden = wanted().effort === off;
+  limit();
 });
 budget.addEventListener("change", () => localStorage.setItem(BUDGET, budget.value));
 offer({ levels: [], budgets: [] });

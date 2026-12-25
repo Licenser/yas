@@ -604,7 +604,7 @@ pub struct Level {
 /// What a page offers of the model's thinking.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ThinkingMenu {
-    /// How much the model may think, from not at all up.
+    /// How much the model may think, from the least up; none where there is nothing to choose.
     levels: Vec<MenuLevel>,
     /// The effort of the level a request gets that names none, where it is one of them.
     default: Option<ReasoningEffort>,
@@ -626,18 +626,23 @@ impl ThinkingMenu {
     /// The least limit on offer.
     const LEAST: TokenCount = TokenCount(1 << 10);
 
-    /// The menu of a model that tells `levels` apart, or only whether it thinks where there are
-    /// none, takes `default` by itself, and reads `context` tokens: each limit twice the one
+    /// The menu of a model that tells `levels` apart, can be kept from thinking where it
+    /// `turns_off`, takes `default` by itself, and reads `context` tokens: each limit twice the one
     /// before, and the most half of the context, which leaves as much for the prompt and the
     /// answer's text.
     #[must_use]
-    pub fn new(levels: &[Level], default: Option<ReasoningEffort>, context: TokenCount) -> Self {
-        let off = MenuLevel {
+    pub fn new(
+        levels: &[Level],
+        turns_off: bool,
+        default: Option<ReasoningEffort>,
+        context: TokenCount,
+    ) -> Self {
+        let off = turns_off.then(|| MenuLevel {
             effort: ReasoningEffort::None,
             name: ReasoningEffort::None.name(),
             reads: vec![ReasoningEffort::None],
-        };
-        let on = levels.is_empty().then(|| MenuLevel {
+        });
+        let on = (turns_off && levels.is_empty()).then(|| MenuLevel {
             effort: ReasoningEffort::High,
             name: "On",
             reads: ReasoningEffort::THINKING.to_vec(),
@@ -649,7 +654,7 @@ impl ThinkingMenu {
         });
         let budgets = std::iter::successors(Some(Self::LEAST.0), |budget| budget.checked_mul(2));
         Self {
-            levels: std::iter::once(off).chain(on).chain(told).collect(),
+            levels: off.into_iter().chain(on).chain(told).collect(),
             default,
             budgets: (budgets.take_while(|&budget| budget <= context.0 / 2))
                 .map(TokenCount)
