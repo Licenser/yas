@@ -30,8 +30,15 @@ pub struct Graph {
 impl fmt::Debug for Graph {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Graph")
-            .field("captured", &!self.execs.is_empty())
+            .field("captured", &self.is_captured())
             .finish_non_exhaustive()
+    }
+}
+
+impl Graph {
+    /// Whether work was captured into it.
+    pub(crate) fn is_captured(&self) -> bool {
+        !self.execs.is_empty()
     }
 }
 

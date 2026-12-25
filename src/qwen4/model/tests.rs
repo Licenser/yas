@@ -6,7 +6,7 @@ use crate::experts::Picks;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::{assert_close, sigmoid, values};
 use crate::gpu::{
-    Bytes, Forms, Gpu, GpuError, Own, own_of_each_architecture, several_of_each_architecture,
+    Bytes, Forms, Gpu, GpuError, Graph, Own, own_of_each_architecture, several_of_each_architecture,
 };
 use crate::logits::{Logits, Needs};
 use crate::lora::Loras;
@@ -159,34 +159,41 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
     (0..places).map(at).collect()
 }
 
-/// A pass of a few tokens whose layers are captured gives the logits of one whose layers are queued
+/// Passes of a few tokens whose layers are captured give the logits of ones whose layers are queued
 /// directly, also where the host reads the picks or runs some of the experts.
 #[test]
 fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
-    // TODO: check it for layers with experts off the card, which this never captures.
+    // Rounds within which every size of run has its price, without which no layer is captured.
+    const ROUNDS: usize = 40;
     let tokens = text(20);
-    // Between passes, experts move as their copies land, so those that move run one pass alone.
-    let passes: [(usize, &[usize]); 4] = [
-        (EVERY - 1, &[FEW]),
-        (EVERY, &[1, 3, 8, 1, 7]),
-        (EVERY - 1, &[1]),
-        (0, &[FEW]),
-    ];
-    for (kinds, passes) in [(LEVELS, &passes[..]), (FLOATS, &passes[..1])] {
+    let few: &[usize] = &[1, 3, 8, 1, 7];
+    let ways = [(EVERY, few), (EVERY - 1, few), (4, few), (0, &[FEW])];
+    for (kinds, ways) in [(LEVELS, &ways[..]), (FLOATS, &ways[1..2])] {
         let gguf = tiny(kinds, VOCAB);
         for gpu in own_of_each_architecture() {
-            for &(experts, chunks) in passes {
+            for &(experts, chunks) in ways {
                 let read = &tokens[..chunks.iter().sum()];
-                let [captured, queued] = [true, false].map(|captures| {
-                    gpu.set_captures(captures);
-                    let model = among(&gguf, std::slice::from_ref(&gpu), false, experts, 0);
-                    each(&model, read, chunks)
-                });
+                let model = among(&gguf, slice::from_ref(&gpu), false, experts, 0);
+                let captured = |&count: &usize| {
+                    let graphs = model.graphs.of(count);
+                    graphs.iter().skip(1).all(Graph::is_captured)
+                };
                 let on = gpu.architecture();
-                assert!(
-                    bits(&captured) == bits(&queued),
-                    "{on:?} {experts} {chunks:?}"
-                );
+                // A trial moves no experts, so that all its passes run them in the same places.
+                model.places().on_trial(|| {
+                    let mut rounds = iter::repeat_with(|| each(&model, read, chunks));
+                    let got = (rounds.by_ref().take(ROUNDS))
+                        .find(|_| chunks.iter().all(captured))
+                        .unwrap_or_else(|| panic!("{on:?} {experts} {chunks:?}: not captured"));
+                    let again = each(&model, read, chunks);
+                    gpu.set_captures(false);
+                    let queued = each(&model, read, chunks);
+                    gpu.set_captures(true);
+                    for captured in [got, again] {
+                        let same = bits(&captured) == bits(&queued);
+                        assert!(same, "{on:?} {experts} {chunks:?}");
+                    }
+                });
             }
         }
     }
