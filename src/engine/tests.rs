@@ -27,6 +27,7 @@ use crate::prompt::form::Form;
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::replay::greedy;
+use crate::sequence::tests::{Steps, steps};
 use crate::stats::{Board, ConversationCount, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -760,6 +761,47 @@ fn a_job_waits_for_one_piece_of_a_copy() {
         assert_eq!((interrupted.pieces, jobs), (whole, whole / 2));
         assert_eq!(desk.idle.taken(), copied);
     });
+}
+
+/// A conversation is copied in pieces as long as no prompt waits, and at once where one takes its place: all of it
+/// where no piece was made, else what the pieces left.
+#[test]
+fn a_copy_is_made_at_once_where_a_prompt_waits_for_it() {
+    let files = deepseek41_files();
+    let mut tiny = deepseek41(&files, &[]);
+    let mut after = |pieces: usize| {
+        let model = &mut tiny.model;
+        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+        idle.put(having_read(model, &read, &[6]), model);
+        let mut desk = Desk { model, idle };
+        let mut copying = Copying::new();
+        steps();
+        let made = iter::from_fn(|| copying.slice(&mut desk).then_some(())).take(pieces);
+        let made = made.count();
+        assert_eq!(
+            steps(),
+            Steps {
+                pieces: made,
+                wholes: 0
+            },
+            "none waits"
+        );
+        let slot = Slots(NonZeroUsize::MIN);
+        desk.idle
+            .take(&ids(&[0, 20, 21]), desk.model, slot, &FORM)
+            .unwrap();
+        let Steps { pieces, wholes } = steps();
+        assert_eq!(pieces, 0, "a prompt waits");
+        (made, wholes, desk.idle.host[0].1)
+    };
+    let (_, all, bytes) = after(0);
+    assert!(all > 2);
+    // The tiny model's parts have fewer bytes than a piece may.
+    for pieces in 1..=all {
+        assert_eq!(after(pieces), (pieces, all - pieces, bytes));
+    }
+    assert_eq!(after(usize::MAX), (all, 0, bytes));
 }
 
 /// Where no bound is set, conversations take half of what the model's files leave free, and where

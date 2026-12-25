@@ -4,9 +4,10 @@
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::gpu::{Buffer, Bytes, DeviceRepr, Gpu, GpuError, Slice, ValidAsZeroBits, View, ViewMut};
+use crate::host;
 use crate::probes;
 use crate::tokens::{Position, TokenCount, TokenId};
 use half::f16;
@@ -180,29 +181,39 @@ impl<T: Number> Values<T> {
         }
     }
 
-    /// Goes on with `saved`, the first bytes of its values at `span`, by those of whole values, at most `most` of
-    /// them but at least one value's; gives how many bytes it added.
+    /// Goes on with `saved`, the first bytes of its values at `span`, by those of whole values, as much as `step`
+    /// says but at least one value's; gives how many bytes it added.
     fn save(
         &self,
         gpu: Option<&Gpu>,
         span: Range<usize>,
-        most: Bytes,
+        step: Step,
         saved: &mut Vec<u8>,
     ) -> Result<Bytes, GpuError> {
         let size = size_of::<T>();
         let start = span.start + saved.len() / size;
-        let end = start.saturating_add((most.0 / size).max(1)).min(span.end);
+        let end = match step {
+            Step::Piece(most) => start.saturating_add((most.0 / size).max(1)).min(span.end),
+            Step::Whole => span.end,
+        };
         if start >= end {
             return Ok(Bytes(0));
         }
-        // New memory comes in the system's small pages: a large one can take longer than the piece waits.
-        // TODO: take large pages, as `host::room_for` does, where /proc/buddyinfo shows them free: a copy made whole on
-        // a prompt's time is slower in small ones.
+        #[cfg(test)]
+        tests::count(step);
         saved.reserve(span.len() * size - saved.len());
         match (self, gpu) {
             (Self::Host(values), _) => saved.extend_from_slice(bytes_of(&values[start..end])),
             (Self::Gpu(values), Some(gpu)) => {
-                gpu.download_onto(&viewed(&values.slice(start..end)), saved)?;
+                let rest = values.slice(start..end);
+                let copy = |saved: &mut Vec<u8>| gpu.download_onto(&viewed(&rest), saved);
+                match step {
+                    // A large page can take longer to get than the piece may.
+                    Step::Piece(_) => copy(saved)?,
+                    // TODO: take small pages where /proc/buddyinfo shows no large ones free: beside a loaded model a
+                    // search for each took about 12 ms and gave none.
+                    Step::Whole => host::in_large_pages(saved, copy)?,
+                }
             }
             (Self::Gpu(_), None) => panic!("the GPU of the part"),
         }
@@ -790,10 +801,10 @@ enum Doing<'w> {
         seen: usize,
         saved: &'w mut Vec<Vec<u8>>,
     },
-    /// Goes on with `saved`, the first bytes of what part `part` holds, by at most `most`, and counts them.
+    /// Goes on with `saved`, the first bytes of what part `part` holds, by a `step`, and counts its bytes.
     Save {
         part: usize,
-        most: Bytes,
+        step: Step,
         seen: usize,
         saved: &'w mut Vec<u8>,
         copied: Bytes,
@@ -889,13 +900,13 @@ impl Walk<'_> {
             }
             Doing::Save {
                 part: n,
-                most,
+                step,
                 seen,
                 saved,
                 copied,
             } => {
                 if *seen == *n {
-                    *copied = part.values.save(gpu, part.held(at, true), *most, saved)?;
+                    *copied = part.values.save(gpu, part.held(at, true), *step, saved)?;
                 }
                 *seen += 1;
             }
@@ -946,6 +957,15 @@ pub struct Sequence<P: Parts> {
     /// The memory of an undo, for the next.
     spare: Values<u8>,
     copy: Option<Box<Copied<P::Notes>>>,
+}
+
+/// How much of a part or a mark is copied to host memory at a time.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// At most so many bytes, as a request that comes meanwhile waits for them.
+    Piece(Bytes),
+    /// All that the copy lacks, as a prompt waits for the whole copy.
+    Whole,
 }
 
 /// A sequence's copy in host memory: as it was when last copied, or on the way to what it is, each part and mark
@@ -1347,18 +1367,18 @@ impl<P: Parts> Sequence<P> {
     ) -> Result<Option<Bytes>, GpuError> {
         probes::save_start(self.next());
         let mut copy = self.take_copy();
-        let copied = self.save_next(gpu, &mut copy, most);
+        let copied = self.save_next(gpu, &mut copy, Step::Piece(most));
         self.copy = Some(copy);
         probes::save_done();
         copied
     }
 
-    /// Brings `copy` nearer to what it holds, as [`Sequence::save_piece`] says.
+    /// Brings `copy` a `step` nearer to what it holds, as [`Sequence::save_piece`] says.
     fn save_next(
         &mut self,
         gpu: Option<&Gpu>,
         copy: &mut Copied<P::Notes>,
-        most: Bytes,
+        step: Step,
     ) -> Result<Option<Bytes>, GpuError> {
         if copy.done.is_none() {
             self.keep_same(copy)?;
@@ -1370,7 +1390,7 @@ impl<P: Parts> Sequence<P> {
         while let Some(to) = saved.parts.get_mut(part) {
             let save = Doing::Save {
                 part,
-                most,
+                step,
                 seen: 0,
                 saved: to,
                 copied: Bytes(0),
@@ -1399,7 +1419,7 @@ impl<P: Parts> Sequence<P> {
             saved.marks.insert(n, SavedMark { at, notes, held });
         }
         let held = &mut saved.marks[n].held;
-        (mark.held.save(gpu, 0..mark.held.len(), most, held)).map(Some)
+        (mark.held.save(gpu, 0..mark.held.len(), step, held)).map(Some)
     }
 
     /// Cuts `copy` to what the sequence, which has changed, still holds of it.
@@ -1426,8 +1446,8 @@ impl<P: Parts> Sequence<P> {
         Ok(())
     }
 
-    /// Its copy in host memory, with its marks, the parts that it lacks copied; the sequence keeps
-    /// none.
+    /// Its copy in host memory, with its marks; the sequence keeps none. For a prompt that waits: what the copy lacks
+    /// of each part and mark is copied at once.
     ///
     /// # Errors
     ///
@@ -1435,7 +1455,7 @@ impl<P: Parts> Sequence<P> {
     pub fn save(&mut self, gpu: Option<&Gpu>) -> Result<Saved<P::Notes>, GpuError> {
         probes::save_start(self.next());
         let mut copy = self.take_copy();
-        while (self.save_next(gpu, &mut copy, Bytes(usize::MAX))?).is_some() {}
+        while (self.save_next(gpu, &mut copy, Step::Whole)?).is_some() {}
         probes::save_done();
         Ok(copy.saved)
     }

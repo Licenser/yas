@@ -1,6 +1,6 @@
 use super::{
-    LARGE_PAGE, available, block, evictable, group, interleave, left_in, list, make_writable,
-    movable, near, page, read_into, room, room_for, swapless,
+    LARGE_PAGE, available, block, evictable, group, in_large_pages, interleave, left_in, list,
+    make_writable, movable, near, page, read_into, room, room_for, swapless,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -194,32 +194,61 @@ proptest! {
     }
 }
 
+/// Whether the memory at the start and at the end of `values` lies in one region, for whose pages the system was given
+/// the advice that it shows as `flag`.
+fn advised(values: &Vec<u32>, flag: &str) -> bool {
+    let first = values.as_ptr().addr();
+    let last = first + values.capacity() * size_of::<u32>() - 1;
+    let maps = fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut held = [false; 2];
+    for line in maps.lines() {
+        let range = line
+            .split(' ')
+            .next()
+            .and_then(|range| range.split_once('-'));
+        let ends = range.map(|(a, b)| [a, b].map(|end| usize::from_str_radix(end, 16)));
+        if let Some([Ok(from), Ok(to)]) = ends {
+            held = [first, last].map(|at| (from..to).contains(&at));
+        } else if held[0]
+            && let Some(flags) = line.strip_prefix("VmFlags:")
+        {
+            return held[1] && flags.split_whitespace().any(|given| given == flag);
+        }
+    }
+    panic!("no mapping holds {first:x}");
+}
+
+/// Whether the system has large pages.
+fn has_large_pages() -> bool {
+    Path::new("/sys/kernel/mm/transparent_hugepage").exists()
+}
+
 /// Room for many values lies in memory that the system may give large pages.
 #[test]
 fn room_for_many_values_is_in_large_pages() {
-    if !Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
+    if !has_large_pages() {
         return;
     }
-    let advised = |values: &Vec<u32>| {
-        let at = values.as_ptr().addr() + values.capacity() * size_of::<u32>() / 2;
-        let maps = fs::read_to_string("/proc/self/smaps").unwrap();
-        let mut held = false;
-        for line in maps.lines() {
-            let range = line
-                .split(' ')
-                .next()
-                .and_then(|range| range.split_once('-'));
-            let ends = range.map(|(a, b)| [a, b].map(|end| usize::from_str_radix(end, 16)));
-            if let Some([Ok(from), Ok(to)]) = ends {
-                held = (from..to).contains(&at);
-            } else if held && let Some(flags) = line.strip_prefix("VmFlags:") {
-                return flags.split_whitespace().any(|flag| flag == "hg");
-            }
-        }
-        panic!("no mapping holds {at:x}");
-    };
     let many: Vec<u32> = room_for(64 * LARGE_PAGE / size_of::<u32>());
     assert!(many.is_empty() && many.capacity() * size_of::<u32>() >= 64 * LARGE_PAGE);
-    assert!(advised(&many));
+    assert!(advised(&many, "hg"));
     assert!(room_for::<u32>(10).capacity() >= 10);
+}
+
+/// Memory asks for large pages only while it is written in them, and room added to it later for small ones.
+#[test]
+fn memory_asks_for_large_pages_while_it_is_written() {
+    if !has_large_pages() {
+        return;
+    }
+    let count = 64 * LARGE_PAGE / size_of::<u32>();
+    let mut values: Vec<u32> = Vec::with_capacity(count);
+    let large = in_large_pages(&mut values, |values| {
+        values.extend([1, 2, 3]);
+        advised(values, "hg")
+    });
+    assert!(large && advised(&values, "nh"));
+    values.reserve_exact(2 * count);
+    assert!(advised(&values, "nh"));
+    assert_eq!(values, [1, 2, 3]);
 }

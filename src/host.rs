@@ -32,19 +32,35 @@ const LARGE_PAGE: usize = 2 << 20;
 /// An empty vector with room for `len` values, in large pages where it has room for whole ones: the
 /// system clears each page as it is first written, which takes longer than a GPU's copy for small ones.
 pub(crate) fn room_for<T>(len: usize) -> Vec<T> {
-    let mut values = Vec::with_capacity(len);
-    let bytes = len * size_of::<T>();
-    if bytes >= 2 * LARGE_PAGE {
-        let at: *mut T = values.as_mut_ptr();
-        let skipped = at.addr().next_multiple_of(page()) - at.addr();
-        // SAFETY: the pages from there on lie in the vector's memory, whose bytes stay as they are;
-        // a system without large pages only says so.
-        unsafe {
-            let from = at.byte_add(skipped).cast();
-            libc::madvise(from, bytes - skipped, libc::MADV_HUGEPAGE);
-        }
-    }
+    let values = Vec::with_capacity(len);
+    advise(&values, libc::MADV_HUGEPAGE);
     values
+}
+
+/// Has `write` write to the room of `values` while the system gives its new pages as large ones, as for [`room_for`].
+pub(crate) fn in_large_pages<T, R>(values: &mut Vec<T>, write: impl FnOnce(&mut Vec<T>) -> R) -> R {
+    advise(values, libc::MADV_HUGEPAGE);
+    let written = write(values);
+    // Room added later gets the pages asked for last, and a large one can take longer than a short piece of a copy.
+    advise(values, libc::MADV_NOHUGEPAGE);
+    written
+}
+
+/// Gives the system `advice` on the memory of `values` where it has room for whole large pages: on every page that it
+/// touches, as memory under more than one advice moves when it grows.
+fn advise<T>(values: &Vec<T>, advice: libc::c_int) {
+    let bytes = values.capacity() * size_of::<T>();
+    if bytes < 2 * LARGE_PAGE {
+        return;
+    }
+    let before = values.as_ptr().addr() % page();
+    let pages = (before + bytes).next_multiple_of(page());
+    // SAFETY: the pages are mapped, as each holds bytes of the vector's memory, and advice on the size of pages leaves
+    // their bytes as they are; a system without large pages only says so.
+    unsafe {
+        let from = values.as_ptr().byte_sub(before).cast_mut().cast();
+        libc::madvise(from, pages, advice);
+    }
 }
 
 /// Lets the process write the pages that hold `bytes`, mapped memory of its own.

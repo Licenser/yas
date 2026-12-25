@@ -7,6 +7,8 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
+use std::cell::Cell;
+use std::iter;
 
 /// Numbers of a row, positions of a window and of a group, and the most a sequence holds. A step's
 /// pass is up to four times as long as the window.
@@ -14,6 +16,32 @@ const WIDTH: usize = 3;
 const REACH: usize = 4;
 const RATIO: usize = 4;
 const MOST: usize = 2000;
+
+/// The copies to host memory a thread made: pieces, and wholes of what a part or a mark lacked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Steps {
+    pub(crate) pieces: usize,
+    pub(crate) wholes: usize,
+}
+
+thread_local! {
+    static STEPS: Cell<Steps> = const { Cell::new(Steps { pieces: 0, wholes: 0 }) };
+}
+
+/// Counts a copy of `step`.
+pub(super) fn count(step: super::Step) {
+    let mut steps = STEPS.get();
+    match step {
+        super::Step::Piece(_) => steps.pieces += 1,
+        super::Step::Whole => steps.wholes += 1,
+    }
+    STEPS.set(steps);
+}
+
+/// The copies that this thread made since it last asked.
+pub(crate) fn steps() -> Steps {
+    STEPS.take()
+}
 
 /// One part of each kind, filled by tokens alone, so that what they hold tells which were read.
 struct Toy {
@@ -499,6 +527,45 @@ proptest! {
         prop_assert_eq!(copied, whole - kept);
         let saved = sequence.save(None).unwrap();
         prop_assert_eq!(saved, sequence.save(None).unwrap());
+    }
+}
+
+proptest! {
+    /// However far pieces of any size got when a prompt comes to wait for a copy, all that each part and mark lacks
+    /// is copied at once, and the bytes are those of a copy that no piece began.
+    #[test]
+    fn a_prompt_has_the_rest_of_each_part_copied_at_once(
+        count in 1_usize..200,
+        most in 1_usize..500,
+        pieces in 0_usize..200,
+    ) {
+        let tokens: Vec<TokenId> = (0..).map(TokenId).take(count).collect();
+        let marked = || {
+            let mut sequence = Sequence::new(Toy::new(), TokenCount(MOST.try_into().unwrap()));
+            read(&mut sequence, None, &[], &tokens, false);
+            sequence.mark(None).unwrap();
+            sequence
+        };
+        steps();
+        let whole = marked().save(None).unwrap();
+        let held = |saved: &super::Saved<usize>| -> Vec<usize> {
+            let marks = saved.marks.iter().map(|mark| mark.held.len());
+            saved.parts.iter().map(Vec::len).chain(marks).collect()
+        };
+        let filled = held(&whole).iter().filter(|&&bytes| bytes > 0).count();
+        prop_assert_eq!(steps(), Steps { pieces: 0, wholes: filled });
+
+        let mut sequence = marked();
+        let mut made = 0;
+        while made < pieces && sequence.save_piece(None, Bytes(most)).unwrap().is_some() {
+            made += 1;
+        }
+        prop_assert_eq!(steps(), Steps { pieces: made, wholes: 0 });
+        let begun = sequence.copy.as_ref().map(|copy| held(&copy.saved)).unwrap_or_default();
+        let begun = begun.into_iter().chain(iter::repeat(0));
+        let lacking = held(&whole).into_iter().zip(begun).filter(|(all, some)| some < all).count();
+        prop_assert_eq!(sequence.save(None).unwrap(), whole);
+        prop_assert_eq!(steps(), Steps { pieces: 0, wholes: lacking });
     }
 }
 
