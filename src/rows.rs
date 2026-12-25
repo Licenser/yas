@@ -10,8 +10,8 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix,
-    INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
+    Buffer, Bytes, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError,
+    GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
 use crate::quant::{Rounding, WeightType};
@@ -634,7 +634,11 @@ impl<'g> RowKernels<'g> {
         let room = |&(_, forms): &_| unsafe { Formed::unwritten(gpu, tokens, n, forms) };
         let mut rows = reads.iter().map(room).collect::<Result<Vec<_>, _>>()?;
         let steps = (n / READ_AT_ONCE).div_ceil(THREADS as usize);
-        let parts = fewest_parts(gpu.multiprocessors() as usize / tokens.max(1), steps);
+        let idle = gpu.multiprocessors() as usize / tokens.max(1);
+        let read = reads.iter().map(|&(_, forms)| forms.bytes(tokens, n).0);
+        let added = update.len() + beside.map_or(0, Slice::len);
+        let touched = touched(streams.len(), added, Bytes(read.sum()));
+        let parts = joined_parts(idle, steps, touched, gpu.backend().joined_in_parts());
         // Blocks that share a token read the streams that the others write, so those go elsewhere.
         // SAFETY: write_and_read_streams writes every value of every stream.
         let apart = || unsafe { gpu.unwritten::<f32>(streams.len()) };
@@ -1372,6 +1376,20 @@ impl<'g> RowKernels<'g> {
 fn fewest_parts(idle: usize, steps: usize) -> usize {
     let stored = steps.div_ceil(idle.clamp(1, steps));
     steps.div_ceil(stored)
+}
+
+/// What a launch of several blocks a token touches: `streams` floats read and written, `update` floats, `rows` read.
+fn touched(streams: usize, update: usize, rows: Bytes) -> Bytes {
+    Bytes((2 * streams + update) * size_of::<f32>() + rows.0)
+}
+
+/// The blocks a token of a write joined with its reads: [`fewest_parts`], or one where those touch more than `most`.
+fn joined_parts(idle: usize, steps: usize, touched: Bytes, most: Bytes) -> usize {
+    if touched > most {
+        1
+    } else {
+        fewest_parts(idle, steps)
+    }
 }
 
 /// A block of [`THREADS`] threads for each of `parts` parts of each of `rows` rows.

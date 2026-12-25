@@ -2,10 +2,14 @@ use super::{
     Activated, Biased, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm, RowKernels, Score, Squares,
     StreamRead, StreamWrite, fewest_parts,
 };
+#[cfg(feature = "cuda")]
+use super::{joined_parts, touched};
+#[cfg(feature = "cuda")]
+use crate::backend::{Ampere, Backend, Turing};
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
-    Architecture, Formed, Forms, Gpu, Roundings, architecture, each_architecture, in_turn,
+    Architecture, Bytes, Formed, Forms, Gpu, Roundings, architecture, each_architecture, in_turn,
     int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
@@ -144,6 +148,48 @@ fn ones_are_uploaded_for_the_longest_pass_alone() {
             "uploaded again for fewer tokens"
         );
     }
+}
+
+/// The tokens from which Mistral 5 Flash's streams get each count of blocks on an A40 and an RTX 2080 Ti, by the reads.
+#[cfg(feature = "cuda")]
+#[test]
+fn flashs_streams_share_a_token_among_blocks_as_far_as_each_card_was_timed() {
+    let (n, rotated) = (5632, Forms::int8(Rounding::Rotated));
+    // One read gives rotated int8 rows; with two, rows lie beside the update and the other read gives floats.
+    let counts = |backend: &dyn Backend, multiprocessors: usize, reads: &[Forms]| {
+        let parts = |tokens: usize| {
+            let rows = reads.iter().map(|forms| forms.bytes(tokens, n).0).sum();
+            let touched = touched(3 * tokens * n, reads.len() * tokens * n, Bytes(rows));
+            joined_parts(
+                multiprocessors / tokens,
+                6,
+                touched,
+                backend.joined_in_parts(),
+            )
+        };
+        let changes = |&tokens: &usize| tokens == 1 || parts(tokens) != parts(tokens - 1);
+        let from = (1..=128)
+            .filter(changes)
+            .map(|tokens| (tokens, parts(tokens)));
+        from.collect::<Vec<_>>()
+    };
+    let two = [Forms::FLOATS, rotated];
+    assert_eq!(
+        counts(&Ampere, 84, &[rotated]),
+        [(1, 6), (15, 3), (29, 2), (39, 1)]
+    );
+    assert_eq!(
+        counts(&Ampere, 84, &two),
+        [(1, 6), (15, 3), (29, 2), (30, 1)]
+    );
+    assert_eq!(
+        counts(&Turing, 68, &[rotated]),
+        [(1, 6), (12, 3), (23, 2), (32, 1)]
+    );
+    assert_eq!(
+        counts(&Turing, 68, &two),
+        [(1, 6), (12, 3), (23, 2), (25, 1)]
+    );
 }
 
 proptest! {

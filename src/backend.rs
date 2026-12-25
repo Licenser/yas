@@ -58,6 +58,9 @@ pub(crate) trait Backend: Sync {
     /// How the blocks of the float row kernels share a pass's tokens.
     fn row_share(&self) -> RowShare;
 
+    /// The most bytes that a write to residual streams and its reads touch in a launch of several blocks a token.
+    fn joined_in_parts(&self) -> Bytes;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 

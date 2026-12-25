@@ -1,8 +1,8 @@
 //! Tokens' rows in the forms that the products of them read.
 
 use super::{
-    Buffer, EachRounding, Gpu, GpuError, INT8_GROUP, Launch, Roundings, Slice, TokenFloats, Tokens,
-    int8_row_bytes,
+    Buffer, Bytes, EachRounding, Gpu, GpuError, INT8_GROUP, Launch, Roundings, Slice, TokenFloats,
+    Tokens, int8_row_bytes,
 };
 use crate::quant::Rounding;
 use half::f16;
@@ -44,6 +44,15 @@ impl Forms {
     /// Whether int8 rows rounded plainly are among them.
     pub(crate) fn plain(self) -> bool {
         self.int8.find(Rounding::Plain).is_some()
+    }
+
+    /// The bytes of `tokens` rows of `cols` values in each of the forms.
+    pub(crate) fn bytes(self, tokens: usize, cols: usize) -> Bytes {
+        let taken = |rounding| usize::from(self.int8.find(rounding).is_some());
+        let int8 = taken(Rounding::Plain) + taken(Rounding::Rotated);
+        let floats = usize::from(self.floats) * size_of::<f32>();
+        let halves = usize::from(self.halves) * size_of::<f16>();
+        Bytes(tokens * ((floats + halves) * cols + int8 * int8_row_bytes(cols)))
     }
 }
 

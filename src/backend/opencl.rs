@@ -133,6 +133,11 @@ macro_rules! opencl_backend {
                 }
             }
 
+            fn joined_in_parts(&self) -> Bytes {
+                // TODO: time Ampere's size on an Arc card.
+                Bytes::mib(6)
+            }
+
             fn rows(&self) -> Rows {
                 Rows::$groups
             }

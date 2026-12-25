@@ -44,6 +44,11 @@ impl Backend for Blackwell {
         Ampere.row_share()
     }
 
+    fn joined_in_parts(&self) -> Bytes {
+        // TODO: time Ampere's size on a Blackwell card.
+        Ampere.joined_in_parts()
+    }
+
     fn rows(&self) -> Rows {
         Ampere.rows()
     }

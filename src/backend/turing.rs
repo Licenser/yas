@@ -237,6 +237,11 @@ impl Backend for Turing {
         }
     }
 
+    fn joined_in_parts(&self) -> Bytes {
+        // Timed on a 2080 Ti with 3 streams of 5,632 floats at 20 to 40 tokens.
+        Bytes::mib(5)
+    }
+
     fn rows(&self) -> Rows {
         Rows::TURING
     }
