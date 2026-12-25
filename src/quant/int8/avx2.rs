@@ -352,11 +352,61 @@ impl Simd for Avx2 {
     #[target_feature(enable = "avx2")]
     unsafe fn bit_signs(bits: [u8; 4]) -> __m256i {
         // SAFETY: the CPU has AVX2.
-        let spread = unsafe { Self::spread(u32::from_le_bytes(bits)) };
-        // Byte `j` keeps bit `j % 8` of its byte of `bits`.
-        let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
-        let set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
+        let set = set_bits(unsafe { Self::spread(u32::from_le_bytes(bits)) });
         _mm256_or_si256(set, _mm256_set1_epi8(1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn raised(levels: __m256i, bits: [u8; 4], by: i8) -> __m256i {
+        // SAFETY: the CPU has AVX2.
+        let set = set_bits(unsafe { Self::spread(u32::from_le_bytes(bits)) });
+        _mm256_add_epi8(levels, _mm256_and_si256(set, _mm256_set1_epi8(by)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn odd_bit_signs(record: [u8; 8]) -> __m256i {
+        let set = set_bits(_mm256_shuffle_epi8(
+            _mm256_set1_epi64x(i64::from_le_bytes(record)),
+            _mm256_set_epi64x(
+                0x0707_0707_0707_0707,
+                0x0505_0505_0505_0505,
+                0x0303_0303_0303_0303,
+                0x0101_0101_0101_0101,
+            ),
+        ));
+        _mm256_or_si256(set, _mm256_set1_epi8(1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn bit_pairs(bytes: [u8; 8]) -> __m256i {
+        // Each byte in the low halves of two 16-bit lanes.
+        let twice = _mm256_shuffle_epi8(
+            _mm256_set1_epi64x(i64::from_le_bytes(bytes)),
+            _mm256_set_epi64x(
+                0x8007_8007_8006_8006_u64.cast_signed(),
+                0x8005_8005_8004_8004_u64.cast_signed(),
+                0x8003_8003_8002_8002_u64.cast_signed(),
+                0x8001_8001_8000_8000_u64.cast_signed(),
+            ),
+        );
+        // The first lane takes pairs 0 and 1 to bits 4 and 12, the second pairs 2 and 3.
+        let nibbles = _mm256_and_si256(twice, _mm256_set1_epi32(0x00F0_000F));
+        let lifted = _mm256_mullo_epi16(nibbles, _mm256_set1_epi32(0x0041_0410));
+        let pairs = _mm256_and_si256(lifted, _mm256_set1_epi8(0x30));
+        _mm256_srli_epi16::<4>(pairs)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn nibbles(bytes: &[u8; 16]) -> __m256i {
+        // SAFETY: `bytes` holds the 16 bytes read.
+        let bytes = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+        let lanes = _mm256_cvtepu8_epi16(bytes);
+        let both = _mm256_or_si256(lanes, _mm256_slli_epi16::<4>(lanes));
+        _mm256_and_si256(both, _mm256_set1_epi8(0x0F))
     }
 
     #[inline]
@@ -418,6 +468,16 @@ impl Simd for Avx2 {
         // SAFETY: an array of integers of the same size holds any bits.
         unsafe { std::mem::transmute::<[__m256i; 4], [u16; 64]>(quarters) }
     }
+}
+
+/// Ones in the byte of each set bit of the bytes that `spread` holds eight times in a row, the
+/// lowest first.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn set_bits(spread: __m256i) -> __m256i {
+    // Byte `j` keeps bit `j % 8`.
+    let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+    _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit)
 }
 
 products_in!(

@@ -220,6 +220,14 @@ trait Simd {
     /// A sub-block's signs from a bit each, the first byte's lowest first: a byte -1 for each set
     /// bit and 1 for each clear one.
     unsafe fn bit_signs(bits: [u8; 4]) -> Self::Bytes;
+    /// [`Simd::bit_signs`] of the second, fourth, sixth and eighth byte of `record`.
+    unsafe fn odd_bit_signs(record: [u8; 8]) -> Self::Bytes;
+    /// `levels`, `by` more where a value's bit of `bits` is set, the first byte's lowest first.
+    unsafe fn raised(levels: Self::Bytes, bits: [u8; 4], by: i8) -> Self::Bytes;
+    /// The pairs of bits of `bytes`, a byte each, the lowest of each byte first.
+    unsafe fn bit_pairs(bytes: [u8; 8]) -> Self::Bytes;
+    /// The nibbles of `bytes`, a byte each, the low one of each byte first.
+    unsafe fn nibbles(bytes: &[u8; 16]) -> Self::Bytes;
     /// Per byte of `bytes`, its bits from bit `from` on that `mask` keeps.
     unsafe fn bits(bytes: &[u8; SUB], from: usize, mask: u8) -> Self::Bytes;
     /// `low`, 4 bits a byte, topped by the bits of `high`.
@@ -455,6 +463,26 @@ fn add_block(sum: &mut f32, d: f32, scale: f32, total: i32) {
 /// in scalar registers.
 fn alone<const N: usize>(block: &[u8], at: usize) -> [u8; N] {
     apart::<[u8; N]>(block[at..at + N].try_into().expect("N bytes"))
+}
+
+/// The 8 bytes of `block` from `at` on.
+fn eight(block: &[u8], at: usize) -> [u8; 8] {
+    *block[at..].first_chunk().expect("8 bytes")
+}
+
+/// `value` in every byte.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn all<S: Simd>(value: i8) -> S::Bytes {
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { S::spread(u32::from_ne_bytes([value.cast_unsigned(); 4])) }
 }
 
 /// `value`, in a read of its own, so it stays out of the vectors it was written from.
@@ -1000,9 +1028,9 @@ const fn levels_from(first: i8) -> [i8; 16] {
     levels
 }
 
+static FROM_LESS_16: [i8; 16] = levels_from(-16);
 static FROM_LESS_8: [i8; 16] = levels_from(-8);
 static FROM_0: [i8; 16] = levels_from(0);
-static FROM_8: [i8; 16] = levels_from(8);
 
 /// Products of `Q4_0` rows: per 32 values, an f16 scale and 4-bit levels, 8 above their own.
 ///
@@ -1043,26 +1071,6 @@ unsafe fn q4_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     plus_minimums(row, tokens, out, |block| half(block, 2));
 }
 
-/// The levels that `table` gives the 4-bit `codes`, 8 more where a value's bit of `fifths` is set and 8
-/// less where it is clear.
-///
-/// # Safety
-///
-/// The CPU has `S`'s instruction set.
-#[expect(
-    clippy::inline_always,
-    reason = "takes on the vector units of its caller"
-)]
-#[inline(always)]
-unsafe fn topped_levels<S: Simd>(fifths: [u8; 4], codes: &[u8; 16], table: &[i8; 16]) -> S::Bytes {
-    // SAFETY: the CPU has `S`'s instruction set.
-    unsafe {
-        let less_8 = S::spread(u32::from_ne_bytes([(-8_i8).cast_unsigned(); 4]));
-        let eights = S::sign(less_8, S::bit_signs(fifths));
-        S::plus(S::nibble_levels(codes, table), eights)
-    }
-}
-
 /// Products of `Q5_0` rows: those of [`q4_0`] with a fifth bit atop each level, so 16 above its own.
 ///
 /// # Safety
@@ -1078,7 +1086,11 @@ unsafe fn q5_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let scale = |block: &[u8; 22]| unsafe { S::first_half(alone(block, 0)) };
     // SAFETY: the CPU has `S`'s instruction set.
     let levels = |block: &[u8; 22]| unsafe {
-        topped_levels::<S>(alone(block, 2), codes(block), &FROM_LESS_8)
+        S::raised(
+            S::nibble_levels(codes(block), &FROM_LESS_16),
+            alone(block, 2),
+            16,
+        )
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { small_blocks::<S, 22, 16>(row, tokens, out, scale, levels) }
@@ -1098,21 +1110,12 @@ unsafe fn q5_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let half = |block: &[u8; 24], at: usize| unsafe { S::first_half(alone(block, at)) };
     // SAFETY: the CPU has `S`'s instruction set.
-    let levels =
-        |block: &[u8; 24]| unsafe { topped_levels::<S>(alone(block, 4), codes(block), &FROM_8) };
+    let levels = |block: &[u8; 24]| unsafe {
+        S::raised(S::nibble_levels(codes(block), &FROM_0), alone(block, 4), 16)
+    };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { small_blocks::<S, 24, 31>(row, tokens, out, |block| half(block, 0), levels) };
     plus_minimums(row, tokens, out, |block| half(block, 2));
-}
-
-/// The eight 2-bit codes of `codes`, the lowest first, less 1: a byte each.
-fn codes_less_1(codes: u16) -> u64 {
-    let pairs = u64::from(codes);
-    let pairs = (pairs | pairs << 24) & 0x0000_00FF_0000_00FF;
-    let pairs = (pairs | pairs << 12) & 0x000F_000F_000F_000F;
-    let bytes = (pairs | pairs << 6) & 0x0303_0303_0303_0303;
-    // The top bit set in each byte keeps its subtraction within it.
-    ((bytes | 0x8080_8080_8080_8080) - 0x0101_0101_0101_0101) ^ 0x8080_8080_8080_8080
 }
 
 /// Products of `Q2_0` rows: per 64 values, an f16 scale and 2-bit levels, 1 above their own.
@@ -1135,9 +1138,9 @@ unsafe fn q2_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         )
     };
     let levels = |blocks: &[[u8; 18]; 4], ib: usize| {
-        let codes = |w: usize| codes_less_1(u16_at(&blocks[ib / 2], 2 + 8 * (ib % 2) + 2 * w));
+        let codes = eight(&blocks[ib / 2], 2 + 8 * (ib % 2));
         // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::words(std::array::from_fn(codes)) }
+        unsafe { S::plus(S::bit_pairs(codes), all::<S>(-1)) }
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, 18, 4, 2>(row, tokens, out, scales, levels) }
@@ -1234,34 +1237,6 @@ unsafe fn s8_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { scaled_blocks::<S, 262, 1, 128>(row, tokens, out, scales, levels) }
 }
 
-/// The nibbles of `x`, a byte each.
-const fn nibbles(x: u32) -> u64 {
-    let x = x as u64;
-    let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
-    let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
-    (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F
-}
-
-/// The pairs of bits of `x`, a byte each.
-const fn bit_pairs(x: u16) -> u64 {
-    let x = nibbles_apart(x);
-    (x | x << 6) & 0x0303_0303_0303_0303
-}
-
-/// The nibbles of `x`, 16 bits each.
-const fn nibbles_apart(x: u16) -> u64 {
-    let x = x as u64;
-    let x = (x | x << 24) & 0x0000_00FF_0000_00FF;
-    (x | x << 12) & 0x000F_000F_000F_000F
-}
-
-/// Twice each byte of `levels`, at most 63, less `less`, at most 127.
-const fn doubled_less(levels: u64, less: u8) -> u64 {
-    // The top bit set in each byte keeps its subtraction within it.
-    const TOPS: u64 = 0x8080_8080_8080_8080;
-    ((levels << 1 | TOPS) - u64::from_ne_bytes([less; 8])) ^ TOPS
-}
-
 /// Products of `S6_K` rows: those of [`s8_k`] with 6-bit levels 31.5 above their weights', their low nibbles
 /// in `ql` and two bits in `qh`, taken twice under half the scale.
 ///
@@ -1277,24 +1252,18 @@ unsafe fn s6_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let scales = |[block]: &[[u8; 198]; 1]| unsafe { quarter_scales::<S>(block, 0.5 / 255.0) };
     let levels = |[block]: &[[u8; 198]; 1], ib: usize| {
-        let (low, _) = block[6 + 16 * ib..].as_chunks::<4>();
-        let eight = |w: usize| {
-            let low = nibbles(u32::from_le_bytes(low[w]));
-            let high = bit_pairs(u16_at(block, 134 + 8 * ib + 2 * w));
-            doubled_less(low | high << 4, 63)
-        };
+        let low = block[6 + 16 * ib..]
+            .first_chunk::<16>()
+            .expect("16 bytes of low nibbles");
         // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::words(std::array::from_fn(eight)) }
+        unsafe {
+            let high = S::bit_pairs(eight(block, 134 + 8 * ib));
+            let levels = S::topped(S::nibbles(low), high);
+            S::plus(S::plus(levels, levels), all::<S>(-63))
+        }
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, 198, 1, 63>(row, tokens, out, scales, levels) }
-}
-
-/// The bits of `x`, a byte each.
-const fn single_bits(x: u8) -> u64 {
-    // Each copy of the low seven bits puts one more of them at the start of its byte.
-    let low = (x & 0x7F) as u64 * 0x0002_0408_1020_4081;
-    (low & 0x0001_0101_0101_0101) | (x as u64 >> 7) << 56
 }
 
 /// Products of `S3_K` rows: those of [`s6_k`] with 3-bit levels 3.5 above their weights', two bits of each in
@@ -1312,12 +1281,14 @@ unsafe fn s3_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let scales = |[block]: &[[u8; 102]; 1]| unsafe { quarter_scales::<S>(block, 0.5 / 255.0) };
     let levels = |[block]: &[[u8; 102]; 1], ib: usize| {
-        let eight = |w: usize| {
-            let low = bit_pairs(u16_at(block, 6 + 8 * ib + 2 * w));
-            doubled_less(low | single_bits(block[70 + 4 * ib + w]) << 2, 7)
-        };
+        let tops = *block[70 + 4 * ib..]
+            .first_chunk()
+            .expect("4 bytes of top bits");
         // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::words(std::array::from_fn(eight)) }
+        unsafe {
+            let levels = S::raised(S::bit_pairs(eight(block, 6 + 8 * ib)), tops, 4);
+            S::plus(S::plus(levels, levels), all::<S>(-7))
+        }
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, 102, 1, 7>(row, tokens, out, scales, levels) }
@@ -1338,12 +1309,12 @@ unsafe fn s2_e8p<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let scales = |[block]: &[[u8; 70]; 1]| unsafe { quarter_scales::<S>(block, 1.0 / 255.0) };
     let levels = |[block]: &[[u8; 70]; 1], ib: usize| {
-        let codes = alone::<8>(block, 6 + 8 * ib);
-        let signs = std::array::from_fn(|w| codes[2 * w + 1]);
+        let record = eight(block, 6 + 8 * ib);
+        let index = |w: usize| usize::from(apart(&block[6 + 8 * ib + 2 * w]));
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
-            let magnitudes = S::words(std::array::from_fn(|w| E8P_GRID[usize::from(codes[2 * w])]));
-            S::sign(magnitudes, S::bit_signs(signs))
+            let magnitudes = S::words(std::array::from_fn(|w| E8P_GRID[index(w)]));
+            S::sign(magnitudes, S::odd_bit_signs(record))
         }
     };
     // SAFETY: the CPU has `S`'s instruction set.

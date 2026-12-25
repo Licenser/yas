@@ -185,6 +185,24 @@ impl Simd for Native {
         })
     }
 
+    unsafe fn odd_bit_signs(record: [u8; 8]) -> [i8; SUB] {
+        let [_, a, _, b, _, c, _, d] = record;
+        // SAFETY: any CPU has these operations.
+        unsafe { Self::bit_signs([a, b, c, d]) }
+    }
+
+    unsafe fn raised(levels: [i8; SUB], bits: [u8; 4], by: i8) -> [i8; SUB] {
+        std::array::from_fn(|j| levels[j] + by * (bits[j / 8] >> (j % 8) & 1).cast_signed())
+    }
+
+    unsafe fn bit_pairs(bytes: [u8; 8]) -> [i8; SUB] {
+        std::array::from_fn(|j| (bytes[j / 4] >> (2 * (j % 4)) & 3).cast_signed())
+    }
+
+    unsafe fn nibbles(bytes: &[u8; 16]) -> [i8; SUB] {
+        std::array::from_fn(|j| (bytes[j / 2] >> (4 * (j % 2)) & 0xF).cast_signed())
+    }
+
     unsafe fn bits(bytes: &[u8; SUB], from: usize, mask: u8) -> [i8; SUB] {
         bytes.map(|b| ((b >> from) & mask).cast_signed())
     }
