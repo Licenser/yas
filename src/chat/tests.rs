@@ -40,12 +40,12 @@ fn conversations_render_as_transformers_renders_them() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/rendered.json")).unwrap();
     for case in cases {
         let template = ChatTemplate::new(source(&case.template).to_owned(), BOS, EOS).unwrap();
-        // transformers rendered the cases with each template's default, thinking for DeepSeek's.
+        // transformers rendered the cases with each template's own default.
         let rendered = template.render(
             &case.messages,
             &case.tools,
             case.add_generation_prompt,
-            Thinking::On,
+            Reasoning::default(),
         );
         let what = format!(
             "{} with {} messages, {} tools, generation prompt {}",
@@ -96,13 +96,13 @@ fn templates_see_the_effort_that_is_asked_for() {
     }];
     let source = "{{ reasoning_effort if reasoning_effort is defined else 'default' }}";
     let shown = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+    let thinking = Some(Thinking::On);
     for (effort, name, budget) in [
         (None, "default", "Effort: 75 "),
         (Some(ReasoningEffort::Low), "low", "Effort: 50 "),
         (Some(ReasoningEffort::Xhigh), "xhigh", "Effort: 75 "),
         (Some(ReasoningEffort::Max), "max", "Effort: 100 "),
     ] {
-        let thinking = Thinking::On;
         let render = |template: &ChatTemplate| {
             let reasoning = Reasoning { thinking, effort };
             template.render(&messages, &[], true, reasoning).unwrap()
@@ -140,7 +140,7 @@ fn a_template_gets_an_effort_it_takes() {
         (ReasoningEffort::Max, "xhigh"),
     ] {
         let reasoning = Reasoning {
-            thinking: Thinking::On,
+            thinking: Some(Thinking::On),
             effort: Some(effort),
         };
         let render = |template: &ChatTemplate| template.render(&messages, &[], true, reasoning);
@@ -178,6 +178,41 @@ fn levels_are_the_efforts_the_template_tells_apart() {
     assert_eq!(of("{{ messages[0].content }}"), []);
 }
 
+/// What a template does where a request asks nothing is told by the effort that asks for the same:
+/// one it tells apart, else none or any, and nothing where no effort asks for it.
+#[test]
+fn a_template_tells_what_it_does_by_itself() {
+    let messages = [Message::User {
+        content: Content::Text("hi".into()),
+    }];
+    let switched = |default: &str| {
+        format!("{{% if enable_thinking | default({default}) %}}<think>{{% endif %}}")
+    };
+    let (high, none) = (Some(ReasoningEffort::High), Some(ReasoningEffort::None));
+    for (source, own) in [
+        (DEEPSEEK, high),
+        (QWEN4, high),
+        (&switched("true"), high),
+        (&switched("false"), none),
+        ("{{ reasoning_effort | default('high') }}", high),
+        ("{{ messages[0].content }}", none),
+        (
+            "{{ enable_thinking }}{{ reasoning_effort | default(60) }}",
+            None,
+        ),
+    ] {
+        let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+        assert_eq!(template.own_effort(), own, "{source}");
+        let Some(effort) = own else { continue };
+        let render = |asked: Reasoning| template.render(&messages, &[], true, asked).unwrap();
+        assert_eq!(
+            render(Reasoning::default()),
+            render(effort.into()),
+            "{source}"
+        );
+    }
+}
+
 /// Every effort is read as one level, the one whose prompt the template writes for it.
 #[test]
 fn each_effort_is_read_as_the_level_that_its_prompt_is_of() {
@@ -187,7 +222,7 @@ fn each_effort_is_read_as_the_level_that_its_prompt_is_of() {
     let prompt = |effort| {
         let effort = Some(effort);
         let reasoning = Reasoning {
-            thinking: Thinking::On,
+            thinking: Some(Thinking::On),
             effort,
         };
         DEEPSEEK_TEMPLATE

@@ -65,18 +65,18 @@ fn timings_have_no_speed_without_tokens_or_time() {
     );
 }
 
-/// `chat_template_kwargs` as a client may write it, with whether it asks for thinking.
-fn template_kwargs() -> impl Strategy<Value = (Option<Value>, Thinking)> {
+/// `chat_template_kwargs` as a client may write it, with whether it asks for thinking or none.
+fn template_kwargs() -> impl Strategy<Value = (Option<Value>, Option<Thinking>)> {
     prop_oneof![
-        Just((None, Thinking::Off)),
-        Just((Some(json!(null)), Thinking::Off)),
-        Just((Some(json!({})), Thinking::Off)),
-        Just((Some(json!({"enable_thinking": null})), Thinking::Off)),
-        Just((Some(json!({"enable_thinking": false})), Thinking::Off)),
-        Just((Some(json!({"enable_thinking": true})), Thinking::On)),
+        Just((None, None)),
+        Just((Some(json!(null)), None)),
+        Just((Some(json!({})), None)),
+        Just((Some(json!({"enable_thinking": null})), None)),
+        Just((Some(json!({"enable_thinking": false})), Some(Thinking::Off))),
+        Just((Some(json!({"enable_thinking": true})), Some(Thinking::On))),
         Just((
             Some(json!({"enable_thinking": true, "reasoning_effort": "high"})),
-            Thinking::On
+            Some(Thinking::On)
         )),
     ]
 }
@@ -275,38 +275,42 @@ fn logit_biases_out_of_range_and_for_no_token_are_refused() {
 }
 
 /// The template switch decides whether the model thinks; without one every effort but `none` has
-/// it think. The template gets the effort while the model thinks.
+/// it think, and without an effort too the request asks nothing. The template gets the effort while
+/// the model thinks.
 #[test]
 fn an_effort_turns_thinking_on_where_no_switch_decides() {
-    let asked = |effort: &str, kwargs: &Value| {
+    let asked = |effort: Option<&str>, kwargs: &Value| {
         let body = json!({
             "messages": [], "reasoning_effort": effort, "chat_template_kwargs": kwargs
         });
         serde_json::from_value::<ChatCompletionRequest>(body)
     };
     let switch = |enable: Value| json!({"enable_thinking": enable});
+    let (on, off) = (Some(Thinking::On), Some(Thinking::Off));
     for (name, effort, thinking) in [
-        ("none", ReasoningEffort::None, Thinking::Off),
-        ("minimal", ReasoningEffort::Minimal, Thinking::On),
-        ("low", ReasoningEffort::Low, Thinking::On),
-        ("medium", ReasoningEffort::Medium, Thinking::On),
-        ("high", ReasoningEffort::High, Thinking::On),
-        ("xhigh", ReasoningEffort::Xhigh, Thinking::On),
-        ("max", ReasoningEffort::Max, Thinking::On),
+        (None, None, None),
+        (Some("none"), None, off),
+        (Some("minimal"), Some(ReasoningEffort::Minimal), on),
+        (Some("low"), Some(ReasoningEffort::Low), on),
+        (Some("medium"), Some(ReasoningEffort::Medium), on),
+        (Some("high"), Some(ReasoningEffort::High), on),
+        (Some("xhigh"), Some(ReasoningEffort::Xhigh), on),
+        (Some("max"), Some(ReasoningEffort::Max), on),
     ] {
         for (kwargs, thinking) in [
             (json!(null), thinking),
             (switch(json!(null)), thinking),
-            (switch(json!(true)), Thinking::On),
-            (switch(json!(false)), Thinking::Off),
+            (switch(json!(true)), on),
+            (switch(json!(false)), off),
         ] {
-            let thinks = thinking == Thinking::On && effort != ReasoningEffort::None;
-            let effort = thinks.then_some(effort);
+            let effort = effort.filter(|_| thinking == on);
             let reasoning = asked(name, &kwargs).unwrap().reasoning();
             assert_eq!(reasoning, Reasoning { thinking, effort }, "{kwargs}");
         }
     }
-    let refused = asked("extreme", &json!(null)).unwrap_err().to_string();
+    let refused = asked(Some("extreme"), &json!(null))
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains("extreme"), "{refused}");
 }
 
@@ -334,7 +338,7 @@ fn a_reasoning_budget_is_read_under_every_name() {
             let request = asked(name, budget).unwrap();
             let read = (request.reasoning_budget_tokens).and_then(ReasoningBudget::get);
             assert_eq!(read, most.map(TokenCount), "{name}");
-            assert_eq!(request.thinking(), Thinking::Off, "{name}");
+            assert_eq!(request.thinking(), None, "{name}");
             assert!(request.unread().is_empty(), "{name}");
         }
         for budget in [0, -2, i64::MIN] {
@@ -362,7 +366,7 @@ fn the_fields_a_request_sets_in_vain_are_known_by_name() {
         request.unread(),
         ["response_format", "user", "chat_template_kwargs.tone"]
     );
-    assert_eq!(request.thinking(), Thinking::On);
+    assert_eq!(request.thinking(), Some(Thinking::On));
 }
 
 /// Log probabilities are told only to a request that sets `logprobs`, with as many of the
@@ -460,10 +464,10 @@ fn a_tool_choice_that_forces_a_call_is_refused_by_name() {
 }
 
 /// A page offers no thinking, then each level the model tells apart, or thinking alone where it
-/// tells none; and limits that double up to half of the context.
+/// tells none; the one the model takes by itself; and limits that double up to half of the context.
 #[test]
 fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
-    let menu = ThinkingMenu::new(&[], TokenCount(9000));
+    let menu = ThinkingMenu::new(&[], Some(ReasoningEffort::None), TokenCount(9000));
     assert_eq!(
         written(&menu),
         json!({
@@ -472,6 +476,7 @@ fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
                 {"effort": "high", "name": "On",
                  "reads": ["minimal", "low", "medium", "high", "xhigh", "max"]},
             ],
+            "default": "none",
             "budgets": [1024, 2048, 4096],
         })
     );
@@ -483,13 +488,14 @@ fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
     let more = [ReasoningEffort::Xhigh, ReasoningEffort::Max];
     let levels = [low, level(ReasoningEffort::Xhigh, &more)];
     assert_eq!(
-        written(&ThinkingMenu::new(&levels, TokenCount(1000))),
+        written(&ThinkingMenu::new(&levels, None, TokenCount(1000))),
         json!({
             "levels": [
                 {"effort": "none", "name": "Off", "reads": ["none"]},
                 {"effort": "low", "name": "Low", "reads": ["low"]},
                 {"effort": "xhigh", "name": "Extra", "reads": ["xhigh", "max"]},
             ],
+            "default": null,
             "budgets": [],
         })
     );
@@ -575,7 +581,7 @@ proptest! {
         }
 
         let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body)).unwrap();
-        prop_assert_eq!(request.reasoning(), Reasoning::from(thinking));
+        prop_assert_eq!(request.reasoning(), Reasoning { thinking, effort: None });
         let unread = request.unread();
         prop_assert!(unread.iter().all(|name| name == "chat_template_kwargs.reasoning_effort"));
         let offered: Vec<Tool> = (tools.into_iter().flatten())
@@ -794,7 +800,7 @@ proptest! {
                     owned_by: owned_by.clone(),
                     reasoning_efforts: Vec::new(),
                     loaded: true,
-                    thinking: Some(ThinkingMenu::new(&[], TokenCount(0))),
+                    thinking: Some(ThinkingMenu::new(&[], None, TokenCount(0))),
                     loras: Vec::new(),
                     family: None,
                     about: None,
@@ -804,7 +810,7 @@ proptest! {
         let data: Vec<Value> = models
             .iter()
             .map(|(id, created, owned_by)| {
-                let thinking = written(&ThinkingMenu::new(&[], TokenCount(0)));
+                let thinking = written(&ThinkingMenu::new(&[], None, TokenCount(0)));
                 json!({"id": id, "object": "model", "created": created, "owned_by": owned_by,
                     "loaded": true,
                     "thinking": thinking})

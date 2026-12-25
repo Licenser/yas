@@ -6,7 +6,9 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::model_files::{Metadata, MetadataError, Value};
-use crate::openai::{Content, Level, Message, Reasoning, Thinking, ThinkingMenu, Tool};
+use crate::openai::{
+    Content, Level, Message, Reasoning, ReasoningEffort, Thinking, ThinkingMenu, Tool,
+};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -68,6 +70,8 @@ pub struct Prompter {
     opening: Option<Opening>,
     /// The reasoning efforts the template tells apart.
     levels: Vec<Level>,
+    /// The effort that asks for what the template does by itself.
+    own_effort: Option<ReasoningEffort>,
     form: Arc<Form>,
 }
 
@@ -76,6 +80,7 @@ impl Prompter {
     pub fn new(template: ChatTemplate, tokenizer: Arc<Tokenizer>, context: TokenCount) -> Self {
         let opening = Opening::of(&template, &tokenizer);
         let levels = template.levels();
+        let own_effort = template.own_effort();
         let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
         Self {
             template,
@@ -83,6 +88,7 @@ impl Prompter {
             context,
             opening,
             levels,
+            own_effort,
             form,
         }
     }
@@ -187,7 +193,7 @@ impl Prompter {
     /// What a page offers of the model's thinking.
     #[must_use]
     pub fn menu(&self) -> ThinkingMenu {
-        ThinkingMenu::new(&self.levels, self.context)
+        ThinkingMenu::new(&self.levels, self.own_effort, self.context)
     }
 
     /// How the model writes its answers.

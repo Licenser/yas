@@ -388,14 +388,11 @@ impl ChatCompletionRequest {
     }
 
     /// Whether the request asks the model to reason before it answers: by its switch for the chat
-    /// template, else by its effort.
+    /// template, else by its effort. Where it names neither, that is for the template to decide.
     #[must_use]
-    pub fn thinking(&self) -> Thinking {
+    pub fn thinking(&self) -> Option<Thinking> {
         let switch = (self.chat_template_kwargs.as_ref()).and_then(|kwargs| kwargs.enable_thinking);
-        switch.unwrap_or(match self.reasoning_effort {
-            None | Some(ReasoningEffort::None) => Thinking::Off,
-            Some(_) => Thinking::On,
-        })
+        switch.or_else(|| self.reasoning_effort.map(ReasoningEffort::thinking))
     }
 
     /// What the request asks of the model's reasoning, its effort only while the model thinks:
@@ -404,7 +401,7 @@ impl ChatCompletionRequest {
     pub fn reasoning(&self) -> Reasoning {
         let thinking = self.thinking();
         let effort = (self.reasoning_effort)
-            .filter(|&effort| thinking == Thinking::On && effort != ReasoningEffort::None);
+            .filter(|&effort| thinking == Some(Thinking::On) && effort != ReasoningEffort::None);
         Reasoning { thinking, effort }
     }
 
@@ -520,11 +517,10 @@ pub struct TemplateKwargs {
     unread: UnreadFields,
 }
 
-/// Whether the model reasons before it answers; off unless a request asks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+/// Whether the model is asked to reason before it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "bool")]
 pub enum Thinking {
-    #[default]
     Off,
     On,
 }
@@ -569,6 +565,11 @@ impl ReasoningEffort {
         Self::Xhigh,
     ];
 
+    /// Whether the effort asks the model to reason at all.
+    fn thinking(self) -> Thinking {
+        Thinking::from(self != Self::None)
+    }
+
     /// What a page calls the effort.
     fn name(self) -> &'static str {
         match self {
@@ -605,6 +606,8 @@ pub struct Level {
 pub struct ThinkingMenu {
     /// How much the model may think, from not at all up.
     levels: Vec<MenuLevel>,
+    /// The effort of the level a request gets that names none, where it is one of them.
+    default: Option<ReasoningEffort>,
     /// The limits on an answer's reasoning, from the least up.
     budgets: Vec<TokenCount>,
 }
@@ -624,10 +627,11 @@ impl ThinkingMenu {
     const LEAST: TokenCount = TokenCount(1 << 10);
 
     /// The menu of a model that tells `levels` apart, or only whether it thinks where there are
-    /// none, and reads `context` tokens: each limit twice the one before, and the most half of the
-    /// context, which leaves as much for the prompt and the answer's text.
+    /// none, takes `default` by itself, and reads `context` tokens: each limit twice the one
+    /// before, and the most half of the context, which leaves as much for the prompt and the
+    /// answer's text.
     #[must_use]
-    pub fn new(levels: &[Level], context: TokenCount) -> Self {
+    pub fn new(levels: &[Level], default: Option<ReasoningEffort>, context: TokenCount) -> Self {
         let off = MenuLevel {
             effort: ReasoningEffort::None,
             name: ReasoningEffort::None.name(),
@@ -646,6 +650,7 @@ impl ThinkingMenu {
         let budgets = std::iter::successors(Some(Self::LEAST.0), |budget| budget.checked_mul(2));
         Self {
             levels: std::iter::once(off).chain(on).chain(told).collect(),
+            default,
             budgets: (budgets.take_while(|&budget| budget <= context.0 / 2))
                 .map(TokenCount)
                 .collect(),
@@ -653,18 +658,28 @@ impl ThinkingMenu {
     }
 }
 
-/// What a request asks of the model's reasoning.
+/// What a request asks of the model's reasoning; what it leaves open the chat template decides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reasoning {
-    pub thinking: Thinking,
+    pub thinking: Option<Thinking>,
     pub effort: Option<ReasoningEffort>,
 }
 
 impl From<Thinking> for Reasoning {
     fn from(thinking: Thinking) -> Self {
         Self {
-            thinking,
+            thinking: Some(thinking),
             effort: None,
+        }
+    }
+}
+
+impl From<ReasoningEffort> for Reasoning {
+    fn from(effort: ReasoningEffort) -> Self {
+        let thinking = effort.thinking();
+        Self {
+            thinking: Some(thinking),
+            effort: (thinking == Thinking::On).then_some(effort),
         }
     }
 }

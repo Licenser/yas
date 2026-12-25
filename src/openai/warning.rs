@@ -145,10 +145,10 @@ impl ChatCompletionRequest {
             (None, None) => return None,
         };
         match (self.thinking(), start) {
-            (Thinking::On, Stage::Text) => {
+            (Some(Thinking::On), Stage::Text) => {
                 Some((param, "the model's chat template opens no reasoning"))
             }
-            (Thinking::Off, Stage::Reasoning) => Some((
+            (Some(Thinking::Off), Stage::Reasoning) => Some((
                 param,
                 "the model's chat template opens its reasoning all the same",
             )),
@@ -159,7 +159,7 @@ impl ChatCompletionRequest {
     /// Why the effort asked for is not the one the model reads, of the `levels` it tells apart.
     fn degree(&self, levels: &[Level]) -> Option<String> {
         let asked = (self.reasoning_effort).filter(|&effort| effort != ReasoningEffort::None)?;
-        if self.thinking() == Thinking::Off {
+        if self.thinking() == Some(Thinking::Off) {
             return Some("`chat_template_kwargs.enable_thinking` turns thinking off".into());
         }
         if levels.is_empty() {

@@ -18,10 +18,11 @@ export function wanted() {
   return { effort, budget: effort === off ? 0 : Number(budget.value) };
 }
 
-// Offers the `levels` and the `budgets` of the server's menu, and chooses the ones kept.
-export function offer({ levels, budgets }) {
-  const kept = localStorage.getItem(EFFORT);
-  const chosen = levels.find((level) => level.reads.includes(kept)) ?? levels[0];
+// Offers the `levels` and the `budgets` of the server's menu, and chooses the ones kept, else the
+// model's own level.
+export function offer({ levels, budgets, default: own }) {
+  const named = (effort) => levels.find((level) => level.reads.includes(effort));
+  const chosen = named(localStorage.getItem(EFFORT)) ?? named(own);
   off = levels[0]?.effort;
   const buttons = levels.map((level) => {
     const button = html("label", "effort__level");

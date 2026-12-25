@@ -220,6 +220,7 @@ async fn models_lists_the_loaded_model() {
     let thinking = &list["data"][0]["thinking"];
     assert_eq!(thinking["levels"].as_array().unwrap().len(), 7);
     assert_eq!(thinking["levels"][1]["effort"], "minimal");
+    assert_eq!(thinking["default"], "none");
 }
 
 #[tokio::test]

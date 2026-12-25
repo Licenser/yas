@@ -50,8 +50,8 @@ impl ChatTemplate {
 
     /// The prompt for `messages` and the `tools` the model may call, ending with the start of the
     /// assistant's reply when `add_generation_prompt` is set, which opens with its reasoning when
-    /// `reasoning` has thinking on. The template sees an effort only when one is asked for: the next
-    /// one it takes where it refuses that one, as templates differ in the efforts they know.
+    /// `reasoning` has thinking on. The template sees only what is asked for and decides the rest,
+    /// and of an effort it refuses the next one it takes, as templates differ in those they know.
     ///
     /// # Errors
     ///
@@ -83,17 +83,12 @@ impl ChatTemplate {
     /// all read the same.
     #[must_use]
     pub fn levels(&self) -> Vec<Level> {
-        let content = Content::Text("Hi".into());
-        let messages = [Message::User { content }];
+        let messages = [greeting()];
         let mut prompts = Vec::new();
         let mut levels: Vec<Level> = Vec::new();
         let mut refused = Vec::new();
         for effort in ReasoningEffort::PLAINEST {
-            let reasoning = Reasoning {
-                thinking: Thinking::On,
-                effort: Some(effort),
-            };
-            let Ok(prompt) = self.render_with(&messages, &[], true, reasoning) else {
+            let Ok(prompt) = self.render_with(&messages, &[], true, effort.into()) else {
                 refused.push(effort);
                 continue;
             };
@@ -120,6 +115,18 @@ impl ChatTemplate {
         levels
     }
 
+    /// The effort that asks for what the template does where nothing is asked: one of its
+    /// [`Self::levels`], else no thinking or any, or nothing where it is none of these.
+    #[must_use]
+    pub fn own_effort(&self) -> Option<ReasoningEffort> {
+        let messages = [greeting()];
+        let prompt = |asked: Reasoning| self.render(&messages, &[], true, asked).ok();
+        let own = prompt(Reasoning::default())?;
+        (self.levels().iter().map(|level| level.effort))
+            .chain([ReasoningEffort::None, ReasoningEffort::High])
+            .find(|&effort| prompt(effort.into()).as_ref() == Some(&own))
+    }
+
     /// The prompt as [`Self::render`] gives it, or the template's refusal of the effort.
     fn render_with(
         &self,
@@ -133,9 +140,16 @@ impl ChatTemplate {
             tools => (!tools.is_empty()).then(|| Value::from(Serde(tools))),
             documents => (),
             add_generation_prompt,
-            enable_thinking => thinking == Thinking::On,
+            enable_thinking => thinking.map_or(Value::UNDEFINED, |t| (t == Thinking::On).into()),
             reasoning_effort => effort.map_or(Value::UNDEFINED, |e| Value::from(Serde(e))),
         })
+    }
+}
+
+/// A conversation's first message, to see how a template words a prompt.
+fn greeting() -> Message {
+    Message::User {
+        content: Content::Text("Hi".into()),
     }
 }
 
