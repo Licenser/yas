@@ -7,10 +7,11 @@ mod tests;
 
 use crate::backend::{DeltaChunks, DeltaMany, DeltaNet, DeltaWalk};
 use crate::gpu::{
-    Buffer, Bytes, DeviceRepr, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue, Slice,
-    View, int8_row_bytes,
+    Buffer, Bytes, DeviceRepr, Forms, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue,
+    Slice, View, int8_row_bytes,
 };
-use crate::products::{ReadAs, Written};
+use crate::products::Written;
+use crate::quant::Rounding;
 use crate::sequence::{Part, Walk};
 use crate::tokens::TokenCount;
 use half::f16;
@@ -626,7 +627,7 @@ impl<'g> Delta<'g> {
     /// The outputs of `tokens` tokens of a sequence in order, a row a token, from their rows of
     /// `projected` and `gates`, carrying `state` from the token before the first to the last; what
     /// takes it back inside the call goes to `steps` where given. The outputs come as the next product
-    /// is to `read_as` where the call's kernels write them so: in f16, or with their int8 rows.
+    /// `reads` them where the call's kernels write them so: in f16, or with their int8 rows.
     ///
     /// # Errors
     ///
@@ -635,14 +636,14 @@ impl<'g> Delta<'g> {
     /// # Panics
     ///
     /// When `tokens` is 0, the inputs are not `tokens` rows, or `steps` has no room for them.
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         weights: &DeltaWeights,
         projected: Projected,
         gates: &Slice<f32>,
         tokens: usize,
         (state, steps): (&mut DeltaState, Option<&mut DeltaSteps>),
-        read_as: ReadAs,
+        reads: Forms,
     ) -> Result<Written, GpuError> {
         let sizes = self.sizes;
         assert!(tokens > 0, "a token");
@@ -658,7 +659,7 @@ impl<'g> Delta<'g> {
         let chunks = (self.chunks.as_ref()).filter(|chunks| tokens >= chunks.from);
         match (chunks, steps) {
             (Some(chunks), None) => {
-                let halves = read_as == ReadAs::Halves;
+                let halves = reads == Forms::HALVES;
                 // SAFETY: the walk writes every token's every output.
                 let mut y = unsafe { Written::unwritten(self.gpu, outputs, halves) }?;
                 self.walk(chunks, weights, inputs, state, &mut y)?;
@@ -670,7 +671,8 @@ impl<'g> Delta<'g> {
                     "room for the steps"
                 );
                 // A block rounds the groups of its head alone.
-                let rounds = read_as == ReadAs::Int8 && sizes.value_dim.is_multiple_of(INT8_GROUP);
+                let rounds = reads.int8.find(Rounding::Plain).is_some()
+                    && sizes.value_dim.is_multiple_of(INT8_GROUP);
                 // SAFETY: the scan writes every token's every output.
                 let mut y = unsafe { self.gpu.unwritten(outputs) }?;
                 // SAFETY: the scan writes every byte of every token's row.

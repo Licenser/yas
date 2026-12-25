@@ -3,8 +3,9 @@ use super::{
     Projected, SCANNED_BACK,
 };
 use crate::backend::{DeltaMany, DeltaNet};
-use crate::gpu::{Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
-use crate::products::{ReadAs, Written};
+use crate::gpu::{Forms, Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
+use crate::products::Written;
+use crate::quant::Rounding;
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{STEP, Sequence};
 use crate::tokens::{Position, TokenCount};
@@ -352,7 +353,7 @@ fn forward(
             &gates,
             tokens.len(),
             (state, None),
-            ReadAs::Floats,
+            Forms::FLOATS,
         )
         .unwrap();
     gpu.download(&y.into_floats()).unwrap()
@@ -471,7 +472,7 @@ fn split_heads_give_the_bits_of_whole_ones() {
                 continue;
             };
             let on_gpu = weights.on(gpu);
-            let ran = |split, read_as| {
+            let ran = |split, reads| {
                 let mut delta = Delta::new(gpu, sizes, rules).unwrap();
                 delta.chunks = Some(Chunks::by(gpu, sizes, &form, split).unwrap());
                 let mut state = state(&delta);
@@ -487,7 +488,7 @@ fn split_heads_give_the_bits_of_whole_ones() {
                     at += tokens;
                     let rows = Projected::Together(&projected);
                     let held = (&mut *held, None);
-                    let y = delta.forward(&on_gpu, rows, &gates, tokens, held, read_as);
+                    let y = delta.forward(&on_gpu, rows, &gates, tokens, held, reads);
                     match y.unwrap() {
                         Written::Halves(y) => {
                             let y = gpu.download(&y).unwrap();
@@ -500,9 +501,9 @@ fn split_heads_give_the_bits_of_whole_ones() {
                     .map(|part| bits(&gpu.download(part).unwrap()));
                 (outputs, held)
             };
-            for read_as in [ReadAs::Floats, ReadAs::Halves] {
-                let same = ran(true, read_as) == ran(false, read_as);
-                assert!(same, "{:?} {sizes:?} {read_as:?}", gpu.architecture());
+            for reads in [Forms::FLOATS, Forms::HALVES] {
+                let same = ran(true, reads) == ran(false, reads);
+                assert!(same, "{:?} {sizes:?} {reads:?}", gpu.architecture());
             }
         }
     }
@@ -553,7 +554,7 @@ fn projections_apart_give_the_same_bits() {
                         &gates,
                         tokens,
                         (held, None),
-                        ReadAs::Floats,
+                        Forms::FLOATS,
                     )
                     .unwrap();
                 [
@@ -594,16 +595,16 @@ proptest! {
         let delta = Delta::new(gpu, sizes, rules).unwrap();
         let on_gpu = weights.on(gpu);
         let (projected, gates) = (gpu.upload(&projected).unwrap(), gpu.upload(&gates).unwrap());
-        let ran = |read_as| {
+        let ran = |reads| {
             let mut state = state(&delta);
             let held = &mut state.parts_mut().held;
             let rows = Projected::Together(&projected);
-            let y = delta.forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), read_as).unwrap();
+            let y = delta.forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), reads).unwrap();
             let kept = [y.tokens().floats().unwrap(), held.history.on_gpu(), held.recurrent.on_gpu()]
                 .map(|values| bits(&gpu.download(values).unwrap()));
             (y, kept)
         };
-        let ((_, want), (y, got)) = (ran(ReadAs::Floats), ran(ReadAs::Int8));
+        let ((_, want), (y, got)) = (ran(Forms::FLOATS), ran(Forms::int8(Rounding::Plain)));
         prop_assert!(got == want, "{:?}", sizes);
         prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
     }
@@ -622,18 +623,18 @@ fn halves_written_are_the_floats_rounded() {
             let delta = Delta::new(gpu, sizes, rules).unwrap();
             let on_gpu = weights.on(gpu);
             let [projected, gates] = [&projected, &gates].map(|rows| gpu.upload(rows).unwrap());
-            let ran = |read_as| {
+            let ran = |reads| {
                 let mut state = state(&delta);
                 let held = &mut state.parts_mut().held;
                 let rows = Projected::Together(&projected);
                 let y = delta
-                    .forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), read_as)
+                    .forward(&on_gpu, rows, &gates, tokens, (&mut *held, None), reads)
                     .unwrap();
                 let kept = [held.history.on_gpu(), held.recurrent.on_gpu()]
                     .map(|part| bits(&gpu.download(part).unwrap()));
                 (y, kept)
             };
-            let ((floats, want), (halves, got)) = (ran(ReadAs::Floats), ran(ReadAs::Halves));
+            let ((floats, want), (halves, got)) = (ran(Forms::FLOATS), ran(Forms::HALVES));
             let floats = gpu.download(&floats.into_floats()).unwrap();
             match (&halves, &delta.chunks) {
                 (Written::Halves(halves), _) => {
@@ -756,7 +757,7 @@ proptest! {
                         (&mut state.parts_mut().held, Some(steps)),
                     );
                     let y = delta
-                        .forward(&on_gpu, projected, &gates, tokens, held, ReadAs::Int8)
+                        .forward(&on_gpu, projected, &gates, tokens, held, Forms::int8(Rounding::Plain))
                         .unwrap();
                     prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
                     let outputs = gpu.download(&y.into_floats()).unwrap();
@@ -812,7 +813,7 @@ proptest! {
                 let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
                 let held = (&mut state.parts_mut().held, steps);
                 let rows = Projected::Together(&projected);
-                let y = delta.forward(&on_gpu, rows, &gates, tokens.len(), held, ReadAs::Int8).unwrap();
+                let y = delta.forward(&on_gpu, rows, &gates, tokens.len(), held, Forms::int8(Rounding::Plain)).unwrap();
                 assert!(tokens.len() > STEP || rounded_as_on_its_own(gpu, sizes, &y), "{sizes:?}");
                 bits(&gpu.download(&y.into_floats()).unwrap())
             };

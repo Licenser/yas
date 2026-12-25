@@ -99,28 +99,6 @@ impl Written {
     }
 }
 
-/// The form in which a product reads tokens that a kernel can write in several.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadAs {
-    Floats,
-    /// In plain int8 rows.
-    Int8,
-    Halves,
-}
-
-impl ReadAs {
-    /// The form in which `matrix` reads `tokens` tokens on `gpu`.
-    pub(crate) fn of(gpu: &Gpu, matrix: &Weights, tokens: usize) -> Self {
-        if matrix.takes_halves(gpu, tokens) {
-            Self::Halves
-        } else if matrix.takes_int8(gpu, tokens) {
-            Self::Int8
-        } else {
-            Self::Floats
-        }
-    }
-}
-
 /// The forms in which `matrices`, which all read them on `gpu`, read `tokens` tokens.
 pub(crate) fn forms(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Forms {
     let each = matrices.iter().map(|matrix| matrix.reads(gpu, tokens));
