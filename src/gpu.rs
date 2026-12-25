@@ -465,7 +465,7 @@ struct Finder {
     listed: fn() -> Result<Vec<Described>, GpuError>,
     open: fn(usize) -> Result<Opened, GpuError>,
     /// Whether the GPU is a card that the tests run with an architecture yas runs it with nowhere
-    /// else: NVIDIA's through OpenCL, Intel's of Xe2 with the portable kernels.
+    /// else: NVIDIA's through OpenCL or as Blackwell, Intel's of Xe2 with the portable kernels.
     #[cfg(test)]
     stands_in: fn(usize) -> Result<bool, GpuError>,
 }
@@ -4442,9 +4442,8 @@ impl Gpu {
         Launch::on(&self.stream, function)
     }
 
-    /// Whether a kernel that waits itself for the kernels queued before it starts while they run:
-    /// where the GPU's kernels let it, the caller alone orders the queues' uses of memory and no
-    /// tracer times each kernel.
+    /// Whether a kernel that waits itself for those queued before it starts while they run: where
+    /// its kernels let it, the caller alone orders the queues' memory and no tracer times kernels.
     pub(crate) fn starts_dependents(&self) -> bool {
         self.backend().starts_dependents() && !self.tracks() && !probes::gpu_timing()
     }

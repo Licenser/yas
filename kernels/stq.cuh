@@ -234,9 +234,8 @@ struct StqFetched {
 // Quads of 16 bytes in the 128 bytes that one request brings into the L2.
 constexpr int STQ_LINE = 8;
 
-// Asks the L2 for the chunks of `quads` quads that a warp reads over `cols` columns, one each `stride` columns and
-// `apart` quads after the one before, from `tiles` on: eight lanes a chunk take 128 bytes of it each, and every
-// fourth chunk after it.
+// Asks the L2 for the chunks of `quads` quads that a warp reads from `tiles` on, each `apart` quads and `stride` of
+// the `cols` columns after the one before: eight lanes take 128 bytes of a chunk each, and every fourth chunk after it.
 template <Architecture Arch>
 __device__ __forceinline__ void stq_prefetch(const uint4* tiles, int quads, size_t apart, int cols, int stride,
                                              int lane) {
@@ -251,8 +250,7 @@ __device__ __forceinline__ void stq_prefetch(const uint4* tiles, int quads, size
 }
 
 // Warp (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 EIGHTS tokens over
-// every `parts`-th chunk of columns, a part's `stride` floats after another's. `ahead` says that the launch is a
-// dependent of the kernel before it.
+// every `parts`-th chunk of columns, a part's `stride` floats after another's; `ahead` in a dependent's launch.
 template <Architecture Arch, int EIGHTS, int SPANS>
 __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x, float* out, int rows, int cols,
                                          int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {

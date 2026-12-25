@@ -1,6 +1,5 @@
-//! Compute capability 12: Ampere's forms with the token counts measured on Ampere, over Ampere's
-//! kernels in machine code for 12.0, or with the feature `blackwell` over the kernels of
-//! `kernels/blackwell/`.
+//! Compute capability 12: Ampere's forms and token counts over its kernels in machine code for
+//! 12.0, or over those of `kernels/blackwell/` with the feature `blackwell`.
 
 #[cfg(not(feature = "blackwell"))]
 use super::Ampere as Forms;

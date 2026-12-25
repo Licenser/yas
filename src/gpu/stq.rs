@@ -294,9 +294,8 @@ impl StqKernels<'_> {
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
             launch.arg(&ahead);
             self.gpu.timed(name, *bytes, || {
-                // SAFETY: the blocks read their piece's matrix, held by the caller, and its tokens, and write
-                // each of its tokens' sums of a part once, which `sums` holds; they wait for the kernels before
-                // them ahead of both.
+                // SAFETY: the blocks wait for the kernels before them, read their piece's matrix, held by the
+                // caller, and its tokens, and write each of its tokens' sums of a part once, which `sums` holds.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })?;
@@ -380,17 +379,15 @@ impl StqKernels<'_> {
             .arg(&each)
             .arg(&span);
         (self.gpu).timed(c"stq_finish_picked", sums.num_bytes(), || {
-            // SAFETY: the blocks read every part of the picks' sums and the scales of the matrices they name, held
-            // by the table, and write a row of `out` each, which holds one a pick; they wait for the kernels before
-            // them first.
+            // SAFETY: the blocks wait for the kernels before them, read every part of the picks' sums and the scales
+            // of the matrices they name, held by the table, and write a row of `out` each, which holds one a pick.
             unsafe { launch.launch(by_output) }?;
             Ok(())
         })
     }
 
-    /// Whether a kernel that sums on `config`'s grid, with `busy` blocks keeping a multiprocessor busy, is launched
-    /// as a dependent of the kernel before it: where the GPU starts those early and the blocks fill every
-    /// multiprocessor, as those of a smaller grid would start on the few that the kernel before has left.
+    /// Whether a kernel that sums on `config`'s grid, `busy` blocks to a multiprocessor, is launched as a dependent:
+    /// where the GPU starts those early and the blocks fill it, as fewer start on what the kernel before has left.
     fn ahead(&self, config: LaunchConfig, busy: usize) -> bool {
         let (across, down, _) = config.grid_dim;
         let blocks = across as usize * down as usize;
@@ -449,9 +446,8 @@ impl StqKernels<'_> {
         launch.arg(out).arg(sums).arg(rows);
         launch.arg(&width).arg(&parts).arg(&stride);
         self.gpu.timed(c"stq_finish", sums.num_bytes(), || {
-            // SAFETY: the blocks read every part of `sums` and the scales of matrices held by the caller, and
-            // write the rows of `out` that `rows` names, which it holds; they wait for the kernels before them
-            // first.
+            // SAFETY: the blocks wait for the kernels before them, read every part of `sums` and the scales of
+            // matrices held by the caller, and write the rows of `out` that `rows` names, which it holds.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

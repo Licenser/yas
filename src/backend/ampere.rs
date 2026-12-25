@@ -92,9 +92,8 @@ macro_rules! by_row {
     };
 }
 
-/// Implements [`Backend`] for `$architecture` with these forms, over the kernels of
-/// `crate::kernels::$kernels` and each group's `$group` of them, which start early as dependents
-/// or not, as `$dependents` says.
+/// Implements [`Backend`] for `$architecture` with these forms over `crate::kernels::$kernels`,
+/// each group's `$group` of them; `$dependents` says whether they start early as dependents.
 macro_rules! forms {
     ($architecture:ident, $kernels:ident, $group:ident, $dependents:literal) => {
         impl Backend for $architecture {

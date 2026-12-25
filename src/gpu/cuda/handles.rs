@@ -621,9 +621,8 @@ impl<'a> Launch<'a> {
     ///
     /// # Safety
     ///
-    /// The arguments are those the kernel takes, and it stays within the memory they give it. The
-    /// kernel of a dependent waits for the kernels queued before it ahead of its first write and of
-    /// its first read of what they write.
+    /// The arguments are those the kernel takes, and it stays within the memory they give it. A
+    /// dependent's kernel waits for those queued before it, then writes, and reads what they wrote.
     pub(crate) unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), GpuError> {
         match self {
             Self::Plain(launch) => {
