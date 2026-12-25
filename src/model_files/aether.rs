@@ -1,6 +1,8 @@
 //! Reads Aether's container: a table of named sections, among them the settings and a list of tensors as
 //! JSON, a list of the tensors that are floats, and the experts with a list of their formats.
 
+mod deepseek41;
+
 use super::gguf::IDS;
 use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::QWEN4;
@@ -147,12 +149,17 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         read.push(COPIES.to_owned());
     }
     let template = template(&sections, &meta.gguf_kv)?;
+    let architecture = meta.gguf_kv.get("general.architecture");
+    let architecture = architecture.and_then(Json::as_str).map(str::to_owned);
     let mut settings = Vec::with_capacity(meta.gguf_kv.len() + 1);
     for (key, json) in meta.gguf_kv {
         let value = value(json).ok_or_else(|| AetherProblem::Setting(key.clone()))?;
         settings.push((key, value));
     }
     settings.extend(template.map(|text| (TEMPLATE.to_owned(), Value::String(text.to_owned()))));
+    if architecture.as_deref() == Some(deepseek41::ARCHITECTURE) {
+        deepseek41::complete(&mut settings, &tensors);
+    }
     tell_unread(&sections, &read);
     Ok(Header {
         metadata: settings.into_iter().collect(),
@@ -178,7 +185,6 @@ fn template<'a>(
     let format = settings
         .get("tokenizer.chat_protocol")
         .and_then(Json::as_str);
-    // TODO: load DeepSeek V4.1 Flash's files too.
     Ok((format == Some("qwen4")).then_some(QWEN4))
 }
 
