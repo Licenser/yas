@@ -1564,13 +1564,13 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
 }
 
 /// The tiles of 256 tokens give every token the floats that the tiles of 128 give it, to the bit,
-/// with the matrix whole or split by its columns and with tiles of rows and of tokens cut short: a
-/// block's tile says which block holds a token, and a product adds up over the columns alike.
+/// with the matrix whole or split by its columns, in one group of token tiles or one a tile, and
+/// with a tile of rows cut short: two full tiles of tokens and a third of one token.
 #[test]
 fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(29);
-        let (rows, cols, tokens) = (130, 2048, 300);
+        let (rows, cols, tokens) = (130, 2048, 513);
         for &kind in &KINDS[1] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -1589,7 +1589,7 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
             let rounded = gpu
                 .rounded(rounding, &gpu.upload(&x).unwrap(), cols)
                 .unwrap();
-            let (x, group) = ((&*rounded, tokens), INT8_TOKEN_GROUP);
+            let x = (&*rounded, tokens);
             let bits = |out: &Slice<f32>| {
                 let floats = gpu.download(out).unwrap();
                 floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -1599,15 +1599,21 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
                 (&split, Parts::Apart),
                 (&split, Parts::InTurn),
             ] {
-                let mut got = gpu.zeros(tokens * rows).unwrap();
-                weights
-                    .tiled_with(gpu, wider, x, parts, group, &mut got)
-                    .unwrap();
                 let mut want = gpu.zeros(tokens * rows).unwrap();
                 weights
-                    .tiled_in_int8(gpu, kernels, x, parts, group, &mut want)
+                    .tiled_in_int8(gpu, kernels, x, parts, INT8_TOKEN_GROUP, &mut want)
                     .unwrap();
-                assert_eq!(bits(&got), bits(&want), "{kind:?}, {parts:?}");
+                for group in [INT8_TOKEN_GROUP, NonZeroU32::MIN] {
+                    let mut got = gpu.zeros(tokens * rows).unwrap();
+                    weights
+                        .tiled_with(gpu, wider, x, parts, group, &mut got)
+                        .unwrap();
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "{kind:?}, {parts:?}, groups of {group}"
+                    );
+                }
             }
         }
     }
