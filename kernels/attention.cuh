@@ -605,11 +605,11 @@ constexpr int LIST_QUERIES = 16;
 // Block (LIST_QUERIES queries of a token, key head, split) of 4 warps, the last tokens first: attend_groups for tokens
 // that attend each over rows of their own, numbered in the order the token attends over them: those of the blocks of
 // `block_rows` rows in its `slots` of `blocks`, as many as `counts` says or all without, then those of the block it
-// does not see whole yet. Each warp scores a quarter of a tile's keys by every query, and sums a quarter of the
-// outputs' dims over all of the tile's values, both in the order of attend_groups. Keys and values take TURNS in one
-// tile where two each leave a multiprocessor no room for three blocks; else the next keys load while the block works,
-// and a warp passes its scores on in a row of the tile's keys that it alone reads, and that it alone copies, once every
-// warp has them.
+// does not see whole yet: every row where it has no slots. Each warp scores a quarter of a tile's keys by every query,
+// and sums a quarter of the outputs' dims over all of the tile's values, both in the order of attend_groups. Keys and
+// values take TURNS in one tile where two each leave a multiprocessor no room for three blocks; else the next keys load
+// while the block works, and a warp passes its scores on in a row of the tile's keys that it alone reads, and that it
+// alone copies, once every warp has them.
 template <Architecture Arch, typename Heads>
 __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads keys, Heads values, const float* gates,
                                                    int gate_stride, int gate_offset, Written out, int heads,

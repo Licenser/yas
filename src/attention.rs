@@ -97,13 +97,21 @@ pub enum Picks<'a> {
 }
 
 impl<'a> Picks<'a> {
-    /// What the kernels take to find the rows of `tokens` tokens' picks, which reach up to `rows`.
+    /// What the kernels take to find the rows of the picks of `tokens` tokens with `group` queries each
+    /// to a key head, which reach up to `rows`.
     ///
     /// # Panics
     ///
     /// When the picks are of other tokens or the mask of fewer rows.
-    fn found(picked: Option<&'a Self>, tokens: usize, rows: usize) -> Found<'a> {
+    fn found(picked: Option<&'a Self>, tokens: usize, group: usize, rows: usize) -> Found<'a> {
         match picked {
+            // Every warp of a block of `attend_lists` works for a token alone, one of `attend_groups` does.
+            None if tokens == 1 && group <= LIST_QUERIES => Found::Lists {
+                list: None,
+                counts: None,
+                slots: 0,
+                block_rows: i32::MAX,
+            },
             None => Found::Mask {
                 bytes: None,
                 stride: 0,
@@ -130,7 +138,7 @@ impl<'a> Picks<'a> {
                     "a count a token"
                 );
                 Found::Lists {
-                    list,
+                    list: Some(list),
                     counts: *counts,
                     slots: int(list.len() / tokens),
                     block_rows: int(*ratio),
@@ -148,9 +156,10 @@ enum Found<'a> {
         bytes: Option<&'a Buffer<u8>>,
         stride: i32,
     },
-    /// Lists for `attend_lists` of blocks of `block_rows` rows, `slots` a token.
+    /// Lists for `attend_lists` of blocks of `block_rows` rows, `slots` a token: every row without,
+    /// as rows of a block that the token does not see whole.
     Lists {
-        list: &'a View<'a, u32>,
+        list: Option<&'a View<'a, u32>>,
         counts: Option<&'a Slice<i32>>,
         slots: i32,
         block_rows: i32,
@@ -181,7 +190,7 @@ impl<'a> Found<'a> {
                 slots,
                 block_rows,
             } => {
-                launch.arg(*list);
+                or_null(launch, *list);
                 or_null(launch, *counts);
                 launch.arg(slots).arg(block_rows);
             }
@@ -858,7 +867,7 @@ impl<'g> AttentionKernels<'g> {
             "rows up to the last token's"
         );
         let rows = Self::attended(tokens, start, picked);
-        let found = Picks::found(picked, tokens, rows);
+        let found = Picks::found(picked, tokens, heads / kv_heads, rows);
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.

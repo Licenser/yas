@@ -635,6 +635,15 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
                 attended(Some(&lists)) == attended(None),
                 "parts of {part:?}"
             );
+            // The last token alone, which attends as if its list held every row.
+            let own = queries.slice((tokens - 1) * heads * dim..);
+            let both = (&own, Stored::Halves([&keys, &cache]));
+            let alone = kernels.attend_split(both, grouped, rows - 1, None, part, None, false);
+            let alone = gpu.download(&alone.unwrap().into_floats()).unwrap();
+            assert!(
+                alone == attended(None)[(tokens - 1) * heads * dim..],
+                "a token alone in parts of {part:?}"
+            );
         }
     }
 }

@@ -423,8 +423,9 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
 // Block (LIST_QUERIES queries of a token, key head, split) of 128 threads, the last tokens first: attend_groups_block
 // for tokens that attend each over rows of their own, numbered in the order the token attends over them: those of the
 // blocks of `block_rows` rows in its `slots` of `blocks`, as many as `counts` says or all without, then those of the
-// block it does not see whole yet. A quarter of the threads scores a quarter of a tile's keys, two neighbours a query,
-// each half its dims; with the scores in `scores`, eight threads take a query's outputs, each 32 dims.
+// block it does not see whole yet: every row where it has no slots. A quarter of the threads scores a quarter of a
+// tile's keys, two neighbours a query, each half its dims; with the scores in `scores`, eight threads take a query's
+// outputs, each 32 dims.
 inline void attend_lists_block(__local ushort (*ks)[GROUP_DIM], __local ushort (*vs)[GROUP_DIM],
                                __local float (*scores)[GROUP_KEYS], bool bytes, __global const ushort* queries,
                                __global const uchar* keys, __global const uchar* values, __global const float* gates,
