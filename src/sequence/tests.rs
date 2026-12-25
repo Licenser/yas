@@ -119,7 +119,9 @@ fn read(
                 .unwrap();
         };
         put(&mut toy.each, start, &flat);
-        for (position, row) in (start..).zip(&rows).skip(rows.len().saturating_sub(REACH)) {
+        // As a model's kernel, the last rows that have a slot each.
+        let before = rows.len().saturating_sub(window_slots(REACH));
+        for (position, row) in (start..).zip(&rows).skip(before) {
             let slot = toy.window.slot(position).start / WIDTH;
             put(&mut toy.window, slot, row);
         }
