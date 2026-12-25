@@ -24,7 +24,8 @@ inline void route_token(__global const float* logits, __global const float* bias
                         __global float* weights, int experts, int used, int normalize, float scale,
                         int score_by, int threads, __local struct RouteShared* s) {
     const int e = threadIdx_x, lane = e % 32, warps = threads / 32;
-    const float own_logit = e < experts ? ldcg_f(logits + e) : -INFINITY;
+    // Finite even where a read gave up and left NaN, so that the picks are experts.
+    const float own_logit = e < experts ? fmin(fmax(ldcg_f(logits + e), -FLT_MAX), FLT_MAX) : -INFINITY;
     const float own_bias = e < experts ? bias[e] : 0.0f;
     if (e < 32) {
         s->picked[e] = 0.0f;

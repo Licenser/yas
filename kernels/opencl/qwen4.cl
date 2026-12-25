@@ -1104,8 +1104,7 @@ HYPER_READ_FLOATS(4, 2560, 320, _few, PERSIST_TOKENS)
             }                                                                                                      \
             sum = warp_sum(sum);                                                                                   \
             if (lane == 0) {                                                                                       \
-                /* Finite even where the read gave up, so that the picks are experts. */                           \
-                logits[ROUTE_ROWS * b + warp] = fmin(fmax(sum, -FLT_MAX), FLT_MAX);                                \
+                logits[ROUTE_ROWS * b + warp] = sum;                                                               \
             }                                                                                                      \
         }                                                                                                          \
         /* The block's logits, then its ticket: the last block sees every block's logits and resets the count. */  \

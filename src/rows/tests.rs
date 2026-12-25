@@ -25,6 +25,13 @@ use proptest::sample::{Index, select, subsequence};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
+#[cfg(feature = "arc")]
+use std::{
+    env,
+    io::Write,
+    iter,
+    process::{Command, Stdio},
+};
 
 /// The kernels on each of [`each_architecture`].
 static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
@@ -655,6 +662,81 @@ proptest! {
         let shares: Vec<f32> = order[..used].iter().map(|&e| (logits[e] - most).exp() / total).collect();
         assert_close(&weights, &shares, 1e-6, "shares");
     }
+}
+
+/// The experts OpenCL's `route_token` picks for each token of `logits`, 8 of 256, by each score: its
+/// text as C, run by threads of the host.
+#[cfg(feature = "arc")]
+fn picked_on_host(tokens: &[(Score, Vec<f32>)]) -> Vec<u32> {
+    let route = include_str!("../../kernels/opencl/route.h")
+        .replace("#pragma once", "")
+        .replace("#include \"common.h\"", "")
+        .replace("(float2)(", "float2_of(");
+    let source = include_str!("testdata/route.c").replace("#include \"route.h\"", &route);
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("route");
+    let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    let options = [
+        "-x",
+        "c",
+        "-O1",
+        "-pthread",
+        "-Dinline=static inline",
+        "-",
+        "-lm",
+        "-o",
+    ];
+    fed(cc.args(options).arg(&program), source.as_bytes());
+    let tokens = tokens.iter().flat_map(|(score, logits)| {
+        let logits = logits.iter().map(|logit| logit.to_bits());
+        iter::once(u32::try_from(score.number()).unwrap()).chain(logits)
+    });
+    let input: Vec<u8> = tokens.flat_map(u32::to_ne_bytes).collect();
+    let picked = String::from_utf8(fed(&mut Command::new(&program), &input)).unwrap();
+    picked.lines().map(|id| id.parse().unwrap()).collect()
+}
+
+/// What `command` prints for `input`.
+#[cfg(feature = "arc")]
+fn fed(command: &mut Command, input: &[u8]) -> Vec<u8> {
+    let mut child = (command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()).unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{command:?}");
+    output.stdout
+}
+
+/// OpenCL's route picks experts whatever a read that gave up left as logits: a NaN ranks below every
+/// number, and equals go to the lower index.
+#[cfg(feature = "arc")]
+#[test]
+fn opencl_routes_nan_logits_to_experts() {
+    let level = |e: u32| f32::from(i8::try_from(e * 37 % 64).unwrap()) / 8.0 - 4.0;
+    let numbers: Vec<f32> = (0..256).map(level).collect();
+    let nan_among = |every: usize| {
+        let logits = numbers.iter().enumerate();
+        logits
+            .map(|(e, &l)| if e.is_multiple_of(every) { f32::NAN } else { l })
+            .collect()
+    };
+    let scores = [
+        Score::SqrtSoftplus,
+        Score::Softmax,
+        Score::Sigmoid(Biased::Score),
+        Score::Sigmoid(Biased::Logit),
+    ];
+    let rows = [numbers.clone(), nan_among(3), nan_among(1)];
+    let tokens: Vec<(Score, Vec<f32>)> = (scores.into_iter())
+        .flat_map(|score| rows.iter().map(move |logits| (score, logits.clone())))
+        .collect();
+    let want = tokens.iter().flat_map(|(_, logits)| {
+        let ranked = |e: &u32| logits[*e as usize].max(f32::MIN);
+        let mut order: Vec<u32> = (0..256).collect();
+        order.sort_by(|a, b| ranked(b).total_cmp(&ranked(a)).then(a.cmp(b)));
+        order.truncate(8);
+        order
+    });
+    assert_eq!(picked_on_host(&tokens), want.collect::<Vec<_>>());
 }
 
 proptest! {
