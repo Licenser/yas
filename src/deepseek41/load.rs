@@ -60,8 +60,10 @@ pub enum LoadError {
 /// The tensor older conversions store the engram's token map in.
 const TOKEN_MAP: &str = "engram_token_map.weight";
 
-/// The name of the table that layer `layer`'s engram looks rows up in.
-// TODO: read both layers' tables from the one tensor that newer files hold.
+/// The table that holds every engram layer's rows, one layer's after another's, in files that keep them together.
+pub(crate) const JOINT_TABLE: &str = "per_layer_token_embd.weight";
+
+/// The name of the table that layer `layer`'s engram looks rows up in, where it has one of its own.
 // TODO: read tables in I8, whose rows are 256 values in F8_E4M3 and 8 exponents.
 fn table(layer: usize) -> String {
     format!("blk.{layer}.engram_embd.weight")
@@ -618,8 +620,16 @@ impl<'a> Loader<'a> {
         let copies = config.hyper.copies;
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
         let kv = self.tensors.first(&[name("kv"), name("wkv")])?;
+        let (own, cols, reach) = (table(layer), sizes.head_dim, ngrams.reach(index));
+        let table = if self.tensors.first(&[own.clone(), JOINT_TABLE.to_owned()])? == own {
+            self.tensors.table(&own, cols, reach)?
+        } else {
+            let first = (0..index).map(|before| ngrams.reach(before)).sum();
+            let joint = self.tensors.table(JOINT_TABLE, cols, first + reach)?;
+            joint.part(first..first + reach)
+        };
         let weights = EngramWeights {
-            table: (self.tensors).table(&table(layer), sizes.head_dim, ngrams.reach(index))?,
+            table,
             kv: self
                 .tensors
                 .weights(&kv, looked_up, (copies + 1) * config.dim)?,

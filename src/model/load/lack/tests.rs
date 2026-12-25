@@ -1,4 +1,4 @@
-use super::{Lack, before_settings};
+use super::{JOINT_TABLE, Lack, before_settings};
 use crate::model::load::Architecture;
 use crate::model::load::tests::{file, split};
 use crate::model_files::fixture::{Spec, gguf, parts};
@@ -92,6 +92,21 @@ fn a_split_lacks_what_no_file_holds() {
     let mut files = ModelFiles::open(first).unwrap();
     files.add(&elsewhere).unwrap();
     assert!(matches!(lack(&files), Some(Lack::Shards(_))));
+}
+
+/// Files with the engram layers' tables as one lack none of them.
+#[test]
+fn a_joint_table_is_every_layers() {
+    let (settings, tensors) = parts(&ModelFiles::open(&file("tiny.gguf")).unwrap());
+    let is_table = |tensor: &Spec| tensor.name.contains("engram_embd");
+    let (mut own, mut tensors): (Vec<_>, Vec<_>) = tensors.into_iter().partition(is_table);
+    let mut joint = own.swap_remove(0);
+    JOINT_TABLE.clone_into(&mut joint.name);
+    let without = crate::model_files::fixture::model(&settings, &tensors);
+    assert_eq!(tables(&without).len(), 2);
+    tensors.push(joint);
+    let files = crate::model_files::fixture::model(&settings, &tensors);
+    assert!(lack(&files).is_none());
 }
 
 /// Tables that a file leaves to another are told where no shard is missing.

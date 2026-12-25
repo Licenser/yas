@@ -305,6 +305,20 @@ impl<'a> Table<'a> {
         self.cols
     }
 
+    /// The table of its `rows` alone.
+    ///
+    /// # Panics
+    ///
+    /// When it holds fewer.
+    pub(crate) fn part(&self, rows: Range<usize>) -> Self {
+        let bytes = rows.start * self.row_bytes..rows.end * self.row_bytes;
+        Self {
+            rows: rows.len(),
+            bytes: &self.bytes[bytes],
+            ..*self
+        }
+    }
+
     /// The table's rows as they are stored, one after another.
     #[must_use]
     pub fn bytes(&self) -> &'a [u8] {

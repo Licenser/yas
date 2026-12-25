@@ -1,4 +1,4 @@
-use super::{LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers};
+use super::{JOINT_TABLE, LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers, tables};
 use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
 use crate::model_files::{Metadata, NumberFormat, Shape, Source, TensorRef, Value};
@@ -52,7 +52,7 @@ fn values(tiny: &Reference, name: &str) -> Vec<f32> {
 }
 
 /// The tensors only older conversions store.
-const OLDER_ONLY: [&str; 7] = [
+const OLDER_ONLY: [&str; 8] = [
     "engram_token_map.weight",
     "engram_multipliers.weight",
     "engram_primes.weight",
@@ -60,17 +60,21 @@ const OLDER_ONLY: [&str; 7] = [
     ".engram_q.weight",
     ".engram_k.weight",
     ".engram_wkv.weight",
+    ".engram_embd.weight",
 ];
 
 /// The tiny model as newer conversions store it: the hash tables as settings, each engram layer's
 /// rows running on after the rows of the layers before it, the engram's match weights as their
-/// product, its kv matrix under its newer name, and each output projection's groups as one matrix.
+/// product, its kv matrix under its newer name, the layers' tables as one, and each output
+/// projection's groups as one matrix.
 struct Newer {
     settings: Vec<(String, Value)>,
     /// Per engram layer, the name of its gate and the gate's f32 bytes.
     gates: Vec<(String, Vec<u8>)>,
     /// The output projection's groups, one after another.
     flat: Shape,
+    /// The engram layers' tables as one, and its shape.
+    joint: (Shape, Vec<u8>),
 }
 
 impl Newer {
@@ -117,7 +121,18 @@ impl Newer {
             u64::try_from(attention.heads * attention.head_dim / attention.out_groups).unwrap(),
             u64::try_from(attention.out_rank * attention.out_groups).unwrap(),
         ]);
+        let held: Vec<TensorRef> = tables(&config)
+            .map(|name| tiny.gguf().tensor(&name).unwrap())
+            .collect();
+        let rows = held.iter().map(|table| table.shape.dims()[1]).sum();
+        let shape = Shape::from(vec![held[0].shape.dims()[0], rows]);
+        let bytes = held.iter().flat_map(|table| match table.source {
+            Source::Mapped(bytes) => bytes.iter().copied(),
+            other => panic!("{other:?}"),
+        });
+        let joint = (shape, bytes.collect());
         Self {
+            joint,
             settings: (settings.into_iter())
                 .map(|(key, value)| (format!("deepseek41.{key}"), value))
                 .collect(),
@@ -147,6 +162,16 @@ impl Newer {
         let lookup = move |name: &str| {
             if OLDER_ONLY.iter().any(|only| name.ends_with(only)) {
                 return None;
+            }
+            if name == JOINT_TABLE {
+                let table = gguf.tensor("blk.1.engram_embd.weight")?;
+                let (shape, bytes) = &self.joint;
+                let source = Source::Mapped(bytes);
+                return Some(TensorRef {
+                    shape,
+                    source,
+                    ..table
+                });
             }
             if let Some(layer) = name.strip_suffix(".engram_kv.weight") {
                 return gguf.tensor(&format!("{layer}.engram_wkv.weight"));

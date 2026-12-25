@@ -5,6 +5,7 @@ mod tests;
 
 use super::{Architecture, LoadError};
 use crate::deepseek41;
+use crate::deepseek41::load::JOINT_TABLE;
 use crate::deepseek41::model::draft;
 use crate::model_files::{Absent, ModelFiles};
 use crate::qwen4;
@@ -62,13 +63,18 @@ pub(super) fn before_settings(files: &ModelFiles) -> Option<Lack> {
 }
 
 impl Architecture {
-    /// The names of the tables that tokens look rows up in, which files may leave to others, and the length of the
+    /// The names of the tables that tokens look rows up in, which `files` may leave to others, and the length of the
     /// rows.
-    fn tables(&self) -> (Vec<String>, usize) {
+    fn tables(&self, files: &ModelFiles) -> (Vec<String>, usize) {
         match self {
             Self::DeepSeek(config) => {
                 let row = config.engram.as_ref().map_or(0, |sizes| sizes.head_dim);
-                (deepseek41::load::tables(config).collect(), row)
+                let tables = if files.row(JOINT_TABLE).is_some() {
+                    vec![JOINT_TABLE.to_owned()]
+                } else {
+                    deepseek41::load::tables(config).collect()
+                };
+                (tables, row)
             }
             Self::Qwen4(config) => (vec![qwen4::model::TABLE.to_owned()], config.ple.head_dim),
             Self::NemoChonk(_) => (Vec::new(), 0),
@@ -77,7 +83,7 @@ impl Architecture {
 
     /// What `files`, with all that was added to them, lack of the model.
     pub(super) fn lack(&self, files: &ModelFiles) -> Option<Lack> {
-        let (mut tables, row) = self.tables();
+        let (mut tables, row) = self.tables(files);
         // Shards of no more tensors than the tables hold nothing else.
         let of_tables = |absent: &Absent| {
             let count = absent
