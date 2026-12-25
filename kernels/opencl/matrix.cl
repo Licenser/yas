@@ -41,17 +41,10 @@ inline float accumulate(float sum, const float* w, int run, __global const float
     return sum;
 }
 
-// Tokens a block along the grid's second dimension takes: an even share, whole groups of `group` past one.
-inline int token_share(int tokens, int group) {
-    const int share = (tokens + gridDim_y - 1) / gridDim_y;
-    return share > group ? (share + group - 1) / group * group : share;
-}
-
-// TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
 // Defines `matrix_name`: each token's product with a warp's row into `out`, a token's outputs after another's;
 // `run_name(blocks, col, w)` decodes the `RUN` values of the row from column `col`, which `cols` holds whole,
-// a row being `cols / PER_BLOCK` of its blocks. The blocks along the grid's second dimension take a token each
-// where they are as many, else what `token_share` gives them.
+// a row being `cols / PER_BLOCK` of its blocks. The blocks along the grid's second dimension share the tokens,
+// whole groups of `TOKENS` each, or a token each where there are as many blocks as tokens.
 #define MATRIX_KERNEL(name, Block, PER_BLOCK, RUN)                                                                   \
     KERNEL void matrix_##name(__global const Block* w, __global const float* x, __global float* out, int rows,      \
                               int cols, int tokens) {                                                              \
@@ -62,7 +55,8 @@ inline int token_share(int tokens, int group) {
         __global const Block* blocks = w + (size_t)row * (cols / PER_BLOCK);                                       \
         int begin = blockIdx_y, end = begin + 1;                                                                   \
         if (gridDim_y != tokens) {                                                                                 \
-            const int share = token_share(tokens, TOKENS);                                                         \
+            const int groups = (tokens + TOKENS - 1) / TOKENS;                                                     \
+            const int share = (groups + gridDim_y - 1) / gridDim_y * TOKENS;                                       \
             begin = blockIdx_y * share;                                                                            \
             end = min(tokens, begin + share);                                                                      \
         }                                                                                                          \
@@ -100,6 +94,60 @@ inline void run_bf16(__global const ushort* values, int col, float* run) { run[0
 MATRIX_KERNEL(f32, float, 1, 1)
 MATRIX_KERNEL(f16, ushort, 1, 1)
 MATRIX_KERNEL(bf16, ushort, 1, 1)
+
+// Tokens a block along the grid's second dimension takes: an even share, whole groups of `group` past one.
+inline int token_share(int tokens, int group) {
+    const int share = (tokens + gridDim_y - 1) / gridDim_y;
+    return share > group ? (share + group - 1) / group * group : share;
+}
+
+// TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
+// Defines `matrix_name_few`: `matrix_name` for launches of at most `TOKENS` tokens of a matrix of `T`, whose blocks
+// take a token each where they are as many, else what `token_share` gives them.
+#define FEW_KERNEL(name, T)                                                                                        \
+    KERNEL void matrix_##name##_few(__global const T* w, __global const float* x, __global float* out, int rows,   \
+                                    int cols, int tokens) {                                                        \
+        const int row = warp_row(), lane = LANE;                                                                   \
+        if (row >= rows) {                                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+        __global const T* values = w + (size_t)row * cols;                                                         \
+        int begin = blockIdx_y, end = begin + 1;                                                                   \
+        if (gridDim_y != tokens) {                                                                                 \
+            const int share = token_share(tokens, TOKENS);                                                         \
+            begin = blockIdx_y * share;                                                                            \
+            end = min(tokens, begin + share);                                                                      \
+        }                                                                                                          \
+        for (int first = begin; first < end; first += TOKENS) {                                                    \
+            const int count = min(TOKENS, end - first);                                                            \
+            __global const float* inputs = x + (size_t)first * cols;                                               \
+            float sums[TOKENS];                                                                                    \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                sums[t] = 0.0f;                                                                                    \
+            }                                                                                                      \
+            for (int col = lane; col < cols; col += 32) {                                                          \
+                float run[1];                                                                                      \
+                run_##name(values, col, run);                                                                      \
+                for (int t = 0; t < TOKENS; ++t) {                                                                 \
+                    if (t < count) {                                                                               \
+                        sums[t] = accumulate(sums[t], run, 1, inputs + (size_t)t * cols + col);                    \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                if (t < count) {                                                                                   \
+                    const float sum = warp_sum(sums[t]);                                                           \
+                    if (lane == 0) {                                                                               \
+                        out[(size_t)(first + t) * rows + row] = sum;                                               \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+FEW_KERNEL(f32, float)
+FEW_KERNEL(f16, ushort)
+FEW_KERNEL(bf16, ushort)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 #define TILE_ROWS 64

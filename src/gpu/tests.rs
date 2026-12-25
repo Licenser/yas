@@ -5,8 +5,9 @@ use super::{
     INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK,
     Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM,
     TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
-    gpu_of, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins,
-    packed_lanes, parts_order, reads_once, tile_for, tiles_of, token_blocks, wider_blocks,
+    gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, parts_order, reads_once, tile_for, tiles_of, token_blocks,
+    wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1178,6 +1179,30 @@ fn a_launch_takes_the_tiles_of_256_tokens_where_they_were_faster() {
     }
 }
 
+proptest! {
+    /// The blocks that share a row kernel's tokens in whole groups of a warp's tokens take every token and
+    /// run at once where the GPU has room for more than one; each token has a block where it has room.
+    #[test]
+    fn whole_groups_of_tokens_share_the_blocks_that_run_at_once(
+        row_blocks in 1u32..600,
+        tokens in 1u32..300,
+        resident in 1u32..800,
+    ) {
+        let blocks = group_blocks(row_blocks, tokens, resident);
+        let room = resident / row_blocks;
+        if tokens <= room {
+            prop_assert_eq!(blocks, tokens, "a token a block");
+        } else {
+            // The kernels' `products` give a block the groups an even split leaves it.
+            let groups = tokens.div_ceil(TOKENS_PER_WARP);
+            let each = groups.div_ceil(blocks) * TOKENS_PER_WARP;
+            prop_assert!(blocks * each >= tokens, "every token");
+            prop_assert!(blocks <= room.max(1), "{} blocks at once", blocks);
+            prop_assert!(blocks == groups || blocks == room.max(1), "as many blocks as there is room");
+        }
+    }
+}
+
 /// Tokens a block takes of `tokens` that `blocks` blocks share, the kernels' `token_share`.
 fn token_share(tokens: u32, blocks: u32) -> u32 {
     let share = tokens.div_ceil(blocks);
@@ -2021,7 +2046,7 @@ fn products_by(
     unsafe { launch.launch(config) }.unwrap();
 }
 
-/// Queues the row kernel's products of `weights` with `x`'s `tokens` tokens, each block taking all.
+/// Queues the few-token row kernel's products of `weights` with `x`'s `tokens` tokens, each block taking all.
 fn rows_in_one_block(
     gpu: &Gpu,
     weights: &GpuMatrix,
@@ -2029,7 +2054,7 @@ fn rows_in_one_block(
     out: &mut Slice<f32>,
     tokens: i32,
 ) {
-    let kernel = gpu.matrix_kernel(weights.kind().unwrap());
+    let kernel = &gpu.floats_of(weights.kind().unwrap()).unwrap().few;
     let grid = (weights.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1);
     let blocks = (kernel, grid, ROWS_PER_BLOCK * 32);
     products_by(gpu, blocks, weights, x, out, tokens);

@@ -1782,6 +1782,13 @@ impl Gpu {
         many.then_some((kernel, config))
     }
 
+    /// The kernel that multiplies `tokens` tokens with matrices of floats of `kind` a warp a row, its
+    /// blocks sharing them evenly: up to the tokens a warp takes at once.
+    fn few_kernel(&self, kind: WeightType, tokens: u32) -> Option<&Kernel> {
+        let floats = self.floats_of(kind)?;
+        (tokens <= TOKENS_PER_WARP).then_some(&floats.few)
+    }
+
     /// The kernel that multiplies any tokens, in f32, with matrices of `kind`.
     fn matrix_kernel(&self, kind: WeightType) -> &Kernel {
         match &self.products[kind as usize] {
@@ -4786,6 +4793,18 @@ fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// Blocks along a row kernel's second grid dimension for `tokens` tokens beside `row_blocks` blocks of
+/// rows on a GPU that runs `resident` blocks at once: a token each where it has room for as many
+/// blocks, else whole groups of a warp's tokens in the blocks it has room for.
+fn group_blocks(row_blocks: u32, tokens: u32, resident: u32) -> u32 {
+    let room = resident / row_blocks;
+    if room >= tokens {
+        tokens.max(1)
+    } else {
+        room.clamp(1, tokens.div_ceil(TOKENS_PER_WARP).max(1))
+    }
+}
+
 /// Blocks along a float row kernel's second grid dimension for `tokens` tokens on `multiprocessors`,
 /// beside `row_blocks` blocks of rows: a token each while `share.alone` blocks a multiprocessor hold
 /// them, else up to `share.tokens` tokens each within `share.resident` blocks a multiprocessor.
@@ -5047,20 +5066,17 @@ impl GpuMatrix {
         } else if let Some(in_order) = gpu.in_order_kernel(kind, rows, x.len() / cols) {
             in_order
         } else {
-            let kernel = gpu.matrix_kernel(kind);
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
-            let (tokens_in, room) = (tokens.unsigned_abs(), gpu.resident_blocks / row_blocks);
-            let groups = tokens_in.div_ceil(TOKENS_PER_WARP);
-            let token_blocks = if self.holds_floats(gpu) {
+            let tokens_in = tokens.unsigned_abs();
+            let (kernel, token_blocks) = if let Some(kernel) = gpu.few_kernel(kind, tokens_in) {
                 let share = gpu.backend().row_share();
-                token_blocks(row_blocks, tokens_in, gpu.multiprocessors, share)
-            } else if room >= tokens_in {
-                // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
-                // token each where it has room for as many blocks.
-                // TODO: time the level types' rows with the floats' split of the tokens.
-                tokens_in.max(1)
+                let blocks = token_blocks(row_blocks, tokens_in, gpu.multiprocessors, share);
+                (kernel, blocks)
             } else {
-                room.clamp(1, groups.max(1))
+                // TODO: time the level types' rows with the floats' split of the tokens.
+                // TODO: time the floats' even share past 8 tokens: faster at 12 and 16, slower at 32 and 64.
+                let blocks = group_blocks(row_blocks, tokens_in, gpu.resident_blocks);
+                (gpu.matrix_kernel(kind), blocks)
             };
             let config = LaunchConfig {
                 grid_dim: (row_blocks, token_blocks, 1),

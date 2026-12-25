@@ -259,7 +259,8 @@ extern "C" __global__ void FOUR_BLOCKS matrix_f32(const float* w, const float* x
         return;
     }
     const float* values = w + static_cast<size_t>(row) * cols;
-    float_products([=](int col) { return values[col]; }, row, x, out, rows, cols, tokens);
+    products<1>([=](int col, float (&run)[1]) { run[0] = values[col]; }, row, x, out, rows, cols,
+                tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_f16(const uint16_t* w, const float* x, float* out, int rows,
@@ -269,7 +270,8 @@ extern "C" __global__ void FOUR_BLOCKS matrix_f16(const uint16_t* w, const float
         return;
     }
     const uint16_t* values = w + static_cast<size_t>(row) * cols;
-    float_products([=](int col) { return from_f16(values[col]); }, row, x, out, rows, cols, tokens);
+    products<1>([=](int col, float (&run)[1]) { run[0] = from_f16(values[col]); }, row, x, out,
+                rows, cols, tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const float* x, float* out, int rows,
@@ -279,8 +281,25 @@ extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const floa
         return;
     }
     const uint16_t* values = w + static_cast<size_t>(row) * cols;
-    float_products([=](int col) { return from_bf16(values[col]); }, row, x, out, rows, cols, tokens);
+    products<1>([=](int col, float (&run)[1]) { run[0] = from_bf16(values[col]); }, row, x, out,
+                rows, cols, tokens);
 }
+
+// Defines `matrix_name_few`: `matrix_name` for launches of at most `FLOAT_TOKENS` tokens, by `float_products`.
+#define FEW_KERNEL(name, Value, from)                                                                            \
+    extern "C" __global__ void FOUR_BLOCKS matrix_##name##_few(const Value* w, const float* x, float* out,       \
+                                                               int rows, int cols, int tokens) {                 \
+        const int row = warp_row();                                                                              \
+        if (row >= rows) {                                                                                       \
+            return;                                                                                              \
+        }                                                                                                        \
+        const Value* values = w + static_cast<size_t>(row) * cols;                                               \
+        float_products([=](int col) { return from(values[col]); }, row, x, out, rows, cols, tokens);             \
+    }
+
+FEW_KERNEL(f32, float, )
+FEW_KERNEL(f16, uint16_t, from_f16)
+FEW_KERNEL(bf16, uint16_t, from_bf16)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 constexpr int TILE_ROWS = 64, TILE_COLS = 32;

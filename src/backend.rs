@@ -836,6 +836,8 @@ pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
 pub(crate) struct Floats<K = Entry> {
     /// Any tokens, a warp a row.
     pub(crate) rows: K,
+    /// Up to 8 tokens, a warp a row, the blocks sharing them evenly.
+    pub(crate) few: K,
     /// Many tokens in tiles, each block reusing its tokens and rows from shared memory: a kernel for
     /// each of [`TILE_TOKENS`].
     pub(crate) tiled: [K; TILE_TOKENS.len()],
@@ -852,6 +854,7 @@ impl Floats {
         let [whole, half, quarter] = self.tiled.map(&load);
         Ok(Floats {
             rows: load(self.rows)?,
+            few: load(self.few)?,
             tiled: [whole?, half?, quarter?],
             many: self.many.load(load, sharing)?,
         })
@@ -1222,6 +1225,7 @@ macro_rules! floats {
         pastey::paste! {
             crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
+                few: $matrix::[<MATRIX_ $kind _FEW>],
                 tiled: [
                     $matrix::[<TILED_ $kind>],
                     $matrix::[<TILED_ $kind _64>],
