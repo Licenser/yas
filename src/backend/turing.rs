@@ -269,6 +269,10 @@ impl Backend for Turing {
         }
     }
 
+    fn attend_eight(&self) -> Option<[Entry; 2]> {
+        Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
+    }
+
     fn attend_held(&self) -> Option<AttendHeld> {
         Some(AttendHeld {
             kernels: [

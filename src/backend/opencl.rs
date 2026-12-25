@@ -9,6 +9,7 @@ use super::{
     rotated,
 };
 use crate::gpu::Bytes;
+use crate::kernels::Entry;
 use crate::quant::WeightType;
 use std::ops::Range;
 
@@ -169,6 +170,10 @@ macro_rules! opencl_backend {
                     lists: 0,
                     shared: 0,
                 }
+            }
+
+            fn attend_eight(&self) -> Option<[Entry; 2]> {
+                None
             }
 
             fn attend_held(&self) -> Option<AttendHeld> {

@@ -806,14 +806,14 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     }
 }
 
-#define ATTEND_GROUPS_OF(Arch, name, Heads, HELD)                                                                 \
+#define ATTEND_GROUPS_OF(Arch, name, group, Heads, HELD)                                                          \
     extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, HELD ? 2 : 1)                                  \
         name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
              int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,       \
              float scale, float* parts, int part, const uint8_t* mask, int mask_stride) {                         \
-        attend_groups_block<Arch, Heads, false, HELD>(heads / kv_heads, queries, Heads{keys}, Heads{values},      \
-                                                      gates, gate_stride, gate_offset, out, heads, kv_heads,      \
-                                                      tokens, start, scale, parts, part, mask, mask_stride, {});  \
+        attend_groups_block<Arch, Heads, false, HELD>(group, queries, Heads{keys}, Heads{values}, gates,          \
+                                                      gate_stride, gate_offset, out, heads, kv_heads, tokens,     \
+                                                      start, scale, parts, part, mask, mask_stride, {});          \
     }
 
 // Three blocks beside each other on a multiprocessor.
@@ -840,13 +840,15 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
                                                      {lists, counts, most, per});                                 \
     }
 
-// The attention over rows in f16 and in 8 bits: attend_groups with its queries in shared memory and HELD, attend_shared
-// with them HELD where two blocks beside each other need it.
+// The attention over rows in f16 and in 8 bits: attend_groups with its queries in shared memory, for eight query heads a
+// key head too, as the constant saves registers, and HELD; attend_shared HELD where two blocks beside each other need it.
 #define ATTEND(Arch)                                                                                              \
-    ATTEND_GROUPS_OF(Arch, attend_groups, HalfHeads, false)                                                       \
-    ATTEND_GROUPS_OF(Arch, attend_groups_bytes, ByteHeads, false)                                                 \
-    ATTEND_GROUPS_OF(Arch, attend_groups_held, HalfHeads, true)                                                   \
-    ATTEND_GROUPS_OF(Arch, attend_groups_held_bytes, ByteHeads, true)                                             \
+    ATTEND_GROUPS_OF(Arch, attend_groups, heads / kv_heads, HalfHeads, false)                                     \
+    ATTEND_GROUPS_OF(Arch, attend_groups_8, 8, HalfHeads, false)                                                  \
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes, heads / kv_heads, ByteHeads, false)                               \
+    ATTEND_GROUPS_OF(Arch, attend_groups_bytes_8, 8, ByteHeads, false)                                            \
+    ATTEND_GROUPS_OF(Arch, attend_groups_held, heads / kv_heads, HalfHeads, true)                                 \
+    ATTEND_GROUPS_OF(Arch, attend_groups_held_bytes, heads / kv_heads, ByteHeads, true)                           \
     ATTEND_LISTS_OF(Arch, attend_lists, HalfHeads)                                                                \
     ATTEND_LISTS_OF(Arch, attend_lists_bytes, ByteHeads)                                                          \
     ATTEND_SHARED_OF(Arch, attend_shared, HalfHeads)                                                              \

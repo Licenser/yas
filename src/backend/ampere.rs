@@ -7,6 +7,7 @@ use super::{
     float_reads_shared, floats, head_rows, kib, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
+use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use std::ops::Range;
@@ -209,6 +210,10 @@ impl Backend for Ampere {
             // The queries, a tile of keys and one of values.
             shared: head_rows(64 + 2 * 16),
         }
+    }
+
+    fn attend_eight(&self) -> Option<[Entry; 2]> {
+        Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
     }
 
     fn attend_held(&self) -> Option<AttendHeld> {

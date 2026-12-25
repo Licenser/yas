@@ -7,6 +7,7 @@ use super::{
     RowShare, Rows, ScoreBlock, Stq, Warps,
 };
 use crate::gpu::Bytes;
+use crate::kernels::Entry;
 use crate::quant::WeightType;
 use std::ops::Range;
 
@@ -67,6 +68,10 @@ impl Backend for Blackwell {
 
     fn attention_shared(&self) -> AttentionShared {
         Ampere.attention_shared()
+    }
+
+    fn attend_eight(&self) -> Option<[Entry; 2]> {
+        Ampere.attend_eight()
     }
 
     fn attend_held(&self) -> Option<AttendHeld> {

@@ -76,6 +76,10 @@ pub(crate) trait Backend: Sync {
     /// What a block of each kernel of [`Backend::attention`] that attends takes.
     fn attention_shared(&self) -> AttentionShared;
 
+    /// [`Attention::attend_groups`] and [`Attention::attend_groups_bytes`] for eight query heads to a
+    /// key head, where kernels of that number outrun them.
+    fn attend_eight(&self) -> Option<[Entry; 2]>;
+
     /// [`Attention::attend_groups`] with two blocks beside each other on a multiprocessor.
     fn attend_held(&self) -> Option<AttendHeld>;
 
