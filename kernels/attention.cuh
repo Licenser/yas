@@ -857,9 +857,9 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
 // The most parts of a head that merge_groups takes, and those whose outputs a thread loads at once.
 constexpr int MOST_PARTS = 512, PARTS_AHEAD = 8;
 
-// Block (token, head), a thread a dim: merges the parts attend_groups left of the head, or attend_lists where there are
-// `slots`, `splits` slots of up to `part` rows each, over the rows that the token at `start + token` attends over; the
-// output, gated as attend_groups gates it, goes to its head of `out`.
+// Block (token, head), a thread a dim: merges the parts that attend_groups or attend_lists left of the head, `splits`
+// slots of up to `part` rows each, over the rows that the token at `start + token` attends over, every one up to its own
+// where it has no `slots`; the output, gated as attend_groups gates it, goes to its head of `out`.
 extern "C" __global__ void merge_groups(const float* __restrict__ parts, const float* __restrict__ gates,
                                         int gate_stride, int gate_offset, Written out, int heads,
                                         int splits, int part, int start, const int* __restrict__ counts,

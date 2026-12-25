@@ -599,9 +599,9 @@ ATTEND_SHARED(attend_shared_bytes, true)
 #define MOST_PARTS 512
 #define PARTS_AHEAD 8
 
-// Block (token, head), a thread a dim: merges the parts attend_groups left of the head, or attend_lists where there
-// are `slots`, `splits` slots of up to `part` rows each, over the rows that the token at `start + token` attends over;
-// the output, gated as attend_groups gates it, goes to its head of `out`.
+// Block (token, head), a thread a dim: merges the parts that attend_groups or attend_lists left of the head, `splits`
+// slots of up to `part` rows each, over the rows that the token at `start + token` attends over, every one up to its own
+// where it has no `slots`; the output, gated as attend_groups gates it, goes to its head of `out`.
 KERNEL void merge_groups(__global const float* restrict parts, __global const float* restrict gates, int gate_stride,
                          int gate_offset, Written out, int heads, int splits, int part, int start,
                          __global const int* restrict counts, int slots, int block_rows) {

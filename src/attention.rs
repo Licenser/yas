@@ -223,8 +223,8 @@ pub struct Heads {
 }
 
 impl Heads {
-    /// The blocks that the queries of `tokens` tokens take for a key head: those of `attend_lists`
-    /// where each token attends over rows of its own, else those of `attend_groups`.
+    /// The blocks that the queries of `tokens` tokens take for a key head: some for each token where
+    /// it attends over rows of its own, else as many as all queries fill.
     fn blocks(self, tokens: usize, picked: Option<&Picks>) -> usize {
         let group = self.queries / self.keys;
         match picked {

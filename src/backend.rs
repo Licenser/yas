@@ -159,12 +159,8 @@ pub(crate) struct AttentionShared {
     pub(crate) shared: u32,
 }
 
-/// The attention of long passes over every row of grouped heads, its queries in registers.
+/// The attention of long passes over grouped heads, its queries in registers.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "CUDA's architectures have such kernels")
-)]
 pub(crate) struct AttendHeld<K = Entry> {
     /// Over rows in f16 and in 8 bits.
     pub(crate) kernels: [K; 2],
