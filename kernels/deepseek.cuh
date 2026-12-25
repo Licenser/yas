@@ -864,13 +864,34 @@ struct TileAttention {
     __device__ __forceinline__ static int at(int r, int c) { return r * D + 8 * (c ^ (r & 7)); }
     // Chunk c of row r of the softmax.
     __device__ __forceinline__ static int at_p(int r, int c) { return r * T + 8 * (c ^ ((r >> 1) & 3)); }
-    // The queries x times scale as f16 into qs, then the warp's 16 heads into registers as mma operands.
-    __device__ __forceinline__ void load_queries(const float* x, float scale, uint16_t* qs, uint32_t (&q)[32][4]) {
-        const int row = tid >> 3;
+    // The queries x, their last `rope` dims, at most 64, turned by the token's `rotation`, times scale as f16 into qs,
+    // then the warp's 16 heads into registers as mma operands.
+    __device__ __forceinline__ void load_queries(const float* x, const float* rotation, int rope, float scale,
+                                                 uint16_t* qs, uint32_t (&q)[32][4]) {
+        constexpr int ROPED = 64;
+        const int row = tid >> 3, tail = D - rope;
         float4 v[16];
+        float2 by[ROPED / 16];
 #pragma unroll
         for (int i = 0; i < 16; i++) {
             v[i] = *reinterpret_cast<const float4*>(x + row * D + 32 * i + 4 * (tid & 7));
+        }
+        // The thread's four dims of each of the last ROPED / 32 runs of 32 are two pairs.
+#pragma unroll
+        for (int i = 0; i < ROPED / 16; i++) {
+            const int d = D - ROPED + 32 * (i / 2) + 4 * (tid & 7) + 2 * (i % 2);
+            by[i] = d >= tail ? *reinterpret_cast<const float2*>(rotation + d - tail) : make_float2(1.0f, 0.0f);
+        }
+#pragma unroll
+        for (int i = 0; i < ROPED / 16; i++) {
+            const int d = D - ROPED + 32 * (i / 2) + 4 * (tid & 7) + 2 * (i % 2);
+            float4& four = v[16 - ROPED / 32 + i / 2];
+            float &first = i % 2 == 0 ? four.x : four.z, &second = i % 2 == 0 ? four.y : four.w;
+            if (d >= tail) {
+                const float2 turned = turn(first, second, by[i].x, by[i].y, 1.0f);
+                first = turned.x;
+                second = turned.y;
+            }
         }
 #pragma unroll
         for (int i = 0; i < 16; i++) {
@@ -1143,10 +1164,10 @@ struct TileAttention {
 };
 
 // Block (token, 32 heads) of 8 warps, the blocks of a token neighbours: attention on the tensor cores, f16 in, f32
-// sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the rows its list
-// names, numbered across the `own` rows of `keys` in f16, the ring's and the chunk's, then those of `compressed` in 4
-// bits, each key also its value, with its sink of `sinks` taking a share; the output is turned back by the token's
-// `rotations` of its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
+// sums, after temp's ds_attn. Each head of the token's query in `queries`, its last `rope` dims turned by the token's
+// `rotations`, attends over the rows its list names, numbered across the `own` rows of `keys` in f16, the ring's and
+// the chunk's, then those of `compressed` in 4 bits, each key also its value, with its sink of `sinks` taking a share;
+// the output is turned back and, when `round`, rounded to e4m3, into its group's rows of `out`.
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
 template <Architecture Arch, int HEADS>
@@ -1182,7 +1203,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     // The thread's rows of the next tile to load, read a tile ahead.
     typename A::Rows ahead = A::TILES > 1 ? a.key_rows(sel + 2 * A::T, n - 2 * A::T) : rows[0];
     uint32_t q[32][4];
-    a.load_queries(queries + first, scale, tile(A::TILES - 1), q);
+    a.load_queries(queries + first, rotations + static_cast<size_t>(t) * rope, rope, scale, tile(A::TILES - 1), q);
     // The sink starts the softmax: its weight is one at the running maximum, in one lane's share of the sum. A split
     // leaves it to attend_merge.
     const float sink = !split && a.quarter == 0 && a.tq == 0 ? 1.f : 0.f;

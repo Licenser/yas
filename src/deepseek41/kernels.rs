@@ -37,6 +37,9 @@ const MOST_KEY: usize = 512;
 /// The head width `attend_tiles` takes.
 const TILE_DIMS: usize = 512;
 
+/// The most dims of a head that `attend_tiles` turns.
+const TILE_ROPE: usize = 64;
+
 /// Heads a block of `attend_tiles` takes.
 const TILE_HEADS: usize = 32;
 
@@ -197,9 +200,10 @@ fn per_token(tokens: usize) -> LaunchConfig {
     }
 }
 
-/// Whether `count` heads `dim` wide are whole blocks of `attend_tiles`.
-fn tiled(count: usize, dim: usize) -> bool {
-    dim == TILE_DIMS && count.is_multiple_of(TILE_HEADS)
+/// Whether `count` heads `dim` wide, of which `rope` values turn, are whole blocks of
+/// `attend_tiles`.
+fn tiled(count: usize, dim: usize, rope: usize) -> bool {
+    dim == TILE_DIMS && rope <= TILE_ROPE && count.is_multiple_of(TILE_HEADS)
 }
 
 impl<'g> Kernels<'g> {
@@ -233,7 +237,7 @@ impl<'g> Kernels<'g> {
     pub(crate) fn general(&self, config: &Config) -> Vec<String> {
         let (heads, groups) = (&config.attention, config.attention.out_groups);
         let attend = matches!(self.attend_wide, AttendWide::Tiles { .. })
-            && !(tiled(heads.heads, heads.head_dim) && groups <= MOST_GROUPS);
+            && !(tiled(heads.heads, heads.head_dim, heads.rope_dim) && groups <= MOST_GROUPS);
         let attend = attend.then(|| {
             let (count, dim) = (heads.heads, heads.head_dim);
             format!("attention of {count} heads {dim} wide in {groups} groups")
@@ -656,9 +660,10 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Each head of each token's query in `queries` attends over the key rows of `keys` its list
-    /// names, each key also its value, with its sink of `sinks` taking a share; the outputs are
-    /// turned back by the tokens' `rotations` and, when `round`, rounded to e4m3.
+    /// Each head of each token's query in `queries`, turned by the token's rotation in `rotations`,
+    /// attends over the key rows of `keys` its list names, each key also its value, with its sink
+    /// of `sinks` taking a share; the outputs are turned back and, when `round`, rounded to e4m3.
+    /// `queries` may be left turned.
     ///
     /// # Errors
     ///
@@ -670,7 +675,7 @@ impl<'g> Kernels<'g> {
     /// `heads` and a list a token.
     pub fn attend(
         &self,
-        queries: &Slice<f32>,
+        queries: &mut Slice<f32>,
         keys: &KeyRows,
         sinks: &Slice<f32>,
         rotations: &Slice<f32>,
@@ -684,6 +689,7 @@ impl<'g> Kernels<'g> {
             )?;
             return Ok(out.pop().expect("a group").into_floats());
         }
+        self.rope_rows(queries, rotations, heads.dim, heads.rope, Turn::Forward)?;
         let split = Split::of(keys.stride, heads.count, heads.dim);
         self.attend_split(queries, keys, sinks, rotations, heads, round, split)
     }
@@ -705,7 +711,7 @@ impl<'g> Kernels<'g> {
     )]
     pub(crate) fn attend_grouped(
         &self,
-        queries: &Slice<f32>,
+        queries: &mut Slice<f32>,
         keys: &KeyRows,
         sinks: &Slice<f32>,
         rotations: &Slice<f32>,
@@ -744,7 +750,8 @@ impl<'g> Kernels<'g> {
 
     /// Whether `attend_tiles` takes heads of `heads`.
     pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
-        matches!(self.attend_wide, AttendWide::Tiles { .. }) && tiled(heads.count, heads.dim)
+        matches!(self.attend_wide, AttendWide::Tiles { .. })
+            && tiled(heads.count, heads.dim, heads.rope)
     }
 
     /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
@@ -995,8 +1002,9 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// [`Kernels::attend`] with its work split as `split` gives: a block a part of a token's keys
-    /// for eight heads, then a block a token's eight heads merging their parts in order.
+    /// [`Kernels::attend`] of `queries` already turned, with its work split as `split` gives: a
+    /// block a part of a token's keys for eight heads, then a block a token's eight heads merging
+    /// their parts in order.
     #[expect(
         clippy::too_many_arguments,
         reason = "attend's arguments and the split"

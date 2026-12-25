@@ -214,8 +214,8 @@ impl Case {
         &from[at * self.head_dim..(at + 1) * self.head_dim]
     }
 
-    /// What the host makes of the case: each token's heads attended, turned back, and rounded when
-    /// `round`.
+    /// What the host makes of the case: each token's queries turned, its heads attended, turned
+    /// back, and rounded when `round`.
     fn on_host(&self, round: bool) -> Vec<f32> {
         let width = self.heads * self.head_dim;
         let scale = 1.0 / float(self.head_dim).sqrt();
@@ -227,11 +227,14 @@ impl Case {
             .enumerate()
         {
             let keys: Vec<&[f32]> = list.iter().map(|row| self.row(*row)).collect();
-            let query = &self.queries[t * width..(t + 1) * width];
-            attend(query, &keys, &self.sinks, scale, out);
             let rotation = self
                 .rope()
                 .at(Position(self.start + u32::try_from(t).unwrap()));
+            let mut query = self.queries[t * width..(t + 1) * width].to_vec();
+            for head in query.chunks_exact_mut(self.head_dim) {
+                rotation.apply(&mut head[self.head_dim - self.rope..]);
+            }
+            attend(&query, &keys, &self.sinks, scale, out);
             for head in out.chunks_exact_mut(self.head_dim) {
                 rotation.undo(&mut head[self.head_dim - self.rope..]);
             }
@@ -248,6 +251,8 @@ impl Case {
         self.attended(kernels, |keys, queries, sinks, rotations, heads| {
             let out = match split {
                 Some(split) => {
+                    let (dim, rope) = (heads.dim, heads.rope);
+                    (kernels.rope_rows(queries, rotations, dim, rope, Turn::Forward)).unwrap();
                     kernels.attend_split(queries, keys, sinks, rotations, heads, round, split)
                 }
                 None => kernels.attend(queries, keys, sinks, rotations, heads, round),
@@ -322,7 +327,7 @@ impl Case {
     fn attended(
         &self,
         kernels: &Kernels,
-        attend: impl FnOnce(&KeyRows, &Slice<f32>, &Slice<f32>, &Slice<f32>, Heads) -> Vec<f32>,
+        attend: impl FnOnce(&KeyRows, &mut Slice<f32>, &Slice<f32>, &Slice<f32>, Heads) -> Vec<f32>,
     ) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
         let mut lists = vec![0_u32; self.tokens() * stride];
@@ -357,12 +362,12 @@ impl Case {
         };
         let heads = self.shape();
         let rotations = self.rope().table(Position(self.start), self.tokens());
-        let (queries, sinks) = (
+        let (mut queries, sinks) = (
             kernels.gpu.upload(&self.queries).unwrap(),
             kernels.gpu.upload(&self.sinks).unwrap(),
         );
         let rotations = kernels.gpu.upload(&rotations).unwrap();
-        attend(&keys, &queries, &sinks, &rotations, heads)
+        attend(&keys, &mut queries, &sinks, &rotations, heads)
     }
 }
 

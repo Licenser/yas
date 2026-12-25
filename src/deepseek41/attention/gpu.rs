@@ -9,7 +9,7 @@ use crate::attention::fours;
 use crate::attention::kept::KeepsRows;
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Ring, Turn};
+use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Ring};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
     Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, View,
@@ -249,7 +249,7 @@ impl Attention<'_> {
             Ok((keys, lists))
         })?;
         let low_rank = low_rank.join()?;
-        let queries = gpu.fork(|| self.queries_on_gpu(kernels, &low_rank, rotations))?;
+        let queries = gpu.fork(|| self.weights.q_b.apply_on_gpu(gpu, low_rank.tokens()))?;
         let (keys, lists_ahead) = keys.join()?;
         let (low, candidates) = (low_rank.floats(), handoff.candidates.as_ref());
         let picked = self.pick_on_gpu(kernels, low, x, (rotations, start), memory, candidates)?;
@@ -263,7 +263,7 @@ impl Attention<'_> {
             Some(lists) => lists,
             None => lists(handoff.picks.as_ref())?,
         };
-        let queries = queries.join()?;
+        let mut queries = queries.join()?;
 
         let compressed = reach.and_then(|r| memory.compressed[r.source].as_ref());
         let rows = KeyRows {
@@ -282,7 +282,7 @@ impl Attention<'_> {
         // Attention writes its groups in f16 where each group's product reads them so.
         let in_halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
         let parts = kernels.attend_grouped(
-            &queries,
+            &mut queries,
             &rows,
             &vectors.sinks,
             rotations,
@@ -345,19 +345,6 @@ impl Attention<'_> {
         let rounded = self.weights.q_b.takes_int8(gpu, tokens);
         let norm = Norm::as_host(&vectors.q_norm, self.norm_eps);
         (kernels.rows).normed_rows(&low_rank, &norm, rounded)
-    }
-
-    /// The queries `low_rank` gives, rotated by `rotations`.
-    fn queries_on_gpu(
-        &self,
-        kernels: &Kernels,
-        low_rank: &TokenFloats,
-        rotations: &Slice<f32>,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let (head_dim, rope_dim) = (self.sizes.head_dim, self.sizes.rope_dim);
-        let mut queries = (self.weights.q_b).apply_on_gpu(kernels.gpu, low_rank.tokens())?;
-        kernels.rope_rows(&mut queries, rotations, head_dim, rope_dim, Turn::Forward)?;
-        Ok(queries)
     }
 
     /// Adds the groups the tokens of `x` from `start` complete to the layer's keys in `memory`,
@@ -515,11 +502,11 @@ impl Attention<'_> {
         let tokens = x.len() / self.weights.q_a.cols();
         let rotations = &*(block.rotations).of(gpu, &self.rope, block.start, tokens)?;
         let ring = memory.windows[self.layer].on_gpu();
-        let ((keys, ()), queries) = gpu.beside(
+        let ((keys, ()), mut queries) = gpu.beside(
             || self.keys_on_gpu(kernels, vectors, x, rotations, ring, || Ok(())),
             || {
                 let low_rank = self.low_rank_on_gpu(kernels, vectors, x)?;
-                self.queries_on_gpu(kernels, &low_rank, rotations)
+                self.weights.q_b.apply_on_gpu(gpu, low_rank.tokens())
             },
         )?;
         let rows = KeyRows {
@@ -537,7 +524,7 @@ impl Attention<'_> {
         let groups = if together { 1 } else { self.sizes.out_groups };
         let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
         let parts = kernels.attend_grouped(
-            &queries,
+            &mut queries,
             &rows,
             &vectors.sinks,
             rotations,
