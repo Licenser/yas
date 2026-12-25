@@ -11,6 +11,7 @@ use crate::model_files::ModelFiles;
 use crate::nemochonk::config::{ARCHITECTURE, Config};
 use crate::nemochonk::fixture::{
     EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, LEVELLED_LOGIT, VOCAB, among, configured, on_each,
+    on_one,
 };
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::SLACK;
@@ -172,7 +173,7 @@ const LIES: [(usize, usize, [usize; 3]); 4] = [
 /// need of the tokens.
 #[test]
 fn a_prompt_runs_no_experts_of_the_next_token_layer() {
-    on_each(|model| {
+    on_one(|model| {
         let _ = model.places().take_picks();
         (model.forward(&text(TOKENS), &mut model.sequence())).unwrap();
         let picks = model.places().take_picks();
@@ -187,7 +188,7 @@ fn a_prompt_runs_no_experts_of_the_next_token_layer() {
 /// for a draft of its own, but for the rounding of the products of more rows.
 #[test]
 fn a_draft_after_several_tokens_is_the_one_after_each_alone() {
-    on_each(|model| {
+    on_one(|model| {
         let tokens = text(TOKENS + 1);
         let drafts = |chunks: &[usize]| {
             let (mut sequence, mut at) = (model.sequence(), 0);

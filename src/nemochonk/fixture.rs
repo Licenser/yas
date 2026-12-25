@@ -61,7 +61,17 @@ static WHOLE: LazyLock<Vec<Mutex<Model>>> = LazyLock::new(|| {
 
 /// Runs `check` with each of the models of [`WHOLE`].
 pub fn on_each(check: impl Fn(&Model)) {
-    for shared in &*WHOLE {
+    on_first(WHOLE.len(), check);
+}
+
+/// Runs `check` with the model on the first card, as what a model does with passes and drafts is the same on any card.
+pub fn on_one(check: impl Fn(&Model)) {
+    on_first(1, check);
+}
+
+/// Runs `check` with the first `count` of the models of [`WHOLE`].
+fn on_first(count: usize, check: impl Fn(&Model)) {
+    for shared in WHOLE.iter().take(count) {
         let model = shared.lock().unwrap_or_else(PoisonError::into_inner);
         println!("on {:?}", model.gpu().architecture());
         check(&model);

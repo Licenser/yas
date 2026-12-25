@@ -1,5 +1,5 @@
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
+    Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, STAGED, Slot,
     int8_row_bytes, opened, own_of_each_cuda_architecture,
 };
 use crate::matrix::Matrix;
@@ -10,6 +10,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 use std::{mem, ptr};
 
@@ -502,6 +503,7 @@ proptest! {
         on in 0..ASIDE.len(),
         rounds in prop::collection::vec([stretches(), stretches(), stretches(), stretches()], 1..4),
         tokens in 1_usize..4,
+        leaves in any::<bool>(),
     ) {
         const COLS: usize = 256;
         let gpu = &ASIDE[on];
@@ -526,7 +528,8 @@ proptest! {
                 let main = run(main).unwrap();
                 let second = gpu.fork(|| gpu.queue_download(&*run(second)?)).unwrap();
                 let (first, within) = forked.join().unwrap();
-                landed.push(second.join().unwrap().values().unwrap());
+                let second = if leaves { second.leave() } else { second.join().unwrap() };
+                landed.push(second.values().unwrap());
                 landed.extend([first, within, main].map(|bytes| gpu.download(&bytes).unwrap()));
             }
             landed
@@ -559,6 +562,49 @@ fn memory_freed_beside_work_waits_for_the_join() {
         assert_eq!(at(&after), freed, "the memory read, after the join");
         assert_eq!(gpu.download(&copied).unwrap(), [5; 256]);
     }
+}
+
+/// A marker, copies that wait for the work, and the work after a stretch that is left all come after the stretch of work
+/// beside the queue's own.
+#[test]
+fn what_waits_for_the_work_waits_for_that_aside() {
+    const BYTES: usize = 1 << 26;
+    let gpu = own_of_each_cuda_architecture().next().expect("a GPU");
+    // SAFETY: the test's work is on the work's queue but for one copy, waited for before its memory is used again.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut filled = gpu.zeroed::<u8>(BYTES).unwrap();
+    let mut last = gpu.zeroed::<u8>(16).unwrap();
+    // Fills long enough that work which does not wait for them reads one before the last.
+    let fill = |filled: &mut Buffer<u8>, mut values: RangeInclusive<u8>| {
+        let (at, _written) = filled.device_ptr_mut(&gpu.stream);
+        // SAFETY: the bytes lie within the buffer.
+        values.try_for_each(|value| unsafe { gpu.stream.fill_raw(at, value, BYTES) })
+    };
+
+    let aside = || {
+        fill(&mut filled, 1..=8)?;
+        gpu.stream.record(STAGED)
+    };
+    let aside = gpu.fork(aside).unwrap();
+    gpu.mark().unwrap().wait().unwrap();
+    assert!(aside.join().unwrap().is_complete().unwrap(), "a marker");
+
+    let aside = gpu.fork(|| fill(&mut filled, 9..=16)).unwrap();
+    gpu.copies_wait_for_work().unwrap();
+    let from = filled.slice(BYTES - 16..);
+    (gpu.copies.copy(&from, &mut last.slice_mut(..))).unwrap();
+    gpu.copies.synchronize().unwrap();
+    aside.join().unwrap();
+    assert_eq!(gpu.download(&last).unwrap(), [16; 16], "a copy");
+
+    gpu.fork(|| fill(&mut filled, 17..=24)).unwrap().leave();
+    let from = filled.slice(BYTES - 16..);
+    gpu.copy_into(&from, &mut last.slice_mut(..)).unwrap();
+    assert_eq!(
+        gpu.download(&last).unwrap(),
+        [24; 16],
+        "work after one left"
+    );
 }
 
 /// Work forked off that fails leaves the queue as it was: later work runs, aside too.

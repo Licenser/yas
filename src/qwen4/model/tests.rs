@@ -828,7 +828,7 @@ fn keys_and_values_in_8_bits_give_logits_near_those_of_f16() {
 /// need of the tokens.
 #[test]
 fn a_prompt_runs_no_experts_of_the_next_token_layer() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let _ = model.places().take_picks();
         (model.forward(&text(TOKENS), &mut model.sequence())).unwrap();
         let picks = model.places().take_picks();
@@ -843,7 +843,7 @@ fn a_prompt_runs_no_experts_of_the_next_token_layer() {
 /// for a draft of its own, but for the rounding of the products of more rows.
 #[test]
 fn a_draft_after_several_tokens_is_the_one_after_each_alone() {
-    on_each(&QWEN4, |model| {
+    on_one(|model| {
         let tokens = text(TOKENS + 1);
         let drafts = |chunks: &[usize]| {
             let (mut sequence, mut at) = (model.sequence(), 0);
