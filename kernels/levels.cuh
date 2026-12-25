@@ -482,6 +482,10 @@ struct S8KLevels {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     static constexpr int ROWS = 1;
+    // Where the levels of the columns from `col` lie, one after another to their block's end.
+    __device__ static const uint8_t* levels(const Block* blocks, int col) {
+        return reinterpret_cast<const uint8_t*>(blocks[col / 256].qs) + col % 256;
+    }
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
         const Block& block = blocks[col / 256];
         const int quarter = (col % 256) / 64;
@@ -542,6 +546,10 @@ struct S3KLevels {
         }
     }
 };
+
+// Level types whose blocks hold the levels as int8, at the 2-byte aligned place `levels` gives.
+template <typename Levels>
+concept Int8Levels = requires(const typename Levels::Block* blocks) { Levels::levels(blocks, 0); };
 
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;

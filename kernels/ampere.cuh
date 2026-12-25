@@ -9,6 +9,7 @@
 struct Ampere {
     static constexpr int ROWS = 128;
     static constexpr int STAGES = 3;
+    static constexpr bool CHUNKED_LEVELS = true;
 
     // Copies 16 bytes from global memory to shared, or zeros where `bytes` is 0, without waiting.
     __device__ __forceinline__ static void copy_16(void* to, const void* from, int bytes) {

@@ -1987,8 +1987,9 @@ __device__ __forceinline__ BlockTiles block_tiles(int group) {
 // Block (`Arch::ROWS` rows from `first_row`, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with
 // the tokens' int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step`
 // to `last_step`, into `out`, a token's outputs after another's. Each pair of threads decodes a row's 128 levels of
-// the step; the warps then multiply the levels on the tensor cores, a scale's worth at a time, and add each product
-// times its scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
+// the step, or its scales alone where the threads copy the matrix's int8 levels in chunks; the warps then multiply
+// the levels on the tensor cores, a scale's worth at a time, and add each product times its scales. With `summed`
+// parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
 template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
@@ -2039,10 +2040,23 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         float d[64 / SCALE], m[64 / SCALE];
         // TODO: ask for the weights before the tokens above, and time the experts of a prompt.
         Levels::decode(blocks, step * 128 + half * 64, q, d, m);
+        if constexpr (Arch::CHUNKED_LEVELS && Int8Levels<Levels>) {
+            // The levels are the matrix's bytes: thread `i` copies chunk `i` of the tile, 8 chunks a row.
+            for (int i = threadIdx.x; i < ROWS * 8; i += blockDim.x) {
+                const int r = i / 8, chunk = i % 8;
+                const typename Levels::Block* row =
+                    w + static_cast<size_t>(min(first_row + r, rows - 1)) * (cols / Levels::VALUES);
+                uint32_t words[4];
+                closing_words(Levels::levels(row, step * 128) + chunk * 16, words);
+                *reinterpret_cast<int4*>(wq + r * TILE_STRIDE + chunk * 16) =
+                    make_int4(words[0], words[1], words[2], words[3]);
+            }
+        } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            *reinterpret_cast<int4*>(wq + decoded_row * TILE_STRIDE + half * 64 + 16 * i) =
-                make_int4(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);
+            for (int i = 0; i < 4; ++i) {
+                *reinterpret_cast<int4*>(wq + decoded_row * TILE_STRIDE + half * 64 + 16 * i) =
+                    make_int4(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);
+            }
         }
 #pragma unroll
         for (int i = 0; i < 64 / SCALE; ++i) {

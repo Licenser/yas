@@ -11,6 +11,7 @@ struct Turing {
     static constexpr int ROWS = 128;
     // A copy lands as it is issued, so the ring holds the tile in use and the next.
     static constexpr int STAGES = 2;
+    static constexpr bool CHUNKED_LEVELS = false;
 
     // Copies 16 bytes from global memory to shared, or zeros where `bytes` is 0.
     __device__ __forceinline__ static void copy_16(void* to, const void* from, int bytes) {
