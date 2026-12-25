@@ -196,7 +196,7 @@ impl Speeds {
     reason = "token totals stay far below 2^53"
 )]
 fn seconds_per_token(tokens: u64, time: Duration) -> Option<f64> {
-    (tokens > 0 && !time.is_zero()).then(|| time.as_secs_f64() / tokens as f64)
+    (tokens > 0 && !time.is_zero()).then_some(time.as_secs_f64() / tokens as f64)
 }
 
 /// One of the latest answers.

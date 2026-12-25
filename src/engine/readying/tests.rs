@@ -27,7 +27,7 @@ fn guess(values: &[f64]) -> Option<Guess> {
     let count = f64::from(u32::try_from(values.len()).ok()?);
     let mean = values.iter().sum::<f64>() / count;
     let squares: f64 = values.iter().map(|value| (value - mean).powi(2)).sum();
-    (values.len() > 1).then(|| Guess {
+    (values.len() > 1).then_some(Guess {
         mean,
         spread: squares / (count - 1.0) / count,
     })

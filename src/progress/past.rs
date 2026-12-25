@@ -95,7 +95,7 @@ fn left(now: Tally, then: Tally, took: Duration) -> Option<Seconds> {
     reason = "a speed needs no more than f64's 53 bits"
 )]
 fn rate(count: usize, took: Duration) -> Option<Rate> {
-    (count > 0 && !took.is_zero()).then(|| Rate(count as f64 / took.as_secs_f64()))
+    (count > 0 && !took.is_zero()).then_some(Rate(count as f64 / took.as_secs_f64()))
 }
 
 fn bytes(bytes: Bytes) -> units::Bytes {

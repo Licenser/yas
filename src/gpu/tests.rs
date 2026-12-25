@@ -774,7 +774,7 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// A single token's q8_0 products at any width are a warp's sums: each of 32 lanes adds its
+    /// A single token's `q8_0` products at any width are a warp's sums: each of 32 lanes adds its
     /// steps of 64 columns, 2048 apart, in turn, then the lanes add pairwise, 16 apart down to 1.
     #[test]
     fn single_q8_0_products_sum_as_a_warp(

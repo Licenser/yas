@@ -40,7 +40,7 @@ const DOT_RATE: Rate = Rate(5e8);
 impl Coming {
     /// The share that has come, where any is to.
     fn share(&self) -> Option<f64> {
-        (self.total.0 > 0).then(|| self.done.0 as f64 / self.total.0 as f64)
+        (self.total.0 > 0).then_some(self.done.0 as f64 / self.total.0 as f64)
     }
 
     /// What has come of what is to, in words.

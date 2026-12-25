@@ -292,7 +292,7 @@ fn undrawn(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene 
             let taken = now.taken.get(at).map_or(&[][..], Vec::as_slice);
             let taken = bytes_of(taken.iter().map(|&(alike, count)| (alike.bytes, count)));
             let places = bytes_of(its.places().iter().map(|alike| (alike.bytes, alike.count)));
-            let held = (places.0 > 0).then(|| Saturation(taken.0 as f64 / places.0 as f64));
+            let held = (places.0 > 0).then_some(Saturation(taken.0 as f64 / places.0 as f64));
             let drops = flows.drops.get(at).copied().unwrap_or_default();
             let drops = per(drops.0 as f64, time).map(PerSecond);
             let what = What::Memory {

@@ -588,7 +588,7 @@ proptest! {
             made += 1;
         }
         prop_assert_eq!(steps(), Steps { pieces: made, wholes: 0 });
-        let begun = sequence.copy.as_ref().map(|copy| held(&copy.saved)).unwrap_or_default();
+        let begun = sequence.copy.as_ref().map_or_default(|copy| held(&copy.saved));
         let begun = begun.into_iter().chain(iter::repeat(0));
         let lacking = held(&whole).into_iter().zip(begun).filter(|(all, some)| some < all).count();
         prop_assert_eq!(sequence.save(None).unwrap(), whole);

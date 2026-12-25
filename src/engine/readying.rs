@@ -173,7 +173,7 @@ impl Measured {
     )]
     fn guess(self) -> Option<Guess> {
         let count = self.count as f64;
-        (self.count > 1).then(|| Guess {
+        (self.count > 1).then_some(Guess {
             mean: self.mean,
             spread: self.squares / (count - 1.0) / count,
         })

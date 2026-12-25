@@ -440,7 +440,7 @@ impl Drafting {
             .map(|(drafts, weight)| weight * (costs.with(drafts) + first))
             .sum();
         let all = steps + self.further * drafter.further.0;
-        (self.tokens > 0.0).then(|| Seconds(all / self.tokens))
+        (self.tokens > 0.0).then_some(Seconds(all / self.tokens))
     }
 
     /// How often copied drafts are taken to hit.

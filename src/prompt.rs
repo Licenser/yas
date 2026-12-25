@@ -233,9 +233,8 @@ impl Prompter {
     ) -> Result<Prompt, PromptError> {
         let text = self.template.render(messages, tools, true, reasoning)?;
         let tokens = self.tokenizer.encode(&text)?;
-        let users = (self.opening.as_ref())
-            .map(|opening| opening.starts(&text, &tokens))
-            .unwrap_or_default();
+        let users =
+            (self.opening.as_ref()).map_or_default(|opening| opening.starts(&text, &tokens));
         Ok(Prompt {
             text,
             tokens,
