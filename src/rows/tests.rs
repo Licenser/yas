@@ -239,11 +239,14 @@ proptest! {
     }
 
     /// Rows and those beside them, written to the streams and then read once or twice in one launch,
-    /// leave the streams and give the rows of an addition, a write and reads, bit for bit.
+    /// leave the streams and give the rows of an addition, a write and reads, bit for bit: with
+    /// several blocks to a token, with two where the GPU has them idle, and with one.
     #[test]
     fn streams_are_written_and_read_in_one_launch_as_in_several(
         architecture in architecture(),
-        (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..9),
+        count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
+        n in select(vec![4_usize, 128, 300, 3072, 5120]),
+        tokens in prop_oneof![3 => 1_usize..9, 1 => select(vec![30_usize, 96])],
         (forms, besides) in ([forms(), forms()], any::<bool>()),
         seed in any::<u64>(),
     ) {

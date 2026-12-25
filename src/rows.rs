@@ -590,7 +590,9 @@ impl<'g> RowKernels<'g> {
     }
 
     /// [`RowKernels::write_streams`] of the rows `write` adds up by its weights, and then
-    /// [`RowKernels::read_streams`] of what it wrote for each of `reads`, one or two, in one launch.
+    /// [`RowKernels::read_streams`] of what it wrote for each of `reads`, one or two, in one launch,
+    /// which shares a token among as many blocks as that read does; where they are several, the
+    /// streams are written to memory of their own, which `streams` then holds.
     ///
     /// # Errors
     ///
@@ -601,7 +603,7 @@ impl<'g> RowKernels<'g> {
     /// As the two.
     pub(crate) fn write_and_read_streams<const READS: usize>(
         &self,
-        streams: &mut Slice<f32>,
+        streams: &mut Buffer<f32>,
         write: &StreamWrite,
         reads: [(StreamRead, Forms); READS],
     ) -> Result<[Formed; READS], GpuError> {
@@ -630,11 +632,26 @@ impl<'g> RowKernels<'g> {
         // SAFETY: write_and_read_streams writes every value of the rows in each form.
         let room = |&(_, forms): &_| unsafe { Formed::unwritten(gpu, tokens, n, forms) };
         let mut rows = reads.iter().map(room).collect::<Result<Vec<_>, _>>()?;
-        let config = blocks((tokens, 1));
+        let parts = self.parts(tokens, n / READ_AT_ONCE);
+        // Blocks that share a token read the streams that the others write, so those go elsewhere.
+        // SAFETY: write_and_read_streams writes every value of every stream.
+        let apart = || unsafe { gpu.unwritten::<f32>(streams.len()) };
+        let mut fresh = (parts > 1).then(apart).transpose()?;
+        let config = blocks((tokens, parts));
         let [count, n] = [count, n].map(int);
         let (null, no_eps) = (0_u64, 0.0_f32);
+        let queue = streams.queue();
+        let (from, to, access) = if let Some(fresh) = fresh.as_mut() {
+            let (from, read) = streams.device_ptr(&queue);
+            let (to, written) = fresh.device_ptr_mut(&queue);
+            (from, to, (Some(read), written))
+        } else {
+            let (at, written) = streams.device_ptr_mut(&queue);
+            (at, at, (None, written))
+        };
         let mut launch = gpu.launcher(&self.functions.write_and_read_streams);
-        launch.arg(streams).arg(update).arg(beside).arg(weights);
+        launch.arg(&from).arg(&to);
+        launch.arg(update).arg(beside).arg(weights);
         launch.arg(&count).arg(&n);
         for ((read, _), rows) in reads.iter().zip(&mut rows) {
             launch.arg(read.weights).arg(read.norm).arg(&read.eps);
@@ -647,11 +664,16 @@ impl<'g> RowKernels<'g> {
             }
         }
         gpu.timed(c"write_and_read_streams", 0, || {
-            // SAFETY: a block reads and writes its token's streams, reads its rows to write, the
-            // weights and the norms, and writes its token's row of each read in each form.
+            // SAFETY: a block reads its token's streams, its rows to write, the weights and the
+            // norms, and writes its part of the token's streams and of its row of each read in
+            // each form; where a token has several blocks, they write streams that none reads.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
+        drop(access);
+        if let Some(fresh) = fresh {
+            *streams = fresh;
+        }
         let rows = rows.try_into();
         Ok(rows.unwrap_or_else(|_| unreachable!("rows for each read")))
     }

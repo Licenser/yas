@@ -218,10 +218,12 @@ KERNEL void write_streams(__global float* streams, __global const float* update,
     }
 }
 
-// Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
-// unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
-// read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows of that read.
-KERNEL void write_and_read_streams(__global float* streams, __global const float* update,
+// Block (token, part), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added
+// to it unless null, to its streams at `streams` by the weights `turns` as write_streams does, into those at `written`,
+// and reads them there by `weights` and `norm` as read_streams does; again by `other_weights` and `other_norm`, unless
+// null, into the rows of that read. A block stores every gridDim.y-th step of the streams from its part on, the parts
+// of the rows are as in read_streams; `written` is `streams` only where a token is one block.
+KERNEL void write_and_read_streams(ulong streams, ulong written, __global const float* update,
                                    __global const float* beside, __global const float* turns, int count, int n,
                                    __global const float* weights, __global const float* norm, float eps,
                                    __global float* floats, __global ushort* halves, __global uchar* plain,
@@ -231,8 +233,10 @@ KERNEL void write_and_read_streams(__global float* streams, __global const float
                                    __global uchar* other_rotated) {
     __local float partial[32];
     const size_t token = blockIdx_x;
+    const int part = blockIdx_y, parts = gridDim_y;
     const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
-    __global float* at = streams + token * count * n;
+    __global const float* from = (__global const float*)streams + token * count * n;
+    __global float* into = (__global float*)written + token * count * n;
     struct Reading read, other;
     begin_reading(&read, weights, count);
     begin_reading(&other, other_weights, other_weights == 0 ? 0 : count);
@@ -241,7 +245,7 @@ KERNEL void write_and_read_streams(__global float* streams, __global const float
         float4 held[MOST_STREAMS];
         #pragma unroll
         for (int c = 0; c < MOST_STREAMS; ++c) {
-            held[c] = c < count ? vload4(0, at + (size_t)c * n + j) : (float4)(0.0f);
+            held[c] = c < count ? vload4(0, from + (size_t)c * n + j) : (float4)(0.0f);
         }
         float4 added = vload4(0, update + token * n + j);
         if (beside != 0) {
@@ -254,17 +258,19 @@ KERNEL void write_and_read_streams(__global float* streams, __global const float
             for (int c = 0; c < count; ++c) {
                 turned = fma((float4)(by[c]), held[c], turned);
             }
-            vstore4(turned, 0, at + (size_t)to * n + j);
+            if (step % parts == part) {
+                vstore4(turned, 0, into + (size_t)to * n + j);
+            }
             sums = fma((float4)(read.by[to]), turned, sums);
             other_sums = fma((float4)(other.by[to]), turned, other_sums);
         }
         take_sums(&read, sums, step);
         take_sums(&other, other_sums, step);
     }
-    write_reading(&read, at, norm, token, count, n, eps, 0, 1, partial, floats, halves, plain, rotated);
+    write_reading(&read, into, norm, token, count, n, eps, part, parts, partial, floats, halves, plain, rotated);
     if (other_weights != 0) {
-        write_reading(&other, at, other_norm, token, count, n, other_eps, 0, 1, partial, other_floats, other_halves,
-                      other_plain, other_rotated);
+        write_reading(&other, into, other_norm, token, count, n, other_eps, part, parts, partial, other_floats,
+                      other_halves, other_plain, other_rotated);
     }
 }
 

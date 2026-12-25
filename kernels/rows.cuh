@@ -283,18 +283,22 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
     });
 }
 
-// Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
-// unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
-// read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows of that read.
+// Block (token, part), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added
+// to it unless null, to its streams by the weights `turns` as write_streams does, into `written`, and reads them there
+// by `weights` and `norm` as read_streams does; again by `other_weights` and `other_norm`, unless null, into the rows
+// of that read. A block stores every gridDim.y-th step of the streams from its part on, the parts of the rows are as in
+// read_streams; `written` is `streams` only where a token is one block.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    write_and_read_streams(float* streams, const float* update, const float* beside, const float* turns,
-                           int count, int n, const float* weights, const float* norm, float eps, float* floats,
-                           __half* halves, uint8_t* plain, uint8_t* rotated, const float* other_weights,
-                           const float* other_norm, float other_eps, float* other_floats, __half* other_halves,
-                           uint8_t* other_plain, uint8_t* other_rotated) {
+    write_and_read_streams(const float* streams, float* written, const float* update, const float* beside,
+                           const float* turns, int count, int n, const float* weights, const float* norm, float eps,
+                           float* floats, __half* halves, uint8_t* plain, uint8_t* rotated,
+                           const float* other_weights, const float* other_norm, float other_eps, float* other_floats,
+                           __half* other_halves, uint8_t* other_plain, uint8_t* other_rotated) {
     by_streams(count, [&]<int MOST>(int count) {
         const size_t token = blockIdx.x;
-        float* at = streams + token * count * n;
+        const int part = blockIdx.y, parts = gridDim.y, stretch = blockDim.x * NEIGHBOURS;
+        const float* from = streams + token * count * n;
+        float* to = written + token * count * n;
         StreamRead<MOST> read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
         // Each stream's weights of them all and then of the update, held where no store makes a thread load them again.
         float by[MOST][MOST + 1];
@@ -307,7 +311,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         }
         each_step(n, [&]<int STEP>(int j) {
             float held[MOST][NEIGHBOURS], added[NEIGHBOURS], turned[MOST][NEIGHBOURS];
-            load_streams<MOST>(at, count, n, j, held);
+            load_streams<MOST>(from, count, n, j, held);
             load_neighbours(update + token * n, n, j, added);
             if (beside != nullptr) {
                 float more[NEIGHBOURS];
@@ -317,6 +321,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                     added[k] = __fadd_rn(added[k], more[k]);
                 }
             }
+            const bool own = j / stretch % parts == part;
 #pragma unroll
             for (int c = 0; c < MOST; ++c) {
 #pragma unroll
@@ -325,8 +330,10 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                 }
                 if (c < count) {
                     add_streams<MOST>(held, by[c], count, turned[c]);
-                    *reinterpret_cast<float4*>(at + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
-                                                                                     turned[c][2], turned[c][3]};
+                    if (own) {
+                        *reinterpret_cast<float4*>(to + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
+                                                                                         turned[c][2], turned[c][3]};
+                    }
                 }
             }
             read.template take<STEP>(turned, count);
@@ -334,10 +341,10 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                 other.template take<STEP>(turned, count);
             }
         });
-        read.write(at, norm, token, count, n, eps, 0, 1, floats, halves, plain, rotated);
+        read.write(to, norm, token, count, n, eps, part, parts, floats, halves, plain, rotated);
         if (other_weights != nullptr) {
-            other.write(at, other_norm, token, count, n, other_eps, 0, 1, other_floats, other_halves, other_plain,
-                        other_rotated);
+            other.write(to, other_norm, token, count, n, other_eps, part, parts, other_floats, other_halves,
+                        other_plain, other_rotated);
         }
     });
 }
