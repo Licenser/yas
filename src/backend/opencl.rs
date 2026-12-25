@@ -166,6 +166,7 @@ macro_rules! opencl_backend {
             }
 
             fn delta_many(&self, _: DeltaNet) -> DeltaMany {
+                // TODO: run many tokens in chunks, as CUDA's architectures do.
                 DeltaMany::Steps
             }
 

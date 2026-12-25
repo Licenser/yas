@@ -1253,3 +1253,875 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                                              scalars, ends, history, state, y, key_heads, value_heads, tokens,       \
                                              query_width, key_width, value_width, gate_width, eps);                  \
     }
+
+// The forms below split a value head's columns over blocks that all run at once, for GPUs with more multiprocessors
+// than value heads. A warp holds 8 columns as accumulator tiles; warps 2 p and 2 p + 1 hold 16 neighbouring ones, one
+// the first and third four of them and one the others, and share the scales of their f16 products.
+
+// Shared memory of a `delta_walk` block: its stages, the columns' values by step, a pair of warps' sums of squares by
+// token, and four magnitudes a warp.
+template <Architecture Arch, int D, int U, int COLUMNS>
+constexpr int WALK_BYTES = CHUNK_STAGES<Arch> * STAGE_BYTES<D, U> + COLUMNS * STEPS<U> * 4 +
+                           COLUMNS / 16 * CHUNK<U> * 16 + COLUMNS / 8 * 16;
+
+// Shared memory of a `delta_helped` block: its stages, the columns' values by step, two chunks' reads of the matrix by
+// token, and four magnitudes a warp.
+template <Architecture Arch, int D, int U, int COLUMNS>
+constexpr int HELPED_BYTES = CHUNK_STAGES<Arch> * STAGE_BYTES<D, U> + COLUMNS * STEPS<U> * 4 +
+                             2 * COLUMNS * CHUNK<U> * 4 + COLUMNS / 8 * 16;
+
+// Waits for the 64 threads of the block's two warps that wait at its barrier `number`, from 1 on.
+__device__ __forceinline__ void two_warps_sync(int number) {
+    asm volatile("barrier.sync.aligned %0, 64;" ::"r"(number) : "memory");
+}
+
+// `h`, a lane's two columns of two rows of a product's 16 x 8 result in f16, as the B fragment of a next product.
+__device__ __forceinline__ void as_right(const uint32_t (&h)[2], uint32_t (&b)[2]) {
+    const int lane = threadIdx.x % 32, from = 8 * (lane % 4) + lane / 8;
+    const uint32_t halves_of = lane / 4 % 2 ? 0x7632 : 0x5410;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t row = __shfl_sync(0xffffffffu, h[i], from), next = __shfl_sync(0xffffffffu, h[i], from + 4);
+        b[i] = __byte_perm(row, next, halves_of);
+    }
+}
+
+// The split B fragments of the 16 x 8 values that a warp holds as a product's result, times `up`.
+__device__ __forceinline__ void split_right(const float (&c)[4], float up, uint32_t (&hi)[2], uint32_t (&lo)[2]) {
+    uint32_t high[2], low[2];
+    split(c[0] * up, c[1] * up, high[0], low[0]);
+    split(c[2] * up, c[3] * up, high[1], low[1]);
+    as_right(high, hi);
+    as_right(low, lo);
+}
+
+// The largest magnitude of `tiles`, over the warp's lanes.
+template <int N>
+__device__ __forceinline__ float most_of(const float (&tiles)[N][4]) {
+    float most = 0.0f;
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            most = fmaxf(most, fabsf(tiles[n][e]));
+        }
+    }
+    return warp_max(most);
+}
+
+// Has the warp's tiles `m` of its 8 columns hold those of `matrix`, or the other way round where `back`; `two` is the
+// first of the lane's two columns.
+template <int D, int V, int U>
+__device__ __forceinline__ void move_tiles(float (&m)[D / 16][4], float* matrix, int two, bool back) {
+    const int row = threadIdx.x % 32 / 4;
+#pragma unroll
+    for (int n = 0; n < D / 16; ++n) {
+#pragma unroll
+        for (int e = 0; e < 4; e += 2) {
+            float2& held = *reinterpret_cast<float2*>(matrix + matrix_at<V, U>(16 * n + row + 4 * e, two));
+            if (back) {
+                held = {m[n][e], m[n][e + 1]};
+            } else {
+                const float2 both = held;
+                m[n][e] = both.x;
+                m[n][e + 1] = both.y;
+            }
+        }
+    }
+}
+
+// What the queries of the chunk staged at `at` read in the warp's columns, `qs`, and what its steps add, `d`, from the
+// matrix `m` before it, times 2^`es` in its products, and the steps' values `v`; gives the largest magnitude of `d`.
+// `joint` gives the larger of a magnitude of the warp's, by its number, and the other's of its pair.
+template <Architecture Arch, int D, int U, typename Joint>
+__device__ __forceinline__ float chunk_reads(const float (&m)[D / 16][4], const unsigned char* at, int es,
+                                             const float (&v)[STEPS<U> / 16][4], const Joint& joint,
+                                             float (&qs)[CHUNK<U> / 16][4], float (&d)[STEPS<U> / 16][4]) {
+    constexpr int C = CHUNK<U>, L = STEPS<U>;
+    const unsigned char* const mats = at + IMAGE_ROWS<U> * KEY_ROW<D>;
+    const float4* const scalars = reinterpret_cast<const float4*>(mats + IMAGE_ROWS<U> * MAT_ROW<U>);
+    const float grown = reinterpret_cast<const float2*>(scalars + L)->x;
+    const int lane = threadIdx.x % 32, row = lane / 4;
+    const int tile_row = 8 * (lane / 8 % 2) + lane % 8, tile_column = 8 * (lane / 16);
+
+    // X and the queries' read of M0, from the matrix times 2^es and the images times IMAGE_SCALE.
+    float x[L / 16][4] = {};
+#pragma unroll
+    for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            qs[nt][e] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+        uint32_t hi[2], lo[2];
+        split_right(m[kk], two_to(es), hi, lo);
+#pragma unroll
+        for (int nt = 0; nt < L / 16; ++nt) {
+            const unsigned char* const from = at + (16 * nt + tile_row) * KEY_ROW<D> + 2 * (16 * kk + tile_column);
+            uint32_t khi[4], klo[4];
+            Arch::ldmatrix_x4(khi, from);
+            Arch::ldmatrix_x4(klo, from + L * KEY_ROW<D>);
+            Arch::mma_f16(x[nt], khi, hi[0], hi[1]);
+            Arch::mma_f16(x[nt], klo, hi[0], hi[1]);
+            Arch::mma_f16(x[nt], khi, lo[0], lo[1]);
+            if (nt < C / 16) {
+                uint32_t qhi[4];
+                Arch::ldmatrix_x4(qhi, from + 2 * L * KEY_ROW<D>);
+                Arch::mma_f16(qs[nt], qhi, hi[0], hi[1]);
+            }
+        }
+    }
+
+    // Y, in place of X.
+    const float down = two_to(-es) / IMAGE_SCALE;
+#pragma unroll
+    for (int nt = 0; nt < L / 16; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float4 step = scalars[16 * nt + row + 8 * (e / 2)];
+            x[nt][e] = step.x * (v[nt][e] - step.y * x[nt][e] * down);
+            d[nt][e] = 0.0f;
+        }
+    }
+    const int ey = scale_for(joint(1, most_of(x)));
+
+    // D = Tm Y: Tm is zero above its diagonal, so 16 steps take no Y past their last.
+#pragma unroll
+    for (int ks = 0; ks < L / 16; ++ks) {
+        uint32_t hi[2], lo[2];
+        split_right(x[ks], two_to(ey), hi, lo);
+#pragma unroll
+        for (int nt = ks; nt < L / 16; ++nt) {
+            const unsigned char* const from = mats + (16 * nt + tile_row) * MAT_ROW<U> + 2 * (16 * ks + tile_column);
+            uint32_t thi[4], tlo[4];
+            Arch::ldmatrix_x4(thi, from);
+            Arch::ldmatrix_x4(tlo, from + L * MAT_ROW<U>);
+            Arch::mma_f16(d[nt], thi, hi[0], hi[1]);
+            Arch::mma_f16(d[nt], tlo, hi[0], hi[1]);
+            Arch::mma_f16(d[nt], thi, lo[0], lo[1]);
+        }
+    }
+    const float d_down = two_to(-ey) * grown;
+#pragma unroll
+    for (int nt = 0; nt < L / 16; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            d[nt][e] *= d_down;
+        }
+    }
+    const float d_most = joint(2, most_of(d));
+
+    // What the queries read: of M0, and P D on one pass; 16 tokens read the steps up to the last of their own.
+    const float up = two_to(scale_for(d_most)), pd_down = two_to(-scale_for(d_most)) / IMAGE_SCALE;
+    float pd[C / 16][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < L / 16; ++ks) {
+        const uint32_t h[2] = {halves(d[ks][0] * up, d[ks][1] * up), halves(d[ks][2] * up, d[ks][3] * up)};
+        uint32_t hi[2];
+        as_right(h, hi);
+#pragma unroll
+        for (int nt = ks / U; nt < C / 16; ++nt) {
+            uint32_t phi[4];
+            Arch::ldmatrix_x4(phi, mats + (2 * L + 16 * nt + tile_row) * MAT_ROW<U> + 2 * (16 * ks + tile_column));
+            Arch::mma_f16(pd[nt], phi, hi[0], hi[1]);
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float decay = scalars[(16 * nt + row + 8 * (e / 2)) * U].y;
+            qs[nt][e] = decay * qs[nt][e] * down + pd[nt][e] * pd_down;
+        }
+    }
+    return d_most;
+}
+
+// Takes the matrix `m` past the chunk staged at `at`, whose steps add `d`, `d_most` its largest magnitude over the
+// pair: M = e^G_L M0 + K^T (e^(G_L - G) D), the matrix times 2^(ed + 8) while the product adds to it.
+template <Architecture Arch, int D, int U>
+__device__ __forceinline__ void chunk_updates(float (&m)[D / 16][4], const unsigned char* at,
+                                              float (&d)[STEPS<U> / 16][4], float d_most) {
+    constexpr int L = STEPS<U>;
+    const float4* const scalars =
+        reinterpret_cast<const float4*>(at + IMAGE_ROWS<U> * (KEY_ROW<D> + MAT_ROW<U>));
+    const int lane = threadIdx.x % 32, row = lane / 4, ed = scale_for(d_most);
+    float lift = reinterpret_cast<const float2*>(scalars + L)->y;
+    if (d_most > 0.0f) {
+        lift *= two_to(ed) * IMAGE_SCALE;
+    }
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            m[kk][e] *= lift;
+        }
+    }
+    if (d_most > 0.0f) {
+#pragma unroll
+        for (int nt = 0; nt < L / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                d[nt][e] *= scalars[16 * nt + row + 8 * (e / 2)].z;
+            }
+        }
+        const int step = 8 * (lane / 16) + lane % 8, dim = 8 * (lane / 8 % 2);
+#pragma unroll
+        for (int ks = 0; ks < L / 16; ++ks) {
+            uint32_t hi[2], lo[2];
+            split_right(d[ks], two_to(ed), hi, lo);
+#pragma unroll
+            for (int kk = 0; kk < D / 16; ++kk) {
+                const unsigned char* const from = at + (16 * ks + step) * KEY_ROW<D> + 2 * (16 * kk + dim);
+                uint32_t khi[4], klo[4];
+                Arch::ldmatrix_x4_trans(khi, from);
+                Arch::ldmatrix_x4_trans(klo, from + L * KEY_ROW<D>);
+                Arch::mma_f16(m[kk], khi, hi[0], hi[1]);
+                Arch::mma_f16(m[kk], klo, hi[0], hi[1]);
+                Arch::mma_f16(m[kk], khi, lo[0], lo[1]);
+            }
+        }
+        const float drop = two_to(-ed) / IMAGE_SCALE;
+#pragma unroll
+        for (int kk = 0; kk < D / 16; ++kk) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                m[kk][e] *= drop;
+            }
+        }
+    }
+}
+
+// Leaves the history of `head` after `tokens` tokens, their last K - 1 rows, by a block whose columns start at `first`:
+// its values' of each thread's `column`, and by the head's first block the queries' and keys'.
+template <int D, int V, int U, int K, int THREADS>
+__device__ __forceinline__ void leave_history(float* __restrict__ history, const float* __restrict__ queries,
+                                              const float* __restrict__ keys_in, const float* __restrict__ values_in,
+                                              int head, int key, int key_heads, int value_heads, int tokens,
+                                              size_t query_width, size_t key_width, size_t value_width, int first,
+                                              int column) {
+    constexpr int ALL = CHANNELS<D, V, U>, KEYED = (1 + U) * D;
+    float* const own = history + static_cast<size_t>(head) * (K - 1) * ALL;
+    const int lane = threadIdx.x % 32;
+    if (lane < 8 * (K - 1)) {
+        const size_t tap = lane / 8, last = tokens - (K - 1) + tap;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            own[tap * ALL + KEYED + u * V + column] =
+                values_in[last * value_width + (u * value_heads + head) * V + column];
+        }
+    }
+    if (first == 0) {
+        for (int i = threadIdx.x; i < (K - 1) * KEYED; i += THREADS) {
+            const int tap = i / KEYED, c = i % KEYED;
+            const size_t last = tokens - (K - 1) + tap;
+            own[tap * ALL + c] = c < D ? queries[last * query_width + key * D + c]
+                                       : keys_in[last * key_width + ((c / D - 1) * key_heads + key) * D + c % D];
+        }
+    }
+}
+
+// A sum of squares with the number of the chunk it is of, which a block posts to those that hold the head's other
+// columns. A chunk's lie by value head, token and 16 columns, after those of the chunk whose number has the other
+// parity; the numbers go on from call to call, so none of an earlier one passes for this one's.
+struct Posted {
+    float sum;
+    uint32_t chunk;
+};
+
+// Posts `value`, seen by all blocks as a whole.
+__device__ __forceinline__ void post(Posted* at, Posted value) {
+    const uint64_t bits = static_cast<uint64_t>(value.chunk) << 32 | __float_as_uint(value.sum);
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(at), "l"(bits) : "memory");
+}
+
+// The sum over a head's V columns of the V / 16 sums from `at` on, once all are of chunk `chunk`, in each lane of a
+// group of V / 32.
+template <int V>
+__device__ __forceinline__ float posted(const Posted* at, uint32_t chunk) {
+    at += threadIdx.x % (V / 32) * 2;
+    uint64_t a, b;
+    do {
+        asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];" : "=l"(a), "=l"(b) : "l"(at) : "memory");
+    } while (static_cast<uint32_t>(a >> 32) != chunk || static_cast<uint32_t>(b >> 32) != chunk);
+    float sum = __uint_as_float(static_cast<uint32_t>(a)) + __uint_as_float(static_cast<uint32_t>(b));
+#pragma unroll
+    for (int offset = 1; offset < V / 32; offset *= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    return sum;
+}
+
+// Where chunk `number` posts the sums of `head`.
+template <int V, int U>
+__device__ __forceinline__ Posted* posts_of(Posted* sums, uint32_t number, int head, int value_heads) {
+    return sums + (static_cast<size_t>(number % 2) * value_heads + head) * CHUNK<U> * (V / 16);
+}
+
+// The number of the last chunk of the call before, the later of the two that the block's own first sums stand at.
+template <int V, int U>
+__device__ __forceinline__ uint32_t last_posted(Posted* sums, int head, int value_heads, int first) {
+    const uint32_t even = posts_of<V, U>(sums, 0, head, value_heads)[first / 16].chunk;
+    const uint32_t odd = posts_of<V, U>(sums, 1, head, value_heads)[first / 16].chunk;
+    return static_cast<int32_t>(even - odd) > 0 ? even : odd;
+}
+
+// Stages the `ROWS` rows of `WIDTH` f16 at `from` to rows `APART` bytes apart at `to`, a thread of the `THREADS`
+// 16 bytes of every row that many threads stage at once.
+template <Architecture Arch, int ROWS, int WIDTH, int APART, int THREADS>
+__device__ __forceinline__ void stage_rows(unsigned char* to, const __half* from) {
+    constexpr int PIECES = WIDTH / 8, AT_ONCE = THREADS / PIECES;
+    const int row = threadIdx.x / PIECES, piece = threadIdx.x % PIECES;
+    if (row >= AT_ONCE) {
+        return;
+    }
+    to += row * APART + piece * 16;
+    from += row * WIDTH + piece * 8;
+#pragma unroll
+    for (int r = 0; r < ROWS; r += AT_ONCE) {
+        if (r + row < ROWS) {
+            Arch::copy_16(to + r * APART, from + r * WIDTH, 16);
+        }
+    }
+}
+
+// A sequence's tokens in chunks as `delta_chunks` takes them, to its bits, for a net that gates last: a block takes
+// COLUMNS of a value head's columns, a warp 8, and each chunk the head's blocks norm its outputs by the sums they post.
+template <Architecture Arch, int D, int V, int U, int K, int COLUMNS>
+__device__ __forceinline__ void delta_walk(const float* __restrict__ queries, const float* __restrict__ keys_in,
+                                           const float* __restrict__ values_in,
+                                           const float* __restrict__ output_gates, const float* __restrict__ conv,
+                                           const float* __restrict__ norm, const __half* __restrict__ keys,
+                                           const __half* __restrict__ mats, const float4* __restrict__ scalars,
+                                           const float2* __restrict__ ends, float* __restrict__ history,
+                                           float* __restrict__ state, Written y, int key_heads, int value_heads,
+                                           int tokens, size_t query_width, size_t key_width, size_t value_width,
+                                           size_t gate_width, float eps, Posted* sums) {
+    constexpr int C = CHUNK<U>, L = STEPS<U>, PART = C / 4, WARPS = COLUMNS / 8, THREADS = 32 * WARPS;
+    constexpr int ALL = CHANNELS<D, V, U>, KEYED = (1 + U) * D;
+    constexpr int IMAGES = IMAGE_ROWS<U> * KEY_ROW<D>, MATS = IMAGE_ROWS<U> * MAT_ROW<U>;
+    constexpr int STAGE = STAGE_BYTES<D, U>, STAGES = CHUNK_STAGES<Arch>;
+    static_assert(C % 16 == 0 && L < THREADS && PART >= K - 1 && WARPS % 2 == 0, "tiles, and a thread a scalar");
+    static_assert(V % COLUMNS == 0, "blocks of one head");
+    extern __shared__ __align__(16) unsigned char room[];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, row = lane / 4, pair = 2 * (lane % 4);
+    const int head = blockIdx.x / (V / COLUMNS), key = head % key_heads, first = blockIdx.x % (V / COLUMNS) * COLUMNS;
+    // The first of the warp's columns, the thread's of the convolution, and the first of its two of the products.
+    const int column0 = first + 16 * (warp / 2) + 4 * (warp % 2), quarter = lane / 8;
+    const int column = column0 + lane % 8 + lane % 8 / 4 * 4, two = column0 + pair + pair / 4 * 4;
+    const int chunks = (tokens + C - 1) / C;
+    float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * L * 8;
+    float2* const halves_of = reinterpret_cast<float2*>(room + STAGES * STAGE + COLUMNS * L * 4) + warp / 2 * C * 2;
+    float* const mosts = reinterpret_cast<float*>(room + STAGES * STAGE + COLUMNS * L * 4 + COLUMNS / 16 * C * 16);
+
+    // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it, a row a step.
+    const auto stage = [&](int c) {
+        unsigned char* const at = room + c % STAGES * STAGE;
+        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
+        stage_rows<Arch, IMAGE_ROWS<U>, D, KEY_ROW<D>, THREADS>(at, image);
+        const size_t own = static_cast<size_t>(c) * value_heads + head;
+        stage_rows<Arch, IMAGE_ROWS<U>, L, MAT_ROW<U>, THREADS>(at + IMAGES, mats + own * IMAGE_ROWS<U> * L);
+        if (tid < L) {
+            Arch::copy_16(at + IMAGES + MATS + 16 * tid, scalars + own * L + tid, 16);
+        } else if (tid == L) {
+            Arch::copy_8(at + IMAGES + MATS + 16 * L, ends + own);
+        }
+    };
+    const auto stage_values = [&](int c) {
+        for (int p = lane; p < 2 * L; p += 32) {
+            const int step = p / 2, t = c * C + step / U;
+            const bool on = t < tokens;
+            const float* const from =
+                values_in + (on ? t : 0) * value_width + (step % U * value_heads + head) * V + column0;
+            Arch::copy_16(values + 4 * p, from + 8 * (p % 2), on ? 16 : 0);
+        }
+    };
+    // Shows the warp's magnitude `most` of kind `kind` to its pair, whose larger one `larger` gives a barrier later.
+    const auto show = [&](int kind, float most) {
+        if (lane == 0) {
+            mosts[4 * warp + kind] = most;
+        }
+    };
+    const auto larger = [&](int kind, float most) { return fmaxf(most, mosts[4 * (warp ^ 1) + kind]); };
+    const auto joint = [&](int kind, float most) {
+        show(kind, most);
+        two_warps_sync(1 + warp / 2);
+        return larger(kind, most);
+    };
+
+    float m[D / 16][4];
+    float* const matrix = state + static_cast<size_t>(head) * D * V;
+    move_tiles<D, V, U>(m, matrix, two, false);
+    // Lane l convolves value column l % 8 of every update over the chunk's tokens PART * (l / 8) on.
+    float w[U][K], window[U][K - 1];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const size_t channel = static_cast<size_t>(KEYED) * key_heads + (u * value_heads + head) * V + column;
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            w[u][i] = conv[channel * K + i];
+        }
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            window[u][i] = history[(static_cast<size_t>(head) * (K - 1) + i) * ALL + KEYED + u * V + column];
+        }
+    }
+    const float scale[2] = {norm[two], norm[two + 1]};
+    const uint32_t before = last_posted<V, U>(sums, head, value_heads, first);
+    stage(0);
+    stage_values(0);
+    Arch::copies_grouped();
+
+    for (int c = 0; c < chunks; ++c) {
+        const int t0 = c * C, n = min(C, tokens - t0);
+        const uint32_t number = before + 1 + c;
+        const unsigned char* const at = room + c % STAGES * STAGE;
+        const float m_most = most_of(m);
+        show(0, m_most);
+        Arch::copies_landed();
+        __syncthreads();
+        const int es = scale_for(larger(0, m_most));
+        if (STAGES > 1 && c + 1 < chunks) {
+            stage(c + 1);
+        }
+
+        // The values convolved in place, then read in the layout of the products.
+        {
+            float x[U][PART], earlier[U][K - 1];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+#pragma unroll
+                for (int i = 0; i < PART; ++i) {
+                    x[u][i] = values[((PART * quarter + i) * U + u) * 8 + lane % 8];
+                }
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    earlier[u][i] = quarter == 0 ? window[u][i]
+                                                 : values[((PART * quarter - (K - 1) + i) * U + u) * 8 + lane % 8];
+                }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+#pragma unroll
+                for (int i = 0; i < PART; ++i) {
+                    float sum = w[u][K - 1] * x[u][i];
+#pragma unroll
+                    for (int j = 0; j < K - 1; ++j) {
+                        sum = fmaf(w[u][j], i + j >= K - 1 ? x[u][i + j - (K - 1)] : earlier[u][i + j], sum);
+                    }
+                    values[((PART * quarter + i) * U + u) * 8 + lane % 8] = __fdividef(sum, 1.0f + __expf(-sum));
+                }
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    window[u][i] = __shfl_sync(0xffffffffu, x[u][PART - (K - 1) + i], 24 + lane % 8);
+                }
+            }
+        }
+        __syncwarp();
+        float v[L / 16][4];
+#pragma unroll
+        for (int nt = 0; nt < L / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; e += 2) {
+                const float2 both = *reinterpret_cast<const float2*>(values + (16 * nt + row + 4 * e) * 8 + pair);
+                v[nt][e] = both.x;
+                v[nt][e + 1] = both.y;
+            }
+        }
+        __syncwarp();
+        if (c + 1 < chunks) {
+            stage_values(c + 1);
+        }
+        Arch::copies_grouped();
+
+        // The output gates of the lane's outputs.
+        float z[C / 16][4];
+#pragma unroll
+        for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int t = 16 * nt + row + 8 * (e / 2);
+                z[nt][e] = t < n ? output_gates[(t0 + t) * gate_width + head * V + two + e % 2] : 0.0f;
+            }
+        }
+        float qs[C / 16][4], d[L / 16][4];
+        const float d_most = chunk_reads<Arch, D, U>(m, at, es, v, joint, qs, d);
+
+        // Each token's squares summed over the pair's 16 columns: those 8 apart, then 4, 2 and 1 apart.
+        float squares[C / 16][4];
+#pragma unroll
+        for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float other = __shfl_xor_sync(0xffffffffu, qs[nt][e], 2);
+                squares[nt][e] = fmaf(qs[nt][e], qs[nt][e], other * other);
+            }
+            if (warp % 2 == 1 && lane % 4 < 2) {
+#pragma unroll
+                for (int e = 0; e < 4; e += 2) {
+                    halves_of[(16 * nt + row + 4 * e) * 2 + lane % 4] = {squares[nt][e], squares[nt][e + 1]};
+                }
+            }
+        }
+        two_warps_sync(1 + warp / 2);
+        Posted* const posts = posts_of<V, U>(sums, number, head, value_heads);
+        if (warp % 2 == 0) {
+#pragma unroll
+            for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; e += 2) {
+                    const int t = 16 * nt + row + 4 * e;
+                    const float2 others = halves_of[t * 2 + lane % 2];
+                    float a = squares[nt][e] + others.x, b = squares[nt][e + 1] + others.y;
+                    a += __shfl_xor_sync(0xffffffffu, a, 1);
+                    b += __shfl_xor_sync(0xffffffffu, b, 1);
+                    if (lane % 4 == 0) {
+                        post(posts + t * (V / 16) + column0 / 16, {a + b, number});
+                    }
+                }
+            }
+        }
+        chunk_updates<Arch, D, U>(m, at, d, d_most);
+
+        // Each token's output normed over the head's columns, once all of them are posted.
+#pragma unroll
+        for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; e += 2) {
+                const int t = 16 * nt + row + 4 * e;
+                const float sum = posted<V>(posts + t * (V / 16), number);
+                if (t < n) {
+                    const float by = rsqrtf(sum / V + eps);
+                    y.put_pair(((t0 + t) * static_cast<size_t>(value_heads) + head) * V + two,
+                               qs[nt][e] * by * scale[0] * sigmoid_of(z[nt][e]),
+                               qs[nt][e + 1] * by * scale[1] * sigmoid_of(z[nt][e + 1]));
+                }
+            }
+        }
+        if (STAGES == 1 && c + 1 < chunks) {
+            __syncthreads();
+            stage(c + 1);
+        }
+    }
+
+    move_tiles<D, V, U>(m, matrix, two, true);
+    leave_history<D, V, U, K, THREADS>(history, queries, keys_in, values_in, head, key, key_heads, value_heads, tokens,
+                                       query_width, key_width, value_width, first, column);
+}
+
+// `delta_walk` for a net that gates first, in blocks whose first COLUMNS / 8 warps go through the chunks and are helped
+// by as many: these stage the next chunk's inputs, convolve its values and write the outputs of the one before.
+template <Architecture Arch, int D, int V, int U, int K, int COLUMNS>
+__device__ __forceinline__ void delta_helped(
+    const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,
+    const float* __restrict__ output_gates, const float* __restrict__ conv, const float* __restrict__ norm,
+    const __half* __restrict__ keys, const __half* __restrict__ mats, const float4* __restrict__ scalars,
+    const float2* __restrict__ ends, float* __restrict__ history, float* __restrict__ state, Written y, int key_heads,
+    int value_heads, int tokens, size_t query_width, size_t key_width, size_t value_width, size_t gate_width, float eps,
+    Posted* sums) {
+    constexpr int C = CHUNK<U>, L = STEPS<U>, PART = C / 4, TURNS = C / 16, WARPS = COLUMNS / 8, THREADS = 32 * WARPS;
+    constexpr int ALL = CHANNELS<D, V, U>, KEYED = (1 + U) * D;
+    constexpr int IMAGES = IMAGE_ROWS<U> * KEY_ROW<D>, MATS = IMAGE_ROWS<U> * MAT_ROW<U>;
+    constexpr int STAGE = STAGE_BYTES<D, U>, STAGES = CHUNK_STAGES<Arch>;
+    static_assert(C % 16 == 0 && L < THREADS && PART >= K - 1 && WARPS % 2 == 0, "tiles, and a thread a scalar");
+    static_assert(V % COLUMNS == 0, "blocks of one head");
+    extern __shared__ __align__(16) unsigned char room[];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32 % WARPS, row = lane / 4, pair = 2 * (lane % 4);
+    const int head = blockIdx.x / (V / COLUMNS), key = head % key_heads, first = blockIdx.x % (V / COLUMNS) * COLUMNS;
+    // The first column of the warp's pair, the thread's of the convolution, and the first of its two of the products.
+    const int column0 = first + 16 * (warp / 2), quarter = lane / 8;
+    const int column = column0 + 4 * (warp % 2) + lane % 8 + lane % 8 / 4 * 4;
+    const int two = column0 + 4 * (warp % 2) + pair + pair / 4 * 4;
+    const int chunks = (tokens + C - 1) / C;
+    // The warp's convolved values by step, its pair's reads of the matrix in two chunks by token, and the magnitudes.
+    float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * L * 8;
+    float* const reads = reinterpret_cast<float*>(room + STAGES * STAGE + COLUMNS * L * 4) + warp / 2 * C * 16;
+    float* const mosts = reinterpret_cast<float*>(room + STAGES * STAGE + COLUMNS * L * 4 + 2 * COLUMNS * C * 4);
+    // Waits for the warp that takes this one's values or gives it them.
+    const auto hand_sync = [&] { two_warps_sync(1 + WARPS / 2 + warp); };
+
+    if (threadIdx.x / 32 >= WARPS) {
+        const int helper = threadIdx.x - THREADS;
+        // The thread's pieces of a chunk's inputs from `delta_prep`: `fetch` starts the copy of chunk `c`'s to its
+        // stage, or where there is one stage holds them in registers until `place` puts them there.
+        constexpr int KEY_PIECES = D / 8, MAT_PIECES = L / 8, KEY_ROWS = THREADS / KEY_PIECES;
+        constexpr int KEYS_EACH = (IMAGE_ROWS<U> * KEY_PIECES + THREADS - 1) / THREADS;
+        constexpr int MATS_EACH = (IMAGE_ROWS<U> * MAT_PIECES + THREADS - 1) / THREADS;
+        static_assert(THREADS % KEY_PIECES == 0, "whole rows of the images at once");
+        uint4 fetched[STAGES == 1 ? KEYS_EACH + MATS_EACH + 1 : 1];
+        float2 fetched_ends = {};
+        const auto pieces = [&](int c, const auto& move, const auto& move_ends) {
+            unsigned char* const at = room + c % STAGES * STAGE;
+            const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
+#pragma unroll
+            for (int i = 0; i < KEYS_EACH; ++i) {
+                const int r = i * KEY_ROWS + helper / KEY_PIECES, piece = helper % KEY_PIECES;
+                move(i, at + r * KEY_ROW<D> + piece * 16, image + r * D + piece * 8, r < IMAGE_ROWS<U>);
+            }
+            const size_t own = static_cast<size_t>(c) * value_heads + head;
+            const __half* const mat = mats + own * IMAGE_ROWS<U> * L;
+#pragma unroll
+            for (int i = 0; i < MATS_EACH; ++i) {
+                const int p = i * THREADS + helper;
+                move(KEYS_EACH + i, at + IMAGES + p / MAT_PIECES * MAT_ROW<U> + p % MAT_PIECES * 16, mat + p * 8,
+                     p < IMAGE_ROWS<U> * MAT_PIECES);
+            }
+            move(KEYS_EACH + MATS_EACH, at + IMAGES + MATS + 16 * helper, scalars + own * L + helper, helper < L);
+            if (helper == L) {
+                move_ends(at + IMAGES + MATS + 16 * L, ends + own);
+            }
+        };
+        const auto fetch = [&](int c) {
+            if constexpr (STAGES > 1) {
+                pieces(
+                    c,
+                    [&](int, unsigned char* to, const void* from, bool on) {
+                        if (on) {
+                            Arch::copy_16(to, from, 16);
+                        }
+                    },
+                    [&](unsigned char* to, const float2* from) { Arch::copy_8(to, from); });
+                Arch::copies_grouped();
+            } else {
+                pieces(
+                    c,
+                    [&](int i, unsigned char*, const void* from, bool on) {
+                        fetched[i] = on ? *static_cast<const uint4*>(from) : make_uint4(0, 0, 0, 0);
+                    },
+                    [&](unsigned char*, const float2* from) { fetched_ends = *from; });
+            }
+        };
+        const auto place = [&](int c) {
+            if constexpr (STAGES == 1) {
+                pieces(
+                    c,
+                    [&](int i, unsigned char* to, const void*, bool on) {
+                        if (on) {
+                            *reinterpret_cast<uint4*>(to) = fetched[i];
+                        }
+                    },
+                    [&](unsigned char* to, const float2*) { *reinterpret_cast<float2*>(to) = fetched_ends; });
+            }
+        };
+
+        // Lane l convolves value column l % 8 of every update over the chunk's tokens PART * (l / 8) on.
+        float w[U][K], window[U][K - 1], x[U][PART];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const size_t channel = static_cast<size_t>(KEYED) * key_heads + (u * value_heads + head) * V + column;
+#pragma unroll
+            for (int i = 0; i < K; ++i) {
+                w[u][i] = conv[channel * K + i];
+            }
+#pragma unroll
+            for (int i = 0; i < K - 1; ++i) {
+                window[u][i] = history[(static_cast<size_t>(head) * (K - 1) + i) * ALL + KEYED + u * V + column];
+            }
+        }
+        const auto load_values = [&](int c) {
+#pragma unroll
+            for (int i = 0; i < PART; ++i) {
+                const int t = c * C + PART * quarter + i;
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    x[u][i] = t < tokens ? values_in[t * value_width + (u * value_heads + head) * V + column] : 0.0f;
+                }
+            }
+        };
+        const auto convolve = [&] {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                float earlier[K - 1], sum[PART];
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    const float last = __shfl_sync(0xffffffffu, x[u][PART - (K - 1) + i], (lane + 24) % 32);
+                    earlier[i] = quarter == 0 ? window[u][i] : last;
+                    window[u][i] = last;
+                }
+#pragma unroll
+                for (int i = 0; i < PART; ++i) {
+                    sum[i] = w[u][K - 1] * x[u][i];
+#pragma unroll
+                    for (int j = 0; j < K - 1; ++j) {
+                        sum[i] = fmaf(w[u][j], i + j >= K - 1 ? x[u][i + j - (K - 1)] : earlier[i + j], sum[i]);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < PART; ++i) {
+                    x[u][i] = __fdividef(sum[i], 1.0f + __expf(-sum[i]));
+                }
+            }
+        };
+        const auto put_values = [&] {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+#pragma unroll
+                for (int i = 0; i < PART; ++i) {
+                    values[((PART * quarter + i) * U + u) * 8 + lane % 8] = x[u][i];
+                }
+            }
+        };
+
+        // The outputs: lanes 4 r on hold those of token 8 (warp % 2) + r, or 16 further on, in columns `of_head`, the
+        // next, and 8 further on.
+        const int token0 = 8 * (warp % 2) + row, of_head = column0 + pair;
+        const float* const norms = norm + head * V + of_head;
+        const float scale[4] = {norms[0], norms[1], norms[8], norms[9]};
+        float z[TURNS][4], o[TURNS][4];
+        const auto load_gates = [&](int c) {
+#pragma unroll
+            for (int n = 0; n < TURNS; ++n) {
+                const int t = c * C + 16 * n + token0;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    z[n][e] = t < tokens ? output_gates[t * gate_width + head * V + of_head + e % 2 + e / 2 * 8] : 0.0f;
+                }
+            }
+        };
+        const auto gate_and_post = [&](int c, uint32_t number) {
+            Posted* const posts = posts_of<V, U>(sums, number, head, value_heads);
+#pragma unroll
+            for (int n = 0; n < TURNS; ++n) {
+                const int t = 16 * n + token0;
+                const float2* const from = reinterpret_cast<const float2*>(reads + c % 2 * COLUMNS * C + t * 16 + pair);
+                const float2 low = from[0], high = from[4];
+                o[n][0] = low.x, o[n][1] = low.y, o[n][2] = high.x, o[n][3] = high.y;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    o[n][e] *= __fdividef(z[n][e], 1.0f + __expf(-z[n][e]));
+                }
+                // The squares of the pair's 16 columns: those 8 apart, then 4, 2 and 1 apart.
+                float a = fmaf(o[n][0], o[n][0], o[n][2] * o[n][2]), b = fmaf(o[n][1], o[n][1], o[n][3] * o[n][3]);
+#pragma unroll
+                for (int offset = 2; offset > 0; offset /= 2) {
+                    a += __shfl_xor_sync(0xffffffffu, a, offset);
+                    b += __shfl_xor_sync(0xffffffffu, b, offset);
+                }
+                if (lane % 4 == 0) {
+                    post(posts + t * (V / 16) + column0 / 16, {a + b, number});
+                }
+            }
+        };
+        const auto put_outputs = [&](int c, uint32_t number) {
+            const Posted* const posts = posts_of<V, U>(sums, number, head, value_heads);
+#pragma unroll
+            for (int n = 0; n < TURNS; ++n) {
+                const int t = 16 * n + token0;
+                const float sum = posted<V>(posts + t * (V / 16), number);
+                if (c * C + t < tokens) {
+                    const float by = rsqrtf(sum / V + eps);
+                    const size_t to = (static_cast<size_t>(c * C + t) * value_heads + head) * V + of_head;
+                    y.put_pair(to, o[n][0] * by * scale[0], o[n][1] * by * scale[1]);
+                    y.put_pair(to + 8, o[n][2] * by * scale[2], o[n][3] * by * scale[3]);
+                }
+            }
+        };
+
+        const uint32_t before = last_posted<V, U>(sums, head, value_heads, first);
+        fetch(0);
+        load_values(0);
+        convolve();
+        put_values();
+        if (STAGES == 1) {
+            place(0);
+        }
+        for (int c = 0; c <= chunks; ++c) {
+            Arch::copies_landed();
+            __syncthreads();
+            const bool next = c + 1 < chunks;
+            if (next) {
+                fetch(c + 1);
+                load_values(c + 1);
+            }
+            if (c > 0) {
+                gate_and_post(c - 1, before + c);
+            }
+            if (next) {
+                convolve();
+            }
+            if (c < chunks) {
+                load_gates(c);
+                hand_sync();
+            }
+            if (next) {
+                put_values();
+            }
+            if (c > 0) {
+                put_outputs(c - 1, before + c);
+            }
+            if (STAGES == 1 && next) {
+                __syncthreads();
+                place(c + 1);
+            }
+        }
+        return;
+    }
+
+    // Shows the warp's magnitude `most` of kind `kind` to its pair, whose larger one `larger` gives a barrier later.
+    const auto show = [&](int kind, float most) {
+        if (lane == 0) {
+            mosts[4 * warp + kind] = most;
+        }
+    };
+    const auto larger = [&](int kind, float most) { return fmaxf(most, mosts[4 * (warp ^ 1) + kind]); };
+    const auto joint = [&](int kind, float most) {
+        show(kind, most);
+        two_warps_sync(1 + warp / 2);
+        return larger(kind, most);
+    };
+    float m[D / 16][4];
+    float* const matrix = state + static_cast<size_t>(head) * D * V;
+    move_tiles<D, V, U>(m, matrix, two, false);
+    for (int c = 0; c < chunks; ++c) {
+        const unsigned char* const at = room + c % STAGES * STAGE;
+        const float m_most = most_of(m);
+        show(0, m_most);
+        __syncthreads();
+        const int es = scale_for(larger(0, m_most));
+        float v[L / 16][4], qs[C / 16][4], d[L / 16][4];
+#pragma unroll
+        for (int nt = 0; nt < L / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; e += 2) {
+                const float2 both = *reinterpret_cast<const float2*>(values + (16 * nt + row + 4 * e) * 8 + pair);
+                v[nt][e] = both.x;
+                v[nt][e + 1] = both.y;
+            }
+        }
+        hand_sync();
+        const float d_most = chunk_reads<Arch, D, U>(m, at, es, v, joint, qs, d);
+#pragma unroll
+        for (int nt = 0; nt < C / 16; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; e += 2) {
+                float* const to = reads + c % 2 * COLUMNS * C + (16 * nt + row + 4 * e) * 16 + two % 16;
+                *reinterpret_cast<float2*>(to) = {qs[nt][e], qs[nt][e + 1]};
+            }
+        }
+        chunk_updates<Arch, D, U>(m, at, d, d_most);
+        if (STAGES == 1 && c + 1 < chunks) {
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+    move_tiles<D, V, U>(m, matrix, two, true);
+    leave_history<D, V, U, K, THREADS>(history, queries, keys_in, values_in, head, key, key_heads, value_heads, tokens,
+                                       query_width, key_width, value_width, first, column);
+}
+
+// The kernel of FORM, `delta_walk` or `delta_helped`, in blocks of THREADS threads.
+#define DELTA_WALK(Arch, NAME, FORM, THREADS, D, V, U, K, COLUMNS)                                                   \
+    extern "C" __global__ void __launch_bounds__(THREADS, 1) delta_walk_##NAME(                                      \
+        const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,   \
+        const float* __restrict__ output_gates, const float* __restrict__ conv, const float* __restrict__ norm,      \
+        const __half* __restrict__ keys, const __half* __restrict__ mats, const float4* __restrict__ scalars,        \
+        const float2* __restrict__ ends, float* __restrict__ history, float* __restrict__ state, Written y,          \
+        int key_heads, int value_heads, int tokens, int query_width, int key_width, int value_width, int gate_width, \
+        float eps, Posted* sums) {                                                                                   \
+        FORM<Arch, D, V, U, K, COLUMNS>(queries, keys_in, values_in, output_gates, conv, norm, keys, mats, scalars,  \
+                                        ends, history, state, y, key_heads, value_heads, tokens, query_width,        \
+                                        key_width, value_width, gate_width, eps, sums);                              \
+    }

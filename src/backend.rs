@@ -529,23 +529,41 @@ pub(crate) enum DeltaNet {
 }
 
 /// How a GPU runs many tokens of a delta net.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 #[cfg_attr(
     not(feature = "cuda"),
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
-pub(crate) enum DeltaMany<K = Entry> {
-    /// From `from` tokens on in chunks on the tensor cores: `prep` works out each chunk's
-    /// normalized keys and queries, and its matrices and scalars by value head, then `walk` takes
-    /// each value head through its chunks in order, a block with `shared` bytes of shared memory.
-    Chunks {
-        prep: K,
-        walk: K,
-        from: usize,
-        shared: u32,
-    },
+pub(crate) enum DeltaMany {
+    /// In chunks on the tensor cores.
+    Chunks(DeltaChunks),
     /// A token at a time, as a few of them.
     Steps,
+}
+
+/// The kernels that run many tokens of a delta net in chunks.
+#[derive(Clone, Copy)]
+pub(crate) struct DeltaChunks {
+    /// Works out each chunk's normalized keys and queries, and its matrices and scalars by value head.
+    pub(crate) prep: Entry,
+    /// Takes the value heads through the chunks in order, a block a head.
+    pub(crate) whole: DeltaWalk,
+    /// Takes them split into blocks of some columns, for a GPU that runs all the blocks at once.
+    pub(crate) split: DeltaWalk,
+    /// The fewest tokens that take less time in chunks than one after another.
+    pub(crate) from: usize,
+}
+
+/// A kernel that takes columns of value heads through a call's chunks.
+#[derive(Clone, Copy)]
+pub(crate) struct DeltaWalk {
+    pub(crate) kernel: Entry,
+    /// Columns a block takes of a value head.
+    pub(crate) columns: usize,
+    /// Threads of a block.
+    pub(crate) threads: u32,
+    /// Bytes of shared memory a block takes.
+    pub(crate) shared: u32,
 }
 
 /// How a GPU attends with heads 512 wide, in whole blocks of 32.

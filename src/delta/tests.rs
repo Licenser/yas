@@ -1,7 +1,8 @@
 use super::{
-    Delta, DeltaRules, DeltaSizes, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
+    Chunks, Delta, DeltaRules, DeltaSizes, DeltaState, DeltaSteps, DeltaWeights, OutputGate,
+    Projected,
 };
-use crate::backend::DeltaMany;
+use crate::backend::{DeltaMany, DeltaNet};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
 use crate::products::{ReadAs, Written};
 use crate::sequence::fixture::{Only, only};
@@ -448,6 +449,65 @@ fn chunked_calls_match_the_reference() {
     matches_the_reference(THRICE, &[60, 1, 30], HALVES);
 }
 
+/// Value heads split over blocks give the bits of whole ones, call after call: the outputs in f32 and in
+/// f16, the history and the matrices.
+#[test]
+fn split_heads_give_the_bits_of_whole_ones() {
+    let several = DeltaSizes {
+        key_heads: 2,
+        value_heads: 6,
+        ..MODEL.0
+    };
+    for (net, sizes, rules) in [
+        (DeltaNet::Once, several, MODEL.1),
+        (DeltaNet::Thrice, THRICE.0, THRICE.1),
+    ] {
+        let calls = [70, 1, 40, 33];
+        let mut rng = StdRng::seed_from_u64(5);
+        let weights = Weights::drawn((sizes, rules), &mut rng);
+        let (projected, gates) = inputs(sizes, calls.iter().sum(), &mut rng);
+        for gpu in each_architecture() {
+            let DeltaMany::Chunks(form) = gpu.backend().delta_many(net) else {
+                continue;
+            };
+            let on_gpu = weights.on(gpu);
+            let ran = |split, read_as| {
+                let mut delta = Delta::new(gpu, sizes, rules).unwrap();
+                delta.chunks = Some(Chunks::by(gpu, sizes, &form, split).unwrap());
+                let mut state = state(&delta);
+                let held = &mut state.parts_mut().held;
+                let mut at = 0;
+                let outputs = calls.map(|tokens| {
+                    let up = |values: &[f32], width: usize| {
+                        let rows = at * width..(at + tokens) * width;
+                        gpu.upload(&values[rows]).unwrap()
+                    };
+                    let (projected, gates) =
+                        (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
+                    at += tokens;
+                    let rows = Projected::Together(&projected);
+                    let held = (&mut *held, None);
+                    let y = delta.forward(&on_gpu, rows, &gates, tokens, held, read_as);
+                    match y.unwrap() {
+                        Written::Halves(y) => {
+                            let y = gpu.download(&y).unwrap();
+                            y.into_iter().map(|v| u32::from(v.to_bits())).collect()
+                        }
+                        y => bits(&gpu.download(&y.into_floats()).unwrap()),
+                    }
+                });
+                let held = [held.history.on_gpu(), held.recurrent.on_gpu()]
+                    .map(|part| bits(&gpu.download(part).unwrap()));
+                (outputs, held)
+            };
+            for read_as in [ReadAs::Floats, ReadAs::Halves] {
+                let same = ran(true, read_as) == ran(false, read_as);
+                assert!(same, "{:?} {sizes:?} {read_as:?}", gpu.architecture());
+            }
+        }
+    }
+}
+
 /// Projections in rows of their own give the bits of those in one row, to the outputs and to the
 /// state, a token at a time and in chunks.
 #[test]
@@ -575,12 +635,12 @@ fn halves_written_are_the_floats_rounded() {
             };
             let ((floats, want), (halves, got)) = (ran(ReadAs::Floats), ran(ReadAs::Halves));
             let floats = gpu.download(&floats.into_floats()).unwrap();
-            match (&halves, &delta.many) {
+            match (&halves, &delta.chunks) {
                 (Written::Halves(halves), _) => {
                     let rounded: Vec<_> = floats.into_iter().map(f16::from_f32).collect();
                     assert!(gpu.download(halves).unwrap() == rounded, "{sizes:?}");
                 }
-                (_, DeltaMany::Steps) => {}
+                (_, None) => {}
                 _ => panic!("outputs in f16"),
             }
             assert!(got == want, "{sizes:?}");

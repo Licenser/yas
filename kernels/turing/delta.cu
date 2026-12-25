@@ -5,3 +5,5 @@
 
 DELTA_CHUNKS(Turing, 128, 128, 128, 1, 4, Gate::LAST)
 DELTA_CHUNKS(Turing, 128_64_3, 128, 64, 3, 4, Gate::FIRST)
+DELTA_WALK(Turing, 128, delta_walk, 256, 128, 128, 1, 4, 64)
+DELTA_WALK(Turing, 128_64_3, delta_helped, 256, 128, 64, 3, 4, 32)

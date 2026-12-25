@@ -68,6 +68,7 @@ impl Backend for Ada {
     }
 
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
+        // TODO: time the walk with split value heads on an Ada card.
         Ampere.delta_many(net)
     }
 

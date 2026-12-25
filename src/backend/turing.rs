@@ -2,9 +2,9 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, few_bit, float_reads_shared, floats,
-    head_rows, levels, reads, rotated, row_and_tiles,
+    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
+    ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, few_bit,
+    float_reads_shared, floats, head_rows, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -70,13 +70,6 @@ macro_rules! whole {
 /// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
 /// `TileAttention::BYTES`.
 const ATTEND_SHARED: u32 = 35_456;
-
-/// Bytes of shared memory a block of [`DeltaMany::Chunks`]' walk takes, the kernels'
-/// `CHUNKS_BYTES<Arch, 128, 128, 1>`.
-const CHUNKS_SHARED: u32 = 51_728;
-
-/// As [`CHUNKS_SHARED`] for three updates a token, the kernels' `CHUNKS_BYTES<Arch, 128, 64, 3>`.
-const CHUNKS_SHARED_THRICE: u32 = 56_336;
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
@@ -281,20 +274,40 @@ impl Backend for Turing {
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
         match net {
             DeltaNet::Small => DeltaMany::Steps,
-            DeltaNet::Once => DeltaMany::Chunks {
+            DeltaNet::Once => DeltaMany::Chunks(DeltaChunks {
                 prep: delta::DELTA_PREP_128,
-                walk: delta::DELTA_CHUNKS_128,
+                whole: DeltaWalk {
+                    kernel: delta::DELTA_CHUNKS_128,
+                    columns: 128,
+                    threads: 256,
+                    shared: 51_728,
+                },
+                split: DeltaWalk {
+                    kernel: delta::DELTA_WALK_128,
+                    columns: 64,
+                    threads: 256,
+                    shared: 44_688,
+                },
                 // The two forms measure alike at 24 tokens.
                 from: 24,
-                shared: CHUNKS_SHARED,
-            },
-            DeltaNet::Thrice => DeltaMany::Chunks {
+            }),
+            DeltaNet::Thrice => DeltaMany::Chunks(DeltaChunks {
                 prep: delta::DELTA_PREP_128_64_3,
-                walk: delta::DELTA_CHUNKS_128_64_3,
+                whole: DeltaWalk {
+                    kernel: delta::DELTA_CHUNKS_128_64_3,
+                    columns: 64,
+                    threads: 128,
+                    shared: 56_336,
+                },
+                split: DeltaWalk {
+                    kernel: delta::DELTA_WALK_128_64_3,
+                    columns: 32,
+                    threads: 256,
+                    shared: 54_096,
+                },
                 // The two forms measure alike near 24 tokens of 24 heads, and at 48 of 40.
                 from: 48,
-                shared: CHUNKS_SHARED_THRICE,
-            },
+            }),
         }
     }
 

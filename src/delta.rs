@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::{DeltaMany, DeltaNet};
+use crate::backend::{DeltaChunks, DeltaMany, DeltaNet, DeltaWalk};
 use crate::gpu::{
     Buffer, Bytes, DeviceRepr, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue, Slice,
     View, int8_row_bytes,
@@ -23,6 +23,9 @@ const REPLAYED: usize = 15;
 
 /// Queries and keys of a chunk, the kernels' `CHUNK_ROWS`.
 const CHUNK_ROWS: usize = 64;
+
+/// Columns whose sum of squares a split walk's blocks post together, as the kernels' `Posted`.
+const POSTED_COLUMNS: usize = 16;
 
 /// The sizes of a layer's delta net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,8 +346,66 @@ pub struct Delta<'g> {
     /// Most tokens whose changes a scan takes a state through again before its own, the kernels'
     /// `SCANNED_BACK`.
     scans_back: usize,
-    /// How it runs many tokens.
-    many: DeltaMany<Function>,
+    /// How it runs many tokens, where not a token at a time.
+    chunks: Option<Chunks>,
+}
+
+/// The kernels that run many tokens of a delta net in chunks, loaded onto its GPU.
+#[derive(Debug)]
+struct Chunks {
+    prep: Function,
+    walk: Function,
+    /// The walk's launch.
+    blocks: LaunchConfig,
+    /// Where the blocks of a walk that splits the value heads post their columns' sums of squares, two
+    /// chunks' of them, with numbers of chunks that go on from call to call.
+    sums: Option<Buffer<u64>>,
+    /// The fewest tokens it runs so.
+    from: usize,
+}
+
+impl Chunks {
+    /// Those of `form` on `gpu` for a net of `sizes`, the value heads split where the GPU runs all the
+    /// blocks of that at once.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot load them or the GPU not hold the sums.
+    fn new(gpu: &Gpu, sizes: DeltaSizes, form: &DeltaChunks) -> Result<Self, GpuError> {
+        let split = &form.split;
+        let function = gpu.function_sharing(split.kernel, split.shared)?;
+        let at_once = split.blocks(sizes) <= gpu.blocks_at_once(&function, split.threads);
+        Self::by(gpu, sizes, form, at_once)
+    }
+
+    /// Those of `form`, with the value heads `split` or whole.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot load them or the GPU not hold the sums.
+    fn by(gpu: &Gpu, sizes: DeltaSizes, form: &DeltaChunks, split: bool) -> Result<Self, GpuError> {
+        debug_assert!(form.from >= TAPS, "a history from the call's last rows");
+        let walk = if split { &form.split } else { &form.whole };
+        let sums = 2 * sizes.chunk_tokens() * sizes.output() / POSTED_COLUMNS;
+        Ok(Self {
+            prep: gpu.function(form.prep)?,
+            walk: gpu.function_sharing(walk.kernel, walk.shared)?,
+            blocks: LaunchConfig {
+                grid_dim: (walk.blocks(sizes), 1, 1),
+                block_dim: (walk.threads, 1, 1),
+                shared_mem_bytes: walk.shared,
+            },
+            sums: split.then(|| gpu.lasting_zeros(sums)).transpose()?,
+            from: form.from,
+        })
+    }
+}
+
+impl DeltaWalk {
+    /// The blocks of a launch over the value heads of `sizes`.
+    fn blocks(&self, sizes: DeltaSizes) -> u32 {
+        count(sizes.output() / self.columns)
+    }
 }
 
 impl<'g> Delta<'g> {
@@ -386,22 +447,9 @@ impl<'g> Delta<'g> {
             heads && sizes.taps == TAPS,
             format!("a delta net of {sizes:?}"),
         )?;
-        let many = match gpu.backend().delta_many(net) {
-            DeltaMany::Chunks {
-                prep,
-                walk,
-                from,
-                shared,
-            } => {
-                debug_assert!(from >= TAPS, "a history from the call's last rows");
-                DeltaMany::Chunks {
-                    prep: gpu.function(prep)?,
-                    walk: gpu.function_sharing(walk, shared)?,
-                    from,
-                    shared,
-                }
-            }
-            DeltaMany::Steps => DeltaMany::Steps,
+        let chunks = match gpu.backend().delta_many(net) {
+            DeltaMany::Chunks(form) => Some(Chunks::new(gpu, sizes, &form)?),
+            DeltaMany::Steps => None,
         };
         Ok(Self {
             gpu,
@@ -411,7 +459,7 @@ impl<'g> Delta<'g> {
             scan,
             replay,
             scans_back: if updates == 1 { 6 } else { 0 },
-            many,
+            chunks,
         })
     }
 
@@ -601,20 +649,13 @@ impl<'g> Delta<'g> {
             }
             steps => steps,
         };
-        match (&self.many, steps) {
-            (
-                DeltaMany::Chunks {
-                    prep,
-                    walk,
-                    from,
-                    shared,
-                },
-                None,
-            ) if tokens >= *from => {
+        let chunks = (self.chunks.as_ref()).filter(|chunks| tokens >= chunks.from);
+        match (chunks, steps) {
+            (Some(chunks), None) => {
                 let halves = read_as == ReadAs::Halves;
                 // SAFETY: the walk writes every token's every output.
                 let mut y = unsafe { Written::unwritten(self.gpu, outputs, halves) }?;
-                self.walk((prep, walk, *shared), weights, inputs, state, &mut y)?;
+                self.walk(chunks, weights, inputs, state, &mut y)?;
                 Ok(y)
             }
             (_, steps) => {
@@ -729,11 +770,11 @@ impl<'g> Delta<'g> {
         Ok(())
     }
 
-    /// The tokens of `inputs` in chunks: each chunk's parts at once, then each head's chunks in
-    /// order.
+    /// The tokens of `inputs` in chunks: each chunk's parts at once, then the value heads through the
+    /// chunks in order.
     fn walk(
         &self,
-        (prep, walk, shared): (&Function, &Function, u32),
+        by: &Chunks,
         weights: &DeltaWeights,
         inputs: &Inputs,
         state: &mut DeltaState,
@@ -754,7 +795,7 @@ impl<'g> Delta<'g> {
         };
         let made = images.len() + matrices.len() + 2 * (scalars.len() + ends.len());
         let [key_heads, value_heads, tokens_in] = [keyed, valued, tokens].map(int);
-        let mut prep = self.gpu.launcher(prep);
+        let mut prep = self.gpu.launcher(&by.prep);
         prep.arg(&inputs.rows[0]).arg(&inputs.rows[1]);
         prep.arg(inputs.gates);
         prep.arg(&weights.conv).arg(&weights.dt).arg(&weights.a);
@@ -784,7 +825,7 @@ impl<'g> Delta<'g> {
         })?;
         let queue = y.queue();
         let (y_at, written) = y.argument(&queue);
-        let mut walk = self.gpu.launcher(walk);
+        let mut walk = self.gpu.launcher(&by.walk);
         for rows in &inputs.rows {
             walk.arg(rows);
         }
@@ -798,17 +839,21 @@ impl<'g> Delta<'g> {
             walk.arg(stride);
         }
         walk.arg(&self.rules.eps);
-        let config = LaunchConfig {
-            grid_dim: (count(valued), 1, 1),
-            block_dim: (count(2 * sizes.value_dim), 1, 1),
-            shared_mem_bytes: shared,
-        };
+        if let Some(sums) = &by.sums {
+            walk.arg(sums);
+        }
         let floats = 2 * sizes.recurrent() + tokens * (2 + sizes.updates) * sizes.output();
         let bytes = floats * size_of::<f32>() + made * size_of::<f16>();
         self.gpu.timed(c"delta_chunks", bytes, || {
-            // SAFETY: a block reads its head's value and gate channels and its key head's parts,
-            // and writes its own history, matrix and outputs.
-            unsafe { walk.launch(config) }?;
+            // SAFETY: a block reads its columns' value and gate channels and its key head's parts, and
+            // writes its own columns of the history, the matrix and the outputs; blocks that wait for
+            // each other's sums all run at once, and the GPU's work queue keeps two launches apart.
+            unsafe {
+                match by.sums {
+                    Some(_) => walk.launch_cooperative(by.blocks),
+                    None => walk.launch(by.blocks),
+                }
+            }?;
             Ok(())
         })?;
         drop(written);

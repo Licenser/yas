@@ -69,6 +69,7 @@ impl Backend for Blackwell {
     }
 
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
+        // TODO: time the walk with split value heads on a Blackwell card.
         Ampere.delta_many(net)
     }
 
