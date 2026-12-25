@@ -54,6 +54,7 @@ impl Architecture {
             (7, 5) => Ok(Self::Turing),
             (8, 9) => Ok(Self::Ada),
             (12, _) => Ok(Self::Blackwell),
+            // TODO: time Blackwell's kernels on capability 9 to 11, which has their instructions.
             (8, 6..=8) | (9.., _) => Ok(Self::Ampere),
             _ => Err(GpuError::Capability(capability)),
         }

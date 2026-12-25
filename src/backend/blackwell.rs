@@ -89,6 +89,7 @@ impl Backend for Blackwell {
     }
 
     fn attention(&self) -> Attention {
+        // TODO: merge a head's slices of keys in a cluster of blocks, as Aether's `attn.cu` does.
         Forms.attention()
     }
 
@@ -127,10 +128,12 @@ impl Backend for Blackwell {
     }
 
     fn attend_wide(&self) -> AttendWide {
+        // TODO: time Ampere's tiles for heads 512 wide on a Blackwell card.
         Forms.attend_wide()
     }
 
     fn index_wide(&self) -> IndexWide {
+        // TODO: time Ampere's tiles for index keys 128 wide on a Blackwell card.
         Forms.index_wide()
     }
 
@@ -147,10 +150,12 @@ impl Backend for Blackwell {
     }
 
     fn many_routes(&self) -> ManyRoutes {
+        // TODO: time Ampere's routes of many tokens on a Blackwell card.
         Forms.many_routes()
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {
+        // TODO: time Ampere's reads of many tokens' streams on a Blackwell card.
         Forms.many_reads()
     }
 
@@ -162,6 +167,7 @@ impl Backend for Blackwell {
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         // TODO: time Ampere's reads on a Blackwell card.
+        // TODO: read a stream a block in a cluster of blocks, as Aether's `hc8_gr.cu` does.
         Forms.reads()
     }
 }
