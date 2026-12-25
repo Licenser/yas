@@ -42,6 +42,41 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
+/// A token's `streams` of `n` floats, each times its float of `by`, added to `from` fused as the kernels do.
+fn summed(streams: &[f32], by: &[f32], n: usize, from: impl Fn(usize) -> f32) -> Vec<f32> {
+    let sum = |j| {
+        let terms = by.iter().zip(streams.chunks_exact(n));
+        terms.fold(from(j), |sum, (by, stream)| by.mul_add(stream[j], sum))
+    };
+    (0..n).map(sum).collect()
+}
+
+/// Floats that a card's norm factor may lie from the CPU's, as it sums squares in f32 and takes its own root.
+const FACTORS_APART: i32 = 32;
+
+/// Whether `row` is `sums` times one factor near that of their norm, each then times its `weight`.
+fn normed_by_one_factor(row: &[f32], sums: &[f32], weight: &[f32], eps: f32) -> bool {
+    let squares: f64 = sums.iter().map(|&sum| f64::from(sum).powi(2)).sum();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a row's floats count far below 2^52"
+    )]
+    let mean = squares / sums.len() as f64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the nearest float is wanted"
+    )]
+    let near = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
+    let fits = |factor: f32| {
+        let normed = (sums.iter().zip(weight)).map(|(sum, weight)| sum * factor * weight);
+        normed
+            .zip(row)
+            .all(|(want, got)| want.to_bits() == got.to_bits())
+    };
+    let factor = |apart| f32::from_bits(near.to_bits().wrapping_add_signed(apart));
+    (-FACTORS_APART..=FACTORS_APART).any(|apart| fits(factor(apart)))
+}
+
 /// Any of the forms in which products read rows.
 fn forms() -> impl Strategy<Value = Forms> {
     let roundings = subsequence(vec![Rounding::Plain, Rounding::Rotated], 0..=2);
@@ -191,9 +226,7 @@ proptest! {
         }
     }
 
-    /// A read of a token's streams is the norm of their weighted sum, to the same bits among any
-    /// number of tokens and in any forms; a write leaves in each stream the weighted sum of them all
-    /// and the update: for the counts of streams that the kernels have loops for, and for more.
+    /// A read gives the CPU's sums times one factor a token and the norm, and a write the CPU's bits.
     #[test]
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
@@ -207,35 +240,30 @@ proptest! {
         let drawn = |nth: u64, len, scale| values(seed.wrapping_add(nth), len, scale);
         let streams = drawn(0, tokens * count * n, 3.0);
         let (by, weight) = (drawn(1, count, 2.0), drawn(2, n, 1.5));
-        let sum_of = |token: usize, by: &[f32], j: usize| -> f32 {
-            by.iter().enumerate().map(|(c, w)| w * streams[(token * count + c) * n + j]).sum()
-        };
-        let read: Vec<f32> = (0..tokens)
-            .flat_map(|t| norm(&(0..n).map(|j| sum_of(t, &by, j)).collect::<Vec<_>>(), &weight, 1e-5))
-            .collect();
         let up = |x: &[f32]| gpu.upload(x).unwrap();
         let mut on_gpu = up(&streams);
-        let (by, weight) = (up(&by), up(&weight));
-        let reads = StreamRead { weights: &by, norm: &weight, eps: 1e-5 };
+        let (by_on_gpu, norm) = (up(&by), up(&weight));
+        let reads = StreamRead { weights: &by_on_gpu, norm: &norm, eps: 1e-5 };
         let alone = kernels.read_streams(&on_gpu, &reads, Forms::FLOATS).unwrap().into_floats();
         let got = gpu.download(&alone).unwrap();
-        assert_close(&got, &read, 1e-4, "read");
+        for (nth, (row, token)) in got.chunks_exact(n).zip(streams.chunks_exact(count * n)).enumerate() {
+            let sums = summed(token, &by, n, |_| 0.0);
+            prop_assert!(normed_by_one_factor(row, &sums, &weight, 1e-5), "read of token {}", nth);
+        }
         let among = kernels.read_streams(&up(&streams.repeat(64)), &reads, Forms::FLOATS).unwrap().into_floats();
         prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..got.len()]));
         let forms = rounded_in_whole_runs(forms, n);
         let formed = kernels.read_streams(&on_gpu, &reads, forms).unwrap();
         prop_assert_eq!(rows_in(gpu, &formed), rows_in(gpu, &Formed::of(gpu, &alone, n, forms)), "{:?}", forms);
         let (update, weights) = (drawn(3, tokens * n, 3.0), drawn(4, count * (count + 1), 1.5));
-        let mut written = streams.clone();
-        for t in 0..tokens {
-            for (c, by) in weights.chunks_exact(count + 1).enumerate() {
-                for j in 0..n {
-                    written[(t * count + c) * n + j] = sum_of(t, &by[..count], j) + by[count] * update[t * n + j];
-                }
-            }
-        }
+        let written: Vec<f32> = (streams.chunks_exact(count * n).zip(update.chunks_exact(n)))
+            .flat_map(|(token, update)| {
+                let turned = |by: &[f32]| summed(token, &by[..count], n, |j| by[count] * update[j]);
+                weights.chunks_exact(count + 1).flat_map(turned).collect::<Vec<_>>()
+            })
+            .collect();
         kernels.write_streams(&mut on_gpu, &up(&update), &up(&weights), n).unwrap();
-        assert_close(&gpu.download(&on_gpu).unwrap(), &written, 1e-5, "written");
+        prop_assert_eq!(bits(&gpu.download(&on_gpu).unwrap()), bits(&written), "written");
     }
 
     /// Rows and those beside them, written to the streams and then read once or twice in one launch,
