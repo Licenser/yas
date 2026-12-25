@@ -29,6 +29,7 @@ macro_rules! opencl_backend {
                 // TODO: time tiles of 256 tokens, Turing's `Many::Wider`, on an Arc card.
                 match kind {
                     // TODO: multiply several rows of floats a warp, as CUDA's `rows_a_warp` does.
+                    // TODO: issue the float tiles' loads a step ahead, as CUDA's `tiled_products` does.
                     WeightType::F32 => floats!(matrix, F32, Many::Tiles),
                     WeightType::F16 => floats!(matrix, F16, Many::Tiles),
                     WeightType::BF16 => floats!(matrix, BF16, Many::Tiles),

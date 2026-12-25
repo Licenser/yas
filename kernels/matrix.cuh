@@ -423,41 +423,58 @@ __device__ __forceinline__ void floats_at(const float* at, float (&v)[N]) {
     }
 }
 
-// Writes the products of 64 rows with 16 `A` tokens, a block of 256 threads each taking `A` tokens of
-// 4 rows; `load(row, col, v)` decodes 8 values of a row, from a column that is a multiple of 8.
-template <int A, typename Load>
-__device__ __forceinline__ void tiled_products(Load load, const float* x, float* out, int rows, int cols,
-                                               int tokens) {
-    constexpr int TILE_TOKENS = 16 * A;
+// Writes the products of 64 rows with 16 `A` tokens, a block of 256 threads each taking `A` tokens of 4 rows;
+// `fetch(row, col)` loads 8 values of a row from a column that is a multiple of 8, `decode(raw, v)` makes them floats.
+template <int A, typename Fetch, typename Decode>
+__device__ __forceinline__ void tiled_products(Fetch fetch, Decode decode, const float* x, float* out, int rows,
+                                               int cols, int tokens) {
+    constexpr int TILE_TOKENS = 16 * A, LOADS = A / 2;
     // A step's columns of the tokens and the rows, transposed; the padding spreads the stores' banks.
     __shared__ __align__(16) float xs[TILE_COLS][TILE_TOKENS + 4], ws[TILE_COLS][TILE_ROWS + 4];
     const int first_row = blockIdx.x * TILE_ROWS, first_token = blockIdx.y * TILE_TOKENS;
     const int tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    const int xc = (tid % 8) * 4, wr = tid / 4, wc = (tid % 4) * 8;
+    // A row past the matrix loads its last row, and its products are never written.
+    const int row = min(first_row + wr, rows - 1);
+    float4 xv[LOADS];
+    decltype(fetch(0, 0)) wv;
+    // Loads this thread's values of the step at column `k0`, zeros past the columns and the tokens.
+    const auto load = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < LOADS; ++i) {
+            const int t = tid / 8 + 32 * i;
+            xv[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (k0 < cols && first_token + t < tokens) {
+                xv[i] = *reinterpret_cast<const float4*>(x + static_cast<size_t>(first_token + t) * cols + k0 + xc);
+            }
+        }
+        wv = {};
+        if (k0 < cols) {
+            wv = fetch(row, k0 + wc);
+        }
+    };
+    load(0);
     float acc[A][4] = {};
     for (int k0 = 0; k0 < cols; k0 += TILE_COLS) {
 #pragma unroll
-        for (int i = 0; i < A / 2; ++i) {
-            const int t = tid / 8 + 32 * i, c = (tid % 8) * 4;
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (first_token + t < tokens) {
-                v = *reinterpret_cast<const float4*>(x + static_cast<size_t>(first_token + t) * cols + k0 + c);
-            }
-            xs[c][t] = v.x;
-            xs[c + 1][t] = v.y;
-            xs[c + 2][t] = v.z;
-            xs[c + 3][t] = v.w;
+        for (int i = 0; i < LOADS; ++i) {
+            const int t = tid / 8 + 32 * i;
+            xs[xc][t] = xv[i].x;
+            xs[xc + 1][t] = xv[i].y;
+            xs[xc + 2][t] = xv[i].z;
+            xs[xc + 3][t] = xv[i].w;
         }
         {
-            const int r = tid / 4, c = (tid % 4) * 8;
             float v[8];
-            // A row past the matrix loads its last row, and its products are never written.
-            load(min(first_row + r, rows - 1), k0 + c, v);
+            decode(wv, v);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                ws[c + j][r] = v[j];
+                ws[wc + j][wr] = v[j];
             }
         }
         __syncthreads();
+        // The next step's loads are issued a step ahead, to arrive while this step multiplies.
+        load(k0 + TILE_COLS);
         // A sum of its own for each step keeps each chain of roundings as short as a warp's.
         float part[A][4] = {};
 #pragma unroll
@@ -496,13 +513,28 @@ __device__ __forceinline__ void tiled_products(Load load, const float* x, float*
     }
 }
 
-// Eight values from `at` of a row of f32, of f16 and of bf16, as floats.
-__device__ __forceinline__ void tile_f32(const float* at, float (&v)[8]) {
-    const float4 a = reinterpret_cast<const float4*>(at)[0], b = reinterpret_cast<const float4*>(at)[1];
+// Eight values of a row of f32 as loaded.
+struct EightFloats {
+    float4 a, b;
+};
+
+// Eight values from `at` of a row of f32, and of f16 or bf16, as loaded.
+__device__ __forceinline__ EightFloats raw_f32(const float* at) {
+    return {reinterpret_cast<const float4*>(at)[0], reinterpret_cast<const float4*>(at)[1]};
+}
+__device__ __forceinline__ uint4 raw_f16(const uint16_t* at) {
+    return *reinterpret_cast<const uint4*>(at);
+}
+__device__ __forceinline__ uint4 raw_bf16(const uint16_t* at) {
+    return *reinterpret_cast<const uint4*>(at);
+}
+
+// Eight loaded values of a row of f32, of f16 and of bf16, as floats.
+__device__ __forceinline__ void tile_f32(const EightFloats& raw, float (&v)[8]) {
+    const float4 a = raw.a, b = raw.b;
     v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
 }
-__device__ __forceinline__ void tile_f16(const uint16_t* at, float (&v)[8]) {
-    const uint4 q = *reinterpret_cast<const uint4*>(at);
+__device__ __forceinline__ void tile_f16(const uint4& q, float (&v)[8]) {
     const uint32_t pairs[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -510,8 +542,7 @@ __device__ __forceinline__ void tile_f16(const uint16_t* at, float (&v)[8]) {
         v[2 * i + 1] = from_f16(static_cast<uint16_t>(pairs[i] >> 16));
     }
 }
-__device__ __forceinline__ void tile_bf16(const uint16_t* at, float (&v)[8]) {
-    const uint4 q = *reinterpret_cast<const uint4*>(at);
+__device__ __forceinline__ void tile_bf16(const uint4& q, float (&v)[8]) {
     const uint32_t pairs[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -524,10 +555,9 @@ __device__ __forceinline__ void tile_bf16(const uint16_t* at, float (&v)[8]) {
 #define TILED(name, SIZE, A, Value)                                                                              \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
         tiled_##name##SIZE(const Value* w, const float* x, float* out, int rows, int cols, int tokens) {         \
-        const auto load = [=](int row, int col, float (&v)[8]) {                                                 \
-            tile_##name(w + static_cast<size_t>(row) * cols + col, v);                                           \
-        };                                                                                                       \
-        tiled_products<A>(load, x, out, rows, cols, tokens);                                                     \
+        const auto fetch = [=](int row, int col) { return raw_##name(w + static_cast<size_t>(row) * cols + col); }; \
+        const auto decode = [](const auto& raw, float (&v)[8]) { tile_##name(raw, v); };                         \
+        tiled_products<A>(fetch, decode, x, out, rows, cols, tokens);                                            \
     }
 
 // The tiled kernels of a type: tiles of 128 tokens, and of 64 and of 32 for launches of few tiles.
