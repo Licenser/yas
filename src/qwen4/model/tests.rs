@@ -22,6 +22,7 @@ use crate::qwen4::fixture::{
 };
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
+use crate::sequence::fixture::parts;
 use crate::tokens::{Position, TokenId};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -475,8 +476,7 @@ fn shorten(model: &mut Model) -> usize {
     model.lengths().longest(0, model.config.context)
 }
 
-/// A prompt longer than a pass takes is read in even passes, also where a pass reads all but a few of
-/// its tokens.
+/// A prompt longer than a pass takes leaves the logits, all a sequence keeps and the drafts of passes that leave nothing out.
 #[test]
 fn a_long_prompt_is_read_in_even_passes() {
     let gguf = tiny(LEVELS, VOCAB);
@@ -484,14 +484,23 @@ fn a_long_prompt_is_read_in_even_passes() {
         let mut model = Model::load(&gguf, std::slice::from_ref(&*gpu), true, None).unwrap();
         let most = shorten(&mut model);
         for more in [40, 3] {
-            let tokens = text(most + more);
-            let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
-            let mut sequence = model.sequence();
-            let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
-            model.forward(first, &mut sequence).unwrap();
-            let cut = model.forward(last, &mut sequence).unwrap();
+            let tokens = text(most + more + 1);
+            let (&next, prompt) = tokens.split_last().unwrap();
+            let (mut even, mut each) = (model.sequence(), model.sequence());
+            let whole = model.forward(prompt, &mut even).unwrap();
+            let (first, last) = prompt.split_at(prompt.len().div_ceil(2));
+            model.forward(first, &mut each).unwrap();
+            let cut = model.forward(last, &mut each).unwrap();
             assert!(bits(&whole) == bits(&cut), "the same logits");
-            assert_eq!(sequence.next(), position(tokens.len()));
+            assert_eq!(each.next(), position(prompt.len()));
+            let [(kept, drafts), (want, wanted)] = [&mut even, &mut each].map(|sequence| {
+                let saved = sequence.save(Some(model.gpu())).unwrap();
+                let (drafts, _) = model.draft(sequence, next, FEW - 1, &WHOLE).unwrap();
+                (parts(&saved).to_vec(), drafted(&drafts))
+            });
+            let differ = (0..want.len()).filter(|&part| kept.get(part) != want.get(part));
+            assert_eq!(differ.collect::<Vec<_>>(), [0; 0], "the parts that differ");
+            assert_eq!(drafts, wanted, "the drafts");
         }
     }
 }
