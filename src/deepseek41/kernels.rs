@@ -14,7 +14,7 @@ use crate::index::{IndexKernels, Seen};
 use crate::products::Written;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::sequence::window_slots;
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use std::ops::Range;
 
 /// The copies of a token's residual stream the kernels are written for.
@@ -264,15 +264,15 @@ pub struct Heads {
 /// own among them.
 #[derive(Clone, Copy, Debug)]
 pub struct Ring {
-    pub slots: usize,
-    pub reach: usize,
+    pub slots: TokenCount,
+    pub reach: TokenCount,
 }
 
 impl Ring {
     /// The ring of a sequence's window that reaches `reach` positions back.
-    pub(crate) const fn reaching(reach: usize) -> Self {
+    pub(crate) fn reaching(reach: TokenCount) -> Self {
         Self {
-            slots: window_slots(reach),
+            slots: TokenCount::of(window_slots(reach.0 as usize)),
             reach,
         }
     }
@@ -704,7 +704,8 @@ impl<'g> Kernels<'g> {
         ring: Ring,
     ) -> Result<(Buffer<u32>, Buffer<i32>, usize), GpuError> {
         let per_token = picked.map_or(0, |p| p.per_token);
-        let stride = ring.reach + per_token;
+        let [reach, slots] = [ring.reach, ring.slots].map(|count| count.0 as usize);
+        let stride = reach + per_token;
         // SAFETY: key_lists writes each entry of each list, a thread each, and each count.
         let (mut lists, mut counts) = unsafe {
             (
@@ -714,7 +715,7 @@ impl<'g> Kernels<'g> {
         };
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [per_token, tokens, stride].map(int);
-        let [reach, slots] = [ring.reach, ring.slots].map(int);
+        let [reach, slots] = [reach, slots].map(int);
         let mut launch = self.gpu.launcher(&self.functions.key_lists);
         launch.arg(&mut lists).arg(&mut counts);
         let none = 0_u64;

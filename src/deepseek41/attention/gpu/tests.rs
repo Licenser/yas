@@ -8,7 +8,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::products::Written;
 use crate::sequence::Part;
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use crate::weights::{Weights, read_in};
 use half::f16;
 use proptest::collection::vec;
@@ -83,8 +83,8 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let picks = picks.map(|p| p[..tokens].to_vec());
         let mut host = Part::<f32>::window(1, window);
-        let ring = Ring::reaching(window);
-        let slots = ring.slots;
+        let ring = Ring::reaching(TokenCount::of(window));
+        let slots = ring.slots.0 as usize;
         prop_assert_eq!(slots, host.slots());
         let (lists, counts, stride) = key_lists(
             kernels,

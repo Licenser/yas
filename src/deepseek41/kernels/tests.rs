@@ -11,7 +11,7 @@ use crate::deepseek41::rounding;
 use crate::gpu::{Architecture, Buffer, Gpu, Slice, architecture, each_architecture};
 use crate::ops::rms_norm;
 use crate::products::Written;
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -772,7 +772,8 @@ proptest! {
         });
         let picked = held.as_ref().map(|(rows, counts)| Picked { rows, counts, per_token });
         let position = Position(u32::try_from(start).unwrap());
-        let ring = Ring { slots: window + room, reach: window };
+        let [slots, reach] = [window + room, window].map(TokenCount::of);
+        let ring = Ring { slots, reach };
         let (lists, counts, stride) = kernels.key_lists(picked, position, tokens, ring).unwrap();
         let (lists, counts) = (gpu.download(&lists).unwrap(), gpu.download(&counts).unwrap());
         prop_assert_eq!(lists.len(), tokens * stride);

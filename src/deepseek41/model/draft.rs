@@ -240,7 +240,7 @@ pub struct Handout<'h> {
 pub struct Read {
     /// The position of the first token.
     start: Position,
-    tokens: usize,
+    tokens: TokenCount,
     rows: ReadRows,
 }
 
@@ -248,8 +248,7 @@ impl Read {
     /// The positions of its tokens.
     #[must_use]
     pub(crate) fn positions(&self) -> Range<Position> {
-        let tokens = u32::try_from(self.tokens).expect("chunks fit in u32");
-        self.start..Position(self.start.0 + tokens)
+        self.start..Position(self.start.0 + self.tokens.0)
     }
 }
 
@@ -688,7 +687,7 @@ impl<'a> Drafter<'a> {
         };
         Read {
             start,
-            tokens,
+            tokens: TokenCount::of(tokens),
             rows,
         }
     }
@@ -706,7 +705,7 @@ impl<'a> Drafter<'a> {
         let start = positions.start;
         let row = |at: Position| (at.0 - read.start.0) as usize;
         let rows = row(start)..row(positions.end);
-        assert!(rows.end <= read.tokens, "tokens that were read");
+        assert!(rows.end <= read.tokens.0 as usize, "tokens that were read");
         (memory.make_room(self.gpu(), positions.end)).expect("the card holds the windows");
         memory.read_to(positions.end);
         let windows = memory.parts_mut().windows.as_mut();
@@ -877,7 +876,7 @@ impl<'a> Drafter<'a> {
     ) -> Result<(Buffer<f32>, Pending), GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let tokens = self.settings.block;
-        let ring = Ring::reaching(self.settings.stages.attention.window);
+        let ring = Ring::reaching(TokenCount::of(self.settings.stages.attention.window));
         let mut block = DraftBlock::new(gpu, last, tokens, ring)?;
         let mut streams = model.streams_on_gpu(kernels, &self.block(anchor))?;
         let mut last = Pending {

@@ -19,7 +19,7 @@ use crate::products::{self, Written};
 use crate::quant::Rounding;
 use crate::rows::{Norm, RowKernels};
 use crate::sequence::room_for;
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use crate::weights::Weights;
 
 /// A layer's norms and sinks, copied to the GPU that runs it.
@@ -60,7 +60,8 @@ impl DraftBlock {
     ///
     /// When the sizes pass `i32`.
     pub fn new(gpu: &Gpu, last: Position, tokens: usize, ring: Ring) -> Result<Self, GpuError> {
-        let (end, Ring { slots, reach }) = (last.0 as usize + 1, ring);
+        let end = last.0 as usize + 1;
+        let [slots, reach] = [ring.slots, ring.reach].map(|count| count.0 as usize);
         let held = (end.saturating_sub(reach)..end).map(|position| position % slots);
         let rows: Vec<u32> = (held.chain(slots..slots + tokens))
             .map(|row| u32::try_from(row).expect("rows fit in u32"))
@@ -269,7 +270,7 @@ impl Attention<'_> {
         let compressed = reach.and_then(|r| memory.compressed[r.source].as_ref());
         let rows = KeyRows {
             ring: memory.windows[self.layer].on_gpu(),
-            slots: ring.slots,
+            slots: self.slots(),
             chunk: &keys.floats,
             halves: keys.halves.as_deref(),
             compressed: compressed.map(|c| &**c.keys.on_gpu()),
@@ -291,7 +292,7 @@ impl Attention<'_> {
             memory.windows[self.layer].on_gpu_mut(),
             keys.floats.slice(..),
         );
-        let stored = gpu.fork(|| kernels.store_window(held, &stored, start, ring.slots))?;
+        let stored = gpu.fork(|| kernels.store_window(held, &stored, start, self.slots()))?;
         let out = self.project_out_on_gpu(kernels, &heads)?;
         stored.join()?;
         Ok(out)
@@ -390,8 +391,7 @@ impl Attention<'_> {
         let tokens = x.len() / kv.cols();
         let beside = gpu.fork(|| {
             // SAFETY: `finish_keys` below writes the chunk's rows, which attention reads after it.
-            let halves =
-                unsafe { kernels.ring_halves(ring, self.ring().slots, tokens, self.heads()) }?;
+            let halves = unsafe { kernels.ring_halves(ring, self.slots(), tokens, self.heads()) }?;
             Ok((halves, ahead()?))
         })?;
         let mut floats = kv.apply_on_gpu(gpu, x)?;
@@ -425,8 +425,13 @@ impl Attention<'_> {
     }
 
     /// The ring of keys the layer's tokens attend over.
-    const fn ring(&self) -> Ring {
-        Ring::reaching(self.sizes.window)
+    fn ring(&self) -> Ring {
+        Ring::reaching(TokenCount::of(self.sizes.window))
+    }
+
+    /// The slots of [`Self::ring`].
+    fn slots(&self) -> usize {
+        self.ring().slots.0 as usize
     }
 
     /// The keys [`Attention::remember`] stores of the tokens `x` from `start` on, on the GPU of
@@ -472,7 +477,7 @@ impl Attention<'_> {
         memory: &mut Memory,
     ) -> Result<(), GpuError> {
         let ring = memory.windows[self.layer].on_gpu_mut();
-        kernels.store_window(ring, keys, start, self.ring().slots)
+        kernels.store_window(ring, keys, start, self.slots())
     }
 
     /// [`Attention::draft`] of the tokens `x` of `block` on the GPU of `kernels`, the layer's
@@ -507,7 +512,7 @@ impl Attention<'_> {
         )?;
         let rows = KeyRows {
             ring,
-            slots: self.ring().slots,
+            slots: self.slots(),
             chunk: &keys.floats,
             halves: keys.halves.as_deref(),
             compressed: None,
