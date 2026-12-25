@@ -682,20 +682,22 @@ struct SpreadRow {
         float d[SCALES], m[SCALES];
         bool ready = false;
     };
-    __device__ __forceinline__ static void decode(const SpreadRows& from, uint32_t chunk, Ahead& into) {
+    template <typename From>
+    __device__ __forceinline__ static void decode(const From& from, uint32_t chunk, Ahead& into) {
         const auto* blocks = reinterpret_cast<const typename Levels::Block*>(from.weights() + from.at);
         Levels::decode(blocks, 64 * chunk, reinterpret_cast<int(&)[16]>(into.q), into.d, into.m);
     }
-    __device__ __forceinline__ static void begin(const SpreadRows& from, const SpreadShape& shape, Ahead& ahead) {
+    template <typename From>
+    __device__ __forceinline__ static void begin(const From& from, const SpreadShape& shape, Ahead& ahead) {
         const uint32_t lane = threadIdx.x % 32;
         if (!Levels::MINIMUMS && lane < shape.cols / 64) {
             decode(from, lane, ahead);
             ahead.ready = true;
         }
     }
-    template <int TOKENS>
-    __device__ __forceinline__ static void run(const SpreadRows& to, const SpreadShape& shape,
-                                               const uint32_t (&x)[TOKENS], Ahead& now) {
+    template <int TOKENS, typename To>
+    __device__ __forceinline__ static void run(const To& to, const SpreadShape& shape, const uint32_t (&x)[TOKENS],
+                                               Ahead& now) {
         const uint32_t lane = threadIdx.x % 32;
         float sums[TOKENS];
 #pragma unroll
@@ -761,10 +763,11 @@ struct NoTables {
     __device__ __forceinline__ static void fill_signs() {}
 };
 
-// Runs `Rows` for the `tokens` tokens, up to TOKENS, whose places among the staged rows from `staged` on `row` gives.
-template <typename Rows, int TOKENS>
-__device__ __forceinline__ void spread_tokens(const SpreadRows& to, const SpreadShape& shape, uint32_t staged,
-                                              uint32_t staged_bytes, const uint8_t* row, int tokens,
+// Runs `Rows` on `to` for the `tokens` tokens, up to TOKENS, whose places among the staged rows from `staged` on `row`
+// gives.
+template <typename Rows, int TOKENS, typename To, typename Places>
+__device__ __forceinline__ void spread_tokens(const To& to, const SpreadShape& shape, uint32_t staged,
+                                              uint32_t staged_bytes, Places row, int tokens,
                                               typename Rows::Ahead& ahead) {
     if constexpr (TOKENS > 1) {
         if (tokens < TOKENS) {
