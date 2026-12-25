@@ -650,7 +650,9 @@ fn rows_of_more_than_a_round_of_warps_give_their_own_products() {
     let (cols, tokens) = (2304, 5);
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(0);
-        let on: Vec<GpuMatrix> = [1700, 37, 400]
+        // The first matrix alone fills a round of blocks of 24 warps.
+        let round = gpu.multiprocessors() as usize * 24;
+        let on: Vec<GpuMatrix> = [round, 37, 400]
             .iter()
             .map(|&rows: &usize| {
                 let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());

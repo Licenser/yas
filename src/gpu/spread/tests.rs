@@ -3,8 +3,8 @@ use crate::backend::Warps;
 use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
-    FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, TokenPicks, each_architecture,
-    gpu_of, spreading,
+    Buffer, FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, Slice, TokenPicks,
+    each_architecture, gpu_of, spreading, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -465,6 +465,75 @@ proptest! {
         let many = of(&vec![MOST + 1; picks.len()]);
         for (few, many) in of(&picks).iter().zip(&many) {
             prop_assert_eq!(few, &many[..few.len()]);
+        }
+    }
+}
+
+/// On each architecture, a warp to each row and the rows spread give every dense type's matrices the
+/// same floats at every count of tokens, alone and together: those each token gives alone, so that
+/// the timing may take either way for any launch.
+#[test]
+fn both_ways_of_a_launch_give_each_tokens_products_alone() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let spreading = |gpu: &&Gpu| spreads_all(gpu, &DENSE);
+    for gpu in each_architecture().iter().filter(spreading) {
+        for kind in DENSE {
+            // Rows that end within 256 columns where the type's blocks do, and rows of which a block's
+            // shared memory holds 6 tokens' on Turing.
+            let narrow = if SMALL_BLOCKS.contains(&kind) {
+                640
+            } else {
+                768
+            };
+            let shapes = [
+                (vec![37, 5], narrow, 1..=FEW_TOKENS),
+                (vec![3], 8448, 6..=7),
+            ];
+            for (rows, cols, counts) in shapes {
+                let on: Vec<GpuMatrix> = (rows.iter())
+                    .flat_map(|&rows| matrices(gpu, &[kind], (rows, cols), &mut rng))
+                    .collect();
+                let on: Vec<&GpuMatrix> = on.iter().collect();
+                assert!(gpu.one_row_spread(&on, 1).is_some(), "{kind:?} spreads");
+                let x = tokens(FEW_TOKENS, cols, &mut rng);
+                let floats = gpu.upload(&x).unwrap();
+                let rounding = on[0].rounding().unwrap();
+                let rounded = gpu.rounded(rounding, &floats, cols).unwrap();
+                let alone: Vec<Vec<u32>> = (on.iter())
+                    .map(|matrix| {
+                        let of = |token: &[f32]| {
+                            let mut out = gpu.zeros(matrix.rows()).unwrap();
+                            let token = gpu.upload(token).unwrap();
+                            matrix.apply(gpu, &token, &mut out).unwrap();
+                            bits(&gpu.download(&out).unwrap())
+                        };
+                        x.chunks_exact(cols).flat_map(of).collect()
+                    })
+                    .collect();
+                let kernels = gpu.int8_of(on[0]).unwrap();
+                for count in counts {
+                    for spreads in [false, true] {
+                        let mut outs: Vec<Buffer<f32>> = (on.iter().chain(&on[..1]))
+                            .map(|matrix| gpu.zeros(count * matrix.rows()).unwrap())
+                            .collect();
+                        let (own, together) = outs.split_last_mut().unwrap();
+                        let mut each: Vec<&mut Slice<f32>> =
+                            together.iter_mut().map(|out| &mut **out).collect();
+                        (gpu.one_row_products_by(spreads, &on, &rounded, count, &mut each))
+                            .unwrap();
+                        (on[0].few_in_int8(gpu, kernels, (&rounded, count), spreads, own)).unwrap();
+                        for (launch, got) in outs.iter().enumerate() {
+                            let matrix = launch % on.len();
+                            let want = &alone[matrix][..count * on[matrix].rows()];
+                            assert_eq!(
+                                bits(&gpu.download(got).unwrap()),
+                                want,
+                                "{kind:?}, {cols} columns, {count} tokens, spread {spreads}, output {launch} on {gpu:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
