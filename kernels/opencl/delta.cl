@@ -199,7 +199,7 @@ inline void delta_rerun(float* m, __local const float* updates, int group, int c
                     }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
-            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            syncthreads();                                                                                         \
             delta_rerun(m, updates, group, column, back, D, V, U, GROUPS);                                         \
             if (tokens > 1) {                                                                                      \
                 for (int r = 0; r < ROWS; ++r) {                                                                   \
