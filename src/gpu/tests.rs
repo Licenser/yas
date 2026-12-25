@@ -1653,6 +1653,50 @@ fn few_tokens_of_many_rows_leave_the_tiles() {
     }
 }
 
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// The products with a matrix of floats are a warp's sums however the blocks share the tokens: each of 32
+    /// lanes adds its columns, 32 apart, a product fused with its sum, then the lanes add pairwise, 16 apart to 1.
+    #[test]
+    fn float_products_sum_as_a_warp(
+        architecture in architecture(),
+        kind in select(&KINDS[0][..]),
+        // Few rows leave each token blocks of its own, many make the tokens share them.
+        (rows, cols) in prop_oneof![
+            (1..70_usize, prop_oneof![1..200_usize, select(vec![256_usize, 768, 2304])]),
+            (700..1500_usize, 1..100_usize),
+        ],
+        tokens in 1..20_usize,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let got: Vec<u32> = products_on(gpu, &matrix, &x).iter().map(|v| v.to_bits()).collect();
+        let mut row = vec![0.0; cols];
+        let mut want = vec![0; tokens * rows];
+        for r in 0..rows {
+            matrix.row(r, &mut row);
+            for (t, token) in x.chunks_exact(cols).enumerate() {
+                let mut lanes = [0.0_f32; 32];
+                for (col, (w, x)) in row.iter().zip(token).enumerate() {
+                    lanes[col % 32] = w.mul_add(*x, lanes[col % 32]);
+                }
+                for offset in [16, 8, 4, 2, 1] {
+                    lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
+                }
+                want[t * rows + r] = lanes[0].to_bits();
+            }
+        }
+        prop_assert_eq!(got, want);
+    }
+}
+
 /// The types whose whole blocks add in an order of their own; the others' add as the int8 tiles do.
 const OWN_SUMS: [NumberFormat; 3] = [
     NumberFormat::IQ2_XXS,
