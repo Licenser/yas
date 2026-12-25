@@ -10,6 +10,12 @@
 #include "../spread.cuh"
 #include "../spread_picked.cuh"
 
+// IQ3_S and IQ4_NL load the fragments of their tiles of many matrices by `ldmatrix`: 1 to 3% sooner on a 2080 Ti.
+template <>
+constexpr bool MANY_BY_LDMATRIX<Turing, Iq3SLevels> = true;
+template <>
+constexpr bool MANY_BY_LDMATRIX<Turing, Iq4NlLevels> = true;
+
 INT8_PRODUCTS(Turing, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Turing, iq2_xs, Iq2XsLevels)
 INT8_PRODUCTS(Turing, iq1_m, Iq1MLevels)

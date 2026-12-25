@@ -2119,7 +2119,7 @@ constexpr int INT8_TILE_BYTES = (TOKENS + 128) * 144 + TOKENS * 16 * (1 + SUMMED
 // row's 128 levels of the step, or its scales alone where the threads copy the matrix's int8 levels in chunks; the
 // warps then multiply the levels on the tensor cores, a scale's worth at a time, and add each product times its
 // scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
-template <Architecture Arch, typename Levels, int TOKENS>
+template <Architecture Arch, typename Levels, int TOKENS, bool BY_LDMATRIX = false>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_row, int first_token, int count, int first_step,
@@ -2127,6 +2127,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
+    static_assert(!BY_LDMATRIX || SCALE == 32, "the fragments by `ldmatrix` hold 32 levels");
     // Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
     constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
@@ -2225,7 +2226,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         Arch::copies_landed();
         __syncthreads();
         if (wm < count) {
-            // TODO: Ampere's `int8_grouped_<type>_128` with fragments by `ldmatrix` : S8_K and S3_K 6 to 11% less on an A40.
+            // TODO: fragments of 16 levels by `ldmatrix`, for the six types with a scale every 16 columns.
 #pragma unroll 1
             for (int h = 0; h < SCALES; ++h) {
                 uint32_t b[N_TILES][2];
@@ -2233,9 +2234,20 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #pragma unroll
                 for (int nt = 0; nt < N_TILES; ++nt) {
                     const int n = wn + nt * 8;
-                    const int8_t* levels = wq + (n + g) * TILE_STRIDE + h * SCALE + 4 * t;
-                    b[nt][0] = *reinterpret_cast<const uint32_t*>(levels);
-                    b[nt][1] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
+                    if constexpr (BY_LDMATRIX) {
+                        // One load gives a lane both words of two tiles of rows: a lane names a half row of the pair.
+                        if (nt % 2 == 0) {
+                            const int row = n + (lane / 16) * 8 + lane % 8;
+                            uint32_t pair[4];
+                            Arch::ldmatrix_x4(pair, wq + row * TILE_STRIDE + h * SCALE + (lane / 8 % 2) * 16);
+                            b[nt][0] = pair[0], b[nt][1] = pair[1];
+                            b[nt + 1][0] = pair[2], b[nt + 1][1] = pair[3];
+                        }
+                    } else {
+                        const int8_t* levels = wq + (n + g) * TILE_STRIDE + h * SCALE + 4 * t;
+                        b[nt][0] = *reinterpret_cast<const uint32_t*>(levels);
+                        b[nt][1] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
+                    }
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         wd[nt][e] = w_scales[h][n + 2 * t + e];
@@ -2246,12 +2258,18 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     const int r = wm + mt * 16 + g;
-                    const int8_t* levels = xq + r * TILE_STRIDE + h * SCALE + 4 * t;
                     uint32_t a[4];
-                    a[0] = *reinterpret_cast<const uint32_t*>(levels);
-                    a[1] = *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE);
-                    a[2] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
-                    a[3] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE + 16) : 0;
+                    if constexpr (BY_LDMATRIX) {
+                        // One load gives a lane its four words of the tile's 16 tokens.
+                        const int row = wm + mt * 16 + (lane / 8 % 2) * 8 + lane % 8;
+                        Arch::ldmatrix_x4(a, xq + row * TILE_STRIDE + h * SCALE + (lane / 16) * 16);
+                    } else {
+                        const int8_t* levels = xq + r * TILE_STRIDE + h * SCALE + 4 * t;
+                        a[0] = *reinterpret_cast<const uint32_t*>(levels);
+                        a[1] = *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE);
+                        a[2] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
+                        a[3] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE + 16) : 0;
+                    }
                     float xd[2], xs[2];
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
@@ -2709,6 +2727,10 @@ struct ManyLevels {
     using Type = Levels;
 };
 
+// Whether `Arch` loads the fragments of `int8_grouped_<type>_128` by `ldmatrix`: for the types it names.
+template <typename Arch, typename Levels>
+constexpr bool MANY_BY_LDMATRIX = false;
+
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
 // without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
@@ -2746,8 +2768,9 @@ struct ManyLevels {
         int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,      \
                                   const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS, \
-                                         tile[1], tile[2], 0, cols / 128);                                       \
+        int8_products<Arch, Levels, 128, MANY_BY_LDMATRIX<Arch, Levels>>(                                        \
+            matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS, tile[1], tile[2], 0,         \
+            cols / 128);                                                                                         \
     }
 
 // Bytes of shared memory a launch gives a block of `int8_<name>_256`: the tiles of a type with a scale every 16

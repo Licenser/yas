@@ -1380,6 +1380,43 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
     }
 }
 
+/// Every int8 type's kernel of many matrices gives the decoded dot products, and one matrix's bits where
+/// its sums add in that order: tiles part full, full and of one token, listed tokens, 130 rows.
+#[test]
+fn wide_tiles_of_many_matrices_give_the_decoded_dot_products_and_one_matrixs_bits() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let (rows, cols, tokens) = (130, 256, 60);
+    let spans = [(0, 70), (70, 129)];
+    let listed: Vec<u32> = (0..199).map(|i| i * 37 % 60).collect();
+    for gpu in in_turn() {
+        for &kind in &KINDS[1] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let on = gpu.matrix(&matrix).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let rounded = rows_for(gpu, &[&on], &gpu.upload(&x).unwrap(), cols);
+            let mut out = gpu.zeros(listed.len() * rows).unwrap();
+            gpu.grouped_products(&[&on, &on], &spans, &rounded, Some(&listed), &mut out)
+                .unwrap();
+            let got = gpu.download(&out).unwrap();
+            let gathered: Vec<f32> = (listed.iter())
+                .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
+                .copied()
+                .collect();
+            let off = off_from_decoded(gpu, &matrix, &gathered, &got);
+            assert!(off.is_none(), "{kind:?}: {}", off.unwrap_or_default());
+            let levels = gpu.levels_of(type_of(&matrix));
+            let whole = levels.is_some_and(|of| matches!(of.grouped, Grouped::Whole { .. }));
+            if !(whole && OWN_SUMS.contains(&kind)) {
+                let alone = products_on(gpu, &matrix, &gathered);
+                assert!(got == alone, "{kind:?}: other bits than one matrix's tiles");
+            }
+        }
+    }
+}
+
 /// On each architecture, tokens rounded after a rotation have the levels of the rotated tokens, whatever
 /// whole runs a row has.
 #[test]

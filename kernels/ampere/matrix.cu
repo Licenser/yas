@@ -16,6 +16,11 @@ struct ManyLevels<Ampere, Q5KLevels> {
     using Type = Q5KPlainLevels;
 };
 
+// The tiles of 128 tokens of many matrices take their fragments by `ldmatrix`: 1 to 12% sooner on an A40.
+// TODO: time the fragments by `ldmatrix` on an Ada and on a Blackwell card: both run this module.
+template <typename Levels>
+constexpr bool MANY_BY_LDMATRIX<Ampere, Levels> = Levels::SCALE == 32;
+
 // TODO: time `INT8_WIDER_PRODUCTS` on an Ada and on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
