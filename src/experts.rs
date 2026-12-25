@@ -32,7 +32,7 @@ use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
-    GpuMatrix, Int8Rows, Lane, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
+    GpuMatrix, Int8Rows, Lane, PickedInStq, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
     int8_row_bytes, stq_product_bytes,
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
@@ -1080,6 +1080,34 @@ impl Early<'_> {
     }
 }
 
+impl PicksByExpert {
+    /// Adds to each token's row of `out` what its picks give for its row of `x`, the experts' `matrices` all in STQ
+    /// and their activation [`Activation::SwiGlu`] with `limit`.
+    fn run_in_stq(
+        &self,
+        gpu: &Gpu,
+        matrices: &[Matrices<&GpuMatrix>],
+        limit: f32,
+        x: &Slice<f32>,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let tokens = x.len() / matrices[0].down.rows();
+        let (order, per_token) = self.by_token(TokenCount::of(tokens));
+        let weights = self.weights.iter().copied();
+        let sent = Weighed::sent(gpu, weights, [], order.iter().copied())?;
+        let experts = (matrices.iter()).map(|m| [m.inner()[0], m.inner()[1], m.down]);
+        let picks = PickedInStq {
+            experts: &experts.zip(self.spans.iter().copied()).collect::<Vec<_>>(),
+            tokens: &self.rows,
+            weights: &sent.weights(),
+            order: &sent.picks(),
+            per_token,
+            limit,
+        };
+        gpu.stq_experts(&picks, x, out)
+    }
+}
+
 /// The weights of a pass's picks and the order their outputs add up in, sent to a GPU in one copy.
 struct Weighed {
     /// The weights' bits, then the rounding of each where its matrices take several, then the order.
@@ -1954,7 +1982,14 @@ impl<'a> Moe<'a> {
             .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
         let activation = self.routed.activation(groups[0][0].0);
+        let floats = x.floats().expect("tokens in f32");
         let picks = PicksByExpert::of(groups);
+        // TODO: time the steps below against this on the card that runs them, for yas to pick the sooner.
+        if let Activation::SwiGlu { limit } = activation
+            && (matrices.iter()).all(|m| m.iter().all(|matrix| matrix.is_in_stq()))
+        {
+            return picks.run_in_stq(gpu, &matrices, limit, floats, out);
+        }
         let (spans, count) = (&picks.spans, picks.rows.len());
         let capacity = capacity.max(count);
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
@@ -1974,7 +2009,6 @@ impl<'a> Moe<'a> {
         };
         let forms: Vec<(Form, bool)> = steps.iter().map(form).collect();
         let any = |form| forms.iter().any(|&(taken, _)| taken == form);
-        let floats = x.floats().expect("tokens in f32");
         let converted = (any(Form::Half) && x.halves().is_none())
             .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;

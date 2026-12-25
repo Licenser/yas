@@ -82,6 +82,21 @@ __device__ __forceinline__ void load_neighbours(const float* x, int cols, int at
     values[3] = loaded.w;
 }
 
+// Makes the ups in `values` the row's `weight` times silu(gate) * up, the two clamped to `limit` when it is positive.
+__device__ __forceinline__ void gate_neighbours(const float (&gates)[NEIGHBOURS], float (&values)[NEIGHBOURS],
+                                                float weight, float limit) {
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        float g = gates[k], u = values[k];
+        if (limit > 0.0f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
+        values[k] = __fmul_rn(weight, __fmul_rn(silu, u));
+    }
+}
+
 // One over the root of 128, which scales the sums of a rotation.
 constexpr float TURNED_SCALE = 0.08838834764831845f;
 

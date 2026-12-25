@@ -429,20 +429,10 @@ extern "C" __global__ void __launch_bounds__(256)
              __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
     const size_t row = blockIdx.x;
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
-    const float weight = weights[row];
     float gates[NEIGHBOURS], values[NEIGHBOURS];
     load_neighbours(gate + row * hidden, hidden, at, gates);
     load_neighbours(up + row * hidden, hidden, at, values);
-#pragma unroll
-    for (int k = 0; k < NEIGHBOURS; ++k) {
-        float g = gates[k], u = values[k];
-        if (limit > 0.0f) {
-            g = fminf(g, limit);
-            u = fminf(fmaxf(u, -limit), limit);
-        }
-        const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
-        values[k] = __fmul_rn(weight, __fmul_rn(silu, u));
-    }
+    gate_neighbours(gates, values, weights[row], limit);
     write_row(values, row, at, hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
 }
 

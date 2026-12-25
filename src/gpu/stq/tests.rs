@@ -1,4 +1,4 @@
-use super::{CHUNK, MOST_PARTS, StqKernels};
+use super::{CHUNK, MOST_PARTS, Picked, StqKernels};
 use crate::gpu::fixture::each_architecture;
 use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
 use crate::matrix::Matrix;
@@ -12,6 +12,7 @@ use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
+use std::iter::repeat;
 
 /// What a row of products that no matrix gives holds before and after.
 const LEFT: f32 = 7.0;
@@ -92,6 +93,95 @@ proptest! {
             }
         }
     }
+
+    /// Experts of any rates add to each token's row what their matrices' products give one step after another, gated,
+    /// clamped and weighed between them, however the columns are split.
+    #[test]
+    fn experts_add_what_their_steps_give(
+        sides in [1_usize..4, 1_usize..4],
+        its in vec(([rate(), rate(), rate()], 1_usize..45), 1..4),
+        tokens in 1_usize..50,
+        limit in select(vec![0.0_f32, 0.5]),
+        parts in 1..=MOST_PARTS,
+        seed: u64,
+    ) {
+        let [hidden, dim] = sides.map(|runs| runs * TURNED);
+        let rng = &mut StdRng::seed_from_u64(seed);
+        let [x, before] = [(); 2].map(|()| -> Vec<f32> {
+            (0..tokens * dim).map(|_| rng.random_range(-1.0..1.0)).collect()
+        });
+        let (mut spans, mut of) = (Vec::new(), Vec::<u32>::new());
+        let mut order = vec![Vec::new(); tokens];
+        for &(_, picks) in &its {
+            let chosen = sample(rng, tokens, picks.min(tokens));
+            spans.push((of.len(), chosen.len()));
+            for token in chosen {
+                order[token].push(u32::try_from(of.len()).unwrap());
+                of.push(u32::try_from(token).unwrap());
+            }
+        }
+        let drawn: Vec<_> = (its.iter())
+            .map(|(rates, _)| {
+                let shapes = [[dim, hidden], [dim, hidden], [hidden, dim]];
+                [0, 1, 2].map(|at| (rates[at], shapes[at], drawn_stq(0.1, rates[at], shapes[at], rng)))
+            })
+            .collect();
+        let count = of.len();
+        let weights: Vec<f32> = (0..count).map(|_| rng.random_range(0.1..1.0)).collect();
+        let per_token = order.iter().map(Vec::len).max().unwrap();
+        let listed: Vec<u32> = (order.iter())
+            .flat_map(|picks| picks.iter().copied().chain(repeat(u32::MAX)).take(per_token))
+            .collect();
+        let parts = Some(parts.min(hidden.min(dim) / CHUNK));
+        for gpu in each_architecture() {
+            let matrix = |(rate, shape, [tiles, scales]): &(Rate, [usize; 2], [Vec<u8>; 2])| {
+                gpu.matrix(&Matrix::stq(*rate, *shape, tiles, scales).unwrap()).unwrap()
+            };
+            let on_gpu: Vec<[GpuMatrix; 3]> = drawn.iter().map(|expert| expert.each_ref().map(matrix)).collect();
+            let experts: Vec<_> = (on_gpu.iter().zip(&spans))
+                .map(|(matrices, &span)| (matrices.each_ref(), span))
+                .collect();
+            let kernels = StqKernels { gpu, functions: gpu.stq_kernels().unwrap() };
+            let sent = gpu.upload(&x).unwrap();
+            let products = |step: usize, x: &[f32], listed, width: usize| {
+                let matrices: Vec<_> = experts.iter().map(|(matrices, span)| (matrices[step], *span)).collect();
+                let mut out = gpu.zeros(count * width).unwrap();
+                kernels.products(parts, &matrices, (&gpu.upload(x).unwrap(), listed), &mut out).unwrap();
+                gpu.download(&out).unwrap()
+            };
+            let [gates, ups] = [0, 1].map(|step| products(step, &x, Some(&of[..]), hidden));
+            let activated: Vec<f32> = (gates.iter().zip(&ups).enumerate())
+                .map(|(at, (&g, &u))| {
+                    let (g, u) = if limit > 0.0 { (g.min(limit), u.clamp(-limit, limit)) } else { (g, u) };
+                    weights[at / hidden] * (g / (1.0 + (-g).exp()) * u)
+                })
+                .collect();
+            let downs = products(2, &activated, None, dim);
+            let (sent_weights, sent_order) = (gpu.upload(&weights).unwrap(), gpu.upload(&listed).unwrap());
+            let picks = Picked {
+                experts: &experts,
+                tokens: &of,
+                weights: &sent_weights.slice(..),
+                order: &sent_order.slice(..),
+                per_token,
+                limit,
+            };
+            let mut out = gpu.upload(&before).unwrap();
+            kernels.experts(parts, &picks, &sent, &mut out).unwrap();
+            let got = gpu.download(&out).unwrap();
+            for (token, picks) in order.iter().enumerate() {
+                let mut want = before[token * dim..][..dim].to_vec();
+                for &pick in picks {
+                    let its = &downs[pick as usize * dim..][..dim];
+                    want.iter_mut().zip(its).for_each(|(out, y)| *out += y);
+                }
+                let off: f32 = got[token * dim..].iter().zip(&want).map(|(got, want)| (got - want).powi(2)).sum();
+                let all: f32 = want.iter().map(|want| want.powi(2)).sum();
+                prop_assert!(off.sqrt() < 5e-4 * all.sqrt(), "token {token}: off by {off} of {all}");
+            }
+        }
+    }
+
     /// The matrices of any rates that a few tokens' picks name in each run of a table give the picks' rows, one a
     /// token or one a pick, the very products they give by themselves, and zeros where a place has none.
     #[test]

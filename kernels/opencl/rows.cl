@@ -354,20 +354,10 @@ KERNEL void activate(__global float* gate, __global const float* up, __global co
                      __global uchar* rotated, __global const uint* taken) {
     const size_t row = blockIdx_x;
     const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
-    const float weight = weights[row];
-    float gates[NEIGHBOURS], values[NEIGHBOURS];
-    vstore4(load_neighbours(gate + row * hidden, hidden, at), 0, gates);
-    vstore4(load_neighbours(up + row * hidden, hidden, at), 0, values);
-    for (int k = 0; k < NEIGHBOURS; ++k) {
-        float g = gates[k], u = values[k];
-        if (limit > 0.0f) {
-            g = fmin(g, limit);
-            u = fmin(fmax(u, -limit), limit);
-        }
-        const float silu = fdiv_rn(g, fadd_rn(1.0f, exp(-g)));
-        values[k] = fmul_rn(weight, fmul_rn(silu, u));
-    }
-    write_row(vload4(0, values), row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
+    const float4 gates = load_neighbours(gate + row * hidden, hidden, at);
+    const float4 ups = load_neighbours(up + row * hidden, hidden, at);
+    const float4 values = gate_neighbours(gates, ups, weights[row], limit);
+    write_row(values, row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
 }
 
 // As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is

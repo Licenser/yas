@@ -41,7 +41,7 @@ use picked::{Picked, PickedBy};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
-pub(crate) use stq::stq_product_bytes;
+pub(crate) use stq::{Picked as PickedInStq, stq_product_bytes};
 pub use tiles::{Soonest, TileCount, TileShape};
 pub use values::{DeviceRepr, ValidAsZeroBits};
 

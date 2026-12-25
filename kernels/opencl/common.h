@@ -197,6 +197,23 @@ inline float4 load_neighbours(__global const float* x, int cols, int at) {
     return at < cols ? vload4(0, x + at) : (float4)(0.0f);
 }
 
+// The row's `weight` times silu(gate) * up of a thread's `gates` and `ups`, the two clamped to `limit` when it is
+// positive.
+inline float4 gate_neighbours(float4 gates, float4 ups, float weight, float limit) {
+    float g[NEIGHBOURS], u[NEIGHBOURS];
+    vstore4(gates, 0, g);
+    vstore4(ups, 0, u);
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        if (limit > 0.0f) {
+            g[k] = fmin(g[k], limit);
+            u[k] = fmin(fmax(u[k], -limit), limit);
+        }
+        const float silu = fdiv_rn(g[k], fadd_rn(1.0f, exp(-g[k])));
+        u[k] = fmul_rn(weight, fmul_rn(silu, u[k]));
+    }
+    return vload4(0, u);
+}
+
 // One over the root of 128, which scales the sums of a rotation.
 #define TURNED_SCALE 0.08838834764831845f
 
