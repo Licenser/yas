@@ -5,6 +5,7 @@ mod tests;
 
 use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
+use crate::stats::ExpertCount;
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
@@ -140,14 +141,15 @@ impl Heats {
 
     /// Notes that the running pass of `tokens` tokens leaves out the experts of the layer of row `row`: as many picks as
     /// if each token picked `used` of them, shared out by how hot they are.
-    pub(super) fn left_out(&mut self, row: usize, tokens: usize, used: usize) {
+    pub(super) fn left_out(&mut self, row: usize, tokens: TokenCount, used: ExpertCount) {
         let experts = &self.experts[row];
         let hottest = experts.iter().max().map_or(Heat::NONE.0, |heat| heat.0);
         let shares: Vec<f64> = experts
             .iter()
             .map(|heat| (heat.0 - hottest).exp2())
             .collect();
-        let picks = float(used) * spread(float(tokens), HALVED_OVER) / shares.iter().sum::<f64>();
+        let picks =
+            float(used.0) * spread(f64::from(tokens.0), HALVED_OVER) / shares.iter().sum::<f64>();
         let now = self.tokens / HALVED_OVER;
         for (id, share) in shares
             .into_iter()

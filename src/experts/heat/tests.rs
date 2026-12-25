@@ -1,6 +1,7 @@
 use super::{Heat, Heats, ReadHeats, Steps, Weight, halved_over};
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Picks};
+use crate::stats::ExpertCount;
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -128,7 +129,7 @@ proptest! {
         for &tokens in &reads {
             heats.pass(tokens, 2);
             heats.picked((0, ExpertId(0)), picks(tokens), Weight::of(tokens));
-            heats.left_out(1, tokens, used);
+            heats.left_out(1, TokenCount::of(tokens), ExpertCount(used));
         }
         prop_assert!((all(&heats, 0) - all(&heats, 1)).abs() < 1e-9);
         for (one, a) in order.iter().enumerate() {

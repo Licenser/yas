@@ -940,7 +940,8 @@ fn a_read_picks_none_of_a_drafters_experts() {
     let files = [layer(960), layer(961)];
     let (places, _) = laid_in(&files, None, Settings::default(), |_| MEMORY, 1);
     let state = places.state();
-    assert_eq!([0, 1].map(|row| state.layer(row).read_picks()), [2, 0]);
+    let picks = [0, 1].map(|row| state.layer(row).read_picks());
+    assert_eq!(picks, [2, 0].map(ExpertCount));
 }
 
 /// Half of each layer's experts on disk, the rest in memory.

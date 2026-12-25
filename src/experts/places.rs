@@ -160,11 +160,11 @@ struct Layer<'a> {
 
 impl Layer<'_> {
     /// How many of its experts a token of a read picks: none where reads run none of them.
-    fn read_picks(&self) -> usize {
+    fn read_picks(&self) -> ExpertCount {
         if self.runs.reads == TokenCount(0) {
-            0
+            ExpertCount(0)
         } else {
-            self.used
+            ExpertCount(self.used)
         }
     }
 
@@ -774,7 +774,7 @@ impl<'a> Places<'a> {
                 state.step_heats.pass(tokens, rows.clone());
             } else {
                 if !looped_alone {
-                    state.keep_hot(rows.clone(), tokens);
+                    state.keep_hot(rows.clone(), TokenCount::of(tokens));
                 }
                 if let Some(read) = &mut state.read {
                     read.pass(tokens, rows.len());
@@ -2106,11 +2106,11 @@ impl<'a> State<'a> {
     }
 
     /// Keeps the experts that a read of `tokens` tokens through `rows` leaves out hot for steps, a drafter's after them too.
-    fn keep_hot(&mut self, rows: Range<usize>, tokens: usize) {
+    fn keep_hot(&mut self, rows: Range<usize>, tokens: TokenCount) {
         for row in self.with_looped(rows) {
             let layer = self.layer(row);
-            if layer.read_picks() == 0 {
-                self.heats.left_out(row, tokens, layer.used);
+            if layer.read_picks() == ExpertCount(0) {
+                self.heats.left_out(row, tokens, ExpertCount(layer.used));
             }
         }
     }
