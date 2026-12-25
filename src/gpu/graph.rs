@@ -137,6 +137,7 @@ impl Graph {
         let alike = self.execs.iter().position(|&(held, _)| held == nodes);
         let alike = alike.map(|at| self.execs.remove(at).1);
         let exec = match alike {
+            // TODO: on a Blackwell card, time graphs made anew: no update turns a plain launch into a dependent one.
             Some(exec) if exec.update(captured)? => exec,
             _ => Exec::of(captured)?,
         };

@@ -186,8 +186,8 @@ mod dependents {
     }
 
     /// Where a GPU's kernels start early as dependents, products queued so give the bits of plain launches, from
-    /// the queue and from a graph, and a capture makes a dependent of each kernel that sums with blocks to fill
-    /// the GPU and of the kernel after the sums.
+    /// the queue and from a graph, whatever the kinds of the launches captured before, and a capture makes a
+    /// dependent of each kernel that sums with blocks to fill the GPU and of the kernel after the sums.
     #[test]
     fn products_are_those_of_plain_launches() {
         for gpu in own_with_stand_ins().filter(|gpu| gpu.backend().starts_dependents()) {
@@ -221,22 +221,27 @@ mod dependents {
                 let out = gpu.download(out).unwrap();
                 out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
             };
-            let mut plain = gpu.zeros(count * rows).unwrap();
-            products(parts, &mut plain).unwrap();
-            let plain = bits(&plain);
+            // With one part for all columns neither kernel that sums has blocks to fill the GPU.
+            let plain = [parts, 1].map(|parts| {
+                let mut out = gpu.zeros(count * rows).unwrap();
+                products(parts, &mut out).unwrap();
+                bits(&out)
+            });
             // SAFETY: the test's work is on the work's queue alone.
             let _untracked = unsafe { gpu.untracked() };
             let mut queued = gpu.zeros(count * rows).unwrap();
-            products(parts, &mut queued).unwrap();
-            assert_eq!(bits(&queued), plain, "from the queue");
-            let mut launched = gpu.zeros(count * rows).unwrap();
+            for (parts, plain) in [(parts, &plain[0]), (1, &plain[1])] {
+                products(parts, &mut queued).unwrap();
+                assert_eq!(&bits(&queued), plain, "from the queue, {parts} parts");
+            }
             let mut graph = Graph::default();
-            gpu.capture(&mut graph, || products(parts, &mut launched))
-                .unwrap();
-            gpu.launch(&mut graph).unwrap();
-            assert_eq!(bits(&launched), plain, "from a graph");
-            // With one part for all columns neither kernel that sums has blocks to fill the GPU.
-            products(1, &mut queued).unwrap();
+            for (parts, plain) in [(parts, &plain[0]), (1, &plain[1]), (parts, &plain[0])] {
+                let mut launched = gpu.zeros(count * rows).unwrap();
+                gpu.capture(&mut graph, || products(parts, &mut launched))
+                    .unwrap();
+                gpu.launch(&mut graph).unwrap();
+                assert_eq!(&bits(&launched), plain, "from a graph, {parts} parts");
+            }
             for (parts, dependent) in [(parts, 3), (1, 1)] {
                 let captured = (gpu.stream.cuda()).captured(|| products(parts, &mut queued));
                 let ((), captured) = captured.unwrap();
