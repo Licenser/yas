@@ -518,11 +518,11 @@ fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
 const MXFP4_LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// The scale of MXFP4's doubled levels, `2^(e - 128)`, from the E8M0 exponent `e`; subnormal below 2.
-fn e8m0_half(e: u8) -> f32 {
+const fn e8m0_half(e: u8) -> f32 {
     f32::from_bits(if e < 2 {
         0x0020_0000 << e
     } else {
-        u32::from(e - 1) << 23
+        (e as u32 - 1) << 23
     })
 }
 

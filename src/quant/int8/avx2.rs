@@ -1,8 +1,6 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{
-    GROUP, Product, Q8Token, SUB, Signs, Simd, integers, one_apart, products_in, quantized,
-};
+use super::{GROUP, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepi8_epi16,
@@ -31,6 +29,9 @@ impl Simd for Avx2 {
     /// at its index.
     type BlockScales = __m256i;
     type Total = __m256i;
+    type Pairs = __m256i;
+    /// A sum of each sub-block in either half, which together are its sum.
+    type Fours = __m256i;
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -225,6 +226,12 @@ impl Simd for Avx2 {
     }
 
     #[inline]
+    #[target_feature(enable = "f16c")]
+    unsafe fn first_half(bytes: [u8; 4]) -> f32 {
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from_le_bytes(bytes))))
+    }
+
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> __m256i {
         // SAFETY: `codes` and `table` hold the 16 bytes read.
@@ -242,21 +249,30 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn ones() -> __m256i {
-        _mm256_set1_epi16(1)
+    unsafe fn pairs(magnitudes: __m256i, values: __m256i) -> __m256i {
+        _mm256_maddubs_epi16(magnitudes, values)
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn sums(totals: [__m256i; 8]) -> [i32; 8] {
-        // Pairwise sums within each 128-bit half leave a total's first four lanes and its last
-        // four in the low and high halves, which one add across the halves joins.
-        let pairs = |i: usize| _mm256_hadd_epi32(totals[i], totals[i + 1]);
-        let first = _mm256_hadd_epi32(pairs(0), pairs(2));
-        let second = _mm256_hadd_epi32(pairs(4), pairs(6));
+    unsafe fn fours([a, b, c, d]: [__m256i; 4]) -> __m256i {
+        let wide = |sums| _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+        let first = _mm256_hadd_epi32(wide(a), wide(b));
+        _mm256_hadd_epi32(first, _mm256_hadd_epi32(wide(c), wide(d)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn no_fours() -> __m256i {
+        _mm256_setzero_si256()
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn joined([first, last]: [__m256i; 2]) -> [i32; 8] {
         let sums = _mm256_add_epi32(
-            _mm256_permute2x128_si256::<0x20>(first, second),
-            _mm256_permute2x128_si256::<0x31>(first, second),
+            _mm256_permute2x128_si256::<0x20>(first, last),
+            _mm256_permute2x128_si256::<0x31>(first, last),
         );
         // SAFETY: an array of integers of the same size holds any bits.
         unsafe { std::mem::transmute::<__m256i, [i32; 8]>(sums) }

@@ -1,6 +1,6 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, integers, one_apart, products_in};
+use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
 use crate::quant::WeightType;
 use half::f16;
 
@@ -15,6 +15,8 @@ impl Simd for Native {
     type Scales = [i32; 2];
     type BlockScales = [[i32; 2]; 8];
     type Total = i32;
+    type Pairs = i32;
+    type Fours = [i32; 4];
 
     unsafe fn words(words: [u64; 4]) -> [i8; SUB] {
         let mut bytes = [0; SUB];
@@ -122,6 +124,10 @@ impl Simd for Native {
         f16::from_bits(bits).to_f32()
     }
 
+    unsafe fn first_half([low, high, ..]: [u8; 4]) -> f32 {
+        f16::from_le_bytes([low, high]).to_f32()
+    }
+
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> [i8; SUB] {
         std::array::from_fn(|i| {
             let code = codes[i % 16] >> (4 * (i / 16));
@@ -129,12 +135,23 @@ impl Simd for Native {
         })
     }
 
-    unsafe fn ones() -> [i32; 2] {
-        [1; 2]
+    unsafe fn pairs(magnitudes: [i8; SUB], values: [i8; SUB]) -> i32 {
+        let pairs = magnitudes.iter().zip(&values);
+        pairs
+            .map(|(&m, &v)| i32::from(m.cast_unsigned()) * i32::from(v))
+            .sum()
     }
 
-    unsafe fn sums(totals: [i32; 8]) -> [i32; 8] {
-        totals
+    unsafe fn fours(sums: [i32; 4]) -> [i32; 4] {
+        sums
+    }
+
+    unsafe fn no_fours() -> [i32; 4] {
+        [0; 4]
+    }
+
+    unsafe fn joined([first, last]: [[i32; 4]; 2]) -> [i32; 8] {
+        std::array::from_fn(|ib| if ib < 4 { first[ib] } else { last[ib - 4] })
     }
 
     unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32] {
