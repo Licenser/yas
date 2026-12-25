@@ -3,4 +3,5 @@
 #include "../ampere.cuh"
 #include "../index.cuh"
 
+INDEX_SCORES(Ampere)
 INDEX_TILES(Ampere)

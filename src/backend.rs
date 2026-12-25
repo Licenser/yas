@@ -49,6 +49,9 @@ pub(crate) trait Backend: Sync {
     /// The lightning indexer's kernels that any model runs.
     fn index(&self) -> Index;
 
+    /// What a block of [`Index::index_scores`] takes.
+    fn score_block(&self) -> ScoreBlock;
+
     /// The attention over grouped heads that any model runs.
     fn attention(&self) -> Attention;
 
@@ -83,6 +86,25 @@ pub(crate) trait Backend: Sync {
     /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
+}
+
+/// What a block of [`Index::index_scores`] takes: keys, tokens, and bytes of shared memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScoreBlock {
+    pub(crate) keys: usize,
+    pub(crate) tokens: usize,
+    pub(crate) shared: u32,
+}
+
+#[cfg(feature = "cuda")]
+impl ScoreBlock {
+    /// That of the kernels' `index_scores_block`: two tiles of its keys and two of its tokens' four
+    /// heads, 32 columns each.
+    const CUDA: Self = Self {
+        keys: 128,
+        tokens: 32,
+        shared: 2 * (128 + 32 * 4) * 32 * 4,
+    };
 }
 
 /// The kernels that read many tokens' `copies` streams each through projections in f16.

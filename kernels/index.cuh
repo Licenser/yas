@@ -11,74 +11,139 @@
 #include "halves.cuh"
 #include "select.cuh"
 
+// Tokens and keys a block of index_scores takes, the heads it takes at a time, and the columns of its tiles.
+constexpr int SCORE_TOKENS = 32, SCORE_KEYS = 128, SCORE_HEADS = 4, SCORE_DEPTH = 32;
+
 // The score of each of `tokens` queries, the first at `start`, against each index key it sees: over its
 // `heads` heads, the head's product with the key, below zero taken as zero, times the head's weight times
-// `scale`. Block (64 keys, 64 tokens), a thread 4 tokens by 4 keys; heads are whole blocks of 32 values.
-extern "C" __global__ void __launch_bounds__(256)
-    index_scores(float* scores, int stride, const float* queries, const float* weights, const float* keys,
-                 int key_count, int tokens, int heads, int head_dim, float scale, int start, int ratio) {
-    constexpr int SIDE = 64, DEPTH = 32;
-    __shared__ float query_tile[SIDE][DEPTH + 1], key_tile[SIDE][DEPTH + 1];
-    const int first_token = blockIdx.y * SIDE, first_key = blockIdx.x * SIDE;
-    const int last_token = min(tokens, first_token + SIDE) - 1;
+// `scale`. Block (SCORE_KEYS keys, SCORE_TOKENS tokens) of 16 x 16 threads, a thread 2 tokens' heads by 8 keys, the next
+// columns copied while it multiplies; heads are whole blocks of SCORE_DEPTH values.
+template <Architecture Arch>
+__device__ __forceinline__ void index_scores_block(float* scores, int stride, const float* queries,
+                                                   const float* weights, const float* keys, int key_count, int tokens,
+                                                   int heads, int head_dim, float scale, int start, int ratio) {
+    constexpr int SIDE = 16, THREADS = SIDE * SIDE, T = SCORE_TOKENS / SIDE, K = SCORE_KEYS / SIDE, H = SCORE_HEADS;
+    constexpr int CHUNKS = SCORE_DEPTH / 4;
+    constexpr int QUERY_TILE = SCORE_TOKENS * H * SCORE_DEPTH, KEY_TILE = SCORE_KEYS * SCORE_DEPTH;
+    extern __shared__ __align__(16) float score_tiles[];  // two tiles of the queries' columns, two of the keys'
+    const int first_token = blockIdx.y * SCORE_TOKENS, first_key = blockIdx.x * SCORE_KEYS;
+    const int last_token = min(tokens, first_token + SCORE_TOKENS) - 1;
     if (first_key >= seen(start + last_token, ratio, key_count)) {
         return;
     }
-    const int across = threadIdx.x % 16, down = threadIdx.x / 16;
-    float sums[4][4] = {};
-    for (int head = 0; head < heads; ++head) {
-        float products[4][4] = {};
-        for (int depth = 0; depth < head_dim; depth += DEPTH) {
-            for (int i = threadIdx.x; i < SIDE * DEPTH; i += blockDim.x) {
-                const int row = i / DEPTH, column = i % DEPTH;
-                const int token = first_token + row, key = first_key + row;
-                query_tile[row][column] =
-                    token < tokens ? queries[(static_cast<size_t>(token) * heads + head) * head_dim + depth + column]
-                                   : 0.0f;
-                key_tile[row][column] =
-                    key < key_count ? keys[static_cast<size_t>(key) * head_dim + depth + column] : 0.0f;
+    const int tid = threadIdx.x, across = tid % SIDE, down = tid / SIDE;
+    const auto query_tile = [&](int half) { return score_tiles + half * QUERY_TILE; };
+    const auto key_tile = [&](int half) { return score_tiles + 2 * QUERY_TILE + half * KEY_TILE; };
+    // Where a tile holds the four columns from 4 c of a row, so that 8 rows' lie in banks of their own.
+    const auto place = [](int row, int c) { return row * SCORE_DEPTH + 4 * (c ^ (row & 7)); };
+    // Starts to copy the columns from `depth` of the heads from `head` and of the keys, zeros past the last of each.
+    const auto load = [&](int half, int head, int depth) {
+#pragma unroll
+        for (int i = tid; i < QUERY_TILE / 4; i += THREADS) {
+            const int row = i / CHUNKS, c = i % CHUNKS, token = first_token + row / H, h = head + row % H;
+            const bool in = token < tokens && h < heads;
+            const size_t nth = in ? static_cast<size_t>(token) * heads + h : 0;
+            Arch::copy_16(query_tile(half) + place(row, c), queries + nth * head_dim + depth + 4 * c, in ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = tid; i < KEY_TILE / 4; i += THREADS) {
+            const int row = i / CHUNKS, c = i % CHUNKS, key = first_key + row;
+            const bool in = key < key_count;
+            const size_t nth = in ? key : 0;
+            Arch::copy_16(key_tile(half) + place(row, c), keys + nth * head_dim + depth + 4 * c, in ? 16 : 0);
+        }
+        Arch::copies_grouped();
+    };
+    const auto four = [](const float* at, float (&to)[4]) {
+        const float4 v = *reinterpret_cast<const float4*>(at);
+        to[0] = v.x;
+        to[1] = v.y;
+        to[2] = v.z;
+        to[3] = v.w;
+    };
+    float sums[T][K] = {};
+    load(0, 0, 0);
+    int half = 0;
+#pragma unroll 1
+    for (int head = 0; head < heads; head += H) {
+        float products[T][H][K] = {};
+#pragma unroll 1
+        for (int depth = 0; depth < head_dim; depth += SCORE_DEPTH) {
+            const bool ends = depth + SCORE_DEPTH >= head_dim;
+            if (!ends || head + H < heads) {
+                load(half ^ 1, ends ? head + H : head, ends ? 0 : depth + SCORE_DEPTH);
+                Arch::template copies_pending<1>();
+            } else {
+                Arch::copies_landed();
             }
             __syncthreads();
-#pragma unroll 8
-            for (int column = 0; column < DEPTH; ++column) {
-                float a[4], b[4];
+            const float *query = query_tile(half), *key = key_tile(half);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    a[i] = query_tile[down + 16 * i][column];
-                    b[i] = key_tile[across + 16 * i][column];
+            for (int c = 0; c < CHUNKS; ++c) {
+                float a[T][H][4], b[K][4];
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+#pragma unroll
+                    for (int h = 0; h < H; ++h) {
+                        four(query + place((down + SIDE * t) * H + h, c), a[t][h]);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < K; ++k) {
+                    four(key + place(across + SIDE * k, c), b[k]);
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        products[i][j] = fmaf(a[i], b[j], products[i][j]);
+                    for (int t = 0; t < T; ++t) {
+#pragma unroll
+                        for (int h = 0; h < H; ++h) {
+#pragma unroll
+                            for (int k = 0; k < K; ++k) {
+                                products[t][h][k] = fmaf(a[t][h][i], b[k][i], products[t][h][k]);
+                            }
+                        }
                     }
                 }
             }
             __syncthreads();
+            half ^= 1;
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int token = first_token + down + 16 * i;
-            const float weight = token < tokens ? weights[static_cast<size_t>(token) * heads + head] * scale : 0.0f;
+        for (int t = 0; t < T; ++t) {
+            const int token = first_token + down + SIDE * t;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sums[i][j] += fmaxf(products[i][j], 0.0f) * weight;
+            for (int h = 0; h < H; ++h) {
+                if (token < tokens && head + h < heads) {
+                    const float weight = weights[static_cast<size_t>(token) * heads + head + h] * scale;
+#pragma unroll
+                    for (int k = 0; k < K; ++k) {
+                        sums[t][k] += fmaxf(products[t][h][k], 0.0f) * weight;
+                    }
+                }
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int token = first_token + down + 16 * i;
+    for (int t = 0; t < T; ++t) {
+        const int token = first_token + down + SIDE * t;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int key = first_key + across + 16 * j;
+        for (int k = 0; k < K; ++k) {
+            const int key = first_key + across + SIDE * k;
             if (token < tokens && key < key_count) {
-                scores[static_cast<size_t>(token) * stride + key] = sums[i][j];
+                scores[static_cast<size_t>(token) * stride + key] = sums[t][k];
             }
         }
     }
 }
+
+#define INDEX_SCORES(Arch)                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
+        index_scores(float* scores, int stride, const float* queries, const float* weights, const float* keys,   \
+                     int key_count, int tokens, int heads, int head_dim, float scale, int start, int ratio) {    \
+        index_scores_block<Arch>(scores, stride, queries, weights, keys, key_count, tokens, heads, head_dim,     \
+                                 scale, start, ratio);                                                           \
+    }
 
 // Block (keys, token), a thread a key: index_scores for passes of few tokens, each score summed in the order
 // index_scores sums it, so that a token scores alike in either; the token's heads lie in shared memory, and a key's

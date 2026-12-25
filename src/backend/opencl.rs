@@ -4,8 +4,8 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, Stq, floats, levels,
-    reads, rotated,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
+    floats, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -117,6 +117,14 @@ macro_rules! opencl_backend {
 
             fn index(&self) -> Index {
                 Index::$groups
+            }
+
+            fn score_block(&self) -> ScoreBlock {
+                ScoreBlock {
+                    keys: 64,
+                    tokens: 64,
+                    shared: 0,
+                }
             }
 
             fn attention(&self) -> Attention {

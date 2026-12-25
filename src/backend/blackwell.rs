@@ -3,7 +3,7 @@
 
 use super::{
     Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Index,
-    IndexWide, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, Stq,
+    IndexWide, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -34,6 +34,10 @@ impl Backend for Blackwell {
 
     fn index(&self) -> Index {
         Ampere.index()
+    }
+
+    fn score_block(&self) -> ScoreBlock {
+        Ampere.score_block()
     }
 
     fn attention(&self) -> Attention {

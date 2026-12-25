@@ -3,4 +3,5 @@
 #include "../turing.cuh"
 #include "../index.cuh"
 
+INDEX_SCORES(Turing)
 INDEX_TILES(Turing)

@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::{Index, IndexWide};
+use crate::backend::{Index, IndexWide, ScoreBlock};
 use crate::gpu::{Buffer, Function, Gpu, GpuError, LaunchConfig, Slice, View, ViewMut};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
@@ -81,6 +81,8 @@ pub struct IndexHeads {
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Index<Function>,
+    /// What a block of `index_scores` takes.
+    block: ScoreBlock,
     /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
     wide: IndexWide<Function>,
 }
@@ -93,7 +95,9 @@ impl<'g> IndexKernels<'g> {
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let load = |entry| gpu.function(entry);
-        let functions = gpu.backend().index().load(load)?;
+        let (entries, block) = (gpu.backend().index(), gpu.backend().score_block());
+        let mut functions = entries.load(load)?;
+        functions.index_scores = gpu.function_sharing(entries.index_scores, block.shared)?;
         let wide = match gpu.backend().index_wide() {
             IndexWide::Tiles { all, few } => IndexWide::Tiles {
                 all: load(all)?,
@@ -104,6 +108,7 @@ impl<'g> IndexKernels<'g> {
         Ok(Self {
             gpu,
             functions,
+            block,
             wide,
         })
     }
@@ -218,12 +223,12 @@ impl<'g> IndexKernels<'g> {
         }
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(seen.keys.div_ceil(64)).expect("blocks fit in u32"),
-                u32::try_from(seen.tokens.div_ceil(64)).expect("blocks fit in u32"),
+                u32::try_from(seen.keys.div_ceil(self.block.keys)).expect("blocks fit in u32"),
+                u32::try_from(seen.tokens.div_ceil(self.block.tokens)).expect("blocks fit in u32"),
                 1,
             ),
             block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: self.block.shared,
         };
         let mut launch = self.gpu.launcher(&self.functions.index_scores);
         launch

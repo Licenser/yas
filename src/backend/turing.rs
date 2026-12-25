@@ -2,8 +2,8 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, Stq, few_bit,
-    float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
+    few_bit, float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -156,6 +156,10 @@ impl Backend for Turing {
 
     fn index(&self) -> Index {
         Index::TURING
+    }
+
+    fn score_block(&self) -> ScoreBlock {
+        ScoreBlock::CUDA
     }
 
     fn attention(&self) -> Attention {
