@@ -169,6 +169,10 @@ impl Drop for Own {
         let idle = idle.map(|gpu| gpu.with_f16_products(false));
         if let Some(gpu) = &idle {
             gpu.set_captures(true);
+            // A test may capture work and leave some without the launch that gives its memory back.
+            let mut spare = gpu.spare.lock().unwrap_or_else(PoisonError::into_inner);
+            spare.kept.end();
+            drop(spare);
             gpu.free_spare();
             let mut landings = gpu.landings.lock().unwrap_or_else(PoisonError::into_inner);
             landings.clear();

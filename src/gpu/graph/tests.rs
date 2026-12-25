@@ -392,15 +392,14 @@ fn work_beside_starts_and_ends_with_the_other() {
 }
 
 /// Work forked off while other work is beside it starts where the fork was, and the work queued
-/// after a join waits for the work joined alone.
+/// after a join waits for the work joined alone, not for work left.
 #[test]
 fn forks_join_one_at_a_time() {
-    // TODO: check too that work after a leave does not wait for the work left.
     for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
-        let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
-        let [first, main, second, between, after] = &mut buffers;
+        let mut buffers = [16, 24, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
+        let [first, left, main, second, between, after] = &mut buffers;
         let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
             gpu.stream.zero(&mut buffer.slice_mut(..))
         };
@@ -410,6 +409,7 @@ fn forks_join_one_at_a_time() {
             .cuda()
             .captured(|| {
                 let first = gpu.fork(|| zero(first))?;
+                gpu.fork(|| zero(left))?.leave();
                 zero(main)?;
                 let second = gpu.fork(|| zero(second))?;
                 first.join()?;
@@ -420,6 +420,7 @@ fn forks_join_one_at_a_time() {
             .unwrap();
         let expected = BTreeMap::from([
             (64, set(&[])),
+            (96, set(&[])),
             (128, set(&[])),
             (160, set(&[128])),
             (192, set(&[64, 128])),
