@@ -541,73 +541,87 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
     }
 }
 
-// Tokens the persistent read's few-token steps take at once.
-constexpr int PERSIST_PAIR = 2;
+// Most tokens the persistent read's few-token steps take at once: as many of the widest streams' int8 rows as the 48 KB
+// of shared memory a kernel may declare hold.
+constexpr int PERSIST_ROUND = 4;
+
+// The shared memory of a read of up to MOST tokens, which its steps take in turn: the normed streams for their
+// injections; the int8 rows of a round's tokens, their scales behind them; the steps of the down projection's sums, the
+// rows' scales last; and for the mix the normed streams, and each token's sums and int8 row of the bottleneck.
+template <int COPIES, int DIM, int RANK, int MOST>
+struct FewShared {
+    static constexpr int LEVELS = COPIES * DIM / 16, CHUNKS = LEVELS + COPIES * DIM / 128;
+    struct Low {
+        float sums[UpRows<COPIES, RANK>::SUMS][32];
+        __align__(16) uint8_t row[int8_row_bytes(RANK)];
+    };
+    union {
+        float normed[MOST][COPIES][32];
+        int4 staged[PERSIST_ROUND][CHUNKS];
+        float2 steps[PERSIST_ROUND + 1][persist_warps(COPIES, RANK)][32];
+        struct {
+            float mixing[MOST][COPIES][32];
+            Low low[PERSIST_ROUND];
+        };
+    };
+};
 
 // The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of `x_row`,
-// PERSIST_PAIR at a time, into its row of `projected`: the rows' weights load once and stay in registers.
-template <int WARPS, int WIDTH>
+// ROUND at a time, into its row of `projected`: the rows' weights load once and stay in registers.
+template <int ROUND, int WARPS, int WIDTH, typename Shared>
 __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ down, const uint8_t* x_row,
-                                                 float* projected, int down_rows, int tokens) {
-    __shared__ int4 staged[PERSIST_PAIR][WIDTH / 16];
-    __shared__ __align__(16) float x_scales[PERSIST_PAIR][WIDTH / 32];
-    __shared__ float2 scaled_of[PERSIST_PAIR][WARPS][32];
-    __shared__ float2 d_of[WARPS][32];
-    constexpr int steps = WIDTH / DOWN_STEP, chunks = WIDTH / 16 + WIDTH / 128;
+                                                 float* projected, int down_rows, int tokens, Shared& shared) {
+    constexpr int STEPS = WIDTH / DOWN_STEP, LEVELS = Shared::LEVELS, CHUNKS = Shared::CHUNKS, THREADS = 32 * WARPS;
+    constexpr int LOADS = (ROUND * CHUNKS + THREADS - 1) / THREADS;
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int row = WARPS / steps * b + warp / steps, step = warp % steps;
+    const int row = WARPS / STEPS * b + warp / STEPS, step = warp % STEPS;
     const int col = 64 * lane + DOWN_STEP * step;
     const bool works = warp < WARPS && row < down_rows;
     Q8_0Levels::Words w;
-    for (int first = 0; first < tokens; first += PERSIST_PAIR) {
-        const int count = min(PERSIST_PAIR, tokens - first);
-        // Each block starts at its own chunk of the row, spreading the blocks' first reads over the L2.
-        int4 got[PERSIST_PAIR][2];
-        int at[2];
+    for (int first = 0; first < tokens; first += ROUND) {
+        const int count = min(ROUND, tokens - first), chunks = count * CHUNKS;
+        // Each block starts at its own chunk of the rows, spreading the blocks' first reads over the L2.
+        const int start = count * (37 * b % CHUNKS);
+        int4 got[LOADS];
+        int to[LOADS];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int slot = threadIdx.x + i * 32 * WARPS;
-            at[i] = slot < chunks ? (slot + 37 * b) % chunks : -1;
-        }
-#pragma unroll
-        for (int p = 0; p < PERSIST_PAIR; ++p) {
-            const uint8_t* token_row = x_row + (first + p) * int8_row_bytes(WIDTH);
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                if (p < count && at[i] >= 0) {
-                    got[p][i] = __ldcg(reinterpret_cast<const int4*>(token_row) + at[i]);
-                }
+        for (int k = 0; k < LOADS; ++k) {
+            const int slot = threadIdx.x + k * THREADS;
+            to[k] = -1;
+            if (warp < WARPS && slot < chunks) {
+                const int at = slot + start < chunks ? slot + start : slot + start - chunks;
+                const int p = at / CHUNKS, chunk = at % CHUNKS;
+                const uint8_t* token_row = x_row + static_cast<size_t>(first + p) * int8_row_bytes(WIDTH);
+                to[k] = p * CHUNKS + (chunk < LEVELS ? chunk ^ ((chunk >> 3) & 3) : chunk);
+                got[k] = __ldcg(reinterpret_cast<const int4*>(token_row) + chunk);
             }
         }
         if (works && first == 0) {
             Q8_0Levels::load(down + static_cast<size_t>(row) * (WIDTH / 32), col, w);
         }
-        // The tokens before's steps are summed before these tokens' staging overwrites their inputs.
+        // The tokens before's steps are summed before these tokens' rows take their memory.
         if (first > 0) {
             __syncthreads();
         }
 #pragma unroll
-        for (int p = 0; p < PERSIST_PAIR; ++p) {
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                if (p < count && at[i] >= WIDTH / 16) {
-                    reinterpret_cast<int4*>(x_scales[p])[at[i] - WIDTH / 16] = got[p][i];
-                } else if (p < count && at[i] >= 0) {
-                    staged[p][at[i] ^ ((at[i] >> 3) & 3)] = got[p][i];
-                }
+        for (int k = 0; k < LOADS; ++k) {
+            if (to[k] >= 0) {
+                shared.staged[0][to[k]] = got[k];
             }
         }
         __syncthreads();
+        // Each token's dots by their scales, and the rows' own scales last.
+        float2 scaled[ROUND + 1];
         if (works) {
             int q[16];
             float d[2], m[2];
             Q8_0Levels::unpack(w, col, q, d, m);
-            d_of[warp][lane] = make_float2(d[0], d[1]);
+            scaled[ROUND] = make_float2(d[0], d[1]);
 #pragma unroll
-            for (int p = 0; p < PERSIST_PAIR; ++p) {
+            for (int p = 0; p < ROUND; ++p) {
                 if (p < count) {
                     int levels[16];
-                    token_levels(nullptr, staged[p], true, col, levels);
+                    token_levels(nullptr, shared.staged[p], true, col, levels);
                     int dots[2] = {0, 0};
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -616,18 +630,28 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
                             dots[h] = __dp4a(q[8 * h + k], levels[8 * h + k], dots[h]);
                         }
                     }
-                    const float xs0 = x_scales[p][col / 32], xs1 = x_scales[p][col / 32 + 1];
-                    scaled_of[p][warp][lane] =
-                        make_float2(static_cast<float>(dots[0]) * xs0, static_cast<float>(dots[1]) * xs1);
+                    const float* xs = reinterpret_cast<const float*>(shared.staged[p] + LEVELS) + col / 32;
+                    scaled[p] = make_float2(static_cast<float>(dots[0]) * xs[0], static_cast<float>(dots[1]) * xs[1]);
+                }
+            }
+        }
+        __syncthreads();
+        if (works) {
+#pragma unroll
+            for (int p = 0; p <= ROUND; ++p) {
+                if (p < count || p == ROUND) {
+                    shared.steps[p][warp][lane] = scaled[p];
                 }
             }
         }
         __syncthreads();
         // A row's warp of step p sums token p, its steps in order.
-        for (int p = step; works && p < count; p += steps) {
+        for (int p = step; works && p < count; p += STEPS) {
             float sum = 0.0f;
-            for (int s = 0; s < steps; ++s) {
-                const float2 x = scaled_of[p][warp - step + s][lane], d = d_of[warp - step + s][lane];
+#pragma unroll
+            for (int s = 0; s < STEPS; ++s) {
+                const float2 x = shared.steps[p][warp - step + s][lane];
+                const float2 d = shared.steps[ROUND][warp - step + s][lane];
                 sum = fmaf(x.x, d.x, sum);
                 sum = fmaf(x.y, d.y, sum);
             }
@@ -639,17 +663,15 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
     }
 }
 
-// The mix of columns 32 * blockIdx.x on, as `persist_mix` gives it, for each of `tokens` tokens, PERSIST_PAIR at a
-// time: its row of `projected`, `stride` floats a token, and its `normed` streams; the rows of `up` load once.
-template <typename Up, int COPIES, int DIM, int RANK, int MOST>
+// The mix of columns 32 * blockIdx.x on, as `persist_mix` gives it, for each of `tokens` tokens, ROUND at a time: its
+// row of `projected`, `stride` floats a token, and its normed streams, which `held` puts in shared memory; the rows of
+// `up` load once.
+template <int ROUND, typename Up, int COPIES, int DIM, int RANK, typename Shared>
 __device__ __forceinline__ void persist_mix_few(const float* projected, const typename Up::Block* __restrict__ up,
-                                                const float (&normed)[MOST][COPIES][32],
-                                                float* __restrict__ mixed, uint8_t* __restrict__ rows, int stride,
-                                                int tokens) {
+                                                const auto& held, float* __restrict__ mixed,
+                                                uint8_t* __restrict__ rows, int stride, int tokens, Shared& shared) {
     using Rows = UpRows<COPIES, RANK>;
-    constexpr int GROUPS = RANK / 32;
-    __shared__ __align__(16) uint8_t low[PERSIST_PAIR][int8_row_bytes(RANK)];
-    __shared__ float sums[PERSIST_PAIR][Rows::SUMS][32];
+    constexpr int GROUPS = RANK / 32, TURNS = (ROUND * GROUPS + Rows::WARPS - 1) / Rows::WARPS;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first_col = 32 * blockIdx.x;
     const int at = Rows::row(warp, lane), copy = at / 32, col = Rows::col(warp, lane);
     const bool works = warp < Rows::WARPS;
@@ -657,13 +679,25 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
     if (works) {
         Up::load(up + static_cast<size_t>(copy * DIM + first_col + at % 32) * (RANK / Up::VALUES), col, w);
     }
-    for (int first = 0; first < tokens; first += PERSIST_PAIR) {
-        const int count = min(PERSIST_PAIR, tokens - first);
-        // Warp g rounds group g % GROUPS of token g / GROUPS.
-        for (int g = warp; works && g < count * GROUPS; g += Rows::WARPS) {
-            const int p = g / GROUPS, group = g % GROUPS;
-            const float* row = projected + static_cast<size_t>(first + p) * stride;
-            round_group(silu(__ldcg(row + 32 * group + lane) / COPIES), low[p], RANK, group, lane);
+    held(shared.mixing);
+    for (int first = 0; first < tokens; first += ROUND) {
+        const int count = min(ROUND, tokens - first);
+        // Warp g rounds group g % GROUPS of token g / GROUPS; its loads all go out before it waits for one.
+        float values[TURNS];
+#pragma unroll
+        for (int k = 0; k < TURNS; ++k) {
+            const int g = warp + k * Rows::WARPS;
+            if (works && g < count * GROUPS) {
+                const float* row = projected + static_cast<size_t>(first + g / GROUPS) * stride;
+                values[k] = __ldcg(row + 32 * (g % GROUPS) + lane);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < TURNS; ++k) {
+            const int g = warp + k * Rows::WARPS;
+            if (works && g < count * GROUPS) {
+                round_group(silu(values[k] / COPIES), shared.low[g / GROUPS].row, RANK, g % GROUPS, lane);
+            }
         }
         __syncthreads();
         if (works) {
@@ -671,14 +705,14 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
             float d[64 / Up::SCALE], m[64 / Up::SCALE];
             Up::unpack(w, col, q, d, m);
 #pragma unroll
-            for (int p = 0; p < PERSIST_PAIR; ++p) {
+            for (int p = 0; p < ROUND; ++p) {
                 if (p < count) {
                     int levels[16];
-                    token_levels(low[p], nullptr, false, col, levels);
-                    const float* scales = reinterpret_cast<const float*>(low[p] + RANK);
+                    token_levels(shared.low[p].row, nullptr, false, col, levels);
+                    const float* scales = reinterpret_cast<const float*>(shared.low[p].row + RANK);
                     float sum = 0.0f;
                     add_decoded<Up>(q, d, m, levels, col, scales, scales + RANK / 32, sum);
-                    Rows::keep(sums[p], warp, lane, sum);
+                    Rows::keep(shared.low[p].sums, warp, lane, sum);
                 }
             }
         }
@@ -688,13 +722,17 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
             float total = 0.0f;
 #pragma unroll
             for (int c = 0; c < COPIES; ++c) {
-                total += normed[t][c][lane] * sigmoid(Rows::gate(sums[warp], c, lane));
+                total += shared.mixing[t][c][lane] * sigmoid(Rows::gate(shared.low[warp].sums, c, lane));
             }
             const float value = total / COPIES;
             mixed[static_cast<size_t>(t) * DIM + first_col + lane] = value;
             if (rows != nullptr) {
                 round_group(value, rows + t * int8_row_bytes(DIM), DIM, blockIdx.x, lane);
             }
+        }
+        // The tokens' sums and rows are read before the next tokens' take their memory.
+        if (first + ROUND < tokens) {
+            __syncthreads();
         }
     }
 }
@@ -735,59 +773,79 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
         return 0;
     }
     static_assert(MOST <= PERSIST_TOKENS && MOST <= WARPS, "tokens whose sums a block's warps add");
-    __shared__ float normed[MOST][COPIES][32];
+    struct OneShared {
+        float normed[1][COPIES][32];
+    };
+    using Shared = std::conditional_t<MOST == 1, OneShared, FewShared<COPIES, DIM, RANK, MOST>>;
+    __shared__ __align__(16) uint8_t memory[sizeof(Shared)];
+    auto& shared = *reinterpret_cast<Shared*>(memory);
     unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
-    const bool own = warp < COPIES && b < PARTS;
     tokens = MOST == 1 ? 1 : tokens;
-    float values[MOST] = {}, scale = 0.0f;
-    // Warp r's injection weights of the block's columns of each copy.
-    float into[COPIES] = {};
-    if (own) {
-        scale = weight[warp * DIM + 32 * b + lane];
+    // Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on.
+    constexpr int TURNS = WARPS / COPIES < MOST ? WARPS / COPIES : MOST, EACH = (MOST + TURNS - 1) / TURNS;
+    const int copy = warp % COPIES, turn = warp / COPIES, first_col = 32 * b + lane;
+    const bool holds = turn < TURNS && b < PARTS;
+    const auto token_of = [&](int k) { return turn + k * TURNS; };
+    const float scale = holds ? weight[copy * DIM + first_col] : 0.0f;
+    float values[EACH] = {}, into[COPIES] = {};
 #pragma unroll
-        for (int t = 0; t < MOST; ++t) {
-            if (t < tokens) {
-                values[t] = streams[t * WIDTH + warp * DIM + 32 * b + lane];
-            }
+    for (int k = 0; k < EACH; ++k) {
+        if (holds && token_of(k) < tokens) {
+            values[k] = streams[static_cast<size_t>(token_of(k)) * WIDTH + copy * DIM + first_col];
         }
-        if constexpr (APART) {
+    }
+    // The weights of the warp's injection.
 #pragma unroll
-            for (int c = 0; c < COPIES; ++c) {
-                into[c] = from_bf16(inject[warp * WIDTH + c * DIM + 32 * b + lane]);
-            }
+    for (int c = 0; c < COPIES; ++c) {
+        if (APART && holds) {
+            into[c] = from_bf16(inject[copy * WIDTH + c * DIM + first_col]);
         }
     }
     persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [] {});
     float* parts = sums + NORM_WARPS * COPIES * tokens;
     grid_barrier(arrived, sense, blocks, WAITER);
-    if (own) {
+    if (holds) {
+        float part[EACH];
 #pragma unroll
-        for (int t = 0; t < MOST; ++t) {
+        for (int k = 0; k < EACH; ++k) {
+            const float* own_sums = sums + NORM_WARPS * (COPIES * token_of(k) + copy);
+            part[k] = token_of(k) < tokens && lane < NORM_WARPS ? __ldcg(own_sums + lane) : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < EACH; ++k) {
+            const int t = token_of(k);
             if (t < tokens) {
-                const float* own_sums = sums + NORM_WARPS * (COPIES * t + warp);
-                const float part = lane < NORM_WARPS ? __ldcg(own_sums + lane) : 0.0f;
-                const float factor = rsqrtf(warp_sum(part) / DIM + eps);
-                const float normed_value = values[t] * factor * scale;
-                normed[t][warp][lane] = normed_value;
-                round_group(normed_value, x_row + t * int8_row_bytes(WIDTH), WIDTH, warp * PARTS + b, lane);
+                values[k] = values[k] * rsqrtf(warp_sum(part[k]) / DIM + eps) * scale;
+                round_group(values[k], x_row + t * int8_row_bytes(WIDTH), WIDTH, copy * PARTS + b, lane);
             }
         }
     }
+    // Puts the held values among the block's normed streams.
+    const auto held = [&](float (&normed)[MOST][COPIES][32]) {
+#pragma unroll
+        for (int k = 0; k < EACH; ++k) {
+            if (holds && token_of(k) < tokens) {
+                normed[token_of(k)][copy][lane] = values[k];
+            }
+        }
+    };
+    if constexpr (APART || MOST == 1) {
+        held(shared.normed);
+    }
     if constexpr (APART) {
         __syncthreads();
-        if (own) {
 #pragma unroll
-            for (int t = 0; t < MOST; ++t) {
-                if (t < tokens) {
-                    float sum = 0.0f;
+        for (int k = 0; k < EACH; ++k) {
+            const int t = token_of(k);
+            if (holds && t < tokens) {
+                float sum = 0.0f;
 #pragma unroll
-                    for (int c = 0; c < COPIES; ++c) {
-                        sum = fmaf(into[c], normed[t][c][lane], sum);
-                    }
-                    sum = warp_sum(sum);
-                    if (lane == 0) {
-                        parts[(t * COPIES + warp) * PARTS + b] = sum;
-                    }
+                for (int c = 0; c < COPIES; ++c) {
+                    sum = fmaf(into[c], shared.normed[t][c][lane], sum);
+                }
+                sum = warp_sum(sum);
+                if (lane == 0) {
+                    parts[(t * COPIES + copy) * PARTS + b] = sum;
                 }
             }
         }
@@ -796,7 +854,11 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
     if constexpr (MOST == 1) {
         persist_down<WARPS, WIDTH>(down, x_row, projected, down_rows);
     } else {
-        persist_down_few<WARPS, WIDTH>(down, x_row, projected, down_rows, tokens);
+        if (tokens <= 2) {
+            persist_down_few<2, WARPS, WIDTH>(down, x_row, projected, down_rows, tokens, shared);
+        } else {
+            persist_down_few<PERSIST_ROUND, WARPS, WIDTH>(down, x_row, projected, down_rows, tokens, shared);
+        }
     }
     // The waiting warp of a block an injection joins its parts.
     if (APART && warp == WARPS && b < tokens * COPIES) {
@@ -813,9 +875,14 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
     grid_barrier(arrived, sense, blocks, WAITER);
     if (b < PARTS) {
         if constexpr (MOST == 1) {
-            persist_mix<Up, COPIES, DIM, RANK>(projected, up, normed[0], mixed, rows);
+            persist_mix<Up, COPIES, DIM, RANK>(projected, up, shared.normed[0], mixed, rows);
         } else {
-            persist_mix_few<Up, COPIES, DIM, RANK, MOST>(projected, up, normed, mixed, rows, down_rows, tokens);
+            if (tokens <= 2) {
+                persist_mix_few<2, Up, COPIES, DIM, RANK>(projected, up, held, mixed, rows, down_rows, tokens, shared);
+            } else {
+                persist_mix_few<PERSIST_ROUND, Up, COPIES, DIM, RANK>(projected, up, held, mixed, rows, down_rows,
+                                                                      tokens, shared);
+            }
         }
     }
     return sense;
