@@ -1,11 +1,13 @@
 //! Products of matrices in STQ, each with tokens of its own, in launches that take matrices of any rates
 //! together: one scales and rotates the tokens for their matrices, one or two multiply, and one rotates and
-//! scales the sums. The GPU names the matrices itself where they are picked from a table.
+//! scales the sums. The GPU names the matrices itself where they are picked from a table. Which launches are
+//! dependents of the one before derives from Aether's `src/kernels/cuda/stq_dense.cu`, under its MIT licence in
+//! `third_party/aether/LICENSE`.
 
 #[cfg(test)]
 mod tests;
 
-use super::handles::Function;
+use super::handles::{Function, Launch};
 use super::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, MatrixTable, Slice,
     TokenPicks,
@@ -29,8 +31,9 @@ const THREADS: u32 = 32;
 const ROW_THREADS: u32 = 256;
 const ROW_VALUES: usize = 1024;
 
-/// The blocks of `stq_few` that keep a multiprocessor busy, its `BLOCKS`.
+/// The blocks of `stq_few` that keep a multiprocessor busy, its `BLOCKS`, and those of `stq_many`.
 const BUSY: usize = 16;
+const BUSY_MANY: usize = 10;
 
 /// The most parts that columns are split into, as each is a row of sums more to add up.
 const MOST_PARTS: usize = 8;
@@ -263,18 +266,18 @@ impl StqKernels<'_> {
         // Every upload goes first, so that the kernels follow each other on the queue.
         let (inputs, outputs) = (self.gpu.upload(&inputs)?, self.gpu.upload(&outputs)?);
         let kernels = [
-            (c"stq_few", &self.functions.stq_few, few),
-            (c"stq_many", &self.functions.stq_many, many),
+            (c"stq_few", &self.functions.stq_few, few, BUSY),
+            (c"stq_many", &self.functions.stq_many, many, BUSY_MANY),
         ];
         let mut multiplied = Vec::with_capacity(kernels.len());
-        for (name, function, pieces) in kernels {
+        for (name, function, pieces, busy) in kernels {
             if !pieces.is_empty() {
                 let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
-                multiplied.push((name, function, bytes, self.gpu.upload(&pieces)?));
+                multiplied.push((name, function, bytes, self.gpu.upload(&pieces)?, busy));
             }
         }
         self.prepare(&inputs, cols, x, &mut tokens)?;
-        for (name, function, bytes, pieces) in &multiplied {
+        for (name, function, bytes, pieces, busy) in &multiplied {
             let config = LaunchConfig {
                 grid_dim: (fits(rows / ROWS * parts), fits(pieces.len()), 1),
                 block_dim: (THREADS, 1, 1),
@@ -282,12 +285,13 @@ impl StqKernels<'_> {
             };
             let [rows, cols, parts] = [rows, cols, parts].map(signed);
             let stride = sums.len() as u64 / u64::from(parts.unsigned_abs());
-            let mut launch = self.gpu.launcher(function);
+            let mut launch = self.sums(function, config, *busy);
             launch.arg(pieces).arg(&tokens).arg(&mut sums);
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
             self.gpu.timed(name, *bytes, || {
                 // SAFETY: the blocks read their piece's matrix, held by the caller, and its tokens, and write
-                // each of its tokens' sums of a part once, which `sums` holds.
+                // each of its tokens' sums of a part once, which `sums` holds; they wait for the kernels before
+                // them ahead of both.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })?;
@@ -343,7 +347,7 @@ impl StqKernels<'_> {
             unsafe { launch.launch(by_input) }?;
             Ok(())
         })?;
-        let mut launch = self.gpu.launcher(&functions.stq_few_picked);
+        let mut launch = self.sums(&functions.stq_few_picked, few, BUSY);
         launch.arg(table).arg(ids).arg(&tokens).arg(&mut sums);
         launch
             .arg(&rows)
@@ -354,11 +358,11 @@ impl StqKernels<'_> {
             .arg(&span);
         self.gpu.timed(c"stq_few_picked", bytes, || {
             // SAFETY: the blocks read the matrix their pick names, held by the table, and its token, and write its
-            // sums of a part once, which `sums` holds.
+            // sums of a part once, which `sums` holds; they wait for the kernels before them ahead of both.
             unsafe { launch.launch(few) }?;
             Ok(())
         })?;
-        let mut launch = self.gpu.launcher(&functions.stq_finish_picked);
+        let mut launch = self.gpu.dependent_launcher(&functions.stq_finish_picked);
         launch.arg(out).arg(&sums).arg(table).arg(ids);
         launch
             .arg(&rows)
@@ -369,10 +373,25 @@ impl StqKernels<'_> {
             .arg(&span);
         (self.gpu).timed(c"stq_finish_picked", sums.num_bytes(), || {
             // SAFETY: the blocks read every part of the picks' sums and the scales of the matrices they name, held
-            // by the table, and write a row of `out` each, which holds one a pick.
+            // by the table, and write a row of `out` each, which holds one a pick; they wait for the kernels before
+            // them first.
             unsafe { launch.launch(by_output) }?;
             Ok(())
         })
+    }
+
+    /// A launch of `function`, which sums on `config`'s grid with `busy` blocks keeping a multiprocessor busy: a
+    /// dependent of the kernel before it where the blocks fill every multiprocessor, as those of a smaller grid
+    /// would start on the few that the kernel before has left.
+    fn sums<'a>(&'a self, function: &'a Function, config: LaunchConfig, busy: usize) -> Launch<'a> {
+        let (across, down, _) = config.grid_dim;
+        let blocks = across as usize * down as usize;
+        // TODO: time dependents on smaller grids on a Blackwell card.
+        if blocks >= self.gpu.multiprocessors() as usize * busy {
+            self.gpu.dependent_launcher(function)
+        } else {
+            self.gpu.launcher(function)
+        }
     }
 
     /// The parts that `cols` columns are split into where a part each would give `blocks` blocks.
@@ -413,12 +432,13 @@ impl StqKernels<'_> {
         let config = by_row(rows.len(), width);
         let stride = (rows.len() * width) as u64;
         let [width, parts] = [width, parts].map(signed);
-        let mut launch = self.gpu.launcher(&self.functions.stq_finish);
+        let mut launch = self.gpu.dependent_launcher(&self.functions.stq_finish);
         launch.arg(out).arg(sums).arg(rows);
         launch.arg(&width).arg(&parts).arg(&stride);
         self.gpu.timed(c"stq_finish", sums.num_bytes(), || {
             // SAFETY: the blocks read every part of `sums` and the scales of matrices held by the caller, and
-            // write the rows of `out` that `rows` names, which it holds.
+            // write the rows of `out` that `rows` names, which it holds; they wait for the kernels before them
+            // first.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

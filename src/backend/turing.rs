@@ -493,6 +493,10 @@ impl Backend for Turing {
         Stq::TURING
     }
 
+    fn starts_dependents(&self) -> bool {
+        false
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         ManyRoutes::Near {
             norms: rows::ROW_NORMS,

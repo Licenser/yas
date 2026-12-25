@@ -93,9 +93,10 @@ macro_rules! by_row {
 }
 
 /// Implements [`Backend`] for `$architecture` with these forms, over the kernels of
-/// `crate::kernels::$kernels` and each group's `$group` of them.
+/// `crate::kernels::$kernels` and each group's `$group` of them, which start early as dependents
+/// or not, as `$dependents` says.
 macro_rules! forms {
-    ($architecture:ident, $kernels:ident, $group:ident) => {
+    ($architecture:ident, $kernels:ident, $group:ident, $dependents:literal) => {
         impl Backend for $architecture {
             fn product(&self, kind: WeightType) -> Product {
                 use crate::kernels::$kernels::matrix;
@@ -439,6 +440,10 @@ macro_rules! forms {
                 Stq::$group
             }
 
+            fn starts_dependents(&self) -> bool {
+                $dependents
+            }
+
             fn many_routes(&self) -> ManyRoutes {
                 use crate::kernels::$kernels::rows;
                 ManyRoutes::Near {
@@ -497,11 +502,11 @@ macro_rules! forms {
 
 pub(crate) struct Ampere;
 
-forms!(Ampere, ampere, AMPERE);
+forms!(Ampere, ampere, AMPERE, false);
 
 /// These forms over the kernels of `kernels/blackwell/`.
 #[cfg(feature = "blackwell")]
 pub(super) struct OnBlackwell;
 
 #[cfg(feature = "blackwell")]
-forms!(OnBlackwell, blackwell, BLACKWELL);
+forms!(OnBlackwell, blackwell, BLACKWELL, true);

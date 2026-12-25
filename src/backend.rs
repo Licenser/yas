@@ -120,6 +120,10 @@ pub(crate) trait Backend: Sync {
     /// The products of matrices in STQ.
     fn stq(&self) -> Stq;
 
+    /// Whether its kernels that wait for the kernels queued before them start while those run,
+    /// launched as their dependents.
+    fn starts_dependents(&self) -> bool;
+
     /// The routes of many tokens by a router of floats.
     fn many_routes(&self) -> ManyRoutes;
 

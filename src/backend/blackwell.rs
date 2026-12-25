@@ -143,6 +143,10 @@ impl Backend for Blackwell {
         Forms.stq()
     }
 
+    fn starts_dependents(&self) -> bool {
+        Forms.starts_dependents()
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         Forms.many_routes()
     }

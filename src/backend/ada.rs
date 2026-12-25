@@ -129,6 +129,10 @@ impl Backend for Ada {
         Ampere.stq()
     }
 
+    fn starts_dependents(&self) -> bool {
+        Ampere.starts_dependents()
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         Ampere.many_routes()
     }

@@ -741,6 +741,16 @@ impl<'a> Launch<'a> {
         )
     }
 
+    /// A launch of `function` on `queue` as a dependent of the kernels queued before it, which may
+    /// start while they run, where the API has such launches; else as [`Launch::on`]. The queue's
+    /// uses of memory are in the caller's order alone.
+    pub(super) fn dependent_on(queue: &'a Queue, function: &'a Function) -> Self {
+        on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
+            Cuda(queue, function) { cuda::Launch::dependent_on(queue, function).into() }
+            OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
+        )
+    }
+
     /// Adds `arg` as the kernel's next argument.
     pub(crate) fn arg(&mut self, arg: impl Arg<'a>) -> &mut Self {
         arg.push(self);
@@ -770,7 +780,9 @@ impl<'a> Launch<'a> {
     ///
     /// # Safety
     ///
-    /// The arguments are those the kernel takes, and it stays within the memory they give it.
+    /// The arguments are those the kernel takes, and it stays within the memory they give it. The
+    /// kernel of a launch from [`super::Gpu::dependent_launcher`] waits for the kernels queued
+    /// before it ahead of its first write and of its first read of what they write.
     ///
     /// # Errors
     ///

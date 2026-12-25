@@ -4442,6 +4442,24 @@ impl Gpu {
         Launch::on(&self.stream, function)
     }
 
+    /// Whether a kernel that waits itself for the kernels queued before it starts while they run:
+    /// where the GPU's kernels let it, the caller alone orders the queues' uses of memory and no
+    /// tracer times each kernel.
+    pub(crate) fn starts_dependents(&self) -> bool {
+        self.backend().starts_dependents() && !self.tracks() && !probes::gpu_timing()
+    }
+
+    /// As [`Gpu::launcher`], of a kernel that waits itself for the kernels queued before it, as a
+    /// dependent of them where [`Gpu::starts_dependents`].
+    pub(crate) fn dependent_launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
+        // TODO: launch the other rows of kernels as dependents, a token's dense products first.
+        if self.starts_dependents() {
+            Launch::dependent_on(&self.stream, function)
+        } else {
+            self.launcher(function)
+        }
+    }
+
     /// A marker after the work queued so far.
     ///
     /// # Errors

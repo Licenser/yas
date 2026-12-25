@@ -7,7 +7,8 @@ use cudarc::driver::{
     self, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr,
     DevicePtrMut, DriverError, LaunchArgs, PinnedHostSlice, PushKernelArg, result,
 };
-use std::mem::ManuallyDrop;
+use std::ffi::c_void;
+use std::mem::{self, ManuallyDrop};
 use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -503,32 +504,94 @@ impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
 pub(crate) struct Function(pub(super) CudaFunction);
 
 /// A launch of a kernel on a queue, its arguments added in the order the kernel takes them.
-pub(crate) struct Launch<'a>(LaunchArgs<'a>);
+pub(crate) enum Launch<'a> {
+    /// Behind all the work queued before it.
+    Plain(LaunchArgs<'a>),
+    /// Free to start while the kernels queued before it run.
+    Dependent(Dependent<'a>),
+}
+
+/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself. The
+/// launch's attribute derives from Aether's `include/aether/kernels/pdl.hpp`, under its MIT licence
+/// in `third_party/aether/LICENSE`.
+pub(crate) struct Dependent<'a> {
+    queue: &'a Queue,
+    function: &'a Function,
+    arguments: Vec<Argument>,
+}
+
+/// An argument of a kernel: where the caller holds its value, or the address of memory on the GPU.
+enum Argument {
+    Value(*mut c_void),
+    Memory(u64),
+}
+
+/// The arguments a launch has room for before its list grows.
+const ARGUMENTS: usize = 16;
 
 impl<'a> Launch<'a> {
     /// A launch of `function` on `queue`.
     pub(crate) fn on(queue: &'a Queue, function: &'a Function) -> Self {
-        Self(queue.now().launch_builder(&function.0))
+        Self::Plain(queue.now().launch_builder(&function.0))
+    }
+
+    /// A launch of `function` on `queue` as a dependent of the kernels queued before it, while the
+    /// queue's uses of memory are in the caller's order alone.
+    pub(crate) fn dependent_on(queue: &'a Queue, function: &'a Function) -> Self {
+        let arguments = Vec::with_capacity(ARGUMENTS);
+        Self::Dependent(Dependent {
+            queue,
+            function,
+            arguments,
+        })
     }
 
     pub(crate) fn value<T: DeviceRepr>(&mut self, value: &'a T) {
-        self.0.arg(OnCuda::of(value));
+        match self {
+            Self::Plain(launch) => {
+                launch.arg(OnCuda::of(value));
+            }
+            Self::Dependent(launch) => {
+                let at = ptr::from_ref(value).cast_mut().cast();
+                launch.arguments.push(Argument::Value(at));
+            }
+        }
     }
 
     pub(crate) fn slice<T>(&mut self, slice: &'a Slice<T>) {
-        self.0.arg(&slice.0);
+        match self {
+            Self::Plain(launch) => {
+                launch.arg(&slice.0);
+            }
+            Self::Dependent(launch) => launch.memory(slice.device_ptr(launch.queue).0),
+        }
     }
 
     pub(crate) fn slice_mut<T>(&mut self, slice: &'a mut Slice<T>) {
-        self.0.arg(&mut slice.0);
+        match self {
+            Self::Plain(launch) => {
+                launch.arg(&mut slice.0);
+            }
+            Self::Dependent(launch) => launch.memory(slice.device_ptr_mut(launch.queue).0),
+        }
     }
 
     pub(crate) fn view<T>(&mut self, view: &'a View<'_, T>) {
-        self.0.arg(&view.0);
+        match self {
+            Self::Plain(launch) => {
+                launch.arg(&view.0);
+            }
+            Self::Dependent(launch) => launch.memory(view.device_ptr(launch.queue).0),
+        }
     }
 
     pub(crate) fn view_mut<T>(&mut self, view: &'a mut ViewMut<'_, T>) {
-        self.0.arg(&mut view.0);
+        match self {
+            Self::Plain(launch) => {
+                launch.arg(&mut view.0);
+            }
+            Self::Dependent(launch) => launch.memory(view.device_ptr_mut(launch.queue).0),
+        }
     }
 
     /// Queues the kernel on `config`'s grid, all its blocks running at once.
@@ -540,8 +603,16 @@ impl<'a> Launch<'a> {
         &mut self,
         config: LaunchConfig,
     ) -> Result<(), GpuError> {
-        // SAFETY: as the caller ensures.
-        unsafe { self.0.launch_cooperative(config.into()) }?;
+        match self {
+            Self::Plain(launch) => {
+                // SAFETY: as the caller ensures.
+                unsafe { launch.launch_cooperative(config.into()) }?;
+            }
+            Self::Dependent(launch) => {
+                // SAFETY: as the caller ensures.
+                unsafe { launch.launch_cooperative(config) }?;
+            }
+        }
         Ok(())
     }
 
@@ -549,11 +620,99 @@ impl<'a> Launch<'a> {
     ///
     /// # Safety
     ///
-    /// The arguments are those the kernel takes, and it stays within the memory they give it.
+    /// The arguments are those the kernel takes, and it stays within the memory they give it. The
+    /// kernel of a dependent waits for the kernels queued before it ahead of its first write and of
+    /// its first read of what they write.
     pub(crate) unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), GpuError> {
-        // SAFETY: as the caller ensures.
-        unsafe { self.0.launch(config.into()) }?;
+        match self {
+            Self::Plain(launch) => {
+                // SAFETY: as the caller ensures.
+                unsafe { launch.launch(config.into()) }?;
+            }
+            Self::Dependent(launch) => {
+                // SAFETY: as the caller ensures.
+                unsafe { launch.launch(config) }?;
+            }
+        }
         Ok(())
+    }
+}
+
+impl Dependent<'_> {
+    /// Adds the memory at `address` on the GPU.
+    fn memory(&mut self, address: u64) {
+        self.arguments.push(Argument::Memory(address));
+    }
+
+    /// Where each argument's value is, as the driver takes them.
+    fn values(&mut self) -> Vec<*mut c_void> {
+        let values = self.arguments.iter_mut().map(|argument| match argument {
+            Argument::Value(at) => *at,
+            Argument::Memory(address) => ptr::from_mut(address).cast(),
+        });
+        values.collect()
+    }
+
+    /// Queues the kernel on `config`'s grid behind the kernels queued before it: all blocks of a
+    /// cooperative launch run at once.
+    ///
+    /// # Safety
+    ///
+    /// As [`Launch::launch`].
+    unsafe fn launch_cooperative(&mut self, config: LaunchConfig) -> Result<(), DriverError> {
+        self.queue.bind()?;
+        let mut values = self.values();
+        // SAFETY: the values are live through the call; the rest as the caller ensures.
+        unsafe {
+            result::launch_cooperative_kernel(
+                self.function.0.cu_function(),
+                config.grid_dim,
+                config.block_dim,
+                config.shared_mem_bytes,
+                self.queue.0.cu_stream(),
+                &mut values,
+            )
+        }
+    }
+
+    /// Queues the kernel on `config`'s grid, to start once every block of the kernel queued before
+    /// it has let its dependents start or ended.
+    ///
+    /// # Safety
+    ///
+    /// As [`Launch::launch`].
+    unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), DriverError> {
+        self.queue.bind()?;
+        let mut values = self.values();
+        // SAFETY: zeros are an attribute.
+        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
+        attribute.id =
+            sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attribute.value.programmaticStreamSerializationAllowed = 1;
+        let (grid, block) = (config.grid_dim, config.block_dim);
+        let launch = sys::CUlaunchConfig {
+            gridDimX: grid.0,
+            gridDimY: grid.1,
+            gridDimZ: grid.2,
+            blockDimX: block.0,
+            blockDimY: block.1,
+            blockDimZ: block.2,
+            sharedMemBytes: config.shared_mem_bytes,
+            hStream: self.queue.now().cu_stream(),
+            attrs: &raw mut attribute,
+            numAttrs: 1,
+        };
+        // SAFETY: the driver reads the launch, its attribute and the values, all live through the
+        // call; the rest as the caller ensures.
+        let queued = unsafe {
+            sys::cuLaunchKernelEx(
+                &raw const launch,
+                self.function.0.cu_function(),
+                values.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        queued.result()
     }
 }
 

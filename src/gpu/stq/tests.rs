@@ -139,3 +139,109 @@ proptest! {
         }
     }
 }
+
+/// The kernels launched as dependents of the kernel before them.
+#[cfg(feature = "blackwell")]
+mod dependents {
+    use super::super::{BUSY, BUSY_MANY, CHUNK, MANY, ROWS, Spanned, StqKernels};
+    use crate::gpu::fixture::own_with_stand_ins;
+    use crate::gpu::{Buffer, Graph, Slice};
+    use crate::matrix::Matrix;
+    use crate::quant::TURNED;
+    use crate::quant::fixture::drawn_stq;
+    use crate::quant::stq::Rate;
+    use cudarc::driver::sys;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::{iter, ptr};
+
+    /// How many edges of `graph` let a kernel start as a dependent of the kernel before it.
+    fn dependents(graph: sys::CUgraph) -> usize {
+        let mut count = 0;
+        // SAFETY: without places for the edges of the live graph the driver writes their number alone.
+        let counted = unsafe {
+            let (nodes, edges) = (ptr::null_mut(), ptr::null_mut());
+            sys::cuGraphGetEdges_v2(graph, nodes, nodes, edges, &raw mut count)
+        };
+        counted.result().unwrap();
+        let (mut from, mut to) = (vec![ptr::null_mut(); count], vec![ptr::null_mut(); count]);
+        let plain = sys::CUgraphEdgeData {
+            from_port: 0,
+            to_port: 0,
+            type_: 0,
+            reserved: [0; 5],
+        };
+        let mut edges = vec![plain; count];
+        // SAFETY: the driver writes `count` edges of the live graph.
+        let written = unsafe {
+            let (from, to, edges) = (from.as_mut_ptr(), to.as_mut_ptr(), edges.as_mut_ptr());
+            sys::cuGraphGetEdges_v2(graph, from, to, edges, &raw mut count)
+        };
+        written.result().unwrap();
+        let dependent = sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u32;
+        let dependents = edges
+            .iter()
+            .filter(|edge| u32::from(edge.type_) == dependent);
+        dependents.count()
+    }
+
+    /// Where a GPU's kernels start early as dependents, products queued so give the bits of plain launches, from
+    /// the queue and from a graph, and a capture makes a dependent of each kernel that sums with blocks to fill
+    /// the GPU and of the kernel after the sums.
+    #[test]
+    fn products_are_those_of_plain_launches() {
+        for gpu in own_with_stand_ins().filter(|gpu| gpu.backend().starts_dependents()) {
+            let (gpu, [rows, cols]) = (&*gpu, [3 * TURNED; 2]);
+            let rng = &mut StdRng::seed_from_u64(1);
+            let rate = Rate::new(48).unwrap();
+            let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], rng);
+            let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
+            let matrix = &gpu.matrix(&matrix).unwrap();
+            let parts = cols / CHUNK;
+            // The pieces of a kernel whose blocks fill the GPU when each part of the columns has its own.
+            let filling =
+                |busy: usize| (gpu.multiprocessors() as usize * busy).div_ceil(rows / ROWS * parts);
+            let (few, many) = (filling(BUSY), filling(BUSY_MANY) * MANY);
+            let count = many + few;
+            // A span of tokens in pieces of `MANY`, then a token a piece.
+            let spans = iter::once((0, many)).chain((many..count).map(|row| (row, 1)));
+            let matrices: Vec<Spanned> = spans.map(|span| (matrix, span)).collect();
+            let x: Vec<f32> = (0..count * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let x = &gpu.upload(&x).unwrap();
+            let kernels = StqKernels {
+                gpu,
+                functions: gpu.stq_kernels().unwrap(),
+            };
+            let products = |parts: usize, out: &mut Slice<f32>| {
+                kernels.products(Some(parts), &matrices, (x, None), out)
+            };
+            let bits = |out: &Buffer<f32>| {
+                let out = gpu.download(out).unwrap();
+                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            let mut plain = gpu.zeros(count * rows).unwrap();
+            products(parts, &mut plain).unwrap();
+            let plain = bits(&plain);
+            // SAFETY: the test's work is on the work's queue alone.
+            let _untracked = unsafe { gpu.untracked() };
+            let mut queued = gpu.zeros(count * rows).unwrap();
+            products(parts, &mut queued).unwrap();
+            assert_eq!(bits(&queued), plain, "from the queue");
+            let mut launched = gpu.zeros(count * rows).unwrap();
+            let mut graph = Graph::default();
+            gpu.capture(&mut graph, || products(parts, &mut launched))
+                .unwrap();
+            gpu.launch(&mut graph).unwrap();
+            assert_eq!(bits(&launched), plain, "from a graph");
+            // With one part for all columns neither kernel that sums has blocks to fill the GPU.
+            products(1, &mut queued).unwrap();
+            for (parts, dependent) in [(parts, 3), (1, 1)] {
+                let captured = (gpu.stream.cuda()).captured(|| products(parts, &mut queued));
+                let ((), captured) = captured.unwrap();
+                assert_eq!(dependents(captured.0), dependent, "{parts} parts");
+            }
+        }
+    }
+}

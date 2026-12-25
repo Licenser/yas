@@ -238,6 +238,10 @@ macro_rules! opencl_backend {
                 Stq::$groups
             }
 
+            fn starts_dependents(&self) -> bool {
+                false
+            }
+
             fn many_routes(&self) -> ManyRoutes {
                 ManyRoutes::Full
             }
