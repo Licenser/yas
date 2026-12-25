@@ -60,6 +60,8 @@ pub struct ModelFiles {
     copied: AtomicUsize,
     /// Where each read of its tensors tells how far it has come.
     progress: Arc<LoadProgress>,
+    /// Whether its weights stay on disk, where plans give them their places alone.
+    unread: bool,
     /// The shared memory its tensors lie in.
     #[cfg(feature = "share-weights")]
     share: Option<Share>,
@@ -182,6 +184,16 @@ impl ModelFiles {
     #[must_use]
     pub fn progress(&self) -> &LoadProgress {
         &self.progress
+    }
+
+    /// Leaves its weights on disk: plans give each its place and read none, for a model that is to run nothing.
+    pub fn leave_unread(&mut self) {
+        self.unread = true;
+    }
+
+    /// Whether plans give its weights their places alone.
+    pub(crate) fn stays_unread(&self) -> bool {
+        self.unread
     }
 
     /// Adds the tensors of the file at `path`, such as a lookup table shipped on its own.
@@ -370,6 +382,7 @@ impl ModelFiles {
             absent: None,
             copied: AtomicUsize::new(0),
             progress: Arc::default(),
+            unread: false,
             #[cfg(feature = "share-weights")]
             share: None,
         }

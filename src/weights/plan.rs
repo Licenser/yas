@@ -152,7 +152,8 @@ impl<'a> Plan<'a> {
     }
 
     /// Reads the model's files once, front to back, each matrix to its place, those in memory into
-    /// one region, and tells the files' progress how far it has come.
+    /// one region, and tells the files' progress how far it has come. Files whose weights
+    /// [stay unread](ModelFiles::leave_unread) leave zeros in each place.
     ///
     /// # Errors
     ///
@@ -200,7 +201,18 @@ impl<'a> Plan<'a> {
         pieces.collect()
     }
 
+    /// The places of the matrices, all of them zeros.
+    fn blank(self) -> Result<Placed<'a>, ReadError> {
+        let in_memory: Vec<Matrix<'a>> = self.slots.iter().filter_map(Slot::in_memory).collect();
+        let region = Region::new(&in_memory).map_err(ReadError::Memory)?;
+        let residents = region.seal(None).map_err(ReadError::Memory)?;
+        Ok(Placed::of(self.slots, residents, Vec::new()))
+    }
+
     fn read_with(mut self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
+        if self.files.stays_unread() {
+            return self.blank();
+        }
         #[cfg(feature = "share-weights")]
         if let Some(share) = self.files.share() {
             return self.read_shared(share, sizes, readers);

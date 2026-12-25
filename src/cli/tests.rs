@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 fn serving(cli: Cli) -> Serving {
     match cli.command {
         Command::Run(serving) => *serving,
-        Command::Manage(asked) => panic!("{asked:?} serves nothing"),
+        other => panic!("{other:?} serves nothing"),
     }
 }
 
@@ -28,6 +28,50 @@ fn an_expert_bonus_is_a_share() {
     let high = ["yas", "run", "--expert-bonus", "1.5"];
     let kind = Cli::try_parse_from(high).unwrap_err().kind();
     assert_eq!(kind, ErrorKind::ValueValidation);
+}
+
+/// `yas tune` takes one model with the options of `yas run`, or else every installed one, each with its own drafter: an
+/// option of one model needs that model.
+#[test]
+fn tuning_is_for_one_model_or_all_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    let file = dir.path().join("model.gguf");
+    std::fs::write(&file, "").unwrap();
+    for name in ["one", "two"] {
+        let entry = Entry {
+            model: file.clone(),
+            own_drafts: name == "two",
+            ..Entry::default()
+        };
+        installed.add(&name.parse().unwrap(), entry).unwrap();
+    }
+    let chosen = |args: &[&str]| {
+        let args = ["yas", "tune"].iter().chain(args);
+        let Command::Tune(tuning) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("a command to tune");
+        };
+        let chosen = tuning.chosen(Some(&installed));
+        chosen.map(|chosen| {
+            let of = |chosen: Chosen| {
+                let asked = chosen.options.asked();
+                let name = chosen.name.map(|name| name.to_string());
+                (name, asked.drafts.is_some(), asked.f16_products)
+            };
+            chosen.into_iter().map(of).collect::<Vec<_>>()
+        })
+    };
+    let [one, two] = ["one", "two"].map(|name| Some(name.to_owned()));
+    assert_eq!(
+        chosen(&["--f16-products"]).unwrap(),
+        [(one.clone(), false, true), (two, true, true)]
+    );
+    assert_eq!(
+        chosen(&["one", "--own-drafts"]).unwrap(),
+        [(one, true, false)]
+    );
+    let alone = chosen(&["--own-drafts"]).unwrap_err();
+    assert_eq!(alone.to_string(), "--own-drafts needs a model");
 }
 
 /// Data goes where the user's applications keep theirs, by a path that does not depend on where yas starts.

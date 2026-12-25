@@ -441,6 +441,12 @@ impl Gpu {
         self.tiles().soonest.clone()
     }
 
+    /// How many shapes the GPU had no room to time.
+    #[must_use]
+    pub fn roomless_tiles(&self) -> usize {
+        self.tiles().passed.len()
+    }
+
     /// Times one form of the tiles that are yet to be timed, and gives whether there was one.
     ///
     /// # Errors

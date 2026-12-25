@@ -450,6 +450,9 @@ impl<'a> Model<'a> {
             let layers = model.config.unused;
             tracing::info!("drafts come from the first next-token layer; {layers} more do nothing");
         }
+        if files.stays_unread() {
+            return Ok(model);
+        }
         // Every token looks up rows all over the table, each a read from disk until it is in memory.
         if host::available().is_none_or(|free| files.read_ahead(TABLE, free).is_none()) {
             tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");

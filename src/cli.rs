@@ -78,6 +78,19 @@ impl CatalogOptions {
     }
 }
 
+/// The models to time kernels for.
+#[derive(Debug, Args)]
+pub struct Tuning {
+    #[command(flatten)]
+    settings: Settings,
+
+    /// The name of an installed model, or a model's file; every installed model when none is given.
+    model: Option<PathBuf>,
+
+    #[command(flatten)]
+    options: ModelOptions,
+}
+
 /// How the server listens, and the model it runs.
 #[derive(Debug, Args)]
 pub struct Serving {
@@ -125,6 +138,10 @@ pub struct Serving {
 pub enum Command {
     /// Serves a model.
     Run(Box<Serving>),
+    /// Times the forms of the kernels that a model runs on its GPUs and keeps the soonest in the settings, so that
+    /// `yas run`, which otherwise times them between a model's first answers, starts with them. Takes the options of
+    /// `yas run` that change which kernels run. Best with nothing else on the GPUs.
+    Tune(Box<Tuning>),
     #[command(flatten)]
     Manage(Manage),
 }
@@ -571,6 +588,27 @@ pub struct Chosen {
 }
 
 impl ModelOptions {
+    /// The first option given that says something of one model rather than of all.
+    fn of_one_model(&self) -> Option<&'static str> {
+        let Parts {
+            tables,
+            lora,
+            chat_template,
+            drafter,
+            own_drafts,
+        } = &self.parts;
+        let given = [
+            (!tables.is_empty(), "--tables"),
+            (!lora.is_empty(), "--lora"),
+            (chat_template.is_some(), "--chat-template"),
+            (drafter.is_some(), "--drafter"),
+            (*own_drafts, "--own-drafts"),
+            (self.expert_profile.is_some(), "--expert-profile"),
+        ];
+        let mut given = given.into_iter().filter(|(given, _)| *given);
+        given.next().map(|(_, option)| option)
+    }
+
     /// The installed model `name`, with these options but those of the files of another model, and those of a drafter
     /// where it has none.
     ///
@@ -726,6 +764,45 @@ impl Chosen {
             profiles: data.map(|data| data.join("profiles")),
             ..self.options.asked()
         }
+    }
+}
+
+impl Tuning {
+    /// What yas keeps of the cards in the settings.
+    #[must_use]
+    pub fn kept(&self) -> Option<Kept> {
+        config::kept(self.settings.config.as_ref())
+    }
+
+    /// Whether one model is named.
+    #[must_use]
+    pub fn is_for_one(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// The model named, or else each that is `installed`.
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError`] when the model is not there or cannot be loaded as asked, or none is named beside an option that
+    /// belongs to one.
+    pub fn chosen(&self, installed: Option<&Installed>) -> Result<Vec<Chosen>, ChosenError> {
+        if let Some(model) = &self.model {
+            return Ok(vec![self.options.choose(model, installed)?]);
+        }
+        if let Some(option) = self.options.of_one_model() {
+            return Err(ChosenError::Alone {
+                option,
+                needs: "a model",
+            });
+        }
+        let Some(installed) = installed else {
+            return Ok(Vec::new());
+        };
+        let names = installed.names()?.into_iter();
+        names
+            .map(|name| self.options.switched(&name, installed))
+            .collect()
     }
 }
 

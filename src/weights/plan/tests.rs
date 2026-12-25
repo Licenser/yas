@@ -50,6 +50,31 @@ fn tensors_no_plan_reads_stay_in_the_files() {
     }
 }
 
+/// The weights of files that stay unread have their places, each of its matrix's shape and all zeros, and count as
+/// read in place still.
+#[test]
+fn weights_that_stay_unread_have_their_places() {
+    let tiny = Reference::open("tiny.gguf");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
+    let mut gguf = ModelFiles::open(&path).unwrap();
+    gguf.leave_unread();
+    let matrix = tiny.matrix("output.weight");
+    let all = gguf.read_in_place();
+    let mut plan = Plan::new(&gguf);
+    let planned = plan.memory(matrix);
+    let weights = plan.read().unwrap().take(planned);
+    assert_eq!(
+        [weights.rows(), weights.cols()],
+        [matrix.rows(), matrix.cols()]
+    );
+    assert!(
+        products(&weights, matrix.cols(), matrix.rows())
+            .iter()
+            .all(|&x| x == 0.0)
+    );
+    assert_eq!(gguf.read_in_place(), all);
+}
+
 /// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
 /// either, however many reads a matrix spans and however many readers share them: in memory the
 /// products are the matrix's own, on the GPU those of a copy made from memory.

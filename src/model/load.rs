@@ -657,6 +657,17 @@ impl Opened {
         self.place(cards)
     }
 
+    /// Has `cards` know the launches that the model would do on them, by giving its weights their places there as a load
+    /// does and freeing those again; it reads no weights.
+    ///
+    /// # Errors
+    ///
+    /// As [`Opened::load`].
+    pub fn expect(&mut self, cards: &Cards) -> Result<(), LoadError> {
+        (iter::once(&mut self.files).chain(&mut self.drafter)).for_each(ModelFiles::leave_unread);
+        self.load(cards).map(drop)
+    }
+
     /// Loads the model, its files as they are to be read, onto `cards`.
     fn place<'a>(&'a self, cards: &'a [Gpu]) -> Result<Loaded<'a>, LoadError> {
         let named = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);

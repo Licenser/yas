@@ -17,13 +17,15 @@ use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
 use yas::catalog::{self, CatalogError, Catalogs, Item, Offer, SourceError};
-use yas::cli::{self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving};
+use yas::cli::{
+    self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving, Tuning,
+};
 use yas::config::{self, ConfigError, Kept};
 use yas::console::Console;
 use yas::discover::{self, DiscoverError, silently};
 use yas::download::{DownloadError, Hub};
 use yas::downloads::{self, Downloads, Unfit};
-use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
+use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller, Tuned};
 use yas::gpu::Bytes;
 use yas::gui::{self, Files, NoPage};
 use yas::installed::{
@@ -68,6 +70,7 @@ fn main() -> ExitCode {
     };
     let done = match cli.command {
         Command::Run(serving) => run(&Arc::from(serving), &console),
+        Command::Tune(tuning) => tune(&tuning),
         Command::Manage(asked) => manage(asked, &console),
     };
     match done {
@@ -127,10 +130,58 @@ enum StartError {
     Log { path: PathBuf, source: io::Error },
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
+    #[error("the settings do not hold what was timed")]
+    Unkept,
     #[error("the engine thread stopped while loading the model")]
     Stopped,
     #[error("the engine thread stopped, so the server has stopped too")]
     EngineStopped,
+}
+
+/// Times the kernels for the models of `tuning`, one after another; of all installed ones, passes over those that cannot
+/// be loaded.
+fn tune(tuning: &Tuning) -> Result<(), StartError> {
+    let models = tuning.chosen(cli::installed().as_ref())?;
+    if models.is_empty() {
+        println!("no model is installed; `yas tune <file>` tunes for a model's file");
+    }
+    for model in models {
+        let name = match &model.name {
+            Some(name) => name.to_string(),
+            None => model.path.display().to_string(),
+        };
+        let kept = tuning.kept().ok_or(StartError::NoHome)?;
+        match tune_for(&model, kept) {
+            Ok(Tuned { kept: false, .. }) => return Err(StartError::Unkept),
+            Ok(Tuned {
+                cards, roomless, ..
+            }) => {
+                let told = if cards > 0 {
+                    "tuned"
+                } else {
+                    "nothing left to time"
+                };
+                println!("{name}: {told}");
+                if roomless > 0 {
+                    println!(
+                        "  the GPUs had no room to time {roomless} shapes of its matrices: free some and tune again"
+                    );
+                }
+            }
+            Err(err) if tuning.is_for_one() => return Err(err.into()),
+            Err(err) => println!("{name}: left out, as {err}"),
+        }
+    }
+    Ok(())
+}
+
+/// Times what `model` runs on its GPUs, but what `kept` holds already.
+fn tune_for(model: &Chosen, kept: Kept) -> Result<Tuned, LoadError> {
+    let (mut opened, _) = Opened::open(&model.path, model.options.asked(), &Arc::default())?;
+    let cards = opened.cards()?;
+    engine::know_tiles(&cards.0, &kept);
+    opened.expect(&cards)?;
+    Ok(engine::tune(&cards.0, kept))
 }
 
 /// Does what is `asked` with the installed models and LoRAs, with downloads shown on `console`.

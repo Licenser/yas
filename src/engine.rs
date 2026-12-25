@@ -55,7 +55,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant, SystemTime};
 use tiles::Tiles;
-pub use tiles::know as know_tiles;
+pub use tiles::{Tuned, know as know_tiles, tune};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unused::Unused;
 
