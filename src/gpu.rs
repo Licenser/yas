@@ -50,7 +50,8 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product, RowShare, SpreadPicked, Stq,
+    Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, RowShare,
+    SpreadPicked, Stq,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -143,6 +144,17 @@ const TILE_ALIGN: usize = 16;
 /// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
 /// tiled kernels takes for a tile, full or not.
 const TILED_FROM: usize = 1536;
+
+/// Threads in a block of the [`InOrder`] kernels.
+const IN_ORDER_THREADS: u32 = 256;
+
+/// Tokens and rows a block of the [`InOrder`] kernels multiplies, in narrow tiles and in wide ones.
+const IN_ORDER_TILES: [(usize, usize); 2] = [(16, 128), (32, 64)];
+
+/// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
+/// [`InOrder`] kernels takes for a tile, full or not.
+// TODO: time the types other than Q8_0, and Ada and Blackwell.
+const IN_ORDER_FROM: usize = 768;
 
 /// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
 const FEW_TOKENS: usize = 8;
@@ -1548,6 +1560,28 @@ impl<'a> GroupedKernels<'a> {
     }
 }
 
+/// The kernel of `kernels` whose tiles `tokens` tokens fill better, and the blocks that multiply them with
+/// `rows` rows.
+fn in_order_launch(
+    kernels: &InOrder<Kernel>,
+    rows: usize,
+    tokens: usize,
+) -> (&Kernel, LaunchConfig) {
+    let [narrow, wide] = IN_ORDER_TILES;
+    let (kernel, (tile_tokens, tile_rows)) = if tokens <= narrow.0 {
+        (&kernels.narrow, narrow)
+    } else {
+        (&kernels.wide, wide)
+    };
+    let blocks = |all: usize, tile| u32::try_from(all.div_ceil(tile)).expect("tiles fit in u32");
+    let config = LaunchConfig {
+        grid_dim: (blocks(rows, tile_rows), blocks(tokens, tile_tokens), 1),
+        block_dim: (IN_ORDER_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    (kernel, config)
+}
+
 /// `levels` loaded by `loader`, the kernels that spread for blocks of up to `spread` bytes of shared
 /// memory.
 fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<Kernel>, GpuError> {
@@ -1555,6 +1589,7 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
     let sharing = |entry, bytes| loader.kernel_sharing(entry, bytes);
     Ok(Levels {
         int8: levels.int8.load(load)?,
+        in_order: levels.in_order.map(|tiles| tiles.load(load)).transpose()?,
         many: levels.many.load(load, sharing)?,
         grouped: match levels.grouped {
             Grouped::Whole { kernel, shared } => Grouped::Whole {
@@ -1723,6 +1758,23 @@ impl Gpu {
             .flatten()
     }
 
+    /// The kernel that multiplies `tokens` tokens in f32 with `rows` rows of `kind` in tiles, to the bits of
+    /// [`Gpu::matrix_kernel`], and its launch, where it outruns that one.
+    fn in_order_kernel(
+        &self,
+        kind: WeightType,
+        rows: usize,
+        tokens: usize,
+    ) -> Option<(&Kernel, LaunchConfig)> {
+        let tiles = self.levels_of(kind)?.in_order.as_ref()?;
+        let (kernel, config) = in_order_launch(tiles, rows, tokens);
+        // Fewer tiles than multiprocessors take as long as one for each.
+        let (across, along, _) = config.grid_dim;
+        let blocks = (across * along).max(self.multiprocessors) as usize;
+        let many = tokens > FEW_TOKENS && rows * tokens >= IN_ORDER_FROM * blocks;
+        many.then_some((kernel, config))
+    }
+
     /// The kernel that multiplies any tokens, in f32, with matrices of `kind`.
     fn matrix_kernel(&self, kind: WeightType) -> &Kernel {
         match &self.products[kind as usize] {
@@ -1798,11 +1850,12 @@ impl Gpu {
         levels.map(|levels| &levels.int8)
     }
 
-    /// Names the products of `matrix` where it holds int8 levels and the int8 kernels take other
-    /// widths.
+    /// Names the products of `matrix` where it holds int8 levels and neither the int8 kernels nor the
+    /// [`InOrder`] ones take its width.
     pub(crate) fn general_products(&self, matrix: &GpuMatrix) -> Option<String> {
         let (kind, cols) = (matrix.kind()?, matrix.cols());
-        let general = self.levels_of(kind).is_some() && self.int8_for(kind, cols).is_none();
+        let general =
+            self.levels_of(kind)?.in_order.is_none() && self.int8_for(kind, cols).is_none();
         general.then(|| format!("products of {kind:?} rows {cols} wide"))
     }
 
@@ -4934,6 +4987,8 @@ impl GpuMatrix {
                 shared_mem_bytes: 0,
             };
             (kernel, config)
+        } else if let Some(in_order) = gpu.in_order_kernel(kind, rows, x.len() / cols) {
+            in_order
         } else {
             let kernel = gpu.matrix_kernel(kind);
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
@@ -4957,6 +5012,19 @@ impl GpuMatrix {
             };
             (kernel, config)
         };
+        self.multiply_floats(gpu, (kernel, config), x, out, tokens)
+    }
+
+    /// Queues on `gpu` the products of the `tokens` tokens in f32 of `x` in the blocks of `config`, by a `kernel`
+    /// that takes them with a matrix of the type.
+    fn multiply_floats(
+        &self,
+        gpu: &Gpu,
+        (kernel, config): (&Kernel, LaunchConfig),
+        x: &Slice<f32>,
+        out: &mut Slice<f32>,
+        tokens: i32,
+    ) -> Result<(), GpuError> {
         let bytes = self.bytes();
         let mut launch = gpu.launcher(&kernel.function);
         launch

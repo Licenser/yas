@@ -4,7 +4,7 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
     ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
-    Warps, few_bit, float_reads_shared, floats, head_rows, kib, levels, reads, rotated,
+    Warps, few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
     row_and_tiles,
 };
 use crate::gpu::Bytes;
@@ -139,7 +139,7 @@ impl Backend for Turing {
             WeightType::Q4_K => by_row!(Q4_K),
             WeightType::Q5_K => by_row!(Q5_K),
             WeightType::Q6_K => packed_by(by_row!(Q6_K), matrix::INT8_PICKED_QUADS_Q6_K_8),
-            WeightType::Q8_0 => by_row!(Q8_0),
+            WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
             WeightType::Q8_F32 => levels!(
                 matrix,
                 Q8_F32,
@@ -160,7 +160,8 @@ impl Backend for Turing {
                     Grouped::Tiles,
                     row_and_tiles!(matrix, MXFP4)
                 )
-            ),
+            )
+            .in_order(in_order!(matrix, MXFP4)),
             WeightType::IQ3_XXS => {
                 wider!(IQ3_XXS, few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES))
             }
@@ -183,13 +184,14 @@ impl Backend for Turing {
                     )
                 ),
                 matrix::INT8_PICKED_QUADS_IQ4_NL_8,
-            ),
+            )
+            .in_order(in_order!(matrix, IQ4_NL)),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
-            WeightType::Q4_0 => by_row!(Q4_0),
-            WeightType::Q4_1 => by_row!(Q4_1),
-            WeightType::Q5_0 => by_row!(Q5_0),
-            WeightType::Q5_1 => by_row!(Q5_1),
-            WeightType::Q2_0 => by_row!(Q2_0),
+            WeightType::Q4_0 => by_row!(Q4_0).in_order(in_order!(matrix, Q4_0)),
+            WeightType::Q4_1 => by_row!(Q4_1).in_order(in_order!(matrix, Q4_1)),
+            WeightType::Q5_0 => by_row!(Q5_0).in_order(in_order!(matrix, Q5_0)),
+            WeightType::Q5_1 => by_row!(Q5_1).in_order(in_order!(matrix, Q5_1)),
+            WeightType::Q2_0 => by_row!(Q2_0).in_order(in_order!(matrix, Q2_0)),
             WeightType::S8_K => packed_by(
                 wider!(S8_K, rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K))),
                 matrix::INT8_PICKED_QUADS_S8_K_8,

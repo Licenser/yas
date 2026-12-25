@@ -1,6 +1,7 @@
 // The matrix kernels for Ampere: those of every architecture, and those on its tensor cores.
 
 #include "../ampere.cuh"
+#include "../in_order.cuh"
 #include "../matrix.cuh"
 #include "../picked_mixed.cuh"
 #include "../spread.cuh"

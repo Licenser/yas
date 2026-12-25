@@ -22,6 +22,7 @@ macro_rules! opencl_backend {
         impl Backend for $name {
             fn product(&self, kind: WeightType) -> Product {
                 use crate::kernels::$variant::matrix;
+                // TODO: give the types of small blocks the f32 tiles of `Levels::in_order`, timed on Intel's GPUs.
                 let apart = |product: Product| product;
                 // TODO: time tiles of 256 tokens, Turing's `Many::Wider`, on an Arc card.
                 match kind {

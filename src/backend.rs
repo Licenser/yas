@@ -662,6 +662,17 @@ pub(crate) enum Product<K = Entry> {
     Levels(Box<Levels<K>>),
 }
 
+#[cfg(feature = "cuda")]
+impl Product {
+    /// The product, of int8 levels, with `kernels` for many tokens in f32.
+    fn in_order(mut self, kernels: InOrder) -> Self {
+        if let Product::Levels(levels) = &mut self {
+            levels.in_order = Some(kernels);
+        }
+        self
+    }
+}
+
 /// The kernels that multiply matrices of one type of floats.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Floats<K = Entry> {
@@ -691,6 +702,8 @@ impl Floats {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Levels<K = Entry> {
     pub(crate) int8: Int8<K>,
+    /// Many tokens in f32 in tiles, where the type's rows can have columns the int8 kernels do not take.
+    pub(crate) in_order: Option<InOrder<K>>,
     pub(crate) many: Many<K>,
     pub(crate) grouped: Grouped<K>,
     pub(crate) few: Few<K>,
@@ -759,6 +772,26 @@ pub(crate) struct RowShare {
     pub(crate) tokens: u32,
     /// Blocks a multiprocessor runs at once.
     pub(crate) resident: u32,
+}
+
+/// The kernels that multiply tokens in f32 in tiles and add up in the order of [`Int8::floats`], so that they
+/// give its bits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InOrder<K = Entry> {
+    /// Tiles of 16 tokens and 128 rows.
+    pub(crate) narrow: K,
+    /// Tiles of 32 tokens and 64 rows.
+    pub(crate) wide: K,
+}
+
+impl InOrder {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<InOrder<L>, E> {
+        Ok(InOrder {
+            narrow: load(self.narrow)?,
+            wide: load(self.wide)?,
+        })
+    }
 }
 
 /// How a GPU multiplies many tokens with one matrix.
@@ -1066,6 +1099,7 @@ macro_rules! levels {
                     one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
                     one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
                 },
+                in_order: None,
                 many: $many,
                 grouped: $grouped,
                 few: $few,
@@ -1074,6 +1108,21 @@ macro_rules! levels {
     };
 }
 use levels;
+
+/// The [`InOrder`] kernels of `$kind` in the module `$matrix`.
+#[cfg(feature = "cuda")]
+macro_rules! in_order {
+    ($matrix:ident, $kind:ident) => {
+        pastey::paste! {
+            crate::backend::InOrder {
+                narrow: $matrix::[<IN_ORDER_ $kind _16>],
+                wide: $matrix::[<IN_ORDER_ $kind _32>],
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use in_order;
 
 /// The product of `$kind`, rotated int8 levels, whose tokens are rotated as they are rounded: the tiles of
 /// [`Int8`] beside `$few`.

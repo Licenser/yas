@@ -4,9 +4,9 @@ use super::{
     GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
     INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK,
     Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks,
-    TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes,
-    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, token_blocks,
-    wider_blocks,
+    TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_order_launch, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    token_blocks, wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -35,6 +35,18 @@ static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
     let (levels, floats): (Vec<_>, Vec<_>) = all.partition(|&kind| int8::product(kind).is_some());
     [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::format).collect())
 });
+
+/// The types of int8 levels whose rows can have widths that the int8 tiles do not take.
+const SMALL_BLOCKS: [NumberFormat; 8] = [
+    NumberFormat::Q8_0,
+    NumberFormat::MXFP4,
+    NumberFormat::IQ4_NL,
+    NumberFormat::Q4_0,
+    NumberFormat::Q4_1,
+    NumberFormat::Q5_0,
+    NumberFormat::Q5_1,
+    NumberFormat::Q2_0,
+];
 
 /// Pieces that take in all there is to copy.
 pub(super) const WHOLE: Bytes = Bytes(usize::MAX);
@@ -213,6 +225,39 @@ proptest! {
             let (got, want) = (&batch[t * rows..(t + 1) * rows], &pair[..rows]);
             prop_assert_eq!(bits(got), bits(want), "token {}", t);
         }
+    }
+
+    /// Tokens in tiles that add up in order give the bits of a few at a time, which the kernel of any tokens
+    /// multiplies, for rows of widths the int8 tiles do not take.
+    #[test]
+    fn tokens_in_tiles_in_order_multiply_as_a_few_at_a_time(
+        architecture in architecture(),
+        kind in select(&SMALL_BLOCKS[..]),
+        rows in 1..400_usize,
+        blocks in 1..20_usize,
+        tokens in prop_oneof![1..17_usize, 17..150_usize],
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let tiles = gpu.levels_of(WeightType::of(kind).unwrap()).and_then(|levels| levels.in_order.as_ref());
+        prop_assume!(tiles.is_some());
+        let block = kind.layout().block;
+        // A block more where the int8 tiles would take the width.
+        let blocks = if (blocks * block).is_multiple_of(128) { blocks + 1 } else { blocks };
+        let cols = blocks * block;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let weights = gpu.matrix(&matrix).unwrap();
+        let mut out = gpu.zeros(tokens * rows).unwrap();
+        let launch = in_order_launch(tiles.unwrap(), rows, tokens);
+        let on = gpu.upload(&x).unwrap();
+        weights.multiply_floats(gpu, launch, &on, &mut out, i32::try_from(tokens).unwrap()).unwrap();
+        let want = x.chunks(FEW_TOKENS * cols).flat_map(|few| on_gpu(gpu, &matrix, few));
+        let want: Vec<u32> = want.map(f32::to_bits).collect();
+        let got: Vec<u32> = gpu.download(&out).unwrap().into_iter().map(f32::to_bits).collect();
+        prop_assert_eq!(got, want);
     }
 
     /// Tokens given with their int8 rows multiply to the bits they give alone, the rows used
@@ -1702,6 +1747,21 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
                 }
             }
         }
+    }
+}
+
+/// The tiles in order take the products that fill the GPU, and leave fewer, and those of a few tokens, to the kernel
+/// of any tokens.
+#[test]
+fn tiles_in_order_take_the_products_that_fill_the_gpu() {
+    let with_tiles = |gpu: &&Gpu| gpu.levels_of(WeightType::Q8_0).unwrap().in_order.is_some();
+    for gpu in in_turn().filter(with_tiles) {
+        let take = |rows, tokens| {
+            gpu.in_order_kernel(WeightType::Q8_0, rows, tokens)
+                .is_some()
+        };
+        assert!(take(10_240, 16) && take(10_240, 256) && take(1_024, 1_000));
+        assert!(!take(10_240, FEW_TOKENS) && !take(64, 256));
     }
 }
 
