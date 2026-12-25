@@ -9,6 +9,7 @@ use super::{DeviceRepr, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
 use crate::backend::{Backend, ExpertsFew, FewBlocks};
 use crate::kernels::{Kernel, Loader};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 
 /// Rows of a matrix that a warp multiplies.
 const WARP_ROWS: u32 = 16;
@@ -107,8 +108,8 @@ fn shared_bytes<K>(
     (sums, kind, cols): (Sums, WeightType, usize),
     tokens: usize,
 ) -> usize {
-    blocks.tables
-        + blocks.warps as usize * blocks.warp_bytes
+    blocks.tables.0
+        + blocks.warps.0 as usize * blocks.warp_bytes.0
         + tokens * staged_bytes(sums, kind, cols)
         + POSITIVE
 }
@@ -128,8 +129,9 @@ impl Gpu {
         } else {
             &few.wide
         };
-        let room = blocks.shared.min(self.spread_shared);
-        let takes = (1..=blocks.most).contains(&tokens)
+        let room = blocks.shared.0.min(self.spread_shared);
+        let takes = tokens > 0
+            && TokenCount::of(tokens) <= blocks.most
             && cols.is_multiple_of(COLUMNS)
             && shared_bytes(blocks, (sums, kind, cols), tokens) <= room
             && (few.outruns_spread || !self.takes_spread(sums, matrix));
@@ -221,11 +223,13 @@ impl Gpu {
         let (tiles, rows) = (self.upload(&launch.tiles)?, self.upload(&launch.rows)?);
         let config = LaunchConfig {
             grid_dim: (
-                like.rows.unsigned_abs().div_ceil(blocks.warps * WARP_ROWS),
+                like.rows
+                    .unsigned_abs()
+                    .div_ceil(blocks.warps.0 * WARP_ROWS),
                 u32::try_from(launch.tiles.len()).expect("tiles fit in u32"),
                 1,
             ),
-            block_dim: (blocks.warps * 32, 1, 1),
+            block_dim: (blocks.warps.threads(), 1, 1),
             shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
         };
         let mut builder = self.launcher(function);

@@ -11,6 +11,7 @@ use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use std::ops::Range;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
@@ -80,17 +81,17 @@ const ATTEND_SHARED: u32 = 35_456;
 /// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
 const FEW_128: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_128,
-    most: 8,
-    warps: 8,
-    warp_bytes: 3 << 10,
-    tables: 0,
-    shared: usize::MAX,
+    most: TokenCount(8),
+    warps: Warps(8),
+    warp_bytes: kib(3),
+    tables: Bytes(0),
+    shared: Bytes(usize::MAX),
 };
 
 /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
 const FEW_256: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_256,
-    warp_bytes: 6 << 10,
+    warp_bytes: kib(6),
     ..FEW_128
 };
 
@@ -318,7 +319,7 @@ impl Backend for Turing {
             outruns_spread: true,
         };
         let four = FewBlocks {
-            warps: 4,
+            warps: Warps(4),
             ..FEW_128
         };
         match kind {
@@ -328,7 +329,7 @@ impl Backend for Turing {
             WeightType::Q6_K | WeightType::S8_K | WeightType::Q8_F32 => Some(blocks(four, four)),
             WeightType::Q8_0 => {
                 let four = FewBlocks {
-                    warps: 4,
+                    warps: Warps(4),
                     ..FEW_256
                 };
                 Some(blocks(four, four))

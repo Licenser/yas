@@ -11,6 +11,7 @@ use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use std::ops::Range;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles.
@@ -76,18 +77,18 @@ const ATTEND_SHARED: u32 = 100_992;
 /// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
 const FEW_128: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_128,
-    most: 32,
-    warps: 8,
-    warp_bytes: 3 << 10,
-    tables: 0,
-    shared: usize::MAX,
+    most: TokenCount(32),
+    warps: Warps(8),
+    warp_bytes: kib(3),
+    tables: Bytes(0),
+    shared: Bytes(usize::MAX),
 };
 
 /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
 const FEW_256: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_256,
-    most: 16,
-    warp_bytes: 6 << 10,
+    most: TokenCount(16),
+    warp_bytes: kib(6),
     ..FEW_128
 };
 
@@ -234,14 +235,14 @@ impl Backend for Ampere {
             | WeightType::S8_K => Some(blocks(FEW_128, FEW_128)),
             WeightType::Q8_0 | WeightType::Q8_F32 => {
                 let four = FewBlocks {
-                    warps: 4,
+                    warps: Warps(4),
                     ..FEW_128
                 };
                 Some(blocks(four, four))
             }
             WeightType::IQ3_S => {
                 let with_tables = FewBlocks {
-                    tables: IQ3_S_TABLES,
+                    tables: Bytes(IQ3_S_TABLES),
                     ..FEW_128
                 };
                 Some(blocks(with_tables, with_tables))
@@ -260,7 +261,7 @@ impl Backend for Ampere {
             | WeightType::S2_E8P => {
                 // Tokens past what two blocks of a multiprocessor hold cost more than they save.
                 let two_at_once = FewBlocks {
-                    shared: 46 << 10,
+                    shared: kib(46),
                     ..FEW_128
                 };
                 Some(blocks(two_at_once, FEW_256))
@@ -286,14 +287,17 @@ impl Backend for Ampere {
         };
         let blocks = FewBlocks {
             kernel,
-            most: 16,
-            warps: 16,
-            warp_bytes: 0,
-            tables,
-            shared: usize::MAX,
+            most: TokenCount(16),
+            warps: Warps(16),
+            warp_bytes: Bytes(0),
+            tables: Bytes(tables),
+            shared: Bytes(usize::MAX),
         };
         Some(ExpertsFew {
-            narrow: FewBlocks { warps: 8, ..blocks },
+            narrow: FewBlocks {
+                warps: Warps(8),
+                ..blocks
+            },
             wide: blocks,
             wide_from: 1024,
             outruns_spread: true,

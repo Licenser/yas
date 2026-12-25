@@ -28,6 +28,7 @@ pub(crate) use turing::Turing;
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use std::ops::Range;
 
 /// `count` kibibytes.
@@ -212,13 +213,13 @@ pub(crate) struct ExpertsFew<K = Entry> {
 pub(crate) struct FewBlocks<K = Entry> {
     pub(crate) kernel: K,
     /// The tokens of a matrix up to which it outruns the type's other kernels.
-    pub(crate) most: usize,
+    pub(crate) most: TokenCount,
     /// The warps of a block, each of 16 rows.
-    pub(crate) warps: u32,
-    /// Bytes of shared memory that each warp's rows take, that a block's tables take, and that a block may take.
-    pub(crate) warp_bytes: usize,
-    pub(crate) tables: usize,
-    pub(crate) shared: usize,
+    pub(crate) warps: Warps,
+    /// Shared memory that each warp's rows take, that a block's tables take, and that a block takes at most.
+    pub(crate) warp_bytes: Bytes,
+    pub(crate) tables: Bytes,
+    pub(crate) shared: Bytes,
 }
 
 impl ExpertsFew {
