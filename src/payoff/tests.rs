@@ -247,6 +247,29 @@ proptest! {
         let best = best(after, text, seed);
         prop_assert!(found < best * 1.4, "{found} ms a token, {best} by the best rule");
     }
+
+    /// Where drafts pay well and steps go on taking what they took, the costs are measured once: every later
+    /// step without the drafter is one of the two of a check.
+    #[test]
+    fn costs_that_hold_are_measured_once(
+        [plain, run, make, read] in [5.0..50.0, 0.0..0.15, 0.0..0.05, 0.1..0.3],
+        noise in 0.0..0.05,
+        seed in any::<u64>(),
+    ) {
+        let machine = Machine {
+            plain,
+            run: plain * run,
+            make: plain * make,
+            read: plain * read,
+            after: 0.0,
+            noise,
+        };
+        let plans = plans(machine, EASY, 400, seed);
+        let later = &plans[FIRST..];
+        prop_assert_eq!(fixed(later), 0);
+        let rests = rests(later);
+        prop_assert!(rests.iter().all(|run| *run == 2), "{:?} steps without the drafter in a row", rests);
+    }
 }
 
 /// A step takes longer after one with the drafter, whichever it is: that is a cost of drafting, and
@@ -577,6 +600,112 @@ fn its_first_steps_measure_each_cost() {
         assert_eq!(drafted.iter().filter(reads).count(), 5, "{n} drafts");
     }
     assert!(!matches!(payoff.plan(BLOCK, None), Some(Plan::Count(_))));
+}
+
+/// The steps that first measure each cost.
+const FIRST: usize = 15;
+
+/// A machine on which drafts pay well.
+const PAYING: Machine = Machine {
+    plain: 7.1,
+    run: 0.6,
+    make: 0.4,
+    read: 1.8,
+    after: 0.0,
+    noise: 0.02,
+};
+
+/// The plans of the first `steps` steps of `text` on `machine` by a rule that starts anew.
+fn plans(machine: Machine, text: Text, steps: usize, seed: u64) -> Vec<Option<Plan>> {
+    let mut payoff = Payoff::default();
+    let mut reader = Reader::Payoff(&mut payoff);
+    let mut decoding = Decoding::new(machine, text, seed);
+    (0..steps).map(|_| decoding.step(&mut reader).0).collect()
+}
+
+/// How many steps by `plans` read a count of drafts whatever their chances, as steps that measure the costs do.
+fn fixed(plans: &[Option<Plan>]) -> usize {
+    let counted = |plan: &&Option<Plan>| matches!(plan, Some(Plan::Count(_)));
+    plans.iter().filter(counted).count()
+}
+
+/// How many steps without the drafter each run of them among `plans` has, but for a run at their end.
+fn rests(plans: &[Option<Plan>]) -> Vec<usize> {
+    let whole = plans
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |last| last + 1);
+    let runs = plans[..whole].chunk_by(|a, b| a.is_none() == b.is_none());
+    (runs.filter(|run| run[0].is_none()).map(<[_]>::len)).collect()
+}
+
+/// Costs that stood their time are checked by a step without the drafter after another: where it takes longer than
+/// a token of drafted steps they stand on, and the ten steps that first measured them stay the only ones.
+#[test]
+fn costs_that_hold_are_checked_and_stand_on() {
+    let plans = plans(PAYING, EASY, 600, 1);
+    let (first, later) = plans.split_at(FIRST);
+    assert_eq!(fixed(first), 10);
+    assert_eq!(fixed(later), 0);
+    let rests = rests(later);
+    let checks = rests.len();
+    assert!((3..9).contains(&checks), "{checks} checks in 600 steps");
+    assert!(
+        rests.iter().all(|run| *run == 2),
+        "{rests:?} steps without the drafter in a row"
+    );
+}
+
+/// Costs that passed several checks are measured anew, as a check times only a step without the drafter.
+#[test]
+fn costs_are_measured_anew_after_several_checks() {
+    let plans = plans(PAYING, EASY, 1500, 1);
+    assert_eq!(fixed(&plans[FIRST..]), 10);
+}
+
+/// Costs that stood long while drafts paid are measured anew soon after drafts stopped paying.
+#[test]
+fn costs_stand_no_longer_once_drafts_do_not_pay() {
+    let hard = Text {
+        ease: 0.3,
+        boast: 1.0,
+    };
+    for seed in 0..8 {
+        let mut payoff = Payoff::default();
+        let mut reader = Reader::Payoff(&mut payoff);
+        let mut easy = Decoding::new(PAYING, EASY, seed);
+        (0..600).for_each(|_| drop(easy.step(&mut reader)));
+        let mut hard = Decoding::new(PAYING, hard, seed);
+        let plans: Vec<_> = (0..550).map(|_| hard.step(&mut reader).0).collect();
+        assert!(fixed(&plans) > 0, "no costs measured in 550 steps");
+    }
+}
+
+/// A check whose step without the drafter is quicker than a token of drafted steps has every cost measured anew.
+#[test]
+fn a_check_that_fails_measures_every_cost_anew() {
+    let mut payoff = Payoff::default();
+    let chances = [0.9, 0.8, 0.7];
+    let mut step = |plain: f64| {
+        let plan = payoff.plan(BLOCK, None);
+        let drafts = plan.as_ref().map(|plan| drafted(plan, &chances));
+        let [made, read] = drafts.unwrap_or([0, 0]);
+        let took = drafts.map_or(plain, |_| 20.0 + 4.0 * count(read));
+        payoff.push(Step {
+            plan: plan.as_ref(),
+            chances: drafts.map(|_| &chances[..made]),
+            read,
+            kept: read,
+            time: Duration::from_secs_f64(took / 1e3),
+            first: Duration::ZERO,
+            further: Duration::ZERO,
+        });
+        plan
+    };
+    let first: Vec<_> = (0..FIRST).map(|_| step(30.0)).collect();
+    assert_eq!(fixed(&first), 10);
+    let later: Vec<_> = (0..40).map(|_| step(7.0)).collect();
+    assert_eq!(fixed(&later), 10);
 }
 
 /// Drafts that paid are left out once steps that read them are foreseen to take longer than they save, whatever

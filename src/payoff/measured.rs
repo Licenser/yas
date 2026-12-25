@@ -15,6 +15,9 @@ const ENOUGH: usize = 5;
 /// The most one step strays from the costs, in steps without the drafter: one alone tells little.
 const STRAYS: f64 = 0.5;
 
+/// The checks that costs pass before all are measured anew: a check times only a step without the drafter.
+const CHECKS: i32 = 6;
+
 /// The times of steps and their parts, and when to measure again.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Measured {
@@ -30,16 +33,20 @@ pub(super) struct Measured {
     /// Whether the latest step drafted.
     drafting: bool,
     measuring: Measuring,
-    /// The time since the costs were measured, in steps without the drafter.
+    /// The time since the costs were measured or passed a check, in steps without the drafter.
     stood: f64,
-    /// The longest the costs stand, in the same steps: at first as long as they took to measure, as
-    /// those steps may have waited for experts to arrive, then twice as long as before.
+    /// How long the costs stand before their first check, in the same steps: at first as long as they took to
+    /// measure, as those steps may have waited for experts to arrive, then twice as long as before.
     stand: Option<f64>,
-    /// The seconds of a step without the drafter and the costs of one with it, as last measured
-    /// together: those in use follow the kinds of steps that go on.
+    /// The seconds of a step without the drafter and the costs of one with it, as last measured or
+    /// checked together: those in use follow the kinds of steps that go on.
     together: Option<(f64, Costs)>,
     /// How much longer steps took than `together` tells, in steps without the drafter.
     strayed: f64,
+    /// Whether the costs stood their time and the next typical step without the drafter checks them.
+    checking: bool,
+    /// The checks the costs passed since they were measured: each has them stand twice as long.
+    passed: i32,
 }
 
 /// The steps that measured the costs the last time.
@@ -68,6 +75,11 @@ impl Measured {
     /// The seconds of a step without the drafter, once measured.
     pub fn plain(&self) -> Option<f64> {
         self.plain.typical()
+    }
+
+    /// Whether the next step goes without the drafter to check the costs.
+    pub fn checks(&self) -> bool {
+        self.checking
     }
 
     /// The drafts that the next step reads to measure the costs.
@@ -125,9 +137,39 @@ impl Measured {
             self.stray(step);
         }
         self.stood += seconds / plain;
+        if self.checking && step.chances.is_none() && !slowed {
+            self.checked(seconds > token(plain, costs));
+            return;
+        }
+        let pays = token(plain, costs) < plain;
         let affordable = self.measuring.lost.max(1.0) / SPENT;
-        let stand = self.stand.map_or(affordable, |stand| stand.min(affordable));
-        if self.stood >= stand || self.strayed.abs() >= self.measuring_takes(token) {
+        let first = self.stand.map_or(affordable, |stand| stand.min(affordable));
+        let checked = first * 2.0_f64.powi(self.passed);
+        let stand = if pays {
+            checked
+        } else {
+            checked.min(affordable)
+        };
+        if self.strayed.abs() >= self.measuring_takes(&token) {
+            self.measure_anew();
+        } else if self.stood >= stand {
+            // Where drafting pays, a step without the drafter tells whether it still does.
+            self.checking = pays && self.passed < CHECKS;
+            if !self.checking {
+                self.measure_anew();
+            }
+        }
+    }
+
+    /// Ends a check: costs that `hold` stand twice as long and are what steps stray from; others are measured anew.
+    fn checked(&mut self, hold: bool) {
+        self.checking = false;
+        if hold {
+            self.stood = 0.0;
+            self.passed += 1;
+            self.together = self.known();
+            self.strayed = 0.0;
+        } else {
             self.measure_anew();
         }
     }
@@ -138,6 +180,8 @@ impl Measured {
         self.measuring = Measuring::default();
         self.together = None;
         self.strayed = 0.0;
+        self.checking = false;
+        self.passed = 0;
     }
 
     /// Adds how far `step` strays from the costs measured together.

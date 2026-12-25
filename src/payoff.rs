@@ -153,6 +153,9 @@ impl Payoff {
             };
             (foreseen.up_to(most), drafter)
         } else {
+            if measured.checks() {
+                return None;
+            }
             let plain = measured.plain()?;
             let Some(costs) = measured.costs() else {
                 return Some(Plan::Count(measured.tries()));
