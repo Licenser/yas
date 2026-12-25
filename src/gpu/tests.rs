@@ -3,15 +3,16 @@ use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu,
     GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
     INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK,
-    Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks,
-    TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_order_launch, in_turn,
-    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
-    token_blocks, wider_blocks,
+    Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM,
+    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
+    gpu_of, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins,
+    packed_lanes, parts_order, reads_once, tile_for, tiles_of, token_blocks, wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
-use crate::backend::{Grouped, Many, RowShare};
+use crate::backend::{Grouped, Many, RowShare, TILE_TOKENS};
 use crate::deepseek41::fixture::Reference;
+use crate::kernels::Kernel;
 use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -1992,18 +1993,18 @@ proptest! {
     }
 }
 
-/// Queues the row kernel's products of `weights` with `x`'s `tokens` tokens, each block taking all.
-fn rows_in_one_block(
+/// Queues `kernel`'s products of `weights` with `x`'s `tokens` tokens, in a grid of blocks of `threads`.
+fn products_by(
     gpu: &Gpu,
+    (kernel, grid, threads): (&Kernel, (u32, u32), u32),
     weights: &GpuMatrix,
     x: &Slice<f32>,
     out: &mut Slice<f32>,
     tokens: i32,
 ) {
-    let kernel = gpu.matrix_kernel(weights.kind().unwrap());
     let config = LaunchConfig {
-        grid_dim: (weights.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1, 1),
-        block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
+        grid_dim: (grid.0, grid.1, 1),
+        block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
     let bytes = weights.bytes();
@@ -2018,6 +2019,88 @@ fn rows_in_one_block(
     // SAFETY: the kernel reads the matrix's rows from `bytes` and `tokens` tokens of its columns from
     // `x`, and writes an output a row and token to `out`: the sizes of the buffers the test gives.
     unsafe { launch.launch(config) }.unwrap();
+}
+
+/// Queues the row kernel's products of `weights` with `x`'s `tokens` tokens, each block taking all.
+fn rows_in_one_block(
+    gpu: &Gpu,
+    weights: &GpuMatrix,
+    x: &Slice<f32>,
+    out: &mut Slice<f32>,
+    tokens: i32,
+) {
+    let kernel = gpu.matrix_kernel(weights.kind().unwrap());
+    let grid = (weights.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1);
+    let blocks = (kernel, grid, ROWS_PER_BLOCK * 32);
+    products_by(gpu, blocks, weights, x, out, tokens);
+}
+
+/// Each tiled kernel gives a row and a token the sum of their steps' sums, a step adding the products
+/// of 32 columns in turn, each fused with the sum; over rows and tokens of several tiles.
+#[test]
+fn float_tiles_sum_a_step_at_a_time() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let (rows, cols, tokens) = (70, 96, 70);
+    for gpu in each_architecture() {
+        for &kind in &KINDS[0] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+            let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let mut row = vec![0.0; cols];
+            let mut want = vec![0; tokens * rows];
+            for r in 0..rows {
+                matrix.row(r, &mut row);
+                for (t, token) in x.chunks_exact(cols).enumerate() {
+                    let step = |(w, x): (&[f32], &[f32])| {
+                        (w.iter().zip(x)).fold(0.0_f32, |sum, (w, x)| x.mul_add(*w, sum))
+                    };
+                    let sum = (row.chunks(TILE_COLS).zip(token.chunks(TILE_COLS)))
+                        .fold(0.0_f32, |sum, columns| sum + step(columns));
+                    want[t * rows + r] = sum.to_bits();
+                }
+            }
+            let weights = gpu.matrix(&matrix).unwrap();
+            let input = gpu.upload(&x).unwrap();
+            let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
+            for (kernel, each) in floats.tiled.iter().zip(TILE_TOKENS) {
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                let grid = (
+                    u32::try_from(rows.div_ceil(TILE_ROWS)).unwrap(),
+                    u32::try_from(tokens).unwrap().div_ceil(each),
+                );
+                let blocks = (kernel, grid, TILE_THREADS);
+                let count = i32::try_from(tokens).unwrap();
+                products_by(gpu, blocks, &weights, &input, &mut out, count);
+                let got: Vec<u32> = (gpu.download(&out).unwrap().iter())
+                    .map(|v| v.to_bits())
+                    .collect();
+                let architecture = gpu.architecture();
+                assert_eq!(
+                    got, want,
+                    "{each} tokens a tile of {kind:?} on {architecture:?}"
+                );
+            }
+        }
+    }
+}
+
+proptest! {
+    /// A launch of tiles takes the fewest tokens a tile whose tiles number at most the
+    /// multiprocessors, and the most where even those number more.
+    #[test]
+    fn a_launch_takes_the_smallest_tiles_that_each_get_a_multiprocessor(
+        rows in 1_usize..5000,
+        tokens in 1_usize..3000,
+        multiprocessors in 1_usize..200,
+    ) {
+        let at = tile_for(rows, tokens, multiprocessors);
+        let alone = |each: &u32| tiles_of(*each, rows, tokens) <= multiprocessors;
+        prop_assert!(!TILE_TOKENS[at + 1..].iter().any(alone), "smaller tiles fit");
+        prop_assert!(alone(&TILE_TOKENS[at]) || at == 0, "{} tokens a tile", TILE_TOKENS[at]);
+    }
 }
 
 /// A warp of the float row kernels gives a token the sums it has alone among up to seven others it

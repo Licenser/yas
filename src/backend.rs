@@ -827,13 +827,18 @@ impl Product {
     }
 }
 
+/// Tokens a block of each tiled kernel multiplies with its rows, the most first: those of
+/// `tiled_<type>`, then of the kernels named by their tokens.
+pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
+
 /// The kernels that multiply matrices of one type of floats.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Floats<K = Entry> {
     /// Any tokens, a warp a row.
     pub(crate) rows: K,
-    /// Many tokens in tiles, each block reusing its tokens and rows from shared memory.
-    pub(crate) tiled: K,
+    /// Many tokens in tiles, each block reusing its tokens and rows from shared memory: a kernel for
+    /// each of [`TILE_TOKENS`].
+    pub(crate) tiled: [K; TILE_TOKENS.len()],
     pub(crate) many: Many<K>,
 }
 
@@ -844,9 +849,10 @@ impl Floats {
         load: impl Fn(Entry) -> Result<L, E>,
         sharing: impl Fn(Entry, u32) -> Result<L, E>,
     ) -> Result<Floats<L>, E> {
+        let [whole, half, quarter] = self.tiled.map(&load);
         Ok(Floats {
             rows: load(self.rows)?,
-            tiled: load(self.tiled)?,
+            tiled: [whole?, half?, quarter?],
             many: self.many.load(load, sharing)?,
         })
     }
@@ -1216,7 +1222,11 @@ macro_rules! floats {
         pastey::paste! {
             crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
-                tiled: $matrix::[<TILED_ $kind>],
+                tiled: [
+                    $matrix::[<TILED_ $kind>],
+                    $matrix::[<TILED_ $kind _64>],
+                    $matrix::[<TILED_ $kind _32>],
+                ],
                 many: $many,
             })
         }

@@ -52,7 +52,7 @@ pub(crate) use fixture::{
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
     Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, RowShare,
-    SpreadPicked, Stq,
+    SpreadPicked, Stq, TILE_TOKENS,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -133,9 +133,6 @@ const TILE_THREADS: u32 = 256;
 
 /// Rows of the matrix a block of the tiled kernels multiplies.
 const TILE_ROWS: usize = 64;
-
-/// Tokens a block of the tiled kernels multiplies.
-const TILE_TOKENS: u32 = 128;
 
 /// Columns the tiled kernels take a step, in 16-byte loads of the matrix and the tokens.
 pub(crate) const TILE_COLS: usize = 32;
@@ -1749,7 +1746,7 @@ impl Gpu {
     }
 
     /// The tiled kernel for `tokens` tokens of a matrix of `kind` with `rows` rows of `cols`
-    /// values, which starts `start` bytes into its memory.
+    /// values, which starts `start` bytes into its memory, and the tokens of its tiles.
     fn tiled_kernel(
         &self,
         kind: WeightType,
@@ -1757,14 +1754,15 @@ impl Gpu {
         cols: usize,
         tokens: usize,
         start: usize,
-    ) -> Option<&Kernel> {
+    ) -> Option<(&Kernel, u32)> {
+        let multiprocessors = self.multiprocessors as usize;
         // Fewer tiles than multiprocessors take as long as one for each.
-        let tiles = rows.div_ceil(TILE_ROWS) * tokens.div_ceil(TILE_TOKENS as usize);
-        let many = rows * tokens >= TILED_FROM * tiles.max(self.multiprocessors as usize);
+        let tiles = tiles_of(TILE_TOKENS[0], rows, tokens);
+        let many = rows * tokens >= TILED_FROM * tiles.max(multiprocessors);
         let fits = cols.is_multiple_of(TILE_COLS) && start.is_multiple_of(TILE_ALIGN);
-        (many && fits)
-            .then(|| self.floats_of(kind).map(|floats| &floats.tiled))
-            .flatten()
+        let floats = (many && fits).then(|| self.floats_of(kind)).flatten()?;
+        let at = tile_for(rows, tokens, multiprocessors);
+        Some((&floats.tiled[at], TILE_TOKENS[at]))
     }
 
     /// The kernel that multiplies `tokens` tokens in f32 with `rows` rows of `kind` in tiles, to the bits of
@@ -4774,6 +4772,20 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
+/// The tiles of `each` tokens that `rows` rows and `tokens` tokens take.
+fn tiles_of(each: u32, rows: usize, tokens: usize) -> usize {
+    rows.div_ceil(TILE_ROWS) * tokens.div_ceil(each as usize)
+}
+
+/// Which of [`TILE_TOKENS`] multiplies `rows` rows with `tokens` tokens: the fewest tokens a tile
+/// whose tiles number at most `multiprocessors`, a tile alone on one taking least, else the most.
+// TODO: time the tiles' sizes on Ada, Blackwell and OpenCL cards: this is timed on an A40 and a 2080 Ti.
+fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
+    (TILE_TOKENS.iter())
+        .rposition(|&each| tiles_of(each, rows, tokens) <= multiprocessors)
+        .unwrap_or(0)
+}
+
 /// Blocks along a float row kernel's second grid dimension for `tokens` tokens on `multiprocessors`,
 /// beside `row_blocks` blocks of rows: a token each while `share.alone` blocks a multiprocessor hold
 /// them, else up to `share.tokens` tokens each within `share.resident` blocks a multiprocessor.
@@ -5019,13 +5031,13 @@ impl GpuMatrix {
         let x = x.floats().expect("tokens in f32 for products outside f16");
         let tiled = gpu.tiled_kernel(kind, rows, cols, tokens, self.at.start);
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
-        let (kernel, config) = if let Some(kernel) = tiled {
+        let (kernel, config) = if let Some((kernel, each)) = tiled {
             let config = LaunchConfig {
                 grid_dim: (
                     rows.div_ceil(TILE_ROWS)
                         .try_into()
                         .expect("row tiles fit in u32"),
-                    tokens.unsigned_abs().div_ceil(TILE_TOKENS),
+                    tokens.unsigned_abs().div_ceil(each),
                     1,
                 ),
                 block_dim: (TILE_THREADS, 1, 1),

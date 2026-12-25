@@ -101,28 +101,45 @@ MATRIX_KERNEL(f32, float, 1, 1)
 MATRIX_KERNEL(f16, ushort, 1, 1)
 MATRIX_KERNEL(bf16, ushort, 1, 1)
 
-// Tokens and rows of a block of the tiled kernels, and the columns they take a step.
-#define TILE_TOKENS 128
+// Rows of a block of the tiled kernels, and the columns they take a step.
 #define TILE_ROWS 64
 #define TILE_COLS 32
 
-// Defines `tiled_name`: the products of 64 rows with 128 tokens, a block of 256 threads each taking 8 tokens of
-// 4 rows; `load_name(w, row, col, cols, v)` decodes 8 values of a row, from a column that is a multiple of 8.
-#define TILED_KERNEL(name, T)                                                                                      \
-    KERNEL void tiled_##name(__global const T* w, __global const float* x, __global float* out, int rows,          \
-                             int cols, int tokens) {                                                               \
+// 8, 4 and 2 floats from `at` in local memory into `v`.
+#define TILE_FLOATS_8(v, at)                                                                                       \
+    {                                                                                                              \
+        const float4 f0 = vload4(0, at), f1 = vload4(1, at);                                                       \
+        v[0] = f0.x, v[1] = f0.y, v[2] = f0.z, v[3] = f0.w, v[4] = f1.x, v[5] = f1.y, v[6] = f1.z, v[7] = f1.w;    \
+    }
+#define TILE_FLOATS_4(v, at)                                                                                       \
+    {                                                                                                              \
+        const float4 f0 = vload4(0, at);                                                                           \
+        v[0] = f0.x, v[1] = f0.y, v[2] = f0.z, v[3] = f0.w;                                                        \
+    }
+#define TILE_FLOATS_2(v, at)                                                                                       \
+    {                                                                                                              \
+        const float2 f0 = vload2(0, at);                                                                           \
+        v[0] = f0.x, v[1] = f0.y;                                                                                  \
+    }
+
+// Defines `tiled_name` with `SIZE` after it: the products of 64 rows with 16 `A` tokens, a block of 256 threads
+// each taking `A` tokens of 4 rows; `load_name(w, row, col, cols, v)` decodes 8 values of a row, from a column
+// that is a multiple of 8.
+#define TILED_KERNEL(name, SIZE, A, T)                                                                             \
+    KERNEL void tiled_##name##SIZE(__global const T* w, __global const float* x, __global float* out, int rows,    \
+                                   int cols, int tokens) {                                                         \
         /* A step's columns of the tokens and the rows, transposed; the padding spreads the stores' banks. */      \
-        __local float xs[TILE_COLS][TILE_TOKENS + 4], ws[TILE_COLS][TILE_ROWS + 4];                                \
-        const int first_row = blockIdx_x * TILE_ROWS, first_token = blockIdx_y * TILE_TOKENS;                      \
+        __local float xs[TILE_COLS][16 * A + 4], ws[TILE_COLS][TILE_ROWS + 4];                                     \
+        const int first_row = blockIdx_x * TILE_ROWS, first_token = blockIdx_y * 16 * A;                           \
         const int tid = threadIdx_x, ty = tid / 16, tx = tid % 16;                                                 \
-        float acc[8][4];                                                                                           \
-        for (int i = 0; i < 8; ++i) {                                                                              \
+        float acc[A][4];                                                                                           \
+        for (int i = 0; i < A; ++i) {                                                                              \
             for (int j = 0; j < 4; ++j) {                                                                          \
                 acc[i][j] = 0.0f;                                                                                  \
             }                                                                                                      \
         }                                                                                                          \
         for (int k0 = 0; k0 < cols; k0 += TILE_COLS) {                                                             \
-            for (int i = 0; i < 4; ++i) {                                                                          \
+            for (int i = 0; i < A / 2; ++i) {                                                                      \
                 const int t = tid / 8 + 32 * i, c = (tid % 8) * 4;                                                 \
                 float4 v = (float4)(0.0f);                                                                         \
                 if (first_token + t < tokens) {                                                                    \
@@ -144,32 +161,32 @@ MATRIX_KERNEL(bf16, ushort, 1, 1)
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
             /* A sum of its own for each step keeps each chain of roundings as short as a warp's. */               \
-            float part[8][4];                                                                                      \
-            for (int i = 0; i < 8; ++i) {                                                                          \
+            float part[A][4];                                                                                      \
+            for (int i = 0; i < A; ++i) {                                                                          \
                 for (int j = 0; j < 4; ++j) {                                                                      \
                     part[i][j] = 0.0f;                                                                             \
                 }                                                                                                  \
             }                                                                                                      \
             for (int k = 0; k < TILE_COLS; ++k) {                                                                  \
-                const float4 a0 = vload4(0, &xs[k][ty * 8]), a1 = vload4(0, &xs[k][ty * 8 + 4]);                   \
+                float a[A];                                                                                        \
+                TILE_FLOATS_##A(a, &xs[k][ty * A])                                                                 \
                 const float4 b = vload4(0, &ws[k][tx * 4]);                                                        \
-                const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};                               \
                 const float wv[4] = {b.x, b.y, b.z, b.w};                                                          \
-                for (int i = 0; i < 8; ++i) {                                                                      \
+                for (int i = 0; i < A; ++i) {                                                                      \
                     for (int j = 0; j < 4; ++j) {                                                                  \
                         part[i][j] = fma(a[i], wv[j], part[i][j]);                                                 \
                     }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
-            for (int i = 0; i < 8; ++i) {                                                                          \
+            for (int i = 0; i < A; ++i) {                                                                          \
                 for (int j = 0; j < 4; ++j) {                                                                      \
                     acc[i][j] += part[i][j];                                                                       \
                 }                                                                                                  \
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
         }                                                                                                          \
-        for (int i = 0; i < 8; ++i) {                                                                              \
-            const int token = first_token + ty * 8 + i;                                                            \
+        for (int i = 0; i < A; ++i) {                                                                              \
+            const int token = first_token + ty * A + i;                                                            \
             for (int j = 0; j < 4; ++j) {                                                                          \
                 const int row = first_row + tx * 4 + j;                                                            \
                 if (token < tokens && row < rows) {                                                                \
@@ -178,6 +195,12 @@ MATRIX_KERNEL(bf16, ushort, 1, 1)
             }                                                                                                      \
         }                                                                                                          \
     }
+
+// The tiled kernels of a type: tiles of 128 tokens, and of 64 and of 32 for launches of few tiles.
+#define TILED_KERNELS(name, T)                                                                                     \
+    TILED_KERNEL(name, , 8, T)                                                                                     \
+    TILED_KERNEL(name, _64, 4, T)                                                                                  \
+    TILED_KERNEL(name, _32, 2, T)
 
 inline void load_f32(__global const float* w, int row, int col, int cols, float* v) {
     __global const float4* at = (__global const float4*)(w + (size_t)row * cols + col);
@@ -201,9 +224,9 @@ inline void load_bf16(__global const ushort* w, int row, int col, int cols, floa
     }
 }
 
-TILED_KERNEL(f32, float)
-TILED_KERNEL(f16, ushort)
-TILED_KERNEL(bf16, ushort)
+TILED_KERNELS(f32, float)
+TILED_KERNELS(f16, ushort)
+TILED_KERNELS(bf16, ushort)
 
 inline void run_q8_0(__global const Block_q8_0* blocks, int col, float* run) {
     __global const Block_q8_0* block = blocks + col / 32;
