@@ -2361,6 +2361,7 @@ impl Gpu {
         matrix: impl Fn(usize) -> Option<&'m GpuMatrix>,
         gap: Option<&Arc<Buffer<u8>>>,
     ) -> Result<(), GpuError> {
+        let mut read = Reads::new(&self.stream);
         for &place in &table.open {
             let matrix = matrix(place);
             table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
@@ -2373,8 +2374,7 @@ impl Gpu {
                 continue;
             }
             let (kind, address) = if let Some(matrix) = matrix {
-                let base = matrix.memory.device_ptr(&self.stream).0;
-                (matrix.row_type(), base + matrix.at.start as u64)
+                (matrix.row_type(), read.address(matrix))
             } else {
                 let smallest = &table.kinds[0];
                 let gap =
@@ -2386,6 +2386,7 @@ impl Gpu {
                 of.addresses[place] = if of.kind == kind { address } else { 0 };
             }
         }
+        drop(read);
         // Small enough to pass the copies of experts that are queued.
         for of in &mut table.kinds {
             self.upload_into(&of.addresses, &mut of.on_gpu.slice_mut(..))?;
