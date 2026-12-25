@@ -62,6 +62,7 @@ pub enum Tokens<'x> {
 /// about [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
+    threads: usize,
     per_task: usize,
 }
 
@@ -71,21 +72,20 @@ impl Split {
         let total: usize = (matrices.into_iter())
             .map(|(matrix, tokens)| matrix.rows() * row_work(&matrix, tokens))
             .sum();
-        Self::of(total)
+        Self::of(total, crew().threads())
     }
 
     /// The rows of a task of decoding `rows` rows of `table`, which multiply no token.
     #[must_use]
     pub fn decoding(table: &Table, rows: usize) -> usize {
-        (Self::of(rows * table.row_bytes).per_task / table.row_bytes).max(1)
+        let split = Self::of(rows * table.row_bytes, crew().threads());
+        (split.per_task / table.row_bytes).max(1)
     }
 
-    /// The split of `total` work, as [`row_work`] counts it.
-    fn of(total: usize) -> Self {
-        let per_task = total.div_ceil(tasks().0);
-        Split {
-            per_task: per_task.max(TASK_WORK),
-        }
+    /// The split over `threads` threads of `total` work, as [`row_work`] counts it.
+    fn of(total: usize, threads: usize) -> Self {
+        let per_task = total.div_ceil(threads * TASKS_PER_THREAD).max(TASK_WORK);
+        Split { threads, per_task }
     }
 
     /// The tasks of `matrices`, each beside how many tokens it multiplies, in their order: a
@@ -114,7 +114,7 @@ impl Split {
     /// small and the threads end together.
     fn share(self, left: usize) -> usize {
         let least = (self.per_task / 4).max(TASK_WORK);
-        (left / crew().threads()).clamp(least, self.per_task.max(SHARE_WORK))
+        (left / self.threads).clamp(least, self.per_task.max(SHARE_WORK))
     }
 }
 

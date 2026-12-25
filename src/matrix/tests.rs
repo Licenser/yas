@@ -10,7 +10,6 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::cmp::Reverse;
 
 /// MXFP4's levels by code, as an exponent of 128 scales them: by 1.
 const MXFP4_LEVELS: [f32; 16] = [
@@ -189,48 +188,34 @@ proptest! {
         }
     }
 
-    /// A product over the crew gives the bits of one on the calling thread alone, as timing decides
-    /// which is taken.
-    #[test]
-    fn the_crew_gives_the_bits_of_one_thread((kind, rows, cols, bytes, x) in product()) {
-        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
-        let (count, tokens) = (x.len() / cols, matrix.prepare(&x));
-        let [mut alone, mut spread] = [0, 1].map(|_| vec![f32::NAN; rows * count]);
-        matrix.products(0, &tokens, &mut alone);
-        matrix.spread(count, &tokens, &mut spread);
-        let bits = |out: &[f32]| out.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        prop_assert_eq!(bits(&alone), bits(&spread));
-    }
-
-    /// The tasks of a job hold each row of its matrices once, in order, and none is larger than one
-    /// before it of the same matrix. But for the last of a matrix, they hold from a quarter of an
-    /// even task up to the most of a share.
+    /// Tasks hold each row once, in order, and a thread's share of the work left within its limits.
     #[test]
     fn tasks_are_shares_of_the_work_left(
-        shapes in vec((1_usize..400, 1_usize..12, 1_usize..40), 1..5),
+        threads in prop_oneof![1_usize..4, 4_usize..64],
+        shapes in vec((1_usize..2000, 1_usize..12, 1_usize..40), 1..5),
     ) {
-        let bytes = vec![0; 400 * 12 * 34];
+        let bytes = vec![0; 2000 * 12 * 34];
         let matrices: Vec<_> = (shapes.iter())
             .map(|&(rows, blocks, tokens)| {
                 let bytes = &bytes[..rows * blocks * 34];
                 (Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap(), tokens)
             })
             .collect();
-        let split = Split::new(matrices.iter().copied());
         let row = |at: usize| shapes[at].1 * 34 * (shapes[at].2 + 1);
-        let work: usize = (0..shapes.len()).map(|at| shapes[at].0 * row(at)).sum();
-        let even = work.div_ceil(super::tasks().0).max(super::TASK_WORK);
-        let tasks = split.cut(&matrices);
+        let mut left: usize = (0..shapes.len()).map(|at| shapes[at].0 * row(at)).sum();
+        let equal = left.div_ceil(threads * super::TASKS_PER_THREAD);
+        let (least, most) = ((equal / 4).max(16 << 10), equal.max(256 << 10));
+        let tasks = Split::of(left, threads).cut(&matrices);
         for (at, (matrix, _)) in matrices.iter().enumerate() {
             let of_matrix: Vec<_> = (tasks.iter().filter(|task| task.0 == at)).map(|task| task.1.clone()).collect();
             let held: Vec<usize> = of_matrix.iter().cloned().flatten().collect();
             prop_assert_eq!(held, (0..matrix.rows()).collect::<Vec<_>>());
-            prop_assert!(of_matrix.is_sorted_by_key(|rows| Reverse(rows.len())));
             for (task, rows) in of_matrix.iter().enumerate() {
-                let most = even.max(super::SHARE_WORK).max(row(at));
-                prop_assert!(rows.len() * row(at) <= most, "{rows:?} of {at}");
+                let (work, share) = (rows.len() * row(at), left / threads);
+                prop_assert!(work <= share.max(least).min(most).max(row(at)), "{rows:?} of {at}");
                 let last = task + 1 == of_matrix.len();
-                prop_assert!(last || (rows.len() + 1) * row(at) > even / 4, "{rows:?} of {at}");
+                prop_assert!(last || work + row(at) > share.min(most).max(least), "{rows:?} of {at}");
+                left -= work;
             }
         }
         prop_assert!(tasks.is_sorted_by_key(|task| task.0));
@@ -328,6 +313,53 @@ proptest! {
             let tasks = Split::new([(matrix, count)]).cut(&[(matrix, count)]);
             prop_assert!(tasks.iter().all(|(_, rows)| rows.start.is_multiple_of(TURNED)));
         }
+    }
+}
+
+proptest! {
+    // Each case multiplies 300 KiB of work twice.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A product in several tasks over the crew gives the bits of one on the calling thread alone.
+    #[test]
+    fn the_crew_gives_the_bits_of_one_thread(
+        kind in prop_oneof![select(vec![NumberFormat::F32, NumberFormat::BF16]), integer_kind()],
+        (blocks, count, more) in (1_usize..3, 1_usize..6, 1_usize..40),
+        seed in any::<u64>(),
+    ) {
+        let cols = blocks * BLOCK;
+        let row = cols / kind.layout().block * kind.layout().bytes;
+        // More work than the largest task, whatever the number of threads.
+        let rows = (300 << 10) / (row * (count + 1)) + more;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes: Vec<u8> = (0..rows * row).map(|_| rng.random()).collect();
+        let x: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-2.0..2.0)).collect();
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        prop_assert!(Split::new([(matrix, count)]).cut(&[(matrix, count)]).len() > 1);
+        let tokens = matrix.prepare(&x);
+        let [mut alone, mut spread] = [0, 1].map(|_| vec![f32::NAN; rows * count]);
+        matrix.products(0, &tokens, &mut alone);
+        matrix.spread(count, &tokens, &mut spread);
+        let bits = |out: &[f32]| out.iter().copied().map(bits).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&alone), bits(&spread));
+    }
+}
+
+/// Each limit of a task counts: of 4 threads, by an equal split's task and the work left, in KiB.
+#[test]
+fn a_task_is_a_share_of_the_work_left_within_limits() {
+    for (per_task, left, task) in [
+        (16, 800, 200),
+        (16, 40, 16),
+        (128, 40, 32),
+        (16, 8000, 256),
+        (512, 8000, 512),
+    ] {
+        let split = Split {
+            threads: 4,
+            per_task: per_task << 10,
+        };
+        assert_eq!(split.share(left << 10), task << 10, "{split:?}, {left} KiB");
     }
 }
 
