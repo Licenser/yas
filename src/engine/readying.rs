@@ -118,8 +118,7 @@ impl Work<Desk<'_, '_, '_, '_>> for Readying {
             self.alternates(long)
         };
         if readies {
-            // TODO: end the steps' plan and give the lent memory back a slice at a time: a request that comes
-            // meanwhile waits for all of it.
+            // TODO: end the steps' plan and give the lent memory back a slice at a time.
             self.under_way = places.ready().unwrap_or_else(|err| {
                 tracing::warn!("the cards stay as they are for a read: {err}");
                 false

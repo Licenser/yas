@@ -383,8 +383,7 @@ impl Queue {
         assert!(values <= room, "{values} values into {room}");
         // SAFETY: plain values, read as bytes.
         let bytes = unsafe { slice::from_raw_parts(from.as_ptr().cast(), size_of_val(from)) };
-        // TODO: copy large values from where they lie, waiting for the copy: a conversation put back from host memory
-        // is copied to new memory here first; time both on an Arc card.
+        // TODO: copy large values from where they lie, waiting for the copy, where an Arc card shows that to be faster.
         // SAFETY: `to` holds as many bytes.
         let copy = || unsafe { self.0.upload_owned(to.at, bytes.to_vec()) };
         tracked(&[to.queue], &self.0, copy)

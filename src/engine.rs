@@ -928,8 +928,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         let index = choice?;
         let mut conversation = self.gpu.remove(index).conversation;
         if !on_gpu[index].continues {
-            // TODO: let the prompt start beside this conversation where the GPU has room, and copy the rest of it
-            // after the answer: here the prompt waits for all that no copy made ahead holds.
+            // TODO: where the GPU has room, start the prompt beside this one and copy the rest of it after the answer.
             self.shelve(model, &mut conversation);
         }
         self.answering = conversation.sequence.copied();
@@ -1030,6 +1029,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         }
         let lacks = Bytes(self.taken().0.saturating_sub(room.0));
         let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
+        // TODO: give the memory back on another thread: the system takes about 10 ms for 122 MB in small pages.
         self.host.drain(..leaving(&held, lacks));
     }
 }

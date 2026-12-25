@@ -216,8 +216,7 @@ impl<T: Number> Values<T> {
                 match step {
                     // A large page can take longer to get than the piece may.
                     Step::Piece(_) => copy(saved)?,
-                    // TODO: take small pages where /proc/buddyinfo shows no large ones free: beside a loaded model a
-                    // search for each took about 12 ms and gave none.
+                    // TODO: take small pages where /proc/buddyinfo shows no large ones free: a vain search takes 12 ms.
                     Step::Whole => host::in_large_pages(saved, copy)?,
                 }
             }
@@ -981,8 +980,8 @@ pub struct Sequence<P: Parts> {
     copy: Option<Box<Copied<P::Notes>>>,
 }
 
-/// The most bytes of the first piece into new memory, which takes several times as long to write as memory written
-/// before: the time of this one tells how many the next may have.
+/// The most bytes of the first piece into new memory, whose time tells how many the next may have: new memory takes
+/// several times as long to write.
 const NEW: Bytes = Bytes::mib(1);
 
 /// How much of a part or a mark is copied to host memory at a time.
@@ -1411,8 +1410,7 @@ impl<P: Parts> Sequence<P> {
         if !copy.current {
             self.keep_same(copy)?;
         }
-        // What a later pass leaves as it is comes first: a copy that passes keep breaking off then lacks no more than
-        // what each of them replaces.
+        // What later passes leave as it is comes first, so that it is copied however often they break the copy off.
         if let Some(copied) = self.save_part(gpu, &mut copy.saved, true, step)? {
             return Ok(Some(copied));
         }

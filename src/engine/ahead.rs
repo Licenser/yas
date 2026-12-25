@@ -93,7 +93,7 @@ impl<'d, 'a> Resting<'d, 'a> {
 /// Copies the conversations that rest on the GPU, the first to leave it first, where the host
 /// memory for saved ones has room beside those it holds.
 pub(super) struct Copying {
-    pub(super) pace: Pace,
+    pace: Pace,
 }
 
 impl Copying {
