@@ -145,6 +145,12 @@ impl Own {
         }
         owned
     }
+
+    /// The GPU, [which may multiply in f16](Gpu::with_f16_products) from fewer tokens if `allowed` until the test ends.
+    pub(crate) fn with_f16_products(mut self, allowed: bool) -> Self {
+        self.gpu = self.gpu.take().map(|gpu| gpu.with_f16_products(allowed));
+        self
+    }
 }
 
 impl Deref for Own {
@@ -160,6 +166,7 @@ impl Drop for Own {
     /// something.
     fn drop(&mut self) {
         let idle = self.gpu.take().filter(|_| !thread::panicking());
+        let idle = idle.map(|gpu| gpu.with_f16_products(false));
         if let Some(gpu) = &idle {
             gpu.set_captures(true);
             gpu.free_spare();

@@ -67,6 +67,33 @@ fn queries_go_to_registers_past_the_stated_blocks() {
     }
 }
 
+/// Launches of f16 and BF16 matrices that would take tiles multiply in f16 from 96 tokens where that is allowed, on the
+/// architectures that have the kernels; else, and for every other type, each launch multiplies as any does.
+#[test]
+fn launches_leave_tiles_for_f16_only_where_allowed() {
+    for (at, &(backend, from)) in ARCHITECTURES.iter().enumerate() {
+        for &kind in WeightType::ALL {
+            let product = backend.product(kind);
+            let leaves = from.is_some() && [WeightType::F16, WeightType::BF16].contains(&kind);
+            for tokens in 1..1100 {
+                for (cols, whole) in [(512, true), (3072, true), (100, false)] {
+                    let any = product.many().in_half(kind, tokens, cols).is_some();
+                    for allowed in [false, true] {
+                        let many = product.many();
+                        let takes = many.in_half_over_tiles(kind, tokens, cols, allowed);
+                        let want = any || (allowed && leaves && tokens >= 96 && whole);
+                        assert_eq!(
+                            takes.is_some(),
+                            want,
+                            "{tokens} tokens of {cols}, {kind:?} on {at}, allowed: {allowed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Every choice of blocks for a prompt's experts of few tokens has the threads that its tables need.
 #[cfg(feature = "cuda")]
 #[test]

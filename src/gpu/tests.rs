@@ -2197,6 +2197,68 @@ fn float_tiles_sum_a_step_at_a_time() {
     }
 }
 
+/// A matrix that would take tiles gives the tiles' products a token below the count at which the backend may leave them
+/// for f16, and from it on where the GPU may not; else the f16 products, its tokens given in f32 or with their f16.
+#[test]
+fn float_tiles_give_way_to_f16_from_the_backends_count_where_allowed() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let cols = 64;
+    let bits = |values: Vec<f32>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for mut own in own_with_stand_ins() {
+        for (&kind, allowed) in KINDS[0]
+            .iter()
+            .flat_map(|kind| [(kind, false), (kind, true)])
+        {
+            own = own.with_f16_products(allowed);
+            let gpu: &Gpu = &own;
+            let floats = gpu.floats_of(WeightType::of(kind).unwrap()).unwrap();
+            let Many::Decoded {
+                tiled_from: Some(from),
+                ..
+            } = floats.many
+            else {
+                continue;
+            };
+            // Rows enough to take tiles a token below the count too.
+            let rows = (TILED_FROM * gpu.multiprocessors as usize).div_ceil(from - 1);
+            let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+            let weights = gpu.matrix(&matrix).unwrap();
+            for tokens in [from - 1, from] {
+                assert!(weights.takes_tiles(gpu, tokens), "{kind:?} on {gpu:?}");
+                let x: Vec<f32> = (0..tokens * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let x = gpu.upload(&x).unwrap();
+                let products = |x: Tokens| {
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    weights.apply(gpu, x, &mut out).unwrap();
+                    bits(gpu.download(&out).unwrap())
+                };
+                let in_half = allowed && tokens >= from;
+                assert_eq!(weights.multiplies_in_half(gpu, tokens), in_half);
+                let want = if in_half {
+                    let halves = gpu.halved(&x.slice(..), x.len()).unwrap();
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    GpuMatrix::products_in_half(gpu, &[&weights], &halves, &mut [&mut out])
+                        .unwrap();
+                    bits(gpu.download(&out).unwrap())
+                } else {
+                    products(Tokens::Full(&x))
+                };
+                let formed = Formed::of(gpu, &x, cols, Forms::FLOATS | Forms::HALVES);
+                for given in [Tokens::Floats(&x), formed.tokens()] {
+                    assert!(
+                        products(given) == want,
+                        "{kind:?} on {gpu:?}: {tokens} tokens, allowed: {allowed}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 proptest! {
     /// A launch takes the smallest tile whose tiles number at most the multiprocessors, else the largest.
     #[test]

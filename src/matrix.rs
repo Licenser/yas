@@ -670,6 +670,7 @@ impl<'a> Matrix<'a> {
                     product(&self.bytes[r * row_bytes..(r + 1) * row_bytes], tokens, out);
                 }
             }
+            // TODO: multiply many tokens of f16 and BF16 rows in f16 where allowed, on CPUs with AVX512-FP16.
             (None, Tokens::Floats(x)) => ROW.with_borrow_mut(|row| {
                 row.resize(cols, 0.0);
                 for (i, out) in rows {

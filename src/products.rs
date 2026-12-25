@@ -232,7 +232,7 @@ pub(crate) fn of_all(
             return Reads::Floats;
         };
         let int8 = |kind| gpu.rounding_of(kind, on.cols(), tokens).map(|_| kind);
-        if on.takes_halves(gpu, tokens) && !(in_full && on.holds_floats(gpu)) {
+        if on.multiplies_in_half(gpu, tokens) && !(in_full && on.holds_floats(gpu)) {
             Reads::Halves
         } else {
             on.kind().and_then(int8).map_or(Reads::Floats, Reads::Int8)

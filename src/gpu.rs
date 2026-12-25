@@ -428,6 +428,8 @@ pub struct Gpu {
     multiprocessors: u32,
     /// Which way matrices alone multiply a few tokens the sooner.
     alone: Mutex<Alone>,
+    /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
+    f16_products: bool,
     capture: graph::Capture,
 }
 
@@ -1741,8 +1743,17 @@ impl Gpu {
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors,
             alone: Mutex::default(),
+            f16_products: false,
             capture: graph::Capture::new(allocating),
         })
+    }
+
+    /// The GPU, whose passes may, if `allowed`, multiply f16 and BF16 matrices in f16 from the count of tokens at
+    /// which that outruns the tiles in f32: the products then differ slightly.
+    #[must_use]
+    pub fn with_f16_products(mut self, allowed: bool) -> Self {
+        self.f16_products = allowed;
+        self
     }
 
     /// The tiled kernel for `tokens` tokens of a matrix of `kind` with `rows` rows of `cols`
@@ -3014,10 +3025,20 @@ impl Gpu {
         tokens: usize,
         cols: usize,
     ) -> Option<(&Kernel, &Kernel, u32)> {
-        // TODO: f16 from 96 tokens where a float launch would take tiles: 6 to 70% faster (A40), 5 to 66% (2080 Ti).
         self.products[kind as usize]
             .many()
             .in_half(kind, tokens, cols)
+    }
+
+    /// [`Gpu::decode_half_for`] of a launch that would take tiles, from fewer tokens on where the GPU may.
+    fn decode_half_at(
+        &self,
+        kind: WeightType,
+        tokens: usize,
+        cols: usize,
+    ) -> Option<(&Kernel, &Kernel, u32)> {
+        let many = self.products[kind as usize].many();
+        many.in_half_over_tiles(kind, tokens, cols, self.f16_products)
     }
 
     /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one, and the times
@@ -5001,11 +5022,20 @@ impl GpuMatrix {
         self.kind().and_then(kernels).is_some()
     }
 
+    /// Whether [`GpuMatrix::apply`] multiplies `tokens` tokens on `gpu` in f16: as [`GpuMatrix::takes_halves`], and
+    /// where the GPU may, fewer tokens that would take tiles.
+    pub(crate) fn multiplies_in_half(&self, gpu: &Gpu, tokens: usize) -> bool {
+        let kernels = |kind| gpu.decode_half_at(kind, tokens, self.cols());
+        self.takes_halves(gpu, tokens)
+            || (self.takes_tiles(gpu, tokens) && self.kind().and_then(kernels).is_some())
+    }
+
     /// The forms in which [`GpuMatrix::apply`] reads `tokens` tokens on `gpu`.
     pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
         let Some(kind) = self.kind() else {
             return Forms::FLOATS;
         };
+        // TODO: ask for f16 where `multiplies_in_half` leaves the tiles: `apply` converts the tokens, 1 to 48 us (A40).
         if gpu.decode_half_for(kind, tokens, self.cols()).is_some() {
             Forms::HALVES
         } else if gpu.int8_for(kind, self.cols()).is_some() {
@@ -5054,8 +5084,7 @@ impl GpuMatrix {
             return gpu.stq_products(&[(self, (0, tokens))], x, None, out);
         };
         let in_full = matches!(x, Tokens::Full(_)) && self.holds_floats(gpu);
-        let decode = (!in_full).then(|| gpu.decode_half_for(kind, tokens, cols));
-        if decode.flatten().is_some() {
+        if !in_full && self.multiplies_in_half(gpu, tokens) {
             return self.apply_in_half(gpu, x, out);
         }
         if let Some(kernels) = gpu.int8_for(kind, cols) {
@@ -5174,7 +5203,7 @@ impl GpuMatrix {
         let tokens = x.len() / cols;
         let weights = Self::decoded(gpu, matrices, tokens, HALF_GEMM_TILE as usize)?;
         let (_, multiply, shared) =
-            (gpu.decode_half_for(kind, tokens, cols)).expect("a matrix that multiplies in f16");
+            (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
         gpu.half_products((multiply, shared), &weights, x, outs, [cols, tokens])
     }
 
@@ -5201,7 +5230,7 @@ impl GpuMatrix {
         let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
         let mut done = 0;
         for matrix in matrices {
-            let (decode, ..) = (gpu.decode_half_for(matrix.row_type(), tokens, matrix.cols()))
+            let (decode, ..) = (gpu.decode_half_at(matrix.row_type(), tokens, matrix.cols()))
                 .expect("a matrix that multiplies in f16");
             let to = end(done, matrix);
             let at = (to - matrix.rows()) * cols..to * cols;
@@ -5233,7 +5262,7 @@ impl GpuMatrix {
         );
         let weights = Self::decoded(gpu, matrices, tokens, 1)?;
         let (_, multiply, shared) =
-            (gpu.decode_half_for(kind, tokens, cols)).expect("a matrix that multiplies in f16");
+            (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
         // SAFETY: the products below write every value.
         let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
         gpu.half_products(

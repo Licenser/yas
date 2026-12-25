@@ -1,6 +1,6 @@
 use super::{Reads, forms, launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Formed, Forms, HALF_MATRICES, Roundings, Slice, Tokens};
+use crate::gpu::{Formed, Forms, Gpu, HALF_MATRICES, Roundings, Slice, Tokens, own_with_stand_ins};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -53,9 +53,21 @@ fn matrices_share_launches_and_rounded_rows() {
 }
 
 /// Matrices that multiply many tokens in f16 in one launch give the bits each gives alone, whatever
-/// their types and with tiles of rows cut short, from tokens in f32, with f16 and in the forms they read.
+/// their types and with tiles of rows cut short, from tokens in f32, with f16 and in the forms they read; fewer
+/// tokens too where the GPU may, with float matrices that would take tiles beside one that takes rows.
 #[test]
 fn matrices_in_one_f16_launch_give_what_each_gives_alone() {
+    let gpus: Vec<&Gpu> = each_architecture().iter().collect();
+    matrices_give_what_each_gives_alone(&gpus, [130, 4, 256, 1], 1030);
+    for own in own_with_stand_ins() {
+        let own = own.with_f16_products(true);
+        matrices_give_what_each_gives_alone(&[&own], [1400, 4, 1400, 40], 100);
+    }
+}
+
+/// Checks on `gpus` that a float matrix of each of the first, third and fourth of `rows` rows and a `Q8_0` one of the
+/// second give with `tokens` tokens the bits each gives alone, the tokens given in f32, with f16 and in the forms they read.
+fn matrices_give_what_each_gives_alone(gpus: &[&Gpu], rows: [usize; 4], tokens: usize) {
     let mut rng = StdRng::seed_from_u64(23);
     let kinds = [
         NumberFormat::BF16,
@@ -63,13 +75,11 @@ fn matrices_in_one_f16_launch_give_what_each_gives_alone() {
         NumberFormat::F16,
         NumberFormat::BF16,
     ];
-    let rows = [130, 4, 256, 1];
-    let tokens = 1030;
     let bytes = [0, 1, 2, 3].map(|i| drawn(kinds[i], rows[i], COLS, &mut rng));
     let x: Vec<f32> = (0..tokens * COLS)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    for gpu in each_architecture() {
+    for &gpu in gpus {
         let matrices = [0, 1, 2, 3].map(|i| {
             let dims = [COLS, rows[i]].map(|n| u64::try_from(n).unwrap());
             Weights::Gpu(

@@ -1029,6 +1029,10 @@ pub(crate) enum Many<K = Entry> {
         decode: K,
         multiply: K,
         from: usize,
+        /// Tokens from which a launch of floats that would take tiles may take this too: sooner, its products
+        /// slightly different.
+        // TODO: decide between f16 and tiles by timing both on the card, once yas times the forms of its kernels.
+        tiled_from: Option<usize>,
         shared: u32,
     },
     /// In the tiles of [`Int8`] or [`Floats`], which read the matrix for each tile of tokens.
@@ -1056,11 +1060,13 @@ impl Many {
                 decode,
                 multiply,
                 from,
+                tiled_from,
                 shared,
             } => Many::Decoded {
                 decode: load(decode)?,
                 multiply: sharing(multiply, shared)?,
                 from,
+                tiled_from,
                 shared,
             },
             Many::Tiles => Many::Tiles,
@@ -1099,10 +1105,35 @@ impl<K> Many<K> {
                 multiply,
                 from,
                 shared,
+                ..
             } if tokens >= *from && cols.is_multiple_of(64) && on_words => {
                 Some((decode, multiply, *shared))
             }
             Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
+        }
+    }
+
+    /// [`Many::in_half`] of a launch that would take tiles, from fewer tokens on where that is `allowed`.
+    pub(crate) fn in_half_over_tiles(
+        &self,
+        kind: WeightType,
+        tokens: usize,
+        cols: usize,
+        allowed: bool,
+    ) -> Option<(&K, &K, u32)> {
+        match self {
+            Many::Decoded {
+                decode,
+                multiply,
+                tiled_from: Some(from),
+                shared,
+                ..
+            } if allowed && tokens >= *from && cols.is_multiple_of(64) => {
+                Some((decode, multiply, *shared))
+            }
+            Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => {
+                self.in_half(kind, tokens, cols)
+            }
         }
     }
 }

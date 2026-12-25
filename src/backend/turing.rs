@@ -33,15 +33,23 @@ const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
 /// Tokens from which a launch of that work takes each of `ROW_FORMS`, timed on a 2080 Ti with BF16 and f16.
 const WARP_ROWS_TOKENS: [usize; 3] = [6, 8, 6];
 
-/// [`Many::Decoded`] of `$kind`.
+/// Tokens from which f16 outruns a float launch's tiles, the tokens' conversion counted: timed on a 2080 Ti with BF16.
+// TODO: time it for f16 and f32 matrices: f16 ones take BF16's count, f32 ones keep their tiles.
+const DECODED_TILED_FROM: usize = 96;
+
+/// [`Many::Decoded`] of `$kind`, from `$tiled` tokens on for launches of floats that would take tiles too.
 // TODO: for the int8 types, tiles of 256 tokens below `DECODED_FROM`, of 192 where 256 take over a block's 64 KB.
 macro_rules! decoded {
     ($kind:ident) => {
+        decoded!($kind, None)
+    };
+    ($kind:ident, $tiled:expr) => {
         pastey::paste! {
             Many::Decoded {
                 decode: matrix::[<DECODE_HALF_ $kind>],
                 multiply: matrix::HALF_GEMM,
                 from: DECODED_FROM,
+                tiled_from: $tiled,
                 shared: DECODED_SHARED,
             }
         }
@@ -149,10 +157,10 @@ impl Backend for Turing {
         match kind {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
             WeightType::F16 => {
-                floats!(matrix, F16, decoded!(F16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+                floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
             WeightType::BF16 => {
-                floats!(matrix, BF16, decoded!(BF16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+                floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
             WeightType::IQ2_XXS => {
                 wider!(IQ2_XXS, few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE))
