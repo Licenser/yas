@@ -584,6 +584,11 @@ impl Opened {
             Ok::<_, GpuError>(card)
         };
         let cards = self.ordinals().map(open).collect::<Result<Vec<_>, _>>()?;
+        if allowed && cards.is_empty() {
+            tracing::warn!(
+                "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
+            );
+        }
         Ok(Cards(cards))
     }
 
