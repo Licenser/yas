@@ -7,6 +7,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::experts::places::{Places, Settings};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::logits::Needs;
+use crate::model::asked::Named;
 use crate::model::asked::tests::nothing;
 use crate::model::{self, Model, Sequence};
 use crate::model_files::fixture::{model, parts, spec};
@@ -164,7 +165,7 @@ fn a_load_tells_the_drafters_bytes_too() {
     let load = |card: Ordinal, drafts: Option<Drafts>| {
         let progress = Arc::new(LoadProgress::default());
         let asked = Asked {
-            cards: vec![card],
+            cards: vec![Named::One(card)],
             drafts,
             ..nothing()
         };

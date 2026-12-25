@@ -10,6 +10,54 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
+
+/// GPUs an option names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    One(Ordinal),
+    /// Every one that yas has kernels for and that is not named beside it, the roomiest first.
+    All,
+}
+
+/// Why a name is none of a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("neither the ordinal of a GPU nor `all`")]
+pub struct NoGpuName;
+
+impl FromStr for Named {
+    type Err = NoGpuName;
+
+    fn from_str(name: &str) -> Result<Self, NoGpuName> {
+        match name {
+            "all" => Ok(Self::All),
+            _ => name.parse().map(Self::One).map_err(|_| NoGpuName),
+        }
+    }
+}
+
+/// The GPUs that `names` stand for, in their order, those that yas has kernels for being `usable`.
+///
+/// # Errors
+///
+/// Those of `usable`.
+pub(super) fn ordinals<E>(
+    names: &[Named],
+    usable: impl Fn() -> Result<Vec<Ordinal>, E>,
+) -> Result<Vec<Ordinal>, E> {
+    let mut ordinals = Vec::new();
+    for name in names {
+        match name {
+            Named::One(ordinal) => ordinals.push(*ordinal),
+            Named::All => {
+                let mut rest = usable()?;
+                rest.retain(|&gpu| !names.contains(&Named::One(gpu)) && !ordinals.contains(&gpu));
+                ordinals.extend(rest);
+            }
+        }
+    }
+    Ok(ordinals)
+}
 
 /// Everything the command line asks of a model.
 #[derive(Clone, Debug)]
@@ -20,7 +68,7 @@ pub struct Asked {
     pub loras: Vec<lora::Source>,
     /// The cards to use, the first running the blocks and holding the hottest experts; the roomiest
     /// alone when none is named.
-    pub cards: Vec<Ordinal>,
+    pub cards: Vec<Named>,
     /// A profile to place the experts by.
     pub expert_profile: Option<PathBuf>,
     /// The folder of the files in which yas keeps what it learns of each model; it learns nothing if none.

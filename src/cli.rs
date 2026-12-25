@@ -13,7 +13,7 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{About, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::asked::{Asked, DraftSource, Drafts, Named};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::convert::Infallible;
 use std::env;
@@ -285,10 +285,10 @@ pub struct ModelOptions {
     expert_bonus: Option<ExpertBonus>,
 
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
-    /// roomiest GPU alone when none is given.
+    /// roomiest GPU alone when none is given. `all` stands for every GPU not named beside it, the
+    /// roomiest first.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
-    // TODO: take `all`, for every card in an order that yas finds.
-    gpus: Vec<Ordinal>,
+    gpus: Vec<Named>,
 
     /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file
     /// holds them. Unless set, they are rounded to 2 bits (`Q2_0`) where the GPUs do not hold all
@@ -473,7 +473,7 @@ impl Parts {
         Asked {
             tables: self.tables.clone(),
             loras: self.loras(),
-            cards: vec![Ordinal(0)],
+            cards: vec![Named::One(Ordinal(0))],
             expert_profile: None,
             profiles: None,
             expert_ram: None,

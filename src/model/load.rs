@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{Answer, Answers, Asked, DraftSource, Drafts};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts};
 use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
@@ -427,6 +427,8 @@ pub struct Opened {
     profile: Option<Profile>,
     /// What is asked that the model acts on.
     asked: Asked,
+    /// The model's GPUs, the first running the blocks.
+    cards: Vec<Ordinal>,
     lack: Option<Lack>,
 }
 
@@ -487,7 +489,7 @@ impl Opened {
         let all = iter::once(&files).chain(&drafter);
         let products = f16_products(all.chain(loras.iter().flat_map(Loras::files)));
         let answers = architecture.answers(drafter.as_ref(), products)?;
-        let (mut asked, notes) = asked.within(answers);
+        let (asked, notes) = asked.within(answers);
         for note in notes {
             tracing::warn!("{note}");
         }
@@ -509,13 +511,15 @@ impl Opened {
             loras.fit(&files)?;
         }
         let (learned, profile) = profiles(path, &asked, &architecture.routed(drafter.as_ref())?)?;
-        if asked.cards.is_empty() {
+        let cards = if asked.cards.is_empty() {
             let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);
             if all > 1 {
                 tracing::info!("using GPU {roomiest}, the roomiest of {all}; --gpu names others");
             }
-            asked.cards.push(roomiest);
-        }
+            vec![roomiest]
+        } else {
+            asked::ordinals(&asked.cards, Gpu::usable)?
+        };
         let opened = Self {
             files,
             loras,
@@ -523,6 +527,7 @@ impl Opened {
             drafter,
             profile,
             asked,
+            cards,
             lack,
         };
         progress.onto(opened.ordinals().collect());
@@ -562,8 +567,8 @@ impl Opened {
     fn ordinals(&self) -> impl Iterator<Item = Ordinal> {
         let own = (self.asked.drafts.as_ref())
             .and_then(|drafts| drafts.card)
-            .filter(|ordinal| !self.asked.cards.contains(ordinal));
-        self.asked.cards.iter().copied().chain(own)
+            .filter(|ordinal| !self.cards.contains(ordinal));
+        self.cards.iter().copied().chain(own)
     }
 
     /// Opens the GPUs on this thread, where their contexts are then current, and says which of what was asked one

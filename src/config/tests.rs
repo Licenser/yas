@@ -26,7 +26,7 @@ const OPTIONS: [(&str, &str, &str, &str); 19] = [
     ("run", "host", "\"127.0.0.1\"", "127.0.0.1"),
     ("run", "port", "8083", "8083"),
     ("run", "api-key", "\"secret\"", "secret"),
-    ("run", "gpu", "[1, 0]", "1,0"),
+    ("run", "gpu", "[1, \"all\"]", "1,all"),
     ("run", "draft-card", "1", "1"),
     ("run", "slots", "7", "7"),
     ("run", "cache-ram", "8192", "8192"),

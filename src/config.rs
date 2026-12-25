@@ -9,6 +9,7 @@ use crate::api::ApiKey;
 use crate::attention::kept::Precision;
 use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts};
+use crate::model::asked::Named;
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
 pub use kept::{KeepError, Kept};
 use std::any::TypeId;
@@ -146,6 +147,7 @@ impl Config {
     fn text(&self, option: &Arg, value: &Value) -> Result<OsString, String> {
         let text = match (value, is_text(option)) {
             (Value::String(text), true) => text.clone(),
+            (Value::String(text), false) if is_all_gpus(option, text) => text.clone(),
             (Value::Integer(number), false) => number.to_string(),
             (Value::Float(number), false) => number.to_string(),
             (Value::Boolean(on), false) => on.to_string(),
@@ -169,6 +171,12 @@ impl Config {
 /// Whether `option` takes a catalog.
 fn is_catalog(option: &Arg) -> bool {
     option.get_value_parser().type_id() == TypeId::of::<Source>()
+}
+
+/// Whether `text` names all GPUs for an `option` that takes GPUs, whose other names are numbers.
+fn is_all_gpus(option: &Arg, text: &str) -> bool {
+    let takes_gpus = option.get_value_parser().type_id() == TypeId::of::<Named>();
+    takes_gpus && text.parse() == Ok(Named::All)
 }
 
 /// What `option` is called in the settings.

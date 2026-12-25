@@ -5,7 +5,7 @@ use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
-use crate::model::asked::DraftSource;
+use crate::model::asked::{DraftSource, Named};
 use clap::Parser;
 use clap::error::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -278,7 +278,10 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
         Ok::<_, ChosenError>(chosen.options.asked())
     };
     let plain = next("plain").unwrap();
-    assert_eq!((plain.cards, plain.drafts), (vec![Ordinal(2)], None));
+    assert_eq!(
+        (plain.cards, plain.drafts),
+        (vec![Named::One(Ordinal(2))], None)
+    );
     assert_eq!((plain.tables, plain.expert_profile), (vec![], None));
     let drafts = next("drafted").unwrap().drafts.unwrap();
     assert_eq!(drafts.from, DraftSource::File("/n.gguf".into()));

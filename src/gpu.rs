@@ -1707,6 +1707,13 @@ fn listed() -> Result<Vec<(Ordinal, usize, Option<Architecture>)>, GpuError> {
     Ok(numbered.collect())
 }
 
+/// The ordinals of `gpus`, those with the most memory first and else as they are numbered.
+fn roomiest_first(gpus: impl Iterator<Item = (Ordinal, Bytes)>) -> impl Iterator<Item = Ordinal> {
+    let mut gpus: Vec<_> = gpus.collect();
+    gpus.sort_by_key(|&(ordinal, memory)| (std::cmp::Reverse(memory.0), ordinal));
+    gpus.into_iter().map(|(ordinal, _)| ordinal)
+}
+
 impl Gpu {
     /// The GPU yas numbers `ordinal`.
     ///
@@ -3459,14 +3466,25 @@ impl Gpu {
     /// [`GpuError::NoDevice`] or [`GpuError::LeftOut`] without a GPU, [`GpuError::Driver`] or
     /// [`GpuError::OpenCl`] when an API cannot list them.
     pub fn roomiest() -> Result<Ordinal, GpuError> {
-        let mut roomiest: Option<(usize, Ordinal)> = None;
-        for (ordinal, memory, _) in listed()? {
-            if roomiest.is_none_or(|(most, _)| memory > most) {
-                roomiest = Some((memory, ordinal));
-            }
+        let all = listed()?.into_iter();
+        let all = all.map(|(ordinal, memory, _)| (ordinal, Bytes(memory)));
+        roomiest_first(all).next().ok_or_else(pci::no_device)
+    }
+
+    /// The ordinals of the GPUs that yas has kernels for, the one with the most memory first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Gpu::roomiest`].
+    pub fn usable() -> Result<Vec<Ordinal>, GpuError> {
+        let all = listed()?.into_iter();
+        let usable = all.filter(|(.., architecture)| architecture.is_some());
+        let usable = usable.map(|(ordinal, memory, _)| (ordinal, Bytes(memory)));
+        let usable: Vec<Ordinal> = roomiest_first(usable).collect();
+        if usable.is_empty() {
+            return Err(pci::no_device());
         }
-        let (_, ordinal) = roomiest.ok_or_else(pci::no_device)?;
-        Ok(ordinal)
+        Ok(usable)
     }
 
     /// The ordinal of the roomiest GPU of each architecture the machine has, for the tests to run

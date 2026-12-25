@@ -1,8 +1,10 @@
-use super::{Answer, Answers, Asked, DraftSource, Drafts, Note};
+use super::{Answer, Answers, Asked, DraftSource, Drafts, Named, NoGpuName, Note, ordinals};
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::gpu::Ordinal;
 use proptest::prelude::*;
+use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::num::NonZeroUsize;
 
 /// What a command line without options asks of a model on the GPU CUDA numbers 0.
@@ -10,7 +12,7 @@ pub fn nothing() -> Asked {
     Asked {
         tables: Vec::new(),
         loras: Vec::new(),
-        cards: vec![Ordinal(0)],
+        cards: vec![Named::One(Ordinal(0))],
         expert_profile: None,
         profiles: None,
         expert_ram: None,
@@ -35,7 +37,36 @@ fn drafts(from: DraftSource) -> Drafts {
     }
 }
 
+/// A GPU is named by its number, or with the others by `all`.
+#[test]
+fn gpus_are_named_by_number_or_all() {
+    assert_eq!("3".parse(), Ok(Named::One(Ordinal(3))));
+    assert_eq!("all".parse(), Ok(Named::All));
+    for wrong in ["", "-1", "one", "All"] {
+        assert_eq!(wrong.parse::<Named>(), Err(NoGpuName), "{wrong}");
+    }
+}
+
 proptest! {
+    /// With `all` beside other names every usable GPU is used once: those named keep their places, and the rest
+    /// stand where `all` does, in the order they are told.
+    #[test]
+    fn all_stands_for_the_gpus_not_named(
+        usable in Just((0..6).map(Ordinal).collect::<Vec<_>>()).prop_shuffle(),
+        named in prop::sample::subsequence((0..6).map(Ordinal).collect::<Vec<_>>(), 0..=6).prop_shuffle(),
+        at in any::<prop::sample::Index>(),
+    ) {
+        let at = at.index(named.len() + 1);
+        let mut names: Vec<Named> = named.iter().copied().map(Named::One).collect();
+        names.insert(at, Named::All);
+        let got = ordinals(&names, || Ok::<_, Infallible>(usable.clone())).unwrap();
+        let rest: Vec<Ordinal> = usable.iter().copied().filter(|gpu| !named.contains(gpu)).collect();
+        prop_assert_eq!(&got[..at], &named[..at]);
+        prop_assert_eq!(&got[at..at + rest.len()], &rest[..]);
+        prop_assert_eq!(&got[at + rest.len()..], &named[at..]);
+        prop_assert_eq!(got.iter().collect::<BTreeSet<_>>().len(), usable.len());
+    }
+
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
     /// what it acts on is kept as given.
     #[test]

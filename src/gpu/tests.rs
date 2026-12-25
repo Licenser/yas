@@ -3,11 +3,12 @@ use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
     Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
     INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
-    MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE,
-    Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks,
-    TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of, group_blocks, idles,
-    in_order_launch, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes,
-    parts_order, reads_once, row_form_for, tile_for, tiles_of, token_blocks,
+    MATRIX_ALIGN, MOST_MATRICES, OfKind, Ordinal, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN,
+    STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing,
+    TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
+    group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, parts_order, reads_once, roomiest_first, row_form_for,
+    tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -29,6 +30,18 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use std::{ptr, thread};
+
+/// GPUs come by their memory, and those of one size as they are numbered.
+#[test]
+fn the_roomiest_gpu_comes_first() {
+    let gpus = [24, 48, 8, 48].map(Bytes::gib);
+    let numbered = gpus
+        .into_iter()
+        .enumerate()
+        .map(|(n, memory)| (Ordinal(n), memory));
+    let order: Vec<usize> = roomiest_first(numbered).map(|ordinal| ordinal.0).collect();
+    assert_eq!(order, [1, 3, 0, 2]);
+}
 
 /// The types that hold floats, and those that hold int8 levels.
 static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
