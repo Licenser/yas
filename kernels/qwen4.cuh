@@ -1185,6 +1185,7 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
         const size_t quads[2] = {static_cast<size_t>(down_rows) * COPIES * DIM / 8,
                                  static_cast<size_t>(COPIES) * DIM * RANK / 8};
+        // TODO: a form that leaves these blocks idle, for yas to time against this.
         warm_l2<12>(weights, quads, blocks, arrived + 1);
         return;
     }
@@ -1296,6 +1297,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     auto& shared = *reinterpret_cast<typename Read::FewShared*>(memory);
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
+        // TODO: a form that warms the L2 from here, as the read of one token does, for yas to time against this.
         return;
     }
     const bool works = warp < WARPS;

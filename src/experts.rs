@@ -2018,6 +2018,7 @@ impl<'a> Moe<'a> {
             .transpose()?;
         // A step's matrices and their products after another's, in one launch for each type where
         // all steps read the tokens alike.
+        // TODO: an expert's gate and up one after the other, for yas to time against all gates first.
         let alike = forms.iter().all(|form| *form == forms[0]);
         let at_once = if alike { steps.len() } else { 1 } * groups.len();
         let inner_spans: Vec<(usize, usize)> = (0..steps.len())
