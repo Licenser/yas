@@ -1,6 +1,7 @@
 //! Places that hold experts as a test wants them.
 
 use super::{Moves, Places};
+use crate::experts::card::Backed;
 use crate::experts::placement::Seat;
 use crate::experts::{ExpertId, Owner, PlaceId};
 use crate::model_files::ModelFiles;
@@ -38,6 +39,17 @@ impl<'a> Places<'a> {
             state.card_with((row, id)).is_none() && state.layer(row).routed.space(id).is_none()
         };
         state.experts().filter(alone).collect()
+    }
+
+    /// How many experts lie on disk for want of a place: those there alone but one for each that a card and
+    /// memory both hold, or will once its copy is back.
+    pub(crate) fn lacking(&self) -> usize {
+        let on_disk = self.on_disk().len();
+        let state = self.state();
+        let twice = |&expert: &Owner| {
+            state.backed(expert) != Backed::No && state.card_with(expert).is_some()
+        };
+        on_disk - state.experts().filter(twice).count()
     }
 
     /// Runs `pass`, of few tokens, until no more copies are to come between long passes.

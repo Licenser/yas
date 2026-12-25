@@ -1035,9 +1035,8 @@ fn experts_in_stq_run_as_their_decoded_weights() {
 }
 
 /// A model within a limit leaves its coldest experts on disk, and runs long passes, each layer's read
-/// ahead of it, as one that memory holds whole; as many are on disk after a pass, whole or given up.
+/// ahead of it, as one that memory holds whole; as many lack a place after a pass, whole or given up.
 #[test]
-// TODO: explain a run on a busy machine that left 19 experts on disk, not 18.
 fn long_passes_run_experts_on_disk() {
     let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(920 + seed)).collect();
     let mut rng = StdRng::seed_from_u64(18);
@@ -1052,8 +1051,8 @@ fn long_passes_run_experts_on_disk() {
         let limit = Some(Bytes(40 * bytes(files[0])));
         let (within, layers) = together(&files, &[gpu], settings(limit), LONG);
         assert_eq!(whole.on_disk(), []);
-        let there = within.on_disk().len();
-        assert!(there >= files.len() * EXPERTS - 46);
+        let lacking = within.lacking();
+        assert_eq!(lacking, files.len() * EXPERTS - 46);
         for given_up in [false, true, false] {
             let mut held = within.pass(Some(gpu), 0..files.len(), LONG, None).unwrap();
             for (row, layer) in layers.iter().enumerate() {
@@ -1074,7 +1073,7 @@ fn long_passes_run_experts_on_disk() {
             }
             held.end().unwrap();
             if !given_up {
-                assert_eq!(within.on_disk().len(), there);
+                assert_eq!(within.lacking(), lacking);
             }
         }
     }
