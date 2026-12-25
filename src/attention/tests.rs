@@ -596,6 +596,49 @@ fn tokens_attend_over_lists_of_their_own() {
     }
 }
 
+/// Tokens whose lists hold every row up to their own give the bits they give over every row, whole
+/// and split: a model's tokens attend over every row until they see more than they pick.
+#[test]
+fn lists_of_every_row_give_the_bits_of_every_row() {
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (tokens, start, heads, dim) = (5, 90, 16, 256);
+        let rows = start + tokens;
+        let queries = gpu
+            .upload(&halves(&values(8, tokens * heads * dim, 3.0)))
+            .unwrap();
+        let [keys, cache] =
+            [9, 10].map(|seed| gpu.upload(&halves(&values(seed, rows * dim, 1.0))).unwrap());
+        let all = (0..u32::try_from(rows).unwrap()).collect::<Vec<_>>();
+        let list = gpu.upload(&all.repeat(tokens)).unwrap();
+        let counts: Vec<i32> = (start + 1..=rows)
+            .map(|n| i32::try_from(n).unwrap())
+            .collect();
+        let counts = gpu.upload(&counts).unwrap();
+        let lists = Picks::Blocks {
+            list: list.slice(..),
+            counts: Some(&counts),
+            ratio: 1,
+        };
+        let grouped = Heads {
+            queries: heads,
+            keys: 1,
+            dim,
+        };
+        for part in [None, Some(32), Some(64)] {
+            let attended = |picks| {
+                let both = (&queries.slice(..), Stored::Halves([&keys, &cache]));
+                let out = kernels.attend_split(both, grouped, start, None, part, picks, false);
+                gpu.download(&out.unwrap().into_floats()).unwrap()
+            };
+            assert!(
+                attended(Some(&lists)) == attended(None),
+                "parts of {part:?}"
+            );
+        }
+    }
+}
+
 /// Any number of query heads share a key head: one, so that a block's queries are of more tokens than
 /// a mask's word holds, numbers that leave a token's queries in two blocks, and more than a block
 /// holds.

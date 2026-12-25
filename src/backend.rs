@@ -230,6 +230,8 @@ group! {
         pick_mask,
         attend_groups,
         attend_groups_bytes,
+        attend_lists,
+        attend_lists_bytes,
         share_blocks,
         attend_shared,
         attend_shared_bytes,
