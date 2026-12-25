@@ -145,6 +145,11 @@ impl Loras {
         Ok(())
     }
 
+    /// The files of the LoRAs.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &ModelFiles> {
+        self.files.iter().map(|lora| &lora.files)
+    }
+
     /// Notes that the model reads tensor `name`.
     pub(crate) fn note_read(&self, name: &str) {
         if let Some(target) = self.targets.get(name) {

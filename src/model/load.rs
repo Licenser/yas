@@ -21,7 +21,9 @@ use crate::experts::profile::{Profile, ProfileError};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::host;
 use crate::lora::{LoraError, Loras};
-use crate::model_files::{Absent, FileError, Metadata, MetadataError, ModelFiles, Saved};
+use crate::model_files::{
+    Absent, FileError, Metadata, MetadataError, ModelFiles, NumberFormat, Saved, TensorRef,
+};
 use crate::nemochonk;
 use crate::progress::{LoadProgress, Phase};
 use crate::qwen4;
@@ -222,8 +224,13 @@ impl Architecture {
         }
     }
 
-    /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any.
-    fn answers(&self, drafter: Option<&ModelFiles>) -> Result<Answers, LoadError> {
+    /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any, and its answer
+    /// on [`Asked::f16_products`].
+    fn answers(
+        &self,
+        drafter: Option<&ModelFiles>,
+        f16_products: Answer,
+    ) -> Result<Answers, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
                 drafter
@@ -234,10 +241,11 @@ impl Architecture {
                     draft_card: Answer::Acts,
                     own_drafts: Answer::Cannot("the model has no next-token layer"),
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
+                    f16_products,
                 }
             }
-            Self::Qwen4(config) => drafting_itself(config.next.is_some()),
-            Self::NemoChonk(config) => drafting_itself(config.next),
+            Self::Qwen4(config) => drafting_itself(config.next.is_some(), f16_products),
+            Self::NemoChonk(config) => drafting_itself(config.next, f16_products),
         })
     }
 
@@ -365,9 +373,25 @@ impl Architecture {
     }
 }
 
+/// What a model of `files` can do of [`Asked::f16_products`]: its f16 and BF16 matrices multiply whole passes so, but
+/// the routers score in f32 and tokens look up rows of the embeddings.
+fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
+    let multiplies = |(name, tensor): (&str, TensorRef)| {
+        matches!(tensor.kind, NumberFormat::F16 | NumberFormat::BF16)
+            && tensor.shape.dims().len() > 1
+            && !name.ends_with("embd.weight")
+            && !name.contains("ffn_gate_inp")
+    };
+    if files.any(|file| file.tensors().any(multiplies)) {
+        Answer::Acts
+    } else {
+        Answer::Cannot("the model has no f16 or BF16 matrices but its routers")
+    }
+}
+
 /// What a model can do that drafts with its own next-token layer, where it `has` one, and keeps its cache
-/// in any precision.
-fn drafting_itself(has: bool) -> Answers {
+/// in any precision, its answer on [`Asked::f16_products`] as given.
+fn drafting_itself(has: bool, f16_products: Answer) -> Answers {
     let next = if has {
         Answer::Acts
     } else {
@@ -378,6 +402,7 @@ fn drafting_itself(has: bool) -> Answers {
         draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
         own_drafts: next,
         cache_precision: Answer::Acts,
+        f16_products,
     }
 }
 
@@ -459,7 +484,9 @@ impl Opened {
         if let Some(drafter) = &drafter {
             architecture = architecture.drafted_by(drafter)?;
         }
-        let answers = architecture.answers(drafter.as_ref())?;
+        let all = iter::once(&files).chain(&drafter);
+        let products = f16_products(all.chain(loras.iter().flat_map(Loras::files)));
+        let answers = architecture.answers(drafter.as_ref(), products)?;
         let (mut asked, notes) = asked.within(answers);
         for note in notes {
             tracing::warn!("{note}");
@@ -539,15 +566,24 @@ impl Opened {
         self.asked.cards.iter().copied().chain(own)
     }
 
-    /// Opens the GPUs on this thread, where their contexts are then current.
+    /// Opens the GPUs on this thread, where their contexts are then current, and says which of what was asked one
+    /// cannot do.
     ///
     /// # Errors
     ///
     /// [`LoadError::Gpu`] when one cannot be opened.
     pub fn cards(&self) -> Result<Cards, LoadError> {
-        let cards = (self.ordinals())
-            .map(Gpu::new)
-            .collect::<Result<Vec<_>, _>>()?;
+        let allowed = self.asked.f16_products;
+        let open = |ordinal| {
+            let card = Gpu::new(ordinal)?.with_f16_products(allowed);
+            if allowed && !card.backend().leaves_tiles() {
+                tracing::warn!(
+                    "--f16-products does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
+                );
+            }
+            Ok::<_, GpuError>(card)
+        };
+        let cards = self.ordinals().map(open).collect::<Result<Vec<_>, _>>()?;
         Ok(Cards(cards))
     }
 

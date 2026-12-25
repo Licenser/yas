@@ -72,6 +72,7 @@ fn queries_go_to_registers_past_the_stated_blocks() {
 #[test]
 fn launches_leave_tiles_for_f16_only_where_allowed() {
     for (at, &(backend, from)) in ARCHITECTURES.iter().enumerate() {
+        assert_eq!(backend.leaves_tiles(), from.is_some(), "on {at}");
         for &kind in WeightType::ALL {
             let product = backend.product(kind);
             let leaves = from.is_some() && [WeightType::F16, WeightType::BF16].contains(&kind);

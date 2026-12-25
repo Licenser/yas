@@ -320,6 +320,18 @@ fn memory_is_given_in_units() {
     }
 }
 
+/// The cards multiply in f16 from fewer tokens only where that is asked for.
+#[test]
+fn f16_products_are_asked_for() {
+    let asked = |args: &[&str]| {
+        options(Cli::try_parse_from(args).unwrap())
+            .asked()
+            .f16_products
+    };
+    assert!(!asked(&["yas", "run"]));
+    assert!(asked(&["yas", "run", "--f16-products"]));
+}
+
 /// Keys and values are kept as the model does by default unless a precision is named.
 #[test]
 fn a_cache_precision_is_named() {

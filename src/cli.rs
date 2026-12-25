@@ -325,6 +325,22 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_CACHE_PRECISION", value_enum)]
     cache_precision: Option<Precision>,
 
+    /// Multiplies passes of 96 to 1,023 tokens with f16 and BF16 matrices in f16 where that is faster than f32, as
+    /// longer passes always do (from 512 tokens on NVIDIA's 20 series). Prompts of that length are read a few
+    /// percent sooner, but these products change by up to about 0.2% of their mean size, which can change the
+    /// answer. The CPU and OpenCL's GPUs keep f32.
+    #[arg(
+        long,
+        env = "YAS_F16_PRODUCTS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    f16_products: bool,
+
     /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
     /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
@@ -464,6 +480,7 @@ impl Parts {
             slots: Slots(SLOTS),
             cache_ram: None,
             cache_precision: None,
+            f16_products: false,
             #[cfg(feature = "share-weights")]
             shared_weights: None,
         }
@@ -626,6 +643,7 @@ impl ModelOptions {
             slots: Slots(self.slots),
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
+            f16_products: self.f16_products,
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),
         }

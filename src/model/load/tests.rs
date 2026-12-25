@@ -1,6 +1,6 @@
 use super::{
-    Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, all_fit,
-    room_for_weights,
+    Answer, Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, all_fit,
+    f16_products, room_for_weights,
 };
 use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
@@ -327,6 +327,31 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
             assert_eq!(kept, want);
         }
     }
+}
+
+/// A model with an f16 or BF16 matrix for whole passes multiplies it in f16 where asked to; one with such routers or
+/// embeddings alone is not.
+#[test]
+fn f16_products_need_a_matrix_of_f16_or_bf16() {
+    let holding = |name: &str, kind: NumberFormat, dims: &[u64]| {
+        let values = usize::try_from(dims.iter().product::<u64>()).unwrap();
+        let bytes = vec![0; values * kind.layout().bytes];
+        f16_products([&model(&[], &[spec(name, kind, dims, bytes)])].into_iter())
+    };
+    let none = Answer::Cannot("the model has no f16 or BF16 matrices but its routers");
+    for kind in [NumberFormat::F16, NumberFormat::BF16] {
+        assert_eq!(
+            holding("blk.0.ffn_up_shexp.weight", kind, &[64, 4]),
+            Answer::Acts
+        );
+        assert_eq!(holding("blk.0.ffn_gate_inp.weight", kind, &[64, 4]), none);
+        assert_eq!(holding("token_embd.weight", kind, &[64, 4]), none);
+        assert_eq!(holding("blk.0.attn_norm.weight", kind, &[64]), none);
+    }
+    assert_eq!(
+        holding("blk.0.ffn_up_shexp.weight", NumberFormat::F32, &[64, 4]),
+        none
+    );
 }
 
 /// The weights fit up to the last byte that the pass on the first card and the spare memory of the others

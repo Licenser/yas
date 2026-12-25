@@ -41,6 +41,14 @@ pub(crate) trait Backend: Sync {
     /// What multiplies matrices of `kind`.
     fn product(&self, kind: WeightType) -> Product;
 
+    /// Whether launches that would take tiles can multiply matrices of some type in f16.
+    fn leaves_tiles(&self) -> bool {
+        WeightType::ALL.iter().any(|&kind| {
+            let product = self.product(kind);
+            matches!(product.many(), Many::Decoded { tiled_from, .. } if tiled_from.is_some())
+        })
+    }
+
     /// The kernels beside the products, for matrices of any type.
     fn common(&self) -> Common;
 

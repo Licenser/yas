@@ -40,6 +40,8 @@ pub struct Asked {
     pub cache_ram: Option<Bytes>,
     /// How keys and values are kept, as the model does by default if none.
     pub cache_precision: Option<Precision>,
+    /// Whether the cards may multiply f16 and BF16 matrices in f16 for fewer tokens than they do by default.
+    pub f16_products: bool,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
@@ -80,6 +82,7 @@ pub(super) struct Answers {
     pub draft_card: Answer,
     pub own_drafts: Answer,
     pub cache_precision: Answer,
+    pub f16_products: Answer,
 }
 
 /// What the start says of an option given that the model does not act on.
@@ -124,8 +127,14 @@ impl Asked {
             Some(Drafts { card, ..drafts })
         });
         let precision = answers.cache_precision;
+        let products = (answers.f16_products).keep(
+            "--f16-products",
+            self.f16_products.then_some(()),
+            &mut notes,
+        );
         let asked = Self {
             drafts,
+            f16_products: products.is_some(),
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
             ..self
         };
