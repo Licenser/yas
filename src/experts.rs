@@ -39,7 +39,7 @@ use crate::products;
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::quant::{Rounding, WeightType};
-use crate::rows::{Activated, Biased, RowKernels, Score};
+use crate::rows::{Activated, Biased, NearLogits, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
@@ -161,6 +161,8 @@ pub struct Router<'a> {
     bias: Vec<f32>,
     /// `bias` on the GPU that runs the blocks, once it routes there.
     bias_on_gpu: OnceLock<Buffer<f32>>,
+    /// The norms of the rows of `project` on the GPU that holds it, once it routes many tokens.
+    norms_on_gpu: OnceLock<Buffer<f32>>,
     picking: Picking,
 }
 
@@ -284,6 +286,7 @@ impl<'a> Router<'a> {
             project,
             bias,
             bias_on_gpu: OnceLock::new(),
+            norms_on_gpu: OnceLock::new(),
             picking,
         }
     }
@@ -316,6 +319,53 @@ impl<'a> Router<'a> {
         } = self.picking;
         let chosen = kernels.route_to_host(logits, bias, used, normalize, scale, score)?;
         Ok(Routes { chosen, used })
+    }
+
+    /// [`Router::routes_on_gpu`] of the logits in f32 of many tokens `x`, by products in f16 and only
+    /// the logits in f32 that may be among the picked, where the GPU of `kernels` has kernels for it.
+    fn near_routes_on_gpu<'g>(
+        &self,
+        kernels: &RowKernels<'g>,
+        x: GpuTokens,
+    ) -> Result<Option<Routes<'g>>, GpuError> {
+        let gpu = kernels.gpu;
+        let Picking {
+            score,
+            used,
+            scale,
+            normalize,
+        } = self.picking;
+        let (Some(router), Some(floats)) = (self.matrix_on(gpu), x.floats()) else {
+            return Ok(None);
+        };
+        let (cols, tokens) = (router.cols(), floats.len() / router.cols());
+        if !kernels.routes_near(router, tokens, score) {
+            return Ok(None);
+        }
+        let norms = if let Some(norms) = self.norms_on_gpu.get() {
+            norms
+        } else {
+            let rows = GpuMatrix::decoded(gpu, &[router], tokens, 1)?;
+            let norms = kernels.row_norms(&rows, cols)?;
+            self.norms_on_gpu.get_or_init(|| norms)
+        };
+        let converted = match x.halves() {
+            Some(_) => None,
+            None => Some(gpu.halved(&floats.slice(..), floats.len())?),
+        };
+        let halves = (x.halves().or(converted.as_deref())).expect("tokens in f16 or converted");
+        // SAFETY: the products write every logit.
+        let mut logits = unsafe { gpu.unwritten(tokens * router.rows()) }?;
+        GpuMatrix::products_in_half(gpu, &[router], halves, &mut [&mut logits])?;
+        let near = NearLogits {
+            router,
+            norms,
+            x: floats,
+            logits: &logits,
+        };
+        let bias = self.bias_on(gpu)?;
+        let chosen = kernels.route_near_to_host(near, bias, used, normalize, scale, score)?;
+        Ok(Some(Routes { chosen, used }))
     }
 
     /// The bias on `gpu`, which routes the tokens.
@@ -1320,9 +1370,14 @@ impl<'a> Moe<'a> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = || self.router.scores_on_gpu(gpu, by);
         if tokens > EARLY_TOKENS {
-            let logits = logits()?;
+            let near = self.router.near_routes_on_gpu(kernels, by)?;
+            let routing = if let Some(routes) = near {
+                Routing::Picked(routes)
+            } else {
+                self.routing(kernels, &*logits()?, tokens, whole)?
+            };
             return Ok(Early {
-                routing: self.routing(kernels, &logits, tokens, whole)?,
+                routing,
                 row: None,
                 shared: None,
             });

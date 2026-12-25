@@ -8,6 +8,29 @@
 // its logit, the bias added to the sigmoid or to the logit.
 enum Score { SCORE_SQRT_SOFTPLUS, SCORE_SOFTMAX, SCORE_SIGMOID, SCORE_SIGMOID_LOGIT };
 
+// What an expert of `logit` scores by each Score but the softmax.
+__device__ __forceinline__ float score_of(float logit, int score_by) {
+    if (score_by == SCORE_SIGMOID || score_by == SCORE_SIGMOID_LOGIT) {
+        return sigmoid(logit);
+    }
+    return sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
+}
+
+// Writes a token's `used` picks, on threads 0 to `used - 1`: their ids, and their scores as its weights.
+__device__ __forceinline__ void write_picks(const float* picked, const unsigned* picked_id, unsigned* ids, float* weights,
+                                            int used, int normalize, float scale) {
+    const int e = threadIdx.x;
+    if (e < used) {
+        float total = 0.0f;
+        for (int pick = 0; pick < used; ++pick) {
+            total += picked[pick];
+        }
+        const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
+        ids[e] = picked_id[e];
+        weights[e] = picked[e] / divisor * scale;
+    }
+}
+
 // The route kernel's pick for one token, on threads 0 to `threads - 1`, an expert each, `sync()` their barrier.
 template <typename Logit, typename Sync>
 __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsigned* ids, float* weights,
@@ -50,10 +73,8 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         }
         sync();
         score = share / most_of[0];
-    } else if (score_by == SCORE_SIGMOID || score_by == SCORE_SIGMOID_LOGIT) {
-        score = sigmoid(own_logit);
     } else {
-        score = sqrtf(own_logit > 20.0f ? own_logit : log1pf(expf(own_logit)));
+        score = score_of(own_logit, score_by);
     }
     const float ranked = score_by == SCORE_SIGMOID_LOGIT ? own_logit : score;
     const float mine = e < experts ? ranked + own_bias : -INFINITY;
@@ -99,13 +120,5 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         }
     }
     sync();
-    if (e < used) {
-        float total = 0.0f;
-        for (int pick = 0; pick < used; ++pick) {
-            total += picked[pick];
-        }
-        const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
-        ids[e] = picked_id[e];
-        weights[e] = picked[e] / divisor * scale;
-    }
+    write_picks(picked, picked_id, ids, weights, used, normalize, scale);
 }

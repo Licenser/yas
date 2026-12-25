@@ -2,7 +2,7 @@
 
 use super::{
     Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Index,
-    IndexWide, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
+    IndexWide, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -73,6 +73,10 @@ impl Backend for Ada {
 
     fn stq(&self) -> Stq {
         Ampere.stq()
+    }
+
+    fn many_routes(&self) -> ManyRoutes {
+        Ampere.many_routes()
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {

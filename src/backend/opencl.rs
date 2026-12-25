@@ -4,8 +4,8 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
-    floats, levels, reads, rotated,
+    Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows,
+    ScoreBlock, Stq, floats, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -161,6 +161,10 @@ macro_rules! opencl_backend {
 
             fn stq(&self) -> Stq {
                 Stq::$groups
+            }
+
+            fn many_routes(&self) -> ManyRoutes {
+                ManyRoutes::Full
             }
 
             fn many_reads(&self) -> &'static [ManyReads] {

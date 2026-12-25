@@ -24,7 +24,7 @@ use crate::tokens::TokenCount;
 use crate::weights::Weights;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
-use proptest::sample::subsequence;
+use proptest::sample::{select, subsequence};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
@@ -640,6 +640,71 @@ fn routes_on_the_gpu_are_the_hosts() {
                 let weights =
                     |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
                 assert_close(&weights(got), &weights(want), 1e-6, &what);
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(6))]
+
+    /// Many tokens' routes from logits in f16 are those from their logits in f32 to the bit, with tokens
+    /// that f16 holds roughly, well and not at all, experts that tie, and tokens given in f16 too.
+    #[test]
+    fn many_tokens_route_from_f16_logits_as_from_f32_ones(
+        kind in prop_oneof![5 => Just(NumberFormat::BF16), 1 => Just(NumberFormat::F32)],
+        experts in select(vec![96_usize, 160, 384, 512]),
+        cols in select(vec![128_usize, 1024, 3072]),
+        used in 1_usize..=16,
+        normalize in any::<bool>(),
+        score in select(vec![
+            Score::SqrtSoftplus,
+            Score::Sigmoid(Biased::Score),
+            Score::Sigmoid(Biased::Logit),
+        ]),
+        biased in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        const TOKENS: usize = 1030;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut rows = crate::quant::fixture::drawn(kind, experts, cols, &mut rng);
+        let row = rows.len() / experts;
+        for expert in (5..experts).step_by(5) {
+            rows.copy_within((expert - 1) * row..expert * row, expert * row);
+        }
+        let matrix = Matrix::new(kind, &[cols as u64, experts as u64], &rows).unwrap();
+        let mut x = evenly(TOKENS * cols, &mut rng);
+        for (token, x) in x.chunks_exact_mut(cols).enumerate() {
+            let scale = [1.0, 1e-6, 0.03, 1e5][token % 4];
+            for x in x {
+                *x *= scale;
+            }
+        }
+        let share = if biased { 0.1 } else { 0.0 };
+        let bias: Vec<f32> = evenly(experts, &mut rng).iter().map(|bias| bias * share).collect();
+        let picking = Picking { score, used, scale: 1.5, normalize };
+        for kernels in KERNELS.each() {
+            let gpu = kernels.gpu;
+            let router = gpu.matrix(&matrix).unwrap();
+            let near = kind == NumberFormat::BF16
+                && router.takes_halves(gpu, TOKENS)
+                && router.takes_tiles(gpu, TOKENS);
+            let router = Router::new(Weights::Gpu(gpu, router), bias.clone(), picking);
+            let x = gpu.upload(&x).unwrap();
+            let halves = gpu.halved(&x.slice(..), x.len()).unwrap();
+            let logits = router.scores_on_gpu(gpu, (&x).into()).unwrap();
+            let want = router.routes_on_gpu(kernels, &logits).and_then(Routes::choices).unwrap();
+            for tokens in [Tokens::Floats(&x), Tokens::Both(&x, &halves)] {
+                let got = router.near_routes_on_gpu(kernels, tokens).unwrap();
+                prop_assert_eq!(got.is_some(), near, "a route from f16 logits");
+                let Some(got) = got else { continue };
+                for (token, (got, want)) in got.choices().unwrap().iter().zip(&want).enumerate() {
+                    prop_assert_eq!(ids(got), ids(want), "token {}", token);
+                    let bits = |choices: &[Choice]| {
+                        choices.iter().map(|c| c.weight.to_bits()).collect::<Vec<_>>()
+                    };
+                    prop_assert_eq!(bits(got), bits(want), "token {}", token);
+                }
             }
         }
     }

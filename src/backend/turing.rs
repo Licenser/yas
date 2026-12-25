@@ -2,12 +2,12 @@
 
 use super::{
     AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
-    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq,
-    few_bit, float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
+    Index, IndexWide, Many, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows,
+    ScoreBlock, Stq, few_bit, float_reads_shared, floats, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
-use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4};
+use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
@@ -219,6 +219,13 @@ impl Backend for Turing {
 
     fn stq(&self) -> Stq {
         Stq::TURING
+    }
+
+    fn many_routes(&self) -> ManyRoutes {
+        ManyRoutes::Near {
+            norms: rows::ROW_NORMS,
+            bf16: rows::ROUTE_NEAR_BF16,
+        }
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {

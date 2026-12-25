@@ -4620,6 +4620,16 @@ impl GpuMatrix {
         }
     }
 
+    /// Whether `gpu` multiplies `tokens` tokens in f32 with it in tiles, whose sums add up in an order of
+    /// their own.
+    pub(crate) fn takes_tiles(&self, gpu: &Gpu, tokens: usize) -> bool {
+        let start = self.at.start;
+        self.kind().is_some_and(|kind| {
+            gpu.tiled_kernel(kind, self.rows(), self.cols(), tokens, start)
+                .is_some()
+        })
+    }
+
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
     /// outputs after another's.
     ///

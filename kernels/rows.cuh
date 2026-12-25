@@ -11,6 +11,7 @@
 #include "int8.cuh"
 #include "reduce.cuh"
 #include "route.cuh"
+#include "route_near.cuh"
 
 // Block (row, part): scales the row of `x`, `n` floats, to a root mean square of one, then by its `n` floats of
 // `weight`, which the rows take `groups` parts of in turn, into `out`. Where `as_host` the squares are summed in double

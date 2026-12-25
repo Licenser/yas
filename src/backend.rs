@@ -80,6 +80,9 @@ pub(crate) trait Backend: Sync {
     /// The products of matrices in STQ.
     fn stq(&self) -> Stq;
 
+    /// The routes of many tokens by a router of floats.
+    fn many_routes(&self) -> ManyRoutes;
+
     /// How `Qwen4` reads the streams of many tokens in f16, by how many a token has.
     fn many_reads(&self) -> &'static [ManyReads];
 
@@ -512,6 +515,39 @@ pub(crate) enum IndexWide<K = Entry> {
     Tiles { all: K, few: K },
     /// As any other keys.
     Scores,
+}
+
+/// How a GPU picks the experts of many tokens by a router of floats.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(all(feature = "cuda", feature = "arc")),
+    expect(
+        dead_code,
+        reason = "CUDA's architectures run one form and OpenCL the other"
+    )
+)]
+pub(crate) enum ManyRoutes<K = Entry> {
+    /// From logits in f16, of a router in `BF16`: `bf16` works out in f32 those that may be among the
+    /// picked, which it knows by the `norms` of the router's rows.
+    Near { norms: K, bf16: K },
+    /// From logits in f32, as a few tokens'.
+    Full,
+}
+
+impl ManyRoutes {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<ManyRoutes<L>, E> {
+        Ok(match self {
+            Self::Near { norms, bf16 } => ManyRoutes::Near {
+                norms: load(norms)?,
+                bf16: load(bf16)?,
+            },
+            Self::Full => ManyRoutes::Full,
+        })
+    }
 }
 
 /// How a GPU multiplies matrices of one type.

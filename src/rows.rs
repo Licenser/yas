@@ -7,14 +7,14 @@ mod tests;
 
 pub use ngram::{Match, Ngrams};
 
-use crate::backend::Rows;
+use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError, INT8_GROUP,
-    LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
+    Buffer, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix,
+    INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
-use crate::quant::Rounding;
+use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
@@ -83,6 +83,18 @@ pub enum Score {
     Sigmoid(Biased),
 }
 
+impl Score {
+    /// Its number in `route.cuh`.
+    fn number(self) -> usize {
+        match self {
+            Self::SqrtSoftplus => 0,
+            Self::Softmax => 1,
+            Self::Sigmoid(Biased::Score) => 2,
+            Self::Sigmoid(Biased::Logit) => 3,
+        }
+    }
+}
+
 /// What the bias that steers the picks of a router is added to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Biased {
@@ -93,6 +105,11 @@ pub enum Biased {
 /// The most experts `route` scores a token for, a thread each, and the most it picks, a lane each.
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 32;
+
+/// Columns of a router whose products `route_near` adds in a chain, a thread each, four chains at a
+/// time, and the most chains: its `CHAIN` and `MOST_CHAINS`.
+const NEAR_CHAIN: usize = 32;
+const NEAR_CHAINS: usize = 256;
 
 /// How a norm sums a row's squares, which fixes the last bits of what it gives: a model keeps the
 /// way its other kernels round.
@@ -113,6 +130,18 @@ pub struct Norm<'w> {
     pub width: usize,
     pub eps: f32,
     pub squares: Squares,
+}
+
+/// What picks experts from logits of f16 products as from those of f32 ones.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NearLogits<'r> {
+    pub(crate) router: &'r GpuMatrix,
+    /// The norms of its rows, as [`RowKernels::row_norms`] gives them.
+    pub(crate) norms: &'r Slice<f32>,
+    /// The tokens.
+    pub(crate) x: &'r Slice<f32>,
+    /// Their products with the router in f16.
+    pub(crate) logits: &'r Slice<f32>,
 }
 
 impl<'w> Norm<'w> {
@@ -239,6 +268,7 @@ fn likeliest_of(keys: &[u64], most: usize) -> Logits {
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Rows<Function>,
+    many_routes: ManyRoutes<Function>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
 }
@@ -270,10 +300,15 @@ impl<'g> RowKernels<'g> {
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let functions = gpu.backend().rows().load(|entry| gpu.function(entry))?;
+        let many_routes = gpu
+            .backend()
+            .many_routes()
+            .load(|entry| gpu.function(entry))?;
         let ones = Mutex::new(Arc::new(gpu.upload(&[1.0])?));
         Ok(Self {
             gpu,
             functions,
+            many_routes,
             ones,
         })
     }
@@ -852,15 +887,8 @@ impl<'g> RowKernels<'g> {
             block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),
             shared_mem_bytes: 0,
         };
-        // As `route.cuh` numbers them.
-        let score = match score {
-            Score::SqrtSoftplus => 0,
-            Score::Softmax => 1,
-            Score::Sigmoid(Biased::Score) => 2,
-            Score::Sigmoid(Biased::Logit) => 3,
-        };
         let [experts, used, normalize, score] =
-            [experts, used, usize::from(normalize), score].map(int);
+            [experts, used, usize::from(normalize), score.number()].map(int);
         let mut launch = self.gpu.launcher(&self.functions.route);
         launch
             .arg(logits)
@@ -877,6 +905,131 @@ impl<'g> RowKernels<'g> {
             // which the callers hold room at `to`.
             unsafe { launch.launch(config) }?;
             Ok(())
+        })
+    }
+
+    /// The kernel that routes `tokens` tokens from f16 logits of `router`, scored by `score`, where
+    /// there is one.
+    fn near_route(&self, router: &GpuMatrix, tokens: usize, score: Score) -> Option<&Function> {
+        let ManyRoutes::Near { bf16, .. } = &self.many_routes else {
+            return None;
+        };
+        let (cols, most) = (router.cols(), NEAR_CHAIN * NEAR_CHAINS);
+        let fits = cols.is_multiple_of(4 * NEAR_CHAIN) && cols <= most;
+        // A share of the softmax takes every logit.
+        let takes = fits && score != Score::Softmax && router.kind() == Some(WeightType::BF16);
+        // The kernel adds up its logits in f32 in the order of the tiles.
+        let as_tiles = router.takes_tiles(self.gpu, tokens);
+        (takes && as_tiles && router.takes_halves(self.gpu, tokens)).then_some(bf16)
+    }
+
+    /// Whether [`RowKernels::route_near_to_host`] takes `tokens` tokens of `router`, scored by `score`.
+    pub(crate) fn routes_near(&self, router: &GpuMatrix, tokens: usize, score: Score) -> bool {
+        self.near_route(router, tokens, score).is_some()
+    }
+
+    /// The norm of each row of `cols` values of `weights`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the GPU routes no tokens from f16 logits.
+    pub(crate) fn row_norms(
+        &self,
+        weights: &Slice<f16>,
+        cols: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let ManyRoutes::Near { norms: kernel, .. } = &self.many_routes else {
+            panic!("a GPU that routes from f16 logits");
+        };
+        let rows = weights.len() / cols;
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows).expect("blocks fit in u32"), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: a block writes the norm of its row.
+        let mut norms = unsafe { self.gpu.unwritten(rows) }?;
+        let cols = int(cols);
+        let mut launch = self.gpu.launcher(kernel);
+        launch.arg(weights).arg(&mut norms).arg(&cols);
+        self.gpu.timed(c"row_norms", 0, || {
+            // SAFETY: a block reads its row of `cols` values and writes its norm.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(norms)
+    }
+
+    /// [`RowKernels::route_to_host`] of the logits that f32 products of `near`'s router and tokens
+    /// give, to the same bits.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`RowKernels::routes_near`] is not so for the router, the tokens and `score`, and as
+    /// [`RowKernels::route`] does.
+    pub(crate) fn route_near_to_host(
+        &self,
+        near: NearLogits,
+        bias: &Slice<f32>,
+        used: usize,
+        normalize: bool,
+        scale: f32,
+        score: Score,
+    ) -> Result<Download<'g, u32>, GpuError> {
+        let NearLogits {
+            router,
+            norms,
+            x,
+            logits,
+        } = near;
+        let (experts, cols) = (router.rows(), router.cols());
+        let tokens = x.len() / cols;
+        let kernel = (self.near_route(router, tokens, score)).expect("a kernel for the router");
+        assert_eq!(logits.len(), tokens * experts, "a logit an expert");
+        assert_eq!([norms.len(), bias.len()], [experts; 2], "one an expert");
+        assert!(used <= MOST_USED, "a lane for each expert a token uses");
+        assert!(experts <= MOST_EXPERTS, "a thread for each expert");
+        let threads = experts.max(cols / NEAR_CHAIN).next_multiple_of(32);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
+            block_dim: (int(threads).cast_unsigned(), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let all = tokens * used;
+        let [experts, cols, used, normalize, score] =
+            [experts, cols, used, usize::from(normalize), score.number()].map(int);
+        let rows = router.bytes();
+        self.gpu.queue_written(2 * all, |ids| {
+            let weights = ids + (all * size_of::<u32>()) as u64;
+            let mut launch = self.gpu.launcher(kernel);
+            launch
+                .arg(logits)
+                .arg(x)
+                .arg(&rows)
+                .arg(norms)
+                .arg(bias)
+                .arg(&ids)
+                .arg(&weights)
+                .arg(&experts)
+                .arg(&cols)
+                .arg(&used)
+                .arg(&normalize)
+                .arg(&scale)
+                .arg(&score);
+            self.gpu.timed(c"route_near", 0, || {
+                // SAFETY: a block reads its token, its logits and the router's rows, norms and bias,
+                // and writes its token's ids and weights, for which there is room.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
         })
     }
 
