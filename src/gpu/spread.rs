@@ -275,12 +275,16 @@ impl Launch {
     }
 }
 
+/// The fewest warps of a block where the most allow them: fewer stage 8 tokens later on the GPUs timed.
+const STAGING_WARPS: u32 = 8;
+
 /// The warps of each block of a launch that deals `rows` rows to the warps of `blocks` blocks of up
-/// to `most`: as many as fill the fewest rounds of them evenly, so that no round leaves most idle.
+/// to `most`: as many as fill the fewest rounds of them evenly, and enough to stage the tokens.
 fn even_warps(rows: usize, blocks: u32, most: Warps) -> Warps {
     let each = rows.div_ceil(blocks as usize).max(1);
     let rounds = each.div_ceil(most.0 as usize);
-    Warps(u32::try_from(each.div_ceil(rounds)).expect("no more than the most"))
+    let even = u32::try_from(each.div_ceil(rounds)).expect("no more than the most");
+    Warps(even.max(STAGING_WARPS.min(most.0)))
 }
 
 /// The launches that give `pieces` with up to `most_rows` rows staged by a block: one, where it
