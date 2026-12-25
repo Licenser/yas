@@ -590,6 +590,8 @@ pub struct Untracked<'g>(&'g Gpu);
 impl Drop for Untracked<'_> {
     fn drop(&mut self) {
         // Done, the work's reads need no events for the copies and frees queued after.
+        self.0.stream.step_back();
+        self.0.stream.rejoin().ok();
         self.0.stream.synchronize().ok();
         self.0
             .spare
@@ -3549,7 +3551,7 @@ impl Gpu {
         let slice = match kept {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
             Some(at) => unsafe { stream.upgrade(at, len) },
-            None if self.is_capturing() => {
+            None if self.is_capturing() || self.stream.is_aside() => {
                 // SAFETY: the caller writes each value before reading it.
                 let slice = unsafe { self.capture.allocating.alloc::<T>(len) }?;
                 self.capture.allocating.synchronize()?;
@@ -3635,8 +3637,8 @@ impl Gpu {
 
     /// `bytes` of GPU memory from the pool of buffers that outlast passes.
     fn lasting_memory(&self, bytes: usize) -> Result<u64, GpuError> {
-        let capturing = self.is_capturing();
-        let stream = if capturing {
+        let apart = self.is_capturing() || self.stream.is_aside();
+        let stream = if apart {
             &self.capture.allocating
         } else {
             &self.stream
@@ -3645,7 +3647,7 @@ impl Gpu {
             Cuda(device) { device.lasting_memory(stream.cuda(), bytes)? }
             OpenCl(card) { card.alloc(bytes)? }
         );
-        if capturing {
+        if apart {
             stream.synchronize()?;
         }
         Ok(at)
@@ -4174,6 +4176,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub(crate) fn reached(&self) -> Result<Reached, GpuError> {
+        self.wait_aside()?;
         Ok(Reached(self.stream.record(TIMED)?))
     }
 
@@ -4334,6 +4337,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub fn mark(&self) -> Result<Marker, GpuError> {
+        self.wait_aside()?;
         Ok(Marker(self.stream.record(STAGED)?))
     }
 

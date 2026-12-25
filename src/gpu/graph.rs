@@ -148,10 +148,10 @@ impl Graph {
 /// What work queued beside other work gives, until [`Beside::join`] or [`Beside::leave`].
 #[must_use = "the work after both waits for neither before the join"]
 pub struct Beside<'g, T> {
-    /// The GPU whose capture holds the work, where one runs.
+    /// The GPU on which the work runs beside other work, where it does.
     gpu: Option<&'g Gpu>,
-    /// The work's last nodes.
-    end: Vec<Node>,
+    /// The work's last nodes, in a capture.
+    end: Option<Vec<Node>>,
     value: Option<T>,
 }
 
@@ -162,18 +162,23 @@ impl<T> Beside<'_, T> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot order the work.
     pub fn join(mut self) -> Result<T, GpuError> {
-        if let Some(gpu) = self.gpu {
-            let after = gpu.stream.dependencies()?.unwrap_or_default();
-            self.end.retain(|node| !after.contains(node));
-            gpu.stream.depend_on(&self.end, After::TheseToo)?;
+        match (self.gpu, &mut self.end) {
+            (Some(gpu), Some(end)) => {
+                let after = gpu.stream.dependencies()?.unwrap_or_default();
+                end.retain(|node| !after.contains(node));
+                gpu.stream.depend_on(end, After::TheseToo)?;
+            }
+            (Some(gpu), None) => gpu.stream.rejoin()?,
+            (None, _) => {}
         }
         Ok(self.value.take().expect("the value of work that ran"))
     }
 
     /// The work's value; no work captured with it waits for it, only the work queued after the launch.
-    /// The rest of the capture leaves the memory it reads as it is.
+    /// The rest of the capture leaves the memory it reads as it is. Outside a capture the work queued
+    /// from now on waits for it.
     pub fn leave(mut self) -> T {
-        if let Some(gpu) = self.gpu {
+        if let Some(gpu) = self.gpu.filter(|_| self.end.is_some()) {
             gpu.spare().kept.leave();
         }
         self.value.take().expect("the value of work that ran")
@@ -181,11 +186,16 @@ impl<T> Beside<'_, T> {
 }
 
 impl<T> Drop for Beside<'_, T> {
-    /// Gives the memory freed beside other work to the work queued from now on.
+    /// Gives the memory freed beside other work to the work queued from now on, which waits for the work
+    /// aside.
     fn drop(&mut self) {
-        if let Some(gpu) = self.gpu {
-            gpu.spare().kept.rejoin();
+        let Some(gpu) = self.gpu else {
+            return;
+        };
+        if self.end.is_none() && gpu.stream.rejoin().is_err() {
+            gpu.stream.synchronize().ok();
         }
+        gpu.spare().kept.rejoin();
     }
 }
 
@@ -215,7 +225,7 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When the GPU's queues are synced, outside [`Gpu::untracked`].
+    /// When the GPU's queues are synced, outside [`Gpu::untracked`], or in the work of a [`Gpu::fork`].
     pub fn capture<R>(
         &self,
         graph: &mut Graph,
@@ -226,6 +236,9 @@ impl Gpu {
         }
         // Synced queues record events around each use of a buffer, which a capture cannot hold.
         assert!(!self.tracks(), "a capture of unsynced work");
+        // The launch goes to the queue's own stream.
+        assert!(!self.stream.is_aside(), "a capture beside no work");
+        self.stream.rejoin()?;
         if let Some(launched) = &graph.launched {
             launched.synchronize()?;
         }
@@ -274,9 +287,9 @@ impl Gpu {
         Ok(())
     }
 
-    /// Runs `side`, then `main`; in a capture, the work each queues runs at once, both after the
-    /// work queued before, and the work queued after waits for both. `side` is the shorter: its
-    /// kernels leave room for those of `main` where they can.
+    /// Runs `side`, then `main`; where [`Gpu::fork`] runs work beside other work, the work each queues
+    /// runs at once, both after the work queued before, and the work queued after waits for both. `side`
+    /// is the shorter: its kernels leave room for those of `main` where they can.
     ///
     /// # Errors
     ///
@@ -291,8 +304,9 @@ impl Gpu {
         Ok((side.join()?, main))
     }
 
-    /// Runs `work`; in a capture, the work it queues runs beside the work queued from now on, both
-    /// after the work queued before, until [`Beside::join`] or [`Beside::leave`].
+    /// Runs `work`; in a capture and in an untracked pass of a CUDA GPU, the work it queues runs beside the
+    /// work queued from now on, both after the work queued before, until [`Beside::join`] or
+    /// [`Beside::leave`]. Outside a capture one stretch of work at a time does.
     ///
     /// # Errors
     ///
@@ -302,29 +316,33 @@ impl Gpu {
         work: impl FnOnce() -> Result<T, GpuError>,
     ) -> Result<Beside<'_, T>, GpuError> {
         let start = self.stream.dependencies()?;
+        let stepped = start.is_none() && self.runs_aside() && self.stream.step_aside()?;
         let mut beside = Beside {
-            gpu: start.is_some().then_some(self),
-            end: Vec::new(),
+            gpu: (start.is_some() || stepped).then_some(self),
+            end: start.is_some().then(Vec::new),
             value: None,
         };
-        if start.is_some() {
+        if beside.gpu.is_some() {
             // Either work may still read memory the other frees, until both are done.
             self.spare().kept.set_aside();
         }
         let within = self.set_aside(true);
         let value = work();
         self.set_aside(within);
+        if stepped {
+            self.stream.step_back();
+        }
         beside.value = Some(value?);
         if let Some(start) = start {
-            beside.end = self.stream.dependencies()?.unwrap_or_default();
+            beside.end = self.stream.dependencies()?;
             self.stream.depend_on(&start, After::These)?;
         }
         Ok(beside)
     }
 
-    /// Runs `work` for each number below `count` and gives their values; in a capture, the work each
-    /// queues runs beside that of the others, all after the work queued before, and the work queued
-    /// after waits for all.
+    /// Runs `work` for each number below `count` and gives their values, as [`Gpu::fork`] does: in a
+    /// capture, the work each queues runs beside that of the others, all after the work queued before, and
+    /// the work queued after waits for all.
     ///
     /// # Errors
     ///
@@ -353,9 +371,20 @@ impl Gpu {
         (self.capture.held.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the work queued now is that of a [`Gpu::fork`] in a capture.
+    /// Whether the work queued now is that of a [`Gpu::fork`] that runs it beside other work.
     pub(super) fn is_aside(&self) -> bool {
-        self.capturing().as_ref().is_some_and(|held| held.aside)
+        self.stream.is_aside() || self.capturing().as_ref().is_some_and(|held| held.aside)
+    }
+
+    /// Has a point after the work queued last lie after all queued so far, also what runs aside.
+    pub(super) fn wait_aside(&self) -> Result<(), GpuError> {
+        self.stream.rejoin()
+    }
+
+    /// Whether the work queued now may run beside other work of the queue: while nothing times it and the
+    /// API records no use of memory by its queues.
+    fn runs_aside(&self) -> bool {
+        self.captures() && !self.tracks()
     }
 
     /// Sets what [`Gpu::is_aside`] gives in a capture, and gives what it gave.

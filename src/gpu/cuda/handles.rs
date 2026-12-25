@@ -11,6 +11,7 @@ use cudarc::driver::{
 use std::mem::ManuallyDrop;
 use std::ops::RangeBounds;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
 /// Orders a queue's later work after a use of memory by its address, once dropped.
@@ -77,7 +78,7 @@ impl<T> Slice<T> {
     }
 
     pub(crate) fn queue(&self) -> Queue {
-        Queue(Arc::clone(self.0.stream()))
+        Queue::of(Arc::clone(self.0.stream()))
     }
 
     pub(crate) fn device_ptr<'a>(&'a self, queue: &'a Queue) -> (u64, Access<'a>) {
@@ -174,13 +175,88 @@ impl<T> ViewMut<'_, T> {
     }
 }
 
-/// A stream, which runs its work in order.
+/// A stream, which runs its work in order but for what a second one takes aside.
 #[derive(Clone, Debug)]
-pub(crate) struct Queue(pub(super) Arc<CudaStream>);
+pub(crate) struct Queue(pub(super) Arc<CudaStream>, Option<Arc<Side>>);
+
+/// A queue's second stream, which runs a stretch of the queue's work beside the work after it.
+#[derive(Debug)]
+struct Side {
+    stream: Arc<CudaStream>,
+    /// Recorded on one of the two streams each time the other is to wait for it.
+    passed: CudaEvent,
+    /// Whether the work queued now goes there.
+    open: AtomicBool,
+    /// Whether it took work that the queue has yet to wait for.
+    apart: AtomicBool,
+}
 
 impl Queue {
     pub(crate) fn of(stream: Arc<CudaStream>) -> Self {
-        Self(stream)
+        Self(stream, None)
+    }
+
+    /// The queue of `stream` that can run work beside other work on `second`.
+    pub(crate) fn with_side(
+        stream: Arc<CudaStream>,
+        second: Arc<CudaStream>,
+    ) -> Result<Self, DriverError> {
+        let side = Side {
+            passed: stream.context().new_event(None)?,
+            stream: second,
+            open: AtomicBool::new(false),
+            apart: AtomicBool::new(false),
+        };
+        Ok(Self(stream, Some(Arc::new(side))))
+    }
+
+    /// The stream that takes the work queued now.
+    fn now(&self) -> &Arc<CudaStream> {
+        match &self.1 {
+            Some(side) if side.open.load(Ordering::Relaxed) => &side.stream,
+            _ => &self.0,
+        }
+    }
+
+    /// The side whose work the queue has yet to wait for.
+    fn apart(&self) -> Option<&Side> {
+        (self.1.as_deref()).filter(|side| side.apart.load(Ordering::Relaxed))
+    }
+
+    /// Has the work queued from now on run aside, after the work queued so far, unless the queue has
+    /// yet to wait for work aside; whether it does.
+    pub(crate) fn step_aside(&self) -> Result<bool, DriverError> {
+        let Some(side) = self.1.as_deref().filter(|_| self.apart().is_none()) else {
+            return Ok(false);
+        };
+        side.passed.record(&self.0)?;
+        side.stream.wait(&side.passed)?;
+        side.apart.store(true, Ordering::Relaxed);
+        side.open.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Has the queue's own stream take the work queued from now on, beside the work aside.
+    pub(crate) fn step_back(&self) {
+        if let Some(side) = &self.1 {
+            side.open.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the work queued now runs aside.
+    pub(crate) fn is_aside(&self) -> bool {
+        (self.1.as_ref()).is_some_and(|side| side.open.load(Ordering::Relaxed))
+    }
+
+    /// Makes the work queued from now on wait for the work aside, once that is all queued.
+    pub(crate) fn rejoin(&self) -> Result<(), DriverError> {
+        let Some(side) = self.apart().filter(|_| !self.is_aside()) else {
+            return Ok(());
+        };
+        side.passed.record(&side.stream)?;
+        self.0.wait(&side.passed)?;
+        side.apart.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -237,7 +313,7 @@ impl Queue {
         from: &[T],
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), DriverError> {
-        self.0.memcpy_htod(OnCuda::of_all(from), &mut to.0)
+        (self.now()).memcpy_htod(OnCuda::of_all(from), &mut to.0)
     }
 
     /// Queues a copy of `bytes` to the GPU memory at `to`.
@@ -247,7 +323,7 @@ impl Queue {
     /// `to` holds as many bytes, and `bytes` stay as they are until the queue copied them.
     pub(crate) unsafe fn upload_raw(&self, to: u64, bytes: &[u8]) -> Result<(), DriverError> {
         // SAFETY: as the caller ensures.
-        unsafe { result::memcpy_htod_async(to, bytes, self.0.cu_stream()) }
+        unsafe { result::memcpy_htod_async(to, bytes, self.now().cu_stream()) }
     }
 
     /// Queues a copy of the GPU memory at `from` into `to`.
@@ -257,7 +333,8 @@ impl Queue {
     /// `from` holds as many bytes as `to`, which stays until the queue copied them.
     pub(crate) unsafe fn download_raw(&self, to: *mut [u8], from: u64) -> Result<(), DriverError> {
         // SAFETY: as the caller ensures.
-        unsafe { sys::cuMemcpyDtoHAsync_v2(to.cast(), from, to.len(), self.0.cu_stream()) }.result()
+        unsafe { sys::cuMemcpyDtoHAsync_v2(to.cast(), from, to.len(), self.now().cu_stream()) }
+            .result()
     }
 
     /// Queues a copy of `from` into `to`, of as many values.
@@ -266,7 +343,7 @@ impl Queue {
         from: &View<'_, T>,
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), DriverError> {
-        self.0.memcpy_dtod(&from.0, &mut to.0)
+        self.now().memcpy_dtod(&from.0, &mut to.0)
     }
 
     /// The values of `from`, once the queue's work before is done.
@@ -277,7 +354,7 @@ impl Queue {
         let mut values = host::room_for(from.0.len());
         // SAFETY: the copy writes every value, or they are dropped unread.
         unsafe { values.set_len(from.0.len()) };
-        self.0.memcpy_dtoh(&from.0, &mut values)?;
+        self.now().memcpy_dtoh(&from.0, &mut values)?;
         Ok(OnCuda::into_values(values))
     }
 
@@ -286,7 +363,7 @@ impl Queue {
         &self,
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), DriverError> {
-        self.0.memset_zeros(&mut to.0)
+        self.now().memset_zeros(&mut to.0)
     }
 
     /// Queues the setting of the `bytes` bytes at `at` to `byte`.
@@ -302,17 +379,20 @@ impl Queue {
         bytes: usize,
     ) -> Result<(), DriverError> {
         // SAFETY: as the caller ensures.
-        unsafe { result::memset_d8_async(at, byte, bytes, self.0.cu_stream()) }
+        unsafe { result::memset_d8_async(at, byte, bytes, self.now().cu_stream()) }
     }
 
     /// Waits until the queue's work is done.
     pub(crate) fn synchronize(&self) -> Result<(), DriverError> {
+        if let Some(side) = self.apart() {
+            side.stream.synchronize()?;
+        }
         self.0.synchronize()
     }
 
     /// A new event at the end of the queue's work.
     pub(in crate::gpu) fn record(&self, waits: Waits) -> Result<Event, DriverError> {
-        Ok(Event(self.0.record_event(Some(flags(waits)))?))
+        Ok(Event(self.now().record_event(Some(flags(waits)))?))
     }
 
     /// A new event, recorded later.
@@ -322,12 +402,15 @@ impl Queue {
 
     /// Makes the work queued from now on wait for the work queued on `other` so far.
     pub(crate) fn join(&self, other: &Self) -> Result<(), DriverError> {
-        self.0.join(&other.0)
+        if let Some(side) = other.apart() {
+            self.now().join(&side.stream)?;
+        }
+        self.now().join(&other.0)
     }
 
     /// Makes the work queued from now on wait until the GPU reaches `event`.
     pub(crate) fn wait(&self, event: &Event) -> Result<(), DriverError> {
-        self.0.wait(&event.0)
+        self.now().wait(&event.0)
     }
 
     /// `len` values of page-locked host memory, which every GPU copies directly.
@@ -384,7 +467,7 @@ impl Event {
 
     /// Moves it to the end of `queue`'s work.
     pub(crate) fn record(&self, queue: &Queue) -> Result<(), DriverError> {
-        self.0.record(&queue.0)
+        self.0.record(queue.now())
     }
 }
 
@@ -420,7 +503,7 @@ pub(crate) struct Launch<'a>(LaunchArgs<'a>);
 impl<'a> Launch<'a> {
     /// A launch of `function` on `queue`.
     pub(crate) fn on(queue: &'a Queue, function: &'a Function) -> Self {
-        Self(queue.0.launch_builder(&function.0))
+        Self(queue.now().launch_builder(&function.0))
     }
 
     pub(crate) fn value<T: DeviceRepr>(&mut self, value: &'a T) {

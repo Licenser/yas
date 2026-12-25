@@ -192,6 +192,31 @@ impl Queue {
         )
     }
 
+    /// Has the work queued from now on run aside, after the work queued so far, unless the queue has
+    /// yet to wait for work aside or runs none; whether it does.
+    pub(super) fn step_aside(&self) -> Result<bool, GpuError> {
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { Ok(queue.step_aside()?) }
+            // TODO: a second queue of the card, once one of Intel's shows that it runs both at once.
+            OpenCl(_) { Ok(false) }
+        )
+    }
+
+    /// Has the work queued from now on run beside the work aside.
+    pub(super) fn step_back(&self) {
+        on_api!(QueueOf = &self.0 => Cuda(queue) { queue.step_back() } OpenCl(_) {});
+    }
+
+    /// Whether the work queued now runs aside.
+    pub(super) fn is_aside(&self) -> bool {
+        on_api!(QueueOf = &self.0 => Cuda(queue) { queue.is_aside() } OpenCl(_) { false })
+    }
+
+    /// Makes the work queued from now on wait for the work aside.
+    pub(super) fn rejoin(&self) -> Result<(), GpuError> {
+        on_api!(QueueOf = &self.0 => Cuda(queue) { Ok(queue.rejoin()?) } OpenCl(_) { Ok(()) })
+    }
+
     /// Whether kernels on the queue reach its page-locked host memory at its address.
     pub(super) fn shares_host(&self) -> bool {
         on_api!(QueueOf = &self.0 => Cuda(_) { true } OpenCl(queue) { queue.shares_host() })

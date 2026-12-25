@@ -13,10 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::{mem, ptr};
 
-/// The GPUs that capture, of the property's cases, which run one after another: their own, as a
+/// The GPUs that capture, of a property's cases, which run one after another: each property's own, as a
 /// capture takes its stream from every other thread.
-static CASES: LazyLock<Vec<Gpu>> =
-    LazyLock::new(|| opened().into_iter().filter(Gpu::captures).collect());
+static LAUNCHED: LazyLock<Vec<Gpu>> = LazyLock::new(capturing);
+static ASIDE: LazyLock<Vec<Gpu>> = LazyLock::new(capturing);
+
+fn capturing() -> Vec<Gpu> {
+    opened().into_iter().filter(Gpu::captures).collect()
+}
 
 /// `tokens` rows of `cols` floats drawn from `seed`.
 fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {
@@ -33,12 +37,12 @@ proptest! {
     /// of the same work queued directly; the uploads copy the values as they were at the capture.
     #[test]
     fn launches_give_the_work_queued_directly(
-        on in 0..CASES.len(),
+        on in 0..LAUNCHED.len(),
         captures in prop::collection::vec((any::<u64>(), 1_usize..3), 1..7),
         tokens in 1_usize..4,
     ) {
         const COLS: usize = 256;
-        let gpu = &CASES[on];
+        let gpu = &LAUNCHED[on];
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let bytes = tokens * int8_row_bytes(COLS);
@@ -473,5 +477,113 @@ fn memory_freed_beside_waits_for_both() {
             "the side's copy"
         );
         assert_eq!(gpu.download(&*main_copy).unwrap(), values, "main's copy");
+    }
+}
+
+/// A stretch of work to run beside other work: how often it rounds rows drawn from `seed`, each time from
+/// an upload of its own that it frees.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    seed: u64,
+    times: usize,
+}
+
+fn stretches() -> impl Strategy<Value = Stretch> {
+    (any::<u64>(), 1_usize..12).prop_map(|(seed, times)| Stretch { seed, times })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Outside a capture, work forked off, also inside other such work and while other such work runs, gives the
+    /// bytes it gives in turn, and so does the work beside it, whatever memory each frees and takes meanwhile.
+    #[test]
+    fn work_aside_gives_the_bytes_of_work_in_turn(
+        on in 0..ASIDE.len(),
+        rounds in prop::collection::vec([stretches(), stretches(), stretches(), stretches()], 1..4),
+        tokens in 1_usize..4,
+    ) {
+        const COLS: usize = 256;
+        let gpu = &ASIDE[on];
+        let bytes = tokens * int8_row_bytes(COLS);
+        let run = |stretch: Stretch| {
+            let mut all = gpu.zeroed::<u8>(stretch.times * bytes)?;
+            for at in 0..stretch.times {
+                let x = drawn(stretch.seed ^ at as u64, tokens, COLS);
+                let x = gpu.upload(&x)?;
+                let rounded = gpu.rounded_to_int8(&x, COLS)?;
+                gpu.copy_into(&rounded.slice(..), &mut all.slice_mut(at * bytes..(at + 1) * bytes))?;
+            }
+            Ok::<_, GpuError>(all)
+        };
+        let given = |aside: bool| {
+            gpu.set_captures(aside);
+            // SAFETY: the test's work is on the work's queue alone.
+            let _untracked = unsafe { gpu.untracked() };
+            let mut landed = Vec::new();
+            for &[first, within, main, second] in &rounds {
+                let forked = gpu.fork(|| Ok((run(first)?, gpu.fork(|| run(within))?.join()?))).unwrap();
+                let main = run(main).unwrap();
+                let second = gpu.fork(|| gpu.queue_download(&*run(second)?)).unwrap();
+                let (first, within) = forked.join().unwrap();
+                landed.push(second.join().unwrap().values().unwrap());
+                landed.extend([first, within, main].map(|bytes| gpu.download(&bytes).unwrap()));
+            }
+            landed
+        };
+        let in_turn = given(false);
+        prop_assert!(given(true) == in_turn);
+    }
+}
+
+/// Outside a capture, memory that work beside other work frees goes to none of either, but to the work
+/// after both.
+#[test]
+fn memory_freed_beside_work_waits_for_the_join() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let mut copied = gpu.zeroed::<u32>(256).unwrap();
+        let read = gpu.upload(&[5_u32; 256]).unwrap();
+        let freed = at(&read);
+        let copy = || {
+            let read = read;
+            gpu.copy_into(&read.slice(..), &mut copied.slice_mut(..))
+        };
+        let forked = gpu.fork(copy).unwrap();
+        let beside = gpu.upload(&[7_u32; 256]).unwrap();
+        assert_ne!(at(&beside), freed, "the memory read, before the join");
+        forked.join().unwrap();
+        let after = gpu.upload(&[0_u32; 256]).unwrap();
+        assert_eq!(at(&after), freed, "the memory read, after the join");
+        assert_eq!(gpu.download(&copied).unwrap(), [5; 256]);
+    }
+}
+
+/// Work forked off that fails leaves the queue as it was: later work runs, aside too.
+#[test]
+fn work_aside_that_fails_ends_there() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let failed = gpu.fork(|| Err::<(), _>(GpuError::CudaOnly("a test")));
+        assert!(failed.is_err());
+        assert!(!gpu.is_aside());
+        let ones = gpu.fork(|| gpu.upload(&[1_u32; 16])).unwrap();
+        assert_eq!(gpu.download(&ones.join().unwrap()).unwrap(), [1; 16]);
+    }
+}
+
+/// Work forked off queues no capture, whose launch would not wait for it.
+#[test]
+#[should_panic(expected = "a capture beside no work")]
+fn work_aside_is_not_captured() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let captured = gpu.fork(|| gpu.capture(&mut graph, || Ok(())));
+        drop(captured);
     }
 }
