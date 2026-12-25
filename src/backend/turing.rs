@@ -103,6 +103,7 @@ macro_rules! by_row {
                 $kind,
                 decoded!($kind),
                 Grouped::Tiles,
+                // TODO: time `SPREAD_TILES` kernels for these types' grouped products of a few tokens.
                 Few::Row {
                     row: matrix::[<INT8_SPREAD_ $kind>],
                     one_row: matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
@@ -238,6 +239,9 @@ impl Backend for Turing {
     }
 
     fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
+        // TODO: time blocks of 24 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
+        // TODO: blocks of 8 warps for Q8_0 and S8_K from 1,280 columns on: up to 10 us sooner on a 2080 Ti.
+        // TODO: time Q4_1, Q5_1 and Q6_K on more shapes: Q4_1 of 12,288 x 3,072 spreads up to 2.3 us sooner in blocks of 24 warps.
         // Timed on a 2080 Ti in seven types in blocks of 24, 12, 8 and 4 warps.
         match kind {
             WeightType::Q4_K if cols <= Q4_K_NARROW => Warps(24),

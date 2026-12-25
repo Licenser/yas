@@ -155,6 +155,7 @@ impl Launch {
 
 /// The launches that multiply `tokens` tokens with matrices, each of which `reads` them in its form.
 fn launches(reads: &[Reads], tokens: usize) -> Vec<Launch> {
+    // TODO: one launch for the tiles of int8 matrices that read the same 9 or more tokens.
     let mut launches: Vec<Launch> = Vec::with_capacity(reads.len());
     for (place, &reads) in reads.iter().enumerate() {
         let takes = |launch: &&mut Launch| {

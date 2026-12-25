@@ -33,6 +33,7 @@ pub(super) enum Launched {
 /// A matrix by its memory, which may be freed, and its place there.
 type Kept = (Weak<Slice<u8>>, Range<usize>);
 
+// TODO: name the module and this type for launches of both kinds.
 /// What is known of the launches that passes multiplied a few tokens with.
 #[derive(Default)]
 pub(super) struct Alone(Vec<Shape>);
@@ -49,6 +50,7 @@ struct Shape {
     /// The counts of tokens passes multiplied since they were last looked at.
     asked: BTreeSet<usize>,
     /// Which way is the sooner, by the count of tokens.
+    // TODO: time further ways: blocks of other sizes, and `int8_spread_<type>` with its first chunk ahead.
     ways: Quickest<2>,
 }
 

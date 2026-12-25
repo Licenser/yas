@@ -276,6 +276,7 @@ const INT8_TOKEN_GROUP: NonZeroU32 = NonZeroU32::new(8).unwrap();
 /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
 /// enough to keep each multiprocessor busy.
 // TODO: time on Turing: 3,072 rows ran 14,183 tokens 12% sooner whole on a 2080 Ti; the parts set a product's bits.
+// TODO: time row tiles of fewer rows for 9 to 64 tokens: more blocks that keep every float.
 const SPLIT_BLOCKS: u32 = 48;
 
 /// The fewest steps of 128 columns a part of a split matrix takes.

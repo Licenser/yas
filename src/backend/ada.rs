@@ -22,6 +22,7 @@ impl Backend for Ada {
     }
 
     fn kept_tokens(&self) -> usize {
+        // TODO: time a matrix alone and several in a launch on an Ada card.
         Ampere.kept_tokens()
     }
 

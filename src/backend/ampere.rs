@@ -100,6 +100,7 @@ macro_rules! by_row {
                 $kind,
                 decoded!($kind),
                 Grouped::Tiles,
+                // TODO: time `SPREAD_TILES` kernels for these types' grouped products of a few tokens.
                 Few::Row {
                     row: matrix::[<INT8_SPREAD_ $kind>],
                     one_row: matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
@@ -182,6 +183,8 @@ impl Backend for Ampere {
     }
 
     fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
+        // TODO: time blocks of 12 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
+        // TODO: blocks of 12 warps for Q8_0 and S8_K from 8,192 rows on: up to 5 us sooner on an A40.
         // Timed on an A40 in seven types against blocks of 12, 8 and 4 warps.
         Warps(24)
     }

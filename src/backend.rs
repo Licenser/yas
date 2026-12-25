@@ -1059,6 +1059,7 @@ macro_rules! few_bit {
                 $kind,
                 crate::backend::Many::Tiles,
                 $grouped,
+                // TODO: a kernel that spreads matrices reading the same tokens for the types with tables.
                 crate::backend::Few::Rows {
                     two: $matrix::[<INT8_SPREAD_ $kind _2>],
                     eight: $matrix::[<INT8_SPREAD_ $kind _8>],

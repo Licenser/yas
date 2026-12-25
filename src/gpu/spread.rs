@@ -145,6 +145,7 @@ impl Levels<Kernel> {
                 ones,
                 tables,
                 most_rows,
+                // TODO: stage only the levels of rows too wide for 8 tokens: one launch for them all.
                 most_tokens: most_tokens.min(most_rows),
                 // Two rows fill a warp's lanes.
                 single: at_once > 1 && 2 * chunks(cols) >= LANES,
@@ -190,6 +191,7 @@ struct Piece {
 /// The tokens all `pieces` read as one run of rows, where [`Gpu::one_row_spread`]'s kernel takes them.
 fn same_tokens(sums: Sums, pieces: &[Piece], step: usize) -> Option<TokenCount> {
     let rows = &pieces.first()?.rows;
+    // TODO: time a kernel of a run of tokens for the grouped sums too (`int8_spread_tiles_<type>`).
     let run = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
     let same = pieces.iter().all(|piece| piece.rows == *rows);
     let takes =
@@ -329,6 +331,7 @@ impl Gpu {
     /// Whether [`Gpu::spread_products`] is to give `sums` of matrices like `matrix` with `tokens`
     /// tokens in all: from two on, and one where two rows fill a warp's lanes.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
+        // TODO: time these launches both ways between answers, as `Gpu::spreads_alone` does one matrix.
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
@@ -544,6 +547,7 @@ impl Gpu {
     ) -> LaunchConfig {
         let warps = self.block_warps(like, rows, self.multiprocessors);
         LaunchConfig {
+            // TODO: time a pass with four multiprocessors left to its small kernels on Ampere.
             grid_dim: (self.multiprocessors, 1, 1),
             block_dim: (warps.threads(), 1, 1),
             shared_mem_bytes: u32::try_from(shared.0).expect("a block's shared memory fits in u32"),
