@@ -810,12 +810,13 @@ enum Doing<'w> {
         saved: &'w mut Vec<Vec<u8>>,
         takes: Bytes,
     },
-    /// Goes on with `saved`, the first bytes of what part `part` holds, by a `step`, and counts its bytes.
+    /// Goes on with the copy of the first part that lacks bytes, by a `step`, and counts them: of those whose rows
+    /// stay as later passes add more, where `stays`, else of those that each pass replaces.
     Save {
-        part: usize,
+        stays: bool,
         step: Step,
         seen: usize,
-        saved: &'w mut Vec<u8>,
+        saved: &'w mut Vec<Vec<u8>>,
         copied: Bytes,
     },
     /// Takes what each part held from host memory.
@@ -913,14 +914,15 @@ impl Walk<'_> {
                 *seen += 1;
             }
             Doing::Save {
-                part: n,
+                stays,
                 step,
                 seen,
                 saved,
                 copied,
             } => {
-                if *seen == *n {
-                    *copied = part.values.save(gpu, part.held(at, true), *step, saved)?;
+                if *copied == Bytes(0) && matches!(part.shape, Shape::Rows { .. }) == *stays {
+                    let to = &mut saved[*seen];
+                    *copied = part.values.save(gpu, part.held(at, true), *step, to)?;
                 }
                 *seen += 1;
             }
@@ -989,8 +991,8 @@ struct Copied<N> {
     saved: Saved<N>,
     /// The positions whose rows the sequence has kept since the copy began or last went on.
     same: usize,
-    /// How many of its parts are up to date; `None` once the sequence has changed.
-    done: Option<usize>,
+    /// Whether the sequence is as it was when the copy began or last went on.
+    current: bool,
     /// The memory of the marks that the sequence has let go, for those that the copy lacks: new memory is cleared
     /// page by page as a copy first writes it.
     spare: Vec<Vec<u8>>,
@@ -1254,7 +1256,7 @@ impl<P: Parts> Sequence<P> {
     fn copy_to(&mut self, to: usize) {
         if let Some(copy) = &mut self.copy {
             copy.same = copy.same.min(to);
-            copy.done = None;
+            copy.current = false;
         }
     }
 
@@ -1366,7 +1368,7 @@ impl<P: Parts> Sequence<P> {
     /// [`Sequence::save_piece`] began it.
     #[must_use]
     pub fn saving(&self) -> bool {
-        self.copy.as_ref().is_some_and(|copy| copy.done.is_some())
+        self.copy.as_ref().is_some_and(|copy| copy.current)
     }
 
     /// Adds at most `most` bytes, but at least one number, of a part or a mark to its copy in host memory, and gives
@@ -1396,41 +1398,61 @@ impl<P: Parts> Sequence<P> {
         copy: &mut Copied<P::Notes>,
         step: Step,
     ) -> Result<Option<Bytes>, GpuError> {
-        if copy.done.is_none() {
+        if !copy.current {
             self.keep_same(copy)?;
         }
-        let Copied {
-            saved,
-            done,
-            spare,
-            takes,
-            ..
-        } = copy;
-        let mut part = done.unwrap_or(0);
-        while let Some(to) = saved.parts.get_mut(part) {
-            let save = Doing::Save {
-                part,
-                step,
-                seen: 0,
-                saved: to,
-                copied: Bytes(0),
-            };
-            if let Doing::Save { copied, .. } = self.walk(gpu, save)?
-                && copied > Bytes(0)
-            {
-                return Ok(Some(copied));
-            }
-            part += 1;
-            *done = Some(part);
+        // What a later pass leaves as it is comes first: a copy that passes keep breaking off then lacks no more than
+        // what each of them replaces.
+        if let Some(copied) = self.save_part(gpu, &mut copy.saved, true, step)? {
+            return Ok(Some(copied));
         }
+        if let Some(copied) = self.save_mark(gpu, copy, step)? {
+            return Ok(Some(copied));
+        }
+        if let Some(copied) = self.save_part(gpu, &mut copy.saved, false, step)? {
+            return Ok(Some(copied));
+        }
+        copy.spare.clear();
+        copy.takes = Bytes(0);
+        Ok(None)
+    }
+
+    /// Brings `saved` a `step` nearer to what the first part holds that it lacks bytes of: one whose rows stay as
+    /// later passes add more, where `stays`, else one that each pass replaces.
+    fn save_part(
+        &mut self,
+        gpu: Option<&Gpu>,
+        saved: &mut Saved<P::Notes>,
+        stays: bool,
+        step: Step,
+    ) -> Result<Option<Bytes>, GpuError> {
+        let save = Doing::Save {
+            stays,
+            step,
+            seen: 0,
+            saved: &mut saved.parts,
+            copied: Bytes(0),
+        };
+        match self.walk(gpu, save)? {
+            Doing::Save { copied, .. } if copied > Bytes(0) => Ok(Some(copied)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Brings `copy` a `step` nearer to the first mark that it lacks bytes of.
+    fn save_mark(
+        &self,
+        gpu: Option<&Gpu>,
+        copy: &mut Copied<P::Notes>,
+        step: Step,
+    ) -> Result<Option<Bytes>, GpuError> {
+        let Copied { saved, spare, .. } = copy;
         let there =
             |n: usize, mark: &Mark<_>| saved.marks.get(n).filter(|saved| saved.at == mark.at);
         let lacks = |(n, mark): &(usize, &Mark<_>)| {
             there(*n, mark).is_none_or(|saved| saved.held.len() < mark.held.len())
         };
         let Some((n, mark)) = self.marks.iter().enumerate().find(lacks) else {
-            spare.clear();
-            *takes = Bytes(0);
             return Ok(None);
         };
         if there(n, mark).is_none() {
@@ -1448,7 +1470,7 @@ impl<P: Parts> Sequence<P> {
         let Copied {
             saved,
             same,
-            done,
+            current,
             spare,
             takes,
         } = copy;
@@ -1472,7 +1494,7 @@ impl<P: Parts> Sequence<P> {
             *takes = Bytes(parts.0 + marks[0].max(marks[1]));
         }
         *same = usize::MAX;
-        *done = Some(0);
+        *current = true;
         Ok(())
     }
 
@@ -1501,7 +1523,7 @@ impl<P: Parts> Sequence<P> {
                     marks: Vec::new(),
                 },
                 same: 0,
-                done: None,
+                current: false,
                 spare: Vec::new(),
                 takes: Bytes(0),
             })
@@ -1558,7 +1580,7 @@ impl<P: Parts> Sequence<P> {
         self.copy = Some(Box::new(Copied {
             saved,
             same: usize::MAX,
-            done: None,
+            current: false,
             spare: Vec::new(),
             takes: Bytes(0),
         }));

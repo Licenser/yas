@@ -241,8 +241,8 @@ fn assert_holds(
 enum Event {
     /// A pass over so many tokens.
     Read(usize),
-    /// A pass of a step, taken back after this share of its tokens.
-    Step(usize, f64),
+    /// A pass of a step, taken back after this share of its tokens once so many pieces of a copy were made.
+    Step(usize, f64, usize),
     Mark,
     /// Back to the last mark at or before this share of the tokens read.
     Rewind(f64),
@@ -255,8 +255,9 @@ enum Event {
 fn event() -> impl Strategy<Value = Event> {
     prop_oneof![
         3 => prop_oneof![Just(1), 2_usize..9, 60_usize..160].prop_map(Event::Read),
-        3 => (2..=STEP, 0.0..1.0).prop_map(|(tokens, kept)| Event::Step(tokens, kept)),
-        2 => Just(Event::Mark),
+        3 => (2..=STEP, 0.0..1.0, 0_usize..6)
+            .prop_map(|(tokens, kept, pieces)| Event::Step(tokens, kept, pieces)),
+        3 => Just(Event::Mark),
         1 => (0.0..1.2).prop_map(Event::Rewind),
         2 => (0_usize..12, 1_usize..2000).prop_map(|(pieces, most)| Event::Copy(pieces, Bytes(most))),
         1 => Just(Event::Away),
@@ -292,9 +293,12 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
                     "nothing kept for it"
                 );
             }
-            Event::Step(count, kept) => {
+            Event::Step(count, kept, pieces) => {
                 let new: Vec<TokenId> = ids.by_ref().take(count).collect();
                 read(&mut sequence, gpu, &tokens, &new, true);
+                for _ in 0..pieces {
+                    sequence.save_piece(gpu, Bytes(100)).unwrap();
+                }
                 let kept = at(count, kept).clamp(1, count - 1);
                 let to = Position::after(tokens.len() + kept);
                 let left = sequence.cut(gpu, to).unwrap();
@@ -350,8 +354,31 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
         }
         let positions = sequence.marks().into_iter().map(|at| at.0 as usize);
         prop_assert_eq!(positions.collect::<Vec<_>>(), marks.clone());
+        assert_copies(&mut sequence, gpu)?;
         assert_holds(&sequence, gpu, &tokens)?;
     }
+    Ok(())
+}
+
+/// Asserts that each part and mark in a copy under way is the first bytes of what `sequence` holds.
+fn assert_copies(sequence: &mut Sequence<Toy>, gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
+    let Some(copy) = sequence.copy.take_if(|copy| copy.current) else {
+        return Ok(());
+    };
+    let whole = sequence.save(gpu).unwrap();
+    let begun = |(whole, copy): (&Vec<u8>, &Vec<u8>)| whole.starts_with(copy);
+    prop_assert_eq!(
+        (whole.next, whole.notes),
+        (copy.saved.next, copy.saved.notes)
+    );
+    prop_assert!(whole.parts.iter().zip(&copy.saved.parts).all(begun));
+    for saved in &copy.saved.marks {
+        let mark = whole.marks.iter().find(|mark| mark.at == saved.at);
+        prop_assert!(
+            mark.is_some_and(|mark| begun((&mark.held, &saved.held)) && mark.notes == saved.notes)
+        );
+    }
+    sequence.copy = Some(copy);
     Ok(())
 }
 
@@ -361,7 +388,7 @@ proptest! {
     /// Whatever passes a sequence reads, takes back, marks, goes back over or spends in host memory,
     /// it holds what one that read the tokens left to it would.
     #[test]
-    fn a_sequence_holds_what_its_tokens_leave(events in vec(event(), 1..12)) {
+    fn a_sequence_holds_what_its_tokens_leave(events in vec(event(), 1..40)) {
         lives(&events, None)?;
     }
 }
@@ -566,6 +593,42 @@ proptest! {
         let lacking = held(&whole).into_iter().zip(begun).filter(|(all, some)| some < all).count();
         prop_assert_eq!(sequence.save(None).unwrap(), whole);
         prop_assert_eq!(steps(), Steps { pieces: 0, wholes: lacking });
+    }
+}
+
+proptest! {
+    /// Where every gap between passes is too short to copy what a pass replaces, the rows and marks that stay are
+    /// copied all the same, so that a prompt never waits for more than that and the rows of the last pass.
+    #[test]
+    fn what_stays_is_copied_in_gaps_of_any_length(
+        first in 30_usize..200,
+        gap in 20_usize..400,
+        most in 1_usize..100,
+    ) {
+        let mut sequence = Sequence::new(Toy::new(), TokenCount(MOST.try_into().unwrap()));
+        let tokens: Vec<TokenId> = (0..).map(TokenId).take(first + 400).collect();
+        read(&mut sequence, None, &[], &tokens[..first], false);
+        sequence.mark(None).unwrap();
+        let row = WIDTH * size_of::<f32>() + size_of::<f16>();
+        let window = (window_slots(REACH) * WIDTH + 2 * 2) * size_of::<f32>();
+        let replaced = window + RATIO * WIDTH * size_of::<f16>();
+        let mut stays = sequence.copy_bytes().0;
+        for at in first..tokens.len() {
+            read(&mut sequence, None, &tokens[..at], &tokens[at..=at], false);
+            let mut copied = 0;
+            while copied < gap
+                && let Some(bytes) = sequence.save_piece(None, Bytes(most.min(gap - copied))).unwrap()
+            {
+                copied += bytes.0;
+            }
+            stays = stays.saturating_sub(gap - row);
+        }
+        prop_assume!(stays == 0);
+        let mut lacks = 0;
+        while let Some(bytes) = sequence.save_piece(None, Bytes(usize::MAX)).unwrap() {
+            lacks += bytes.0;
+        }
+        prop_assert!(lacks <= replaced + row, "{lacks} bytes of {:?}", sequence.copy_bytes());
     }
 }
 
