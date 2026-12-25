@@ -7,17 +7,18 @@ use super::places::Settings;
 use super::{
     ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, List,
     Moe, PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks, Spread,
-    Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, sqrt_softplus,
-    together_on,
+    Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, picks_at_once, runs_of,
+    sqrt_softplus, together_on, token_bytes,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::experts::limits::{DECODED, STEP_TOKENS};
+use crate::experts::limits::{DECODED, SPARE, STEP_TOKENS};
 use crate::experts::placement::Seat;
 use crate::gpu::{Each, Formed, Forms, Gpu, GpuError, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident, Tasks};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
+use crate::pass::length::SLACK;
 use crate::quant::WeightType;
 use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
@@ -349,6 +350,45 @@ fn experts_add_to_the_output_they_are_given() {
                 let got = cards[0].download(&got).unwrap();
                 assert_eq!(bits(&got), bits(&want), "{lie}, {tokens} tokens");
             }
+        }
+    }
+}
+
+proptest! {
+    /// The picks that a card runs at once beside its tokens' rows fit in what it leaves free of experts, and one
+    /// more would not.
+    #[test]
+    fn picks_run_at_once_as_far_as_the_spare_memory_goes(
+        tokens in 1..16_384_usize,
+        dim in (1..96_usize).prop_map(|n| 64 * n),
+        hidden in (1..64_usize).prop_map(|n| 64 * n),
+        in_stq in any::<bool>(),
+    ) {
+        let most = picks_at_once(tokens, (dim, hidden), in_stq);
+        let rows = tokens * 3 * dim * size_of::<f32>();
+        let takes = |picks| SLACK.0 + rows + picks * token_bytes(dim, hidden, 1, in_stq);
+        prop_assert!(most == 0 || takes(most) <= SPARE.0);
+        prop_assert!(takes(most + 1) > SPARE.0);
+    }
+
+    /// Runs of experts hold every expert's picks once, in order, each as many as may run at once: an expert that
+    /// more tokens picked runs alone.
+    #[test]
+    fn runs_of_experts_hold_as_many_picks_as_may_run_at_once(
+        picked in vec(1..9_usize, 0..20),
+        most in 0..20_usize,
+    ) {
+        let picks = |(id, &count): (usize, &usize)| -> Vec<Pick> {
+            (0..count).map(|token| (ExpertId(id), token, 1.0)).collect()
+        };
+        let picks: Vec<Vec<Pick>> = picked.iter().enumerate().map(picks).collect();
+        let groups: Vec<&[Pick]> = picks.iter().map(Vec::as_slice).collect();
+        let runs: Vec<&[&[Pick]]> = runs_of(&groups, most).collect();
+        prop_assert_eq!(&runs.concat(), &groups);
+        let count = |run: &[&[Pick]]| run.iter().map(|group| group.len()).sum::<usize>();
+        prop_assert!(runs.iter().all(|run| run.len() == 1 || count(run) <= most));
+        for pair in runs.windows(2) {
+            prop_assert!(count(pair[0]) + pair[1][0].len() > most);
         }
     }
 }

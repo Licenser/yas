@@ -24,7 +24,7 @@ use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
-use crate::experts::limits::EARLY_TOKENS;
+use crate::experts::limits::{EARLY_TOKENS, SPARE};
 use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
@@ -37,6 +37,7 @@ use crate::gpu::{
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
+use crate::pass::length::SLACK;
 use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
 #[cfg(feature = "glados-program")]
@@ -2182,18 +2183,29 @@ impl<'a> Moe<'a> {
             );
         }
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-        let sums = card.gpu.zeros(inputs.len())?;
-        let (here, capacity) = (Spread::on(card, row), picks.len());
-        let sums = self.run_here(
-            &card.kernels,
-            inputs.into(),
-            Some(sums),
-            &groups,
-            capacity,
-            &here,
-            None,
-            true,
-        )?;
+        let mut sums = card.gpu.zeros(inputs.len())?;
+        let here = Spread::on(card, row);
+        let dim = self.width();
+        let hidden = self.routed.file(groups[0][0].0).down.cols();
+        let in_stq = |group: &&[Pick]| {
+            let expert = here.here(group[0].0);
+            expert.is_some_and(|expert| expert.is_in_stq(card.gpu))
+        };
+        let in_stq = groups.iter().any(in_stq);
+        let most = picks_at_once(inputs.len() / dim, (dim, hidden), in_stq);
+        for groups in runs_of(&groups, most) {
+            let capacity = groups.iter().map(|group| group.len()).sum();
+            sums = self.run_here(
+                &card.kernels,
+                inputs.into(),
+                Some(sums),
+                groups,
+                capacity,
+                &here,
+                None,
+                true,
+            )?;
+        }
         card.gpu.queue_download(&sums)
     }
 
@@ -2358,6 +2370,32 @@ pub(crate) fn token_bytes(dim: usize, hidden: usize, used: usize, in_stq: bool) 
         floats(2 * hidden + dim) + int8_row_bytes(hidden)
     };
     used * each
+}
+
+/// The most picks that a GPU which runs only experts runs at once in the [`SPARE`] memory it has beside them, for the
+/// rows of `tokens` tokens: picks of experts of `hidden` activations, for rows `dim` wide, some `in_stq` or none.
+fn picks_at_once(tokens: usize, (dim, hidden): (usize, usize), in_stq: bool) -> usize {
+    // The rows as they come and as the experts read them, and their sums.
+    let rows = tokens * 3 * dim * size_of::<f32>();
+    SPARE.0.saturating_sub(SLACK.0 + rows) / token_bytes(dim, hidden, 1, in_stq)
+}
+
+/// The experts of `groups` in runs of at most `most` picks, one with more alone, in their order.
+fn runs_of<'g, 'p>(
+    mut groups: &'g [&'p [Pick]],
+    most: usize,
+) -> impl Iterator<Item = &'g [&'p [Pick]]> {
+    std::iter::from_fn(move || {
+        let mut picks = 0;
+        let fits = |group: &&&[Pick]| {
+            picks += group.len();
+            picks <= most
+        };
+        let count = groups.iter().take_while(fits).count().max(1);
+        let (run, rest) = groups.split_at_checked(count)?;
+        groups = rest;
+        Some(run)
+    })
 }
 
 /// The expert of each of `groups` and how many tokens picked it.
