@@ -517,9 +517,9 @@ pub(crate) struct WriteReads<K = Entry> {
     pub(crate) picks: usize,
     /// The fewest tokens for which the launch outruns a summed output's write and the read, where
     /// any do.
-    pub(crate) summed: Option<usize>,
+    pub(crate) summed: Option<TokenCount>,
     /// The same for an output in parts.
-    pub(crate) parts: Option<usize>,
+    pub(crate) parts: Option<TokenCount>,
 }
 
 impl WriteReads {

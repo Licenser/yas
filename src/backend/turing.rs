@@ -505,9 +505,9 @@ impl Backend for Turing {
             &[
                 // TODO: start Qwen4-35B-A3B untraced on a 2080 Ti with the parts from 1 token and from 2: their write and
                 // read took a token 14.88 us in one launch, 20.99 apart, but a5b2d2ad's bench 28.7 and 19.4 for the read.
-                write_reads!(qwen4, Q4_K, 4 2048 256, 8, Some(2), Some(2)),
-                write_reads!(qwen4, Q6_K, 4 2048 256, 8, Some(2), Some(2)),
-                write_reads!(qwen4, Q8_0, 4 2048 256, 8, Some(2), Some(2)),
+                write_reads!(qwen4, Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2))),
+                write_reads!(qwen4, Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2))),
+                write_reads!(qwen4, Q8_0, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2))),
             ]
         }
     }

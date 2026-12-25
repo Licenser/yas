@@ -244,10 +244,8 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
 // Pieces of 16 bytes of an int8 row's levels and scales.
 #define INT8_ROW_CHUNKS(COLS) ((COLS) / 16 + (COLS) / 128)
 
-// The local memory of a read of a few tokens, which its steps take in turn: the columns whose squares a warp of
-// `norm_rows` sums, of a token's streams after a write; the normed streams for their injections; the int8 rows of a
-// round's tokens, their scales behind them; the steps of the down projection's sums, the rows' scales first; and for
-// the mix each token's int8 row of the bottleneck and sums, and the normed streams.
+// The local memory of a read of a few tokens, whose steps take it in turn: the normed streams, a round's int8 rows or a
+// write's columns, the steps of the down projection's sums with the scales first, and what the mix reads.
 #define PERSIST_FEW(COPIES, DIM, RANK)                                                                             \
     union PersistFew_##COPIES##_##DIM##_##RANK {                                                                   \
         float normed[PERSIST_TOKENS * COPIES * 32];                                                                \
@@ -411,9 +409,8 @@ PERSIST_MIX(q4_k, Q4_K)
 PERSIST_MIX(q6_k, Q6_K)
 PERSIST_MIX(q8_0, Q8_0)
 
-// The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of
-// `x_row`, PERSIST_ROUND at a time, into its row of `projected`: the rows' weights load once and stay in registers.
-// The steps of the sums take the memory of the `staged` rows.
+// The block's rows of the down projection, as `persist_down` gives them, for `tokens` int8 rows of `x_row`,
+// PERSIST_ROUND at a time; the weights load once, and `steps_of` takes the memory of the `staged` rows after them.
 inline void persist_down_few(__global const Block_q8_0* restrict down, __global const uchar* x_row,
                              __global float* projected, int warps, int width, int down_rows, int tokens,
                              __local int4* staged, __local float2* steps_of) {
@@ -501,8 +498,8 @@ inline void persist_down_few(__global const Block_q8_0* restrict down, __global 
     }
 }
 
-// The mix of columns 32 * blockIdx.x on, as `persist_mix` gives it, for each of `tokens` tokens, PERSIST_ROUND at a
-// time: its row of `projected`, `stride` floats a token, and its `normed` streams; the rows of `up` load once.
+// The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, PERSIST_ROUND at a time; a
+// token's row of `projected` is `stride` floats, and `up` loads once.
 // TODO: take two tokens two at a time, as CUDA's kernels do, once an Arc card has timed it.
 #define PERSIST_MIX_FEW(name, NAME)                                                                                \
     inline void persist_mix_few_##name(__global const float* projected, __global const Block_##name* restrict up,  \
@@ -581,9 +578,8 @@ PERSIST_MIX_FEW(q8_0, Q8_0)
 // Most picked experts whose outputs a read adds.
 #define MOST_PICKS 10
 
-// The write a read adds to the streams first: `out` as hyper_write adds it, or where there are `picked` rows, `picks` a
-// token, the parts hyper_write_parts adds; stream c's injection is value `from + c` of a token's row of `injections`,
-// `stride` floats a row.
+// The write a read adds to the streams first: `out`, or with `picked` rows, `picks` a token, the parts of
+// hyper_write_parts; value `from + c` of a token's row of `injections`, `stride` floats, weighs stream c.
 typedef struct {
     __global const float *out, *gates, *picked, *injections;
     int picks, stride, from;
@@ -621,9 +617,8 @@ inline void hold_streams(__local float* normed, const float* values, int held, i
     }
 }
 
-// Adds `write` to the `values` of an `own` thread, a column of each of its warp's token's streams, and sums the squares
-// of the streams as written as persist_norm_sums does: block 8 t + w those that warp w of `norm_rows` adds for token t,
-// the last of the `warps` that work a run of 32 columns each, which warp c sums for stream c through `fresh`.
+// Adds `write` to the `values` of an `own` thread, a column of each of its token's streams, and sums their squares as
+// persist_norm_sums does: the last warps write a run of 32 columns each to `fresh`, of which warp c sums stream c's.
 inline void persist_write_sums(const WaitingWrite* write, __global const float* streams, __global float* sums, int dim,
                                int copies, int tokens, int warps, bool own, float* values, __local float* fresh) {
     const int runs = NORM_RUNS(dim), b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE;
@@ -658,11 +653,8 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
     }
 }
 
-// Each of `tokens` tokens' hyper read through a q8_0 `down` and an `up` of type `NAME` in one launch, `COPIES`
-// streams of `DIM` through a bottleneck of `RANK`, `MOST` tokens at most: the bits of norm_rows, the single-token
-// product and hyper_read_up, where WRITES after the `write` that waits for it; spare blocks warm the caches. Where
-// APART each token's injections, its products with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then
-// also holds DIM / 32 floats an injection behind the norms' sums. Returns the sense of its grid barriers.
+// `tokens` tokens' hyper reads, where WRITES after the `write` that waits, the bits of norm_rows, single_product and
+// hyper_read_up; APART gives their products with `inject`, summed behind the norms' `sums`. Returns the sense.
 #define HYPER_READ_PERSISTENT(function, name, NAME, COPIES, DIM, RANK, APART, MOST, WRITES, Shared, DOWN, MIX)     \
     inline uint function(__global float* streams, __global const float* restrict weight,                           \
                          __global const Block_q8_0* restrict down, __global const Block_##name* restrict up,       \
@@ -1194,9 +1186,8 @@ KERNEL void hyper_write(__global float* restrict streams, __global const float* 
 // Values of each sum a thread of a write in parts loads before it sums them.
 #define PARTS_LOADS 8
 
-// The write of a hyper-connection of token `blockIdx.y`'s MoE output from its parts, summed as add_gated and
-// add_picks sum them: the shared expert's `shared` times the token's gate of `gates`, then each of the token's `count`
-// rows of `picked` in order; added to the token's `copies` streams as hyper_write adds. A thread a value of a stream.
+// Adds token `blockIdx.y`'s MoE output to its `copies` streams as hyper_write does, a thread a value: `shared` times
+// its gate of `gates`, then its `count` rows of `picked` in order, as add_gated and add_picks sum them.
 KERNEL void hyper_write_parts(__global float* restrict streams, __global const float* restrict shared,
                               __global const float* restrict gates, __global const float* restrict picked, int count,
                               __global const float* restrict projected, int dim, int copies, int rank) {

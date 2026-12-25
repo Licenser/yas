@@ -14,6 +14,7 @@ use crate::index::IndexKernels;
 use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
+use crate::tokens::TokenCount;
 use half::f16;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -887,7 +888,8 @@ impl<'g> Kernels<'g> {
             None => reads.summed,
             Some(picks) => reads.parts.filter(|_| picks == reads.picks),
         };
-        from.is_some_and(|from| tokens >= from) && self.persists(by, shape, function)
+        from.is_some_and(|from| TokenCount::of(tokens) >= from)
+            && self.persists(by, shape, function)
     }
 
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels

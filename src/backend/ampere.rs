@@ -445,8 +445,8 @@ impl Backend for Ampere {
                 write_reads!(qwen4, Q4_K, 4 2048 256, 8, None, None),
                 write_reads!(qwen4, Q6_K, 4 2048 256, 8, None, None),
                 write_reads!(qwen4, Q8_0, 4 2048 256, 8, None, None),
-                write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(2), Some(1)),
-                write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(2), Some(1)),
+                write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1))),
+                write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1))),
             ]
         }
     }

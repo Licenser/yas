@@ -138,7 +138,8 @@ impl Backend for Ada {
     }
 
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
-        // TODO: time them on this architecture; the token counts are an A40's.
+        // TODO: time them on this architecture, and the rounds of 2 and of 4 tokens that these and the reads by
+        // themselves take in kernels/qwen4.cuh; the counts are an A40's.
         Ampere.write_reads()
     }
 

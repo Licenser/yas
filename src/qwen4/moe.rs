@@ -141,9 +141,8 @@ impl<'a> Moe<'a> {
         let ((shared, gates), picking) = gpu.beside(
             || {
                 let shared = self.shared.weighed_on_gpu(rows, read(), &ones)?;
-                // Queued rather than beside the experts, the launch takes an A40 longer than the write takes for them.
-                // TODO: queue it for 4 tokens and more, whose write then goes into the read: by the sums of single
-                // launches 0.9 and 1.5 us a layer less at 4 and 8 tokens of Flash-Next on an A40.
+                // Queued, not beside the experts, the launch takes an A40 longer than the write takes to make them.
+                // TODO: queue it from 4 tokens on, for the read to add the write: 0.9 to 1.5 us a layer less by an A40's sums.
                 let ahead = gpu.is_capturing();
                 let gates = ahead.then(|| kernels.shared_gates(x.floats(), &self.shared_gate));
                 Ok((shared, gates.transpose()?))

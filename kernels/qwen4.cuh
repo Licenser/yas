@@ -543,10 +543,8 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
 // of shared memory a kernel may declare hold.
 constexpr int PERSIST_ROUND = 4;
 
-// The shared memory of a read of up to MOST tokens, which its steps take in turn: the columns whose squares a warp of
-// `norm_rows` sums, of a token's streams after a write; the normed streams for their injections; the int8 rows of a
-// round's tokens, their scales behind them; the steps of the down projection's sums, the rows' scales last; and for the
-// mix the normed streams, and each token's sums and int8 row of the bottleneck.
+// The shared memory of a read of up to MOST tokens, whose steps take it in turn: a write's columns, the normed streams,
+// a round's int8 rows, the steps of the down projection's sums with the scales last, and what the mix reads.
 template <int COPIES, int DIM, int RANK, int MOST>
 struct FewShared {
     static constexpr int LEVELS = COPIES * DIM / 16, CHUNKS = LEVELS + COPIES * DIM / 128;
@@ -663,9 +661,8 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
     }
 }
 
-// The mix of columns 32 * blockIdx.x on, as `persist_mix` gives it, for each of `tokens` tokens, ROUND at a time: its
-// row of `projected`, `stride` floats a token, and its normed streams, which `held` puts in shared memory; the rows of
-// `up` load once.
+// The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, ROUND at a time; `held` puts
+// their normed streams in shared memory, a token's row of `projected` is `stride` floats, and `up` loads once.
 template <int ROUND, typename Up, int COPIES, int DIM, int RANK, typename Shared>
 __device__ __forceinline__ void persist_mix_few(const float* projected, const typename Up::Block* __restrict__ up,
                                                 const auto& held, float* __restrict__ mixed,
@@ -748,9 +745,8 @@ struct NoWrite {
     static constexpr bool ADDS = false;
 };
 
-// The write a read adds to the `streams` first: `out` as hyper_write adds it, or where there are `picked` rows, PICKS a
-// token, the parts hyper_write_parts adds; stream c's injection is value `from + c` of a token's row of `injections`,
-// `stride` floats a row.
+// The write a read adds to the `streams` first: `out`, or with `picked` rows, PICKS a token, the parts of
+// hyper_write_parts; value `from + c` of a token's row of `injections`, `stride` floats, weighs stream c.
 template <int PICKS>
 struct WaitingWrite {
     static constexpr bool ADDS = true;
@@ -780,9 +776,8 @@ struct WaitingWrite {
     }
 };
 
-// Adds `write` to the `values` of an `own` thread, a column of each of its warp's token's streams, and sums the
-// squares of the streams as written as persist_norm_sums does: block 8 t + w those that warp w of `norm_rows` adds for
-// token t, its last warps a run of 32 columns each, which warp c sums for stream c through `fresh`.
+// Adds `write` to the `values` of an `own` thread, a column of each of its token's streams, and sums their squares as
+// persist_norm_sums does: the last warps write a run of 32 columns each to `fresh`, of which warp c sums stream c's.
 template <int COPIES, int DIM, int RUNS>
 __device__ __forceinline__ void persist_write_sums(const auto& write, float* sums, int tokens, bool own,
                                                    float (&values)[COPIES], float (&fresh)[COPIES][RUNS][32]) {
@@ -828,10 +823,8 @@ __device__ __forceinline__ void persist_write_sums(const auto& write, float* sum
     }
 }
 
-// Each of `tokens` tokens' hyper read through a q8_0 `down` and `up` in one launch, the bits of norm_rows, the
-// single-token product and hyper_read_up, after the `write` that waits for it; spare blocks warm the L2. With APART
-// each token's injections, its products with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then also
-// holds DIM / 32 floats an injection behind the norms' sums. Returns the sense of its grid barriers.
+// `tokens` tokens' hyper reads after the `write` that waits, the bits of norm_rows, single_product and hyper_read_up;
+// with APART their products with `inject` go to `injected`, summed behind the norms' `sums`. Returns the sense.
 template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           const float* __restrict__ weight,
@@ -1603,9 +1596,8 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
 // Values of each sum a thread of a write in parts loads before it sums them.
 constexpr int PARTS_LOADS = 8;
 
-// The write of a hyper-connection of token `blockIdx.y`'s MoE output from its parts, summed as add_gated and add_picks
-// sum them: the shared expert's `shared` times the token's gate of `gates`, then each of the token's `count` rows of
-// `picked` in order; added to the token's `copies` streams as hyper_write adds. A thread a value of a stream.
+// Adds token `blockIdx.y`'s MoE output to its `copies` streams as hyper_write does, a thread a value: `shared` times
+// its gate of `gates`, then its `count` rows of `picked` in order, as add_gated and add_picks sum them.
 extern "C" __global__ void hyper_write_parts(float* __restrict__ streams, const float* __restrict__ shared,
                                              const float* __restrict__ gates, const float* __restrict__ picked,
                                              int count, const float* __restrict__ projected, int dim, int copies,
