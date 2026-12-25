@@ -105,6 +105,41 @@ proptest! {
     }
 }
 
+proptest! {
+    /// The experts of a layer that a read runs none of stay as hot, all together, as those of one whose tokens pick as
+    /// many, and in their order; where none was picked before, all are alike.
+    #[test]
+    fn a_layer_that_a_read_leaves_out_stays_as_hot_as_the_others(
+        before in vec((0_usize..4, 1_usize..200), 0..6),
+        reads in vec(1_usize..20_000, 1..4),
+        used in 1_usize..9,
+    ) {
+        const EXPERTS: usize = 5;
+        let mut heats = cold(EXPERTS);
+        let all = |heats: &Heats, row| heats.of_all((0..EXPERTS).map(|id| (row, ExpertId(id)))).0;
+        let picks = |tokens: usize| Picks(u32::try_from(used * tokens).unwrap());
+        for &(expert, tokens) in &before {
+            heats.pass(tokens, 2);
+            for row in 0..2 {
+                heats.picked((row, ExpertId(expert)), picks(tokens), Weight::of(tokens));
+            }
+        }
+        let order = heats.experts[1].clone();
+        for &tokens in &reads {
+            heats.pass(tokens, 2);
+            heats.picked((0, ExpertId(0)), picks(tokens), Weight::of(tokens));
+            heats.left_out(1, tokens, used);
+        }
+        prop_assert!((all(&heats, 0) - all(&heats, 1)).abs() < 1e-9);
+        for (one, a) in order.iter().enumerate() {
+            for (other, b) in order.iter().enumerate() {
+                let now = heats.of((1, ExpertId(one))).cmp(&heats.of((1, ExpertId(other))));
+                prop_assert_eq!(a.cmp(b), now);
+            }
+        }
+    }
+}
+
 #[test]
 fn the_hottest_come_first_and_of_equals_one_of_each_layer_in_turn() {
     let mut heats = cold(2);
@@ -347,6 +382,8 @@ proptest! {
         if (0..prior.len()).any(|id| rated(id) > 0.0) {
             prop_assert!((all - f64::from(u32::try_from(picks).unwrap_or(u32::MAX))).abs() < 1e-6, "{}", all);
         }
+        let none = heats.told(&[0], experts, TokenCount(weight), |_| 0);
+        prop_assert!(ids().all(|id| none.rate(id) == 0.0), "a layer whose tokens pick none");
         for (one, a) in ids().enumerate() {
             for (other, b) in ids().enumerate() {
                 if rated(one) > rated(other) {

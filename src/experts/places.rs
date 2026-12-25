@@ -159,6 +159,15 @@ struct Layer<'a> {
 }
 
 impl Layer<'_> {
+    /// How many of its experts a token of a read picks: none where reads run none of them.
+    fn read_picks(&self) -> usize {
+        if self.runs.reads == TokenCount(0) {
+            0
+        } else {
+            self.used
+        }
+    }
+
     /// The bytes expert `id` takes of a place in memory.
     fn needs(&self, id: ExpertId) -> Bytes {
         Bytes(self.routed.sizes(id).each().map(|size| size.0).sum())
@@ -763,8 +772,11 @@ impl<'a> Places<'a> {
             state.heats.pass(tokens, rows.len());
             if step {
                 state.step_heats.pass(tokens, rows.clone());
-            } else if let Some(read) = &mut state.read {
-                read.pass(tokens, rows.len());
+            } else {
+                state.keep_hot(rows.clone(), tokens);
+                if let Some(read) = &mut state.read {
+                    read.pass(tokens, rows.len());
+                }
             }
         }
         let settled = state.settled(here);
@@ -2078,6 +2090,17 @@ impl<'a> State<'a> {
                 counts: self.watched.counts(),
             }),
             ..Spread::default()
+        }
+    }
+
+    /// Keeps the experts of the layers of `rows` that a read of `tokens` tokens leaves out as hot as the others, as the
+    /// steps after it run them.
+    fn keep_hot(&mut self, rows: Range<usize>, tokens: usize) {
+        for row in rows {
+            let layer = self.layer(row);
+            if layer.read_picks() == 0 {
+                self.heats.left_out(row, tokens, layer.used);
+            }
         }
     }
 

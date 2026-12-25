@@ -508,7 +508,7 @@ impl<'a> State<'a> {
         let all = rows.iter().map(|&row| self.layer(row).routed.count()).sum();
         let saved = (places >= all).then(|| self.saved_in_reads(rows, experts));
         saved.flatten().unwrap_or_else(|| {
-            let picks = |row| self.layer(row).used;
+            let picks = |row| self.layer(row).read_picks();
             let weight = self.read_heats.weight();
             self.read_heats.told(rows, experts, weight, picks)
         })

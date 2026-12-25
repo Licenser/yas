@@ -13,7 +13,7 @@ use crate::experts::heat::Heat;
 use crate::experts::limits::AHEAD_SHARE;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
+use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
 use crate::model_files::fixture::in_planes;
@@ -870,7 +870,7 @@ pub(super) fn laid_by<'a>(
     laid_in(files, cards, Settings::default(), seat, 0)
 }
 
-/// As [`laid_by`], with `settings`, the last `looped` layers a drafter's, which steps run once more.
+/// As [`laid_by`], with `settings`, the last `looped` layers a drafter's, which steps run once more and reads not at all.
 pub(super) fn laid_in<'a>(
     files: &[&'a ModelFiles],
     cards: impl IntoIterator<Item = &'a Gpu>,
@@ -887,7 +887,7 @@ pub(super) fn laid_in<'a>(
         } else {
             let runs = Runs {
                 steps: LayerType::Looped,
-                ..Runs::ALL
+                reads: TokenCount(0),
             };
             places.join(file, row, &mut layer, runs);
         }
@@ -897,6 +897,33 @@ pub(super) fn laid_in<'a>(
     let layers = files.iter().enumerate().map(join).collect();
     places.lay(files[0], seat);
     (places, layers)
+}
+
+/// A read leaves the experts of a drafter's layer, which it runs none of, as hot as those of a layer it runs, for the
+/// steps after it; and the plan that readies places for a read counts none of them.
+#[test]
+fn a_read_keeps_a_drafters_experts_as_hot_as_the_trunks() {
+    let files = [layer(960), layer(961)];
+    let (places, _) = laid_in(&files, None, Settings::default(), |_| MEMORY, 1);
+    for count in [40, 300] {
+        places.pass(None, 0..2, count, None).unwrap().end().unwrap();
+        let mut state = places.state();
+        let picked = Picked {
+            expert: ExpertId(3),
+            tokens: Picks(u32::try_from(2 * count).unwrap()),
+            first: FirstTokens::default(),
+        };
+        state.learn(0, count, vec![picked], false);
+        let [trunk, drafter] = [0, 1].map(|row| -> f64 {
+            let rates = (0..EXPERTS).map(|id| state.heats.rate((row, ExpertId(id))));
+            rates.sum()
+        });
+        assert!(
+            (drafter / trunk - 1.0).abs() < 1e-9,
+            "{drafter} for {trunk}"
+        );
+        assert_eq!([0, 1].map(|row| state.layer(row).read_picks()), [2, 0]);
+    }
 }
 
 /// Half of each layer's experts on disk, the rest in memory.

@@ -138,6 +138,26 @@ impl Heats {
         );
     }
 
+    /// Notes that the running pass of `tokens` tokens leaves out the experts of the layer of row `row`: as many picks as
+    /// if each token picked `used` of them, shared out by how hot they are.
+    pub(super) fn left_out(&mut self, row: usize, tokens: usize, used: usize) {
+        let experts = &self.experts[row];
+        let hottest = experts.iter().max().map_or(Heat::NONE.0, |heat| heat.0);
+        let shares: Vec<f64> = experts
+            .iter()
+            .map(|heat| (heat.0 - hottest).exp2())
+            .collect();
+        let picks = float(used) * spread(float(tokens), HALVED_OVER) / shares.iter().sum::<f64>();
+        let now = self.tokens / HALVED_OVER;
+        for (id, share) in shares
+            .into_iter()
+            .enumerate()
+            .filter(|(_, share)| *share > 0.0)
+        {
+            self.add((row, ExpertId(id)), picks * share, now);
+        }
+    }
+
     /// Adds `weight` to the heat of `expert` once the weight of its picks halved `halvings` times.
     fn add(&mut self, (row, id): Owner, weight: f64, halvings: f64) {
         let heat = &mut self.experts[row][id.0];
