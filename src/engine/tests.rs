@@ -851,6 +851,45 @@ fn copies_stay_in_their_room_while_one_is_brought_up_to_date() {
     assert!(desk.idle.taken() > held, "the first is brought up to date");
 }
 
+/// A copy under way comes to its end before another begins, also where that conversation leaves the GPU first.
+#[test]
+fn a_copy_under_way_ends_before_another_begins() {
+    let files = deepseek41_files();
+    let mut tiny = deepseek41(&files, &[]);
+    let model = &mut tiny.model;
+    let long = having_read(
+        model,
+        &[0, 5, 6, 7, 8, 9, 2, 10, 11, 12, 13, 14, 15, 16],
+        &[6],
+    );
+    let mut short = having_read(model, &[0, 5, 6, 7, 8], &[]);
+    let fits = short.sequence.copy_bytes();
+    let mut desk = Desk {
+        model,
+        idle: Idle::new(holding_saved(2, fits)),
+    };
+    desk.idle.put(long, desk.model);
+    desk.idle.put(short, desk.model);
+    let mut copying = Copying::new();
+    assert!(copying.slice(&mut desk), "the short one has room");
+    desk.idle.most = Some(Bytes::mib(64));
+    let saving = |desk: &Desk| {
+        desk.idle
+            .gpu
+            .iter()
+            .map(|on| on.conversation.sequence.saving())
+            .collect::<Vec<_>>()
+    };
+    while saving(&desk) == [false, true] && copying.slice(&mut desk) {}
+    let short = &mut desk.idle.gpu[1].conversation.sequence;
+    assert_eq!(
+        desk.model.save_piece(short, Bytes::mib(1)).unwrap(),
+        None,
+        "it is whole"
+    );
+    assert_eq!(saving(&desk), [true, true], "the long one begins");
+}
+
 /// Where no bound is set, conversations take half of what the model's files leave free, and where
 /// that is little still 8 GiB, or half of what is free; one that is set counts alone.
 #[test]

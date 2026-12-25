@@ -72,19 +72,15 @@ impl<'d, 'a> Resting<'d, 'a> {
         self.copies && !self.conversation.sequence.saving()
     }
 
-    /// Copies at most `most` bytes more of its sequence in `model`, beginning a copy where `free` host memory has
-    /// room for what that takes more than the one it has, and gives how many; `None` where there were none.
-    fn copy_piece(&mut self, model: &Model, free: Bytes, most: Bytes) -> Option<Bytes> {
-        if !self.copies {
-            return None;
-        }
+    /// Whether `free` host memory has room for what a copy of its sequence takes more than the one it has.
+    fn fits(&mut self, free: Bytes) -> bool {
         let sequence = &mut self.conversation.sequence;
-        if !sequence.saving() {
-            let whole = sequence.copy_bytes();
-            if whole.0.saturating_sub(sequence.copied().0) > free.0 {
-                return None;
-            }
-        }
+        sequence.copy_bytes().0.saturating_sub(sequence.copied().0) <= free.0
+    }
+
+    /// Copies at most `most` bytes more of its sequence in `model`, and gives how many; `None` where there were none.
+    fn copy_piece(&mut self, model: &Model, most: Bytes) -> Option<Bytes> {
+        let sequence = &mut self.conversation.sequence;
         model.save_piece(sequence, most).unwrap_or_else(|err| {
             tracing::warn!("cannot copy a conversation ahead of time: {err}");
             sequence.drop_copy();
@@ -110,17 +106,21 @@ impl Copying {
 }
 
 /// Copies at most `most` bytes more of a conversation that rests in `desk`, and gives how many; `None` where there is
-/// nothing to copy, or no room for it.
+/// nothing to copy, or no room for it. A copy under way ends before another begins.
 pub(super) fn copy_piece(desk: &mut Desk, most: Bytes) -> Option<Bytes> {
-    let idle = &mut desk.idle;
-    // The system is asked for its memory once a copy, as that takes longer than a small piece.
-    let free = if idle.gpu.iter().any(Resting::begins) {
-        Bytes(idle.room().0.saturating_sub(idle.taken().0))
-    } else {
-        Bytes(0)
-    };
+    let Desk { model, idle } = desk;
+    let mut under_way = (idle.gpu.iter_mut()).filter(|on| on.conversation.sequence.saving());
+    if let Some(copied) = under_way.find_map(|resting| resting.copy_piece(model, most)) {
+        return Some(copied);
+    }
+    if !idle.gpu.iter().any(Resting::begins) {
+        return None;
+    }
+    // Asking the system for its memory takes longer than a small piece, so that only a new copy does.
+    let free = Bytes(idle.room().0.saturating_sub(idle.taken().0));
+    let begins = |resting: &mut Resting| (resting.begins() && resting.fits(free)).then_some(());
     let mut resting = idle.gpu.iter_mut();
-    resting.find_map(|resting| resting.copy_piece(desk.model, free, most))
+    resting.find_map(|resting| begins(resting).and_then(|()| resting.copy_piece(model, most)))
 }
 
 impl Work<Desk<'_, '_, '_, '_>> for Copying {
