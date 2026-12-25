@@ -31,7 +31,7 @@ pub(super) fn lengths(
 
 /// GPU memory a token of a pass takes: its streams, the rows its routed experts run, and what the
 /// widest part of a layer holds beside them; with the `next`-token layer also the trunk's row twice,
-/// and the layer's own or, where it takes more, the product that makes it.
+/// and what the layer takes in of it or, where that takes more, the product that makes its own.
 pub(super) fn token_bytes(config: &Config, next: bool) -> usize {
     let floats = |count: usize| count * size_of::<f32>();
     // Rows with their int8 rows, as reads and norms write them.
@@ -59,8 +59,8 @@ pub(super) fn token_bytes(config: &Config, next: bool) -> usize {
         return streams + trunk;
     }
     let pair = floats(dim) + both(2 * dim) + product_bytes(dim, 2 * dim);
-    let layer = floats(dim) + both(m.latent) + mixer.max(experts);
-    streams + trunk.max(floats(2 * dim) + layer.max(pair))
+    let taken = 2 * floats(dim) + both(dim) + floats(2 * a.keys * a.dim + i.head_dim);
+    streams + trunk.max(floats(2 * dim) + taken.max(pair))
 }
 
 /// GPU memory of the states a sequence carries and its marks keep, and with the `next`-token layer

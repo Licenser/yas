@@ -2,6 +2,7 @@ use super::{FEW, Model, Sequence};
 use crate::attention::kept::Precision;
 use crate::drafting::Drafting;
 use crate::drafting::next_token::FIRST_IDS;
+use crate::experts::Picks;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{
@@ -821,6 +822,52 @@ fn keys_and_values_in_8_bits_give_logits_near_those_of_f16() {
             "{what}: {count} tokens near"
         );
     }
+}
+
+/// Reading a prompt runs experts of every layer but the next-token layer, which keeps what its later reads
+/// need of the tokens.
+#[test]
+fn a_prompt_runs_no_experts_of_the_next_token_layer() {
+    on_each(&QWEN4, |model| {
+        let _ = model.places().take_picks();
+        (model.forward(&text(TOKENS), &mut model.sequence())).unwrap();
+        let picks = model.places().take_picks();
+        let ran = |layer: &Vec<Picks>| layer.iter().any(|picks| picks.0 > 0);
+        let (next, trunk) = picks.split_last().unwrap();
+        assert!(trunk.iter().all(ran), "{picks:?}");
+        assert!(!ran(next), "{next:?}");
+    });
+}
+
+/// However few tokens passed since the last draft, the next is that of a layer that read each of them
+/// for a draft of its own, but for the rounding of the products of more rows.
+#[test]
+fn a_draft_after_several_tokens_is_the_one_after_each_alone() {
+    on_each(&QWEN4, |model| {
+        let tokens = text(TOKENS + 1);
+        let drafts = |chunks: &[usize]| {
+            let (mut sequence, mut at) = (model.sequence(), 0);
+            let after = |&chunk: &usize| {
+                read(model, &mut sequence, &tokens[at..at + chunk], &[chunk]);
+                at += chunk;
+                let drafts = model.draft(&mut sequence, tokens[at], 1, &WHOLE);
+                (at, drafts.unwrap().0[0])
+            };
+            chunks.iter().map(after).collect::<Vec<_>>()
+        };
+        let alone = drafts(&[1; TOKENS]);
+        for chunks in [
+            &[8, 8, 8, 8, 8, 8, 8, 2, 2][..],
+            &[3, 5, 2, 7, 8, 6, 4, 8, 8, 8, 1],
+        ] {
+            for (at, draft) in drafts(chunks) {
+                let (_, want) = alone[at - 1];
+                let what = format!("{chunks:?}, after {at}: {draft:?}, {want:?} alone");
+                assert_eq!(draft.token, want.token, "{what}");
+                assert!((draft.chance / want.chance - 1.0).abs() < HALVES, "{what}");
+            }
+        }
+    });
 }
 
 /// A vocabulary past the ids that each draft's head reads is drafted from as far as the sequence

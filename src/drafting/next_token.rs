@@ -57,9 +57,29 @@ impl NextNotes {
     }
 }
 
+/// `rows` of `width` floats apart: those before the last where there are any, and the last.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+pub fn split_last(
+    gpu: &Gpu,
+    rows: Buffer<f32>,
+    width: usize,
+) -> Result<(Option<Buffer<f32>>, Buffer<f32>), GpuError> {
+    let first = rows.len() - width;
+    if first == 0 {
+        return Ok((None, rows));
+    }
+    // SAFETY: the copy writes every value.
+    let mut before = unsafe { gpu.unwritten(first) }?;
+    gpu.copy_into(&rows.slice(..first), &mut before.slice_mut(..))?;
+    Ok((Some(before), gpu.suffix(&rows, first)?))
+}
+
 /// What a sequence keeps on the GPU for the next-token layer beside the layer's own state. The
-/// layer is run by a `block`, which gives its rows after the tokens of a [`Read`], each beside its
-/// row of the trunk's.
+/// layer reads the tokens of a [`Read`], each beside its row of the trunk's: by `keep` for what its
+/// later reads need of them, by `block` for its row after the last of them too.
 pub struct NextRows {
     /// The trunk's rows that the layer has yet to read, from the first in room for [`KEPT`].
     kept: Part<f32>,
@@ -106,7 +126,7 @@ impl NextRows {
         &mut self,
         gpu: &Gpu,
         notes: &mut NextNotes,
-        block: impl FnOnce(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
+        keep: impl FnOnce(&Read, &View<f32>) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         if notes.waiting() < STEP_TOKENS {
             return Ok(());
@@ -115,7 +135,7 @@ impl NextRows {
         let read = notes.behind.catch_up();
         let count = read.tokens.len();
         let kept = self.kept.on_gpu_mut();
-        block(&read, &kept.slice(..count * width))?;
+        keep(&read, &kept.slice(..count * width))?;
         let (mut first, last) = kept.split_at_mut(count * width);
         gpu.copy_into(&last.slice(..width), &mut first.slice_mut(..width))
     }
@@ -134,7 +154,7 @@ impl NextRows {
         tokens: &[TokenId],
         rows: &Slice<f32>,
         back: bool,
-        block: impl FnOnce(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
+        keep: impl FnOnce(&Read, &View<f32>) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         let width = self.width;
         let before = notes.behind.rows();
@@ -154,7 +174,7 @@ impl NextRows {
         gpu.copy_into(&rows.slice(..), &mut all.slice_mut(before * width..))?;
         let read = notes.behind.catch_up();
         let count = read.tokens.len();
-        block(&read, &all.slice(..count * width))?;
+        keep(&read, &all.slice(..count * width))?;
         gpu.copy_into(&all.slice(count * width..), &mut kept.slice_mut(..width))
     }
 
@@ -177,13 +197,12 @@ impl NextRows {
         mut block: impl FnMut(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
         head: impl Fn(&Slice<f32>) -> Result<TokenFloats, GpuError>,
     ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
-        let (gpu, width) = (kernels.gpu, self.width);
+        let width = self.width;
         let mut drafts: Vec<Likeliest> = Vec::with_capacity(most);
         let read = notes.behind.read_with(token);
         let count = read.tokens.len();
         let at = read.start + count - 1;
-        let rows = block(&read, &self.kept.on_gpu().slice(..count * width))?;
-        let mut latest = gpu.suffix(&rows, (count - 1) * width)?;
+        let mut latest = block(&read, &self.kept.on_gpu().slice(..count * width))?;
         let mut chance = 1.0;
         let mut first = None;
         loop {

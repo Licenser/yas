@@ -92,13 +92,34 @@ impl Rows {
     }
 }
 
+/// Heads as their products are, neither normed nor turned by their positions.
+const fn plain(config: &Config) -> Prepare<'static> {
+    Prepare {
+        norm: None,
+        rope_dim: 0,
+        rope_base: 1.0,
+        eps: config.norm_eps,
+    }
+}
+
 impl<'a> Attention<'a> {
+    /// The matrices that make what later tokens read of a token: its key, its value and its index key.
+    const fn keeping(&self) -> [&Weights<'a>; 3] {
+        [&self.k, &self.v, &self.indexer.k]
+    }
+
     /// The matrices that multiply its tokens: what makes its heads and index keys and, where it `asks`
     /// which rows to attend over, what the scores weigh.
     fn reading(&self, asks: bool) -> Vec<&Weights<'a>> {
-        let mut reading = vec![&self.q, &self.k, &self.v, &self.indexer.k];
+        let mut reading = vec![&self.q];
+        reading.extend(self.keeping());
         reading.extend(asks.then_some(&self.indexer.weigh));
         reading
+    }
+
+    /// The forms in which [`Attention::keep`] reads `tokens` tokens on `gpu`.
+    pub fn keep_reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        products::forms(gpu, &self.keeping(), tokens)
     }
 
     /// The forms in which it reads the `tokens` tokens from row `start` on, on `gpu`.
@@ -119,6 +140,30 @@ impl<'a> Attention<'a> {
         [&mut self.q, &mut self.k, &mut self.v, &mut self.out]
             .into_iter()
             .chain([&mut i.q, &mut i.k, &mut i.weigh])
+    }
+
+    /// Takes what later tokens read of the tokens of `x`, from row `start` on, into `rows`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn keep(
+        &self,
+        kernels: &Kernels,
+        config: &Config,
+        rows: &mut Rows,
+        x: Tokens,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let (gpu, tokens) = (kernels.rows.gpu, x.len() / config.dim);
+        let [key, value, index] = products::of_each(gpu, self.keeping(), x)?;
+        let Rows { kept, index: keys } = rows;
+        let new = [(&*key, plain(config)), (&*value, plain(config))];
+        gpu.beside(
+            || self.indexer.keep(kernels, &index, keys, start),
+            || kernels.attention.keep(new, kept, start, tokens),
+        )?;
+        Ok(())
     }
 
     /// The outputs of the heads for the tokens of `x`, from row `start` on, over the rows so far and
@@ -149,12 +194,7 @@ impl<'a> Attention<'a> {
             asking.map(|queries| (queries, products.pop().expect("what the scores weigh")));
         let [q, key, value, index] = <[_; 4]>::try_from(products)
             .unwrap_or_else(|_| unreachable!("a product for each matrix"));
-        let plain = Prepare {
-            norm: None,
-            rope_dim: 0,
-            rope_base: 1.0,
-            eps: config.norm_eps,
-        };
+        let plain = plain(config);
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(q.len()) }?;
         let (dim, packed) = (heads.dim, HeadsIn::packed(heads.queries, heads.dim));
@@ -205,6 +245,19 @@ impl Indexer<'_> {
         self.q.apply_on_gpu(gpu, normed.tokens())
     }
 
+    /// Takes the index keys of tokens from row `start` on, made of their products `new`, into `keys`.
+    fn keep(
+        &self,
+        kernels: &Kernels,
+        new: &Slice<f32>,
+        keys: &mut Part<f32>,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let first = start * self.k_norm.weight.len();
+        let to = &mut keys.on_gpu_mut().slice_mut(first..first + new.len());
+        (kernels.rows).layer_norm(new, &self.k_norm.norm(), to, None)
+    }
+
     /// Takes the index keys of tokens from row `start` on, made of their products `new`, into `keys`;
     /// where the last sees more rows than the budget, the rows each attends over by its query heads
     /// `asking` and what the scores of each weigh.
@@ -217,12 +270,10 @@ impl Indexer<'_> {
         keys: &mut Part<f32>,
         start: usize,
     ) -> Result<Option<Lists>, GpuError> {
-        let (gpu, rows, i) = (kernels.rows.gpu, &kernels.rows, &config.indexer);
+        let (gpu, i) = (kernels.rows.gpu, &config.indexer);
         let (tokens, dim, budget) = (new.len() / i.head_dim, i.head_dim, i.top_k);
-        let keys = keys.on_gpu_mut();
         let seen = start + tokens;
-        let to = &mut keys.slice_mut(start * dim..seen * dim);
-        rows.layer_norm(new, &self.k_norm.norm(), to, None)?;
+        self.keep(kernels, new, keys, start)?;
         let Some((asking, weights)) = asking else {
             return Ok(None);
         };
@@ -252,7 +303,7 @@ impl Indexer<'_> {
         index.scores_in_runs(
             &queries,
             &weights,
-            keys,
+            keys.on_gpu(),
             shape,
             seen,
             |scores, seen, run| {

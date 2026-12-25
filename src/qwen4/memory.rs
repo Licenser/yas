@@ -32,7 +32,8 @@ pub(super) fn lengths(
 
 /// GPU memory a token of a pass takes: its streams, the input of a block and the projections that
 /// weigh its output, and what the widest part of a layer holds beside them; with the `next`-token
-/// layer the trunk's streams twice, and where it takes more, the product that makes its own.
+/// layer, where that takes more, the trunk's streams twice, its own, and what it takes in of them or
+/// the product that makes its own.
 fn token_bytes(config: &Config, next: bool) -> usize {
     let floats = |count: usize| count * size_of::<f32>();
     let (a, i, p, m) = (&config.attention, &config.indexer, &config.ple, &config.moe);
@@ -57,7 +58,9 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     }
     // Each stream of a token beside its embedding.
     let pair = floats(2 * dim) + int8_row_bytes(2 * dim) + product_bytes(dim, 2 * dim);
-    floats(3 * streams) + layer.max(floats(dim) + copies * pair)
+    let keys = floats(2 * a.kv_heads * a.head_dim + i.head_dim);
+    let taken = input + read.max(config.delta.token_bytes()).max(keys);
+    (floats(streams) + layer).max(floats(3 * streams) + taken.max(floats(dim) + copies * pair))
 }
 
 /// GPU memory of the states a sequence carries and its marks keep, and with the `next`-token layer

@@ -1,5 +1,6 @@
 use super::{FEW, Model, Sequence};
 use crate::attention::kept::Precision;
+use crate::experts::Picks;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{Bytes, Own, own_of_each_architecture, several_of_each_architecture};
@@ -160,6 +161,49 @@ const LIES: [(usize, usize, [usize; 3]); 4] = [
     (1, 0, [0, EVERY, 0]),
 ];
 
+/// Reading a prompt runs experts of every layer but the next-token layer, which keeps what its later reads
+/// need of the tokens.
+#[test]
+fn a_prompt_runs_no_experts_of_the_next_token_layer() {
+    on_each(|model| {
+        let _ = model.places().take_picks();
+        (model.forward(&text(TOKENS), &mut model.sequence())).unwrap();
+        let picks = model.places().take_picks();
+        let ran = |layer: &Vec<Picks>| layer.iter().any(|picks| picks.0 > 0);
+        let (next, trunk) = picks.split_last().unwrap();
+        assert!(trunk.iter().all(ran), "{picks:?}");
+        assert!(!ran(next), "{next:?}");
+    });
+}
+
+/// However few tokens passed since the last draft, the next is that of a layer that read each of them
+/// for a draft of its own, but for the rounding of the products of more rows.
+#[test]
+fn a_draft_after_several_tokens_is_the_one_after_each_alone() {
+    on_each(|model| {
+        let tokens = text(TOKENS + 1);
+        let drafts = |chunks: &[usize]| {
+            let (mut sequence, mut at) = (model.sequence(), 0);
+            let after = |&chunk: &usize| {
+                read(model, &mut sequence, &tokens[at..at + chunk], &[chunk]);
+                at += chunk;
+                let drafts = model.draft(&mut sequence, tokens[at], 1, &Plan::Count(1));
+                (at, drafts.unwrap().0[0])
+            };
+            chunks.iter().map(after).collect::<Vec<_>>()
+        };
+        let alone = drafts(&[1; TOKENS]);
+        for chunks in [&[8, 8, 8, 8, 6, 2][..], &[3, 5, 2, 7, 8, 6, 8, 1]] {
+            for (at, draft) in drafts(chunks) {
+                let (_, want) = alone[at - 1];
+                let what = format!("{chunks:?}, after {at}: {draft:?}, {want:?} alone");
+                assert_eq!(draft.token, want.token, "{what}");
+                assert!((draft.chance / want.chance - 1.0).abs() < SUMS, "{what}");
+            }
+        }
+    });
+}
+
 /// How many of `model`'s experts lie in each of `places` places.
 fn counts(model: &Model, places: usize) -> Vec<usize> {
     let lie = model.places().places();
@@ -274,10 +318,7 @@ fn the_layers_run_as_told() {
             }
             if drafts {
                 let next = model.runs(model.trunk.blocks.len());
-                assert_eq!(
-                    (next.steps, next.reads),
-                    (LayerType::Looped, Runs::ALL.reads)
-                );
+                assert_eq!((next.steps, next.reads), (LayerType::Looped, TokenCount(0)));
             }
         }
     }

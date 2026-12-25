@@ -179,6 +179,39 @@ impl<'a> Mixed<'a> {
         probes::mixer_done(self.number);
         Ok(())
     }
+
+    /// [`Mixed::run`] as far as later tokens read it, where nothing reads what it writes to the streams.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn keep<'w>(
+        &'w self,
+        kernels: &Kernels,
+        delta: &Delta,
+        config: &Config,
+        (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
+        streams: &mut TokenStreams<'w>,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let (rows, gpu, tokens) = (&kernels.rows, kernels.rows.gpu, streams.tokens());
+        match (&self.mix, state) {
+            (Mix::Delta(net), LayerState::Delta(state)) => {
+                probes::mixer_start(c"delta net", self.number, tokens);
+                let x = streams.read(rows, &self.read, net.reads(gpu, tokens))?;
+                // TODO: a scan without the outputs, which nothing reads here.
+                net.forward(gpu, delta, &x, (state, steps))?;
+            }
+            (Mix::Attention(attention), LayerState::Attention(held)) => {
+                probes::mixer_start(c"attention", self.number, tokens);
+                let x = streams.read(rows, &self.read, attention.keep_reads(gpu, tokens))?;
+                attention.keep(kernels, config, held, x.tokens(), start)?;
+            }
+            _ => unreachable!("a layer's state is of its mixer"),
+        }
+        probes::mixer_done(self.number);
+        Ok(())
+    }
 }
 
 impl<'a> Net<'a> {

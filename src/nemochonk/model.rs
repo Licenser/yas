@@ -13,7 +13,7 @@ use super::streams::{Read, TokenStreams};
 use crate::attention::{AttentionKernels, GROUP_DIM};
 use crate::delta::{Delta, DeltaState, DeltaSteps};
 use crate::drafting::behind;
-use crate::drafting::next_token::{NextNotes, NextRows};
+use crate::drafting::next_token::{self, NextNotes, NextRows};
 use crate::experts;
 use crate::experts::limits::LENT_AHEAD;
 use crate::experts::placement::{Cut, plan_weights};
@@ -485,7 +485,7 @@ impl<'a> Model<'a> {
             let mut held = self.hold(self.rows(), last.len(), sequence)?;
             let reaches = self.reaches(each, last.len(), rest.len());
             let streams = self.pass(last, sequence, &mut held, &reaches, false, false)?;
-            self.keep_for_next(last, &streams, None, sequence, &mut held, false)?;
+            self.keep_for_next(last, &streams, None, sequence, false)?;
             held.end()?;
             (last, rest) = self.next_pass(rest, sequence);
         }
@@ -509,7 +509,7 @@ impl<'a> Model<'a> {
         let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
         // Queued behind the logits, as only later tokens wait for it.
         let normed = whole.then(|| x.floats());
-        self.keep_for_next(last, &streams, normed, sequence, &mut held, back)?;
+        self.keep_for_next(last, &streams, normed, sequence, back)?;
         held.end()?;
         let logits = logits.read()?;
         probes::head_done();
@@ -574,7 +574,7 @@ impl<'a> Model<'a> {
         few: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows, count) = (self.gpu, &self.kernels.rows, tokens.len());
-        self.catch_up(sequence, held)?;
+        self.catch_up(sequence)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
         let Remembered { layers, steps, .. } = sequence.parts_mut();
@@ -624,18 +624,12 @@ impl<'a> Model<'a> {
         let Some(next) = self.next.as_ref().filter(|_| most > 0) else {
             return Ok((Vec::new(), Duration::ZERO));
         };
+        self.catch_up(sequence)?;
         let row = self.trunk.blocks.len();
-        let waiting = sequence.parts().notes.waiting();
-        if waiting >= FEW {
-            let mut held = self.hold(row..row + 1, waiting, sequence)?;
-            self.catch_up(sequence, &mut held)?;
-            held.end()?;
-        }
-        sequence.settle();
         let at = sequence.next().0 as usize;
         sequence.make_room(Some(self.gpu), Position::after(at + most))?;
         let count = sequence.parts().notes.waiting() + 1;
-        let mut held = self.hold(row..row + 1, count, sequence)?;
+        let mut held = self.hold(row..row + 1, 1, sequence)?;
         let Remembered {
             next: state, notes, ..
         } = sequence.parts_mut();
@@ -652,7 +646,7 @@ impl<'a> Model<'a> {
             most,
             plan,
             &self.output,
-            |read, kept| self.next_block(next, layer, read, kept, &mut held),
+            |read, kept| self.next_row(next, layer, read, kept, &mut held),
             |row| {
                 let int8 = self.output.takes_int8(self.gpu, 1);
                 let rounded = int8.then(|| self.gpu.rounded_to_int8(row, row.len()));
@@ -706,7 +700,7 @@ impl<'a> Model<'a> {
 
     /// Has the next-token layer read what it has yet to of the trunk's rows that `sequence` keeps,
     /// where that is a few tokens or more; the last pass then stays read.
-    fn catch_up(&self, sequence: &mut Sequence, held: &mut Held<'_, 'a>) -> Result<(), GpuError> {
+    fn catch_up(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
         sequence.settle();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_deref_mut()) else {
@@ -714,7 +708,8 @@ impl<'a> Model<'a> {
         };
         let NextState { layer, rows } = state;
         rows.catch_up(self.gpu, notes, |read, kept| {
-            self.next_block(next, layer, read, kept, held)
+            let streams = self.next_streams(next, read, kept)?;
+            self.keep_next(next, layer, streams, read.start)
         })
     }
 
@@ -727,7 +722,6 @@ impl<'a> Model<'a> {
         streams: &Slice<f32>,
         normed: Option<&Slice<f32>>,
         sequence: &mut Sequence,
-        held: &mut Held<'_, 'a>,
         back: bool,
     ) -> Result<(), GpuError> {
         let Remembered { next, notes, .. } = sequence.parts_mut();
@@ -743,13 +737,52 @@ impl<'a> Model<'a> {
         };
         let NextState { layer, rows } = state;
         rows.keep(self.gpu, notes, tokens, normed, back, |read, kept| {
-            self.next_block(next, layer, read, kept, held)
+            let streams = self.next_streams(next, read, kept)?;
+            self.keep_next(next, layer, streams, read.start)
         })
     }
 
-    /// Runs the next-token layer over the tokens of `read`, each beside its row of the trunk's in
-    /// `kept`; the layer's rows after them, normed for the head.
-    fn next_block(
+    /// The streams from which the next-token layer reads the tokens of `read`, each made of its
+    /// embedding and its row of the trunk's in `kept`.
+    fn next_streams(
+        &self,
+        next: &Next<'a>,
+        read: &behind::Read,
+        kept: &View<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, rows, count) = (self.gpu, &self.kernels.rows, read.tokens.len());
+        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, &read.tokens)?;
+        let int8 = next.pair.takes_int8(gpu, count);
+        let norms = [&*next.enorm, &*next.hnorm];
+        let paired = rows.next_rows(&embedded, kept, norms, self.config.norm_eps, int8)?;
+        next.pair.apply_on_gpu(gpu, paired.tokens())
+    }
+
+    /// Has the next-token layer take in what its later reads need of the tokens from position `start`
+    /// on, which it reads from `streams`.
+    fn keep_next(
+        &self,
+        next: &Next<'a>,
+        state: &mut LayerState,
+        streams: Buffer<f32>,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let mut streams = TokenStreams::new(streams, next.head.width());
+        let (kernels, mixed) = (&self.kernels, &next.layer.mixed);
+        let state = (state, None);
+        mixed.keep(
+            kernels,
+            &self.delta,
+            &self.config,
+            state,
+            &mut streams,
+            start,
+        )
+    }
+
+    /// Has the next-token layer read the tokens of `read`, each beside its row of the trunk's in
+    /// `kept`; its row after the last of them, normed for the head.
+    fn next_row(
         &self,
         next: &Next<'a>,
         state: &mut LayerState,
@@ -757,27 +790,25 @@ impl<'a> Model<'a> {
         kept: &View<f32>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
-        let (gpu, rows, count) = (self.gpu, &self.kernels.rows, read.tokens.len());
-        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, &read.tokens)?;
-        let int8 = next.pair.takes_int8(gpu, count);
-        let norms = [&*next.enorm, &*next.hnorm];
-        let paired = rows.next_rows(&embedded, kept, norms, self.config.norm_eps, int8)?;
-        let streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
-        // The widest rows of a pass, let go before the layer takes its own.
-        drop((embedded, paired));
+        let (gpu, rows, width) = (self.gpu, &self.kernels.rows, next.head.width());
+        let streams = self.next_streams(next, read, kept)?;
+        let (before, last) = next_token::split_last(gpu, streams, width)?;
+        if let Some(before) = before {
+            self.keep_next(next, state, before, read.start)?;
+        }
         let every = Reach {
-            tokens: count,
-            experts: count,
+            tokens: 1,
+            experts: 1,
         };
         let mut pass = Pass {
             model: self,
             first: next.layer.mixed.number,
             reaches: &[every],
-            start: read.start,
+            start: read.start + read.tokens.len() - 1,
             states: slice::from_mut(state),
             steps: &mut [],
             back: false,
-            streams: TokenStreams::new(streams, next.head.width()),
+            streams: TokenStreams::new(last, width),
         };
         if let Some(waiting) = pass.start_block(&next.layer, held)? {
             pass.gather(&next.layer, waiting, held)?;
@@ -829,12 +860,21 @@ impl<'p, 'a> Pass<'p, 'a> {
         mixed.run(kernels, delta, config, state, streams, self.start)
     }
 
-    /// Runs a layer without experts, its mixer alone where nothing reads what it gives.
+    /// Runs the mixer of `mixed` as far as later passes read it, where nothing reads what it gives.
+    fn keep_mixed(&mut self, mixed: &'p Mixed<'a>) -> Result<(), GpuError> {
+        let (model, at) = (self.model, mixed.number - self.first);
+        let (kernels, delta, config) = (&model.kernels, &model.delta, &model.config);
+        let steps = self.steps.get_mut(at).and_then(Option::as_mut);
+        let state = (&mut self.states[at], steps);
+        mixed.keep(kernels, delta, config, state, &mut self.streams, self.start)
+    }
+
+    /// Runs a layer without experts, what later passes read of it alone where nothing reads what it gives.
     fn run_plain(&mut self, layer: &'p Plain<'a>) -> Result<(), GpuError> {
-        self.mix(&layer.mixed, None)?;
         if self.reaches[layer.mixed.number - self.first].experts == 0 {
-            return Ok(());
+            return self.keep_mixed(&layer.mixed);
         }
+        self.mix(&layer.mixed, None)?;
         layer.run_dense(&self.model.kernels, &mut self.streams)
     }
 
@@ -936,12 +976,12 @@ impl<'p, 'a> Pass<'p, 'a> {
 
 impl Family for Model<'_> {
     /// A row of experts is a block's, whose layer has a number of its own among those without experts. The next-token
-    /// layer's, after them, runs again for each draft and catches up on every token of a prompt.
+    /// layer's, after them, runs again for each draft, and on no token as a prompt is read.
     fn runs(&self, row: usize) -> Runs {
         let Some(block) = self.trunk.blocks.get(row) else {
             return Runs {
                 steps: LayerType::Looped,
-                ..Runs::ALL
+                reads: TokenCount(0),
             };
         };
         Runs::of(&self.keeps(), reach::Rows::Last, block.mixed.number)
@@ -1001,6 +1041,6 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         for layer in &block.before {
             self.run_plain(layer)?;
         }
-        self.mix(&block.mixed, None)
+        self.keep_mixed(&block.mixed)
     }
 }
