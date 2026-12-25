@@ -9,10 +9,10 @@ use std::arch::x86_64::{
     _mm_shuffle_epi32, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16, _mm_unpackhi_epi8,
     _mm_unpacklo_epi8, _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
     _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32,
-    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256,
-    _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
+    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x,
+    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi16,
     _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16,
 };
@@ -255,10 +255,20 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn fours([a, b, c, d]: [__m256i; 4]) -> __m256i {
+    unsafe fn fours<const LARGEST: u8>([a, b, c, d]: [__m256i; 4]) -> __m256i {
         let wide = |sums| _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
-        let first = _mm256_hadd_epi32(wide(a), wide(b));
-        _mm256_hadd_epi32(first, _mm256_hadd_epi32(wide(c), wide(d)))
+        if LARGEST <= 31 {
+            // Eight products of at most 31 x 128 fit 16 bits.
+            let (first, last) = (_mm256_hadd_epi16(a, b), _mm256_hadd_epi16(c, d));
+            wide(_mm256_hadd_epi16(first, last))
+        } else if LARGEST <= 63 {
+            // Four products of at most 63 x 128 fit 16 bits.
+            let (first, last) = (_mm256_hadd_epi16(a, b), _mm256_hadd_epi16(c, d));
+            _mm256_hadd_epi32(wide(first), wide(last))
+        } else {
+            let first = _mm256_hadd_epi32(wide(a), wide(b));
+            _mm256_hadd_epi32(first, _mm256_hadd_epi32(wide(c), wide(d)))
+        }
     }
 
     #[inline]

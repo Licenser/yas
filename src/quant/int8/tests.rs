@@ -167,6 +167,28 @@ proptest! {
     }
 }
 
+/// The largest levels with tokens of the largest values, 127 and -128, give the scalar products bit
+/// for bit, so every sum fits the width it is added in.
+#[test]
+fn the_largest_sums_are_the_scalar_sums() {
+    for &kind in KINDS.iter() {
+        let size = BLOCK / kind.format().layout().block * kind.format().layout().bytes;
+        // A value this small has an infinite inverse scale, so it saturates.
+        let tokens = [1.0, -1.0, 1e-40, -1e-40].map(|value| Q8Token::of(kind, &[value; BLOCK]));
+        for byte in 0..=u8::MAX {
+            let row = scaled(kind, vec![byte; size], f16::ONE);
+            let (mut got, mut want) = ([f32::NAN; 4], [f32::NAN; 4]);
+            product(kind).unwrap()(&row, &tokens, &mut got);
+            native::product(kind).unwrap()(&row, &tokens, &mut want);
+            assert_eq!(
+                got.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "{kind} of bytes {byte}"
+            );
+        }
+    }
+}
+
 proptest! {
     /// The products handed out, in vectors where the CPU has them, are the scalar products bit
     /// for bit.

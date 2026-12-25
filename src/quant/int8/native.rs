@@ -142,7 +142,7 @@ impl Simd for Native {
             .sum()
     }
 
-    unsafe fn fours(sums: [i32; 4]) -> [i32; 4] {
+    unsafe fn fours<const LARGEST: u8>(sums: [i32; 4]) -> [i32; 4] {
         sums
     }
 
