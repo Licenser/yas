@@ -2001,7 +2001,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
     __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[ROWS * TILE_STRIDE];
-    __shared__ float x_scales[TOKENS][4], x_sums[SUMMED<Levels> ? TOKENS : 1][4];
+    __shared__ __align__(16) float x_scales[TOKENS][4], x_sums[SUMMED<Levels> ? TOKENS : 1][4];
     __shared__ int16_t x_totals[ADDED<Levels> ? TOKENS : 1][8];
     __shared__ float w_scales[SCALES][ROWS], w_minimums[MINIMUMS ? SCALES : 1][ROWS];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
@@ -2016,26 +2016,23 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     for (int step = first_step; step < last_step; ++step) {
         for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
             const int r = i / 8, chunk = i % 8;
-            int4 values = make_int4(0, 0, 0, 0);
-            if (r < count) {
-                const uint8_t* row = x_row(first_token + r);
-                values = *reinterpret_cast<const int4*>(row + step * 128 + chunk * 16);
-            }
-            *reinterpret_cast<int4*>(xq + r * TILE_STRIDE + chunk * 16) = values;
+            const uint8_t* from = x_row(first_token + min(r, count - 1)) + step * 128 + chunk * 16;
+            int8_t* to = xq + r * TILE_STRIDE + chunk * 16;
             if constexpr (ADDED<Levels>) {
                 constexpr int ONES = 0x01010101;
+                const int4 values = r < count ? *reinterpret_cast<const int4*>(from) : make_int4(0, 0, 0, 0);
+                *reinterpret_cast<int4*>(to) = values;
                 x_totals[r][chunk] = static_cast<int16_t>(
                     __dp4a(values.x, ONES, __dp4a(values.y, ONES, __dp4a(values.z, ONES, __dp4a(values.w, ONES, 0)))));
+            } else {
+                Arch::copy_16(to, from, r < count ? 16 : 0);
             }
         }
         for (int r = threadIdx.x; r < TOKENS; r += blockDim.x) {
             const float* scales = reinterpret_cast<const float*>(x_row(first_token + min(r, count - 1)) + cols);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                x_scales[r][k] = scales[step * 4 + k];
-                if (SUMMED<Levels>) {
-                    x_sums[r][k] = scales[cols / 32 + step * 4 + k];
-                }
+            Arch::copy_16(x_scales[r], scales + step * 4, 16);
+            if (SUMMED<Levels>) {
+                Arch::copy_16(x_sums[r], scales + cols / 32 + step * 4, 16);
             }
         }
         int q[16];
@@ -2054,6 +2051,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                 w_minimums[half * (64 / SCALE) + i][decoded_row] = m[i];
             }
         }
+        Arch::copies_landed();
         __syncthreads();
         if (wm < count) {
 #pragma unroll 1
