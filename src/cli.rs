@@ -287,6 +287,7 @@ pub struct ModelOptions {
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
     /// roomiest GPU alone when none is given.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
+    // TODO: take `all`, for every card in an order that yas finds.
     gpus: Vec<Ordinal>,
 
     /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file
@@ -303,6 +304,7 @@ pub struct ModelOptions {
         default_missing_value = "true",
         value_name = "BOOL"
     )]
+    // TODO: have yas find the precision that pays, out of more than these two.
     full_drafter_precision: bool,
 
     /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none

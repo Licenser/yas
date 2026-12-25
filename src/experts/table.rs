@@ -62,6 +62,7 @@ impl Table {
             gpu.picks_among(&there)
         };
         let one = there().all(|expert| expert.activation == activation);
+        // TODO: a table for each type, where a layer's gates and ups have several.
         if !(one && together(&inner) && together(&downs)) {
             return Ok(None);
         }

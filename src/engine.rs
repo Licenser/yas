@@ -380,6 +380,7 @@ struct Spacing {
 /// turn runs to thousands of tokens.
 const SPACING: Spacing = Spacing {
     front: 256,
+    // TODO: mark the end of shorter instructions too, which several agents share.
     rest: 2048,
     apart: 8192,
 };

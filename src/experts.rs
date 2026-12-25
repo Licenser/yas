@@ -380,6 +380,7 @@ impl<'a> Router<'a> {
 
     /// The bias on `gpu`, which routes the tokens.
     pub(crate) fn bias_on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
+        // TODO: keep one for each card, as this gives any card the first one's.
         if let Some(bias) = self.bias_on_gpu.get() {
             return Ok(bias);
         }

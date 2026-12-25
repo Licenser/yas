@@ -346,6 +346,7 @@ fn experts_add_to_the_output_they_are_given() {
                 let got = held.finish(moe, (&x).into(), early).unwrap();
                 held.end().unwrap();
                 let got = cards[0].download(&got).unwrap();
+                // TODO: fix the split between card and host, which follows measured times.
                 assert_eq!(bits(&got), bits(&want), "{lie}, {tokens} tokens");
             }
         }

@@ -156,6 +156,7 @@ pub(super) struct Seat {
 
 /// The passes whose arriving experts find others ready to make way, unless told otherwise, while
 /// the next to leave are copied back to memory.
+// TODO: have yas find how many second copies pay.
 const PASSES: usize = 8;
 
 /// The layers whose experts memory has places for at least, where some stay on disk: the one that runs,

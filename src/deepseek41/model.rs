@@ -798,6 +798,7 @@ impl<'a> Model<'a> {
             let engram = block.engram.as_ref()?;
             Some(engram.lookup(hashes.expect("a model with an engram hashes")))
         });
+        // TODO: read a single token's rows as soon as its pass starts.
         let mut looked_up = LookedUp::new(gpu, held.lane(), lookups);
         let keeps: Vec<Keeps> = (self.config.layers.iter())
             .map(|layer| keeps(&self.config, layer))

@@ -19,6 +19,7 @@ pub(super) const EARLY_TOKENS: usize = 8;
 
 /// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
 /// all of them run.
+// TODO: find the crossing on the card at hand; an A40's seemed to lie higher.
 pub(crate) const PREFETCH_TOKENS: usize = 1024;
 
 /// The share of a layer's streamed experts that the memory for copies ahead of it holds, the hottest

@@ -140,6 +140,7 @@ impl Watched {
         };
         let cards = over.iter().enumerate().filter(|(_, bytes)| bytes.0 > 0);
         for (card, &bytes) in cards {
+            // TODO: price long passes by their own rates; by a step's a card shows far above 100%.
             counts.ran(device_of(card), sized(bytes), None);
         }
         if let Some((bytes, took)) = host {

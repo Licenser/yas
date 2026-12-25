@@ -2270,6 +2270,7 @@ impl<'a> Held<'_, 'a> {
     #[must_use]
     pub fn picks_here(&self, moe: &Moe, tokens: usize) -> bool {
         let table = || self.state.cards[self.here].table(moe.row).is_some();
+        // TODO: steer picks on the card too, for layers with a bonus.
         let steered = || moe.bonus.is_some() && !self.state.on_cards(moe.row);
         tokens <= STEP_TOKENS && table() && !steered()
     }

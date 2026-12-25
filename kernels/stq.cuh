@@ -141,7 +141,6 @@ __device__ __forceinline__ void stq_finish_row(float* out, const float* sums, St
 
 // Into the rows of `out` that `rows` names, and into a row of `out` for each pick, zeros for one that has no
 // matrix.
-// TODO: add up a layer's picks before one rotation back, where its experts' scales are the same.
 #define STQ_FINISH(Arch)                                                                                           \
     extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows, \
                                                                  int width, int parts, size_t stride) {            \

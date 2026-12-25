@@ -701,6 +701,7 @@ fn profiles(
                 path: path.clone(),
                 source,
             };
+            // TODO: take a drafter with more experts a layer than its model.
             let profile = Profile::from_bytes(&bytes, routed.experts).map_err(unfit)?;
             fits(&profile).map_err(unfit)?;
             Some(profile)

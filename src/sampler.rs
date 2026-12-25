@@ -328,6 +328,7 @@ fn pick(
         return token;
     }
     candidates.clear();
+    // TODO: weigh a whole row faster; another exp may change which token a seed draws.
     candidates.extend(
         (0..)
             .zip(logits)

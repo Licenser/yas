@@ -4672,6 +4672,7 @@ impl Gpu {
 
 /// Runs `alloc`, again after `wait` and then after `hand_back` while the GPU is full: frees still
 /// queued leave a pool's free memory in pieces, joined by waiting for them or by handing it back.
+// TODO: allocate a card's memory once and manage it here, so that no pass waits for it.
 fn retrying<T>(
     mut alloc: impl FnMut() -> Result<T, GpuError>,
     wait: impl FnOnce() -> Result<(), GpuError>,

@@ -61,6 +61,8 @@ pub enum LoadError {
 const TOKEN_MAP: &str = "engram_token_map.weight";
 
 /// The name of the table that layer `layer`'s engram looks rows up in.
+// TODO: read both layers' tables from the one tensor that newer files hold.
+// TODO: read tables in I8, whose rows are 256 values in F8_E4M3 and 8 exponents.
 fn table(layer: usize) -> String {
     format!("blk.{layer}.engram_embd.weight")
 }
