@@ -830,13 +830,56 @@ impl Product {
 /// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
 pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
 
+/// A float row kernel whose warps take several rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowForm {
+    /// Rows of a warp.
+    pub(crate) rows: u32,
+    /// Tokens a warp takes at once.
+    pub(crate) tokens: u32,
+    /// Blocks of it that a multiprocessor holds.
+    pub(crate) resident: u32,
+}
+
+/// The forms of `matrix_<type>_2x2`, `matrix_<type>_4x2` and `matrix_<type>_8x4`.
+pub(crate) const ROW_FORMS: [RowForm; 3] = [
+    RowForm {
+        rows: 2,
+        tokens: 2,
+        resident: 4,
+    },
+    RowForm {
+        rows: 2,
+        tokens: 4,
+        resident: 4,
+    },
+    RowForm {
+        rows: 4,
+        tokens: 8,
+        resident: 2,
+    },
+];
+
+/// The float row kernels whose warps take several rows, a product then costing fewer loads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WarpRows<K = Entry> {
+    /// A kernel for each of [`ROW_FORMS`].
+    pub(crate) kernels: [K; ROW_FORMS.len()],
+    /// Products of a row with a token from which each kernel outruns the one before it.
+    pub(crate) from: [usize; ROW_FORMS.len()],
+    /// Tokens from which a launch of that work takes each kernel.
+    pub(crate) tokens: [usize; ROW_FORMS.len()],
+}
+
 /// The kernels that multiply matrices of one type of floats.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Floats<K = Entry> {
     /// Any tokens, a warp a row.
     pub(crate) rows: K,
-    /// Up to 8 tokens, a warp a row, the blocks sharing them evenly.
+    /// A warp a row, the blocks sharing the tokens evenly: up to 8 tokens, or less work than `warp_rows` takes.
     pub(crate) few: K,
+    /// A warp several rows, from the work and the tokens each form is timed to win at.
+    pub(crate) warp_rows: Option<WarpRows<K>>,
     /// Many tokens in tiles of each of [`TILE_TOKENS`], a block reusing its tokens and rows from shared memory.
     pub(crate) tiled: [K; TILE_TOKENS.len()],
     pub(crate) many: Many<K>,
@@ -850,9 +893,18 @@ impl Floats {
         sharing: impl Fn(Entry, u32) -> Result<L, E>,
     ) -> Result<Floats<L>, E> {
         let [whole, half, quarter] = self.tiled.map(&load);
+        let warp_rows = |forms: WarpRows| {
+            let [first, second, third] = forms.kernels.map(&load);
+            Ok(WarpRows {
+                kernels: [first?, second?, third?],
+                from: forms.from,
+                tokens: forms.tokens,
+            })
+        };
         Ok(Floats {
             rows: load(self.rows)?,
             few: load(self.few)?,
+            warp_rows: self.warp_rows.map(warp_rows).transpose()?,
             tiled: [whole?, half?, quarter?],
             many: self.many.load(load, sharing)?,
         })
@@ -1215,13 +1267,35 @@ const IQ2_S_TABLES: usize = (1024 + 256) * 4;
 #[cfg(feature = "cuda")]
 const IQ1_S_TABLES: usize = 2048 * 4;
 
-/// The product of `$kind`, floats, in the module `$matrix`, of many tokens as `$many`.
+/// `$kind`'s product, floats, in `$matrix`: many tokens as `$many`, several rows a warp from `$from` and `$tokens`.
 macro_rules! floats {
     ($matrix:ident, $kind:ident, $many:expr) => {
+        crate::backend::floats!($matrix, $kind, $many, None)
+    };
+    ($matrix:ident, $kind:ident, $many:expr, from $from:expr, tokens $tokens:expr) => {
+        pastey::paste! {
+            crate::backend::floats!(
+                $matrix,
+                $kind,
+                $many,
+                Some(crate::backend::WarpRows {
+                    kernels: [
+                        $matrix::[<MATRIX_ $kind _2X2>],
+                        $matrix::[<MATRIX_ $kind _4X2>],
+                        $matrix::[<MATRIX_ $kind _8X4>],
+                    ],
+                    from: $from,
+                    tokens: $tokens,
+                })
+            )
+        }
+    };
+    ($matrix:ident, $kind:ident, $many:expr, $warp_rows:expr) => {
         pastey::paste! {
             crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
                 few: $matrix::[<MATRIX_ $kind _FEW>],
+                warp_rows: $warp_rows,
                 tiled: [
                     $matrix::[<TILED_ $kind>],
                     $matrix::[<TILED_ $kind _64>],

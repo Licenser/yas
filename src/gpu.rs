@@ -51,8 +51,8 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, RowShare,
-    SpreadPicked, Stq, TILE_TOKENS,
+    Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, ROW_FORMS,
+    RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -1782,10 +1782,24 @@ impl Gpu {
         many.then_some((kernel, config))
     }
 
-    /// The few-token row kernel for `kind`'s floats, where `tokens` are at most what a warp takes at once.
-    fn few_kernel(&self, kind: WeightType, tokens: u32) -> Option<&Kernel> {
+    /// The even-share row kernel for `kind`'s floats: up to a warp's tokens, or less work than the first form takes.
+    fn few_kernel(&self, kind: WeightType, rows: usize, tokens: usize) -> Option<&Kernel> {
         let floats = self.floats_of(kind)?;
-        (tokens <= TOKENS_PER_WARP).then_some(&floats.few)
+        let forms = floats.warp_rows.as_ref();
+        let little = forms.is_some_and(|forms| rows * tokens < forms.from[0]);
+        (tokens <= TOKENS_PER_WARP as usize || little).then_some(&floats.few)
+    }
+
+    /// The kernel of several rows a warp for `tokens` tokens of a matrix of `kind` with `rows` rows, and its form.
+    fn warp_rows_kernel(
+        &self,
+        kind: WeightType,
+        rows: usize,
+        tokens: usize,
+    ) -> Option<(&Kernel, RowForm)> {
+        let warp_rows = self.floats_of(kind)?.warp_rows.as_ref()?;
+        let at = row_form_for(warp_rows.from, warp_rows.tokens, rows, tokens)?;
+        Some((&warp_rows.kernels[at], ROW_FORMS[at]))
     }
 
     /// The kernel that multiplies any tokens, in f32, with matrices of `kind`.
@@ -4778,6 +4792,24 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
+/// Index in [`ROW_FORMS`] of the last form whose work in `from` a launch has, where it has that form's `least` tokens.
+fn row_form_for(
+    from: [usize; ROW_FORMS.len()],
+    least: [usize; ROW_FORMS.len()],
+    rows: usize,
+    tokens: usize,
+) -> Option<usize> {
+    let form = from.iter().rposition(|&work| rows * tokens >= work)?;
+    (tokens >= least[form]).then_some(form)
+}
+
+/// Blocks sharing the tokens of a launch of `form`: as few groups of a warp's tokens each as the resident blocks allow.
+fn form_blocks(form: RowForm, row_blocks: u32, tokens: u32, multiprocessors: u32) -> u32 {
+    let room = (multiprocessors * form.resident / row_blocks).max(1);
+    let groups = tokens.div_ceil(form.tokens).max(1);
+    groups.div_ceil(groups.div_ceil(room))
+}
+
 /// The tiles of `each` tokens that `rows` rows and `tokens` tokens take.
 fn tiles_of(each: u32, rows: usize, tokens: usize) -> usize {
     rows.div_ceil(TILE_ROWS) * tokens.div_ceil(each as usize)
@@ -5045,6 +5077,8 @@ impl GpuMatrix {
         }
         let x = x.floats().expect("tokens in f32 for products outside f16");
         let tiled = gpu.tiled_kernel(kind, rows, cols, tokens, self.at.start);
+        let warp_rows = gpu.warp_rows_kernel(kind, rows, tokens);
+        let few = gpu.few_kernel(kind, rows, tokens);
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let (kernel, config) = if let Some((kernel, each)) = tiled {
             let config = LaunchConfig {
@@ -5062,15 +5096,18 @@ impl GpuMatrix {
         } else if let Some(in_order) = gpu.in_order_kernel(kind, rows, x.len() / cols) {
             in_order
         } else {
-            let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
-            let tokens_in = tokens.unsigned_abs();
-            let (kernel, token_blocks) = if let Some(kernel) = gpu.few_kernel(kind, tokens_in) {
+            let warp = warp_rows.map_or(1, |(_, form)| form.rows);
+            let row_blocks = (self.rows.unsigned_abs()).div_ceil(ROWS_PER_BLOCK * warp);
+            let (tokens_in, multiprocessors) = (tokens.unsigned_abs(), gpu.multiprocessors);
+            let (kernel, token_blocks) = if let Some((kernel, form)) = warp_rows {
+                let blocks = form_blocks(form, row_blocks, tokens_in, multiprocessors);
+                (kernel, blocks)
+            } else if let Some(kernel) = few {
                 let share = gpu.backend().row_share();
-                let blocks = token_blocks(row_blocks, tokens_in, gpu.multiprocessors, share);
+                let blocks = token_blocks(row_blocks, tokens_in, multiprocessors, share);
                 (kernel, blocks)
             } else {
                 // TODO: time the level types' rows with the floats' split of the tokens.
-                // TODO: time the floats' even share past 8 tokens: faster at 12 and 16, slower at 32 and 64.
                 let blocks = group_blocks(row_blocks, tokens_in, gpu.resident_blocks);
                 (gpu.matrix_kernel(kind), blocks)
             };

@@ -21,6 +21,7 @@ pub(crate) struct Blackwell;
 impl Backend for Blackwell {
     fn product(&self, kind: WeightType) -> Product {
         // TODO: time Ampere's forms and its token count for decoded matrices on a Blackwell card.
+        // TODO: time the float rows' forms on a Blackwell card: their work is Ampere's, timed on an A40.
         Forms.product(kind)
     }
 

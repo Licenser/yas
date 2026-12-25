@@ -5,13 +5,13 @@ use super::{
     INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES,
     OfKind, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS,
     TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
-    each_architecture, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
-    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, tile_for, tiles_of,
-    token_blocks, wider_blocks,
+    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    row_form_for, tile_for, tiles_of, token_blocks, wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
-use crate::backend::{Grouped, Many, RowShare, TILE_TOKENS};
+use crate::backend::{Grouped, Many, ROW_FORMS, RowShare, TILE_TOKENS};
 use crate::deepseek41::fixture::Reference;
 use crate::kernels::Kernel;
 use crate::matrix::{Matrix, Region};
@@ -1996,22 +1996,112 @@ proptest! {
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let got: Vec<u32> = products_on(gpu, &matrix, &x).iter().map(|v| v.to_bits()).collect();
-        let mut row = vec![0.0; cols];
-        let mut want = vec![0; tokens * rows];
-        for r in 0..rows {
-            matrix.row(r, &mut row);
-            for (t, token) in x.chunks_exact(cols).enumerate() {
-                let mut lanes = [0.0_f32; 32];
-                for (col, (w, x)) in row.iter().zip(token).enumerate() {
-                    lanes[col % 32] = w.mul_add(*x, lanes[col % 32]);
+        prop_assert_eq!(got, warp_sums(&matrix, &x));
+    }
+}
+
+/// The bits of `matrix`'s products with `x`'s tokens as a warp a row adds them.
+fn warp_sums(matrix: &Matrix, x: &[f32]) -> Vec<u32> {
+    let (rows, cols) = (matrix.rows(), matrix.cols());
+    let mut row = vec![0.0; cols];
+    let mut sums = vec![0; x.len() / cols * rows];
+    for r in 0..rows {
+        matrix.row(r, &mut row);
+        for (t, token) in x.chunks_exact(cols).enumerate() {
+            let mut lanes = [0.0_f32; 32];
+            for (col, (w, x)) in row.iter().zip(token).enumerate() {
+                lanes[col % 32] = w.mul_add(*x, lanes[col % 32]);
+            }
+            for offset in [16, 8, 4, 2, 1] {
+                lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
+            }
+            sums[t * rows + r] = lanes[0].to_bits();
+        }
+    }
+    sums
+}
+
+/// Each kernel of several rows a warp gives a row and token a warp's sums, with warps and groups of tokens part filled.
+#[test]
+fn warps_of_several_rows_sum_each_row_as_a_warp() {
+    let mut rng = StdRng::seed_from_u64(17);
+    // Most lanes take 6 steps of 32 columns, the first 8 a step more.
+    let (rows, cols, tokens) = (69, 200, 21);
+    for gpu in each_architecture() {
+        for &kind in &KINDS[0] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+            let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let want = warp_sums(&matrix, &x);
+            let weights = gpu.matrix(&matrix).unwrap();
+            let input = gpu.upload(&x).unwrap();
+            let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
+            let Some(warp_rows) = &floats.warp_rows else {
+                continue;
+            };
+            for (kernel, form) in warp_rows.kernels.iter().zip(ROW_FORMS) {
+                let count = u32::try_from(tokens).unwrap();
+                let row_blocks = weights
+                    .rows
+                    .unsigned_abs()
+                    .div_ceil(ROWS_PER_BLOCK * form.rows);
+                for token_blocks in [1, 2, count.div_ceil(form.tokens)] {
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    let blocks = (kernel, (row_blocks, token_blocks), ROWS_PER_BLOCK * 32);
+                    let count = i32::try_from(tokens).unwrap();
+                    products_by(gpu, blocks, &weights, &input, &mut out, count);
+                    let got: Vec<u32> = (gpu.download(&out).unwrap().iter())
+                        .map(|v| v.to_bits())
+                        .collect();
+                    let architecture = gpu.architecture();
+                    assert_eq!(
+                        got, want,
+                        "{form:?} of {kind:?} in {token_blocks} blocks on {architecture:?}"
+                    );
                 }
-                for offset in [16, 8, 4, 2, 1] {
-                    lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
-                }
-                want[t * rows + r] = lanes[0].to_bits();
             }
         }
-        prop_assert_eq!(got, want);
+    }
+}
+
+proptest! {
+    /// A launch of several rows a warp gives its blocks every group of tokens, evenly many each, and all run at once.
+    #[test]
+    fn groups_of_tokens_share_the_blocks_that_run_at_once(
+        form in select(&ROW_FORMS[..]),
+        row_blocks in 1u32..600,
+        tokens in 1u32..3000,
+        multiprocessors in 1u32..200,
+    ) {
+        let blocks = form_blocks(form, row_blocks, tokens, multiprocessors);
+        let groups = tokens.div_ceil(form.tokens);
+        // The kernels' share of a block.
+        let each = groups.div_ceil(blocks);
+        prop_assert!(blocks * each >= groups, "every group");
+        prop_assert!((blocks - 1) * each < groups, "groups for each block");
+        let room = (multiprocessors * form.resident / row_blocks).max(1);
+        prop_assert!(blocks <= room, "{} blocks at once", blocks);
+        prop_assert_eq!(each, groups.div_ceil(room), "as few groups a block as fit");
+    }
+
+    /// More work takes warps of more rows, and a form's least tokens keep a launch from it and give it no other form.
+    #[test]
+    fn more_work_takes_warps_of_more_rows(
+        rows in 1_usize..5000,
+        tokens in 1_usize..2000,
+        more in 0_usize..2000,
+        (first, further, last) in (1_usize..50_000, 0_usize..50_000, 0_usize..50_000),
+        least in [1_usize..12, 1_usize..12, 1_usize..12],
+    ) {
+        let from = [first, first + further, first + further + last];
+        let by_work = row_form_for(from, [1; 3], rows, tokens);
+        prop_assert_eq!(by_work.is_none(), rows * tokens < first);
+        prop_assert!(row_form_for(from, [1; 3], rows, tokens + more) >= by_work);
+        let form = row_form_for(from, least, rows, tokens);
+        prop_assert_eq!(form, by_work.filter(|&form| tokens >= least[form]));
     }
 }
 

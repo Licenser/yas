@@ -15,6 +15,7 @@ pub(crate) struct Ada;
 
 impl Backend for Ada {
     fn product(&self, kind: WeightType) -> Product {
+        // TODO: time the float rows' forms on an Ada card: their work is Ampere's, timed on an A40.
         Ampere.product(kind)
     }
 

@@ -20,6 +20,11 @@ const DECODED_FROM: usize = 1024;
 /// and 128 rows, 32 f16 columns a step.
 const DECODED_SHARED: u32 = 3 * 2 * 128 * 32 * 2;
 
+/// Products of a row with a token from which each of `ROW_FORMS` outruns the one before, timed on an A40 with BF16.
+const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
+/// Tokens from which a launch of that work takes each of `ROW_FORMS`, timed on an A40 with BF16 and f16.
+const WARP_ROWS_TOKENS: [usize; 3] = [3, 8, 8];
+
 /// [`Many::Decoded`] of `$kind`.
 macro_rules! decoded {
     ($kind:ident) => {
@@ -101,8 +106,8 @@ macro_rules! forms {
                 use crate::kernels::$kernels::matrix;
                 match kind {
                     WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
-                    WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
-                    WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
+                    WeightType::F16 => floats!(matrix, F16, decoded!(F16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
+                    WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
                     WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
                     WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),

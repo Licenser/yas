@@ -27,6 +27,11 @@ const Q4_K_NARROW: usize = 2304;
 /// The most columns of a row in `Q5_K` that blocks of 24 warps spread sooner than blocks of 12.
 const Q5_K_NARROW: usize = 3072;
 
+/// Products of a row with a token from which each of `ROW_FORMS` outruns the one before, timed on a 2080 Ti with BF16.
+const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
+/// Tokens from which a launch of that work takes each of `ROW_FORMS`, timed on a 2080 Ti with BF16 and f16.
+const WARP_ROWS_TOKENS: [usize; 3] = [6, 8, 6];
+
 /// [`Many::Decoded`] of `$kind`.
 // TODO: for the int8 types, tiles of 256 tokens below `DECODED_FROM`, of 192 where 256 take over a block's 64 KB.
 macro_rules! decoded {
@@ -142,8 +147,12 @@ impl Backend for Turing {
     fn product(&self, kind: WeightType) -> Product {
         match kind {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
-            WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
-            WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
+            WeightType::F16 => {
+                floats!(matrix, F16, decoded!(F16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+            }
+            WeightType::BF16 => {
+                floats!(matrix, BF16, decoded!(BF16), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+            }
             WeightType::IQ2_XXS => {
                 wider!(IQ2_XXS, few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE))
             }

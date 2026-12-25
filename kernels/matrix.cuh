@@ -299,6 +299,112 @@ FEW_KERNEL(f32, float, )
 FEW_KERNEL(f16, uint16_t, from_f16)
 FEW_KERNEL(bf16, uint16_t, from_bf16)
 
+// Adds this lane's `STEPS` steps from `col` for `B` rows and `N` tokens, loaded first; past the end it loads the last.
+template <int N, int B, int STEPS, typename Value>
+__device__ __forceinline__ void add_rows_steps(float (&sums)[N][B], Value value, const float* x, int row,
+                                               int rows, int cols, int count, int col) {
+    float w[B][STEPS], in[N][STEPS];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            w[b][s] = value(min(row + b, rows - 1), col + 32 * s);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            in[t][s] = x[static_cast<size_t>(min(t, count - 1)) * cols + col + 32 * s];
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                sums[t][b] += w[b][s] * in[t][s];
+            }
+        }
+    }
+}
+
+// Writes `count` of `N` tokens' products with this warp's `B` rows from `row`: `N * B` a step from `N + B` loads.
+template <int N, int B, int STEPS, typename Value>
+__device__ __forceinline__ void rows_products(Value value, int row, const float* x, float* out, int rows,
+                                              int cols, int count) {
+    const int lane = threadIdx.x % 32;
+    float sums[N][B] = {};
+    int col = lane;
+    for (; col + 32 * (STEPS - 1) < cols; col += 32 * STEPS) {
+        add_rows_steps<N, B, STEPS>(sums, value, x, row, rows, cols, count, col);
+    }
+    for (; col < cols; col += 32) {
+        add_rows_steps<N, B, 1>(sums, value, x, row, rows, cols, count, col);
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float sum = warp_sum(sums[t][b]);
+            if (lane == 0 && t < count && row + b < rows) {
+                out[static_cast<size_t>(t) * rows + row + b] = sum;
+            }
+        }
+    }
+}
+
+// `rows_products` for `count` tokens by the smallest of `N`, `N / 2` and `N / 4` tokens that holds them.
+template <int N, int B, int STEPS, typename Value>
+__device__ __forceinline__ void counted_rows_products(Value value, int row, const float* x, float* out,
+                                                      int rows, int cols, int count) {
+    if constexpr (N > 2) {
+        if (count <= N / 2) {
+            counted_rows_products<N / 2, B, STEPS>(value, row, x, out, rows, cols, count);
+            return;
+        }
+    }
+    rows_products<N, B, STEPS>(value, row, x, out, rows, cols, count);
+}
+
+// Writes the products of this warp's `B` rows of floats with its block's share of the tokens, `A` tokens at once.
+template <int A, int B, int STEPS, typename Value>
+__device__ __forceinline__ void rows_a_warp(Value value, const float* x, float* out, int rows, int cols,
+                                            int tokens) {
+    const int row = warp_row() * B;
+    if (row >= rows) {
+        return;
+    }
+    const int groups = (tokens + A - 1) / A;
+    const int share = (groups + gridDim.y - 1) / gridDim.y * A;
+    const int begin = blockIdx.y * share, end = min(tokens, begin + share);
+    for (int first = begin; first < end; first += A) {
+        counted_rows_products<A, B, STEPS>(value, row, x + static_cast<size_t>(first) * cols,
+                                           out + static_cast<size_t>(first) * rows, rows, cols,
+                                           min(A, end - first));
+    }
+}
+
+// Defines `matrix_name_AxB`: `matrix_name` by warps of `B` rows and `A` tokens, with `PER` blocks a multiprocessor.
+#define ROWS_A_WARP(name, Value, from, A, B, STEPS, PER)                                                         \
+    extern "C" __global__ void __launch_bounds__(THREADS, PER)                                                   \
+        matrix_##name##_##A##x##B(const Value* w, const float* x, float* out, int rows, int cols, int tokens) {  \
+        const auto value = [=](int row, int col) { return from(w[static_cast<size_t>(row) * cols + col]); };     \
+        rows_a_warp<A, B, STEPS>(value, x, out, rows, cols, tokens);                                             \
+    }
+
+// A type's kernels of several rows a warp, their steps and blocks as timed with BF16 on an A40 and a 2080 Ti.
+// TODO: time each form's steps and blocks on Ada and Blackwell cards.
+#define ROWS_A_WARP_KERNELS(name, Value, from)                                                                   \
+    ROWS_A_WARP(name, Value, from, 2, 2, 8, 4)                                                                   \
+    ROWS_A_WARP(name, Value, from, 4, 2, 4, 4)                                                                   \
+    ROWS_A_WARP(name, Value, from, 8, 4, 4, 2)
+
+// TODO: time the forms for f32: with BF16's thresholds 3,072 rows of 768 columns lose up to 18% on a 2080 Ti.
+ROWS_A_WARP_KERNELS(f16, uint16_t, from_f16)
+ROWS_A_WARP_KERNELS(bf16, uint16_t, from_bf16)
+
 // Rows of a block of the tiled kernels, and the columns they take a step.
 constexpr int TILE_ROWS = 64, TILE_COLS = 32;
 
