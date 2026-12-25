@@ -2437,7 +2437,6 @@ impl Gpu {
             awaited,
             aside: self.is_aside().then_some(self.multiprocessors),
         };
-        let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
         let mixed = table.is_mixed();
         if mixed {
             self.picked_mixed(table, picks, (rounded, stride), runs, out)?;
@@ -2456,9 +2455,7 @@ impl Gpu {
             let kind = picked::Kind::new(of.kind, spreads.map(|spreads| spreads.tables));
             let by = match picked.by(kind, self.spread_shared) {
                 // Packed rows also share a read among up to four picks of their matrix.
-                PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => PickedBy::Packed {
-                    single: tokens == 1 && !awaited,
-                },
+                PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => picked.packed(kind),
                 by => by,
             };
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
@@ -2469,7 +2466,8 @@ impl Gpu {
                     self.spread_picked((kernel, shared), (table, of), picks, rounded, runs, out)?;
                     continue;
                 }
-                PickedBy::Packed { single } => {
+                PickedBy::Packed { single, lanes } => {
+                    let lanes = u32::try_from(lanes).expect("at most 32 lanes");
                     let kernel = if single {
                         &kernels.picked_packed_single
                     } else {

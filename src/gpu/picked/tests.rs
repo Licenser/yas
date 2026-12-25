@@ -20,6 +20,14 @@ const IQ4_NL: Kind = Kind {
     bytes: 144,
     tables: None,
 };
+const Q2_K: Kind = Kind {
+    bytes: 84,
+    tables: None,
+};
+const Q8_0: Kind = Kind {
+    bytes: 272,
+    tables: None,
+};
 
 /// One token's ten gates and ten ups of Flash-Next, which its downs wait for.
 const FLASH_NEXT_GATES: Picked = Picked {
@@ -71,6 +79,14 @@ const FLASH_DOWNS: Picked = Picked {
     ..FLASH_NEXT_DOWNS
 };
 
+/// One token's six downs of `DeepSeek` 1214.
+const DEEPSEEK_DOWNS: Picked = Picked {
+    rows: 5120,
+    cols: 2304,
+    count: 6,
+    ..FLASH_NEXT_DOWNS
+};
+
 /// `picked` by one token, as `tokens` tokens pick them.
 fn of(tokens: usize, picked: Picked) -> Picked {
     let count = tokens * picked.count;
@@ -82,27 +98,39 @@ fn of(tokens: usize, picked: Picked) -> Picked {
 }
 
 /// Experts' matrices go to the kernels that the models run fastest with: one token's own kernels
-/// spread Flash-Next's gates and ups and pack its downs; Nano's ups keep the few tokens' kernel, as
+/// spread Flash-Next's gates and ups and pack its downs of few bits; Nano's ups keep the few tokens' kernel, as
 /// the mixer beside them would come before the products that wait for them. Rows of 4096 columns or
 /// more take a warp each for one token, and in the types of few bits for several.
 #[test]
 fn experts_take_the_kernels_that_suit_their_layer() {
-    let packed = |single| PickedBy::Packed { single };
+    let packed = |lanes| PickedBy::Packed {
+        single: false,
+        lanes,
+    };
+    let alone = PickedBy::Packed {
+        single: true,
+        lanes: 2,
+    };
     for (picked, kind, by) in [
-        (FLASH_NEXT_DOWNS, IQ4_NL, packed(true)),
-        (FLASH_NEXT_DOWNS, IQ2_S, packed(true)),
-        (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(false)),
-        (NANO_UPS, IQ2_S, packed(false)),
-        (of(2, NANO_UPS), IQ2_S, packed(false)),
+        (FLASH_NEXT_DOWNS, IQ4_NL, alone),
+        (FLASH_NEXT_DOWNS, IQ2_S, alone),
+        (FLASH_NEXT_DOWNS, Q8_0, packed(4)),
+        (DEEPSEEK_DOWNS, IQ3_XXS, packed(4)),
+        (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(2)),
+        (NANO_UPS, IQ2_S, packed(4)),
+        (of(2, NANO_UPS), IQ2_S, packed(4)),
+        (of(3, NANO_UPS), IQ2_S, packed(2)),
+        (of(3, NANO_UPS), Q2_K, packed(2)),
+        (of(8, NANO_UPS), IQ4_NL, packed(4)),
         (NANO_DOWNS, IQ2_S, PickedBy::Rows),
         (of(2, NANO_DOWNS), IQ2_S, PickedBy::Rows),
-        (FLASH_NEXT_GATES, IQ4_NL, packed(false)),
+        (FLASH_NEXT_GATES, IQ4_NL, packed(8)),
         (NANO_DOWNS, IQ4_NL, PickedBy::Rows),
-        (of(2, NANO_DOWNS), IQ4_NL, packed(false)),
+        (of(2, NANO_DOWNS), IQ4_NL, packed(16)),
         (DEEPSEEK_GATES, IQ4_NL, PickedBy::Rows),
-        (of(2, DEEPSEEK_GATES), IQ4_NL, packed(false)),
+        (of(2, DEEPSEEK_GATES), IQ4_NL, packed(16)),
         (DEEPSEEK_GATES, IQ3_XXS, PickedBy::Rows),
-        (of(2, DEEPSEEK_GATES), IQ3_XXS, packed(false)),
+        (of(2, DEEPSEEK_GATES), IQ3_XXS, packed(16)),
         (of(8, DEEPSEEK_GATES), IQ2_S, PickedBy::Rows),
         (of(8, FLASH_DOWNS), IQ2_S, PickedBy::Rows),
         (of(8, NANO_DOWNS), IQ3_XXS, PickedBy::Rows),

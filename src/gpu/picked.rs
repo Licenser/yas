@@ -34,6 +34,14 @@ const WIDE: usize = 4096;
 /// several tokens in the types with spread kernels too.
 const READ_ONCE: usize = 96;
 
+/// Bytes of 256 weights above which 768 packed columns take four lanes for more than [`FEW`] tokens too, and
+/// those from which 640 do, whose last turn then idles; timed on an A40 and a 2080 Ti.
+const LIGHT: usize = 102;
+const HEAVY: usize = 176;
+
+/// Tokens up to which four lanes to 768 packed columns outrun two in every type.
+const FEW: usize = 2;
+
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Picked {
@@ -75,8 +83,8 @@ impl Kind {
 pub(super) enum PickedBy {
     /// Blocks of `shared` bytes of shared memory that spread over the rows of all the matrices.
     Spread { single: bool, shared: usize },
-    /// Blocks of one matrix's rows, [`packed_lanes`] threads to each.
-    Packed { single: bool },
+    /// Blocks of one matrix's rows, `lanes` threads to each.
+    Packed { single: bool, lanes: usize },
     /// Blocks of one matrix's rows, [`single_lanes`] threads to each.
     Rows,
     /// Blocks that each take the rows of as many blocks of [`PickedBy::Rows`] in turn.
@@ -100,10 +108,27 @@ impl Picked {
                 PickedBy::Rows
             };
         }
+        self.packed(of)
+    }
+
+    /// Packed rows of the type `of`.
+    pub(super) fn packed(self, of: Kind) -> PickedBy {
+        let lanes = self.lanes(of);
         // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
-        // launches would come before the products that wait for these.
-        let single = self.tokens == 1 && !self.awaited;
-        PickedBy::Packed { single }
+        // launches would come before the products that wait for these. Timed faster with two lanes.
+        let single = self.tokens == 1 && !self.awaited && lanes == 2;
+        PickedBy::Packed { single, lanes }
+    }
+
+    /// Threads a packed row of the type `of` takes: those of [`packed_lanes`], or four in place of two.
+    fn lanes(self, of: Kind) -> usize {
+        let (steps, lanes) = (self.cols / 64, packed_lanes(self.cols));
+        let four = if steps.is_multiple_of(4) {
+            self.tokens <= FEW || of.bytes > LIGHT
+        } else {
+            steps > 4 && of.bytes >= HEAVY
+        };
+        if four { lanes.max(4) } else { lanes }
     }
 
     /// Whether a warp a row outruns packed rows, which leave no lanes idle and are read once for several tokens.

@@ -86,7 +86,7 @@ pub(crate) struct Turing;
 
 impl Backend for Turing {
     fn product(&self, kind: WeightType) -> Product {
-        match kind {
+        let product = match kind {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
             WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
             WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
@@ -118,13 +118,13 @@ impl Backend for Turing {
             WeightType::IQ1_S => few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES),
             WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
             WeightType::IQ2_S => few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES),
-            WeightType::IQ4_NL => picks_as_few(levels!(
+            WeightType::IQ4_NL => levels!(
                 matrix,
                 IQ4_NL,
                 Many::Tiles,
                 Grouped::Tiles,
                 row_and_tiles!(matrix, IQ4_NL)
-            )),
+            ),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
             WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),
@@ -135,6 +135,11 @@ impl Backend for Turing {
             WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
             WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
             WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
+        };
+        if kind == WeightType::Q2_0 {
+            product
+        } else {
+            picks_as_few(product)
         }
     }
 
