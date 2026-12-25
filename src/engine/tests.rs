@@ -804,6 +804,48 @@ fn a_copy_is_made_at_once_where_a_prompt_waits_for_it() {
     assert_eq!(after(usize::MAX), (all, 0, bytes));
 }
 
+/// A copy that is brought up to date counts all the memory it takes from its first piece on, so that no other copy
+/// begins in it.
+#[test]
+fn copies_stay_in_their_room_while_one_is_brought_up_to_date() {
+    let files = deepseek41_files();
+    let mut tiny = deepseek41(&files, &[]);
+    let model = &mut tiny.model;
+    let read = |last: &[u32]| {
+        having_read(
+            model,
+            &[&[0, 5, 6, 7, 8, 9, 2, 10, 11, 12, 13, 14], last].concat(),
+            &[6],
+        )
+    };
+    let (mut first, mut other) = (read(&[]), read(&[15, 16]));
+    let beside = other.sequence.copy_bytes();
+    while model
+        .save_piece(&mut first.sequence, Bytes::mib(1))
+        .unwrap()
+        .is_some()
+    {}
+    let held = first.sequence.copied();
+    model.forward(&ids(&[40]), &mut first.sequence).unwrap();
+    let mut desk = Desk {
+        model,
+        idle: Idle::new(holding_saved(2, Bytes::mib(64))),
+    };
+    desk.idle.put(other, desk.model);
+    desk.idle.put(first, desk.model);
+    let most = Bytes(held.0 + beside.0 - 64);
+    desk.idle.most = Some(most);
+    let mut copying = Copying::new();
+    while copying.slice(&mut desk) {
+        assert!(
+            desk.idle.taken() <= most,
+            "{:?} of {most:?}",
+            desk.idle.taken()
+        );
+    }
+    assert!(desk.idle.taken() > held, "the first is brought up to date");
+}
+
 /// Where no bound is set, conversations take half of what the model's files leave free, and where
 /// that is little still 8 GiB, or half of what is free; one that is set counts alone.
 #[test]

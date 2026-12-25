@@ -475,13 +475,21 @@ impl<T: Number> Part<T> {
     }
 
     /// Cuts `saved`, the first bytes of what it held before, to those it holds after `at` positions too: of rows
-    /// that grow the first, as those for the positions before `same` are the same.
-    fn keep(&self, at: usize, same: usize, saved: &mut Vec<u8>) {
-        let same = match self.shape {
-            Shape::Rows { per } => (same.min(at) / per) * self.width,
-            _ => 0,
+    /// that grow the first, as those for the positions before `same` are the same. Gives the bytes of memory that
+    /// the copy takes until all it holds is copied again.
+    fn keep(&self, at: usize, same: usize, saved: &mut Vec<u8>) -> Bytes {
+        let held = self.held(at, true).len() * size_of::<T>();
+        let Shape::Rows { per } = self.shape else {
+            // Memory that would stay unwritten in part is given back.
+            if held < saved.len() {
+                *saved = Vec::new();
+            }
+            saved.clear();
+            return Bytes(held);
         };
-        saved.truncate(same * size_of::<T>());
+        let took = saved.len();
+        saved.truncate((same.min(at) / per) * self.width * size_of::<T>());
+        Bytes(held.max(took))
     }
 
     /// The rows an unfinished group of `ratio` has room for.
@@ -795,11 +803,12 @@ enum Doing<'w> {
         end: usize,
     },
     /// Cuts the copy of each part in host memory, the first bytes of what it held, to those that it holds still,
-    /// its rows of the positions before `same` among them.
+    /// its rows of the positions before `same` among them, and counts the memory that the copies take.
     Keep {
         same: usize,
         seen: usize,
         saved: &'w mut Vec<Vec<u8>>,
+        takes: Bytes,
     },
     /// Goes on with `saved`, the first bytes of what part `part` holds, by a `step`, and counts its bytes.
     Save {
@@ -891,11 +900,16 @@ impl Walk<'_> {
                     *end += len;
                 }
             }
-            Doing::Keep { same, seen, saved } => {
+            Doing::Keep {
+                same,
+                seen,
+                saved,
+                takes,
+            } => {
                 if saved.len() == *seen {
                     saved.push(Vec::new());
                 }
-                part.keep(at, *same, &mut saved[*seen]);
+                takes.0 += part.keep(at, *same, &mut saved[*seen]).0;
                 *seen += 1;
             }
             Doing::Save {
@@ -980,6 +994,8 @@ struct Copied<N> {
     /// The memory of the marks that the sequence has let go, for those that the copy lacks: new memory is cleared
     /// page by page as a copy first writes it.
     spare: Vec<Vec<u8>>,
+    /// The memory it takes until it is up to date, though it may hold fewer bytes meanwhile; none from then on.
+    takes: Bytes,
 }
 
 /// A sequence in host memory, with the places it can go back to.
@@ -1384,7 +1400,11 @@ impl<P: Parts> Sequence<P> {
             self.keep_same(copy)?;
         }
         let Copied {
-            saved, done, spare, ..
+            saved,
+            done,
+            spare,
+            takes,
+            ..
         } = copy;
         let mut part = done.unwrap_or(0);
         while let Some(to) = saved.parts.get_mut(part) {
@@ -1410,6 +1430,7 @@ impl<P: Parts> Sequence<P> {
         };
         let Some((n, mark)) = self.marks.iter().enumerate().find(lacks) else {
             spare.clear();
+            *takes = Bytes(0);
             return Ok(None);
         };
         if there(n, mark).is_none() {
@@ -1429,9 +1450,15 @@ impl<P: Parts> Sequence<P> {
             same,
             done,
             spare,
+            takes,
         } = copy;
         saved.next = self.next;
         saved.notes.clone_from(self.parts.notes());
+        let copies = (saved.marks.iter().map(|mark| &mark.held)).chain(&*spare);
+        let marks: [usize; 2] = [
+            copies.map(Vec::len).sum(),
+            self.marks.iter().map(|mark| mark.held.bytes()).sum(),
+        ];
         let held = |at: usize| self.marks.iter().any(|mark| mark.at == at);
         let gone = (saved.marks).extract_if(.., |mark| mark.at > *same || !held(mark.at));
         spare.extend(gone.map(|mark| mark.held));
@@ -1439,8 +1466,11 @@ impl<P: Parts> Sequence<P> {
             same: *same,
             seen: 0,
             saved: &mut saved.parts,
+            takes: Bytes(0),
         };
-        self.walk(None, keep)?;
+        if let Doing::Keep { takes: parts, .. } = self.walk(None, keep)? {
+            *takes = Bytes(parts.0 + marks[0].max(marks[1]));
+        }
         *same = usize::MAX;
         *done = Some(0);
         Ok(())
@@ -1473,6 +1503,7 @@ impl<P: Parts> Sequence<P> {
                 same: 0,
                 done: None,
                 spare: Vec::new(),
+                takes: Bytes(0),
             })
         })
     }
@@ -1482,7 +1513,7 @@ impl<P: Parts> Sequence<P> {
     pub fn copied(&self) -> Bytes {
         (self.copy.as_ref()).map_or(Bytes(0), |copy| {
             let spare: usize = copy.spare.iter().map(Vec::len).sum();
-            Bytes(copy.saved.bytes().0 + spare)
+            Bytes(copy.saved.bytes().0 + spare).max(copy.takes)
         })
     }
 
@@ -1529,6 +1560,7 @@ impl<P: Parts> Sequence<P> {
             same: usize::MAX,
             done: None,
             spare: Vec::new(),
+            takes: Bytes(0),
         }));
         probes::restore_done(self.next());
         Ok(())
