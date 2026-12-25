@@ -48,6 +48,8 @@ default = ["cuda"]
 cuda = ["dep:cudarc"]
 # Intel's GPUs through OpenCL; building its kernels takes a C compiler.
 arc = []
+# Kernels of their own for NVIDIA's GPUs of compute capability 12, the 50 series.
+blackwell = ["cuda"]
 # Static probes for tracers such as bpftrace; see tools/trace/lanes.bt.
 probes = ["dep:probe"]
 # Keeps weights in memory from one run to the next, for repeated tests; see `share-weights --help`.

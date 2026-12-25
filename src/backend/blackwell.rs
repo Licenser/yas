@@ -1,8 +1,13 @@
-//! Compute capability 12: Ampere's kernels in machine code for 12.0, with the token counts measured
-//! on Ampere.
+//! Compute capability 12: Ampere's forms with the token counts measured on Ampere, over Ampere's
+//! kernels in machine code for 12.0, or with the feature `blackwell` over the kernels of
+//! `kernels/blackwell/`.
 
+#[cfg(not(feature = "blackwell"))]
+use super::Ampere as Forms;
+#[cfg(feature = "blackwell")]
+use super::ampere::OnBlackwell as Forms;
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
@@ -16,136 +21,141 @@ pub(crate) struct Blackwell;
 
 impl Backend for Blackwell {
     fn product(&self, kind: WeightType) -> Product {
-        Ampere.product(kind)
+        // TODO: time Ampere's forms and its token count for decoded matrices on a Blackwell card.
+        Forms.product(kind)
     }
 
     fn common(&self) -> Common {
-        Ampere.common()
+        Forms.common()
     }
 
     fn kept_tokens(&self) -> usize {
         // TODO: time a matrix alone and several in a launch on a Blackwell card.
-        Ampere.kept_tokens()
+        // TODO: time Ampere's kept tokens on a Blackwell card.
+        Forms.kept_tokens()
     }
 
     fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
         // TODO: time the warps of a block on a Blackwell card.
-        Ampere.spread_warps(kind, cols)
+        Forms.spread_warps(kind, cols)
     }
 
     fn read_once_from(&self) -> Bytes {
-        Ampere.read_once_from()
+        // TODO: time Ampere's bytes for reading an expert once on a Blackwell card.
+        Forms.read_once_from()
     }
 
     fn streams_apart(&self) -> Range<Bytes> {
         // TODO: time Ampere's sizes on a Blackwell card.
-        Ampere.streams_apart()
+        Forms.streams_apart()
     }
 
     fn row_share(&self) -> RowShare {
         // TODO: Ampere's, timed on an A40; time it on a Blackwell card.
-        Ampere.row_share()
+        Forms.row_share()
     }
 
     fn joined_in_parts(&self) -> Bytes {
         // TODO: time Ampere's size on a Blackwell card.
-        Ampere.joined_in_parts()
+        Forms.joined_in_parts()
     }
 
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
         // TODO: time them on a card of this architecture.
-        Ampere.picked_tokens(kind)
+        Forms.picked_tokens(kind)
     }
 
     fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
         // TODO: time them on a card of this architecture.
-        Ampere.experts_few(kind)
+        Forms.experts_few(kind)
     }
 
     fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
         // TODO: time them on a card of this architecture.
-        Ampere.experts_few_halves(kind)
+        Forms.experts_few_halves(kind)
     }
 
     fn rows(&self) -> Rows {
-        Ampere.rows()
+        Forms.rows()
     }
 
     fn index(&self) -> Index {
-        Ampere.index()
+        Forms.index()
     }
 
     fn score_block(&self) -> ScoreBlock {
-        Ampere.score_block()
+        Forms.score_block()
     }
 
     fn attention(&self) -> Attention {
-        Ampere.attention()
+        Forms.attention()
     }
 
     fn attention_shared(&self) -> AttentionShared {
-        Ampere.attention_shared()
+        Forms.attention_shared()
     }
 
     fn attend_eight(&self) -> Option<[Entry; 2]> {
-        Ampere.attend_eight()
+        // TODO: time Ampere's kernels for eight heads on a Blackwell card.
+        Forms.attend_eight()
     }
 
     fn attend_held(&self) -> Option<AttendHeld> {
         // TODO: time `attend_groups_held` against `attend_groups` on a Blackwell card.
-        Ampere.attend_held()
+        Forms.attend_held()
     }
 
     fn delta(&self) -> Delta {
-        Ampere.delta()
+        Forms.delta()
     }
 
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
         // TODO: time the walk with split value heads on a Blackwell card.
-        Ampere.delta_many(net)
+        // TODO: time Ampere's token counts for the chunked delta net on a Blackwell card.
+        Forms.delta_many(net)
     }
 
     fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
         // TODO: time refused drafts taken back in the scan on a Blackwell card.
-        Ampere.delta_scans_back(net)
+        Forms.delta_scans_back(net)
     }
 
     fn deepseek(&self) -> DeepSeek {
-        Ampere.deepseek()
+        Forms.deepseek()
     }
 
     fn attend_wide(&self) -> AttendWide {
-        Ampere.attend_wide()
+        Forms.attend_wide()
     }
 
     fn index_wide(&self) -> IndexWide {
-        Ampere.index_wide()
+        Forms.index_wide()
     }
 
     fn qwen4(&self) -> Qwen4 {
-        Ampere.qwen4()
+        Forms.qwen4()
     }
 
     fn stq(&self) -> Stq {
-        Ampere.stq()
+        Forms.stq()
     }
 
     fn many_routes(&self) -> ManyRoutes {
-        Ampere.many_routes()
+        Forms.many_routes()
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {
-        Ampere.many_reads()
+        Forms.many_reads()
     }
 
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
         // TODO: time them on this architecture, and the rounds of 2 and of 4 tokens that these and the reads by
         // themselves take in kernels/qwen4.cuh; the counts are an A40's.
-        Ampere.write_reads()
+        Forms.write_reads()
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         // TODO: time Ampere's reads on a Blackwell card.
-        Ampere.reads()
+        Forms.reads()
     }
 }

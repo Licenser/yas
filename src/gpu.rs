@@ -474,6 +474,8 @@ struct Finder {
 const FINDERS: &[Finder] = &[
     #[cfg(feature = "cuda")]
     cuda::FINDER,
+    #[cfg(all(test, feature = "blackwell"))]
+    cuda::BLACKWELL_STAND_INS,
     #[cfg(feature = "arc")]
     cards::FINDER,
 ];

@@ -68,6 +68,19 @@ fn capabilities_get_kernels_that_run_on_them() {
     }
 }
 
+/// The cards that run machine code for 8.6 stand in for Blackwell's, and no others.
+#[cfg(feature = "blackwell")]
+#[test]
+fn cards_that_run_code_for_8_6_stand_in_for_blackwell() {
+    let of = |major, minor| super::blackwell_stand_in(Capability { major, minor });
+    for minor in 6..=9 {
+        assert_eq!(of(8, minor), Some(Architecture::Blackwell), "8.{minor}");
+    }
+    for (major, minor) in [(7, 5), (8, 0), (8, 5), (9, 0), (12, 0)] {
+        assert_eq!(of(major, minor), None, "{major}.{minor}");
+    }
+}
+
 /// Memory stays page-locked for CUDA's GPUs while its lock lives, and is let go when it drops.
 #[test]
 fn memory_is_locked_while_its_lock_lives() {

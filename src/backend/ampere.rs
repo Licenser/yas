@@ -498,3 +498,10 @@ macro_rules! forms {
 pub(crate) struct Ampere;
 
 forms!(Ampere, ampere, AMPERE);
+
+/// These forms over the kernels of `kernels/blackwell/`.
+#[cfg(feature = "blackwell")]
+pub(super) struct OnBlackwell;
+
+#[cfg(feature = "blackwell")]
+forms!(OnBlackwell, blackwell, BLACKWELL);

@@ -63,11 +63,27 @@ impl Architecture {
 /// How yas finds CUDA's GPUs.
 pub(super) const FINDER: Finder = Finder {
     count: || Ok(count()?),
-    listed: || Ok(listed()?),
-    open: |at| open(Ordinal(at)),
+    listed: || Ok(listed(|capability| Architecture::of(capability).ok())?),
+    open: |at| open(Ordinal(at), Architecture::of),
     #[cfg(test)]
     stands_in: |_| Ok(false),
 };
+
+/// How the tests find the cards that stand in for Blackwell's, each of CUDA's GPUs once more.
+#[cfg(all(test, feature = "blackwell"))]
+pub(super) const BLACKWELL_STAND_INS: Finder = Finder {
+    count: || Ok(count()?),
+    listed: || Ok(listed(blackwell_stand_in)?),
+    open: |at| open(Ordinal(at), |_| Ok(Architecture::Blackwell)),
+    stands_in: |_| Ok(true),
+};
+
+/// Blackwell for a card that stands in for one: of compute capability 8.6 to 8.9, which runs
+/// Blackwell's kernels in their machine code for 8.6.
+#[cfg(all(test, feature = "blackwell"))]
+fn blackwell_stand_in(capability: Capability) -> Option<Architecture> {
+    (capability.major == 8 && capability.minor >= 6).then_some(Architecture::Blackwell)
+}
 
 /// Whether `error` says that the GPU had no memory left for an allocation.
 pub(super) fn is_full(DriverError(code): DriverError) -> bool {
@@ -87,23 +103,27 @@ pub(super) fn count() -> Result<usize, DriverError> {
     Ok((0..result::device::get_count()?).count())
 }
 
-/// Each GPU CUDA runs, as it numbers them: its memory, and its architecture where yas has kernels
-/// for it.
-fn listed() -> Result<Vec<Described>, DriverError> {
+/// Each GPU CUDA runs, as it numbers them: its memory, and the architecture `of` gives its compute
+/// capability, where yas has kernels for it.
+fn listed(of: fn(Capability) -> Option<Architecture>) -> Result<Vec<Described>, DriverError> {
     let described = |ordinal| {
         let device = result::device::get(i32::try_from(ordinal).unwrap_or(i32::MAX))?;
         // SAFETY: `device` is a device handle CUDA just gave out.
         let memory = unsafe { result::device::total_mem(device) }?;
-        Ok((memory, Architecture::of(Capability::of(device)?).ok()))
+        Ok((memory, of(Capability::of(device)?)))
     };
     (0..count()?).map(described).collect()
 }
 
-/// Opens the GPU CUDA numbers `ordinal`.
-fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
+/// Opens the GPU CUDA numbers `ordinal`, with the kernels of the architecture `of` gives its
+/// compute capability.
+fn open(
+    ordinal: Ordinal,
+    of: fn(Capability) -> Result<Architecture, GpuError>,
+) -> Result<Opened, GpuError> {
     let context = CudaContext::new(ordinal.0)?;
     keep_freed_memory(&context)?;
-    let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
+    let architecture = of(Capability::of(context.cu_device())?)?;
     let stream = first_stream(&context)?;
     let more = || context.new_stream();
     let streams = [stream, more()?, more()?, more()?];
