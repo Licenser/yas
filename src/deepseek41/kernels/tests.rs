@@ -1,6 +1,6 @@
 use super::{
-    COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Picked, Ring, Split, Turn,
-    averaged,
+    AtOnce, COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Launches, Picked, Ring,
+    Split, Turn, averaged,
 };
 use crate::attention::fours;
 use crate::backend::AttendWide;
@@ -405,6 +405,43 @@ impl Case {
         );
         let rotations = kernels.gpu.upload(&rotations).unwrap();
         attend(&keys, &mut queries, &sinks, &rotations, heads)
+    }
+}
+
+/// Lists longer than a part go in parts while each has room of its own on the GPU, then in two
+/// launches while all blocks of each have it and the lists are no longer than those take, else in
+/// one.
+#[test]
+fn launches_follow_the_blocks_a_gpu_runs_at_once() {
+    let heads = Heads {
+        count: 64,
+        dim: 512,
+        rope: 64,
+        scale: 1.0,
+    };
+    // As an A40 runs them, then as an RTX 2080 Ti.
+    let (ampere, turing) = ((84, 168), (68, 68));
+    // The most tokens in parts and the most in two launches, no more than those where none are.
+    for ((tiles, sums), keys, parts, two) in [
+        (ampere, 64, 0, 0),
+        (ampere, 65, 21, 21),
+        (ampere, 300, 8, 10),
+        (ampere, 640, 4, 8),
+        (ampere, 641, 3, 3),
+        (turing, 64, 0, 0),
+        (turing, 65, 17, 17),
+        (turing, 640, 3, 4),
+        (turing, 641, 3, 3),
+    ] {
+        for tokens in 1..=40 {
+            let want = match tokens {
+                _ if tokens <= parts => Launches::Parts,
+                _ if tokens <= two => Launches::Two,
+                _ => Launches::One,
+            };
+            let got = Launches::of(TokenCount(tokens), heads, keys, AtOnce { tiles, sums });
+            assert_eq!(got, want, "{tokens} tokens, {keys} keys, {tiles} blocks");
+        }
     }
 }
 

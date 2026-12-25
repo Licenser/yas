@@ -307,9 +307,51 @@ fn per_token(tokens: usize) -> LaunchConfig {
 }
 
 /// Whether `count` heads `dim` wide, of which `rope` values turn, are whole blocks of
-/// `attend_tiles`.
+/// `attend_tiles`, which turns values in fours.
 fn tiled(count: usize, dim: usize, rope: usize) -> bool {
-    dim == TILE_DIMS && rope <= TILE_ROPE && count.is_multiple_of(TILE_HEADS)
+    let turned = rope <= TILE_ROPE && rope.is_multiple_of(4);
+    dim == TILE_DIMS && turned && count.is_multiple_of(TILE_HEADS)
+}
+
+/// How the tensor cores attend over tokens' lists of keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launches {
+    /// A block all keys of a token.
+    One,
+    /// A block a part of [`PART_KEYS`] keys, and the parts' merge.
+    Parts,
+    /// The scores, then the sums, by [`Kernels::attend_apart`].
+    Two,
+}
+
+/// Blocks that a GPU runs at once: a multiprocessor each of `attend_tiles` and `attend_scores`, and
+/// of `attend_sums` as many as its shared memory holds.
+#[derive(Clone, Copy, Debug)]
+struct AtOnce {
+    tiles: usize,
+    sums: usize,
+}
+
+impl Launches {
+    /// The soonest for `heads` of `tokens` tokens over lists of `keys` keys: more blocks than one a
+    /// token's 32 heads while all of them run at once.
+    // TODO: time them on Ada and Blackwell, whose blocks are counted as Ampere's.
+    fn of(tokens: TokenCount, heads: Heads, keys: usize, at_once: AtOnce) -> Self {
+        let heads_in_all = tokens.0 as usize * heads.count;
+        let blocks = heads_in_all / TILE_HEADS;
+        let parts = keys.div_ceil(PART_KEYS);
+        if parts > 1 && blocks * parts <= at_once.tiles {
+            return Self::Parts;
+        }
+        let scores = blocks * keys.div_ceil(SCORED_KEYS);
+        let sums = heads_in_all / FEW_TILE_HEADS * (heads.dim / SUMMED_DIMS);
+        let long = (PART_KEYS + 1..=APART_KEYS).contains(&keys);
+        if long && scores <= at_once.tiles && sums <= at_once.sums {
+            Self::Two
+        } else {
+            Self::One
+        }
+    }
 }
 
 impl<'g> Kernels<'g> {
@@ -366,14 +408,12 @@ impl<'g> Kernels<'g> {
                 shared,
                 scores,
                 sums,
-                held,
             } => AttendWide::Tiles {
                 all: gpu.function_sharing(all, shared)?,
                 few: gpu.function_sharing(few, shared)?,
                 shared,
                 scores: gpu.function_sharing(scores, shared)?,
                 sums: gpu.function_sharing(sums, SUMS_SHARED)?,
-                held,
             },
             AttendWide::Parts => AttendWide::Parts,
         };
@@ -800,13 +840,12 @@ impl<'g> Kernels<'g> {
         round: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         if self.in_tiles(heads) {
-            let split = self.tile_split(queries, keys, heads);
             let to = HeadsTo::Groups {
                 count: 1,
                 halves: false,
             };
             return self
-                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, split)
+                .attend_to(queries, keys, sinks, rotations, heads, round, to)
                 .map(HeadRows::into_whole);
         }
         self.rope_rows(queries, rotations, heads.dim, heads.rope, Turn::Forward)?;
@@ -848,10 +887,14 @@ impl<'g> Kernels<'g> {
             "whole groups of heads"
         );
         if self.in_tiles(heads) && groups <= MOST_GROUPS {
-            let split = self.tile_split(queries, keys, heads);
-            if split.is_none() && self.sooner_apart(queries, keys, heads) {
-                return self.attend_apart(queries, keys, sinks, rotations, heads, round, to);
-            }
+            let tokens = TokenCount::of(queries.len() / all);
+            let split = match Launches::of(tokens, heads, keys.stride, self.at_once()) {
+                Launches::Two => {
+                    return self.attend_apart(queries, keys, sinks, rotations, heads, round, to);
+                }
+                Launches::Parts => Some(PART_KEYS),
+                Launches::One => None,
+            };
             return self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, to, split);
         }
         if matches!(to, HeadsTo::Int8 { .. }) {
@@ -883,13 +926,12 @@ impl<'g> Kernels<'g> {
             && tiled(heads.count, heads.dim, heads.rope)
     }
 
-    /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
-    /// a step's parts run at once, a block a multiprocessor, so that a few tokens fill the GPU.
-    fn tile_split(&self, queries: &Slice<f32>, keys: &KeyRows, heads: Heads) -> Option<usize> {
-        let blocks = queries.len() / (heads.dim * TILE_HEADS);
-        let parts = keys.stride.div_ceil(PART_KEYS);
-        let fits = blocks * parts <= self.gpu.multiprocessors() as usize;
-        (parts > 1 && fits).then_some(PART_KEYS)
+    /// The blocks of the tensor cores' attention that the GPU runs at once.
+    fn at_once(&self) -> AtOnce {
+        AtOnce {
+            tiles: self.gpu.multiprocessors() as usize,
+            sums: self.gpu.blocks_sharing(SUMS_SHARED),
+        }
     }
 
     /// [`Kernels::attend_to`] on the tensor cores in f16, a block a token's 32 heads, over an
@@ -1025,20 +1067,6 @@ impl<'g> Kernels<'g> {
         } else {
             (all, TILE_HEADS, *shared)
         }
-    }
-
-    /// Whether [`Kernels::attend_apart`] takes the lists of `keys` and is sooner than one launch for
-    /// the tokens of `queries`, as it is while all blocks of either of its launches run at once.
-    // TODO: time it on Ada and Blackwell, which take the bound of Ampere.
-    fn sooner_apart(&self, queries: &Slice<f32>, keys: &KeyRows, heads: Heads) -> bool {
-        let AttendWide::Tiles { held, .. } = &self.attend_wide else {
-            return false;
-        };
-        let (count, slices) = (queries.len() / heads.dim, heads.dim / SUMMED_DIMS);
-        let scores = count / TILE_HEADS * keys.stride.div_ceil(SCORED_KEYS);
-        let sums = count / FEW_TILE_HEADS * slices;
-        (PART_KEYS + 1..=APART_KEYS).contains(&keys.stride)
-            && scores.max(sums.div_ceil(*held)) <= self.gpu.multiprocessors() as usize
     }
 
     /// [`Kernels::attend_in_tiles`] without a split, bit for bit, in two launches: the scores, a

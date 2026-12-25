@@ -251,7 +251,6 @@ impl Backend for Ampere {
             shared: ATTEND_SHARED,
             scores: deepseek::ATTEND_SCORES,
             sums: deepseek::ATTEND_SUMS,
-            held: 2,
         }
     }
 

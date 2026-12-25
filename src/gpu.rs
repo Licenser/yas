@@ -411,7 +411,7 @@ pub struct Gpu {
     /// The architecture of the kernels loaded.
     architecture: Architecture,
     kernels: Loader,
-    /// Bytes of shared memory a block of the [`Few`] kernels may take.
+    /// Bytes of shared memory of a multiprocessor, all of which a block may take.
     spread_shared: usize,
     /// Blocks of a matrix kernel the whole GPU runs at once.
     resident_blocks: u32,
@@ -1751,6 +1751,11 @@ impl Gpu {
     /// The GPU's multiprocessors, each running at least one block at a time.
     pub(crate) fn multiprocessors(&self) -> u32 {
         self.multiprocessors
+    }
+
+    /// Blocks of `shared` bytes of shared memory each that the GPU's multiprocessors hold at once.
+    pub(crate) fn blocks_sharing(&self, shared: u32) -> usize {
+        self.multiprocessors as usize * (self.spread_shared / shared as usize)
     }
 
     /// Blocks of `threads` threads of `function` the GPU runs at once, at most one a
