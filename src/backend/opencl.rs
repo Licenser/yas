@@ -10,6 +10,7 @@ use super::{
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 
 /// The backend of the OpenCL sources of the variant `$variant`, its groups `$GROUPS`.
 macro_rules! opencl_backend {
@@ -109,6 +110,11 @@ macro_rules! opencl_backend {
             fn read_once_from(&self) -> Bytes {
                 // Ampere's, timed on an A40.
                 Bytes::mib(17)
+            }
+
+            fn joined_streams_from(&self) -> TokenCount {
+                // TODO: time Ampere's count on an Arc card.
+                TokenCount(32)
             }
 
             fn rows(&self) -> Rows {

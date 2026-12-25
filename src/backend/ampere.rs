@@ -9,6 +9,7 @@ use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles.
 const DECODED_FROM: usize = 1024;
@@ -156,6 +157,11 @@ impl Backend for Ampere {
     fn read_once_from(&self) -> Bytes {
         // Timed on an A40 with a third of four tokens' picks repeated.
         Bytes::mib(17)
+    }
+
+    fn joined_streams_from(&self) -> TokenCount {
+        // Timed on an A40 with Mistral 5 Nano's streams: 16 tokens take less apart, 32 joined.
+        TokenCount(32)
     }
 
     fn rows(&self) -> Rows {

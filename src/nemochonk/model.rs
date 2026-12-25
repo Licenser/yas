@@ -820,12 +820,16 @@ impl<'p, 'a> Pass<'p, 'a> {
         layer.run_dense(&self.model.kernels, &mut self.streams)
     }
 
-    /// Runs the mixer of `block` on `x`, its read of the streams, and then the shared expert, whose
-    /// outputs it gives.
-    fn mix_and_share(&mut self, block: &'p Block<'a>, x: Formed) -> Result<Buffer<f32>, GpuError> {
+    /// Runs the mixer of `block`, on `x` as [`Pass::mix`], and then the shared expert, whose outputs it
+    /// gives.
+    fn mix_and_share(
+        &mut self,
+        block: &'p Block<'a>,
+        x: Option<Formed>,
+    ) -> Result<Buffer<f32>, GpuError> {
         let (moe, rows) = (&block.moe, &self.model.kernels.rows);
         let forms = moe.shared.reads(rows.gpu, self.tokens());
-        let x = self.mix_and_read(block, Some(x), forms)?;
+        let x = self.mix_and_read(block, x, forms)?;
         moe.shared.alone_on_gpu(rows, x.tokens())
     }
 
@@ -863,9 +867,15 @@ impl<'p, 'a> Pass<'p, 'a> {
         let (routed, shared) = if let Some(read) = &moe.read {
             // The routed experts read the streams before the mixer writes, so they can run beside it.
             let mixed = &block.mixed;
-            let next = mixed.reads(rows.gpu, &model.config, self.start, tokens);
-            let reads = [(read, forms), (&mixed.read, next)];
-            let [x, next] = self.streams.read_twice(rows, reads)?;
+            let (x, next) = if self.streams.joins(rows) {
+                let next = mixed.reads(rows.gpu, &model.config, self.start, tokens);
+                let reads = [(read, forms), (&mixed.read, next)];
+                let [x, next] = self.streams.read_twice(rows, reads)?;
+                (x, Some(next))
+            } else {
+                // The mixer's read is a launch of its own, which runs beside the experts' first product.
+                (self.streams.read(rows, read, forms)?, None)
+            };
             if held.picks_here(&moe.routed, tokens) {
                 let routed = || moe.start(rows, held, &x, order);
                 rows.gpu

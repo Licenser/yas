@@ -9,6 +9,7 @@ use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
 const DECODED_FROM: usize = 512;
@@ -148,6 +149,11 @@ impl Backend for Turing {
     fn read_once_from(&self) -> Bytes {
         // Timed on a 2080 Ti at 512 and 2048 columns, with a third of four tokens' picks repeated.
         Bytes::mib(13)
+    }
+
+    fn joined_streams_from(&self) -> TokenCount {
+        // Timed on a 2080 Ti with Mistral 5 Nano's streams: 128 tokens take less apart, 256 joined.
+        TokenCount(256)
     }
 
     fn rows(&self) -> Rows {

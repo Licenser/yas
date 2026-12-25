@@ -1,8 +1,12 @@
 //! How Mistral 5's layers read a token's residual streams and write to them: by weights that are the
 //! same for every token.
 
+#[cfg(test)]
+mod tests;
+
 use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice};
 use crate::rows::{RowKernels, StreamRead, StreamWrite};
+use crate::tokens::TokenCount;
 
 /// A read of the streams: their weighted sum, normed.
 pub(super) struct Read {
@@ -44,8 +48,8 @@ impl Read {
 /// A write to the streams: for each, the weights of them all and then that of the update.
 pub(super) struct Write(pub Buffer<f32>);
 
-/// The streams of a pass's tokens. The last write to them waits for the next read, which makes it in its
-/// own launch.
+/// The streams of a pass's tokens. From the token count that the GPU's backend names on, the last write
+/// to them waits for the next read, which makes it in its own launch.
 pub(super) struct TokenStreams<'w> {
     values: Buffer<f32>,
     /// Floats of a token's streams.
@@ -85,6 +89,11 @@ impl<'w> TokenStreams<'w> {
         self.values.len() / self.width
     }
 
+    /// Whether a write waits for the read after it, which then makes both in one launch.
+    pub fn joins(&self, kernels: &RowKernels) -> bool {
+        TokenCount::of(self.tokens()) >= kernels.gpu.backend().joined_streams_from()
+    }
+
     /// Writes the rows of `update`, those `beside` them added, to them by `write`.
     ///
     /// # Errors
@@ -103,7 +112,10 @@ impl<'w> TokenStreams<'w> {
             beside,
             write,
         });
-        Ok(())
+        if self.joins(kernels) {
+            return Ok(());
+        }
+        self.settle(kernels)
     }
 
     /// The rows `read` reads from them, in `forms`.
