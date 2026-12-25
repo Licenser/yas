@@ -313,9 +313,16 @@ impl Queue {
         )
     }
 
-    /// The values of `from`, once the queue's work before is done.
-    pub(super) fn download<T: DeviceRepr>(&self, from: &View<'_, T>) -> Result<Vec<T>, GpuError> {
-        on_api!(QueueOf(queue) = &self.0, ViewOf(from) = &from.0 => Ok(queue.download(from)?))
+    /// Adds the values of `from` to the end of `to`, which has room for them, once the queue's work before is
+    /// done.
+    pub(super) fn download_onto<T: DeviceRepr>(
+        &self,
+        from: &View<'_, T>,
+        to: &mut Vec<T>,
+    ) -> Result<(), GpuError> {
+        on_api!(
+            QueueOf(queue) = &self.0, ViewOf(from) = &from.0 => Ok(queue.download_onto(from, to)?)
+        )
     }
 
     /// Queues the zeroing of `to`.

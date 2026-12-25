@@ -2182,7 +2182,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         let copies = unsafe { copied_within(gpu, &spans, &matrices, &mut memory, WHOLE) };
         let alone: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
         for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
-            let held = gpu.stream.download(&copy.bytes()).unwrap();
+            let held = gpu.download_view(&copy.bytes()).unwrap();
             assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
             for tokens in [1, 33] {
                 let x = gpu.upload(&vec![0.5_f32; tokens * cols]).unwrap();
@@ -2274,11 +2274,7 @@ fn matrices_copied_in_pieces_hold_their_bytes() {
             // SAFETY: the spans outlive the copies.
             let copies = unsafe { copied_within(gpu, &spans, &matrices, &mut memory, piece) };
             for (copy, span) in copies.iter().zip(spans) {
-                assert_eq!(
-                    gpu.stream.download(&copy.bytes()).unwrap(),
-                    span,
-                    "{piece:?}"
-                );
+                assert_eq!(gpu.download_view(&copy.bytes()).unwrap(), span, "{piece:?}");
             }
         }
     }
@@ -2297,7 +2293,7 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
             // SAFETY: the bytes outlive the copy.
             unsafe { copied_within(gpu, &[bytes], &[matrix], &mut memory, WHOLE) }.remove(0)
         };
-        let held = |copy: &GpuMatrix| gpu.stream.download(&copy.bytes()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.download_view(&copy.bytes()).unwrap();
         let (first, second) = (copy(&a), copy(&b));
         assert_eq!((held(&first), held(&second)), (a, b));
         let taken = Arc::as_ptr(&second.memory);
@@ -2335,7 +2331,7 @@ fn parts_fill_matrices_that_share_their_memory() {
             }
         }
         gpu.synchronize().unwrap();
-        let held = |copy: &GpuMatrix| gpu.stream.download(&copy.bytes()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.download_view(&copy.bytes()).unwrap();
         assert_eq!((held(&first), held(&second)), (a, b));
     }
 }
@@ -2408,7 +2404,7 @@ fn matrices_of_many_stages_copy_whole() {
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap();
         let copy = gpu.matrix(&matrix).unwrap();
-        let got = gpu.stream.download(&copy.bytes()).unwrap();
+        let got = gpu.download_view(&copy.bytes()).unwrap();
         let wrong =
             (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
         assert_eq!(
@@ -2440,7 +2436,7 @@ fn parts_copied_from_pinned_memory_make_up_the_matrix() {
             unsafe { gpu.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
         }
         gpu.synchronize().unwrap();
-        let got = gpu.stream.download(&copy.bytes()).unwrap();
+        let got = gpu.download_view(&copy.bytes()).unwrap();
         assert_eq!(got.as_slice(), bytes);
     }
 }
@@ -2564,7 +2560,7 @@ fn untracked_copies_reach_the_work_that_reads_them() {
             gpu.copies.zero(&mut busy.slice_mut(..)).unwrap();
         }
         let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
-        let got = gpu.stream.download(&copy.slice(..)).unwrap();
+        let got = gpu.download_view(&copy.slice(..)).unwrap();
         drop(untracked);
         assert!(gpu.tracks(), "synced again");
         assert!(got == values, "the values as filled");

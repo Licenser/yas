@@ -186,7 +186,9 @@ impl<T> Slice<T> {
 
 impl<T: DeviceRepr> Slice<T> {
     pub(crate) fn to_vec(&self) -> Result<Vec<T>, cl::ClError> {
-        self.queue().download(&self.slice(..))
+        let mut values = host::room_for(self.len);
+        self.queue().download_onto(&self.slice(..), &mut values)?;
+        Ok(values)
     }
 }
 
@@ -420,19 +422,22 @@ impl Queue {
         tracked(&[from.queue, to.queue], &self.0, copy)
     }
 
-    /// The values of `from`, once the queue's work before is done.
-    pub(crate) fn download<T: DeviceRepr>(
+    /// Adds the values of `from` to the end of `to`, which has room for them, once the queue's work before is
+    /// done.
+    pub(crate) fn download_onto<T: DeviceRepr>(
         &self,
         from: &View<'_, T>,
-    ) -> Result<Vec<T>, cl::ClError> {
-        let mut values: Vec<T> = host::room_for(from.len);
-        let (to, bytes) = (values.as_mut_ptr().cast(), from.len * size_of::<T>());
-        // SAFETY: the copy writes the `len` values whole before it returns.
-        let copy = || unsafe { self.0.copy_raw(to, pointer(from.at), bytes, true) };
+        to: &mut Vec<T>,
+    ) -> Result<(), cl::ClError> {
+        let len = to.len() + from.len;
+        let room = &mut to.spare_capacity_mut()[..from.len];
+        let (room, bytes) = (room.as_mut_ptr().cast(), size_of_val(room));
+        // SAFETY: the copy writes the room whole before it returns.
+        let copy = || unsafe { self.0.copy_raw(room, pointer(from.at), bytes, true) };
         tracked(&[from.queue], &self.0, copy)?;
         // SAFETY: as above.
-        unsafe { values.set_len(from.len) };
-        Ok(values)
+        unsafe { to.set_len(len) };
+        Ok(())
     }
 
     /// Queues the zeroing of `to`.

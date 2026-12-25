@@ -2,7 +2,6 @@
 
 use crate::gpu::handles::Waits;
 use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
-use crate::host;
 use cudarc::driver::sys::{self, CU_MEMHOSTALLOC_PORTABLE, CUevent_flags};
 use cudarc::driver::{
     self, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr,
@@ -346,16 +345,22 @@ impl Queue {
         self.now().memcpy_dtod(&from.0, &mut to.0)
     }
 
-    /// The values of `from`, once the queue's work before is done.
-    pub(crate) fn download<T: DeviceRepr>(
+    /// Adds the values of `from` to the end of `to`, which has room for them, once the queue's work before is
+    /// done.
+    pub(crate) fn download_onto<T: DeviceRepr>(
         &self,
         from: &View<'_, T>,
-    ) -> Result<Vec<T>, DriverError> {
-        let mut values = host::room_for(from.0.len());
-        // SAFETY: the copy writes every value, or they are dropped unread.
-        unsafe { values.set_len(from.0.len()) };
-        self.now().memcpy_dtoh(&from.0, &mut values)?;
-        Ok(OnCuda::into_values(values))
+        to: &mut Vec<T>,
+    ) -> Result<(), DriverError> {
+        let len = to.len() + from.0.len();
+        let room = &mut to.spare_capacity_mut()[..from.0.len()];
+        // SAFETY: the room is laid out as so many values, which the copy writes and nothing reads before.
+        let room = unsafe { slice::from_raw_parts_mut(room.as_mut_ptr().cast(), room.len()) };
+        self.now()
+            .memcpy_dtoh::<OnCuda<T>, _, [OnCuda<T>]>(&from.0, room)?;
+        // SAFETY: a copy into memory that is not page-locked is done when it returns.
+        unsafe { to.set_len(len) };
+        Ok(())
     }
 
     /// Queues the zeroing of `to`.

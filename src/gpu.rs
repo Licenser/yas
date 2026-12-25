@@ -3815,10 +3815,28 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
     pub fn download_view<T: DeviceRepr>(&self, values: &View<T>) -> Result<Vec<T>, GpuError> {
+        let mut copy = host::room_for(values.len());
+        self.download_onto(values, &mut copy)?;
+        Ok(copy)
+    }
+
+    /// Waits for the work queued so far, then copies `values` out of GPU memory to the end of `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy or any work queued before it fails.
+    ///
+    /// # Panics
+    ///
+    /// When `to` has no room for them.
+    pub fn download_onto<T: DeviceRepr>(
+        &self,
+        values: &View<T>,
+        to: &mut Vec<T>,
+    ) -> Result<(), GpuError> {
         let bytes = values.num_bytes();
-        let values = self.timed(c"download", bytes, || self.stream.download(values))?;
-        self.report()?;
-        Ok(values)
+        self.timed(c"download", bytes, || self.stream.download_onto(values, to))?;
+        self.report()
     }
 
     /// `len` values in GPU memory that outlasts passes, `values` first and zeros after them.

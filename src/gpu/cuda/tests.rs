@@ -252,7 +252,7 @@ fn memory_goes_from_passes_to_copies_and_back_within_their_pool() {
             drop(memory);
             gpu.synchronize().unwrap();
             assert_eq!(pooled(pool).unwrap()[1], unused - size.0, "a copy holds it");
-            let kept = gpu.stream.download(&copies[0].bytes()).unwrap();
+            let kept = gpu.download_view(&copies[0].bytes()).unwrap();
             assert_eq!(kept, bytes);
 
             drop(copies);
