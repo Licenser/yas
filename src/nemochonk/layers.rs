@@ -4,12 +4,12 @@
 use super::attention::{Attention, Indexer, Kernels, Rows, Shift};
 use super::config::{Config, Feed, Layer, Mixer};
 use super::moe::Moe;
-use super::streams::{Read, Write};
+use super::streams::{Read, TokenStreams, Write};
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{self, Expert, Picking, Router};
-use crate::gpu::{Buffer, DeviceRepr, Formed, Forms, Gpu, GpuError, Slice};
+use crate::gpu::{Buffer, DeviceRepr, Formed, Forms, Gpu, GpuError};
 use crate::probes;
 use crate::products::{self, Written};
 use crate::rows::Score;
@@ -137,34 +137,34 @@ impl<'a> Mixed<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn run(
-        &self,
+    pub fn run<'w>(
+        &'w self,
         kernels: &Kernels,
         delta: &Delta,
         config: &Config,
         (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut Slice<f32>,
+        streams: &mut TokenStreams<'w>,
         start: usize,
     ) -> Result<(), GpuError> {
         let (rows, gpu) = (&kernels.rows, kernels.rows.gpu);
-        let tokens = streams.len() / self.read.width();
+        let tokens = streams.tokens();
         let (y, out) = match (&self.mix, state) {
             (Mix::Delta(net), LayerState::Delta(state)) => {
                 probes::mixer_start(c"delta net", self.number, tokens);
-                let x = self.read.of(rows, streams, net.reads(gpu, tokens))?;
+                let x = streams.read(rows, &self.read, net.reads(gpu, tokens))?;
                 (net.forward(gpu, delta, &x, (state, steps))?, &net.out)
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
                 let forms = attention.reads(gpu, config, start, tokens);
-                let x = self.read.of(rows, streams, forms)?;
+                let x = streams.read(rows, &self.read, forms)?;
                 let y = attention.forward(kernels, config, held, x.tokens(), start)?;
                 (y, &attention.out)
             }
             _ => unreachable!("a layer's state is of its mixer"),
         };
         let update = out.apply_on_gpu(gpu, y.tokens())?;
-        self.write.to(rows, streams, &update, config.dim)?;
+        streams.write(rows, update, None, &self.write)?;
         probes::mixer_done(self.number);
         Ok(())
     }
@@ -210,7 +210,11 @@ impl<'a> Plain<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn run_dense(&self, kernels: &Kernels, streams: &mut Slice<f32>) -> Result<(), GpuError> {
+    pub fn run_dense<'w>(
+        &'w self,
+        kernels: &Kernels,
+        streams: &mut TokenStreams<'w>,
+    ) -> Result<(), GpuError> {
         let Some(Dense {
             read,
             network,
@@ -220,10 +224,10 @@ impl<'a> Plain<'a> {
             return Ok(());
         };
         let rows = &kernels.rows;
-        let tokens = streams.len() / read.width();
-        let x = read.of(rows, streams, network.reads(rows.gpu, tokens))?;
+        let forms = network.reads(rows.gpu, streams.tokens());
+        let x = streams.read(rows, read, forms)?;
         let update = network.alone_on_gpu(rows, x.tokens())?;
-        write.to(rows, streams, &update, read.norm.len())
+        streams.write(rows, update, None, write)
     }
 }
 

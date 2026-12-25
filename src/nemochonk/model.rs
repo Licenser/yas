@@ -9,7 +9,7 @@ use super::config::{Config, ConfigError, Mixer};
 use super::layers::{Block, LayerError, LayerState, Mixed, Next, Plain, Reader, Streams, Trunk};
 use super::memory;
 use super::moe::{FEW, Started};
-use super::streams::Read;
+use super::streams::{Read, TokenStreams};
 use crate::attention::{AttentionKernels, GROUP_DIM};
 use crate::delta::{Delta, DeltaSteps};
 use crate::drafting::behind;
@@ -580,15 +580,15 @@ impl<'a> Model<'a> {
             start,
             states: layers,
             steps: if back { steps } else { &mut [] },
-            streams,
-            width: self.head.width(),
+            streams: TokenStreams::new(streams, self.head.width()),
+            captured: captures,
         };
         let mut none = LookedUp::new(gpu, held.lane(), []);
         pass::run(gpu, &mut pass, &mut none, held, graphs.as_deref_mut())?;
         for layer in &self.trunk.last {
             pass.run_plain(layer)?;
         }
-        let streams = pass.streams;
+        let streams = pass.streams.settled(rows)?;
         sequence.read_to(Position::after(start + count));
         Ok(streams)
     }
@@ -758,13 +758,13 @@ impl<'a> Model<'a> {
             start: read.start,
             states: slice::from_mut(state),
             steps: &mut [],
-            streams,
-            width: next.head.width(),
+            streams: TokenStreams::new(streams, next.head.width()),
+            captured: false,
         };
         if let Some(waiting) = pass.start_block(&next.layer, held)? {
             pass.gather(&next.layer, waiting, held)?;
         }
-        let normed = next.head.of(rows, &pass.streams, Forms::FLOATS)?;
+        let normed = pass.streams.read(rows, &next.head, Forms::FLOATS)?;
         Ok(normed.into_floats())
     }
 }
@@ -794,14 +794,15 @@ struct Pass<'p, 'a> {
     states: &'p mut [LayerState],
     /// By layer from the first, the room for a delta net's steps, where it can be taken back inside.
     steps: &'p mut [Option<DeltaSteps>],
-    streams: Buffer<f32>,
-    /// The floats of a token's streams.
-    width: usize,
+    streams: TokenStreams<'p>,
+    /// Whether a block's work up to its routes may be captured, on the streams as they lie, before the
+    /// rest of the one before it is queued.
+    captured: bool,
 }
 
-impl<'a> Pass<'_, 'a> {
+impl<'p, 'a> Pass<'p, 'a> {
     /// Runs the mixer of `mixed`.
-    fn mix(&mut self, mixed: &Mixed<'a>) -> Result<(), GpuError> {
+    fn mix(&mut self, mixed: &'p Mixed<'a>) -> Result<(), GpuError> {
         let (model, at) = (self.model, mixed.number - self.first);
         let (kernels, delta, config) = (&model.kernels, &model.delta, &model.config);
         let steps = self.steps.get_mut(at).and_then(Option::as_mut);
@@ -810,7 +811,7 @@ impl<'a> Pass<'_, 'a> {
     }
 
     /// Runs a layer without experts, its mixer alone where nothing reads what it gives.
-    fn run_plain(&mut self, layer: &Plain<'a>) -> Result<(), GpuError> {
+    fn run_plain(&mut self, layer: &'p Plain<'a>) -> Result<(), GpuError> {
         self.mix(&layer.mixed)?;
         if self.reaches[layer.mixed.number - self.first].experts == 0 {
             return Ok(());
@@ -819,7 +820,7 @@ impl<'a> Pass<'_, 'a> {
     }
 
     /// Runs the mixer of `block` and then its shared expert, whose outputs it gives.
-    fn mix_and_share(&mut self, block: &Block<'a>) -> Result<Buffer<f32>, GpuError> {
+    fn mix_and_share(&mut self, block: &'p Block<'a>) -> Result<Buffer<f32>, GpuError> {
         let (moe, rows) = (&block.moe, &self.model.kernels.rows);
         let forms = moe.shared.reads(rows.gpu, self.tokens());
         let x = self.mix_and_read(block, forms)?;
@@ -827,21 +828,22 @@ impl<'a> Pass<'_, 'a> {
     }
 
     /// Runs the mixer of `block` and gives what its shared expert reads after it, in `forms`.
-    fn mix_and_read(&mut self, block: &Block<'a>, forms: Forms) -> Result<Formed, GpuError> {
+    fn mix_and_read(&mut self, block: &'p Block<'a>, forms: Forms) -> Result<Formed, GpuError> {
         self.mix(&block.mixed)?;
         probes::moe_start(block.mixed.number, self.tokens());
-        (block.moe.read_shared).of(&self.model.kernels.rows, &self.streams, forms)
+        let rows = &self.model.kernels.rows;
+        self.streams.read(rows, &block.moe.read_shared, forms)
     }
 
     /// How many tokens it runs.
     fn tokens(&self) -> usize {
-        self.streams.len() / self.width
+        self.streams.tokens()
     }
 
     /// Runs `block` up to its routes, and the rest of it where it waits for none.
     fn start_block(
         &mut self,
-        block: &Block<'a>,
+        block: &'p Block<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Waiting<'a>>, GpuError> {
         for layer in &block.before {
@@ -851,7 +853,7 @@ impl<'a> Pass<'_, 'a> {
         let (rows, order) = (&model.kernels.rows, &model.order);
         let forms = moe.reads(rows.gpu, tokens);
         let (routed, shared) = if let Some(read) = &moe.read {
-            let x = read.of(rows, &self.streams, forms)?;
+            let x = self.streams.read(rows, read, forms)?;
             if held.picks_here(&moe.routed, tokens) {
                 // The routed experts read the streams before the mixer, so they run beside it.
                 let routed = || moe.start(rows, held, &x, order);
@@ -877,16 +879,18 @@ impl<'a> Pass<'_, 'a> {
     /// Runs the rest of `block` after the work `waiting`: what its experts give goes to the streams.
     fn gather(
         &mut self,
-        block: &Block<'a>,
+        block: &'p Block<'a>,
         waiting: Waiting<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
         let (model, Waiting { routed, shared }) = (self.model, waiting);
         let rows = &model.kernels.rows;
-        let mut update = block.moe.finish(rows, held, routed, &model.order)?;
-        rows.add(&mut update, &shared)?;
-        let width = model.config.dim;
-        block.write.to(rows, &mut self.streams, &update, width)?;
+        let update = block.moe.finish(rows, held, routed, &model.order)?;
+        self.streams
+            .write(rows, update, Some(shared), &block.write)?;
+        if self.captured {
+            self.streams.settle(rows)?;
+        }
         probes::moe_done(block.mixed.number);
         Ok(())
     }

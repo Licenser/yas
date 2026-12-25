@@ -2,7 +2,7 @@
 //! same for every token.
 
 use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice};
-use crate::rows::{RowKernels, StreamRead};
+use crate::rows::{RowKernels, StreamRead, StreamWrite};
 
 /// A read of the streams: their weighted sum, normed.
 pub(super) struct Read {
@@ -29,31 +29,120 @@ impl Read {
         streams: &Slice<f32>,
         forms: Forms,
     ) -> Result<Formed, GpuError> {
-        let read = StreamRead {
+        kernels.read_streams(streams, &self.as_kernels_take_it(), forms)
+    }
+
+    fn as_kernels_take_it(&self) -> StreamRead<'_> {
+        StreamRead {
             weights: &self.weights,
             norm: &self.norm,
             eps: self.eps,
-        };
-        kernels.read_streams(streams, &read, forms)
+        }
     }
 }
 
 /// A write to the streams: for each, the weights of them all and then that of the update.
 pub(super) struct Write(pub Buffer<f32>);
 
-impl Write {
-    /// Writes the rows of `update`, `width` floats each, to the tokens of `streams`.
+/// The streams of a pass's tokens. The last write to them waits for the next read, which makes it in its
+/// own launch.
+pub(super) struct TokenStreams<'w> {
+    values: Buffer<f32>,
+    /// Floats of a token's streams.
+    width: usize,
+    waiting: Option<Waiting<'w>>,
+}
+
+/// A write that waits: the sum of `update`'s rows and those `beside` them, a row for each token.
+struct Waiting<'w> {
+    update: Buffer<f32>,
+    beside: Option<Buffer<f32>>,
+    write: &'w Write,
+}
+
+impl<'w> TokenStreams<'w> {
+    /// The streams in `values`, `width` floats for each token.
+    pub fn new(values: Buffer<f32>, width: usize) -> Self {
+        Self {
+            values,
+            width,
+            waiting: None,
+        }
+    }
+
+    /// How many tokens they are of.
+    pub fn tokens(&self) -> usize {
+        self.values.len() / self.width
+    }
+
+    /// Writes the rows of `update`, those `beside` them added, to them by `write`.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn to(
-        &self,
+    pub fn write(
+        &mut self,
         kernels: &RowKernels,
-        streams: &mut Slice<f32>,
-        update: &Slice<f32>,
-        width: usize,
+        update: Buffer<f32>,
+        beside: Option<Buffer<f32>>,
+        write: &'w Write,
     ) -> Result<(), GpuError> {
-        kernels.write_streams(streams, update, &self.0, width)
+        self.settle(kernels)?;
+        self.waiting = Some(Waiting {
+            update,
+            beside,
+            write,
+        });
+        Ok(())
+    }
+
+    /// The rows `read` reads from them, in `forms`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn read(
+        &mut self,
+        kernels: &RowKernels,
+        read: &Read,
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
+        let Some(waiting) = self.waiting.take() else {
+            return read.of(kernels, &self.values, forms);
+        };
+        let write = StreamWrite {
+            update: &waiting.update,
+            beside: waiting.beside.as_deref(),
+            weights: &waiting.write.0,
+        };
+        let read = read.as_kernels_take_it();
+        kernels.write_and_read_streams(&mut self.values, &write, &read, forms)
+    }
+
+    /// Makes the write that waits, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn settle(&mut self, kernels: &RowKernels) -> Result<(), GpuError> {
+        let Some(waiting) = self.waiting.take() else {
+            return Ok(());
+        };
+        let (mut update, Write(weights)) = (waiting.update, waiting.write);
+        if let Some(beside) = &waiting.beside {
+            kernels.add(&mut update, beside)?;
+        }
+        let width = update.len() / self.tokens();
+        kernels.write_streams(&mut self.values, &update, weights, width)
+    }
+
+    /// Their values, every write made.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn settled(mut self, kernels: &RowKernels) -> Result<Buffer<f32>, GpuError> {
+        self.settle(kernels)?;
+        Ok(self.values)
     }
 }

@@ -140,6 +140,15 @@ pub struct LayerNorm<'w> {
 /// The most residual streams a token has: the kernels' `MOST_STREAMS`.
 pub(crate) const MOST_STREAMS: usize = 8;
 
+/// A write to the streams of a pass's tokens.
+pub(crate) struct StreamWrite<'w> {
+    /// A row for each token, and those added to them.
+    pub update: &'w Slice<f32>,
+    pub beside: Option<&'w Slice<f32>>,
+    /// For each stream, the weights of them all and then that of the update.
+    pub weights: &'w Slice<f32>,
+}
+
 /// A read of a token's residual streams: their sum, each times its weight, normed to a root mean
 /// square of one and then by `norm`, as wide as a stream.
 #[derive(Clone, Copy, Debug)]
@@ -543,6 +552,57 @@ impl<'g> RowKernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+
+    /// [`RowKernels::write_streams`] of the rows `write` adds up by its weights, and then
+    /// [`RowKernels::read_streams`] of what it wrote, in one launch.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As the two.
+    pub(crate) fn write_and_read_streams(
+        &self,
+        streams: &mut Slice<f32>,
+        write: &StreamWrite,
+        read: &StreamRead,
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
+        let (gpu, count, n) = (self.gpu, read.weights.len(), read.norm.len());
+        let &StreamWrite {
+            update,
+            beside,
+            weights,
+        } = write;
+        assert!(
+            beside.is_none_or(|rows| rows.len() == update.len()),
+            "as many rows beside"
+        );
+        assert!(count <= MOST_STREAMS, "streams the kernel holds");
+        assert!(update.len().is_multiple_of(n), "whole rows");
+        assert_eq!(streams.len(), count * update.len(), "as many streams");
+        assert_eq!(weights.len(), count * (count + 1), "a weight for each");
+        assert!(n.is_multiple_of(READ_AT_ONCE), "whole threads");
+        let tokens = update.len() / n;
+        // SAFETY: write_and_read_streams writes every value of the rows in each form.
+        let mut rows = unsafe { Formed::unwritten(gpu, tokens, n, forms) }?;
+        let config = blocks((tokens, 1));
+        let [count, n] = [count, n].map(int);
+        let mut launch = gpu.launcher(&self.functions.write_and_read_streams);
+        launch.arg(streams).arg(update).arg(beside).arg(weights);
+        launch.arg(read.weights).arg(read.norm);
+        launch.arg(&count).arg(&n).arg(&read.eps);
+        rows.push_to(&mut launch);
+        gpu.timed(c"write_and_read_streams", 0, || {
+            // SAFETY: a block reads and writes its token's streams, reads its rows to write, the
+            // weights and the norm, and writes its token's row in each form.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Launches `norm_rows` over the `len` floats at `from` into those at `to`, the same or others,

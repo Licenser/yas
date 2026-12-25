@@ -125,8 +125,51 @@ inline float4 stream_sums(__global const float* from, const float* by, int count
     return sums;
 }
 
-// Steps through its token's row whose sums a thread of read_streams keeps from its norm to its write.
+// Steps through its token's row whose sums a thread keeps from their norm to their write.
 #define KEPT_SUMS 4
+
+// A read of a token's `count` streams of `n` floats, a multiple of 4, on a block of whole warps, a thread four
+// neighbours a step: their sums, each stream times its float of `by`.
+struct Reading {
+    float by[MOST_STREAMS];
+    float4 kept[KEPT_SUMS];
+    float squares;
+};
+
+inline void begin_reading(struct Reading* read, __global const float* weights, int count) {
+    #pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        read->by[c] = c < count ? weights[c] : 0.0f;
+    }
+    read->squares = 0.0f;
+}
+
+// Takes in the thread's `sums` at step `step`.
+inline void take_sums(struct Reading* read, float4 sums, int step) {
+    read->squares += dot(sums, sums);
+    if (step < KEPT_SUMS) {
+        read->kept[step] = sums;
+    }
+}
+
+// Norms the sums by the `n` floats of `norm` and writes the token's row where write_row does, in every `parts`-th step
+// from step `part` on; those past the steps kept are summed again from the token's streams at `from`.
+inline void write_reading(const struct Reading* read, __global const float* from, __global const float* norm,
+                          size_t token, int count, int n, float eps, int part, int parts, __local float* partial,
+                          __global float* floats, __global ushort* halves, __global uchar* plain,
+                          __global uchar* rotated) {
+    const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
+    const float factor = rsqrt(block_sum(read->squares, partial) / n + eps);
+    for (int step = part; step * stretch < n; step += parts) {
+        const int j = first + step * stretch;
+        float4 values = (float4)(0.0f);
+        if (j < n) {
+            values = step < KEPT_SUMS ? read->kept[step] : stream_sums(from, read->by, count, n, j);
+            values = fmul4_rn(fmul4_rn(values, factor), vload4(0, norm + j));
+        }
+        write_row(values, token, j, n, floats, halves, plain, rotated, 0);
+    }
+}
 
 // Block (token, part), a thread four neighbours of the row: sums the token's `count` streams of `n` floats, a multiple
 // of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
@@ -137,32 +180,15 @@ KERNEL void read_streams(__global const float* streams, __global const float* we
                          __global uchar* plain, __global uchar* rotated) {
     __local float partial[32];
     const size_t token = blockIdx_x;
-    __global const float* from = streams + token * count * n;
-    float by[MOST_STREAMS];
-    #pragma unroll
-    for (int c = 0; c < MOST_STREAMS; ++c) {
-        by[c] = c < count ? weights[c] : 0.0f;
-    }
     const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
-    float4 kept[KEPT_SUMS];
-    float squares = 0.0f;
+    __global const float* from = streams + token * count * n;
+    struct Reading read;
+    begin_reading(&read, weights, count);
     for (int step = 0; first + step * stretch < n; ++step) {
-        const float4 sums = stream_sums(from, by, count, n, first + step * stretch);
-        squares += dot(sums, sums);
-        if (step < KEPT_SUMS) {
-            kept[step] = sums;
-        }
+        take_sums(&read, stream_sums(from, read.by, count, n, first + step * stretch), step);
     }
-    const float factor = rsqrt(block_sum(squares, partial) / n + eps);
-    for (int step = blockIdx_y; step * stretch < n; step += gridDim_y) {
-        const int j = first + step * stretch;
-        float4 values = (float4)(0.0f);
-        if (j < n) {
-            values = step < KEPT_SUMS ? kept[step] : stream_sums(from, by, count, n, j);
-            values = fmul4_rn(fmul4_rn(values, factor), vload4(0, norm + j));
-        }
-        write_row(values, token, j, n, floats, halves, plain, rotated, 0);
-    }
+    write_reading(&read, from, norm, token, count, n, eps, blockIdx_y, gridDim_y, partial, floats, halves, plain,
+                  rotated);
 }
 
 // Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
@@ -189,6 +215,46 @@ KERNEL void write_streams(__global float* streams, __global const float* update,
         }
         vstore2(sum, 0, at + (size_t)to * n);
     }
+}
+
+// Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
+// unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
+// read_streams does.
+KERNEL void write_and_read_streams(__global float* streams, __global const float* update,
+                                   __global const float* beside, __global const float* turns,
+                                   __global const float* weights, __global const float* norm, int count, int n,
+                                   float eps, __global float* floats, __global ushort* halves, __global uchar* plain,
+                                   __global uchar* rotated) {
+    __local float partial[32];
+    const size_t token = blockIdx_x;
+    const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
+    __global float* at = streams + token * count * n;
+    struct Reading read;
+    begin_reading(&read, weights, count);
+    for (int step = 0; first + step * stretch < n; ++step) {
+        const int j = first + step * stretch;
+        float4 held[MOST_STREAMS];
+        #pragma unroll
+        for (int c = 0; c < MOST_STREAMS; ++c) {
+            held[c] = c < count ? vload4(0, at + (size_t)c * n + j) : (float4)(0.0f);
+        }
+        float4 added = vload4(0, update + token * n + j);
+        if (beside != 0) {
+            added = fadd4_rn(added, vload4(0, beside + token * n + j));
+        }
+        float4 sums = (float4)(0.0f);
+        for (int to = 0; to < count; ++to) {
+            __global const float* by = turns + to * (count + 1);
+            float4 turned = fmul4_rn((float4)(by[count]), added);
+            for (int c = 0; c < count; ++c) {
+                turned = fma((float4)(by[c]), held[c], turned);
+            }
+            vstore4(turned, 0, at + (size_t)to * n + j);
+            sums = fma((float4)(read.by[to]), turned, sums);
+        }
+        take_sums(&read, sums, step);
+    }
+    write_reading(&read, at, norm, token, count, n, eps, 0, 1, partial, floats, halves, plain, rotated);
 }
 
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in

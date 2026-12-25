@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <utility>
 
 #include "int8.cuh"
 #include "reduce.cuh"
@@ -96,8 +97,114 @@ __device__ __forceinline__ void write_row(float (&values)[NEIGHBOURS], size_t ro
 // The most residual streams a token has.
 constexpr int MOST_STREAMS = 8;
 
-// Steps through its token's row whose sums a thread of read_streams keeps from its norm to its write.
+// The `count` floats of `from`, zeros past them.
+__device__ __forceinline__ void load_weights(const float* from, int count, float (&weights)[MOST_STREAMS]) {
+#pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        weights[c] = c < count ? from[c] : 0.0f;
+    }
+}
+
+// The thread's values from value `j` on of the `count` streams of `n` floats which lie one after another in `from`.
+__device__ __forceinline__ void load_streams(const float* from, int count, int n, int j,
+                                             float (&held)[MOST_STREAMS][NEIGHBOURS]) {
+#pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        load_neighbours(from + static_cast<size_t>(c) * n, c < count ? n : 0, j, held[c]);
+    }
+}
+
+// Adds to `sums` the values of the `count` streams in `held`, each times its float of `by`.
+__device__ __forceinline__ void add_streams(const float (&held)[MOST_STREAMS][NEIGHBOURS], const auto& by, int count,
+                                            float (&sums)[NEIGHBOURS]) {
+#pragma unroll
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+#pragma unroll
+        for (int c = 0; c < MOST_STREAMS; ++c) {
+            sums[k] = c < count ? fmaf(by[c], held[c][k], sums[k]) : sums[k];
+        }
+    }
+}
+
+// Steps through its token's row whose sums a thread keeps from their norm to their write.
 constexpr int KEPT_SUMS = 4;
+
+// A read of a token's `count` streams of `n` floats on a block of whole warps, a thread four neighbours a step: their
+// sums, each stream times its float of `by`, normed by the `n` floats of `norm`.
+struct StreamRead {
+    float by[MOST_STREAMS];
+    float kept[KEPT_SUMS][NEIGHBOURS];
+    float squares;
+
+    __device__ __forceinline__ StreamRead(const float* weights, int count) : squares(0.0f) {
+        load_weights(weights, count, by);
+#pragma unroll
+        for (int step = 0; step < KEPT_SUMS; ++step) {
+#pragma unroll
+            for (int k = 0; k < NEIGHBOURS; ++k) {
+                kept[step][k] = 0.0f;
+            }
+        }
+    }
+
+    // Takes in the thread's values of the streams, `held`, at step `STEP`, one past those kept where none is.
+    template <int STEP>
+    __device__ __forceinline__ void take(const float (&held)[MOST_STREAMS][NEIGHBOURS], int count) {
+        float sums[NEIGHBOURS] = {0.0f, 0.0f, 0.0f, 0.0f};
+        add_streams(held, by, count, sums);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            squares = fmaf(sums[k], sums[k], squares);
+            if constexpr (STEP < KEPT_SUMS) {
+                kept[STEP][k] = sums[k];
+            }
+        }
+    }
+
+    // Writes the token's row where write_row does, in every `parts`-th step from step `part` on; the sums past the
+    // steps kept are made again from the token's streams at `from`.
+    __device__ __forceinline__ void write(const float* from, const float* norm, size_t token, int count, int n,
+                                          float eps, int part, int parts, float* floats, __half* halves,
+                                          uint8_t* plain, uint8_t* rotated) {
+        const int first = threadIdx.x * NEIGHBOURS, stretch = blockDim.x * NEIGHBOURS;
+        const float factor = rsqrtf(block_sum(squares) / n + eps);
+        const auto put = [&](int j, float(&values)[NEIGHBOURS]) {
+            float scales[NEIGHBOURS];
+            load_neighbours(norm, n, j, scales);
+#pragma unroll
+            for (int k = 0; k < NEIGHBOURS; ++k) {
+                values[k] = __fmul_rn(__fmul_rn(values[k], factor), scales[k]);
+            }
+            write_row(values, token, j, n, floats, halves, plain, rotated, nullptr);
+        };
+#pragma unroll
+        for (int step = 0; step < KEPT_SUMS; ++step) {
+            if (step % parts == part && step * stretch < n) {
+                put(first + step * stretch, kept[step]);
+            }
+        }
+        for (int step = KEPT_SUMS; step * stretch < n; ++step) {
+            if (step % parts == part) {
+                float held[MOST_STREAMS][NEIGHBOURS], sums[NEIGHBOURS] = {0.0f, 0.0f, 0.0f, 0.0f};
+                load_streams(from, count, n, first + step * stretch, held);
+                add_streams(held, by, count, sums);
+                put(first + step * stretch, sums);
+            }
+        }
+    }
+};
+
+// Runs `at` for each of the steps in which a block's threads take four neighbours each of a row of `n` floats, those
+// whose sums are kept by their number.
+__device__ __forceinline__ void each_step(int n, const auto& at) {
+    const int first = threadIdx.x * NEIGHBOURS, stretch = blockDim.x * NEIGHBOURS;
+    [&]<int... STEP>(std::integer_sequence<int, STEP...>) {
+        ((first + STEP * stretch < n ? at.template operator()<STEP>(first + STEP * stretch) : void()), ...);
+    }(std::make_integer_sequence<int, KEPT_SUMS>{});
+    for (int j = first + KEPT_SUMS * stretch; j < n; j += stretch) {
+        at.template operator()<KEPT_SUMS>(j);
+    }
+}
 
 // Block (token, part), a thread four neighbours of the row: sums the token's `count` streams of `n` floats, a multiple
 // of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
@@ -108,72 +215,13 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                  float* floats, __half* halves, uint8_t* plain, uint8_t* rotated) {
     const size_t token = blockIdx.x;
     const float* from = streams + token * count * n;
-    float by[MOST_STREAMS];
-#pragma unroll
-    for (int c = 0; c < MOST_STREAMS; ++c) {
-        by[c] = c < count ? weights[c] : 0.0f;
-    }
-    const auto sum = [&](int j, float(&sums)[NEIGHBOURS]) {
+    StreamRead read(weights, count);
+    each_step(n, [&]<int STEP>(int j) {
         float held[MOST_STREAMS][NEIGHBOURS];
-#pragma unroll
-        for (int c = 0; c < MOST_STREAMS; ++c) {
-            load_neighbours(from + static_cast<size_t>(c) * n, c < count ? n : 0, j, held[c]);
-        }
-#pragma unroll
-        for (int k = 0; k < NEIGHBOURS; ++k) {
-            sums[k] = 0.0f;
-#pragma unroll
-            for (int c = 0; c < MOST_STREAMS; ++c) {
-                sums[k] = c < count ? fmaf(by[c], held[c][k], sums[k]) : sums[k];
-            }
-        }
-    };
-    const int first = threadIdx.x * NEIGHBOURS, stretch = blockDim.x * NEIGHBOURS;
-    float kept[KEPT_SUMS][NEIGHBOURS];
-    float squares = 0.0f;
-#pragma unroll
-    for (int step = 0; step < KEPT_SUMS; ++step) {
-        const int j = first + step * stretch;
-        if (j < n) {
-            sum(j, kept[step]);
-#pragma unroll
-            for (int k = 0; k < NEIGHBOURS; ++k) {
-                squares = fmaf(kept[step][k], kept[step][k], squares);
-            }
-        }
-    }
-    for (int j = first + KEPT_SUMS * stretch; j < n; j += stretch) {
-        float sums[NEIGHBOURS];
-        sum(j, sums);
-#pragma unroll
-        for (int k = 0; k < NEIGHBOURS; ++k) {
-            squares = fmaf(sums[k], sums[k], squares);
-        }
-    }
-    const float factor = rsqrtf(block_sum(squares) / n + eps);
-    const auto write = [&](int j, float(&values)[NEIGHBOURS]) {
-        float scales[NEIGHBOURS];
-        load_neighbours(norm, n, j, scales);
-#pragma unroll
-        for (int k = 0; k < NEIGHBOURS; ++k) {
-            values[k] = __fmul_rn(__fmul_rn(values[k], factor), scales[k]);
-        }
-        write_row(values, token, j, n, floats, halves, plain, rotated, nullptr);
-    };
-    const int parts = gridDim.y, part = blockIdx.y;
-#pragma unroll
-    for (int step = 0; step < KEPT_SUMS; ++step) {
-        if (step % parts == part && step * stretch < n) {
-            write(first + step * stretch, kept[step]);
-        }
-    }
-    for (int step = KEPT_SUMS; step * stretch < n; ++step) {
-        if (step % parts == part) {
-            float sums[NEIGHBOURS];
-            sum(first + step * stretch, sums);
-            write(first + step * stretch, sums);
-        }
-    }
+        load_streams(from, count, n, j, held);
+        read.take<STEP>(held, count);
+    });
+    read.write(from, norm, token, count, n, eps, blockIdx.y, gridDim.y, floats, halves, plain, rotated);
 }
 
 // Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
@@ -204,6 +252,46 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
         }
         at[to * apart] = sum;
     }
+}
+
+// Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
+// unless null, to its streams by the weights `turns` as write_streams does, and reads them by `weights` and `norm` as
+// read_streams does.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    write_and_read_streams(float* streams, const float* update, const float* beside, const float* turns,
+                           const float* weights, const float* norm, int count, int n, float eps, float* floats,
+                           __half* halves, uint8_t* plain, uint8_t* rotated) {
+    const size_t token = blockIdx.x;
+    float* at = streams + token * count * n;
+    StreamRead read(weights, count);
+    each_step(n, [&]<int STEP>(int j) {
+        float held[MOST_STREAMS][NEIGHBOURS], added[NEIGHBOURS], turned[MOST_STREAMS][NEIGHBOURS];
+        load_streams(at, count, n, j, held);
+        load_neighbours(update + token * n, n, j, added);
+        if (beside != nullptr) {
+            float more[NEIGHBOURS];
+            load_neighbours(beside + token * n, n, j, more);
+#pragma unroll
+            for (int k = 0; k < NEIGHBOURS; ++k) {
+                added[k] = __fadd_rn(added[k], more[k]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < MOST_STREAMS; ++c) {
+            const float* by = turns + c * (count + 1);
+#pragma unroll
+            for (int k = 0; k < NEIGHBOURS; ++k) {
+                turned[c][k] = c < count ? __fmul_rn(by[count], added[k]) : 0.0f;
+            }
+            if (c < count) {
+                add_streams(held, by, count, turned[c]);
+                *reinterpret_cast<float4*>(at + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
+                                                                                 turned[c][2], turned[c][3]};
+            }
+        }
+        read.take<STEP>(turned, count);
+    });
+    read.write(at, norm, token, count, n, eps, 0, 1, floats, halves, plain, rotated);
 }
 
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in

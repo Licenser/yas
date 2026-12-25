@@ -680,6 +680,16 @@ impl<'a, 'b: 'a, T> Arg<'a> for Option<&'b mut Buffer<T>> {
     }
 }
 
+/// Null where there is no memory.
+impl<'a, 'b: 'a, T> Arg<'a> for Option<&'b Slice<T>> {
+    fn push(self, launch: &mut Launch<'a>) {
+        match self {
+            Some(slice) => slice.push(launch),
+            None => (&0_u64).push(launch),
+        }
+    }
+}
+
 /// Memory of the work's queue freed during untracked passes, for the allocations of the next.
 struct Spare {
     stream: Queue,
