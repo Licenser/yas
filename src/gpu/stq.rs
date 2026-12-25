@@ -8,7 +8,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::handles::{Function, Launch};
+use super::handles::{Dependent, Function};
 use super::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, MatrixTable, Slice,
     TokenPicks,
@@ -411,11 +411,11 @@ impl StqKernels<'_> {
     }
 
     /// A launch of `function`, which sums: a dependent of the kernel before it where `ahead`.
-    fn sums<'a>(&'a self, function: &'a Function, ahead: bool) -> Launch<'a> {
+    fn sums<'a>(&'a self, function: &'a Function, ahead: bool) -> Dependent<'a> {
         if ahead {
             self.gpu.dependent_launcher(function)
         } else {
-            self.gpu.launcher(function)
+            self.gpu.launcher(function).into()
         }
     }
 

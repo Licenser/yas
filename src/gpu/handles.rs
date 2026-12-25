@@ -741,15 +741,6 @@ impl<'a> Launch<'a> {
         )
     }
 
-    /// [`Launch::on`] as a dependent of the kernels queued before it, which may start while they
-    /// run, where the API has such launches; the queue's uses of memory are in the caller's order.
-    pub(super) fn dependent_on(queue: &'a Queue, function: &'a Function) -> Self {
-        on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
-            Cuda(queue, function) { cuda::Launch::dependent_on(queue, function).into() }
-            OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
-        )
-    }
-
     /// Adds `arg` as the kernel's next argument.
     pub(crate) fn arg(&mut self, arg: impl Arg<'a>) -> &mut Self {
         arg.push(self);
@@ -779,8 +770,7 @@ impl<'a> Launch<'a> {
     ///
     /// # Safety
     ///
-    /// The arguments are those the kernel takes, and it stays within the memory they give it. A
-    /// dependent's kernel waits for those queued before it, then writes, and reads what they wrote.
+    /// The arguments are those the kernel takes, and it stays within the memory they give it.
     ///
     /// # Errors
     ///
@@ -789,6 +779,48 @@ impl<'a> Launch<'a> {
         // SAFETY: as the caller ensures.
         on_api!(LaunchOf(launch) = &mut self.0 => unsafe { launch.launch(config) }?);
         Ok(())
+    }
+}
+
+/// A launch of a kernel that waits itself for the kernels queued before it.
+pub(crate) struct Dependent<'a>(Launch<'a>);
+
+impl<'a> Dependent<'a> {
+    /// A launch of `function` on `queue` that may start while the kernels queued before it run,
+    /// where the API has such launches; the queue's uses of memory are in the caller's order.
+    pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
+        Self(on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
+            Cuda(queue, function) { cuda::Launch::dependent_on(queue, function).into() }
+            OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
+        ))
+    }
+
+    /// Adds `arg` as the kernel's next argument.
+    pub(crate) fn arg(&mut self, arg: impl Arg<'a>) -> &mut Self {
+        arg.push(&mut self.0);
+        self
+    }
+
+    /// Queues the kernel on `config`'s grid.
+    ///
+    /// # Safety
+    ///
+    /// As [`Launch::launch`]; the kernel waits for those queued before it, then writes, and reads
+    /// what they wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the launch.
+    pub(crate) unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), GpuError> {
+        // SAFETY: as the caller ensures.
+        unsafe { self.0.launch(config) }
+    }
+}
+
+/// `launch` of such a kernel, which starts behind all the work queued before it.
+impl<'a> From<Launch<'a>> for Dependent<'a> {
+    fn from(launch: Launch<'a>) -> Self {
+        Self(launch)
     }
 }
 

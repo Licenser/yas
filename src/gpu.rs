@@ -33,7 +33,7 @@ pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
-use handles::{Host, Waits};
+use handles::{Dependent, Host, Waits};
 use picked::{Picked, PickedBy};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
@@ -4450,12 +4450,12 @@ impl Gpu {
 
     /// As [`Gpu::launcher`], of a kernel that waits itself for the kernels queued before it, as a
     /// dependent of them where [`Gpu::starts_dependents`].
-    pub(crate) fn dependent_launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
+    pub(crate) fn dependent_launcher<'a>(&'a self, function: &'a Function) -> Dependent<'a> {
         // TODO: launch the other rows of kernels as dependents, a token's dense products first.
         if self.starts_dependents() {
-            Launch::dependent_on(&self.stream, function)
+            Dependent::on(&self.stream, function)
         } else {
-            self.launcher(function)
+            self.launcher(function).into()
         }
     }
 

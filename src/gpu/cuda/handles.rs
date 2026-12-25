@@ -604,16 +604,11 @@ impl<'a> Launch<'a> {
         &mut self,
         config: LaunchConfig,
     ) -> Result<(), GpuError> {
-        match self {
-            Self::Plain(launch) => {
-                // SAFETY: as the caller ensures.
-                unsafe { launch.launch_cooperative(config.into()) }?;
-            }
-            Self::Dependent(launch) => {
-                // SAFETY: as the caller ensures.
-                unsafe { launch.launch_cooperative(config) }?;
-            }
-        }
+        let Self::Plain(launch) = self else {
+            unreachable!("a cooperative launch is a plain one");
+        };
+        // SAFETY: as the caller ensures.
+        unsafe { launch.launch_cooperative(config.into()) }?;
         Ok(())
     }
 
@@ -651,28 +646,6 @@ impl Dependent<'_> {
             Argument::Memory(address) => ptr::from_mut(address).cast(),
         });
         values.collect()
-    }
-
-    /// Queues the kernel on `config`'s grid behind the kernels queued before it: all blocks of a
-    /// cooperative launch run at once.
-    ///
-    /// # Safety
-    ///
-    /// As [`Launch::launch`].
-    unsafe fn launch_cooperative(&mut self, config: LaunchConfig) -> Result<(), DriverError> {
-        self.queue.bind()?;
-        let mut values = self.values();
-        // SAFETY: the values are live through the call; the rest as the caller ensures.
-        unsafe {
-            result::launch_cooperative_kernel(
-                self.function.0.cu_function(),
-                config.grid_dim,
-                config.block_dim,
-                config.shared_mem_bytes,
-                self.queue.0.cu_stream(),
-                &mut values,
-            )
-        }
     }
 
     /// Queues the kernel on `config`'s grid, to start once every block of the kernel queued before
