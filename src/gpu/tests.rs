@@ -774,7 +774,7 @@ proptest! {
         one_row: bool,
         awaited: bool,
         runs in 1..=2_usize,
-        // Up to three blocks' rows, as a block takes 64 of four lanes each.
+        // Up to five blocks' rows, as a block takes 32 of four lanes each.
         rows in 1..=130_usize,
         // Rows of 4096 columns or more have a choice of kernel of their own.
         steps in prop_oneof![3 => 1..=18_usize, 1 => select(vec![32_usize, 40])],

@@ -805,7 +805,7 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
         few_product_##name(w, rows_of, rows, cols, blockIdx_x, count, &row, sums);                                 \
         write_few(sums, count, single_lanes(cols), row, rows, to, rows);                                           \
     }                                                                                                              \
-    KERNEL_OF(256)                                                                                                 \
+    KERNEL_OF(128)                                                                                                 \
     void int8_picked_##name##_8(__global const ulong* table, __global const uint* picks, __global const uchar* x,  \
                                 __global float* out, int rows, int cols, int x_stride, int per_row, int count,     \
                                 int span, int lanes) {                                                             \
@@ -819,7 +819,7 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
         shared_products_##name(w, same, naming, x, out + (size_t)(m - pick) * rows, rows, cols, x_stride, per_row, \
                                lanes);                                                                             \
     }                                                                                                              \
-    KERNEL_OF(256)                                                                                                 \
+    KERNEL_OF(128)                                                                                                 \
     void int8_picked_##name##_packed_1(__global const ulong* table, __global const uint* picks,                    \
                                        __global const uchar* x, __global float* out, int rows, int cols,           \
                                        int x_stride, int per_row, int count, int span, int lanes) {                \

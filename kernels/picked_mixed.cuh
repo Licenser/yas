@@ -45,11 +45,8 @@ __device__ __forceinline__ void mixed_products(const MixedPicks& from, const uns
         multiplied.template operator()<Mxfp4Levels>(from.mxfp4, from.plain);
 }
 
-// Threads of a block of the mixed kernels.
-constexpr int MIXED_THREADS = 128;
-
 #define PICKED_MIXED(tokens, ONE)                                                                                 \
-    extern "C" __global__ void __launch_bounds__(MIXED_THREADS)                                                   \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                  \
         int8_picked_mixed_##tokens(const __grid_constant__ MixedPicks from, const unsigned* picks, float* out,    \
                                    int rows, int cols, int x_stride, int per_row, int count, int span,            \
                                    int lanes) {                                                                   \

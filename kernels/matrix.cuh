@@ -2295,8 +2295,8 @@ __device__ __forceinline__ void packed_products(const typename Levels::Block* w,
     }
 }
 
-// Threads of a block of the packed picked kernel.
-constexpr int PACKED_THREADS = 256;
+// Threads of a block of the packed picked kernels, timed against 256.
+constexpr int PACKED_THREADS = 128;
 
 // `packed_products` of `w` with the int8 rows of the `naming` picks `same`, at most `FEW_TOKENS`, its rows decoded once for
 // each four.
@@ -2339,9 +2339,6 @@ __device__ __forceinline__ void picked_products(const typename Levels::Block* co
     float* to = out + static_cast<size_t>(m - pick) * rows;
     shared_products<Levels>(w, same, naming, x, to, rows, cols, x_stride, per_row, lanes);
 }
-
-// Threads of a block of `picked_once`: smaller blocks finish Flash-Next's downs sooner on an A40.
-constexpr int PACKED_SINGLE_THREADS = 128;
 
 // `picked_products` for one token, whose picks each name a matrix: with registers for its products alone.
 template <typename Levels>
@@ -2428,7 +2425,7 @@ __device__ __forceinline__ void picked_once(const typename Levels::Block* const*
                                int lanes) {                                                                      \
         picked_products<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);        \
     }                                                                                                            \
-    extern "C" __global__ void __launch_bounds__(PACKED_SINGLE_THREADS)                                          \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                 \
         int8_picked_##name##_packed_1(const Levels::Block* const* table, const unsigned* picks,                  \
                                       const uint8_t* x, float* out, int rows, int cols, int x_stride,            \
                                       int per_row, int count, int span, int lanes) {                             \
