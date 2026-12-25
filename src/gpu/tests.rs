@@ -1640,15 +1640,15 @@ fn decoding() -> impl Iterator<Item = (&'static Gpu, usize)> {
 }
 
 /// Many tokens of the types decoded to f16 once give the dot products of the decoded rows and the
-/// tokens, both rounded to f16, within f32 rounding, for tiles of rows and tokens cut short.
+/// tokens, both rounded to f16, within f32 rounding, for tiles of rows and tokens cut short and for
+/// widths that the int8 tiles do not take.
 #[test]
 fn many_tokens_multiply_the_matrix_decoded_to_f16() {
     for (gpu, from) in decoding() {
         let mut rng = StdRng::seed_from_u64(15);
-        let (rows, cols, tokens) = (130, 256, from + 6);
+        let (rows, tokens) = (130, from + 6);
         let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
-        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-        for kind in [
+        let tiled = [
             NumberFormat::Q2_K,
             NumberFormat::Q3_K,
             NumberFormat::Q4_K,
@@ -1664,7 +1664,21 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             NumberFormat::F32,
             NumberFormat::F16,
             NumberFormat::BF16,
-        ] {
+        ];
+        let off_the_tiles = [
+            NumberFormat::Q8_0,
+            NumberFormat::Q4_0,
+            NumberFormat::Q4_1,
+            NumberFormat::Q5_0,
+            NumberFormat::Q5_1,
+        ];
+        let off_the_tiles = off_the_tiles.map(|kind| (kind, 320));
+        for (kind, cols) in tiled
+            .map(|kind| (kind, 256))
+            .into_iter()
+            .chain(off_the_tiles)
+        {
+            let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let x: Vec<f32> = (0..tokens * cols)
@@ -1688,6 +1702,23 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
                 }
             }
         }
+    }
+}
+
+/// Rows that end within a word, which no decoding to f16 reads, give many tokens the decoded rows' dot products.
+#[test]
+fn many_tokens_multiply_rows_that_end_within_a_word() {
+    for (gpu, from) in decoding() {
+        let mut rng = StdRng::seed_from_u64(18);
+        let (rows, cols) = (3, 320);
+        let bytes = drawn(NumberFormat::Q2_0, rows, cols, &mut rng);
+        let matrix = Matrix::new(NumberFormat::Q2_0, &[cols as u64, rows as u64], &bytes).unwrap();
+        assert!(!gpu.matrix(&matrix).unwrap().takes_halves(gpu, from));
+        let x: Vec<f32> = (0..from * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let got = on_gpu(gpu, &matrix, &x);
+        assert_eq!(off_from_decoded(gpu, &matrix, &x, &got), None);
     }
 }
 
