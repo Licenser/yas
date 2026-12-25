@@ -158,6 +158,8 @@ pub(crate) struct ManyReads<K = Entry> {
     pub(crate) norm: K,
     /// A block's write into the streams, then the same.
     pub(crate) write_norm: K,
+    /// The bottleneck in f16.
+    pub(crate) low: K,
     /// The product with the up projection and the mix, with `shared` bytes of shared memory a block.
     pub(crate) up_mix: K,
     pub(crate) shared: u32,

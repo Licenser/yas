@@ -255,6 +255,7 @@ impl<'g> Kernels<'g> {
                 copies: many.copies,
                 norm: gpu.function(many.norm)?,
                 write_norm: gpu.function(many.write_norm)?,
+                low: gpu.function(many.low)?,
                 up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
                 shared: many.shared,
             })
@@ -607,13 +608,12 @@ impl<'g> Kernels<'g> {
         let down: Vec<&GpuMatrix> = [Some(by.down), by.inject].into_iter().flatten().collect();
         let projected = GpuMatrix::stacked_products(gpu, &down, &normed)?;
         drop(normed);
-        let low = self.hyper_low(&projected, projected.len() / tokens, rank, copies, None)?;
-        let low = gpu.halved(&low.slice(..), low.len())?;
+        let many = self.many_of(copies).expect("kernels for as many streams");
+        let low = self.low_in_half(many, &projected, [tokens, rank, copies])?;
         let up = GpuMatrix::decoded(gpu, &[by.up], tokens, 1)?;
         // SAFETY: the kernel writes every value of both.
         let (mut mixed, mut halves) =
             unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens * dim)?) };
-        let many = self.many_of(copies).expect("kernels for as many streams");
         let sizes = [dim, rank, tokens].map(int);
         let mut launch = gpu.launcher(&many.up_mix);
         launch.arg(&up).arg(&low).arg(&*streams).arg(&factors);
@@ -638,6 +638,31 @@ impl<'g> Kernels<'g> {
             halves,
             projected,
         })
+    }
+
+    /// The bottleneck of a read of `tokens` tokens' `copies` streams, `rank` values each, as
+    /// [`Kernels::hyper_low`] makes it of `projected`, in f16.
+    fn low_in_half(
+        &self,
+        many: &ManyReads<Function>,
+        projected: &Slice<f32>,
+        [tokens, rank, copies]: [usize; 3],
+    ) -> Result<Buffer<f16>, GpuError> {
+        assert!(rank.is_multiple_of(2), "pairs of values");
+        // SAFETY: the kernel writes every value.
+        let mut low = unsafe { self.gpu.unwritten::<f16>(tokens * rank) }?;
+        let sizes = [rank, projected.len() / tokens, copies, tokens].map(int);
+        let mut launch = self.gpu.launcher(&many.low);
+        launch.arg(projected).arg(&mut low);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(c"hyper_low_half", 0, || {
+            // SAFETY: a thread reads two values of `projected` and writes two of `low`.
+            unsafe { launch.launch(spread(tokens * rank / 2)) }?;
+            Ok(())
+        })?;
+        Ok(low)
     }
 
     /// The `copies` streams of each token, after the `write` into them where given, normed by their

@@ -33,6 +33,16 @@ extern "C" __global__ void hyper_low(const float* __restrict__ projected, float*
     }
 }
 
+// hyper_low of many tokens in f16 alone, `rank` even. A thread two neighbouring values.
+extern "C" __global__ void hyper_low_half(const float* __restrict__ projected, __half* __restrict__ low, int rank,
+                                          int stride, int copies, int tokens) {
+    const size_t i = 2 * (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x);
+    if (i < static_cast<size_t>(tokens) * rank) {
+        const float* from = projected + i / rank * stride + i % rank;
+        *reinterpret_cast<uint32_t*>(low + i) = pack_halves(silu(from[0] / copies), silu(from[1] / copies));
+    }
+}
+
 // The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the normed
 // stream `normed` gated by the sigmoid of `gates`; unless `rows` is null, the token's int8 row goes there, `dim` a
 // multiple of 32. A thread a value.
