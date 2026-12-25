@@ -14,6 +14,7 @@ use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
+// TODO: time rows at 512 tokens for under 204 rows: index keys took 33 us in rows at 256 tokens, 128 in f16 at 512.
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
 const DECODED_FROM: usize = 512;
 

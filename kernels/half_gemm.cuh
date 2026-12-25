@@ -14,6 +14,7 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);
 }
 
+// TODO: split a launch's columns among the multiprocessors its tiles leave idle: few tiles take their columns' time.
 // Block (128 rows, 128 tokens) of 4 warps, 64 x 64 each, two blocks a multiprocessor: products of the f16 rows `w`
 // with the tokens' f16 rows in `x`, 32 columns a step, the steps' tiles copied ahead through a ring in shared memory.
 // `row_at(first_row, r)` names the row of `w` that is row `r` of the block, and `put(sums, first_row, first_token, count)`

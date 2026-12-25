@@ -1784,6 +1784,7 @@ impl Gpu {
 
     /// The even-share row kernel for `kind`'s floats: up to a warp's tokens, or less work than the first form takes.
     fn few_kernel(&self, kind: WeightType, rows: usize, tokens: usize) -> Option<&Kernel> {
+        // TODO: time 1,001 rows of 1,000 columns: up to 13% (A40), 18% (2080 Ti) behind `matrix_bf16` at 2 to 7 tokens.
         let floats = self.floats_of(kind)?;
         let forms = floats.warp_rows.as_ref();
         let little = forms.is_some_and(|forms| rows * tokens < forms.from[0]);
@@ -3013,6 +3014,7 @@ impl Gpu {
         tokens: usize,
         cols: usize,
     ) -> Option<(&Kernel, &Kernel, u32)> {
+        // TODO: f16 from 96 tokens where a float launch would take tiles: 6 to 70% faster (A40), 5 to 66% (2080 Ti).
         let many = match &self.products[kind as usize] {
             Product::Floats(floats) => &floats.many,
             Product::Levels(levels) => &levels.many,
@@ -5103,6 +5105,7 @@ impl GpuMatrix {
                 let blocks = form_blocks(form, row_blocks, tokens_in, multiprocessors);
                 (kernel, blocks)
             } else if let Some(kernel) = few {
+                // TODO: count only the multiprocessors a spread launch beside leaves free, once `launch_spread` tells.
                 let share = gpu.backend().row_share();
                 let blocks = token_blocks(row_blocks, tokens_in, multiprocessors, share);
                 (kernel, blocks)

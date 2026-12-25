@@ -192,6 +192,7 @@ macro_rules! forms {
 
             fn row_share(&self) -> RowShare {
                 // Timed on an A40 with `matrix_bf16_few` of 128 to 3,072 rows.
+                // TODO: time 3 blocks with a token each: 768 rows at 2 tokens are 2% behind a block a token with 2.
                 RowShare {
                     alone: 2,
                     tokens: 4,

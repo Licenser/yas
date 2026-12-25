@@ -47,6 +47,7 @@ __device__ __forceinline__ void accumulate(float& sum, const float (&w)[RUN], co
 // Writes `N` tokens' products with this warp's row; each lane decodes `RUN` consecutive values at
 // a time with `decode(col, w)`. `N` is known when compiling, so the sums stay in registers.
 // TODO: load several runs of a row before their sums, as `add_steps` does for floats, timed for each type.
+// TODO: multiply several rows a warp for the level types' rows, as `rows_a_warp` does for floats, timed for each type.
 template <int N, int RUN, typename Decode>
 __device__ __forceinline__ void some_products(Decode decode, int row, const float* x, float* out,
                                               int rows, int cols) {
@@ -106,6 +107,7 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
 
 // Steps of 32 columns a lane loads at once in a warp of `N` tokens, so that a row waits for its loads once a batch.
 // TODO: time the batches on Ada and Blackwell cards: timed with `matrix_bf16_few` on an A40 and a 2080 Ti.
+// TODO: time batches of their own for f32: `matrix_f32_few` is up to 8% (A40), 20% (2080 Ti) behind `matrix_f32`.
 template <int N>
 constexpr int BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
 // Tokens of a warp of `N` whose inputs a lane loads before their products, timed with the batches.
@@ -283,6 +285,7 @@ extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const floa
                 rows, cols, tokens);
 }
 
+// TODO: time kernels of their own for 1 to 4 and 5 to 8 tokens: a count's machine code changes with the others'.
 // Defines `matrix_name_few`: `matrix_name` for launches of at most `FLOAT_TOKENS` tokens, by `float_products`.
 #define FEW_KERNEL(name, Value, from)                                                                            \
     extern "C" __global__ void FOUR_BLOCKS matrix_##name##_few(const Value* w, const float* x, float* out,       \
@@ -396,6 +399,8 @@ __device__ __forceinline__ void rows_a_warp(Value value, const float* x, float* 
 
 // A type's kernels of several rows a warp, their steps and blocks as timed with BF16 on an A40 and a 2080 Ti.
 // TODO: time each form's steps and blocks on Ada and Blackwell cards.
+// TODO: time 4 tokens by 4 rows and 8 by 2 a warp, 4 blocks a multiprocessor: faster for 3,072 rows on an A40.
+// TODO: time 8 steps a load for 4 tokens by 2 rows on Turing: faster at 3,072 columns, slower at 1,000.
 #define ROWS_A_WARP_KERNELS(name, Value, from)                                                                   \
     ROWS_A_WARP(name, Value, from, 2, 2, 8, 4)                                                                   \
     ROWS_A_WARP(name, Value, from, 4, 2, 4, 4)                                                                   \
@@ -423,6 +428,7 @@ __device__ __forceinline__ void floats_at(const float* at, float (&v)[N]) {
     }
 }
 
+// TODO: time loads 2 steps ahead in tiles of 32 and 64 tokens on Ampere: a router's 256 tokens took 112 us against 127.
 // Writes the products of 64 rows with 16 `A` tokens, a block of 256 threads each taking `A` tokens of 4 rows;
 // `fetch(row, col)` loads 8 values of a row from a column that is a multiple of 8, `decode(raw, v)` makes them floats.
 template <int A, typename Fetch, typename Decode>

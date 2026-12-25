@@ -29,6 +29,7 @@ macro_rules! opencl_backend {
                 // TODO: time tiles of 256 tokens, Turing's `Many::Wider`, on an Arc card.
                 match kind {
                     // TODO: multiply several rows of floats a warp, as CUDA's `rows_a_warp` does.
+                    // TODO: multiply many tokens with floats in f16, as CUDA's `half_gemm` does.
                     // TODO: issue the float tiles' loads a step ahead, as CUDA's `tiled_products` does.
                     WeightType::F32 => floats!(matrix, F32, Many::Tiles),
                     WeightType::F16 => floats!(matrix, F16, Many::Tiles),
@@ -244,6 +245,7 @@ macro_rules! opencl_backend {
             }
 
             fn many_routes(&self) -> ManyRoutes {
+                // TODO: route many tokens from f16 logits, as CUDA's `route_near` does.
                 ManyRoutes::Full
             }
 

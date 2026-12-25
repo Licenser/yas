@@ -952,6 +952,7 @@ impl<'g> RowKernels<'g> {
         // A share of the softmax takes every logit.
         let takes = fits && score != Score::Softmax && router.kind() == Some(WeightType::BF16);
         // The kernel adds up its logits in f32 in the order of the tiles.
+        // TODO: time `route_near_bf16` from 256 tokens: the router's f16 product takes 95 us, its tiles 126 (A40).
         let as_tiles = router.takes_tiles(self.gpu, tokens);
         (takes && as_tiles && router.takes_halves(self.gpu, tokens)).then_some(bf16)
     }
