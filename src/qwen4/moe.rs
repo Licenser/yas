@@ -155,7 +155,7 @@ impl<'a> Moe<'a> {
     /// The shared expert's output for the tokens of `x`, gated.
     fn gated(&self, kernels: &Kernels, x: &Formed) -> Result<Buffer<f32>, GpuError> {
         let shared = self.shared.alone_on_gpu(&kernels.rows, x.tokens())?;
-        // TODO: let a kernel write the gated rows, as a long pass's zeros take the card 90 us a layer.
+        // TODO: write the gated rows in a kernel, -0 as +0: the zeros take an A40 90 us at 7,172 tokens.
         let mut out = kernels.gpu.zeros(shared.len())?;
         kernels.add_gated(&mut out, &shared, x.floats(), &self.shared_gate)?;
         Ok(out)

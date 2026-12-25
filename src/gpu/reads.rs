@@ -3,9 +3,7 @@
 use super::{Access, GpuMatrix, Queue, Slice};
 use std::ptr;
 
-/// The addresses of matrices that the work of a queue reads until this drops, each allocation asked
-/// for once however many of them lie in it.
-// TODO: `StqKernels::run` asks for the memory of each matrix; let it ask through this.
+/// The addresses of matrices a queue's work reads until this drops, each allocation asked for once.
 pub(super) struct Reads<'a> {
     queue: &'a Queue,
     /// Each allocation with its start, the last one asked for at the end.

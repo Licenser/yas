@@ -219,6 +219,7 @@ impl StqKernels<'_> {
                 (start + tokens) * rows <= out.len(),
                 "a row of products a token"
             );
+            // TODO: take the address from `Reads`, as this and `tiles` each ask for the memory of every matrix.
             read.push(matrix.memory.device_ptr(&self.gpu.stream).1);
             let (rate, tiles) = matrix.tiles(self.gpu);
             let [tile_bytes, _] = rate.matrix_bytes([rows, cols]);

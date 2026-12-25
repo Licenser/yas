@@ -3057,7 +3057,7 @@ impl Gpu {
         let Some(first) = matrices.first() else {
             return Ok(());
         };
-        // TODO: copy a long pass's list on the copies' queue, as here it holds up the work by 45 us.
+        // TODO: copy a long pass's list beside the work, which it holds up 45 us at 7,172 tokens on an A40.
         let listed = listed.map(|listed| self.upload(listed)).transpose()?;
         let (rows, cols) = (first.rows, first.cols);
         let mut kinds: Vec<WeightType> = Vec::new();

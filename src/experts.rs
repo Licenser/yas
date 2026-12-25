@@ -1104,6 +1104,7 @@ impl Weighed {
         let rounded = values.len() > picks;
         assert!(values.len() == picks << u32::from(rounded), "one a pick");
         values.extend(order);
+        // TODO: copy a long pass's beside the work, about 460 KB at 7,172 tokens of 8 picks.
         let sent = gpu.upload(&values)?;
         Ok(Self {
             sent,
@@ -1362,6 +1363,7 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
+        // TODO: have the router give flat picks, as here a read without a GPU makes a list a token.
         let routes = self.router.route(by);
         let picks = self.counted(each_pick(&routes), TokenCount::of(routes.len()));
         out.fill(0.0);
