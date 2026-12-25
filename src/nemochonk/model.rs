@@ -587,6 +587,7 @@ impl<'a> Model<'a> {
         for layer in &self.trunk.last {
             pass.run_plain(layer)?;
         }
+        // TODO: leave the last write to the launch of the read that the head makes.
         let streams = pass.streams.settled(rows)?;
         sequence.read_to(Position::after(start + count));
         Ok(streams)
@@ -952,6 +953,7 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<Self::Started, GpuError> {
         // A block that waits for its routes writes to the streams after this one's work is captured.
+        // TODO: join this one's writes then too: the waiting block must write where this one read.
         let ahead = after.is_some_and(Option::is_some);
         self.streams.write_at_once(ahead);
         self.start_block(&self.model.trunk.blocks[block], held)

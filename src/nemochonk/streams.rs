@@ -182,6 +182,7 @@ impl<'w> TokenStreams<'w> {
             return Ok(());
         };
         let (mut update, Write(weights)) = (waiting.update, waiting.write);
+        // TODO: add the rows beside in the write's own launch.
         if let Some(beside) = &waiting.beside {
             kernels.add(&mut update, beside)?;
         }

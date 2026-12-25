@@ -178,6 +178,7 @@ impl<'a> Attention<'a> {
             let each = k.attend_each(&queries, stored, heads, start, None, picks)?;
             return Ok(Written::Floats(each));
         }
+        // TODO: let the attention write the int8 rows `out` reads, which a launch of its own makes.
         let halves = self.out.takes_halves(gpu, tokens);
         let queries = queries.slice(..);
         k.attend(&queries, stored, heads, start, None, picks, halves)
@@ -199,6 +200,7 @@ impl Indexer<'_> {
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows) = (kernels.rows.gpu, &kernels.rows);
         let int8 = self.q.takes_int8(gpu, tokens);
+        // TODO: let the layer norm write the f16 rows `q` reads, which a launch of its own makes.
         let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
         self.q.apply_on_gpu(gpu, normed.tokens())
     }

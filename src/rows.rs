@@ -632,6 +632,7 @@ impl<'g> RowKernels<'g> {
         // SAFETY: write_and_read_streams writes every value of the rows in each form.
         let room = |&(_, forms): &_| unsafe { Formed::unwritten(gpu, tokens, n, forms) };
         let mut rows = reads.iter().map(room).collect::<Result<Vec<_>, _>>()?;
+        // TODO: time this launch's blocks a token on each card: the count is that of a read alone.
         let parts = self.parts(tokens, n / READ_AT_ONCE);
         // Blocks that share a token read the streams that the others write, so those go elsewhere.
         // SAFETY: write_and_read_streams writes every value of every stream.
@@ -911,6 +912,7 @@ impl<'g> RowKernels<'g> {
         };
         let [experts, used, normalize, score] =
             [experts, used, usize::from(normalize), score.number()].map(int);
+        // TODO: route in the launch of the router's product in short passes, as Qwen4's read does.
         let mut launch = self.gpu.launcher(&self.functions.route);
         launch
             .arg(logits)
@@ -1147,6 +1149,7 @@ impl<'g> RowKernels<'g> {
         assert_eq!(len, rows * hidden, "a row per weight");
         assert!(hidden.is_multiple_of(ACTIVATED_AT_ONCE), "whole threads");
         let threads = hidden / ACTIVATED_AT_ONCE;
+        // TODO: activate in the launch of the product before it where a pass has few tokens.
         let config = blocks((rows, threads.div_ceil(THREADS as usize)));
         let (function, limit) = match activation {
             Activation::SwiGlu { limit } => (&self.functions.activate, limit),

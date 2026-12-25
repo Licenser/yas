@@ -117,6 +117,7 @@ impl<'a> Moe<'a> {
             eps: self.read_shared.eps,
             squares: Squares::Floats,
         };
+        // TODO: sum the picks, norm the sum and write the f16 rows `up` may read in one launch.
         let int8 = self.up.takes_int8(gpu, sums.len() / width);
         let normed = kernels.normed_rows(&sums, &norm, int8)?;
         self.up.apply_on_gpu(gpu, normed.tokens())

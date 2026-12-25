@@ -168,6 +168,7 @@ impl Backend for Turing {
 
     fn joined_streams_from(&self) -> TokenCount {
         // Timed on a 2080 Ti with Mistral 5 Nano's streams at 1 to 2,048 tokens.
+        // TODO: a count by width: one read of 5,632 floats takes less apart at 1 and 8 tokens.
         TokenCount(1)
     }
 
