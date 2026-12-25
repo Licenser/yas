@@ -163,6 +163,18 @@ const DENSE: [NumberFormat; 19] = [
     NumberFormat::IQ4_NL,
 ];
 
+/// The types whose blocks hold at most 64 values, so that a row may end within 256 columns.
+const SMALL_BLOCKS: [NumberFormat; 8] = [
+    NumberFormat::Q8_0,
+    NumberFormat::Q4_0,
+    NumberFormat::Q4_1,
+    NumberFormat::Q5_0,
+    NumberFormat::Q5_1,
+    NumberFormat::Q2_0,
+    NumberFormat::MXFP4,
+    NumberFormat::IQ4_NL,
+];
+
 /// The types with kernels that spread for the floats of the grouped ones.
 const GROUPED: [NumberFormat; 13] = [
     NumberFormat::IQ2_XXS,
@@ -281,6 +293,43 @@ proptest! {
             let mut alone = gpu.zeros(rows).unwrap();
             on[i / count].apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
             prop_assert_eq!(bits(got), bits(&gpu.download(&alone).unwrap()), "row {}", i);
+        }
+    }
+
+    /// A matrix whose rows are whole chunks of 64 columns spreads, its tokens in order through the
+    /// kernel of matrices that read the same tokens and in any other through the one of tokens of
+    /// their own, and gives each token the floats its single-token kernel gives it.
+    #[test]
+    fn rows_of_whole_chunks_spread(
+        architecture in spreading(&SMALL_BLOCKS),
+        kind in select(SMALL_BLOCKS.to_vec()),
+        rows in (1..5_usize).prop_map(|warps| warps * 8),
+        cols in select(vec![128_usize, 384, 640, 2176]),
+        count in 2..=MOST,
+        seed in any::<u64>(),
+    ) {
+        let Some(architecture) = architecture else { return Ok(()) };
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let on = matrices(gpu, &[kind], (rows, cols), &mut rng);
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        prop_assert!(gpu.spreads(Sums::Single, on[0], count));
+        prop_assert!(gpu.one_row_spread(&on, count).is_some());
+        let x = tokens(count, cols, &mut rng);
+        let rounded = rows_for(gpu, &on, &gpu.upload(&x).unwrap(), cols);
+        let rounded = |kind: WeightType| &**rounded.get(kind.rounding());
+        let orders: [fn(usize, usize) -> usize; 2] = [|i, _| i, |i, count| count - 1 - i];
+        for row in orders {
+            let mut out = gpu.zeros(count * rows).unwrap();
+            let to = &mut out.slice_mut(..);
+            let spans = (&[(0, count)][..], 1);
+            gpu.spread_products(Sums::Single, &on, spans, |i| row(i, count), &rounded, to).unwrap();
+            for (i, got) in gpu.download(&out).unwrap().chunks_exact(rows).enumerate() {
+                let token = &x[row(i, count) * cols..][..cols];
+                let mut alone = gpu.zeros(rows).unwrap();
+                on[0].apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
+                prop_assert_eq!(bits(got), bits(&gpu.download(&alone).unwrap()), "row {}", i);
+            }
         }
     }
 

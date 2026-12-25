@@ -45,6 +45,9 @@ pub(super) const POSITIVE: usize = size_of::<u32>();
 /// Columns the kernels take a whole number of.
 const COLUMNS: usize = 256;
 
+/// Columns of a lane's chunk, which the kernels of a warp to a row take a whole number of.
+const CHUNK: usize = 64;
+
 /// Whose floats the products are: the order a row's sum adds its parts in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sums {
@@ -109,13 +112,13 @@ impl Levels<Kernel> {
         shared: usize,
     ) -> Option<Spreading<'_>> {
         // Kernels of a warp to a row take any rows.
-        let (kernel, ones, tables, most_tokens, at_once) = match (sums, &self.few) {
+        let (kernel, ones, tables, most_tokens, at_once, columns) = match (sums, &self.few) {
             (Sums::Halves, _) => match &self.grouped {
-                Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16),
+                Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16, COLUMNS),
                 Grouped::Whole { .. } | Grouped::Tiles => return None,
             },
             (Sums::Single, Few::Row { row, .. } | Few::RowAndTiles { row, .. }) => {
-                (row, row, 0, MOST, 1)
+                (row, row, 0, MOST, 1, CHUNK)
             }
             (
                 Sums::Single,
@@ -125,14 +128,17 @@ impl Levels<Kernel> {
             ) if chunks_left(cols) <= 16 => {
                 // A few chunks left over fill the lanes of eight rows' last step.
                 let few_left = (1..=4).contains(&chunks_left(cols));
-                (two, if few_left { eight } else { two }, *tables, FEW, 8)
+                let ones = if few_left { eight } else { two };
+                (two, ones, *tables, FEW, 8, COLUMNS)
             }
-            (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => (tiles, tiles, 0, FEW, 8),
-            (Sums::Grouped, Few::Rows { whole, tables, .. }) => (whole, whole, *tables, FEW, 8),
+            (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => (tiles, tiles, 0, FEW, 8, COLUMNS),
+            (Sums::Grouped, Few::Rows { whole, tables, .. }) => {
+                (whole, whole, *tables, FEW, 8, COLUMNS)
+            }
             (_, Few::Row { .. } | Few::Rows { .. } | Few::Apart) => return None,
         };
         let most_rows = (shared - tables - POSITIVE) / sums.staged_bytes(cols);
-        (cols.is_multiple_of(COLUMNS) && rows.is_multiple_of(at_once) && most_rows >= FEW)
+        (cols.is_multiple_of(columns) && rows.is_multiple_of(at_once) && most_rows >= FEW)
             .then_some(Spreading {
                 kernel,
                 ones,
@@ -341,7 +347,7 @@ impl Gpu {
         // The kernel counts a row's place in its matrix in a u32 of bytes.
         let near = |matrix: &&GpuMatrix| u32::try_from(matrix.at.len()).is_ok();
         let takes = tokens <= MOST
-            && first.cols().is_multiple_of(COLUMNS)
+            && first.cols().is_multiple_of(CHUNK)
             && shared <= self.spread_shared
             && matrices.iter().all(near);
         takes.then_some((kernel, shared))

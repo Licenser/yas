@@ -857,7 +857,7 @@ template <typename Decoder, typename Rows, int TOKENS>
 __device__ __forceinline__ void spread_products(const Spread& spread, int count, int staged_rows, const uint8_t* x,
                                                 float* out, int rows, int cols, int step) {
     SpreadShape shape{static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
-                      static_cast<uint32_t>(cols) / 256 * Decoder::BYTES, 0, static_cast<uint32_t>(step)};
+                      static_cast<uint32_t>(cols) * Decoder::BYTES / 256, 0, static_cast<uint32_t>(step)};
     const uint32_t from = blockIdx.y * count, all = shape.rows / Rows::ROWS * count;
     uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32);
     typename Rows::Ahead ahead;
@@ -943,7 +943,7 @@ template <typename Levels>
 __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uint8_t* x, int cols, int tokens,
                                                int all_rows) {
     using Rows = SpreadRow<Levels>;
-    const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) / 256 * NoTables<Levels>::BYTES,
+    const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) * NoTables<Levels>::BYTES / 256,
                             0, 1};
     const uint32_t all = all_rows, staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
     spread_stage<NoTables<Levels>, Int8Tokens>(InOrder{}, tokens, x, cols, staged_bytes);
