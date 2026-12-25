@@ -5,7 +5,10 @@ use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, u16
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod blocks;
 mod native;
+
+pub use blocks::Q8Blocks;
 
 /// Values per activation block: the super-block of every type with an integer product.
 pub const BLOCK: usize = 256;

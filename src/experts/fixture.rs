@@ -61,13 +61,14 @@ pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
     firsts.iter().zip(seconds).map(|(a, b)| [a, b])
 }
 
-/// The file of a layer of `experts` experts and a shared one, `dim` wide, drawn from `seed` small
-/// enough for a few layers' sums: expert `e`'s gate, up and down of the types `kinds(e)` gives, the
-/// shared expert's those of `kinds(experts)`, each tensor passed through `map`.
+/// The file of a layer of `experts` experts and a shared one, `dim` wide with `hidden` activations,
+/// drawn from `seed` small enough for a few layers' sums: expert `e`'s gate, up and down of the
+/// types `kinds(e)` gives, the shared expert's those of `kinds(experts)`, each tensor passed
+/// through `map`.
 fn drawn_with(
     experts: usize,
     seed: u64,
-    dim: usize,
+    [dim, hidden]: [usize; 2],
     kinds: impl Fn(usize) -> [NumberFormat; 3],
     map: fn(&Spec) -> Spec,
 ) -> &'static ModelFiles {
@@ -76,7 +77,7 @@ fn drawn_with(
     let dims = [dim as u64, experts as u64];
     let mut tensors = vec![spec("router", NumberFormat::F32, &dims, scores.collect())];
     for e in 0..=experts {
-        let shapes = [(HIDDEN, dim), (HIDDEN, dim), (dim, HIDDEN)];
+        let shapes = [(hidden, dim), (hidden, dim), (dim, hidden)];
         for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
             let bytes = if let NumberFormat::STQ(rate) = kind {
                 let [tiles, scales] = drawn_stq(0.01, rate, [cols, rows], &mut rng);
@@ -101,7 +102,16 @@ pub(super) fn drawn_as(
     kinds: impl Fn(usize) -> [NumberFormat; 3],
     map: fn(&Spec) -> Spec,
 ) -> &'static ModelFiles {
-    drawn_with(EXPERTS, seed, dim, kinds, map)
+    drawn_with(EXPERTS, seed, [dim, HIDDEN], kinds, map)
+}
+
+/// [`drawn_with`] for [`EXPERTS`] experts of `hidden` activations, the tensors as they are.
+pub(super) fn drawn_hidden(
+    seed: u64,
+    [dim, hidden]: [usize; 2],
+    kinds: impl Fn(usize) -> [NumberFormat; 3],
+) -> &'static ModelFiles {
+    drawn_with(EXPERTS, seed, [dim, hidden], kinds, Spec::clone)
 }
 
 /// [`drawn_with`] for `experts` experts of one type.
@@ -111,7 +121,7 @@ pub(super) fn drawn_alike(
     dim: usize,
     kind: NumberFormat,
 ) -> &'static ModelFiles {
-    drawn_with(experts, seed, dim, |_| [kind; 3], Spec::clone)
+    drawn_with(experts, seed, [dim, HIDDEN], |_| [kind; 3], Spec::clone)
 }
 
 /// [`drawn_as`] with the tensors as they are.

@@ -38,6 +38,7 @@ use crate::probes::{self, Lay, Placed, Ran};
 use crate::products;
 #[cfg(feature = "glados-program")]
 use crate::program;
+use crate::quant::int8::{BLOCK, Q8Blocks};
 use crate::quant::{Rounding, WeightType};
 use crate::rows::{Activated, Biased, NearLogits, RowKernels, Score};
 use crate::threads::crew;
@@ -50,6 +51,7 @@ pub use places::Planning;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hint::spin_loop;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -899,6 +901,37 @@ impl Left {
             let _ = self.done.set(Instant::now());
         }
         last
+    }
+}
+
+/// Rows that steps of a crew job write, in parts that one step each goes on with.
+struct Parts {
+    rows: usize,
+    /// Rows of a part, the last one's maybe fewer.
+    part: usize,
+    /// How many of its rows each part lacks.
+    lacks: Vec<AtomicUsize>,
+}
+
+impl Parts {
+    fn of(rows: usize, part: usize) -> Self {
+        let lacks = |first| AtomicUsize::new(part.min(rows - first));
+        Self {
+            rows,
+            part,
+            lacks: (0..rows).step_by(part).map(lacks).collect(),
+        }
+    }
+
+    /// Counts `rows` as written; `go_on` with the rows of each part that lacks none since.
+    fn there(&self, rows: Range<usize>, mut go_on: impl FnMut(Range<usize>)) {
+        for part in rows.start / self.part..rows.end.div_ceil(self.part) {
+            let whole = part * self.part..((part + 1) * self.part).min(self.rows);
+            let here = rows.end.min(whole.end) - rows.start.max(whole.start);
+            if self.lacks[part].fetch_sub(here, Ordering::AcqRel) == here {
+                go_on(whole);
+            }
+        }
     }
 }
 
@@ -2176,12 +2209,13 @@ impl<'a> Moe<'a> {
         let downs = Left::of(steps.iter().filter(is_down).count());
         let adding = Left::of(adds.len());
         steps.extend(adds.into_iter().map(Step::Add));
-        let inner_left = inner_steps(held, split);
         let (inputs, hidden) = (
             unset::<Cow<[f32]>>(held.len()),
             unset::<Vec<f32>>(held.len()),
         );
         let prepared = unset::<(Tokens, Option<Tokens>)>(held.len());
+        // The down's input in blocks of rows where its products take it so, else whole.
+        let by_parts = unset::<(Parts, Option<Q8Blocks>)>(held.len());
         let down_tokens = unset::<Tokens>(held.len());
         let mut kept = PRODUCTS.take();
         let outs = products_in(&mut kept, held);
@@ -2198,6 +2232,10 @@ impl<'a> Moe<'a> {
                         let x = inputs[e].get_or_init(|| rows(x, group));
                         let up = up.filter(|up| !up.reads_as(first));
                         let _ = prepared[e].set((first.prepare(x), up.map(|up| up.prepare(x))));
+                        let (blocks, rows) =
+                            (matrices.down.prepared_in_blocks(group.len()), first.rows());
+                        let part = if blocks.is_some() { BLOCK } else { rows };
+                        let _ = by_parts[e].set((Parts::of(rows, part), blocks));
                     }
                     Step::Inner { expert: e, first } => {
                         let (group, matrices) = &held[e];
@@ -2208,12 +2246,23 @@ impl<'a> Moe<'a> {
                         let count = split.rows(&inner[0], group.len()).min(each - first);
                         let activation = self.routed.activation(group[0].0);
                         activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
-                        // The task of an expert's last inner rows makes its down's input.
-                        if inner_left[e].one_done() {
-                            let h = hidden[e]
-                                .get_or_init(|| by_token(&outs[e][0].read(), each, group.len()));
-                            let _ = down_tokens[e].set(down.prepare(h));
-                        }
+                        // The task of a part's last rows prepares it as its down's input.
+                        let (parts, blocks) = job.wait(&by_parts[e], spin_loop);
+                        parts.there(first..first + count, |part| {
+                            let picks = group.len();
+                            let by_row = outs[e][0].read(part.start * picks..part.end * picks);
+                            let h = by_token(&by_row, part.len(), picks);
+                            let tokens = match blocks {
+                                Some(blocks) => {
+                                    let tokens = blocks.round(part.start / BLOCK, &h);
+                                    tokens.map(Tokens::Quantized)
+                                }
+                                None => Some(down.prepare(hidden[e].get_or_init(|| h))),
+                            };
+                            if let Some(tokens) = tokens {
+                                let _ = down_tokens[e].set(tokens);
+                            }
+                        });
                     }
                     Step::Down { expert: e, first } => {
                         let (group, Matrices { down, .. }) = &held[e];
@@ -2419,15 +2468,6 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> (Vec<Step<'o>>, Split) 
     (steps, split)
 }
 
-/// Of each of the experts `held` in memory, the steps of its inner rows, split as `split` says.
-fn inner_steps(held: &[(&[Pick], Matrices<Matrix>)], split: Split) -> Vec<Left> {
-    let steps = |(group, matrices): &(&[Pick], Matrices<Matrix>)| {
-        let first = &matrices.inner()[0];
-        Left::of(first.rows().div_ceil(split.rows(first, group.len())))
-    };
-    held.iter().map(steps).collect()
-}
-
 /// The rows, columns of the first matrix, tokens and bytes of the matrices of experts `held`
 /// in memory, as the tracing shows them.
 fn traced(held: &[(&[Pick], Matrices<Matrix>)]) -> (usize, usize, usize, usize) {
@@ -2508,8 +2548,9 @@ impl Floats<'_> {
         }
     }
 
-    fn read(&self) -> Vec<f32> {
-        (self.0.iter())
+    /// The floats `at`.
+    fn read(&self, at: Range<usize>) -> Vec<f32> {
+        (self.0[at].iter())
             .map(|value| f32::from_bits(value.load(Ordering::Relaxed)))
             .collect()
     }

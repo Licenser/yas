@@ -11,7 +11,7 @@ use crate::host;
 use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
 use crate::probes;
-use crate::quant::int8::{self, Product, Q8Token};
+use crate::quant::int8::{self, Product, Q8Blocks, Q8Token};
 use crate::quant::stq::{self, Rate, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of, weave};
 use crate::quickest::Quickest;
@@ -574,6 +574,20 @@ impl<'a> Matrix<'a> {
                 Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
             }
             Form::Rows(_) => Tokens::Floats(x),
+        }
+    }
+
+    /// Room for `tokens` tokens that several threads prepare in blocks of [`int8::BLOCK`] values,
+    /// where it takes them quantized.
+    #[must_use]
+    pub fn prepared_in_blocks(&self, tokens: usize) -> Option<Q8Blocks> {
+        let blocks = self.layout.cols / int8::BLOCK;
+        match self.layout.form {
+            Form::Rows(rows) if rows.product.is_some() => {
+                Some(Q8Blocks::new(rows.kind, blocks, tokens))
+            }
+            // TODO: STQ and floats in blocks too; one thread still prepares them whole.
+            _ => None,
         }
     }
 

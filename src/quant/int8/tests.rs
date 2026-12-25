@@ -1,4 +1,4 @@
-use super::{BLOCK, GROUP, Q8Token, native, product, quantized};
+use super::{BLOCK, GROUP, Q8Blocks, Q8Token, native, product, quantized};
 use crate::quant::{Minimums, Rounding, WeightType, dequantize, rotate};
 use half::f16;
 use proptest::collection::vec;
@@ -119,6 +119,34 @@ proptest! {
         let want: Vec<i8> = x.iter().map(|v| (v * inverse).round_ties_even() as i8).collect();
         prop_assert_eq!(&Q8Token::new(&x).values, &want);
         prop_assert_eq!(quantized(&x).values, want);
+    }
+
+    /// Tokens rounded a block at a time, in any order, are the tokens rounded whole, which the last
+    /// block gives.
+    #[test]
+    fn blocks_round_as_whole_tokens(
+        kind in prop::sample::select(&KINDS[..]),
+        (order, tokens) in (1_usize..5).prop_flat_map(|blocks| (
+            Just((0..blocks).collect::<Vec<_>>()).prop_shuffle(),
+            vec(activations(blocks), 1..4),
+        )),
+    ) {
+        let blocks = Q8Blocks::new(kind, order.len(), tokens.len());
+        let mut got = None;
+        for block in order {
+            prop_assert!(got.is_none(), "tokens before the last block");
+            let of_block = |x: &Vec<f32>| x[block * BLOCK..][..BLOCK].to_vec();
+            got = blocks.round(block, &tokens.iter().flat_map(of_block).collect::<Vec<_>>());
+        }
+        let got = got.expect("the last block gives the tokens");
+        prop_assert_eq!(got.len(), tokens.len());
+        for (got, x) in got.iter().zip(&tokens) {
+            let want = Q8Token::of(kind, x);
+            prop_assert_eq!(&got.values, &want.values);
+            prop_assert_eq!(&got.sums, &want.sums);
+            let bits = |scales: &[f32]| scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&got.scales), bits(&want.scales));
+        }
     }
 
     /// A row's integer product with each token is its decoded values' dot product with the

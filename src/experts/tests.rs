@@ -1,12 +1,12 @@
 use super::activation::Activation;
 use super::fixture::{
-    EXPERTS, Laid, MEMORY, both, cards, copies_on, decoded, drawn, drawn_as, layer_in, layer_of,
-    on, read_dense,
+    EXPERTS, Laid, MEMORY, both, cards, copies_on, decoded, drawn, drawn_as, drawn_hidden,
+    layer_in, layer_of, on, read_dense,
 };
 use super::places::Settings;
 use super::{
     ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, Moe,
-    PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, Spread, Steps, Sums,
+    PRODUCTS, Parts, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, Spread, Steps, Sums,
     added_at_once, adds_of, picked_of, picks, sqrt_softplus, together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -1193,6 +1193,32 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
 }
 
 proptest! {
+    /// Whatever steps write a matrix's rows, in whatever order, each part goes on once, with the
+    /// step that writes the last of its rows.
+    #[test]
+    fn each_part_goes_on_with_its_last_rows(
+        (rows, part, steps) in (1_usize..2000, 1_usize..600, 1_usize..300).prop_flat_map(|(rows, part, step)| {
+            let steps: Vec<_> = (0..rows).step_by(step).map(|first| first..(first + step).min(rows)).collect();
+            (Just(rows), Just(part), Just(steps).prop_shuffle())
+        }),
+    ) {
+        let parts = Parts::of(rows, part);
+        let (mut written, mut on) = (vec![false; rows], vec![false; rows]);
+        for step in steps {
+            written[step.clone()].fill(true);
+            parts.there(step, |whole| {
+                assert!(whole.start.is_multiple_of(part) && whole.end == (whole.start + part).min(rows));
+                assert!(written[whole.clone()].iter().all(|written| *written), "rows of {whole:?} lack");
+                assert!(on[whole.clone()].iter().all(|on| !on), "{whole:?} again");
+                on[whole].fill(true);
+            });
+            let whole = |rows: &&mut [bool]| rows.iter().all(|written| *written);
+            let went_on = written.chunks_mut(part).filter(whole).count();
+            prop_assert_eq!(on.iter().step_by(part).filter(|on| **on).count(), went_on);
+        }
+        prop_assert!(on.iter().all(|on| *on));
+    }
+
     /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.
     #[test]
     fn picks_list_each_experts_tokens_in_order(
@@ -1223,6 +1249,15 @@ thread_local! {
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };
 
+    /// As [`IN_MEMORY`], the downs' inputs of several blocks, for downs that take them plain,
+    /// rotated, with sums and as floats.
+    static BLOCKS_IN_MEMORY: Laid<'static> = {
+        let kinds = [NumberFormat::IQ2_XXS, NumberFormat::S8_K, NumberFormat::Q4_1, NumberFormat::BF16];
+        let kinds = |e: usize| [NumberFormat::IQ2_XXS, NumberFormat::IQ2_XXS, kinds[e % kinds.len()]];
+        let file = drawn_hidden(23, [256, 1024], kinds);
+        Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
+    };
+
     /// Layers in memory, their experts of floats, in int8 and some of either.
     static LAYERS: [Laid<'static>; 3] = LAYER_FILES.map(|file| drawn_on(file, [], |_| MEMORY));
 }
@@ -1239,8 +1274,9 @@ proptest! {
         weights in vec(-2.0_f32..2.0, 3 * 8),
         x in vec(-1.0_f32..1.0, 3 * 256),
         start in vec(-1.0_f32..1.0, 3 * 256),
+        layer in select(vec![&IN_MEMORY, &BLOCKS_IN_MEMORY]),
     ) {
-        IN_MEMORY.with(|Laid { moe, .. }| {
+        layer.with(|Laid { moe, .. }| {
             let routes: Vec<Vec<Choice>> = (picked.iter().enumerate())
                 .map(|(t, experts)| {
                     (experts.iter())
