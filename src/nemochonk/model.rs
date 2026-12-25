@@ -680,7 +680,7 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        self.delta.go_back(held.deltas(), kept.len())?;
+        (self.delta).go_back(held.deltas(), TokenCount::of(kept.len()))?;
         held.notes.passed(&kept);
         Ok(true)
     }

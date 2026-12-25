@@ -450,6 +450,7 @@ impl Backend for Turing {
                     shared: 54_096,
                 },
                 // The two forms measure alike near 24 tokens of 24 heads, and at 48 of 40.
+                // TODO: time these again, as both forms have become faster; another count changes bits.
                 from: 48,
             }),
         }
@@ -458,7 +459,7 @@ impl Backend for Turing {
     fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
         match net {
             DeltaNet::Small | DeltaNet::Once => TokenCount(7),
-            // Timed at 1, 2, 4 and 7 kept tokens: at 4 the launch ahead takes less.
+            // Timed at 1 to 4 and 7 kept tokens: from 3 on the launch ahead takes less.
             DeltaNet::Thrice => TokenCount(2),
         }
     }

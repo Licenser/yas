@@ -1208,7 +1208,7 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        self.delta.go_back(held.deltas(), kept.len())?;
+        (self.delta).go_back(held.deltas(), TokenCount::of(kept.len()))?;
         let width = self.config.hyper.copies * self.config.dim;
         if let Some(normed) = &held.normed {
             let normed = normed.slice(..kept.len() * width);

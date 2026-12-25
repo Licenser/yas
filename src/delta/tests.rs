@@ -829,7 +829,7 @@ proptest! {
                 let alone = ran(at..at + kept, &mut short, None);
                 prop_assert!(all[..alone.len()] == alone, "a call from {}", at);
                 if kept < tokens {
-                    delta.go_back([(&mut steps, &mut back.parts_mut().held)], kept).unwrap();
+                    delta.go_back([(&mut steps, &mut back.parts_mut().held)], TokenCount::of(kept)).unwrap();
                 }
                 if settles {
                     delta.settle([(&mut steps, &mut back.parts_mut().held)]).unwrap();

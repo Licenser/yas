@@ -66,15 +66,16 @@ struct Channel {
     float x, w[K], window[K - 1];
 };
 
-// Floats from a value head's matrix to the one of the next row of a row group in the same column, and from the head's
-// first to that of `row` and `column`: matrices lie row by row, but those of three updates a token as the scan's warps
-// hold them, whose 32 lanes load a line of 8 groups' rows, 4 columns each, at a time.
+// Floats from a matrix's row to the next of its row group, and from the first to that of `row` and `column`: by rows,
+// or with three updates a token by lines of 32 that a warp of `delta_scan` loads, 4 columns of each of 8 row groups.
 template <int V, int U>
 constexpr int MATRIX_ROW = U == 3 ? 32 : V;
-template <int V, int U>
+template <int D, int V, int U>
 __device__ __forceinline__ size_t matrix_at(int row, int column) {
     if constexpr (U == 3) {
-        return column / 4 * 512 + row % 16 * 32 + row / 16 * 4 + column % 4;
+        constexpr int ROWS = D / 8;
+        static_assert(D % 8 == 0 && V % 4 == 0, "whole lines");
+        return column / 4 * (4 * D) + row % ROWS * 32 + row / ROWS * 4 + column % 4;
     }
     return static_cast<size_t>(row) * V + column;
 }
@@ -124,7 +125,7 @@ struct Replay {
 // token's barrier. With `changes`, what each token but the last changes goes there and the state after them to
 // `next_history` and `next_state`, else over the one before. With `rows`, a token's outputs also go there as an int8
 // row, where a head is whole groups of 32. With `kept`, history and matrix are first taken through the `changes` of
-// that many tokens, and where a call of more tokens than one can be taken back, kept so.
+// that many tokens, and before several tokens stored, for this call to be taken back to them.
 template <int D, int V, int U, int K, int GROUPS, Gate GATE>
 __device__ __forceinline__ void delta_scan(
     const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,
@@ -140,6 +141,7 @@ __device__ __forceinline__ void delta_scan(
     constexpr int LANES = D < 32 ? D : 32, PARTS = D / LANES;
     constexpr int ALL = CHANNELS<D, V, U>, PASSES = (ALL + THREADS - 1) / THREADS, KEYED = (1 + U) * D;
     static_assert(ALL % THREADS + U <= THREADS, "threads left for the gates");
+    static_assert(U != 3 || GROUPS == 8, "row groups as `matrix_at` lays them");
     // A row group's queries or keys lie 4 floats past the group before's, so that the groups' loads take other banks.
     constexpr int STRIDE = ROWS + 4;
     // A token's q and ks by row group, vs, squares, gates and output squares, two of each by parity, apart from reads.
@@ -187,7 +189,7 @@ __device__ __forceinline__ void delta_scan(
     const int beta_at = update * value_heads + head, decay_at = U * value_heads + head;
     const float bias = decays ? dt[head] : 0.0f, rate = decays ? a[head] : 0.0f;
 
-    float* const matrix = state + static_cast<size_t>(head) * D * V + matrix_at<V, U>(group * ROWS, column);
+    float* const matrix = state + static_cast<size_t>(head) * D * V + matrix_at<D, V, U>(group * ROWS, column);
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
@@ -452,7 +454,7 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
             }
         }
     }
-    const size_t matrix = static_cast<size_t>(head) * D * V + matrix_at<V, U>(group * ROWS, column);
+    const size_t matrix = static_cast<size_t>(head) * D * V + matrix_at<D, V, U>(group * ROWS, column);
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
@@ -903,7 +905,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         for (int n = 0; n < TILES; ++n) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                m[n][e] = matrix[matrix_at<V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])];
+                m[n][e] = matrix[matrix_at<D, V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])];
             }
         }
     }
@@ -1208,7 +1210,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
     for (int n = 0; n < TILES; ++n) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            matrix[matrix_at<V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])] = m[n][e];
+            matrix[matrix_at<D, V, U>(8 * n + 2 * tig + (e & 1), columns[e / 2])] = m[n][e];
         }
     }
     // The history: the last K - 1 rows' query, key and value channels.
@@ -1315,7 +1317,7 @@ __device__ __forceinline__ void move_tiles(float (&m)[D / 16][4], float* matrix,
     for (int n = 0; n < D / 16; ++n) {
 #pragma unroll
         for (int e = 0; e < 4; e += 2) {
-            float2& held = *reinterpret_cast<float2*>(matrix + matrix_at<V, U>(16 * n + row + 4 * e, two));
+            float2& held = *reinterpret_cast<float2*>(matrix + matrix_at<D, V, U>(16 * n + row + 4 * e, two));
             if (back) {
                 held = {m[n][e], m[n][e + 1]};
             } else {

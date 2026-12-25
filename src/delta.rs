@@ -285,15 +285,20 @@ pub struct DeltaSteps {
     history: Buffer<f32>,
     recurrent: Buffer<f32>,
     changes: Buffer<f32>,
-    /// The first tokens of its last call that the state beside it is yet to be taken back to, which the
-    /// next call's scan does; 0 where the state stands behind the call.
-    behind: usize,
+    /// The tokens kept of its last call, after which the state is yet to stand; none where it stands
+    /// there or behind the whole call.
+    behind: TokenCount,
 }
 
 impl DeltaSteps {
     /// Itself for a call that can be taken `back` inside, or that is to take the state back first.
     pub fn for_call(&mut self, back: bool) -> Option<&mut Self> {
-        (back || self.behind > 0).then_some(self)
+        (back || self.is_behind()).then_some(self)
+    }
+
+    /// Whether the state beside it is yet to be taken back.
+    fn is_behind(&self) -> bool {
+        self.behind > TokenCount(0)
     }
 
     /// Readies `all`, the steps beside states that `walk` is shown: states it replaces are behind no
@@ -305,10 +310,10 @@ impl DeltaSteps {
     pub(crate) fn walked<'s>(all: impl Iterator<Item = &'s mut Self>, walk: &Walk) {
         for steps in all {
             if walk.replaces_states() {
-                steps.behind = 0;
+                steps.behind = TokenCount(0);
             }
             assert!(
-                steps.behind == 0 || !walk.copies_states(),
+                !steps.is_behind() || !walk.copies_states(),
                 "states taken back before a copy"
             );
         }
@@ -505,7 +510,7 @@ impl<'g> Delta<'g> {
             history: self.gpu.lasting_zeros(sizes.history())?,
             recurrent: self.gpu.lasting_zeros(sizes.recurrent())?,
             changes: self.gpu.lasting_zeros((tokens - 1) * sizes.change())?,
-            behind: 0,
+            behind: TokenCount(0),
         })
     }
 
@@ -523,17 +528,17 @@ impl<'g> Delta<'g> {
     pub fn go_back<'s>(
         &self,
         back: impl IntoIterator<Item = (&'s mut DeltaSteps, &'s mut DeltaState)>,
-        kept: usize,
+        kept: TokenCount,
     ) -> Result<(), GpuError> {
         let back = back.into_iter().map(|(steps, state)| {
             assert!(
-                kept > 0 && kept < steps.tokens,
+                kept > TokenCount(0) && kept < TokenCount::of(steps.tokens),
                 "a token kept and one dropped"
             );
             steps.behind = kept;
             (steps, state)
         });
-        if TokenCount::of(kept) > self.scans_back {
+        if kept > self.scans_back {
             return self.settle(back);
         }
         back.for_each(drop);
@@ -549,15 +554,16 @@ impl<'g> Delta<'g> {
         &self,
         layers: impl IntoIterator<Item = (&'s mut DeltaSteps, &'s mut DeltaState)>,
     ) -> Result<(), GpuError> {
-        let behind = |(steps, _): &(&mut DeltaSteps, &mut DeltaState)| steps.behind > 0;
+        let behind = |(steps, _): &(&mut DeltaSteps, &mut DeltaState)| steps.is_behind();
         let mut layers: Vec<_> = layers.into_iter().filter(behind).collect();
         let Some(kept) = layers.first().map(|(steps, _)| steps.behind) else {
             return Ok(());
         };
         let back = layers.iter_mut();
-        self.take_back(back.map(|(steps, state)| (&**steps, &mut **state)), kept)?;
+        let back = back.map(|(steps, state)| (&**steps, &mut **state));
+        self.take_back(back, kept.0 as usize)?;
         for (steps, _) in layers {
-            steps.behind = 0;
+            steps.behind = TokenCount(0);
         }
         Ok(())
     }
@@ -650,7 +656,8 @@ impl<'g> Delta<'g> {
         let inputs = &Inputs::new(sizes, projected, gates, tokens);
         let outputs = tokens * sizes.output();
         let steps = match steps {
-            Some(steps) if steps.behind > 0 && tokens > steps.tokens => {
+            Some(steps) if steps.is_behind() && tokens > steps.tokens => {
+                // TODO: take all layers back in one launch ahead of a long pass.
                 self.settle([(steps, &mut *state)])?;
                 None
             }
@@ -659,6 +666,7 @@ impl<'g> Delta<'g> {
         let chunks = (self.chunks.as_ref()).filter(|chunks| tokens >= chunks.from);
         match (chunks, steps) {
             (Some(chunks), None) => {
+                // TODO: write int8 rows too, which a launch of its own rounds for up to 1,023 tokens.
                 let halves = reads == Forms::HALVES;
                 // SAFETY: the walk writes every token's every output.
                 let mut y = unsafe { Written::unwritten(self.gpu, outputs, halves) }?;
@@ -698,9 +706,10 @@ impl<'g> Delta<'g> {
         }
     }
 
-    /// The tokens of `inputs` a token at a time, what takes the state back inside them to `steps`
-    /// where given: the new state goes to the buffers of the one before the last call, and the
-    /// two trade places. A state that is yet to be taken back is so first. The outputs go to `y`, and to `rows` in int8 where given.
+    /// The tokens of `inputs` a token at a time, the outputs to `y` and in int8 to `rows` where given.
+    /// What takes the state back inside them goes to `steps` where given: the new state goes to the
+    /// buffers of the one before the last call, and the two trade places. A state that is behind its
+    /// steps is taken back first.
     fn scan(
         &self,
         weights: &DeltaWeights,
@@ -723,8 +732,8 @@ impl<'g> Delta<'g> {
             .arg(&weights.dt)
             .arg(&weights.a)
             .arg(&weights.norm);
-        // Steps the state is yet to be taken back by hold the one it starts from, and it takes the new one.
-        let behind = steps.as_ref().map_or(0, |steps| steps.behind);
+        // A state behind its steps starts from theirs, and the new one goes to its own buffers.
+        let behind = steps.as_ref().map_or(0, |steps| steps.behind.0 as usize);
         if let Some(steps) = steps.as_deref_mut().filter(|_| behind > 0) {
             mem::swap(&mut steps.history, state.history.on_gpu_mut());
             mem::swap(&mut steps.recurrent, state.recurrent.on_gpu_mut());
@@ -771,7 +780,7 @@ impl<'g> Delta<'g> {
                 Ok(())
             })?;
         if let Some(steps) = steps {
-            steps.behind = 0;
+            steps.behind = TokenCount(0);
             mem::swap(&mut steps.history, state.history.on_gpu_mut());
             mem::swap(&mut steps.recurrent, state.recurrent.on_gpu_mut());
         }

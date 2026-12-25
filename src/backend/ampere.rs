@@ -388,6 +388,7 @@ impl Backend for Ampere {
                     shared: 97_888,
                 },
                 // The two forms measure alike near 20 tokens of 24 heads, and near 28 of 40.
+                // TODO: time these again, as both forms have become faster; another count changes bits.
                 from: 24,
             }),
         }
@@ -396,7 +397,7 @@ impl Backend for Ampere {
     fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
         match net {
             DeltaNet::Small | DeltaNet::Once => TokenCount(7),
-            // Timed at 1, 2, 4 and 7 kept tokens: from 2 on the launch ahead takes less.
+            // Timed at 1 to 4 and 7 kept tokens: from 2 on the launch ahead takes less.
             DeltaNet::Thrice => TokenCount(1),
         }
     }
