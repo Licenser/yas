@@ -2457,6 +2457,18 @@ __device__ __forceinline__ void packed_products(const typename Levels::Block* w,
 // Threads of a block of the packed picked kernels, timed against 256.
 constexpr int PACKED_THREADS = 128;
 
+// Blocks at once that the kernel of several tokens leaves registers for: nvcc's choice, or 1 where sums would spill.
+template <typename Levels>
+constexpr int PACKED_BLOCKS = 0;
+template <>
+constexpr int PACKED_BLOCKS<Iq4XsLevels> = 1;
+template <>
+constexpr int PACKED_BLOCKS<Q4KLevels> = 1;
+template <>
+constexpr int PACKED_BLOCKS<Q5KLevels> = 1;
+template <>
+constexpr int PACKED_BLOCKS<Q6KLevels> = 1;
+
 // `packed_products` of `w` for the `naming` picks `same`, at most `FEW_TOKENS`, its rows decoded once for each four.
 template <typename Levels>
 __device__ __forceinline__ void shared_products(const typename Levels::Block* w, const int (&same)[FEW_TOKENS],
@@ -2578,13 +2590,13 @@ __device__ __forceinline__ void picked_once(const typename Levels::Block* const*
             }                                                                                                    \
         }                                                                                                        \
     }                                                                                                            \
-    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                 \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS, PACKED_BLOCKS<Levels>)                          \
         int8_picked_##name##_8(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
                                float* out, int rows, int cols, int x_stride, int per_row, int count, int span,   \
                                int lanes) {                                                                      \
         picked_products<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);        \
     }                                                                                                            \
-    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                 \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS, 1)                                              \
         int8_picked_##name##_packed_1(const Levels::Block* const* table, const unsigned* picks,                  \
                                       const uint8_t* x, float* out, int rows, int cols, int x_stride,            \
                                       int per_row, int count, int span, int lanes) {                             \

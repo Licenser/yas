@@ -44,7 +44,7 @@ __device__ __forceinline__ void mixed_products(const MixedPicks& from, const uns
 }
 
 #define PICKED_MIXED(tokens, ONE)                                                                                 \
-    extern "C" __global__ void __launch_bounds__(PACKED_THREADS)                                                  \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS, ONE ? 1 : 0)                                     \
         int8_picked_mixed_##tokens(const __grid_constant__ MixedPicks from, const unsigned* picks, float* out,    \
                                    int rows, int cols, int x_stride, int per_row, int count, int span,            \
                                    int lanes) {                                                                   \

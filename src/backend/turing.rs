@@ -195,10 +195,10 @@ impl Backend for Turing {
                 )
             }
         };
-        if kind == WeightType::Q2_0 {
-            product
-        } else {
+        if kind == WeightType::IQ4_NL {
             picks_as_few(product)
+        } else {
+            product
         }
     }
 
