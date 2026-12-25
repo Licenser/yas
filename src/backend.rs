@@ -36,8 +36,8 @@ pub(crate) trait Backend: Sync {
     /// The kernels beside the products, for matrices of any type.
     fn common(&self) -> Common;
 
-    /// The tokens a multiprocessor's caches keep beside a matrix: more of them multiply it sooner
-    /// with the kernels of [`Few`] than with a warp to each row, as far as no GPU has timed its own.
+    /// The most tokens a warp to each row multiplies no later than the kernels of [`Few`], of one
+    /// matrix or of several in a launch: the choice until a GPU has timed its own launches.
     fn kept_tokens(&self) -> usize;
 
     /// The most warps a block of the kernels of [`Few`] takes where they decode without tables: with

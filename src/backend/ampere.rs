@@ -157,7 +157,8 @@ impl Backend for Ampere {
     }
 
     fn kept_tokens(&self) -> usize {
-        2
+        // Timed on an A40, a matrix alone and several in a launch.
+        1
     }
 
     fn spread_warps(&self) -> Warps {

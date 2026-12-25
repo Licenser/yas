@@ -154,6 +154,7 @@ impl Backend for Turing {
     }
 
     fn kept_tokens(&self) -> usize {
+        // Timed on a 2080 Ti, a matrix alone and several in a launch.
         1
     }
 
