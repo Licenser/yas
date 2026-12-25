@@ -1,25 +1,28 @@
-use super::{FEW, Model, Sequence};
+use super::{FEW, Injections, Model, Sequence, Streams, Waiting};
 use crate::attention::kept::Precision;
 use crate::drafting::Drafting;
 use crate::drafting::next_token::FIRST_IDS;
 use crate::experts::Picks;
 use crate::experts::places::{Places, Settings};
-use crate::fixture::assert_close;
+use crate::fixture::{assert_close, sigmoid, values};
 use crate::gpu::{
-    Bytes, Gpu, GpuError, Own, own_of_each_architecture, several_of_each_architecture,
+    Bytes, Forms, Gpu, GpuError, Own, own_of_each_architecture, several_of_each_architecture,
 };
 use crate::logits::{Logits, Needs};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
+use crate::model_files::ModelFiles;
 use crate::pass::length::SLACK;
 use crate::payoff::{Chooser, Phase, Plan};
+use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::{ARCHITECTURE, Config};
 use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{
-    FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, keeping, tiny,
+    FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, keeping, tiny, tiny_with,
 };
+use crate::qwen4::moe::Output;
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::sequence::fixture::parts;
@@ -187,6 +190,123 @@ fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
             }
         }
     }
+}
+
+/// The made models with streams of the shapes whose reads add the write before them on `gpu`, and the
+/// picked experts a token of the output they add.
+fn joining(gpu: &Gpu) -> Vec<(ModelFiles, usize)> {
+    let rows = gpu.backend().write_reads().iter();
+    let joins = rows.filter(|(shape, up, reads)| {
+        // The made model holds its injections in the down projection, of the type of the up.
+        *up == WeightType::Q8_0 && !shape.apart && reads.parts.or(reads.summed).is_some()
+    });
+    joins
+        .map(|(shape, _, reads)| {
+            let sizes = [
+                ("embedding_length", shape.dim),
+                // One of the four heads that make a stream.
+                ("embedding_length_per_layer_input", shape.dim / 4),
+                ("hyper_connection.low_rank", shape.rank),
+                ("expert_used_count", reads.picks),
+                ("expert_count", reads.picks + 1),
+                ("expert_feed_forward_length", 256),
+            ];
+            (tiny_with(LEVELS, VOCAB, &sizes), reads.picks)
+        })
+        .collect()
+}
+
+/// The reads of a model that add the write before them give the logits of the writes and the reads apart, bit
+/// for bit, in layers captured and queued; and the streams they leave are those the host writes.
+#[test]
+fn reads_that_add_the_write_before_them_give_the_logits_of_both_apart() {
+    let (tokens, chunks) = (text(14), [1, FEW, 2, 3]);
+    for gpu in own_of_each_architecture() {
+        for (gguf, picks) in joining(&gpu) {
+            let mut model = among(&gguf, slice::from_ref(&gpu), false, 3 * (picks + 1), 0);
+            let on = gpu.architecture();
+            let by = model.layers[2].before_mix.matrices_on(&gpu).unwrap();
+            let (dim, copies) = (model.config.dim, model.config.hyper.copies);
+            if !(model.kernels).adds_write(by, dim, copies, FEW, Some(picks)) {
+                println!("{on:?} runs too few blocks at once for streams of {dim}");
+                continue;
+            }
+            for tokens in [2, FEW] {
+                for picks in [None, Some(picks)] {
+                    writes_as_the_host(&model, tokens, picks);
+                }
+            }
+            let mut logits = |captures| {
+                gpu.set_captures(captures);
+                bits(&each(&model, &tokens, &chunks))
+            };
+            let joined = [true, false].map(&mut logits);
+            model.kernels.write_apart();
+            gpu.set_captures(true);
+            let apart = bits(&each(&model, &tokens, &chunks));
+            assert!(joined[0] == apart, "{on:?} {dim}: captured");
+            assert!(joined[1] == apart, "{on:?} {dim}: queued");
+        }
+    }
+}
+
+/// Checks that a read of `tokens` tokens' streams by `model` leaves them with the write that waits as the host
+/// adds it, once: a summed output's, or one's in parts with `picks` picked experts a token; and that it gives
+/// what a read of those streams gives.
+fn writes_as_the_host(model: &Model, tokens: usize, picks: Option<usize>) {
+    let (gpu, hyper) = (model.gpu, &model.layers[2].before_mix);
+    let (dim, copies, rank) = (
+        model.config.dim,
+        model.config.hyper.copies,
+        model.config.hyper.rank,
+    );
+    let (stride, forms) = (rank + copies, Forms::int8(Rounding::Plain) | Forms::FLOATS);
+    let streams = values(1, tokens * copies * dim, 3.0);
+    let projected = values(2, tokens * stride, 4.0);
+    let mut out = values(3, tokens * dim, 2.0);
+    let up = |values: &[f32]| gpu.upload(values).unwrap();
+    let waiting = match picks {
+        None => Output::Summed(up(&out)),
+        Some(picks) => {
+            let gates: Vec<_> = values(4, tokens, 3.0).into_iter().map(sigmoid).collect();
+            let picked = values(5, tokens * picks * dim, 1.0);
+            let parts = Output::Parts {
+                shared: up(&out),
+                gates: up(&gates),
+                picked: up(&picked),
+            };
+            for (at, value) in out.iter_mut().enumerate() {
+                let (token, column) = (at / dim, at % dim);
+                let rows = picked[token * picks * dim..][..picks * dim].chunks_exact(dim);
+                *value = *value * gates[token] + rows.map(|row| row[column]).sum::<f32>();
+            }
+            parts
+        }
+    };
+    let mut want = streams.clone();
+    for (at, value) in want.iter_mut().enumerate() {
+        let (token, copy) = (at / (copies * dim), at / dim % copies);
+        #[allow(clippy::cast_precision_loss)]
+        let weight = 2.0 * sigmoid(projected[token * stride + rank + copy] / copies as f32);
+        *value += out[token * dim + at % dim] * weight;
+    }
+    let mut joined = Streams {
+        rows: up(&streams),
+        write: Some(Waiting {
+            out: waiting,
+            injections: Injections::after(rank, up(&projected)),
+        }),
+    };
+    let read = |streams: &mut Streams| {
+        let read = model.read_on(streams, hyper, forms, None).unwrap();
+        [read.x.floats(), &*read.injections.rows].map(|rows| bits(&gpu.download(rows).unwrap()))
+    };
+    let got = read(&mut joined);
+    let written = gpu.download(&joined.rows).unwrap();
+    assert_close(&written, &want, 1e-5, "streams after the write");
+    let what = format!("{tokens} tokens, {picks:?} picks");
+    assert!(joined.write.is_none(), "{what}: the write is taken");
+    assert!(got == read(&mut up(&written).into()), "{what}: the read");
 }
 
 /// Steps that go by a plan, their layers captured where none of their experts moves, give the logits of steps

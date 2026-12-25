@@ -360,6 +360,12 @@ impl<'g> Kernels<'g> {
         }
     }
 
+    /// Leaves the writes that wait for a read to launches of their own.
+    #[cfg(test)]
+    pub(crate) fn write_apart(&mut self) {
+        self.write_reads.clear();
+    }
+
     /// Leaves the kernels as a persistent read does whose blocks gave up.
     #[cfg(test)]
     pub(crate) fn give_up(&mut self) {

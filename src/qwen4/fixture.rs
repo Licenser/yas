@@ -118,7 +118,17 @@ pub fn metadata() -> Vec<(String, Value)> {
 
 /// The made model of `vocab` tokens with matrices of `kinds`, the same every time.
 pub fn tiny(kinds: Kinds, vocab: usize) -> ModelFiles {
-    let metadata = metadata();
+    tiny_with(kinds, vocab, &[])
+}
+
+/// [`tiny`] with the counts and widths `changed` among its settings.
+pub fn tiny_with(kinds: Kinds, vocab: usize, changed: &[(&str, usize)]) -> ModelFiles {
+    let mut metadata = metadata();
+    for &(name, count) in changed {
+        let key = format!("{ARCHITECTURE}.{name}");
+        let (_, value) = metadata.iter_mut().find(|(at, _)| *at == key).unwrap();
+        *value = Value::U32(u32::try_from(count).unwrap());
+    }
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     // A draw whose attention picks the same blocks of rows however its sums round.
     let mut draw = Drawing::new(5);
