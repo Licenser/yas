@@ -674,7 +674,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// token among it.
     fn save(&mut self, model: &Model) -> Result<SavedConversation<'d, 'a>, GpuError> {
         let sequence = model.saved(&mut self.sequence)?;
-        // TODO: copy what the drafter keeps ahead of time too, in pieces between answers as the sequence.
+        // TODO: copy the drafter's memory between answers too, once DeepSeek's `remember` calls `settle` on it.
         let drafts = self.drafts.as_mut().map(Drafting::save).transpose()?;
         Ok(Held {
             sequence,

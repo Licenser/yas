@@ -29,13 +29,19 @@ pub(super) struct Pace {
 
 impl Pace {
     /// Learns from a piece of `copied` bytes that took `time`: the next has as many as take [`WAIT`] at that rate, at
-    /// most twice as many as this one. A quick piece that a part's end cut short tells nothing.
+    /// most twice as many as this one. One of fewer bytes than it could have had never lets the next have more, and
+    /// tells nothing where it had few.
     fn took(&mut self, copied: Bytes, time: Duration) {
-        if copied < self.piece && time <= WAIT {
+        let short = copied < self.piece;
+        if short && copied < LEAST {
             return;
         }
         let fit = copied.0 as u128 * WAIT.as_nanos() / time.as_nanos().max(1);
-        let most = copied.0.saturating_mul(2).max(LEAST.0);
+        let most = if short {
+            self.piece.0
+        } else {
+            copied.0.saturating_mul(2)
+        };
         let fit = usize::try_from(fit).map_or(most, |fit| fit.clamp(LEAST.0, most));
         self.piece = Bytes(fit / NUMBERS * NUMBERS);
     }

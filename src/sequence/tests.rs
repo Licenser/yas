@@ -632,6 +632,46 @@ proptest! {
     }
 }
 
+/// The first piece into new memory has few bytes, however many it may have; the ones after it, all they may.
+#[test]
+fn a_copy_begins_new_memory_with_few_bytes() {
+    let values = super::Values::Host(vec![7_u8; 3 << 20]);
+    let mut saved = Vec::new();
+    let mut piece = |most: usize| {
+        let step = super::Step::Piece(Bytes(most));
+        values.save(None, 0..3 << 20, step, &mut saved).unwrap()
+    };
+    assert_eq!(piece(1 << 21), Bytes::mib(1));
+    assert_eq!(piece(1 << 20), Bytes::mib(1));
+    assert_eq!(piece(usize::MAX), Bytes::mib(1));
+    assert_eq!(piece(usize::MAX), Bytes(0));
+}
+
+/// The memory of marks that a sequence went back over is given back a mark a piece.
+#[test]
+fn memory_of_marks_let_go_is_given_back_one_by_one() {
+    let mut sequence = Sequence::new(Toy::new(), TokenCount(1 << 20));
+    let tokens: Vec<TokenId> = (0..60).map(TokenId).collect();
+    for at in 0..4 {
+        read(
+            &mut sequence,
+            None,
+            &tokens[..at * 10],
+            &tokens[at * 10..at * 10 + 10],
+            false,
+        );
+        sequence.mark(None).unwrap();
+    }
+    while sequence.save_piece(None, Bytes(50)).unwrap().is_some() {}
+    sequence.rewind(None, Position(12)).unwrap();
+    let mut spare = Vec::new();
+    while sequence.save_piece(None, Bytes(50)).unwrap().is_some() {
+        spare.push(sequence.copy.as_ref().unwrap().spare.len());
+    }
+    spare.dedup();
+    assert_eq!(spare, [3, 2, 1, 0]);
+}
+
 /// Once a sequence lets go of a mark, the copy of its next one lies in the memory of that mark's copy.
 #[test]
 fn a_marks_copy_takes_the_memory_of_one_let_go() {

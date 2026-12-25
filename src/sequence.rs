@@ -192,8 +192,13 @@ impl<T: Number> Values<T> {
     ) -> Result<Bytes, GpuError> {
         let size = size_of::<T>();
         let start = span.start + saved.len() / size;
+        let lacks = (span.len() * size).saturating_sub(saved.len());
+        let grows = lacks > saved.capacity() - saved.len();
         let end = match step {
-            Step::Piece(most) => start.saturating_add((most.0 / size).max(1)).min(span.end),
+            Step::Piece(most) => {
+                let most = if grows { most.min(NEW) } else { most };
+                start.saturating_add((most.0 / size).max(1)).min(span.end)
+            }
             Step::Whole => span.end,
         };
         if start >= end {
@@ -201,7 +206,8 @@ impl<T: Number> Values<T> {
         }
         #[cfg(test)]
         tests::count(step);
-        saved.reserve(span.len() * size - saved.len());
+        // TODO: keep rows in blocks that stay where they are: growing may copy all that is held inside this piece.
+        saved.reserve(lacks);
         match (self, gpu) {
             (Self::Host(values), _) => saved.extend_from_slice(bytes_of(&values[start..end])),
             (Self::Gpu(values), Some(gpu)) => {
@@ -975,6 +981,10 @@ pub struct Sequence<P: Parts> {
     copy: Option<Box<Copied<P::Notes>>>,
 }
 
+/// The most bytes of the first piece into new memory, which takes several times as long to write as memory written
+/// before: the time of this one tells how many the next may have.
+const NEW: Bytes = Bytes::mib(1);
+
 /// How much of a part or a mark is copied to host memory at a time.
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -1412,7 +1422,10 @@ impl<P: Parts> Sequence<P> {
         if let Some(copied) = self.save_part(gpu, &mut copy.saved, false, step)? {
             return Ok(Some(copied));
         }
-        copy.spare.clear();
+        // TODO: give a mark's memory back in pieces too: the system takes about 10 ms for the 122 MB of Flash-Next's.
+        if copy.spare.pop().is_some() {
+            return Ok(Some(Bytes(0)));
+        }
         copy.takes = Bytes(0);
         Ok(None)
     }

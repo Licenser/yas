@@ -29,22 +29,24 @@ proptest! {
         prop_assert!(time(Bytes(pace.piece.0 * 2), rate) >= WAIT);
     }
 
-    /// After any piece the next has no fewer bytes than are worth a call and at most twice as many; one that took too
-    /// long has fewer after it, and one that a part's end cut short changes nothing where it was quick.
+    /// After any piece the next has no fewer bytes than are worth a call, at most twice as many, and no more than fit
+    /// at the rate of the last; one cut short never lets it have more, and one cut to few bytes changes nothing.
     #[test]
     fn a_piece_changes_the_next_by_its_own_time(
         piece in LEAST.0..1 << 30,
-        share in 1_usize..=16,
+        share in 0_usize..=1 << 12,
         micros in 1_u64..100_000,
     ) {
-        let (copied, took) = (Bytes(piece * share / 16), Duration::from_micros(micros));
+        let (copied, took) = (Bytes((piece * share) >> 12), Duration::from_micros(micros));
         let mut pace = Pace { piece: Bytes(piece) };
         pace.took(copied, took);
-        prop_assert!(pace.piece >= LEAST && pace.piece.0 <= piece * 2);
-        if took > WAIT {
-            prop_assert!(pace.piece < copied || pace.piece == LEAST);
-        } else if copied.0 < piece {
+        if copied < LEAST {
             prop_assert_eq!(pace.piece, Bytes(piece));
+            return Ok(());
         }
+        let most = if copied.0 < piece { piece } else { piece * 2 };
+        prop_assert!(pace.piece >= LEAST && pace.piece.0 <= most);
+        let fits = copied.0 as u128 * WAIT.as_nanos() / took.as_nanos();
+        prop_assert!(pace.piece == LEAST || pace.piece.0 as u128 <= fits);
     }
 }
