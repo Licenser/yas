@@ -58,7 +58,7 @@ pub(crate) trait Backend: Sync {
     /// The bytes of a pass's residual streams between which a write takes less time before its one read than joined.
     fn streams_apart(&self) -> Range<Bytes>;
 
-    /// How the blocks of the float row kernels share a pass's tokens.
+    /// How the blocks of the few-token float row kernels share a launch's tokens.
     fn row_share(&self) -> RowShare;
 
     /// The most bytes that a write to residual streams and its reads touch in a launch of several blocks a token.
@@ -827,8 +827,7 @@ impl Product {
     }
 }
 
-/// Tokens a block of each tiled kernel multiplies with its rows, the most first: those of
-/// `tiled_<type>`, then of the kernels named by their tokens.
+/// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
 pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
 
 /// The kernels that multiply matrices of one type of floats.
@@ -838,8 +837,7 @@ pub(crate) struct Floats<K = Entry> {
     pub(crate) rows: K,
     /// Up to 8 tokens, a warp a row, the blocks sharing them evenly.
     pub(crate) few: K,
-    /// Many tokens in tiles, each block reusing its tokens and rows from shared memory: a kernel for
-    /// each of [`TILE_TOKENS`].
+    /// Many tokens in tiles of each of [`TILE_TOKENS`], a block reusing its tokens and rows from shared memory.
     pub(crate) tiled: [K; TILE_TOKENS.len()],
     pub(crate) many: Many<K>,
 }
@@ -926,7 +924,7 @@ impl Int8 {
     }
 }
 
-/// How the blocks of a float row kernel share a pass's tokens, as timed with 1 to 8 tokens.
+/// How the blocks of a few-token float row kernel share a launch's tokens, as timed with 1 to 8 tokens.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowShare {
     /// Blocks a multiprocessor takes with a token each before blocks take more tokens.

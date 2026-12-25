@@ -297,7 +297,7 @@ const LANDING: usize = 4 << 10;
 /// Rows a block of a matrix kernel computes, a warp each.
 const ROWS_PER_BLOCK: u32 = 8;
 
-/// Tokens a warp of a matrix kernel multiplies at once, the kernels' `TOKENS`.
+/// Tokens a warp of a matrix kernel multiplies at once, the kernels' `TOKENS` and `FLOAT_TOKENS`.
 const TOKENS_PER_WARP: u32 = 8;
 
 /// Blocks of a matrix kernel a multiprocessor runs at once, as the kernels' launch bounds allow.
@@ -1782,8 +1782,7 @@ impl Gpu {
         many.then_some((kernel, config))
     }
 
-    /// The kernel that multiplies `tokens` tokens with matrices of floats of `kind` a warp a row, its
-    /// blocks sharing them evenly: up to the tokens a warp takes at once.
+    /// The few-token row kernel for `kind`'s floats, where `tokens` are at most what a warp takes at once.
     fn few_kernel(&self, kind: WeightType, tokens: u32) -> Option<&Kernel> {
         let floats = self.floats_of(kind)?;
         (tokens <= TOKENS_PER_WARP).then_some(&floats.few)
@@ -4784,8 +4783,7 @@ fn tiles_of(each: u32, rows: usize, tokens: usize) -> usize {
     rows.div_ceil(TILE_ROWS) * tokens.div_ceil(each as usize)
 }
 
-/// Which of [`TILE_TOKENS`] multiplies `rows` rows with `tokens` tokens: the fewest tokens a tile
-/// whose tiles number at most `multiprocessors`, a tile alone on one taking least, else the most.
+/// Index in [`TILE_TOKENS`] of the smallest tile whose tiles number at most `multiprocessors`, else of the largest.
 // TODO: time the tiles' sizes on Ada, Blackwell and OpenCL cards: this is timed on an A40 and a 2080 Ti.
 fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
     (TILE_TOKENS.iter())
@@ -4793,9 +4791,7 @@ fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Blocks along a row kernel's second grid dimension for `tokens` tokens beside `row_blocks` blocks of
-/// rows on a GPU that runs `resident` blocks at once: a token each where it has room for as many
-/// blocks, else whole groups of a warp's tokens in the blocks it has room for.
+/// Blocks sharing a row launch's tokens: one each where `resident` blocks hold them all, else a warp's tokens or more.
 fn group_blocks(row_blocks: u32, tokens: u32, resident: u32) -> u32 {
     let room = resident / row_blocks;
     if room >= tokens {
@@ -4805,16 +4801,14 @@ fn group_blocks(row_blocks: u32, tokens: u32, resident: u32) -> u32 {
     }
 }
 
-/// Blocks along a float row kernel's second grid dimension for `tokens` tokens on `multiprocessors`,
-/// beside `row_blocks` blocks of rows: a token each while `share.alone` blocks a multiprocessor hold
-/// them, else up to `share.tokens` tokens each within the blocks a multiprocessor runs at once.
+/// Blocks for a few-token float launch: a token each within `share.alone` a multiprocessor, else `share.tokens` each.
 fn token_blocks(row_blocks: u32, tokens: u32, multiprocessors: u32, share: RowShare) -> u32 {
     let room = |blocks: u32| (multiprocessors * blocks / row_blocks).max(1);
     let single = tokens.min(room(share.alone));
     let shared = tokens
         .div_ceil(share.tokens)
         .min(room(BLOCKS_PER_MULTIPROCESSOR));
-    // The kernel gives each block an even share, whole warps' loads past one.
+    // The kernel's `token_share`: an even share, a multiple of a warp's tokens where it exceeds them.
     let each = tokens.div_ceil(single.max(shared).max(1));
     let each = if each > TOKENS_PER_WARP {
         each.next_multiple_of(TOKENS_PER_WARP)

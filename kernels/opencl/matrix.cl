@@ -95,15 +95,14 @@ MATRIX_KERNEL(f32, float, 1, 1)
 MATRIX_KERNEL(f16, ushort, 1, 1)
 MATRIX_KERNEL(bf16, ushort, 1, 1)
 
-// Tokens a block along the grid's second dimension takes: an even share, whole groups of `group` past one.
+// Tokens each block along the grid's second dimension takes: an even share, a multiple of `group` where it exceeds it.
 inline int token_share(int tokens, int group) {
     const int share = (tokens + gridDim_y - 1) / gridDim_y;
     return share > group ? (share + group - 1) / group * group : share;
 }
 
 // TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
-// Defines `matrix_name_few`: `matrix_name` for launches of at most `TOKENS` tokens of a matrix of `T`, whose blocks
-// take a token each where they are as many, else what `token_share` gives them.
+// Defines `matrix_name_few`: `matrix_name` for up to `TOKENS` tokens, each block taking `token_share` of them.
 #define FEW_KERNEL(name, T)                                                                                        \
     KERNEL void matrix_##name##_few(__global const T* w, __global const float* x, __global float* out, int rows,   \
                                     int cols, int tokens) {                                                        \
@@ -170,9 +169,8 @@ FEW_KERNEL(bf16, ushort)
         v[0] = f0.x, v[1] = f0.y;                                                                                  \
     }
 
-// Defines `tiled_name` with `SIZE` after it: the products of 64 rows with 16 `A` tokens, a block of 256 threads
-// each taking `A` tokens of 4 rows; `load_name(w, row, col, cols, v)` decodes 8 values of a row, from a column
-// that is a multiple of 8.
+// Defines `tiled_name` with `SIZE` after it: the products of 64 rows with 16 `A` tokens, 256 threads each taking `A`
+// tokens of 4 rows; `load_name(w, row, col, cols, v)` decodes 8 values of a row, from a column that is a multiple of 8.
 #define TILED_KERNEL(name, SIZE, A, T)                                                                             \
     KERNEL void tiled_##name##SIZE(__global const T* w, __global const float* x, __global float* out, int rows,    \
                                    int cols, int tokens) {                                                         \

@@ -1180,8 +1180,7 @@ fn a_launch_takes_the_tiles_of_256_tokens_where_they_were_faster() {
 }
 
 proptest! {
-    /// The blocks that share a row kernel's tokens in whole groups of a warp's tokens take every token and
-    /// run at once where the GPU has room for more than one; each token has a block where it has room.
+    /// A row launch's blocks take every token, a warp's tokens or more each, and run at once; one each where all fit.
     #[test]
     fn whole_groups_of_tokens_share_the_blocks_that_run_at_once(
         row_blocks in 1u32..600,
@@ -1214,9 +1213,7 @@ fn token_share(tokens: u32, blocks: u32) -> u32 {
 }
 
 proptest! {
-    /// The blocks that share a float row kernel's tokens take every token, each some, and all run at
-    /// once; each token has a block where `alone` blocks a multiprocessor hold them, and a block
-    /// takes at most `tokens` of them where the resident blocks hold as many blocks.
+    /// A few-token float launch's blocks take every token and run at once, one each within `alone` a multiprocessor.
     #[test]
     fn tokens_share_the_blocks_that_run_at_once(
         row_blocks in 1u32..600,
@@ -1979,8 +1976,7 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// The products with a matrix of floats are a warp's sums however the blocks share the tokens: each of 32
-    /// lanes adds its columns, 32 apart, a product fused with its sum, then the lanes add pairwise, 16 apart to 1.
+    /// A float row product is 32 lanes' fused sums of every 32nd column, added pairwise from 16 apart to 1.
     #[test]
     fn float_products_sum_as_a_warp(
         architecture in architecture(),
@@ -2042,8 +2038,7 @@ fn products_by(
         .arg(&weights.rows)
         .arg(&weights.cols)
         .arg(&tokens);
-    // SAFETY: the kernel reads the matrix's rows from `bytes` and `tokens` tokens of its columns from
-    // `x`, and writes an output a row and token to `out`: the sizes of the buffers the test gives.
+    // SAFETY: `bytes` holds the matrix's rows, `x` `tokens` tokens of its columns, `out` an output a row and token.
     unsafe { launch.launch(config) }.unwrap();
 }
 
@@ -2061,8 +2056,7 @@ fn rows_in_one_block(
     products_by(gpu, blocks, weights, x, out, tokens);
 }
 
-/// Each tiled kernel gives a row and a token the sum of their steps' sums, a step adding the products
-/// of 32 columns in turn, each fused with the sum; over rows and tokens of several tiles.
+/// A tiled product is the sum of its steps' sums, a step the fused sum of 32 columns in turn, in tiles of every size.
 #[test]
 fn float_tiles_sum_a_step_at_a_time() {
     let mut rng = StdRng::seed_from_u64(13);
@@ -2114,8 +2108,7 @@ fn float_tiles_sum_a_step_at_a_time() {
 }
 
 proptest! {
-    /// A launch of tiles takes the fewest tokens a tile whose tiles number at most the
-    /// multiprocessors, and the most where even those number more.
+    /// A launch takes the smallest tile whose tiles number at most the multiprocessors, else the largest.
     #[test]
     fn a_launch_takes_the_smallest_tiles_that_each_get_a_multiprocessor(
         rows in 1_usize..5000,
@@ -2129,8 +2122,7 @@ proptest! {
     }
 }
 
-/// A warp of the float row kernels gives a token the sums it has alone among up to seven others it
-/// takes at once, over rows of whole batches of steps and of each count of steps left of one.
+/// A token has the sums it has alone among up to seven others of its warp, in rows that end in every leftover batch.
 #[test]
 fn float_rows_give_a_token_its_sums_among_others() {
     let mut rng = StdRng::seed_from_u64(7);

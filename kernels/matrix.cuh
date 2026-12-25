@@ -104,10 +104,11 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
     }
 }
 
-// Steps of a row, 32 columns each, that a lane loads at once in a warp of `N` tokens, and the tokens whose inputs
-// it loads before their products: a row waits for its loads once a batch. Timed on an A40 and a 2080 Ti.
+// Steps of 32 columns a lane loads at once in a warp of `N` tokens, so that a row waits for its loads once a batch.
+// TODO: time the batches on Ada and Blackwell cards: timed with `matrix_bf16_few` on an A40 and a 2080 Ti.
 template <int N>
 constexpr int BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
+// Tokens of a warp of `N` whose inputs a lane loads before their products, timed with the batches.
 template <int N>
 constexpr int GROUP = N == 2 || N == 4 ? 2 : N;
 
@@ -120,8 +121,7 @@ __host__ __device__ constexpr int rest_of(int steps) {
     return rest;
 }
 
-// Adds the products of `STEPS` steps of this lane from column `col` with each token's inputs to its sum,
-// the inputs of `TOGETHER` tokens loaded before their products.
+// Adds this lane's `STEPS` steps from column `col` to each token's sum, loading `TOGETHER` tokens' inputs at once.
 template <int N, int STEPS, int TOGETHER, typename Value>
 __device__ __forceinline__ void add_steps(float (&sums)[N], Value value, const float* x, int cols,
                                           int col) {
@@ -163,8 +163,7 @@ __device__ __forceinline__ void add_rest(float (&sums)[N], Value value, const fl
     }
 }
 
-// Writes `N` tokens' products with this warp's row of floats, `value(col)` its value in column `col`:
-// the sums of `some_products<N, 1>`, a lane's loads in batches of `BATCH<N>` steps.
+// Writes the sums of `some_products<N, 1>` for a row of floats `value(col)`, a lane loading `BATCH<N>` steps at once.
 template <int N, typename Value>
 __device__ __forceinline__ void some_float_products(Value value, int row, const float* x, float* out,
                                                     int rows, int cols) {
@@ -202,7 +201,7 @@ __device__ __forceinline__ void counted_float_products(int count, Value value, i
     some_float_products<N>(value, row, x, out, rows, cols);
 }
 
-// Tokens a block along the grid's second dimension takes: an even share, whole groups of `group` past one.
+// Tokens each block along the grid's second dimension takes: an even share, a multiple of `group` where it exceeds it.
 __device__ __forceinline__ int token_share(int tokens, int group) {
     const int share = (tokens + gridDim.y - 1) / gridDim.y;
     return share > group ? (share + group - 1) / group * group : share;
@@ -211,8 +210,7 @@ __device__ __forceinline__ int token_share(int tokens, int group) {
 // Tokens a warp multiplies its row of floats with at once.
 constexpr int FLOAT_TOKENS = 8;
 
-// `products<1>` for a row of floats, a warp taking `FLOAT_TOKENS` of its block's tokens at once; the blocks along
-// the grid's second dimension take a token each where they are as many, else what `token_share` gives them.
+// Writes the products of this warp's row of floats with its block's share of the tokens, `FLOAT_TOKENS` at once.
 template <typename Value>
 __device__ void float_products(Value value, int row, const float* x, float* out, int rows, int cols,
                                int tokens) {
