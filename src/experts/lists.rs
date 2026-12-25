@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::thread::LocalKey;
 
-/// Lists' memory that a thread keeps for its next ones.
+/// Lists' memory that a thread keeps for its next ones, of as many as it had at once.
 type Spares<T> = RefCell<Vec<Vec<T>>>;
 
 thread_local! {
@@ -17,11 +17,7 @@ thread_local! {
     static FLOATS: Spares<f32> = const { RefCell::new(Vec::new()) };
 }
 
-/// Most lists of a type that a thread keeps the memory of, about as many as a layer has at once.
-const SPARES: usize = 6;
-
-/// A list in memory that its thread keeps, as mapping fresh pages for a long pass's lists takes
-/// longer than writing them.
+/// A list whose memory its thread keeps for the next one, as a layer's are as long as the last one's.
 pub(super) struct List<T: 'static> {
     values: Vec<T>,
     spares: &'static LocalKey<Spares<T>>,
@@ -70,12 +66,7 @@ impl<T> Drop for List<T> {
     fn drop(&mut self) {
         let values = std::mem::take(&mut self.values);
         // A thread that ends has no next list.
-        let _ = self.spares.try_with(|spares| {
-            let mut spares = spares.borrow_mut();
-            if spares.len() < SPARES {
-                spares.push(values);
-            }
-        });
+        let _ = (self.spares).try_with(|spares| spares.borrow_mut().push(values));
     }
 }
 

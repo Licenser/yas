@@ -82,14 +82,23 @@ proptest! {
     }
 }
 
-/// A list starts empty in the memory that the last one of its thread left.
+/// Lists start empty in the memory that the last ones of their thread left, however many it had at once.
 #[test]
-fn a_list_takes_the_memory_of_the_last_one() {
-    let mut list = List::of_words();
-    list.extend(0..1000);
-    let memory = list.as_ptr();
-    drop(list);
-    let list = List::of_words();
-    assert!(list.is_empty());
-    assert_eq!(list.as_ptr(), memory);
+fn lists_take_the_memory_of_the_last_ones() {
+    let lists = || [(); 12].map(|()| List::of_words());
+    let memory = |lists: &[List<u32>]| {
+        lists
+            .iter()
+            .map(|list| list.as_ptr())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut last = lists();
+    for list in &mut last {
+        list.extend(0..1000);
+    }
+    let left = memory(&last);
+    drop(last);
+    let next = lists();
+    assert!(next.iter().all(|list| list.is_empty()));
+    assert_eq!(memory(&next), left);
 }
