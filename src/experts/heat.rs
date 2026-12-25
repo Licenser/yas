@@ -309,10 +309,9 @@ impl Steps {
         self.heats.add(expert, 1.0, clock.steps / clock.halved_over);
     }
 
-    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them, as rates on the tokens'
-    /// clock, so that layers whose picks halve over different steps compare.
+    /// Those of the layers of `rows`, of `experts` experts each, as a planner takes them: the share of steps that pick
+    /// an expert, as rates on the tokens' clock, so that layers whose picks halve over different steps compare.
     pub(super) fn told(&self, rows: &[usize], experts: Experts) -> yas_plan::heat::Heats {
-        // TODO: tell a token's chance to pick an expert, not the share of steps that pick it.
         let heats = rows
             .iter()
             .map(|&row| (&self.heats.experts[row][..], self.clocks[row].ahead()));

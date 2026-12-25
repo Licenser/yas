@@ -160,6 +160,7 @@ impl Over {
             let read = run
                 .read
                 .map_or(0.0, |lane| bytes.at(machine.lane(lane).rates.at(1)).0);
+            // TODO: take a token's chance from the share of steps that pick it.
             let picked = heats.rate(expert).clamp(0.0, 1.0);
             let (mut unpicked, mut tokens) = (1.0, 0.0);
             for (over, reads) in self.devices.iter_mut().zip(&mut self.reads) {
