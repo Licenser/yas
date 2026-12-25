@@ -21,11 +21,15 @@ struct ManyLevels<Blackwell, Q5KLevels> {
 template <typename Levels>
 constexpr bool MANY_BY_LDMATRIX<Blackwell, Levels> = Levels::SCALE == 32;
 
-// These types' tiles of 128 tokens of one matrix load them by `ldmatrix` too: 2 to 6% sooner on an A40.
-// TODO: time the types that leave these tiles at 1,024 tokens below that: eight took 1 to 7% less at 14,183 tokens.
+// These types' tiles of 128 tokens of one matrix load them by `ldmatrix` too: 8% sooner to 1% later on an A40.
+// TODO: both forms as kernels, chosen by token count: Q8_0 took 1% more at 128 tokens and 2% less at 1,000.
 // TODO: time this choice of Ampere's on a Blackwell card.
 template <>
 constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq2XxsLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4KLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Blackwell, Q5KLevels> = true;
 template <>
 constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq3XxsLevels> = true;
 template <>
@@ -34,6 +38,12 @@ template <>
 constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq3SLevels> = true;
 template <>
 constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq4NlLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4_0Levels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4_1Levels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Blackwell, Q5_1Levels> = true;
 template <>
 constexpr bool ONE_BY_LDMATRIX<Blackwell, S8KLevels> = true;
 template <>
