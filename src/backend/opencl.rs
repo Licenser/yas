@@ -194,6 +194,8 @@ macro_rules! opencl_backend {
                 ManyRoutes::Full
             }
 
+            // TODO: port the reads of many tokens' streams in f16; they need `decode_half_*`, `half_gemm` and with
+            // them `Many::Decoded` here first, as every type multiplies in `Many::Tiles`.
             fn many_reads(&self) -> &'static [ManyReads] {
                 &[]
             }

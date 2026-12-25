@@ -4,7 +4,7 @@
 use crate::experts::places::Held;
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
-use crate::gpu::{Buffer, Gpu, GpuError, TokenFloats, Tokens};
+use crate::gpu::{Buffer, Formed, Forms, GpuError, Tokens};
 use crate::quant::Rounding;
 use crate::qwen4::kernels::{Kernels, Route};
 use crate::weights::Weights;
@@ -62,11 +62,17 @@ impl<'a> Moe<'a> {
         self.routed.weights_mut().chain(self.shared.weights_mut())
     }
 
-    /// Whether a pass of `tokens` tokens multiplies them on `gpu` from their int8 rows, which
-    /// [`Moe::start`] then takes, its experts where `held` has them.
+    /// The forms in which a pass of `tokens` tokens reads the rows that [`Moe::start`] takes, its experts
+    /// where `held` has them.
     #[must_use]
-    pub fn takes_rows(&self, held: &Held, gpu: &Gpu, tokens: usize) -> bool {
-        held.picks_here(&self.routed, tokens) || self.routed.reads_int8(gpu, tokens)
+    pub(crate) fn reads(&self, kernels: &Kernels, held: &Held, tokens: usize) -> Forms {
+        // The shared expert's gate reads f32.
+        let read = if held.picks_here(&self.routed, tokens) {
+            Forms::int8(Rounding::Plain)
+        } else {
+            self.routed.reads(&kernels.rows, tokens) | self.shared.reads(kernels.gpu, tokens)
+        };
+        read | Forms::FLOATS
     }
 
     /// The experts' work for the tokens of `x` that waits for no routes, the routed experts where
@@ -80,7 +86,7 @@ impl<'a> Moe<'a> {
         &self,
         kernels: &Kernels,
         held: &Held<'_, 'a>,
-        x: &TokenFloats,
+        x: &Formed,
         route: Option<Route>,
     ) -> Result<Started<'a>, GpuError> {
         let tokens = x.tokens().len() / self.routed.width();
@@ -98,7 +104,7 @@ impl<'a> Moe<'a> {
         &self,
         kernels: &Kernels,
         held: &Held<'_, 'a>,
-        x: &TokenFloats,
+        x: &Formed,
         route: Option<Route>,
     ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
@@ -130,7 +136,7 @@ impl<'a> Moe<'a> {
     pub fn finish(
         &self,
         held: &mut Held<'_, 'a>,
-        x: &TokenFloats,
+        x: &Formed,
         started: Started<'a>,
     ) -> Result<Output, GpuError> {
         match started {
@@ -147,7 +153,7 @@ impl<'a> Moe<'a> {
     }
 
     /// The shared expert's output for the tokens of `x`, gated.
-    fn gated(&self, kernels: &Kernels, x: &TokenFloats) -> Result<Buffer<f32>, GpuError> {
+    fn gated(&self, kernels: &Kernels, x: &Formed) -> Result<Buffer<f32>, GpuError> {
         let shared = self.shared.alone_on_gpu(&kernels.rows, x.tokens())?;
         let mut out = kernels.gpu.zeros(shared.len())?;
         kernels.add_gated(&mut out, &shared, x.floats(), &self.shared_gate)?;

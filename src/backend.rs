@@ -175,8 +175,12 @@ pub(crate) struct ManyReads<K = Entry> {
     pub(crate) write_norm: K,
     /// The bottleneck in f16.
     pub(crate) low: K,
-    /// The product with the up projection and the mix, with `shared` bytes of shared memory a block.
+    /// The product with the up projection and the mix in f16, with `shared` bytes of shared memory a block.
+    pub(crate) up_mix_half: K,
+    /// The same with the mix in f32 too.
     pub(crate) up_mix: K,
+    /// The same with its int8 rows too, where that outruns rounding them in a launch of its own.
+    pub(crate) up_mix_rounded: Option<K>,
     pub(crate) shared: u32,
 }
 

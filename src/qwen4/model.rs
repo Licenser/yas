@@ -18,7 +18,9 @@ use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
-use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, Tokens, View};
+use crate::gpu::{
+    self, Buffer, Bytes, Formed, Forms, Gpu, GpuError, Slice, TokenFloats, Tokens, View,
+};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::logits::{Logits, Needs};
@@ -128,6 +130,16 @@ enum Mix<'a> {
 }
 
 impl<'a> Mix<'a> {
+    /// The forms in which it reads `tokens` tokens on `gpu`.
+    fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        let multiplied = products::forms(gpu, &self.reading(), tokens);
+        match self {
+            Self::Delta { .. } => multiplied,
+            // The index reads f32.
+            Self::Attention(_) => multiplied | Forms::FLOATS,
+        }
+    }
+
     /// The matrices that read its input.
     fn reading(&self) -> Vec<&Weights<'a>> {
         match self {
@@ -1081,8 +1093,8 @@ impl<'a> Model<'a> {
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
-        let int8 = self.output.takes_int8(self.gpu, rows);
-        let Read { x, .. } = self.read_on(&mut last.into(), &self.head, int8, None)?;
+        let forms = self.output.reads(self.gpu, rows);
+        let Read { x, .. } = self.read_on(&mut last.into(), &self.head, forms, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
@@ -1346,7 +1358,7 @@ impl<'a> Model<'a> {
         self.mix_block(layer, state, streams, start)?;
         let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
         probes::moe_start(layer.number, count);
-        let int8 = layer.moe.takes_rows(held, self.gpu, count);
+        let forms = layer.moe.reads(&self.kernels, held, count);
         let routes = held
             .picks_here(&layer.moe.routed, count)
             .then(|| layer.moe.routed.router());
@@ -1354,7 +1366,7 @@ impl<'a> Model<'a> {
             x,
             injections,
             route,
-        } = self.read_on(streams, &layer.before_moe, int8, routes)?;
+        } = self.read_on(streams, &layer.before_moe, forms, routes)?;
         let experts = layer.moe.start(&self.kernels, held, &x, route)?;
         let started = Started {
             x,
@@ -1383,8 +1395,8 @@ impl<'a> Model<'a> {
             Mix::Attention(_) => c"attention",
         };
         probes::mixer_start(mixer, layer.number, count);
-        let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
-        let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, int8, None)?;
+        let forms = layer.mix.reads(self.gpu, count);
+        let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
         if self.merges(&layer.before_moe, count) {
             let out = out.apply_on_gpu(self.gpu, y.tokens())?;
@@ -1466,21 +1478,31 @@ impl<'a> Model<'a> {
         )
     }
 
-    /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections that
-    /// weigh the write after it; a single token's read routes it by `router` where one launch can.
+    /// The tokens' read of the streams, in `forms` in a long pass, else in f32 with the plain int8 rows
+    /// among them, and the projections that weigh the write after it; a single token's read routes it by
+    /// `router` where one launch can.
     fn read_on(
         &self,
         streams: &mut Streams,
         hyper: &Hyper,
-        int8: bool,
+        forms: Forms,
         router: Option<&Router>,
-    ) -> Result<Read, GpuError> {
+    ) -> Result<Read<Formed>, GpuError> {
         let tokens = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
         if let Some(by) = self.projections_of_many(hyper, tokens) {
-            return self.read_many(streams, &hyper.norm, by, int8);
+            return self.read_many(streams, &hyper.norm, by, forms);
         }
         self.settle(streams)?;
-        self.read_few(&streams.rows, hyper, int8, router)
+        let Read {
+            x,
+            injections,
+            route,
+        } = self.read_few(&streams.rows, hyper, forms.plain(), router)?;
+        Ok(Read {
+            x: x.into(),
+            injections,
+            route,
+        })
     }
 
     /// [`Model::read_on`] of a long pass, in f16.
@@ -1489,27 +1511,22 @@ impl<'a> Model<'a> {
         streams: &mut Streams,
         norm: &Slice<f32>,
         by: Projections,
-        int8: bool,
-    ) -> Result<Read, GpuError> {
-        let (gpu, config) = (self.gpu, &self.config);
-        let (dim, hyper) = (config.dim, &config.hyper);
+        forms: Forms,
+    ) -> Result<Read<Formed>, GpuError> {
+        let (config, hyper) = (&self.config, &self.config.hyper);
         let waiting = streams.write.take();
         let read = (self.kernels).hyper_read_many(
             &mut streams.rows,
             waiting.as_ref().map(Waiting::write),
             norm,
             by,
-            dim,
+            config.dim,
             hyper.copies,
             config.norm_eps,
+            forms,
         )?;
-        let rounded = int8.then(|| gpu.rounded_to_int8(&read.mixed, dim));
         Ok(Read {
-            x: TokenFloats {
-                floats: read.mixed,
-                halves: Some(read.halves),
-                rounded: rounded.transpose()?,
-            },
+            x: read.mixed,
             injections: Injections::after(hyper.rank, read.projected),
             route: None,
         })
@@ -1522,7 +1539,7 @@ impl<'a> Model<'a> {
         hyper: &Hyper,
         int8: bool,
         router: Option<&Router>,
-    ) -> Result<Read, GpuError> {
+    ) -> Result<Read<TokenFloats>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
         let tokens = streams.len() / (copies * dim);
@@ -1606,7 +1623,6 @@ impl<'a> Model<'a> {
         let rows = low_rows.as_deref_mut();
         let low = TokenFloats {
             floats: k.hyper_low(&projected, hyper.down.rows(), rank, copies, rows)?,
-            halves: None,
             rounded: low_rows,
         };
         let gates = hyper.up.apply_on_gpu(gpu, low.tokens())?;
@@ -1956,7 +1972,7 @@ impl Index {
 /// A layer queued up to its routes.
 struct Started<'g> {
     /// The experts' input, and what weighs their write.
-    x: TokenFloats,
+    x: Formed,
     injections: Injections,
     experts: moe::Started<'g>,
 }
@@ -2090,10 +2106,10 @@ impl Injections {
     }
 }
 
-/// A read of the hyper streams: the tokens' input to a block, with its int8 rows where asked, and
-/// what weighs the write after the block.
-struct Read {
-    x: TokenFloats,
+/// A read of the hyper streams: the tokens' input to a block, as `X` holds it, and what weighs the
+/// write after the block.
+struct Read<X> {
+    x: X,
     injections: Injections,
     /// The token's picks, where its read routed it.
     route: Option<Route>,

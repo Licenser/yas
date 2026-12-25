@@ -7,10 +7,11 @@ use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
 use crate::backend::{ManyReads, Qwen4, ReadShape, Reads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
-    self, Buffer, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice, View, int8_row_bytes,
+    self, Buffer, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
+    LaunchConfig, Slice, View, int8_row_bytes,
 };
 use crate::index::IndexKernels;
-use crate::quant::WeightType;
+use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
@@ -136,11 +137,10 @@ pub struct Write<'w> {
     pub rank: usize,
 }
 
-/// Many tokens' hyper reads: their mixes in f32 and f16, and their projections, whose values past
-/// the bottleneck are the streams' injections.
+/// Many tokens' hyper reads: their mixes in the forms asked for, and their projections, whose values
+/// past the bottleneck are the streams' injections.
 pub struct ManyRead {
-    pub mixed: Buffer<f32>,
-    pub halves: Buffer<f16>,
+    pub mixed: Formed,
     pub projected: Buffer<f32>,
 }
 
@@ -256,7 +256,11 @@ impl<'g> Kernels<'g> {
                 norm: gpu.function(many.norm)?,
                 write_norm: gpu.function(many.write_norm)?,
                 low: gpu.function(many.low)?,
+                up_mix_half: gpu.function_sharing(many.up_mix_half, many.shared)?,
                 up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
+                up_mix_rounded: (many.up_mix_rounded)
+                    .map(|entry| gpu.function_sharing(entry, many.shared))
+                    .transpose()?,
                 shared: many.shared,
             })
         });
@@ -580,7 +584,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// Many tokens' hyper reads in f16, with the bits of the kernels for each step, after the `write` into the
-    /// streams where given, as [`Kernels::hyper_write`] adds it.
+    /// streams where given, as [`Kernels::hyper_write`] adds it; the mixes at least in `forms`, but for int8 rows
+    /// rounded rotated, which are made from the f32 there then is.
     ///
     /// # Errors
     ///
@@ -590,7 +595,7 @@ impl<'g> Kernels<'g> {
     ///
     /// When [`Kernels::reads_many`] does not hold, or `weight` or the `write` is not the streams'.
     #[expect(clippy::too_many_arguments, reason = "the write, then a read's")]
-    pub fn hyper_read_many(
+    pub(crate) fn hyper_read_many(
         &self,
         streams: &mut Slice<f32>,
         write: Option<Write>,
@@ -599,6 +604,7 @@ impl<'g> Kernels<'g> {
         dim: usize,
         copies: usize,
         eps: f32,
+        forms: Forms,
     ) -> Result<ManyRead, GpuError> {
         let (gpu, width, rank) = (self.gpu, copies * dim, by.up.cols());
         let tokens = streams.len() / width;
@@ -611,13 +617,28 @@ impl<'g> Kernels<'g> {
         let many = self.many_of(copies).expect("kernels for as many streams");
         let low = self.low_in_half(many, &projected, [tokens, rank, copies])?;
         let up = GpuMatrix::decoded(gpu, &[by.up], tokens, 1)?;
-        // SAFETY: the kernel writes every value of both.
-        let (mut mixed, mut halves) =
-            unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens * dim)?) };
+        let both = Forms::FLOATS | Forms::HALVES;
+        let (mix, written) = match &many.up_mix_rounded {
+            // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
+            Some(rounded) if forms.plain() && dim.is_multiple_of(2 * INT8_GROUP) => {
+                (rounded, both | Forms::int8(Rounding::Plain))
+            }
+            _ if forms == Forms::HALVES => (&many.up_mix_half, forms),
+            _ => (&many.up_mix, both),
+        };
+        // SAFETY: the kernel writes every row in each form.
+        let mut mixed = unsafe { Formed::unwritten(gpu, tokens, dim, written) }?;
         let sizes = [dim, rank, tokens].map(int);
-        let mut launch = gpu.launcher(&many.up_mix);
+        let mut launch = gpu.launcher(mix);
         launch.arg(&up).arg(&low).arg(&*streams).arg(&factors);
-        launch.arg(weight).arg(&mut mixed).arg(&mut halves);
+        launch.arg(weight);
+        if let Some(floats) = &mut mixed.floats {
+            launch.arg(floats);
+        }
+        launch.arg(mixed.halves.as_mut());
+        if let [Some(rows), _] = mixed.int8.both_mut() {
+            launch.arg(rows);
+        }
         for size in &sizes {
             launch.arg(size);
         }
@@ -633,11 +654,11 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        Ok(ManyRead {
-            mixed,
-            halves,
-            projected,
-        })
+        if forms.plain() && !written.plain() {
+            let rows = gpu.rounded_to_int8(mixed.floats(), dim)?;
+            mixed.int8 = EachRounding::plain(Some(rows));
+        }
+        Ok(ManyRead { mixed, projected })
     }
 
     /// The bottleneck of a read of `tokens` tokens' `copies` streams, `rank` values each, as

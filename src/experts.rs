@@ -370,6 +370,12 @@ impl<'a> Router<'a> {
         Ok(Some(Routes { chosen, used }))
     }
 
+    /// Whether [`Router::near_routes_on_gpu`] routes `tokens` tokens on the GPU of `kernels`.
+    fn routes_near(&self, kernels: &RowKernels, tokens: usize) -> bool {
+        let router = self.matrix_on(kernels.gpu);
+        router.is_some_and(|router| kernels.routes_near(router, tokens, self.picking.score))
+    }
+
     /// The bias on `gpu`, which routes the tokens.
     pub(crate) fn bias_on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
         if let Some(bias) = self.bias_on_gpu.get() {
@@ -1806,6 +1812,8 @@ impl<'a> Moe<'a> {
     }
 
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
+    // TODO: DeepSeek's norms ask this alone and round rows for experts that read f16; let them write the
+    // forms of `Moe::reads`.
     #[must_use]
     pub fn reads_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
         let inner = |id| self.routed.file(ExpertId(id)).inner();
@@ -1818,6 +1826,19 @@ impl<'a> Moe<'a> {
                 .into_iter()
                 .filter_map(|m| Some((WeightType::of(m.kind())?, m.cols())))
                 .any(|(kind, cols)| gpu.reads_int8(kind, cols, tokens))
+    }
+
+    /// The forms in which the router, the shared expert and the routed ones, where the GPU of `kernels`
+    /// holds them, read `tokens` tokens there.
+    pub(crate) fn reads(&self, kernels: &RowKernels, tokens: usize) -> Forms {
+        let gpu = kernels.gpu;
+        let near = self.router.routes_near(kernels, tokens);
+        let halves = if near { Forms::HALVES } else { Forms::NONE };
+        let routing = halves | self.router.reads(gpu, tokens);
+        let shared = self.shared.iter().map(|expert| expert.reads(gpu, tokens));
+        let grouped = |&(kind, cols): &_| gpu.grouped_reads(kind, cols, tokens);
+        let each = shared.chain(self.routed.inner().iter().map(grouped));
+        each.fold(routing, |all, own| all | own)
     }
 
     /// Adds into `out` the weighted outputs on the GPU of the experts of `groups`, each an
@@ -1979,9 +2000,10 @@ impl<'a> Moe<'a> {
         let forms: Vec<(Form, bool)> = steps.iter().map(form).collect();
         let any = |form| forms.iter().any(|&(taken, _)| taken == form);
         let floats = x.floats().expect("tokens in f32");
-        let half = (any(Form::Half))
+        let converted = (any(Form::Half) && x.halves().is_none())
             .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;
+        let half = x.halves().or(converted.as_deref());
         let rounded = (any(Form::Int8(roundings)))
             .then(|| roundings.each(|rounding| x.int8_rows(gpu, dim, rounding)))
             .transpose()?;
@@ -2004,7 +2026,7 @@ impl<'a> Moe<'a> {
         let each = inner.chunks(at_once).zip(inner_spans.chunks(at_once));
         for ((matrices, spans), &(form, few)) in each.zip(&forms) {
             let (listed, out) = (Some(&inner_rows[..]), &mut hiddens);
-            match (form, &half, &rounded) {
+            match (form, half, &rounded) {
                 (Form::Half, Some(x), _) => {
                     gpu.grouped_half_products(matrices, spans, x, listed, out)?;
                 }
@@ -2017,7 +2039,7 @@ impl<'a> Moe<'a> {
                 _ => gpu.each_product(matrices, spans, floats, listed, out)?,
             }
         }
-        drop((half, rounded));
+        drop((converted, rounded));
         let (by, form) = (&sent.weights(), gpu.form(&downs));
         let activated = activated_rows(
             kernels,

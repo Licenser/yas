@@ -1,10 +1,11 @@
 use super::picked::Picked;
 use super::{
-    Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix,
-    IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, LANDING,
-    MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
-    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_turn,
-    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu,
+    GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
+    LANDING, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice,
+    TILED_FROM, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of,
+    idles, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order,
+    reads_once,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1589,7 +1590,8 @@ fn tokens_given_in_f16_multiply_as_their_floats() {
         };
         let want = products(Tokens::Floats(&floats));
         assert_eq!(products(Tokens::Halves(&halves)), want);
-        assert_eq!(products(Tokens::Both(&floats, &halves)), want);
+        let formed = Formed::of(gpu, &floats, cols, Forms::FLOATS | Forms::HALVES);
+        assert_eq!(products(formed.tokens()), want);
     }
 }
 

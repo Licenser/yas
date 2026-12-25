@@ -5,6 +5,7 @@ use crate::experts::matrices::Matrices;
 use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
 use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
+use crate::quant::WeightType;
 use crate::weights::Weights;
 use std::ops::Range;
 use std::ptr;
@@ -24,6 +25,8 @@ pub(super) struct Home(pub(super) usize);
 pub struct Routed<'a> {
     /// Each expert's matrices in the model's file.
     file: Vec<Matrices<Matrix<'a>>>,
+    /// The types and columns that their inner matrices have there, each once.
+    inner: Vec<(WeightType, usize)>,
     /// What each expert's activations are clamped to, when positive.
     activations: Vec<Activation>,
     /// The places in memory of every layer's experts, once they are read.
@@ -47,8 +50,15 @@ impl<'a> Routed<'a> {
             (expert.matrices.each_ref())
                 .map(|weights| weights.mapped().expect("an expert in the model's file"))
         };
+        let file: Vec<_> = experts.iter().map(matrices).collect();
+        let mut inner: Vec<(WeightType, usize)> = (file.iter().flat_map(Matrices::inner))
+            .filter_map(|matrix| Some((WeightType::of(matrix.kind())?, matrix.cols())))
+            .collect();
+        inner.sort_unstable_by_key(|&(kind, cols)| (kind as usize, cols));
+        inner.dedup();
         Self {
-            file: experts.iter().map(matrices).collect(),
+            file,
+            inner,
             activations: experts.iter().map(|expert| expert.activation).collect(),
             spaces: OnceLock::new(),
             homes: experts.iter().map(|_| AtomicUsize::new(NOWHERE)).collect(),
@@ -70,6 +80,11 @@ impl<'a> Routed<'a> {
     /// Expert `id`'s matrices in the model's file.
     pub(crate) fn file(&self, id: ExpertId) -> &Matrices<Matrix<'a>> {
         &self.file[id.0]
+    }
+
+    /// The types and columns of the experts' inner matrices, each once.
+    pub(super) fn inner(&self) -> &[(WeightType, usize)] {
+        &self.inner
     }
 
     /// The bytes of each of expert `id`'s matrices.

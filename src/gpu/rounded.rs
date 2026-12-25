@@ -72,6 +72,14 @@ impl BitOr for Roundings {
 }
 
 impl<T> EachRounding<T> {
+    /// What there is for the plain rounding alone.
+    pub(crate) fn plain(plain: Option<T>) -> Self {
+        Self {
+            plain,
+            rotated: None,
+        }
+    }
+
     /// What `make` makes of what there is for each.
     pub(crate) fn map<S>(self, make: impl Fn(T) -> S) -> EachRounding<S> {
         EachRounding {

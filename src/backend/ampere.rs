@@ -278,7 +278,10 @@ impl Backend for Ampere {
             norm: qwen4::HYPER_NORM_HALF,
             write_norm: qwen4::HYPER_WRITE_NORM_HALF,
             low: qwen4::HYPER_LOW_HALF,
+            up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
             up_mix: qwen4::HYPER_UP_MIX_4,
+            // TODO: time this on Ada and Blackwell, which take it from here.
+            up_mix_rounded: Some(qwen4::HYPER_UP_MIX_ROUNDED_4),
             shared: DECODED_SHARED,
         }]
     }

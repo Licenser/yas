@@ -4,6 +4,8 @@
 #include "../qwen4.cuh"
 
 HYPER_READ_MANY(Ampere, 4)
+// Outruns rounding the int8 rows in a launch of its own on Ampere.
+HYPER_READ_MANY_ROUNDED(Ampere, 4)
 
 // A single token's reads of Qwen4-35B-A3B's streams, which outrun separate launches on Ampere.
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, false, 1, )

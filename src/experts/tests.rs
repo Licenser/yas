@@ -13,7 +13,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
-use crate::gpu::{Each, Gpu, GpuError, Slice, Tokens, architecture};
+use crate::gpu::{Each, Formed, Forms, Gpu, GpuError, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident, Tasks};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
@@ -691,10 +691,10 @@ proptest! {
                 && router.takes_tiles(gpu, TOKENS);
             let router = Router::new(Weights::Gpu(gpu, router), bias.clone(), picking);
             let x = gpu.upload(&x).unwrap();
-            let halves = gpu.halved(&x.slice(..), x.len()).unwrap();
+            let both = Formed::of(gpu, &x, cols, Forms::FLOATS | Forms::HALVES);
             let logits = router.scores_on_gpu(gpu, (&x).into()).unwrap();
             let want = router.routes_on_gpu(kernels, &logits).and_then(Routes::choices).unwrap();
-            for tokens in [Tokens::Floats(&x), Tokens::Both(&x, &halves)] {
+            for tokens in [Tokens::Floats(&x), both.tokens()] {
                 let got = router.near_routes_on_gpu(kernels, tokens).unwrap();
                 prop_assert_eq!(got.is_some(), near, "a route from f16 logits");
                 let Some(got) = got else { continue };

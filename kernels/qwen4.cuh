@@ -119,21 +119,68 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     norm_stream_half(to, weight + copy * dim, squares, normed, factors, dim, eps);
 }
 
-// Block (128 / COPIES dims of every copy, 128 tokens): the gates `up` times `low`, and the bits hyper_mix makes with them
-// of the streams, normed again by `factors` so that their f32 rows need no buffer.
-template <Architecture Arch, int COPIES>
+// The 32 dims of a block's 128 tokens in shared memory where a product's tiles were, four dims of each token beside
+// those of the next.
+struct TokenDims {
+    float4* held;
+
+    // Keeps `pair`, dims `dim` and `dim + 1` of token `token`.
+    __device__ __forceinline__ void keep(int token, int dim, float2 pair) const {
+        reinterpret_cast<float2*>(held + dim / 4 * 128 + token)[dim / 2 % 2] = pair;
+    }
+
+    // Rounds the dims of the thread's own token to int8 as round_group does, group `group` of its `row` of `cols`.
+    __device__ __forceinline__ void round(uint8_t* row, int cols, int group) const {
+        float4 values[8];
+        float largest = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float4 four = held[c * 128 + threadIdx.x];
+            largest = fmaxf(largest, fmaxf(fmaxf(fabsf(four.x), fabsf(four.y)), fmaxf(fabsf(four.z), fabsf(four.w))));
+            values[c] = four;
+        }
+        const float scale = largest / 127.0f;
+        const auto level = [&](float value) { return largest == 0.0f ? 0 : __float2int_rn(value / scale); };
+        int sum = 0;
+        uint32_t words[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int x = level(values[c].x), y = level(values[c].y), z = level(values[c].z), w = level(values[c].w);
+            sum += x + y + z + w;
+            words[c] = (x & 0xFF) | (y & 0xFF) << 8 | (z & 0xFF) << 16 | static_cast<uint32_t>(w) << 24;
+        }
+        uint4* levels = reinterpret_cast<uint4*>(row + group * 32);
+        levels[0] = make_uint4(words[0], words[1], words[2], words[3]);
+        levels[1] = make_uint4(words[4], words[5], words[6], words[7]);
+        float* scales = reinterpret_cast<float*>(row + cols);
+        scales[group] = scale;
+        scales[cols / 32 + group] = static_cast<float>(sum) * scale;
+    }
+};
+
+// Block (128 / COPIES dims of every copy, 128 tokens): the gates `up` times `low`, and the bits hyper_mix makes with
+// them of the streams, normed again by `factors` so that their f32 rows need no buffer: in f16, with FLOATS in f32 too
+// and with ROWS in int8 rows.
+template <Architecture Arch, int COPIES, bool FLOATS, bool ROWS>
 __device__ __forceinline__ void hyper_up_mix(const __half* up, const __half* low, const float* streams,
-                                             const float* factors, const float* weight, float* mixed, __half* halves,
-                                             int dim, int rank, int tokens) {
+                                             const float* factors, const float* weight, float* floats, __half* halves,
+                                             uint8_t* rows, int dim, int rank, int tokens) {
     // Dims of each copy in a warp's 64 rows, and their groups of 8.
     constexpr int DIMS = 64 / COPIES, GROUPS = DIMS / 8;
     static_assert(64 % COPIES == 0 && DIMS % 8 == 0, "whole groups of sums a copy");
+    static_assert(2 * DIMS == 32, "an int8 group a block");
     const auto row_at = [&](int first_row, int r) {
         return r % 64 / DIMS * dim + first_row / COPIES + r / 64 * DIMS + r % DIMS;
     };
     const auto put = [&](const float (&gates)[4][8][4], int first_row, int first_token, int count) {
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
         const int first_dim = first_row / COPIES + warp % 2 * DIMS + lane % 4 * 2;
+        extern __shared__ __align__(16) float4 tiles_of_dims[];
+        const TokenDims dims{tiles_of_dims};
+        if constexpr (ROWS) {
+            // Every warp has read the product's last tiles.
+            __syncthreads();
+        }
         float2 scales[COPIES][GROUPS];
 #pragma unroll
         for (int i = 0; i < COPIES * GROUPS; ++i) {
@@ -170,20 +217,48 @@ __device__ __forceinline__ void hyper_up_mix(const __half* up, const __half* low
                 }
                 const float2 mean = make_float2(sum.x / COPIES, sum.y / COPIES);
                 const size_t at = token * dim + first_dim + 8 * g;
-                *reinterpret_cast<float2*>(mixed + at) = mean;
+                if constexpr (FLOATS) {
+                    *reinterpret_cast<float2*>(floats + at) = mean;
+                }
                 *reinterpret_cast<uint32_t*>(halves + at) = pack_halves(mean.x, mean.y);
+                if constexpr (ROWS) {
+                    dims.keep(t, first_dim % 32 + 8 * g, mean);
+                }
+            }
+        }
+        if constexpr (ROWS) {
+            __syncthreads();
+            if (static_cast<int>(threadIdx.x) < count) {
+                const size_t token = first_token + threadIdx.x;
+                dims.round(rows + token * int8_row_bytes(dim), dim, first_row / COPIES / 32);
             }
         }
     };
     half_gemm_sums<Arch>(up, low, COPIES * dim, rank, tokens, row_at, put);
 }
 
-// hyper_up_mix for `copies` streams a token.
+// hyper_up_mix for `copies` streams a token in f16, and in f32 too.
 #define HYPER_READ_MANY(Arch, copies)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(128, 2) hyper_up_mix_half_##copies(                                   \
+        const __half* up, const __half* low, const float* streams, const float* factors, const float* weight,          \
+        __half* halves, int dim, int rank, int tokens) {                                                               \
+        hyper_up_mix<Arch, copies, false, false>(up, low, streams, factors, weight, nullptr, halves, nullptr, dim,     \
+                                                 rank, tokens);                                                        \
+    }                                                                                                                  \
     extern "C" __global__ void __launch_bounds__(128, 2) hyper_up_mix_##copies(                                        \
         const __half* up, const __half* low, const float* streams, const float* factors, const float* weight,          \
-        float* mixed, __half* halves, int dim, int rank, int tokens) {                                                 \
-        hyper_up_mix<Arch, copies>(up, low, streams, factors, weight, mixed, halves, dim, rank, tokens);               \
+        float* floats, __half* halves, int dim, int rank, int tokens) {                                                \
+        hyper_up_mix<Arch, copies, true, false>(up, low, streams, factors, weight, floats, halves, nullptr, dim,       \
+                                                rank, tokens);                                                         \
+    }
+
+// The same in f32, f16 and int8 rows.
+#define HYPER_READ_MANY_ROUNDED(Arch, copies)                                                                          \
+    extern "C" __global__ void __launch_bounds__(128, 2) hyper_up_mix_rounded_##copies(                                \
+        const __half* up, const __half* low, const float* streams, const float* factors, const float* weight,          \
+        float* floats, __half* halves, uint8_t* rows, int dim, int rank, int tokens) {                                 \
+        hyper_up_mix<Arch, copies, true, true>(up, low, streams, factors, weight, floats, halves, rows, dim,           \
+                                               rank, tokens);                                                          \
     }
 
 // The most copies of the streams a single token's read or write in one launch takes, and threads a block of

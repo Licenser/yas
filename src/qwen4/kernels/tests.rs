@@ -8,16 +8,17 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
-    Buffer, Each, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
+    Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
-use crate::quant::{self, WeightType};
+use crate::quant::{self, Rounding, WeightType};
 #[cfg(feature = "arc")]
 use crate::rows::int;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use half::{bf16, f16};
 use proptest::prelude::*;
+use proptest::sample::subsequence;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::sync::LazyLock;
@@ -621,16 +622,18 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4))]
 
-    /// Many tokens' read in f16 gives the bits of the kernels it merges, with the injections in rows of the down
-    /// projection or of a matrix of their own, and leaves the streams as the write before it does by itself.
+    /// Many tokens' read in f16 gives the bits of the kernels it merges in every set of forms, with the injections in
+    /// rows of the down projection or of a matrix of their own, and leaves the streams as the write before it does by
+    /// itself.
     #[test]
     fn many_tokens_read_in_f16_as_kernel_by_kernel(
         architecture in architecture(),
         tokens in 1024_usize..1200,
-        dim in (1_usize..5).prop_map(|n| 64 * n),
+        dim in (1_usize..9).prop_map(|n| 32 * n),
         rank in (1_usize..3).prop_map(|n| 64 * n),
         apart in any::<bool>(),
         written in proptest::option::of(prop_oneof![Just(0_usize), Just(64)]),
+        forms in forms(),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
@@ -662,12 +665,25 @@ proptest! {
         let injected = if apart { product(gpu, &own, &normed) } else { projected };
 
         let read = kernels
-            .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6)
+            .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6, forms)
             .unwrap();
         prop_assert_eq!(floats(gpu, &together), floats(gpu, &streams));
+        let rounded = gpu.rounded_to_int8(&mixed, dim).unwrap();
         let mixed = floats(gpu, &mixed);
-        prop_assert_eq!(gpu.download(&read.halves).unwrap(), halves(&mixed));
-        prop_assert_eq!(floats(gpu, &read.mixed), mixed);
+        let (f32s, f16s) = (&read.mixed.floats, &read.mixed.halves);
+        let int8 = read.mixed.int8.find(Rounding::Plain);
+        prop_assert!(f32s.is_some() || !forms.floats && forms.int8.find(Rounding::Rotated).is_none());
+        prop_assert!(f16s.is_some() || !forms.halves);
+        prop_assert!(int8.is_some() || !forms.plain());
+        if let Some(rows) = f32s {
+            prop_assert!(floats(gpu, rows) == mixed, "f32 of {forms:?}");
+        }
+        if let Some(rows) = f16s {
+            prop_assert!(gpu.download(rows).unwrap() == halves(&mixed), "f16 of {forms:?}");
+        }
+        if let Some(rows) = int8 {
+            prop_assert!(gpu.download(rows).unwrap() == gpu.download(&rounded).unwrap(), "int8 of {forms:?}");
+        }
         let injections = |rows: &[f32]| -> Vec<f32> {
             let rows = rows.chunks_exact(rows.len() / tokens);
             rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
@@ -677,6 +693,18 @@ proptest! {
             injections(&floats(gpu, &injected))
         );
     }
+}
+
+/// Any set of forms, int8 rows rounded either way among them.
+fn forms() -> impl Strategy<Value = Forms> {
+    let one = [
+        Forms::FLOATS,
+        Forms::HALVES,
+        Forms::int8(Rounding::Plain),
+        Forms::int8(Rounding::Rotated),
+    ];
+    subsequence(one.to_vec(), 1..=one.len())
+        .prop_map(|some| some.into_iter().fold(Forms::NONE, |all, own| all | own))
 }
 
 /// A read through `down`, which holds the injections too, and `up`.

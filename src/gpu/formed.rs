@@ -1,7 +1,7 @@
 //! Tokens' rows in the forms that the products of them read.
 
 use super::{
-    Buffer, EachRounding, Gpu, GpuError, INT8_GROUP, Launch, Roundings, Slice, Tokens,
+    Buffer, EachRounding, Gpu, GpuError, INT8_GROUP, Launch, Roundings, Slice, TokenFloats, Tokens,
     int8_row_bytes,
 };
 use crate::quant::Rounding;
@@ -40,6 +40,11 @@ impl Forms {
             ..Self::NONE
         }
     }
+
+    /// Whether int8 rows rounded plainly are among them.
+    pub(crate) fn plain(self) -> bool {
+        self.int8.find(Rounding::Plain).is_some()
+    }
 }
 
 impl BitOr for Forms {
@@ -62,6 +67,17 @@ pub struct Formed {
     pub(crate) floats: Option<Buffer<f32>>,
     pub(crate) halves: Option<Buffer<f16>>,
     pub(crate) int8: EachRounding<Buffer<u8>>,
+}
+
+impl From<TokenFloats> for Formed {
+    fn from(TokenFloats { floats, rounded }: TokenFloats) -> Self {
+        Self {
+            len: floats.len(),
+            floats: Some(floats),
+            halves: None,
+            int8: EachRounding::plain(rounded),
+        }
+    }
 }
 
 impl Formed {

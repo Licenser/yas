@@ -1,6 +1,6 @@
 use super::{Reads, forms, launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Formed, HALF_MATRICES, Roundings, Slice, Tokens};
+use crate::gpu::{Formed, Forms, HALF_MATRICES, Roundings, Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -79,17 +79,13 @@ fn matrices_in_one_f16_launch_give_what_each_gives_alone() {
             )
         });
         let x = gpu.upload(&x).unwrap();
-        let halves = gpu.halved(&x.slice(..), x.len()).unwrap();
         let alone = matrices.each_ref().map(|matrix| {
             gpu.download(&matrix.apply_on_gpu(gpu, &x).unwrap())
                 .unwrap()
         });
-        let formed = Formed::of(gpu, &x, COLS, forms(gpu, &matrices.each_ref(), tokens));
-        for tokens in [
-            Tokens::Floats(&x),
-            Tokens::Both(&x, &halves),
-            formed.tokens(),
-        ] {
+        let both = Formed::of(gpu, &x, COLS, Forms::FLOATS | Forms::HALVES);
+        let read = Formed::of(gpu, &x, COLS, forms(gpu, &matrices.each_ref(), tokens));
+        for tokens in [Tokens::Floats(&x), both.tokens(), read.tokens()] {
             let got = of_each(gpu, matrices.each_ref(), tokens).unwrap();
             for (i, (got, alone)) in got.iter().zip(&alone).enumerate() {
                 assert!(gpu.download(got).unwrap() == *alone, "matrix {i}");

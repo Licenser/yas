@@ -1373,16 +1373,15 @@ impl Deref for Int8Rows<'_> {
     }
 }
 
-/// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, in
-/// both, in f32 with their int8 rows as [`Gpu::rounded_to_int8`] gives them, or
-/// [`Gpu::rounded`] by [`Rounding::Rotated`], or in the forms that what reads them takes.
+/// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, in f32
+/// with their int8 rows as [`Gpu::rounded_to_int8`] gives them, or [`Gpu::rounded`] by
+/// [`Rounding::Rotated`], or in the forms that what reads them takes.
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
     Floats(&'a Slice<f32>),
     /// In f32, for products in f32 with float matrices however many tokens there are.
     Full(&'a Slice<f32>),
     Halves(&'a Slice<f16>),
-    Both(&'a Slice<f32>, &'a Slice<f16>),
     Rounded(&'a Slice<f32>, &'a Slice<u8>),
     Rotated(&'a Slice<f32>, &'a Slice<u8>),
     Formed(&'a Formed),
@@ -1390,10 +1389,6 @@ pub enum Tokens<'a> {
 
 impl<'a> Tokens<'a> {
     /// How many values the tokens hold.
-    ///
-    /// # Panics
-    ///
-    /// When both are given and differ in length.
     #[must_use]
     pub(crate) fn len(self) -> usize {
         match self {
@@ -1403,10 +1398,6 @@ impl<'a> Tokens<'a> {
             | Self::Rotated(floats, _) => floats.len(),
             Self::Halves(halves) => halves.len(),
             Self::Formed(formed) => formed.len(),
-            Self::Both(floats, halves) => {
-                assert_eq!(floats.len(), halves.len(), "an f16 a float");
-                floats.len()
-            }
         }
     }
 
@@ -1416,7 +1407,6 @@ impl<'a> Tokens<'a> {
         match self {
             Self::Floats(floats)
             | Self::Full(floats)
-            | Self::Both(floats, _)
             | Self::Rounded(floats, _)
             | Self::Rotated(floats, _) => Some(floats),
             Self::Halves(_) => None,
@@ -1469,7 +1459,7 @@ impl<'a> Tokens<'a> {
     #[must_use]
     pub fn halves(self) -> Option<&'a Slice<f16>> {
         match self {
-            Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
+            Self::Halves(halves) => Some(halves),
             Self::Formed(formed) => formed.halves.as_deref(),
             Self::Floats(_) | Self::Full(_) | Self::Rounded(..) | Self::Rotated(..) => None,
         }
@@ -1488,23 +1478,17 @@ impl<'a> From<&'a Buffer<f32>> for Tokens<'a> {
     }
 }
 
-/// Tokens' rows in f32 on a GPU, with their int8 rows where the products that take them read those,
-/// and in f16 where what made them wrote both.
+/// Tokens' rows in f32 on a GPU, with their int8 rows where the products that take them read those.
 #[derive(Debug)]
 pub struct TokenFloats {
     pub(crate) floats: Buffer<f32>,
-    pub(crate) halves: Option<Buffer<f16>>,
     pub(crate) rounded: Option<Buffer<u8>>,
 }
 
 impl TokenFloats {
     /// Rows in f32, with their int8 rows where given.
     pub(crate) fn new(floats: Buffer<f32>, rounded: Option<Buffer<u8>>) -> Self {
-        Self {
-            floats,
-            halves: None,
-            rounded,
-        }
+        Self { floats, rounded }
     }
 
     #[must_use]
@@ -1520,10 +1504,9 @@ impl TokenFloats {
     /// The rows as products take them.
     #[must_use]
     pub fn tokens(&self) -> Tokens<'_> {
-        match (&self.rounded, &self.halves) {
-            (Some(rounded), _) => Tokens::Rounded(&self.floats, rounded),
-            (None, Some(halves)) => Tokens::Both(&self.floats, halves),
-            (None, None) => Tokens::Floats(&self.floats),
+        match &self.rounded {
+            Some(rounded) => Tokens::Rounded(&self.floats, rounded),
+            None => Tokens::Floats(&self.floats),
         }
     }
 }
@@ -2696,6 +2679,18 @@ impl Gpu {
             Form::Int8(Roundings::taken_by(matrices.iter().copied()))
         } else {
             Form::Floats
+        }
+    }
+
+    /// The forms in which experts' matrices of `kind` with `cols` columns read their picks of
+    /// `tokens` tokens, by the form [`Gpu::form`] gives several of them.
+    pub(crate) fn grouped_reads(&self, kind: WeightType, cols: usize, tokens: usize) -> Forms {
+        if tokens > FEW_TOKENS && self.halves(kind) {
+            Forms::HALVES
+        } else if self.int8_for(kind, cols).is_some() {
+            Forms::int8(kind.rounding())
+        } else {
+            Forms::FLOATS
         }
     }
 
