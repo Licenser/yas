@@ -9,7 +9,7 @@ use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{self, Expert, Picking, Router};
-use crate::gpu::{Buffer, DeviceRepr, Gpu, GpuError, Slice, TokenFloats};
+use crate::gpu::{Buffer, DeviceRepr, Formed, Forms, Gpu, GpuError, Slice};
 use crate::probes;
 use crate::products::{self, Written};
 use crate::rows::Score;
@@ -148,17 +148,16 @@ impl<'a> Mixed<'a> {
     ) -> Result<(), GpuError> {
         let (rows, gpu) = (&kernels.rows, kernels.rows.gpu);
         let tokens = streams.len() / self.read.width();
-        let reads = |matrices: &[&Weights]| products::read_int8(gpu, matrices, tokens);
         let (y, out) = match (&self.mix, state) {
             (Mix::Delta(net), LayerState::Delta(state)) => {
                 probes::mixer_start(c"delta net", self.number, tokens);
-                let int8 = reads(&net.projections.each_ref());
-                let x = self.read.of(rows, streams, int8)?;
+                let x = self.read.of(rows, streams, net.reads(gpu, tokens))?;
                 (net.forward(gpu, delta, &x, (state, steps))?, &net.out)
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
-                let x = self.read.of(rows, streams, reads(&attention.reading()))?;
+                let forms = attention.reads(gpu, config, start, tokens);
+                let x = self.read.of(rows, streams, forms)?;
                 let y = attention.forward(kernels, config, held, x.tokens(), start)?;
                 (y, &attention.out)
             }
@@ -171,19 +170,28 @@ impl<'a> Mixed<'a> {
     }
 }
 
-impl Net<'_> {
+impl<'a> Net<'a> {
+    /// The matrices that read its input.
+    fn reading(&self) -> [&Weights<'a>; 5] {
+        let [q, k, v, gate] = &self.projections;
+        [q, k, v, gate, &self.gates]
+    }
+
+    /// The forms in which it reads `tokens` tokens on `gpu`.
+    fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        products::forms(gpu, &self.reading(), tokens)
+    }
+
     /// Its outputs for the tokens of `x`, whose `state` it carries on.
     fn forward(
         &self,
         gpu: &Gpu,
         delta: &Delta,
-        x: &TokenFloats,
+        x: &Formed,
         held: (&mut DeltaState, Option<&mut DeltaSteps>),
     ) -> Result<Written, GpuError> {
-        let tokens = x.floats().len() / self.gates.cols();
-        let [q, k, v, gate] = &self.projections;
-        let matrices = [q, k, v, gate, &self.gates];
-        let [q, k, v, gate, gates] = products::of_each(gpu, matrices, x.tokens())?;
+        let tokens = x.tokens().len() / self.gates.cols();
+        let [q, k, v, gate, gates] = products::of_each(gpu, self.reading(), x.tokens())?;
         let each = Projected::Each([&q, &k, &v, &gate]);
         let int8 = products::read_int8(gpu, &[&self.out], tokens);
         delta.forward(&self.weights, each, &gates, tokens, held, int8)
@@ -213,7 +221,7 @@ impl<'a> Plain<'a> {
         };
         let rows = &kernels.rows;
         let tokens = streams.len() / read.width();
-        let x = read.of(rows, streams, network.takes_int8(rows.gpu, tokens))?;
+        let x = read.of(rows, streams, network.reads(rows.gpu, tokens))?;
         let update = network.alone_on_gpu(rows, x.tokens())?;
         write.to(rows, streams, &update, read.norm.len())
     }

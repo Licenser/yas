@@ -5,8 +5,8 @@
 mod tests;
 
 use crate::gpu::{
-    Access, Beside, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Roundings, Slice, Tokens,
-    int8_row_bytes, one_row_takes,
+    Access, Beside, Buffer, DeviceRepr, Forms, Gpu, GpuError, GpuMatrix, Queue, Roundings, Slice,
+    Tokens, int8_row_bytes, one_row_takes,
 };
 use crate::quant::{Rounding, WeightType};
 use crate::weights::{LowRank, Weights};
@@ -104,6 +104,12 @@ impl Written {
 pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {
     let halves = |matrix: &&Weights| matrix.takes_halves(gpu, tokens);
     (matrices.iter()).any(|matrix| matrix.takes_int8(gpu, tokens)) && !matrices.iter().any(halves)
+}
+
+/// The forms in which `matrices`, which all read them on `gpu`, read `tokens` tokens.
+pub(crate) fn forms(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Forms {
+    let each = matrices.iter().map(|matrix| matrix.reads(gpu, tokens));
+    each.fold(Forms::NONE, |all, own| all | own)
 }
 
 /// A launch that multiplies tokens with one matrix, or in int8 with several.

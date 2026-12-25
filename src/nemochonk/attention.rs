@@ -5,7 +5,7 @@ use super::config::Config;
 use super::moe::FEW;
 use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
-use crate::gpu::{Beside, Buffer, GpuError, Slice, Tokens};
+use crate::gpu::{Beside, Buffer, Forms, Gpu, GpuError, Slice, Tokens};
 use crate::index::{Exact, IndexHeads, IndexKernels, Seen};
 use crate::products::{self, Written};
 use crate::rows::{LayerNorm, RowKernels};
@@ -99,9 +99,19 @@ impl Rows {
 }
 
 impl<'a> Attention<'a> {
-    /// The matrices that read its input.
-    pub fn reading(&self) -> Vec<&Weights<'a>> {
-        vec![&self.q, &self.k, &self.v, &self.indexer.k]
+    /// The matrices that make its heads and index keys.
+    fn making(&self) -> [&Weights<'a>; 4] {
+        [&self.q, &self.k, &self.v, &self.indexer.k]
+    }
+
+    /// The forms in which it reads the `tokens` tokens from row `start` on, on `gpu`.
+    pub fn reads(&self, gpu: &Gpu, config: &Config, start: usize, tokens: usize) -> Forms {
+        let making = products::forms(gpu, &self.making(), tokens);
+        if asks(config, start + tokens) {
+            making | self.indexer.reads(gpu, tokens)
+        } else {
+            making
+        }
     }
 
     /// Every matrix.
@@ -128,13 +138,10 @@ impl<'a> Attention<'a> {
     ) -> Result<Written, GpuError> {
         let (gpu, k, heads) = (kernels.rows.gpu, &kernels.attention, config.attention);
         let tokens = x.len() / config.dim;
-        let floats = x.floats().expect("the tokens in f32");
         // The indexer's queries read the tokens alone, so a capture makes them beside the heads.
-        let asking = || gpu.fork(|| self.indexer.asking(kernels, floats, tokens));
-        let asks = start + tokens > config.indexer.top_k;
-        let asking = asks.then(asking).transpose()?;
-        let reading = [&self.q, &self.k, &self.v, &self.indexer.k];
-        let [q, key, value, index] = products::of_each(gpu, reading, x)?;
+        let asking = || gpu.fork(|| self.indexer.asking(kernels, x, tokens));
+        let asking = asks(config, start + tokens).then(asking).transpose()?;
+        let [q, key, value, index] = products::of_each(gpu, self.making(), x)?;
         let plain = Prepare {
             norm: None,
             rope_dim: 0,
@@ -170,13 +177,24 @@ impl<'a> Attention<'a> {
     }
 }
 
+/// Whether attention that sees `rows` rows picks among them, as they are more than its budget.
+fn asks(config: &Config, rows: usize) -> bool {
+    rows > config.indexer.top_k
+}
+
 impl Indexer<'_> {
+    /// The forms in which its queries and what their scores weigh are made of `tokens` tokens on `gpu`.
+    fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        Forms::FLOATS | self.weigh.reads(gpu, tokens)
+    }
+
     /// The query heads of the `tokens` tokens of `x`, and what the scores of each weigh.
-    fn asking(&self, kernels: &Kernels, x: &Slice<f32>, tokens: usize) -> Result<Asking, GpuError> {
+    fn asking(&self, kernels: &Kernels, x: Tokens, tokens: usize) -> Result<Asking, GpuError> {
         let (gpu, rows) = (kernels.rows.gpu, &kernels.rows);
+        let floats = x.floats().expect("the tokens in f32");
         let int8 = self.q.takes_int8(gpu, tokens);
         let queries = || {
-            let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
+            let normed = rows.layer_normed_rows(floats, &self.q_norm.norm(), int8)?;
             self.q.apply_on_gpu(gpu, normed.tokens())
         };
         let (queries, weights) = gpu.beside(queries, || self.weigh.apply_on_gpu(gpu, x))?;

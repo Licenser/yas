@@ -10,7 +10,7 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::Rows;
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, DeviceRepr, Download, EachRounding, Formed, Function, Gpu, GpuError, INT8_GROUP,
+    Buffer, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError, INT8_GROUP,
     LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
@@ -143,7 +143,7 @@ pub(crate) const MOST_STREAMS: usize = 8;
 /// A read of a token's residual streams: their sum, each times its weight, normed to a root mean
 /// square of one and then by `norm`, as wide as a stream.
 #[derive(Clone, Copy, Debug)]
-pub struct StreamRead<'w> {
+pub(crate) struct StreamRead<'w> {
     pub weights: &'w Slice<f32>,
     pub norm: &'w Slice<f32>,
     pub eps: f32,
@@ -416,8 +416,7 @@ impl<'g> RowKernels<'g> {
         })
     }
 
-    /// What `read` reads from each token's `streams`, which lie one after another, where `rounded`
-    /// with an int8 row for each token.
+    /// What `read` reads from each token's `streams`, which lie one after another, in `forms`.
     ///
     /// # Errors
     ///
@@ -427,39 +426,32 @@ impl<'g> RowKernels<'g> {
     ///
     /// When `streams` is not whole tokens, of more streams than [`MOST_STREAMS`], or rows to round
     /// are not whole int8 groups.
-    pub fn read_streams(
+    pub(crate) fn read_streams(
         &self,
         streams: &Slice<f32>,
         read: &StreamRead,
-        rounded: bool,
-    ) -> Result<TokenFloats, GpuError> {
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
         let (gpu, count, n) = (self.gpu, read.weights.len(), read.norm.len());
         assert!(count <= MOST_STREAMS, "streams the kernel holds");
         assert!(streams.len().is_multiple_of(count * n), "whole tokens");
-        assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
         assert!(n.is_multiple_of(READ_AT_ONCE), "whole threads");
         let tokens = streams.len() / (count * n);
-        // SAFETY: read_streams writes every value of the rows and every byte of the int8 rows.
-        let (mut floats, mut rounded) = unsafe {
-            let bytes = rounded.then(|| gpu.unwritten::<u8>(tokens * int8_row_bytes(n)));
-            (gpu.unwritten::<f32>(tokens * n)?, bytes.transpose()?)
-        };
+        // SAFETY: read_streams writes every value of the rows in each form.
+        let mut rows = unsafe { Formed::unwritten(gpu, tokens, n, forms) }?;
         let config = blocks((tokens, self.parts(tokens, n / READ_AT_ONCE)));
-        let ([count, n], null) = ([count, n].map(int), 0_u64);
+        let [count, n] = [count, n].map(int);
         let mut launch = gpu.launcher(&self.functions.read_streams);
         launch.arg(streams).arg(read.weights).arg(read.norm);
-        launch.arg(&mut floats).arg(&count).arg(&n).arg(&read.eps);
-        match rounded.as_mut() {
-            Some(rounded) => launch.arg(rounded),
-            None => launch.arg(&null),
-        };
+        launch.arg(&count).arg(&n).arg(&read.eps);
+        rows.push_to(&mut launch);
         gpu.timed(c"read_streams", 0, || {
             // SAFETY: a block reads its token's streams, the weights and the norm, and writes its
-            // part of the token's row and int8 row.
+            // part of the token's row in each form.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        Ok(TokenFloats::new(floats, rounded))
+        Ok(rows)
     }
 
     /// A next-token layer's input rows: each token's row of `embedded` normed by `norms[0]` beside each

@@ -18,7 +18,7 @@ use crate::experts;
 use crate::experts::limits::LENT_AHEAD;
 use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places};
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, View};
+use crate::gpu::{Buffer, Bytes, Formed, Forms, Gpu, GpuError, Slice, TokenFloats, View};
 use crate::index::IndexKernels;
 use crate::logits::{Logits, Needs};
 use crate::lookup::{self, LookedUp};
@@ -488,9 +488,11 @@ impl<'a> Model<'a> {
         probes::head_start();
         let rows = if each { last.len() } else { 1 };
         let read = (self.gpu).suffix(&streams, (last.len() - rows) * self.head.width())?;
-        let int8 = self.output.takes_int8(self.gpu, rows);
-        let x = self.head.of(&self.kernels.rows, &read, int8)?;
-        let normed = (rows == last.len()).then_some(x.floats());
+        let whole = rows == last.len();
+        let kept = if whole { Forms::FLOATS } else { Forms::NONE };
+        let forms = self.output.reads(self.gpu, rows) | kept;
+        let x = self.head.of(&self.kernels.rows, &read, forms)?;
+        let normed = whole.then(|| x.floats());
         self.keep_for_next(last, &streams, normed, sequence, &mut held, back)?;
         let logits = self.output.apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
@@ -718,7 +720,7 @@ impl<'a> Model<'a> {
         let normed = if let Some(normed) = normed {
             normed
         } else {
-            read = self.head.of(&self.kernels.rows, streams, false)?;
+            read = self.head.of(&self.kernels.rows, streams, Forms::FLOATS)?;
             read.floats()
         };
         let NextState { layer, rows } = state;
@@ -762,7 +764,7 @@ impl<'a> Model<'a> {
         if let Some(waiting) = pass.start_block(&next.layer, held)? {
             pass.gather(&next.layer, waiting, held)?;
         }
-        let normed = next.head.of(rows, &pass.streams, false)?;
+        let normed = next.head.of(rows, &pass.streams, Forms::FLOATS)?;
         Ok(normed.into_floats())
     }
 }
@@ -819,17 +821,16 @@ impl<'a> Pass<'_, 'a> {
     /// Runs the mixer of `block` and then its shared expert, whose outputs it gives.
     fn mix_and_share(&mut self, block: &Block<'a>) -> Result<Buffer<f32>, GpuError> {
         let (moe, rows) = (&block.moe, &self.model.kernels.rows);
-        let int8 = moe.shared.takes_int8(rows.gpu, self.tokens());
-        let x = self.mix_and_read(block, int8)?;
+        let forms = moe.shared.reads(rows.gpu, self.tokens());
+        let x = self.mix_and_read(block, forms)?;
         moe.shared.alone_on_gpu(rows, x.tokens())
     }
 
-    /// Runs the mixer of `block` and gives what its shared expert reads after it, where `int8` with
-    /// int8 rows.
-    fn mix_and_read(&mut self, block: &Block<'a>, int8: bool) -> Result<TokenFloats, GpuError> {
+    /// Runs the mixer of `block` and gives what its shared expert reads after it, in `forms`.
+    fn mix_and_read(&mut self, block: &Block<'a>, forms: Forms) -> Result<Formed, GpuError> {
         self.mix(&block.mixed)?;
         probes::moe_start(block.mixed.number, self.tokens());
-        (block.moe.read_shared).of(&self.model.kernels.rows, &self.streams, int8)
+        (block.moe.read_shared).of(&self.model.kernels.rows, &self.streams, forms)
     }
 
     /// How many tokens it runs.
@@ -848,9 +849,9 @@ impl<'a> Pass<'_, 'a> {
         }
         let (moe, model, tokens) = (&block.moe, self.model, self.tokens());
         let (rows, order) = (&model.kernels.rows, &model.order);
-        let int8 = moe.down.takes_int8(rows.gpu, tokens);
+        let forms = moe.reads(rows.gpu, tokens);
         let (routed, shared) = if let Some(read) = &moe.read {
-            let x = read.of(rows, &self.streams, int8)?;
+            let x = read.of(rows, &self.streams, forms)?;
             if held.picks_here(&moe.routed, tokens) {
                 // The routed experts read the streams before the mixer, so they run beside it.
                 let routed = || moe.start(rows, held, &x, order);
@@ -860,8 +861,8 @@ impl<'a> Pass<'_, 'a> {
                 (routed, self.mix_and_share(block)?)
             }
         } else {
-            let int8 = int8 || moe.shared.takes_int8(rows.gpu, tokens);
-            let x = self.mix_and_read(block, int8)?;
+            let forms = forms | moe.shared.reads(rows.gpu, tokens);
+            let x = self.mix_and_read(block, forms)?;
             let routed = moe.start(rows, held, &x, order)?;
             (routed, moe.shared.alone_on_gpu(rows, x.tokens())?)
         };

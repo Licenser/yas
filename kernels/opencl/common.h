@@ -89,6 +89,10 @@ inline float fmul_rn(float a, float b) {
 #pragma OPENCL FP_CONTRACT OFF
     return a * b;
 }
+inline float4 fmul4_rn(float4 a, float4 b) {
+#pragma OPENCL FP_CONTRACT OFF
+    return a * b;
+}
 inline float fadd_rn(float a, float b) {
 #pragma OPENCL FP_CONTRACT OFF
     return a + b;

@@ -69,6 +69,30 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
+// Writes the `values` of `row`, a thread's neighbours from value `at` of its `width` on, a warp a run of 128, to each
+// place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is given, a
+// row is rounded only by the Rounding it names there.
+__device__ __forceinline__ void write_row(float (&values)[NEIGHBOURS], size_t row, int at, int width, float* floats,
+                                          __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
+    const int lane = threadIdx.x % 32;
+    const size_t first = row * width + at;
+    if (floats != nullptr && at < width) {
+        *reinterpret_cast<float4*>(floats + first) = {values[0], values[1], values[2], values[3]};
+    }
+    if (halves != nullptr && at < width) {
+        const __half2 pairs[2] = {__floats2half2_rn(values[0], values[1]), __floats2half2_rn(values[2], values[3])};
+        *reinterpret_cast<uint2*>(halves + first) = *reinterpret_cast<const uint2*>(pairs);
+    }
+    const size_t bytes = row * int8_row_bytes(width);
+    if (plain != nullptr && (taken == nullptr || taken[row] == PLAIN)) {
+        round_groups(values, plain + bytes, width, at, lane);
+    }
+    if (rotated != nullptr && (taken == nullptr || taken[row] == ROTATED)) {
+        rotate_run(values, lane);
+        round_groups(values, rotated + bytes, width, at, lane);
+    }
+}
+
 // The most residual streams a token has.
 constexpr int MOST_STREAMS = 8;
 
@@ -77,10 +101,11 @@ constexpr int KEPT_SUMS = 4;
 
 // Block (token, part), a thread four neighbours of the row: sums the token's `count` streams of `n` floats, a multiple
 // of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
-// of `norm` as norm_rows does, its squares summed in float, into `out`; the int8 rows and the parts are as there.
+// of `norm` as norm_rows does, its squares summed in float; the row goes where write_row writes it, the parts are as
+// there.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    read_streams(const float* streams, const float* weights, const float* norm, float* out, int count, int n,
-                 float eps, uint8_t* rows) {
+    read_streams(const float* streams, const float* weights, const float* norm, int count, int n, float eps,
+                 float* floats, __half* halves, uint8_t* plain, uint8_t* rotated) {
     const size_t token = blockIdx.x;
     const float* from = streams + token * count * n;
     float by[MOST_STREAMS];
@@ -131,14 +156,9 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         load_neighbours(norm, n, j, scales);
 #pragma unroll
         for (int k = 0; k < NEIGHBOURS; ++k) {
-            values[k] = values[k] * factor * scales[k];
+            values[k] = __fmul_rn(__fmul_rn(values[k], factor), scales[k]);
         }
-        if (j < n) {
-            *reinterpret_cast<float4*>(out + token * n + j) = {values[0], values[1], values[2], values[3]};
-        }
-        if (rows != nullptr) {
-            round_groups(values, rows + token * int8_row_bytes(n), n, j, threadIdx.x % 32);
-        }
+        write_row(values, token, j, n, floats, halves, plain, rotated, nullptr);
     };
     const int parts = gridDim.y, part = blockIdx.y;
 #pragma unroll
@@ -262,33 +282,8 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
     to[i] = sum;
 }
 
-// Writes the activated `values` of `row`, a thread's neighbours from value `at` of its `hidden` on, a warp a run of 128,
-// to each place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is
-// given, a row is rounded only by the Rounding it names there.
-__device__ __forceinline__ void write_activated(float (&values)[NEIGHBOURS], size_t row, int at, int hidden, float* floats,
-                                                __half* halves, uint8_t* plain, uint8_t* rotated,
-                                                const unsigned* taken) {
-    const int lane = threadIdx.x % 32;
-    const size_t first = row * hidden + at;
-    if (floats != nullptr && at < hidden) {
-        *reinterpret_cast<float4*>(floats + first) = {values[0], values[1], values[2], values[3]};
-    }
-    if (halves != nullptr && at < hidden) {
-        const __half2 pairs[2] = {__floats2half2_rn(values[0], values[1]), __floats2half2_rn(values[2], values[3])};
-        *reinterpret_cast<uint2*>(halves + first) = *reinterpret_cast<const uint2*>(pairs);
-    }
-    const size_t bytes = row * int8_row_bytes(hidden);
-    if (plain != nullptr && (taken == nullptr || taken[row] == PLAIN)) {
-        round_groups(values, plain + bytes, hidden, at, lane);
-    }
-    if (rotated != nullptr && (taken == nullptr || taken[row] == ROTATED)) {
-        rotate_run(values, lane);
-        round_groups(values, rotated + bytes, hidden, at, lane);
-    }
-}
-
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
-// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_activated does, the floats in
+// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
 // place of the gate where `in_place`.
 extern "C" __global__ void __launch_bounds__(256)
     activate(float* gate, const float* up, const float* weights, int hidden, float limit, int in_place,
@@ -309,7 +304,7 @@ extern "C" __global__ void __launch_bounds__(256)
         const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
         values[k] = __fmul_rn(weight, __fmul_rn(silu, u));
     }
-    write_activated(values, row, at, hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
+    write_row(values, row, at, hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
 }
 
 // As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
@@ -327,7 +322,7 @@ extern "C" __global__ void __launch_bounds__(256)
         const float kept = values[k] > 0.0f ? __fmul_rn(limit, tanhf(__fdiv_rn(values[k], limit))) : 0.0f;
         values[k] = __fmul_rn(weight, __fmul_rn(kept, kept));
     }
-    write_activated(values, row, at, hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
+    write_row(values, row, at, hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

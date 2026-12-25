@@ -264,7 +264,10 @@ pub(super) fn step_ahead<'a>(
     held.ready(layers).unwrap();
     let x = gpu.upload(x).unwrap();
     let start = |moe: &Moe<'a>, held: &Held<'_, 'a>| {
-        let (ids, weights) = moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        let (ids, weights) = moe
+            .router()
+            .pick_on_gpu(&kernels, Tokens::Floats(&x))
+            .unwrap();
         held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights))
     };
     let mut graphs: Vec<Graph> = layers.iter().map(|_| Graph::default()).collect();
@@ -383,7 +386,11 @@ impl<'a> Laid<'a> {
         }
         let x = gpu.upload(x).unwrap();
         let kernels = RowKernels::new(gpu).unwrap();
-        let (ids, weights) = self.moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        let (ids, weights) = self
+            .moe
+            .router()
+            .pick_on_gpu(&kernels, Tokens::Floats(&x))
+            .unwrap();
         let picking = (held.start_picks(&self.moe, Tokens::Floats(&x), (&ids, &weights))).unwrap();
         let products = held.finish_picks(&self.moe, picking, tokens).unwrap();
         held.end().unwrap();

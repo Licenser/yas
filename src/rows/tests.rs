@@ -4,7 +4,7 @@ use super::{
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
-    Architecture, Formed, Forms, Roundings, architecture, each_architecture, in_turn,
+    Architecture, Formed, Forms, Gpu, Roundings, architecture, each_architecture, in_turn,
     int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
@@ -50,6 +50,30 @@ fn forms() -> impl Strategy<Value = Forms> {
         halves,
         int8: Roundings::among(roundings),
     })
+}
+
+/// `forms`, int8 rows only where rows of `width` values are whole runs of a rotation.
+fn rounded_in_whole_runs(forms: Forms, width: usize) -> Forms {
+    let int8 = if width.is_multiple_of(128) {
+        forms.int8
+    } else {
+        Roundings::NONE
+    };
+    Forms { int8, ..forms }
+}
+
+/// The bits of `rows` in each form they are in: f32, f16, and int8 rounded plainly and rotated.
+fn rows_in(gpu: &Gpu, rows: &Formed) -> [Option<Vec<u32>>; 4] {
+    let floats = (rows.floats.as_ref()).map(|rows| bits(&gpu.download(rows).unwrap()));
+    let halves = (rows.halves.as_ref()).map(|rows| {
+        let halves = gpu.download(rows).unwrap();
+        halves.iter().map(|v| v.to_bits().into()).collect()
+    });
+    let [plain, rotated] = [Rounding::Plain, Rounding::Rotated].map(|rounding| {
+        let rows = gpu.download(rows.int8.find(rounding)?).unwrap();
+        Some(rows.into_iter().map(u32::from).collect())
+    });
+    [floats, halves, plain, rotated]
 }
 
 /// The weights of outputs taken whole: a one for each token, uploaded again only for a pass of
@@ -167,12 +191,13 @@ proptest! {
     }
 
     /// A read of a token's streams is the norm of their weighted sum, to the same bits among any
-    /// number of tokens and with the int8 rows their products read; a write leaves in each stream
-    /// the weighted sum of them all and the update.
+    /// number of tokens and in any forms; a write leaves in each stream the weighted sum of them all
+    /// and the update.
     #[test]
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
-        (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 32, 300, 3072, 5120]), 1_usize..4),
+        (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..4),
+        forms in forms(),
         seed in any::<u64>(),
     ) {
         let kernels = kernels_of(architecture);
@@ -190,15 +215,14 @@ proptest! {
         let mut on_gpu = up(&streams);
         let (by, weight) = (up(&by), up(&weight));
         let reads = StreamRead { weights: &by, norm: &weight, eps: 1e-5 };
-        let new = kernels.read_streams(&on_gpu, &reads, n % 32 == 0).unwrap();
-        let got = gpu.download(new.floats()).unwrap();
+        let alone = kernels.read_streams(&on_gpu, &reads, Forms::FLOATS).unwrap().into_floats();
+        let got = gpu.download(&alone).unwrap();
         assert_close(&got, &read, 1e-4, "read");
-        let among = kernels.read_streams(&up(&streams.repeat(64)), &reads, false).unwrap().into_floats();
+        let among = kernels.read_streams(&up(&streams.repeat(64)), &reads, Forms::FLOATS).unwrap().into_floats();
         prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..got.len()]));
-        if let Some(rounded) = &new.rounded {
-            let after = gpu.rounded_to_int8(new.floats(), n).unwrap();
-            prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
-        }
+        let forms = rounded_in_whole_runs(forms, n);
+        let formed = kernels.read_streams(&on_gpu, &reads, forms).unwrap();
+        prop_assert_eq!(rows_in(gpu, &formed), rows_in(gpu, &Formed::of(gpu, &alone, n, forms)), "{:?}", forms);
         let (update, weights) = (drawn(3, tokens * n, 3.0), drawn(4, count * (count + 1), 1.5));
         let mut written = streams.clone();
         for t in 0..tokens {

@@ -1,6 +1,9 @@
 //! Tokens' rows in the forms that the products of them read.
 
-use super::{Buffer, EachRounding, Gpu, GpuError, Roundings, Slice, Tokens, int8_row_bytes};
+use super::{
+    Buffer, EachRounding, Gpu, GpuError, INT8_GROUP, Launch, Roundings, Slice, Tokens,
+    int8_row_bytes,
+};
 use crate::quant::Rounding;
 use half::f16;
 use std::ops::BitOr;
@@ -68,6 +71,10 @@ impl Formed {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     ///
+    /// # Panics
+    ///
+    /// When rows to round are not whole int8 groups.
+    ///
     /// # Safety
     ///
     /// The rows are written before they are read.
@@ -78,6 +85,10 @@ impl Formed {
         forms: Forms,
     ) -> Result<Self, GpuError> {
         let len = tokens * cols;
+        assert!(
+            forms.int8 == Roundings::NONE || cols.is_multiple_of(INT8_GROUP),
+            "whole groups"
+        );
         // SAFETY: the caller writes the rows before reading them.
         unsafe {
             Ok(Self {
@@ -87,6 +98,14 @@ impl Formed {
                 int8: (forms.int8).each(|_| gpu.unwritten(tokens * int8_row_bytes(cols)))?,
             })
         }
+    }
+
+    /// Adds the places of the rows to `launch`: in f32, in f16, in int8 rounded plainly and rotated, null
+    /// for each form they are not in.
+    pub(crate) fn push_to<'a>(&'a mut self, launch: &mut Launch<'a>) {
+        let [plain, rotated] = self.int8.both_mut();
+        launch.arg(self.floats.as_mut()).arg(self.halves.as_mut());
+        launch.arg(plain).arg(rotated);
     }
 
     /// How many values the rows hold.
@@ -102,6 +121,16 @@ impl Formed {
     #[must_use]
     pub fn floats(&self) -> &Slice<f32> {
         self.floats.as_ref().expect("rows in f32")
+    }
+
+    /// The rows in f32.
+    ///
+    /// # Panics
+    ///
+    /// When they were not made in f32.
+    #[must_use]
+    pub fn into_floats(self) -> Buffer<f32> {
+        self.floats.expect("rows in f32")
     }
 
     /// The rows as products take them.

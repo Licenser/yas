@@ -337,6 +337,15 @@ impl<'a> Router<'a> {
         self.picking.used
     }
 
+    /// The forms in which it reads `tokens` tokens on `gpu` to score them.
+    pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        if self.project.holds_floats(gpu) {
+            Forms::FLOATS
+        } else {
+            self.project.reads(gpu, tokens)
+        }
+    }
+
     /// The score of every expert for each token of `x`, on `gpu`. Float matrices score in f32 in
     /// passes of any length, as rounding to f16 changes which experts are picked.
     fn scores_on_gpu(&self, gpu: &Gpu, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
@@ -354,10 +363,10 @@ impl<'a> Router<'a> {
     pub(crate) fn pick_on_gpu(
         &self,
         kernels: &RowKernels,
-        x: &Slice<f32>,
+        x: GpuTokens,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let gpu = kernels.gpu;
-        let logits = self.scores_on_gpu(gpu, x.into())?;
+        let logits = self.scores_on_gpu(gpu, x)?;
         let Picking {
             score,
             used,
@@ -577,10 +586,16 @@ impl<'a> Expert<'a> {
         self.matrices.down.apply_on_gpu(gpu, rows.tokens())
     }
 
-    /// Whether what writes `tokens` tokens for it on `gpu` is to write their int8 rows too.
-    pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
+    /// The forms in which [`Expert::weighed_on_gpu`] reads `tokens` tokens on `gpu`.
+    pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        if let Some(matrices) = self.few_matrices(gpu, tokens) {
+            return Forms {
+                int8: Roundings::taken_by(matrices.inner().iter().copied()),
+                ..Forms::NONE
+            };
+        }
         let inner: Vec<&Weights> = self.matrices.inner().iter().collect();
-        products::read_int8(gpu, &inner, tokens)
+        products::forms(gpu, &inner, tokens)
     }
 
     /// Its weights, those of the down matrix last.

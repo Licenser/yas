@@ -1,6 +1,6 @@
-use super::{launches, of_each, shared};
+use super::{forms, launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Formed, Forms, Roundings, Slice, Tokens};
+use crate::gpu::{Formed, Roundings, Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -71,8 +71,7 @@ proptest! {
         let x: Vec<f32> = (0..tokens * COLS).map(|_| rng.random_range(-1.0..1.0)).collect();
         let x = gpu.upload(&x).unwrap();
         let rounded = gpu.rounded_to_int8(&x, COLS).unwrap();
-        let forms = matrices.iter().map(|matrix| matrix.reads(gpu, tokens));
-        let formed = Formed::of(gpu, &x, COLS, forms.fold(Forms::NONE, |all, of| all | of));
+        let formed = Formed::of(gpu, &x, COLS, forms(gpu, &matrices.each_ref(), tokens));
         let tokens = match given {
             0 => Tokens::Floats(&x),
             1 => Tokens::Rounded(&x, &rounded),

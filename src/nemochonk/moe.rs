@@ -6,7 +6,7 @@ use super::streams::Read;
 use crate::experts::places::Held;
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
-use crate::gpu::{Buffer, GpuError, Slice, TokenFloats};
+use crate::gpu::{Buffer, Formed, Forms, Gpu, GpuError, Slice};
 use crate::rows::{Norm, RowKernels, Squares};
 use crate::weights::Weights;
 
@@ -54,6 +54,11 @@ impl<'a> Moe<'a> {
             .chain(self.shared.weights_mut())
     }
 
+    /// The forms in which the routed experts and their router read `tokens` tokens of the streams on `gpu`.
+    pub(super) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        self.down.reads(gpu, tokens) | self.routed.router().reads(gpu, tokens)
+    }
+
     /// Queues what of the routed experts' work for the tokens of `x`, their read of the streams, waits
     /// for no routes, the experts where `held` has them, `order` as [`Moe::finish`] takes it.
     ///
@@ -64,13 +69,13 @@ impl<'a> Moe<'a> {
         &self,
         kernels: &RowKernels,
         held: &mut Held<'_, 'a>,
-        x: &TokenFloats,
+        x: &Formed,
         order: &Slice<u32>,
     ) -> Result<Started<'a>, GpuError> {
         let rows = self.down.apply_on_gpu(kernels.gpu, x.tokens())?;
         let tokens = rows.len() / self.down.rows();
         if held.picks_here(&self.routed, tokens) {
-            let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.floats())?;
+            let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.tokens())?;
             let picking = held.start_picks(&self.routed, (&rows).into(), (&ids, &weights))?;
             let waits = picking.waits();
             let started = Started::Picked { picking, tokens };
@@ -79,7 +84,7 @@ impl<'a> Moe<'a> {
             }
             return (self.finish(kernels, held, started, order)).map(Started::Summed);
         }
-        let early = held.start(&self.routed, x.floats().into(), (&rows).into())?;
+        let early = held.start(&self.routed, x.tokens(), (&rows).into())?;
         Ok(Started::Routed { early, x: rows })
     }
 

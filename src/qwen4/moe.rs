@@ -112,7 +112,7 @@ impl<'a> Moe<'a> {
             || {
                 let (ids, weights) = match route {
                     Some(Route { ids, weights }) => (ids, weights),
-                    None => self.routed.router().pick_on_gpu(rows, x.floats())?,
+                    None => self.routed.router().pick_on_gpu(rows, x.floats().into())?,
                 };
                 held.start_picks(&self.routed, read(), (&ids, &weights))
             },

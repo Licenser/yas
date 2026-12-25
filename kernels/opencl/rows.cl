@@ -91,6 +91,27 @@ KERNEL void layer_norm_rows(__global const float* x, __global float* out, __glob
     }
 }
 
+// Writes the `values` of `row`, a thread's neighbours from value `at` of its `width` on, a warp a run of 128, to each
+// place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is given, a
+// row is rounded only by the Rounding it names there.
+inline void write_row(float4 values, size_t row, int at, int width, __global float* floats, __global ushort* halves,
+                      __global uchar* plain, __global uchar* rotated, __global const uint* taken) {
+    const size_t first = row * width + at;
+    if (floats != 0 && at < width) {
+        vstore4(values, 0, floats + first);
+    }
+    if (halves != 0 && at < width) {
+        vstore4((ushort4)(f2h(values.x), f2h(values.y), f2h(values.z), f2h(values.w)), 0, halves + first);
+    }
+    const size_t bytes = row * int8_row_bytes(width);
+    if (plain != 0 && (taken == 0 || taken[row] == PLAIN)) {
+        round_groups(values, plain + bytes, width, at, LANE);
+    }
+    if (rotated != 0 && (taken == 0 || taken[row] == ROTATED)) {
+        round_groups(rotate_run(values, LANE), rotated + bytes, width, at, LANE);
+    }
+}
+
 // The most residual streams a token has.
 #define MOST_STREAMS 8
 
@@ -109,9 +130,11 @@ inline float4 stream_sums(__global const float* from, const float* by, int count
 
 // Block (token, part), a thread four neighbours of the row: sums the token's `count` streams of `n` floats, a multiple
 // of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
-// of `norm` as norm_rows does, its squares summed in float, into `out`; the int8 rows and the parts are as there.
+// of `norm` as norm_rows does, its squares summed in float; the row goes where write_row writes it, the parts are as
+// there.
 KERNEL void read_streams(__global const float* streams, __global const float* weights, __global const float* norm,
-                         __global float* out, int count, int n, float eps, __global uchar* rows) {
+                         int count, int n, float eps, __global float* floats, __global ushort* halves,
+                         __global uchar* plain, __global uchar* rotated) {
     __local float partial[32];
     const size_t token = blockIdx_x;
     __global const float* from = streams + token * count * n;
@@ -136,12 +159,9 @@ KERNEL void read_streams(__global const float* streams, __global const float* we
         float4 values = (float4)(0.0f);
         if (j < n) {
             values = step < KEPT_SUMS ? kept[step] : stream_sums(from, by, count, n, j);
-            values = values * factor * vload4(0, norm + j);
-            vstore4(values, 0, out + token * n + j);
+            values = fmul4_rn(fmul4_rn(values, factor), vload4(0, norm + j));
         }
-        if (rows != 0) {
-            round_groups(values, rows + token * int8_row_bytes(n), n, j, LANE);
-        }
+        write_row(values, token, j, n, floats, halves, plain, rotated, 0);
     }
 }
 
@@ -246,30 +266,8 @@ KERNEL void add_picks(__global const float* from, __global const uint* picks, __
     to[i] = sum;
 }
 
-// Writes the activated `values` of `row`, a thread's neighbours from value `at` of its `hidden` on, a warp a run of 128,
-// to each place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is
-// given, a row is rounded only by the Rounding it names there.
-inline void write_activated(float4 values, size_t row, int at, int hidden, __global float* floats,
-                            __global ushort* halves, __global uchar* plain, __global uchar* rotated,
-                            __global const uint* taken) {
-    const size_t first = row * hidden + at;
-    if (floats != 0 && at < hidden) {
-        vstore4(values, 0, floats + first);
-    }
-    if (halves != 0 && at < hidden) {
-        vstore4((ushort4)(f2h(values.x), f2h(values.y), f2h(values.z), f2h(values.w)), 0, halves + first);
-    }
-    const size_t bytes = row * int8_row_bytes(hidden);
-    if (plain != 0 && (taken == 0 || taken[row] == PLAIN)) {
-        round_groups(values, plain + bytes, hidden, at, LANE);
-    }
-    if (rotated != 0 && (taken == 0 || taken[row] == ROTATED)) {
-        round_groups(rotate_run(values, LANE), rotated + bytes, hidden, at, LANE);
-    }
-}
-
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
-// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_activated does, the floats in
+// silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
 // place of the gate where `in_place`.
 KERNEL void activate(__global float* gate, __global const float* up, __global const float* weights, int hidden,
                      float limit, int in_place, __global ushort* halves, __global uchar* plain,
@@ -289,7 +287,7 @@ KERNEL void activate(__global float* gate, __global const float* up, __global co
         const float silu = fdiv_rn(g, fadd_rn(1.0f, exp(-g)));
         values[k] = fmul_rn(weight, fmul_rn(silu, u));
     }
-    write_activated(vload4(0, values), row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
+    write_row(vload4(0, values), row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
 }
 
 // As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
@@ -306,7 +304,7 @@ KERNEL void activate_squared(__global float* x, __global const float* weights, i
         const float kept = values[k] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(values[k], limit))) : 0.0f;
         values[k] = fmul_rn(weight, fmul_rn(kept, kept));
     }
-    write_activated(vload4(0, values), row, at, hidden, in_place ? x : 0, halves, plain, rotated, taken);
+    write_row(vload4(0, values), row, at, hidden, in_place ? x : 0, halves, plain, rotated, taken);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

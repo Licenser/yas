@@ -1,7 +1,7 @@
 //! How Mistral 5's layers read a token's residual streams and write to them: by weights that are the
 //! same for every token.
 
-use crate::gpu::{Buffer, GpuError, Slice, TokenFloats};
+use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice};
 use crate::rows::{RowKernels, StreamRead};
 
 /// A read of the streams: their weighted sum, normed.
@@ -18,7 +18,7 @@ impl Read {
         self.weights.len() * self.norm.len()
     }
 
-    /// The rows it reads from the tokens of `streams`, where `int8` with their int8 rows.
+    /// The rows it reads from the tokens of `streams`, in `forms`.
     ///
     /// # Errors
     ///
@@ -27,14 +27,14 @@ impl Read {
         &self,
         kernels: &RowKernels,
         streams: &Slice<f32>,
-        int8: bool,
-    ) -> Result<TokenFloats, GpuError> {
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
         let read = StreamRead {
             weights: &self.weights,
             norm: &self.norm,
             eps: self.eps,
         };
-        kernels.read_streams(streams, &read, int8)
+        kernels.read_streams(streams, &read, forms)
     }
 }
 
