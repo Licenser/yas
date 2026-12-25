@@ -21,6 +21,7 @@ macro_rules! opencl_backend {
             fn product(&self, kind: WeightType) -> Product {
                 use crate::kernels::$variant::matrix;
                 let apart = |product: Product| product;
+                // TODO: time tiles of 256 tokens, Turing's `Many::Wider`, on an Arc card.
                 match kind {
                     WeightType::F32 => floats!(matrix, F32, Many::Tiles),
                     WeightType::F16 => floats!(matrix, F16, Many::Tiles),

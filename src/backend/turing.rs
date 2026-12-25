@@ -7,6 +7,7 @@ use super::{
     head_rows, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
+use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -19,6 +20,7 @@ const DECODED_FROM: usize = 512;
 const DECODED_SHARED: u32 = 2 * 2 * 128 * 32 * 2;
 
 /// [`Many::Decoded`] of `$kind`.
+// TODO: tiles of 256 tokens for these types' launches below `DECODED_FROM`.
 macro_rules! decoded {
     ($kind:ident) => {
         pastey::paste! {
@@ -29,6 +31,23 @@ macro_rules! decoded {
                 shared: DECODED_SHARED,
             }
         }
+    };
+}
+
+/// Bytes of shared memory a block of the tiles of 256 tokens takes, the kernels'
+/// `INT8_WIDER_SHARED`.
+const WIDER_SHARED: u32 = 63_488;
+
+/// Times the blocks of the tiles of 128 tokens fill the multiprocessors from which the tiles of
+/// 256 tokens run sooner: timed on a 2080 Ti with `S8_K`, `S6_K` and `S3_K`.
+// TODO: time the ten other types, and `S6_K` and `S3_K` at more than four launches.
+const WIDER_ROUNDS: u32 = 3;
+
+/// `$product` of `$kind`, with its tiles of 256 tokens for launches that fill the GPU.
+// TODO: the experts' tiles too: in 256 tokens S8_K's took 14 to 17% less on a 2080 Ti, Q4_K's in 192 8 to 9%.
+macro_rules! wider {
+    ($kind:ident, $product:expr) => {
+        pastey::paste! { with_wider($product, matrix::[<INT8_ $kind _256>]) }
     };
 }
 
@@ -85,6 +104,19 @@ fn picks_as_few(mut product: Product) -> Product {
     product
 }
 
+/// `product`, whose many tokens take the tiles of [`Int8`], with `kernel`'s tiles of 256 tokens
+/// beside them: a multiprocessor holds one block of either, and the larger one fills it.
+fn with_wider(mut product: Product, kernel: Entry) -> Product {
+    if let Product::Levels(levels) = &mut product {
+        levels.many = Many::Wider {
+            kernel,
+            shared: WIDER_SHARED,
+            rounds: WIDER_ROUNDS,
+        };
+    }
+    product
+}
+
 pub(crate) struct Turing;
 
 impl Backend for Turing {
@@ -93,9 +125,15 @@ impl Backend for Turing {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
             WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
             WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
-            WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
-            WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
-            WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
+            WeightType::IQ2_XXS => {
+                wider!(IQ2_XXS, few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE))
+            }
+            WeightType::IQ2_XS => {
+                wider!(IQ2_XS, few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE))
+            }
+            WeightType::IQ1_M => {
+                wider!(IQ1_M, few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE))
+            }
             WeightType::Q2_K => by_row!(Q2_K),
             WeightType::Q3_K => by_row!(Q3_K),
             WeightType::Q4_K => by_row!(Q4_K),
@@ -113,23 +151,35 @@ impl Backend for Turing {
                     one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
                 }
             ),
-            WeightType::MXFP4 => levels!(
-                matrix,
+            WeightType::MXFP4 => wider!(
                 MXFP4,
-                Many::Tiles,
-                Grouped::Tiles,
-                row_and_tiles!(matrix, MXFP4)
+                levels!(
+                    matrix,
+                    MXFP4,
+                    Many::Tiles,
+                    Grouped::Tiles,
+                    row_and_tiles!(matrix, MXFP4)
+                )
             ),
-            WeightType::IQ3_XXS => few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES),
-            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES),
-            WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
-            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES),
-            WeightType::IQ4_NL => levels!(
-                matrix,
+            WeightType::IQ3_XXS => {
+                wider!(IQ3_XXS, few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES))
+            }
+            WeightType::IQ1_S => {
+                wider!(IQ1_S, few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES))
+            }
+            WeightType::IQ3_S => wider!(IQ3_S, few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES)),
+            WeightType::IQ2_S => {
+                wider!(IQ2_S, few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES))
+            }
+            WeightType::IQ4_NL => wider!(
                 IQ4_NL,
-                Many::Tiles,
-                Grouped::Tiles,
-                row_and_tiles!(matrix, IQ4_NL)
+                levels!(
+                    matrix,
+                    IQ4_NL,
+                    Many::Tiles,
+                    Grouped::Tiles,
+                    row_and_tiles!(matrix, IQ4_NL)
+                )
             ),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
@@ -137,10 +187,21 @@ impl Backend for Turing {
             WeightType::Q5_0 => by_row!(Q5_0),
             WeightType::Q5_1 => by_row!(Q5_1),
             WeightType::Q2_0 => by_row!(Q2_0),
-            WeightType::S8_K => rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
-            WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
-            WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
-            WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
+            WeightType::S8_K => {
+                wider!(S8_K, rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)))
+            }
+            WeightType::S6_K => {
+                wider!(S6_K, rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)))
+            }
+            WeightType::S3_K => {
+                wider!(S3_K, rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)))
+            }
+            WeightType::S2_E8P => {
+                wider!(
+                    S2_E8P,
+                    rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P))
+                )
+            }
         };
         if kind == WeightType::Q2_0 {
             product

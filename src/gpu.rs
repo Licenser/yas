@@ -234,6 +234,9 @@ const INT8_NARROW: u32 = 32;
 /// Tokens a block of the wide int8 kernels multiplies.
 const INT8_WIDE: u32 = 128;
 
+/// Tokens a block of the int8 kernels multiplies where it has a multiprocessor alone.
+const INT8_WIDER: u32 = 256;
+
 /// Rows of the matrix a block of the int8 kernels multiplies.
 const INT8_ROWS: u32 = 128;
 
@@ -249,6 +252,7 @@ const INT8_BLOCKS: u32 = 2;
 
 /// The most parts of a split matrix that take launches in turn: each launch after the first reads
 /// its outputs back, which with more parts costs more than the kernel that adds them.
+// TODO: time this and `IN_TURN_ROUNDS` on a 2080 Ti.
 const IN_TURN_PARTS: u32 = 4;
 
 /// Launches in turn may run one more round of blocks for each this many of a launch of all parts:
@@ -261,6 +265,7 @@ const INT8_TOKEN_GROUP: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
 /// enough to keep each multiprocessor busy.
+// TODO: time on Turing: 3,072 rows ran 14,183 tokens 12% sooner whole on a 2080 Ti; the parts set a product's bits.
 const SPLIT_BLOCKS: u32 = 48;
 
 /// The fewest steps of 128 columns a part of a split matrix takes.
@@ -1511,6 +1516,16 @@ impl TokenFloats {
             None => Tokens::Floats(&self.floats),
         }
     }
+}
+
+/// A kernel of the int8 tiles of several tokens, and what a block of it takes: tokens, threads and
+/// bytes of shared memory.
+#[derive(Clone, Copy)]
+struct Int8Tile<'a> {
+    kernel: &'a Kernel,
+    tokens: u32,
+    threads: u32,
+    shared: u32,
 }
 
 /// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
@@ -2909,6 +2924,27 @@ impl Gpu {
                 from,
                 shared,
             } if tokens >= *from && cols.is_multiple_of(64) => Some((decode, multiply, *shared)),
+            Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
+        }
+    }
+
+    /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one, and the times
+    /// the blocks of the wide tiles fill its multiprocessors from which a launch takes it.
+    fn wider_of(&self, kind: WeightType) -> Option<(Int8Tile<'_>, u32)> {
+        match &self.levels_of(kind)?.many {
+            Many::Wider {
+                kernel,
+                shared,
+                rounds,
+            } => Some((
+                Int8Tile {
+                    kernel,
+                    tokens: INT8_WIDER,
+                    threads: kernel.threads,
+                    shared: *shared,
+                },
+                *rounds,
+            )),
             Many::Decoded { .. } | Many::Tiles => None,
         }
     }
@@ -5074,8 +5110,16 @@ impl GpuMatrix {
             let spreads = gpu.spreads_alone(self, tokens);
             return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
         }
-        let blocks =
-            self.rows.unsigned_abs().div_ceil(INT8_ROWS) * count.div_ceil(int8_tile(count));
+        let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
+        let blocks = row_tiles * count.div_ceil(int8_tile(count));
+        if let Some((tile, rounds)) = gpu.wider_of(self.row_type())
+            && blocks >= rounds * gpu.multiprocessors()
+        {
+            let blocks = row_tiles * count.div_ceil(tile.tokens);
+            let parts = parts_order(self.column_parts, blocks, gpu.multiprocessors());
+            let x = (rounded, tokens);
+            return self.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, out);
+        }
         let at_once = INT8_BLOCKS * gpu.multiprocessors();
         let parts = parts_order(self.column_parts, blocks, at_once);
         self.tiled_in_int8(
@@ -5102,15 +5146,37 @@ impl GpuMatrix {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
-        let too_large = || GpuError::TooLarge { rows, cols };
-        let count = u32::try_from(tokens).map_err(|_| too_large())?;
-        let bytes = self.bytes();
+        let count = u32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let tile = int8_tile(count);
-        let Kernel { name, function, .. } = if tile == INT8_NARROW {
+        let kernel = if tile == INT8_NARROW {
             &kernels.narrow
         } else {
             &kernels.wide
         };
+        let tile = Int8Tile {
+            kernel,
+            tokens: tile,
+            threads: INT8_THREADS,
+            shared: 0,
+        };
+        self.tiled_with(gpu, tile, (rounded, tokens), parts, group, out)
+    }
+
+    /// [`GpuMatrix::tiled_in_int8`] in the tiles of `tile`.
+    fn tiled_with(
+        &self,
+        gpu: &Gpu,
+        tile: Int8Tile,
+        (rounded, tokens): (&Slice<u8>, usize),
+        parts: Parts,
+        group: NonZeroU32,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let too_large = || GpuError::TooLarge { rows, cols };
+        let count = u32::try_from(tokens).map_err(|_| too_large())?;
+        let bytes = self.bytes();
+        let Kernel { name, function, .. } = tile.kernel;
         let all_steps = self.cols.unsigned_abs() / 128;
         let steps = all_steps.div_ceil(self.column_parts);
         let all_parts = all_steps.div_ceil(steps);
@@ -5122,11 +5188,11 @@ impl GpuMatrix {
         let config = LaunchConfig {
             grid_dim: (
                 self.rows.unsigned_abs().div_ceil(INT8_ROWS),
-                count.div_ceil(tile),
+                count.div_ceil(tile.tokens),
                 apart,
             ),
-            block_dim: (INT8_THREADS, 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (tile.threads, 1, 1),
+            shared_mem_bytes: tile.shared,
         };
         // SAFETY: each part's blocks write all of its products before the sum reads them.
         let mut split = (apart > 1)

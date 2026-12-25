@@ -1984,12 +1984,17 @@ __device__ __forceinline__ BlockTiles block_tiles(int group) {
     return {within / here, first + within % here};
 }
 
-// Block (`Arch::ROWS` rows from `first_row`, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with
-// the tokens' int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step`
-// to `last_step`, into `out`, a token's outputs after another's. Each pair of threads decodes a row's 128 levels of
-// the step, or its scales alone where the threads copy the matrix's int8 levels in chunks; the warps then multiply
-// the levels on the tensor cores, a scale's worth at a time, and add each product times its scales. With `summed`
-// parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
+// Bytes of shared memory the tiles of `int8_products` take for `TOKENS` tokens of `Levels`.
+template <typename Levels, int TOKENS>
+constexpr int INT8_TILE_BYTES = (TOKENS + 128) * 144 + TOKENS * 16 * (1 + SUMMED<Levels> + ADDED<Levels>) +
+                                (128 / Levels::SCALE) * 128 * 4 * (Levels::MINIMUMS ? 2 : 1);
+
+// Block (`Arch::ROWS` rows from `first_row`, `TOKENS` tokens) of 8 warps, 16 for 256 tokens: the products of the
+// matrix's rows with the tokens' int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns
+// from `first_step` to `last_step`, into `out`, a token's outputs after another's. Each pair of threads decodes a
+// row's 128 levels of the step, or its scales alone where the threads copy the matrix's int8 levels in chunks; the
+// warps then multiply the levels on the tensor cores, a scale's worth at a time, and add each product times its
+// scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
 template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
@@ -2001,10 +2006,29 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     // Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
     constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
-    __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[ROWS * TILE_STRIDE];
-    __shared__ __align__(16) float x_scales[TOKENS][4], x_sums[SUMMED<Levels> ? TOKENS : 1][4];
-    __shared__ int16_t x_totals[ADDED<Levels> ? TOKENS : 1][8];
-    __shared__ float w_scales[SCALES][ROWS], w_minimums[MINIMUMS ? SCALES : 1][ROWS];
+    // The tiles of the tokens' and the matrix's levels, and their scales.
+    int8_t *xq, *wq;
+    float (*x_scales)[4], (*x_sums)[4], (*w_scales)[ROWS], (*w_minimums)[ROWS];
+    int16_t (*x_totals)[8];
+    if constexpr (TOKENS > 128) {
+        // Tiles of 256 tokens take more than a kernel declares: `INT8_TILE_BYTES` of the launch's shared memory.
+        extern __shared__ __align__(16) uint8_t given_tiles[];
+        xq = reinterpret_cast<int8_t*>(given_tiles);
+        wq = xq + TOKENS * TILE_STRIDE;
+        x_scales = reinterpret_cast<float (*)[4]>(wq + ROWS * TILE_STRIDE);
+        x_sums = x_scales + TOKENS;
+        x_totals = reinterpret_cast<int16_t (*)[8]>(x_sums + (SUMMED<Levels> ? TOKENS : 0));
+        w_scales = reinterpret_cast<float (*)[ROWS]>(x_totals + (ADDED<Levels> ? TOKENS : 0));
+        w_minimums = w_scales + SCALES;
+    } else {
+        __shared__ __align__(16) int8_t own_xq[TOKENS * TILE_STRIDE], own_wq[ROWS * TILE_STRIDE];
+        __shared__ __align__(16) float own_x_scales[TOKENS][4], own_x_sums[SUMMED<Levels> ? TOKENS : 1][4];
+        __shared__ int16_t own_x_totals[ADDED<Levels> ? TOKENS : 1][8];
+        __shared__ float own_w_scales[SCALES][ROWS], own_w_minimums[MINIMUMS ? SCALES : 1][ROWS];
+        xq = own_xq, wq = own_wq;
+        x_scales = own_x_scales, x_sums = own_x_sums, x_totals = own_x_totals;
+        w_scales = own_w_scales, w_minimums = own_w_minimums;
+    }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     // The tokens and rows of this warp's outputs.
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
@@ -2039,7 +2063,11 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         int q[16];
         float d[64 / SCALE], m[64 / SCALE];
         // TODO: ask for the weights before the tokens above, and time the experts of a prompt.
-        Levels::decode(blocks, step * 128 + half * 64, q, d, m);
+        // A row's two threads decode it: of 16 warps, the first 8.
+        const bool decodes = TOKENS <= 128 || threadIdx.x < 2 * ROWS;
+        if (decodes) {
+            Levels::decode(blocks, step * 128 + half * 64, q, d, m);
+        }
         if constexpr (Arch::CHUNKED_LEVELS && Int8Levels<Levels>) {
             // The levels are the matrix's bytes: thread `i` copies chunk `i` of the tile, 8 chunks a row.
             for (int i = threadIdx.x; i < ROWS * 8; i += blockDim.x) {
@@ -2051,18 +2079,20 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                 *reinterpret_cast<int4*>(wq + r * TILE_STRIDE + chunk * 16) =
                     make_int4(words[0], words[1], words[2], words[3]);
             }
-        } else {
+        } else if (decodes) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 *reinterpret_cast<int4*>(wq + decoded_row * TILE_STRIDE + half * 64 + 16 * i) =
                     make_int4(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);
             }
         }
+        if (decodes) {
 #pragma unroll
-        for (int i = 0; i < 64 / SCALE; ++i) {
-            w_scales[half * (64 / SCALE) + i][decoded_row] = d[i];
-            if (MINIMUMS) {
-                w_minimums[half * (64 / SCALE) + i][decoded_row] = m[i];
+            for (int i = 0; i < 64 / SCALE; ++i) {
+                w_scales[half * (64 / SCALE) + i][decoded_row] = d[i];
+                if (MINIMUMS) {
+                    w_minimums[half * (64 / SCALE) + i][decoded_row] = m[i];
+                }
             }
         }
         Arch::copies_landed();
@@ -2570,6 +2600,24 @@ PICKED_ROUNDS(iq2_s, Iq2SLevels)
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
         int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS, \
                                          tile[1], tile[2], 0, cols / 128);                                       \
+    }
+
+// Bytes of shared memory a launch gives a block of `int8_<name>_256`: the tiles of a type with a scale every 16
+// columns.
+constexpr int INT8_WIDER_SHARED = 63488;
+
+// `int8_<name>` in tiles of 256 tokens: a block of 16 warps that has its multiprocessor alone and reads a step of the
+// matrix once for twice the tokens.
+#define INT8_WIDER_PRODUCTS(Arch, name, Levels)                                                                  \
+    static_assert(INT8_TILE_BYTES<Levels, 256> <= INT8_WIDER_SHARED, "the tiles fit the launch's shared memory");  \
+    extern "C" __global__ void __launch_bounds__(512, 1)                                                         \
+        int8_##name##_256(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,  \
+                          int steps, int part, int sum, int group) {                                             \
+        const BlockTiles at = block_tiles(group);                                                                \
+        const int first = at.tokens * 256, step = (blockIdx.z + part) * steps;                                   \
+        int8_products<Arch, Levels, 256>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,   \
+                                         rows, cols, at.rows * Arch::ROWS, first, min(256, tokens - first),      \
+                                         step, min(step + steps, cols / 128), sum ? part : -1);                  \
     }
 
 // Copies the `count` rows of `from` that `rows` names, `width` bytes each, into `to` in the list's order. A thread

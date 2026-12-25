@@ -1471,11 +1471,99 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     }
 }
 
+/// The tiles of 256 tokens give every token the floats that the tiles of 128 give it, to the bit,
+/// with the matrix whole or split by its columns and with tiles of rows and of tokens cut short: a
+/// block's tile says which block holds a token, and a product adds up over the columns alike.
+#[test]
+fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(29);
+        let (rows, cols, tokens) = (130, 2048, 300);
+        for &kind in &KINDS[1] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let whole = gpu.matrix(&matrix).unwrap();
+            let Some((wider, _)) = gpu.wider_of(whole.row_type()) else {
+                continue;
+            };
+            let kernels = gpu.int8_of(&whole).unwrap();
+            let mut split = gpu.matrix(&matrix).unwrap();
+            split.split_columns();
+            assert!(split.column_parts > 1);
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let rounding = whole.row_type().rounding();
+            let rounded = gpu
+                .rounded(rounding, &gpu.upload(&x).unwrap(), cols)
+                .unwrap();
+            let (x, group) = ((&*rounded, tokens), INT8_TOKEN_GROUP);
+            let bits = |out: &Slice<f32>| {
+                let floats = gpu.download(out).unwrap();
+                floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            for (weights, parts) in [
+                (&whole, Parts::Apart),
+                (&split, Parts::Apart),
+                (&split, Parts::InTurn),
+            ] {
+                let mut got = gpu.zeros(tokens * rows).unwrap();
+                weights
+                    .tiled_with(gpu, wider, x, parts, group, &mut got)
+                    .unwrap();
+                let mut want = gpu.zeros(tokens * rows).unwrap();
+                weights
+                    .tiled_in_int8(gpu, kernels, x, parts, group, &mut want)
+                    .unwrap();
+                assert_eq!(bits(&got), bits(&want), "{kind:?}, {parts:?}");
+            }
+        }
+    }
+}
+
+/// A launch that fills the GPU gives every token the floats of the tiles of 128 tokens, to the bit,
+/// whichever tiles the GPU takes for it.
+#[test]
+fn a_launch_that_fills_the_gpu_multiplies_as_the_tiles_of_128() {
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(31);
+        let (kind, rows, cols) = (NumberFormat::S8_K, 2100, 256);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let weights = gpu.matrix(&matrix).unwrap();
+        let Some((_, rounds)) = gpu.wider_of(weights.row_type()) else {
+            continue;
+        };
+        // Tokens whose tiles of 128, with the 17 tiles of the rows, fill the GPU `rounds` times.
+        let tokens = (rounds * gpu.multiprocessors()).div_ceil(17) as usize * 128 + 5;
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let input = gpu.upload(&x).unwrap();
+        let mut got = gpu.zeros(tokens * rows).unwrap();
+        weights.apply(gpu, &input, &mut got).unwrap();
+        let rounded = gpu
+            .rounded(weights.row_type().rounding(), &input, cols)
+            .unwrap();
+        let kernels = gpu.int8_of(&weights).unwrap();
+        let mut want = gpu.zeros(tokens * rows).unwrap();
+        let (x, group) = ((&*rounded, tokens), INT8_TOKEN_GROUP);
+        weights
+            .tiled_in_int8(gpu, kernels, x, Parts::Apart, group, &mut want)
+            .unwrap();
+        let bits = |out: &Slice<f32>| {
+            let floats = gpu.download(out).unwrap();
+            floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&got), bits(&want));
+    }
+}
+
 /// Each GPU that decodes a matrix to f16 once for many tokens, with the tokens it does so from.
 fn decoding() -> impl Iterator<Item = (&'static Gpu, usize)> {
     in_turn().filter_map(|gpu| match gpu.levels_of(WeightType::Q8_0).unwrap().many {
         Many::Decoded { from, .. } => Some((gpu, from)),
-        Many::Tiles => None,
+        Many::Tiles | Many::Wider { .. } => None,
     })
 }
 
