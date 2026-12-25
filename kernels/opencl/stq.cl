@@ -177,10 +177,10 @@ inline void stq_sums(const StqPiece* piece, uint eight, __global const ushort* x
     }
 }
 
-// The sums of pieces of up to 32 tokens, whatever their rates, eight at a time.
+// The sums of pieces of up to 32 tokens, whatever their rates, eight at a time. `ahead` is read by the CUDA kernels.
 #define STQ_SUMS(name)                                                                                                 \
     KERNEL_HOLDING void name(__global const StqPiece* pieces, __global const ushort* x, __global float* out, int rows, \
-                             int cols, int parts, ulong stride) {                                                      \
+                             int cols, int parts, ulong stride, int ahead) {                                           \
         __local uint chunk[256];                                                                                       \
         const StqPiece piece = pieces[blockIdx_y];                                                                     \
         for (uint eight = 0; eight < piece.count; eight += 8) {                                                        \
@@ -194,7 +194,7 @@ STQ_SUMS(stq_many)
 // The sums of the picks that have a matrix.
 KERNEL_HOLDING void stq_few_picked(__global const StqPiece* table, __global const uint* ids, __global const ushort* x,
                                    __global float* out, int rows, int cols, int parts, ulong stride, int count,
-                                   int span) {
+                                   int span, int ahead) {
     __local uint chunk[256];
     const StqPiece piece = stq_picked(table, ids, blockIdx_y, count, span);
     if (piece.count > 0) {

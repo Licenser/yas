@@ -285,9 +285,12 @@ impl StqKernels<'_> {
             };
             let [rows, cols, parts] = [rows, cols, parts].map(signed);
             let stride = sums.len() as u64 / u64::from(parts.unsigned_abs());
-            let mut launch = self.sums(function, config, *busy);
+            let dependent = self.ahead(config, *busy);
+            let ahead = i32::from(dependent);
+            let mut launch = self.sums(function, dependent);
             launch.arg(pieces).arg(&tokens).arg(&mut sums);
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
+            launch.arg(&ahead);
             self.gpu.timed(name, *bytes, || {
                 // SAFETY: the blocks read their piece's matrix, held by the caller, and its tokens, and write
                 // each of its tokens' sums of a part once, which `sums` holds; they wait for the kernels before
@@ -347,7 +350,9 @@ impl StqKernels<'_> {
             unsafe { launch.launch(by_input) }?;
             Ok(())
         })?;
-        let mut launch = self.sums(&functions.stq_few_picked, few, BUSY);
+        let dependent = self.ahead(few, BUSY);
+        let ahead = i32::from(dependent);
+        let mut launch = self.sums(&functions.stq_few_picked, dependent);
         launch.arg(table).arg(ids).arg(&tokens).arg(&mut sums);
         launch
             .arg(&rows)
@@ -355,7 +360,8 @@ impl StqKernels<'_> {
             .arg(&parts)
             .arg(&stride)
             .arg(&each)
-            .arg(&span);
+            .arg(&span)
+            .arg(&ahead);
         self.gpu.timed(c"stq_few_picked", bytes, || {
             // SAFETY: the blocks read the matrix their pick names, held by the table, and its token, and write its
             // sums of a part once, which `sums` holds; they wait for the kernels before them ahead of both.
@@ -380,14 +386,19 @@ impl StqKernels<'_> {
         })
     }
 
-    /// A launch of `function`, which sums on `config`'s grid with `busy` blocks keeping a multiprocessor busy: a
-    /// dependent of the kernel before it where the blocks fill every multiprocessor, as those of a smaller grid
-    /// would start on the few that the kernel before has left.
-    fn sums<'a>(&'a self, function: &'a Function, config: LaunchConfig, busy: usize) -> Launch<'a> {
+    /// Whether a kernel that sums on `config`'s grid, with `busy` blocks keeping a multiprocessor busy, is launched
+    /// as a dependent of the kernel before it: where the GPU starts those early and the blocks fill every
+    /// multiprocessor, as those of a smaller grid would start on the few that the kernel before has left.
+    fn ahead(&self, config: LaunchConfig, busy: usize) -> bool {
         let (across, down, _) = config.grid_dim;
         let blocks = across as usize * down as usize;
         // TODO: time dependents on smaller grids on a Blackwell card.
-        if blocks >= self.gpu.multiprocessors() as usize * busy {
+        blocks >= self.gpu.multiprocessors() as usize * busy && self.gpu.starts_dependents()
+    }
+
+    /// A launch of `function`, which sums: a dependent of the kernel before it where `ahead`.
+    fn sums<'a>(&'a self, function: &'a Function, ahead: bool) -> Launch<'a> {
+        if ahead {
             self.gpu.dependent_launcher(function)
         } else {
             self.gpu.launcher(function)

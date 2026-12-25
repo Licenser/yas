@@ -250,10 +250,11 @@ __device__ __forceinline__ void stq_prefetch(const uint4* tiles, int quads, size
 }
 
 // Warp (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 EIGHTS tokens over
-// every `parts`-th chunk of columns, a part's `stride` floats after another's.
+// every `parts`-th chunk of columns, a part's `stride` floats after another's. `ahead` says that the launch is a
+// dependent of the kernel before it.
 template <Architecture Arch, int EIGHTS, int SPANS>
 __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x, float* out, int rows, int cols,
-                                         int parts, size_t stride, uint4 (&chunk)[64]) {
+                                         int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {
     const int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, part = unit % parts, two_rows = unit / parts;
     const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     const StqLane<SPANS> at(lane, piece.words);
@@ -272,9 +273,12 @@ __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x,
     StqFetched<EIGHTS> next;
     // TODO: time letting the dependents start after the columns, as Aether's dense kernels do, on a Blackwell card.
     Arch::start_dependents();
-    // The weights wait for no kernel: the warp asks for its chunks while the kernels queued before this one run.
+    // A warp launched ahead asks for its chunks while the kernels queued before it run: no kernel writes the weights.
     // TODO: time the sums without the L2 asked for the chunks on a Blackwell card.
-    stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols - part * STQ_CHUNK, stride_cols, lane);
+    if (ahead) {
+        stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols - part * STQ_CHUNK, stride_cols,
+                           lane);
+    }
     Arch::wait_for_previous();
     next.fetch(tiles, quads, tokens, part * STQ_CHUNK, lane);
 #pragma unroll 1
@@ -343,32 +347,33 @@ __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x,
 // The sums of a piece at any rate.
 template <Architecture Arch, int EIGHTS>
 __device__ __forceinline__ void stq_piece(StqPiece piece, const __half* x, float* out, int rows, int cols,
-                                          int parts, size_t stride, uint4 (&chunk)[64]) {
+                                          int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {
     if (piece.words <= STQ_NARROW) {
-        stq_sums<Arch, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, chunk);
+        stq_sums<Arch, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
     } else {
-        stq_sums<Arch, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, chunk);
+        stq_sums<Arch, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
     }
 }
 
 // The sums of pieces of up to 8 EIGHTS tokens, whatever their rates, in blocks of a warp, BLOCKS of them at once on a
 // multiprocessor: as many as leave a lane registers for what it fetches ahead.
-#define STQ_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                      \
-    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                      \
-        name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride) { \
-        __shared__ uint4 chunk[64];                                                                               \
-        stq_piece<Arch, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride, chunk);                    \
+#define STQ_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                     \
+    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                     \
+        name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride, \
+             int ahead) {                                                                                        \
+        __shared__ uint4 chunk[64];                                                                              \
+        stq_piece<Arch, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride, ahead != 0, chunk);       \
     }
 
 // The sums of the picks that have a matrix.
 #define STQ_PICKED_SUMS(Arch, name, BLOCKS)                                                                         \
     extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                        \
         name(const StqPiece* table, const uint32_t* ids, const __half* x, float* out, int rows, int cols, int parts, \
-             size_t stride, int count, int span) {                                                                  \
+             size_t stride, int count, int span, int ahead) {                                                       \
         __shared__ uint4 chunk[64];                                                                                 \
         const StqPiece piece = stq_picked(table, ids, blockIdx.y, count, span);                                     \
         if (piece.count > 0) {                                                                                      \
-            stq_piece<Arch, 1>(piece, x, out, rows, cols, parts, stride, chunk);                                    \
+            stq_piece<Arch, 1>(piece, x, out, rows, cols, parts, stride, ahead != 0, chunk);                        \
         }                                                                                                           \
     }
 
