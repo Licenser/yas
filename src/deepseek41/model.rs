@@ -150,6 +150,8 @@ pub struct Taps<'t> {
     pub layers: &'t [usize],
     pub picks: &'t [usize],
     pub tokens: usize,
+    /// The GPU that the reader of `layers`' inputs queues its work on, when it reads on one.
+    pub gpu: Option<&'t Gpu>,
 }
 
 /// A pass's tapped tokens' inputs to the tapped layers, the layers' one after another: a row of
@@ -312,11 +314,22 @@ impl<'g, 't> Tapping<'g, 't> {
         kernels.average_streams(&streams, dim, rows, at)
     }
 
-    /// Hands the reader the tapped tokens' rows.
+    /// Hands the reader the tapped tokens' rows, unless it has them.
     fn hand_over(&mut self) {
         if let Some(hidden) = self.hidden.take() {
             (self.reader)(hidden);
         }
+    }
+
+    /// Hands the tapped rows over and ends the pass of `held` on `gpu`: a reader on `gpu` queues its
+    /// work before the pass ends, one elsewhere waits for the rows and so gets them after.
+    fn end(&mut self, held: Held<'_, 'g>, gpu: &Gpu) -> Result<(), GpuError> {
+        if self.taps.gpu.is_some_and(|on| ptr::eq(on, gpu)) {
+            self.hand_over();
+        }
+        held.end()?;
+        self.hand_over();
+        Ok(())
     }
 }
 
@@ -808,8 +821,7 @@ impl<'a> Model<'a> {
         let graphs = graphs.as_deref_mut();
         pass::run(gpu, &mut pass, &mut looked_up, &mut held, graphs)?;
         if ahead > 0 {
-            tapping.hand_over();
-            held.end()?;
+            tapping.end(held, gpu)?;
             return Ok(Read::default());
         }
         probes::head_start();
@@ -817,8 +829,7 @@ impl<'a> Model<'a> {
         let first = rows.first(pass.kept);
         let normed = self.collapse_on_gpu(on_gpu, &pass.last, &mut pass.streams, first)?;
         let queued = self.head_on_gpu(&on_gpu.kernels.rows, &normed, tapping.taps.needs)?;
-        tapping.hand_over();
-        held.end()?;
+        tapping.end(held, gpu)?;
         self.read(queued.normed.values()?, queued.logits)
     }
 

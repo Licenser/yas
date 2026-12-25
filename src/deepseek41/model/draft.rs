@@ -604,6 +604,7 @@ impl<'a> Drafter<'a> {
             Kind::DSpark => Taps {
                 layers: targets,
                 tokens,
+                gpu: self.gpu(),
                 ..Taps::default()
             },
             Kind::DFly2 => Taps {
