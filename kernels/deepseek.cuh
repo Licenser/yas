@@ -216,15 +216,18 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
                                         float eps, int n, uint8_t* rows) {
     __shared__ float squares;
     const size_t token = blockIdx.y;
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    // The columns load beside the parts.
+    const bool on = column < n;
+    const float by = on ? weight[column] : 0.0f, collapse = on ? out[token * n + column] : 0.0f;
     const float total = parts_sum(parts + token * count * stride, count, stride, 1);
     if (threadIdx.x == 0) {
         squares = total;
     }
     __syncthreads();
-    const int column = blockIdx.x * blockDim.x + threadIdx.x;
-    if (column < n) {
+    if (on) {
         const float scale = rsqrtf(squares / static_cast<float>(n) + eps);
-        const float value = weight[column] * (out[token * n + column] * scale);
+        const float value = by * (collapse * scale);
         out[token * n + column] = value;
         if (rows != nullptr) {
             round_group(value, rows + token * int8_row_bytes(n), n, column / 32, threadIdx.x % 32);

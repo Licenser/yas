@@ -197,15 +197,18 @@ KERNEL void hyper_finish(__global const float* parts, int count, int stride, __g
                          __global const float* weight, float eps, int n, __global uchar* rows) {
     __local float squares;
     const size_t token = blockIdx_y;
+    const int column = blockIdx_x * blockDim_x + threadIdx_x;
+    // The columns load beside the parts.
+    const bool on = column < n;
+    const float by = on ? weight[column] : 0.0f, collapse = on ? out[token * n + column] : 0.0f;
     const float total = parts_sum(parts + token * count * stride, count, stride, 1);
     if (threadIdx_x == 0) {
         squares = total;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const int column = blockIdx_x * blockDim_x + threadIdx_x;
-    if (column < n) {
+    if (on) {
         const float scale = rsqrt(squares / (float)n + eps);
-        const float value = weight[column] * (out[token * n + column] * scale);
+        const float value = by * (collapse * scale);
         out[token * n + column] = value;
         if (rows != 0) {
             round_group(value, rows + token * int8_row_bytes(n), n, column / 32, LANE);
