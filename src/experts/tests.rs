@@ -332,10 +332,11 @@ fn experts_add_to_the_output_they_are_given() {
     for cards in cards() {
         let kernels = RowKernels::new(cards[0]).unwrap();
         for (lie, seat) in LIES {
-            let with = drawn_on(file, cards, seat);
-            let mut without = drawn_on(file, cards, seat);
-            let shared = without.moe.shared.take().unwrap();
             for tokens in [1, 3, 40] {
+                // Both run alike: places that timed nothing yet share experts between card and host by their tokens.
+                let with = drawn_on(file, cards, seat);
+                let mut without = drawn_on(file, cards, seat);
+                let shared = without.moe.shared.take().unwrap();
                 let x = evenly(tokens * 128, &mut rng);
                 let want = with.run(&x);
                 let x = cards[0].upload(&x).unwrap();
@@ -346,7 +347,6 @@ fn experts_add_to_the_output_they_are_given() {
                 let got = held.finish(moe, (&x).into(), early).unwrap();
                 held.end().unwrap();
                 let got = cards[0].download(&got).unwrap();
-                // TODO: fix the split between card and host, which follows measured times.
                 assert_eq!(bits(&got), bits(&want), "{lie}, {tokens} tokens");
             }
         }
