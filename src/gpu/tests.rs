@@ -760,9 +760,10 @@ proptest! {
     #[test]
     fn matrices_picked_from_a_table_give_what_those_matrices_give(
         architecture in architecture(),
-        // One token's kernel of `IQ4_NL` loads its words ahead.
+        // One token's kernel of `IQ4_NL` loads its words ahead, and one launch takes all of Strata's mixed types.
         kinds in prop_oneof![
             1 => Just(vec![NumberFormat::IQ4_NL]),
+            1 => Just(vec![NumberFormat::S2_E8P, NumberFormat::S3_K, NumberFormat::MXFP4]),
             2 => proptest::collection::vec(int8_kind(), 1..4),
         ],
         count in 1..=MOST_MATRICES,

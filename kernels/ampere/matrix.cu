@@ -2,6 +2,7 @@
 
 #include "../ampere.cuh"
 #include "../matrix.cuh"
+#include "../picked_mixed.cuh"
 #include "../spread.cuh"
 #include "../spread_halves.cuh"
 #include "../spread_picked.cuh"

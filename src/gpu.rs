@@ -201,6 +201,15 @@ fn packed_lanes(cols: usize) -> usize {
     alike.min(1 << most.ilog2())
 }
 
+/// Threads a row of `cols` columns takes in the mixed picked kernels for `tokens` tokens: those of
+/// [`packed_lanes`], but four to 768 columns up to two tokens; timed at 768 and 4096.
+fn mixed_lanes(cols: usize, tokens: usize) -> usize {
+    match (cols, tokens) {
+        (768, 1..=2) => 4,
+        _ => packed_lanes(cols),
+    }
+}
+
 /// Whether matrices of `cols` columns, of which `tokens` tokens pick `picked` bytes, are better read once for
 /// their picks, as they are `from` so many bytes past the first token's: only up to 2048 columns, where a
 /// warp takes a row in one step; timed at 512 and 2048.
@@ -1187,6 +1196,12 @@ impl MatrixTable {
         self.stq.is_some()
     }
 
+    /// Whether it has matrices of several of the [`MIXED`] types, for one launch to multiply.
+    fn is_mixed(&self) -> bool {
+        let mixed = self.kinds.iter().filter(|of| MIXED.contains(&of.kind));
+        mixed.count() > 1
+    }
+
     /// The zeros that stand for a matrix that is none: as many as one of the smallest type has bytes.
     pub(crate) fn gap_bytes(&self) -> usize {
         self.kinds.iter().map(|of| of.bytes).min().unwrap_or(0)
@@ -1274,6 +1289,26 @@ struct Matrices {
 
 // SAFETY: addresses, which the kernel takes by value.
 unsafe impl DeviceRepr for Matrices {}
+
+/// The types of matrices that one launch of the mixed picked kernels multiplies, which Strata's files mix
+/// in a layer's experts, in the order of [`MixedPicks`].
+const MIXED: [WeightType; 3] = [WeightType::S2_E8P, WeightType::S3_K, WeightType::MXFP4];
+
+/// Threads in a block of the mixed picked kernels.
+const MIXED_THREADS: u32 = 128;
+
+/// Where a launch of the mixed picked kernels finds the matrices of each of [`MIXED`], and the tokens' int8
+/// rows as each [`Rounding`] gives them, as the kernels' `MixedPicks`: 0 for what the table has none of.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct MixedPicks {
+    tables: [u64; MIXED.len()],
+    rotated: u64,
+    plain: u64,
+}
+
+// SAFETY: addresses, which the kernel takes by value.
+unsafe impl DeviceRepr for MixedPicks {}
 
 /// The matrices of a launch of the single-token int8 kernels that read one token row, as the
 /// kernels' `OneRow`: each one's address, output, rows and first block.
@@ -2403,7 +2438,12 @@ impl Gpu {
             aside: self.is_aside().then_some(self.multiprocessors),
         };
         let lanes = u32::try_from(packed_lanes(cols)).expect("at most 32 lanes");
-        for of in &table.kinds {
+        let mixed = table.is_mixed();
+        if mixed {
+            self.picked_mixed(table, picks, (rounded, stride), runs, out)?;
+        }
+        let apart = |of: &&OfKind| !(mixed && MIXED.contains(&of.kind));
+        for of in table.kinds.iter().filter(apart) {
             let rounded: &Slice<u8> = rounded.get(of.kind.rounding());
             assert!(
                 rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
@@ -2451,6 +2491,82 @@ impl Gpu {
             };
             self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)?;
         }
+        Ok(())
+    }
+
+    /// Multiplies the matrices of the [`MIXED`] types of `table` that `picks` name in each of its `runs` runs in
+    /// one launch, as [`Gpu::picked_int8_products`], which checks the picks.
+    fn picked_mixed(
+        &self,
+        table: &MatrixTable,
+        picks: TokenPicks,
+        (rounded, stride): (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let (function, name) = if picks.tokens == 1 {
+            (&self.common.int8_picked_mixed_1, c"int8_picked_mixed_1")
+        } else {
+            (&self.common.int8_picked_mixed_8, c"int8_picked_mixed_8")
+        };
+        let count = picks.ids.len();
+        let mut from = MixedPicks::default();
+        let (mut held, mut bytes) = (Vec::new(), 0);
+        for of in &table.kinds {
+            let Some(place) = MIXED.iter().position(|&kind| kind == of.kind) else {
+                continue;
+            };
+            let rounding = of.kind.rounding();
+            let rows: &Slice<u8> = rounded.get(rounding);
+            assert!(
+                rows.len() >= (count - 1) / picks.per_row * stride + int8_row_bytes(table.cols()),
+                "an int8 row for each pick"
+            );
+            let (at, read) = of.on_gpu.device_ptr(&self.stream);
+            let (x, rows_read) = rows.device_ptr(&self.stream);
+            from.tables[place] = at;
+            match rounding {
+                Rounding::Plain => from.plain = x,
+                Rounding::Rotated => from.rotated = x,
+            }
+            held.extend([read, rows_read]);
+            bytes += runs * count * of.all_bytes() / table.len();
+        }
+        let lanes = mixed_lanes(table.cols(), picks.tokens);
+        let [lanes_arg, row_bytes, per_row, count_arg, span] =
+            [lanes, stride, picks.per_row, count, table.len() / runs]
+                .map(|n| i32::try_from(n).expect("fits in i32"));
+        let [blocks, matrices] = [
+            (table.rows() * lanes).div_ceil(MIXED_THREADS as usize),
+            runs * count,
+        ]
+        .map(|n| u32::try_from(n).expect("blocks fit in u32"));
+        let config = LaunchConfig {
+            grid_dim: (blocks, matrices, 1),
+            block_dim: (MIXED_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.launcher(function);
+        launch
+            .arg(&from)
+            .arg(picks.ids)
+            .arg(out)
+            .arg(&table.rows)
+            .arg(&table.cols)
+            .arg(&row_bytes)
+            .arg(&per_row)
+            .arg(&count_arg)
+            .arg(&span)
+            .arg(&lanes_arg);
+        self.timed(name, bytes, || {
+            // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
+            // rows of `cols` values of the type whose table has it, or none where that is of a type not
+            // mixed, and the int8 rows of its rounding of the picks it takes, and writes the `rows` floats
+            // of `out` of each of them, which no other block of any launch takes.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        drop(held);
         Ok(())
     }
 

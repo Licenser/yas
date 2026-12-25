@@ -3,6 +3,7 @@
 
 #include "../turing.cuh"
 #include "../matrix.cuh"
+#include "../picked_mixed.cuh"
 #include "../spread.cuh"
 #include "../spread_picked.cuh"
 

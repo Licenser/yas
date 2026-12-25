@@ -1164,3 +1164,40 @@ ALL_INT8(s8_k, S8_K)
 ALL_INT8(s6_k, S6_K)
 ALL_INT8(s3_k, S3_K)
 ALL_INT8(s2_e8p, S2_E8P)
+
+// Where a table holds its matrices of each type that Strata's files mix by place, 0 at a place of another type, and 0
+// for a type it has none of; then the tokens' int8 rows, rotated and plain, 0 where no type of the table reads them.
+typedef struct {
+    ulong s2_e8p, s3_k, mxfp4;
+    ulong rotated, plain;
+} MixedPicks;
+
+// The products of pick `pick` with its matrix, and those of the `naming` picks `same` that name it too, where `table`
+// has it.
+#define MIXED_TYPE(name, table, x)                                                                                 \
+    if (table != 0) {                                                                                              \
+        __global const Block_##name* w = (__global const Block_##name*)((__global const ulong*)table)[place];      \
+        if (w != 0) {                                                                                              \
+            shared_products_##name(w, same, naming, (__global const uchar*)x, to, rows, cols, x_stride, per_row,   \
+                                   lanes);                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+    }
+
+// As the packed picked kernels, all types of the table in one launch, each block with the decoder of the type of its
+// pick's matrix; a single token's picks each name a matrix of their own.
+#define PICKED_MIXED(tokens, ONE)                                                                                  \
+    KERNEL_OF(128)                                                                                                 \
+    void int8_picked_mixed_##tokens(MixedPicks from, __global const uint* picks, __global float* out, int rows,    \
+                                    int cols, int x_stride, int per_row, int count, int span, int lanes) {         \
+        const int m = blockIdx_y, pick = m % count, place = m / count * span + picks[pick];                        \
+        int same[FEW_TOKENS] = {pick};                                                                             \
+        const int naming = ONE ? 1 : same_picks(picks, count, pick, same);                                         \
+        __global float* to = out + (size_t)(m - pick) * rows;                                                      \
+        MIXED_TYPE(s2_e8p, from.s2_e8p, from.rotated)                                                              \
+        MIXED_TYPE(s3_k, from.s3_k, from.rotated)                                                                  \
+        MIXED_TYPE(mxfp4, from.mxfp4, from.plain)                                                                  \
+    }
+
+PICKED_MIXED(1, true)
+PICKED_MIXED(8, false)
