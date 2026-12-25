@@ -7,7 +7,7 @@ mod tests;
 use crate::experts::Owner;
 use crate::experts::limits::{AHEAD_SHARE, MOST_ARRIVING};
 use crate::experts::matrices::Matrices;
-use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Slot};
+use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Launched, Slot};
 use crate::host;
 use crate::matrix::Matrix;
 use crate::model_files::{ModelFiles, NumberFormat};
@@ -134,6 +134,7 @@ fn plan_matrix<'a>(
         return Ok(plan.memory(matrix));
     };
     let copy = cut.of(gpu.reserve(&matrix)?);
+    gpu.expect_tiles(Launched::Alone, &copy);
     Ok(plan.gpu_in(gpu, matrix, copy))
 }
 

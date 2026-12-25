@@ -48,7 +48,8 @@ use crate::experts::{
     PickedIn, Picks, PlaceId, Spread,
 };
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Ordinal, Slice, Slot, Tokens,
+    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Launched, Ordinal, Slice, Slot,
+    Tokens,
 };
 use crate::host;
 use crate::matrix::Space;
@@ -1273,6 +1274,9 @@ impl<'a> State<'a> {
                 let slot = slots[c].next().expect("a slot for each expert on the card");
                 let gpu = self.cards[c].gpu;
                 let copies = slot.reserve(gpu, matrices.iter())?;
+                for copy in &copies {
+                    gpu.expect_tiles(Launched::Together, copy);
+                }
                 let planned = (matrices.iter().zip(copies))
                     .map(|(matrix, copy)| plan.gpu_in(gpu, *matrix, copy));
                 let planned = matrices.with(planned);

@@ -22,6 +22,7 @@ mod slots;
 mod spare;
 mod spread;
 mod stq;
+mod tiles;
 mod values;
 
 #[cfg(feature = "cuda")]
@@ -33,12 +34,14 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
+pub use launches::Launched;
 use launches::Launches;
 use picked::{Picked, PickedBy};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
 pub(crate) use stq::stq_product_bytes;
+pub use tiles::{Soonest, TileCount, TileShape};
 pub use values::{DeviceRepr, ValidAsZeroBits};
 
 #[cfg(test)]
@@ -52,7 +55,7 @@ pub(crate) use fixture::{
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
     Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, ROW_FORMS,
-    RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS,
+    RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -83,6 +86,7 @@ use std::{fmt, ptr, slice};
 use experts_few::ExpertsFewKernels;
 use spare::{Freed, Kept};
 use spread::Sums;
+use tiles::Tiles;
 
 /// The architectures the kernels are chosen for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,6 +432,8 @@ pub struct Gpu {
     multiprocessors: u32,
     /// What is known of the launches that several kernels can do.
     launches: Mutex<Launches>,
+    /// What is known of the forms of its kernels' tiles.
+    tiles: Mutex<Tiles>,
     /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
     f16_products: bool,
     capture: graph::Capture,
@@ -1540,6 +1546,8 @@ struct Int8Tile<'a> {
     tokens: TokenCount,
     threads: u32,
     shared: Bytes,
+    /// Blocks that a multiprocessor runs at once.
+    at_once: u32,
 }
 
 impl<'a> Int8Tile<'a> {
@@ -1550,15 +1558,7 @@ impl<'a> Int8Tile<'a> {
             tokens: TokenCount(tokens),
             threads: INT8_THREADS,
             shared: Bytes(0),
-        }
-    }
-
-    /// The tile of `kernels` that a launch of `count` tokens begins with.
-    fn first(kernels: &'a Int8<Kernel>, count: u32) -> Self {
-        if count <= INT8_NARROW {
-            Self::of(&kernels.narrow, INT8_NARROW)
-        } else {
-            Self::of(kernels.wide.first(), INT8_WIDE)
+            at_once: INT8_BLOCKS,
         }
     }
 }
@@ -1764,6 +1764,7 @@ impl Gpu {
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors,
             launches: Mutex::default(),
+            tiles: Mutex::default(),
             f16_products: false,
             capture: graph::Capture::new(allocating),
         })
@@ -2042,6 +2043,28 @@ impl Gpu {
         })
     }
 
+    /// The form of the wide tiles of those of `matrices`, all of one shape, that are of `kind`, each of which
+    /// multiplies its span of `spans`.
+    fn form_of_many(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        kind: WeightType,
+    ) -> TileForm {
+        let wide = (matrices.iter().zip(spans)).filter(|(matrix, (_, tokens))| {
+            matrix.kind() == Some(kind) && *tokens > INT8_NARROW as usize
+        });
+        let tiles: usize = wide
+            .map(|(_, (_, tokens))| tokens.div_ceil(INT8_WIDE as usize))
+            .sum();
+        let shape = (matrices.iter().find(|matrix| matrix.kind() == Some(kind)))
+            .and_then(|matrix| TileShape::of(Launched::Together, matrix));
+        match (shape, u32::try_from(tiles)) {
+            (Some(shape), Ok(tiles @ 1..)) => self.tile_form(shape, TileCount(tiles)),
+            _ => TileForm::Words,
+        }
+    }
+
     /// Multiplies each of `matrices`, all of one shape, with its span of the int8 rows in
     /// `rounded`, or of the rows of it that `listed` names, into the same rows of `out`: a launch
     /// for each type of them and width of tile.
@@ -2084,7 +2107,8 @@ impl Gpu {
                 },
                 Grouped::Halves { .. } | Grouped::Tiles => {
                     let int8 = &levels.int8;
-                    GroupedKernels::tiles([int8.grouped_wide.first(), &int8.grouped])
+                    let form = self.form_of_many(&matrices, &spans, kind);
+                    GroupedKernels::tiles([int8.grouped_wide.in_form(form), &int8.grouped])
                 }
             }
         })
@@ -3062,25 +3086,35 @@ impl Gpu {
         many.in_half_over_tiles(kind, tokens, cols, self.f16_products)
     }
 
-    /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one, and the times
-    /// the blocks of the wide tiles fill its multiprocessors from which launches begin with it, if any do.
-    fn wider_of(&self, kind: WeightType) -> Option<(Int8Tile<'_>, Option<u32>)> {
+    /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one.
+    fn wider_of(&self, kind: WeightType) -> Option<Int8Tile<'_>> {
         match &self.levels_of(kind)?.many {
-            Many::Wider {
+            Many::Wider { kernel, shared, .. } => Some(Int8Tile {
                 kernel,
-                shared,
-                rounds,
-            } => Some((
-                Int8Tile {
-                    kernel,
-                    tokens: INT8_WIDER,
-                    threads: kernel.threads,
-                    shared: *shared,
-                },
-                *rounds,
-            )),
+                tokens: INT8_WIDER,
+                threads: kernel.threads,
+                shared: *shared,
+                at_once: 1,
+            }),
             Many::Decoded { .. } | Many::Tiles => None,
         }
+    }
+
+    /// The tile of `kernels`, those of `kind`, that a launch of `count` tokens takes, in `form` where it has
+    /// more tokens than a tile of [`INT8_NARROW`].
+    fn int8_tile<'a>(
+        &'a self,
+        kernels: &'a Int8<Kernel>,
+        kind: WeightType,
+        form: TileForm,
+        count: u32,
+    ) -> Int8Tile<'a> {
+        if count <= INT8_NARROW {
+            return Int8Tile::of(&kernels.narrow, INT8_NARROW);
+        }
+        let wider = (form == TileForm::Wider).then(|| self.wider_of(kind));
+        let wide = || Int8Tile::of(kernels.wide.in_form(form), INT8_WIDE);
+        wider.flatten().unwrap_or_else(wide)
     }
 
     /// Writes each value of `x` as an f16 to the start of `half`.
@@ -4901,20 +4935,6 @@ fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
     }
 }
 
-/// The blocks that `tokens` on `row_tiles` tiles of rows take in tiles of [`INT8_WIDER`] tokens,
-/// where they fill more than one tile of [`INT8_WIDE`] and their blocks of those tiles fill a
-/// GPU's `multiprocessors` `rounds` times or more: from there the larger tiles run sooner.
-fn wider_blocks(
-    row_tiles: u32,
-    TokenCount(count): TokenCount,
-    rounds: u32,
-    multiprocessors: u32,
-) -> Option<u32> {
-    let wide = row_tiles * count.div_ceil(INT8_WIDE);
-    (count > INT8_WIDE && wide >= rounds * multiprocessors)
-        .then(|| row_tiles * count.div_ceil(INT8_WIDER.0))
-}
-
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
 /// on the shape alone, so a token's products are the same in any batch.
 fn column_parts(rows: u32, cols: u32) -> u32 {
@@ -5398,19 +5418,29 @@ impl GpuMatrix {
             let spreads = gpu.spreads_alone(self, tokens);
             return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
         }
-        let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
-        // TODO: time split matrices whose parts launch apart: they fill the GPU with fewer blocks a part.
-        if let Some((tile, Some(rounds))) = gpu.wider_of(self.row_type())
-            && let Some(blocks) =
-                wider_blocks(row_tiles, TokenCount(count), rounds, gpu.multiprocessors())
-        {
-            let parts = parts_order(self.column_parts, blocks, gpu.multiprocessors());
-            let x = (rounded, tokens);
-            return self.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, out);
-        }
-        let tile = Int8Tile::first(kernels, count);
-        let blocks = row_tiles * count.div_ceil(tile.tokens.0);
-        let at_once = INT8_BLOCKS * gpu.multiprocessors();
+        let form = match TileShape::of(Launched::Alone, self) {
+            Some(shape) if count > INT8_NARROW => gpu.tile_form(shape, TileCount::holding(count)),
+            _ => TileForm::Words,
+        };
+        self.in_tiles(gpu, kernels, form, (rounded, tokens), out)
+    }
+
+    /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens as given
+    /// beside them, in tiles of `form` where they are more than a tile of [`INT8_NARROW`], as
+    /// [`GpuMatrix::tiled_with`] in the quicker order of the parts.
+    fn in_tiles(
+        &self,
+        gpu: &Gpu,
+        kernels: &Int8<Kernel>,
+        form: TileForm,
+        (rounded, tokens): (&Slice<u8>, usize),
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let count = u32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
+        let tile = gpu.int8_tile(kernels, self.row_type(), form, count);
+        let blocks = self.rows.unsigned_abs().div_ceil(INT8_ROWS) * count.div_ceil(tile.tokens.0);
+        let at_once = tile.at_once * gpu.multiprocessors();
         let parts = parts_order(self.column_parts, blocks, at_once);
         self.tiled_with(gpu, tile, (rounded, tokens), parts, INT8_TOKEN_GROUP, out)
     }

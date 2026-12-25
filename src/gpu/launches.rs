@@ -6,6 +6,7 @@ mod tests;
 
 use super::{Buffer, Gpu, GpuError, GpuMatrix, Kind, Slice, Sums, int8_row_bytes};
 use crate::quickest::{Quickest, Run};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, MutexGuard, PoisonError, Weak};
@@ -22,11 +23,12 @@ const LAUNCHES: usize = 8;
 const KEPT: usize = 64;
 
 /// Whose kernels a launch runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Launched {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Launched {
     /// Those of a matrix alone.
     Alone,
-    /// Those of matrices that read the same tokens.
+    /// Those of several matrices.
     Together,
 }
 

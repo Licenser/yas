@@ -2,13 +2,12 @@ use super::picked::Picked;
 use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
     Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
-    INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, INT8_WIDER, Int8Tile, LANDING,
-    LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings,
-    SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP,
-    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
-    group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, parts_order, reads_once, row_form_for, tile_for, tiles_of,
-    token_blocks, wider_blocks,
+    INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
+    MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE,
+    Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks,
+    TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of, group_blocks, idles,
+    in_order_launch, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes,
+    parts_order, reads_once, row_form_for, tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -19,7 +18,6 @@ use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::quant::{Rounding, WeightType, int8, rotate};
-use crate::tokens::TokenCount;
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -1065,7 +1063,8 @@ proptest! {
             let tiled = |parts: Parts| {
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let x = (&*rounded, tokens);
-                let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
+                let (kind, count) = (split.row_type(), u32::try_from(tokens).unwrap());
+                let tile = gpu.int8_tile(kernels, kind, TileForm::Words, count);
                 split.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, &mut out).unwrap();
                 bits(&gpu.download(&out).unwrap())
             };
@@ -1096,7 +1095,8 @@ proptest! {
             let tiled = |group: u32| {
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let (x, group) = ((&*rounded, tokens), NonZeroU32::new(group).unwrap());
-                let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
+                let (kind, count) = (matrix.row_type(), u32::try_from(tokens).unwrap());
+                let tile = gpu.int8_tile(kernels, kind, TileForm::Words, count);
                 matrix.tiled_with(gpu, tile, x, Parts::Apart, group, &mut out).unwrap();
                 let floats = gpu.download(&out).unwrap();
                 floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -1123,62 +1123,6 @@ proptest! {
         (at_once, blocks) in (2u32..512).prop_flat_map(|at_once| (Just(at_once), 1..at_once)),
     ) {
         prop_assert_eq!(parts_order(parts, blocks, at_once), Parts::Apart);
-    }
-
-    /// A launch in the tiles of 256 tokens has a block for each of its tokens on every tile of
-    /// rows, and more tokens keep those tiles: a read never goes back to the tiles of 128.
-    #[test]
-    fn the_tiles_of_256_tokens_hold_every_token_and_stay_for_more(
-        row_tiles in 1u32..128,
-        count in 1u32..20_000,
-        more in 0u32..20_000,
-        rounds in 1u32..8,
-        multiprocessors in 1u32..256,
-    ) {
-        let wider = |tokens| wider_blocks(row_tiles, TokenCount(tokens), rounds, multiprocessors);
-        if let Some(blocks) = wider(count) {
-            prop_assert_eq!(blocks % row_tiles, 0);
-            prop_assert!(blocks / row_tiles * INT8_WIDER.0 >= count);
-            prop_assert!(wider(count + more).is_some());
-        }
-    }
-}
-
-/// Tokens that fit one tile of 128 keep the tiles of 32 and of 128 tokens on any count of rows: a
-/// tile of 256 tokens takes as many blocks for them. 262,144 rows are 2048 tiles of rows.
-#[test]
-fn tokens_of_one_tile_keep_the_smaller_tiles() {
-    for (tokens, blocks) in [
-        (9, None),
-        (32, None),
-        (33, None),
-        (128, None),
-        (129, Some(2048)),
-        (256, Some(2048)),
-        (257, Some(4096)),
-    ] {
-        let wider = wider_blocks(2048, TokenCount(tokens), 3, 68);
-        assert_eq!(wider, blocks, "{tokens} tokens");
-    }
-}
-
-/// On a GPU of 68 multiprocessors, a launch takes the tiles of 256 tokens where those were timed
-/// faster on a 2080 Ti: from three rounds of its blocks of the tiles of 128 tokens on.
-#[test]
-fn a_launch_takes_the_tiles_of_256_tokens_where_they_were_faster() {
-    for (row_tiles, tokens, blocks) in [
-        (72, 200, None),
-        (72, 300, Some(144)),
-        (72, 14_183, Some(4032)),
-        (96, 14_183, Some(5376)),
-        (24, 1000, None),
-        (24, 14_183, Some(1344)),
-    ] {
-        assert_eq!(
-            wider_blocks(row_tiles, TokenCount(tokens), 3, 68),
-            blocks,
-            "{row_tiles} tiles of rows, {tokens} tokens"
-        );
     }
 }
 
@@ -1701,11 +1645,11 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let whole = gpu.matrix(&matrix).unwrap();
-            let Some((wider, _)) = gpu.wider_of(whole.row_type()) else {
+            let Some(wider) = gpu.wider_of(whole.row_type()) else {
                 continue;
             };
             let kernels = gpu.int8_of(&whole).unwrap();
-            let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
+            let tile = Int8Tile::of(kernels.wide.in_form(TileForm::Words), INT8_WIDE);
             let mut split = gpu.matrix(&matrix).unwrap();
             split.split_columns();
             assert!(split.column_parts > 1);

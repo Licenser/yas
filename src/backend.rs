@@ -29,6 +29,7 @@ use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// `count` kibibytes.
@@ -1017,12 +1018,19 @@ pub(crate) struct Levels<K = Entry> {
 }
 
 /// How the kernels of a type's tiles multiply, with the same bits in each form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TileForm {
     /// In tiles of 128 tokens, a lane loading the words of its fragments.
     Words,
     /// As [`TileForm::Words`], a warp loading its fragments by `ldmatrix`.
     Ldmatrix,
+    /// In tiles of 256 tokens.
+    Wider,
+}
+
+impl TileForm {
+    pub(crate) const ALL: [Self; 3] = [Self::Words, Self::Ldmatrix, Self::Wider];
 }
 
 /// A kernel of tiles of 128 tokens, in the forms that its type has.
@@ -1040,12 +1048,19 @@ impl<K> Wide<K> {
         match form {
             TileForm::Words => Some(&self.words),
             TileForm::Ldmatrix => self.ldmatrix.as_ref(),
+            TileForm::Wider => None,
         }
     }
 
-    /// The kernel that launches begin with.
-    pub(crate) fn first(&self) -> &K {
-        self.of(self.first).unwrap_or(&self.words)
+    /// The kernel in `form`, or where the type lacks it in the form that launches begin with.
+    pub(crate) fn in_form(&self, form: TileForm) -> &K {
+        let first = || self.of(self.first).unwrap_or(&self.words);
+        self.of(form).unwrap_or_else(first)
+    }
+
+    /// The form that launches begin with.
+    pub(crate) fn first_form(&self) -> TileForm {
+        self.first
     }
 }
 

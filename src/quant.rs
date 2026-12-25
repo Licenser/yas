@@ -11,6 +11,7 @@ pub(crate) use grids::E8P_GRID;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 pub use rotation::{Rounding, TURNED, rotate};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Why values could not be decoded.
@@ -34,7 +35,7 @@ macro_rules! weight_types {
     ($($kind:ident)+) => {
         /// A type that the CPU and every GPU multiply matrices of.
         #[expect(non_camel_case_types, reason = "named as their makers name them")]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         pub enum WeightType {
             $($kind,)+
         }

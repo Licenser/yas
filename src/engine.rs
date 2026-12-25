@@ -11,6 +11,7 @@ mod scores;
 mod teller;
 #[cfg(test)]
 mod tests;
+mod tiles;
 pub mod trial;
 mod unused;
 
@@ -52,6 +53,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant, SystemTime};
+use tiles::Tiles;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unused::Unused;
 
@@ -1046,8 +1048,8 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// `teller` the board that counts what each answer came to, and `cards` are all GPUs that work on
 /// the answers. While no job waits it does the work between answers, in the order of its list: it
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
-/// host memory, and times the products that the answers made and the ways experts go that the last
-/// one left unused.
+/// host memory, and times the forms of the GPUs' tiles, the products that the answers made and the ways
+/// experts go that the last one left unused.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1063,6 +1065,7 @@ pub fn serve(
     mut teller: Teller,
     cards: &[Gpu],
 ) {
+    let mut tiles = Tiles::new(cards);
     let mut products = Products::new(cards);
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
@@ -1078,6 +1081,7 @@ pub fn serve(
             &mut learned,
             &mut teller,
             &mut copying,
+            &mut tiles,
             &mut products,
             &mut unused,
         ];
