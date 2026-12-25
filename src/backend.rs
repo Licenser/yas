@@ -344,6 +344,7 @@ group! {
         hyper_write_out_q5_k,
         hyper_write_out_q6_k,
         hyper_write_out_q8_0,
+        shared_gates,
         add_gated,
         ple_conv,
         ple_history,

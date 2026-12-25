@@ -1038,61 +1038,56 @@ KERNEL void hyper_write(__global float* restrict streams, __global const float* 
     }
 }
 
-// Values of each sum a thread of `hyper_write_parts` loads before it sums them.
+// Picked experts whose outputs a thread of `hyper_write_parts` loads before it sums them.
 #define PARTS_LOADS 8
 
 // The write of a hyper-connection of token `blockIdx.y`'s MoE output from its parts, summed as add_gated and
-// add_picks sum them: the shared expert's `shared` gated by the sigmoid of `x` dot `gate`, then each of the
-// token's `count` rows of `picked` in order; added to the token's `copies` streams as hyper_write adds. Blocks of
-// 256 threads, a thread a value of a stream, each block gating as add_gated's block does.
+// add_picks sum them: the shared expert's `shared` times the token's gate of `gates`, then each of the token's `count`
+// rows of `picked` in order; added to the token's `copies` streams as hyper_write adds. A thread a value of a stream.
 KERNEL void hyper_write_parts(__global float* restrict streams, __global const float* restrict shared,
-                              __global const float* restrict x, __global const float* restrict gate,
-                              __global const float* restrict picked, int count,
+                              __global const float* restrict gates, __global const float* restrict picked, int count,
                               __global const float* restrict projected, int dim, int copies, int rank) {
-    __local float partial[32];
     const size_t token = blockIdx_y;
+    const int i = blockIdx_x * blockDim_x + threadIdx_x, j = i % dim, copy = i / dim;
+    if (i >= copies * dim) {
+        return;
+    }
     streams += token * copies * dim;
-    shared += token * dim;
-    x += token * dim;
     picked += token * count * dim;
-    projected += token * (rank + copies);
-    const int i = blockIdx_x * blockDim_x + threadIdx_x;
-    const bool here = i < copies * dim;
-    const int j = i % dim, copy = i / dim;
-    // Every load the sums take, up to PARTS_LOADS a sum, goes out before the first sum waits on one.
-    float xs[PARTS_LOADS], gates[PARTS_LOADS], picks[PARTS_LOADS];
+    // Every load the sums take, up to PARTS_LOADS picks, goes out before the first sum waits on one.
+    float picks[PARTS_LOADS];
     for (int k = 0; k < PARTS_LOADS; ++k) {
-        const int at = threadIdx_x + k * blockDim_x;
-        xs[k] = at < dim ? x[at] : 0.0f;
-        gates[k] = at < dim ? gate[at] : 0.0f;
-        picks[k] = here && k < count ? picked[(size_t)k * dim + j] : 0.0f;
+        picks[k] = k < count ? picked[(size_t)k * dim + j] : 0.0f;
     }
-    const float own = here ? shared[j] : 0.0f;
-    const float injection = here ? projected[rank + copy] : 0.0f;
-    const float before = here ? streams[i] : 0.0f;
+    const float own = shared[token * dim + j], gate = gates[token], before = streams[i];
+    const float injection = projected[token * (rank + copies) + rank + copy];
+    float out = 0.0f;
+    out = fma(gate, own, out);
+    for (int k = 0; k < PARTS_LOADS; ++k) {
+        if (k < count) {
+            out = fadd_rn(out, picks[k]);
+        }
+    }
+    for (int k = PARTS_LOADS; k < count; ++k) {
+        out = fadd_rn(out, picked[(size_t)k * dim + j]);
+    }
+    const float weight = 2.0f * sigmoid(injection / copies);
+    streams[i] = before + out * weight;
+}
+
+// Block (token): the gate of the token's shared expert, the sigmoid of its row of `x`, `dim` floats, dotted with
+// `weight`, into `gates`; the threads sum as add_gated's do.
+KERNEL void shared_gates(__global const float* restrict x, __global const float* restrict weight,
+                         __global float* restrict gates, int dim) {
+    __local float partial[32];
+    const size_t row = (size_t)blockIdx_x * dim;
     float dot = 0.0f;
-    for (int k = 0; k < PARTS_LOADS; ++k) {
-        if (threadIdx_x + k * blockDim_x < dim) {
-            dot = fma(xs[k], gates[k], dot);
-        }
+    for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+        dot = fma(x[row + j], weight[j], dot);
     }
-    for (int at = threadIdx_x + PARTS_LOADS * blockDim_x; at < dim; at += blockDim_x) {
-        dot = fma(x[at], gate[at], dot);
-    }
-    const float gated = sigmoid(block_sum(dot, partial));
-    if (here) {
-        float out = 0.0f;
-        out = fma(gated, own, out);
-        for (int k = 0; k < PARTS_LOADS; ++k) {
-            if (k < count) {
-                out = fadd_rn(out, picks[k]);
-            }
-        }
-        for (int k = PARTS_LOADS; k < count; ++k) {
-            out = fadd_rn(out, picked[(size_t)k * dim + j]);
-        }
-        const float weight = 2.0f * sigmoid(injection / copies);
-        streams[i] = before + out * weight;
+    const float gate = sigmoid(block_sum(dot, partial));
+    if (threadIdx_x == 0) {
+        gates[blockIdx_x] = gate;
     }
 }
 

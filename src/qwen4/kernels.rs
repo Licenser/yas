@@ -177,13 +177,11 @@ pub struct RoutedRead {
     pub route: Route,
 }
 
-/// A single token's output of a mixture of experts in its parts: its shared expert's output,
-/// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
-/// a row each.
+/// A few tokens' output of a mixture of experts in its parts: their shared expert's output, ungated,
+/// with a gate a token, and their picked experts' outputs, weighted, a row each.
 pub struct MoeParts<'a> {
     pub shared: &'a Slice<f32>,
-    pub x: &'a Slice<f32>,
-    pub gate: &'a Slice<f32>,
+    pub gates: &'a Slice<f32>,
     pub picked: &'a Slice<f32>,
 }
 
@@ -1195,13 +1193,12 @@ impl<'g> Kernels<'g> {
         rank: usize,
         copies: usize,
     ) -> Result<(), GpuError> {
-        let dim = parts.gate.len();
-        let tokens = parts.x.len() / dim;
+        let tokens = parts.gates.len();
+        assert!(tokens > 0, "a token to write");
+        let dim = parts.shared.len() / tokens;
         assert!(
-            tokens > 0
-                && streams.len() == tokens * copies * dim
+            streams.len() == tokens * copies * dim
                 && parts.shared.len() == tokens * dim
-                && parts.x.len() == tokens * dim
                 && parts.picked.len().is_multiple_of(tokens * dim)
                 && projected.len() == tokens * (rank + copies),
             "each token's parts"
@@ -1213,9 +1210,9 @@ impl<'g> Kernels<'g> {
         launch
             .arg(streams)
             .arg(parts.shared)
-            .arg(parts.x)
-            .arg(parts.gate);
-        launch.arg(parts.picked).arg(&count).arg(projected);
+            .arg(parts.gates)
+            .arg(parts.picked);
+        launch.arg(&count).arg(projected);
         launch.arg(&dim).arg(&copies).arg(&rank);
         let config = LaunchConfig {
             grid_dim: (
@@ -1230,6 +1227,37 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+
+    /// The gate of each token's shared expert: the sigmoid of its row of `x` dotted with `weight`, as
+    /// [`Kernels::add_gated`] sums it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows as wide as `weight`.
+    pub fn shared_gates(
+        &self,
+        x: &Slice<f32>,
+        weight: &Slice<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let dim = weight.len();
+        assert!(x.len().is_multiple_of(dim), "whole tokens");
+        let tokens = x.len() / dim;
+        // SAFETY: the kernel writes each token's gate.
+        let mut gates = unsafe { self.gpu.unwritten::<f32>(tokens) }?;
+        let width = int(dim);
+        let mut launch = self.gpu.launcher(&self.functions.shared_gates);
+        launch.arg(x).arg(weight).arg(&mut gates).arg(&width);
+        self.gpu.timed(c"shared_gates", 0, || {
+            // SAFETY: a block reads its token's row and writes its gate.
+            unsafe { launch.launch(blocks((tokens, 1))) }?;
+            Ok(())
+        })?;
+        Ok(gates)
     }
 
     /// Adds to `out` the shared expert's output `shared`, each token's row times the sigmoid of

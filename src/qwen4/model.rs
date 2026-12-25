@@ -1441,11 +1441,14 @@ impl<'a> Model<'a> {
             Output::Summed(out) => {
                 (self.kernels).hyper_write(&mut streams.rows, &out, rows, *from, copies)?;
             }
-            Output::Parts { shared, picked } => {
+            Output::Parts {
+                shared,
+                gates,
+                picked,
+            } => {
                 let parts = MoeParts {
                     shared: &shared,
-                    x: x.floats(),
-                    gate: &layer.moe.shared_gate,
+                    gates: &gates,
                     picked: &picked,
                 };
                 let to = &mut streams.rows;

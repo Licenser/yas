@@ -271,7 +271,8 @@ proptest! {
         kernels.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
 
         let mut got = gpu.upload(&streams).unwrap();
-        let parts = MoeParts { shared: &shared, x: &x, gate: &gate, picked: &picked };
+        let gates = kernels.shared_gates(&x, &gate).unwrap();
+        let parts = MoeParts { shared: &shared, gates: &gates, picked: &picked };
         kernels.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
     }

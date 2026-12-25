@@ -27,9 +27,11 @@ pub const FEW: usize = experts::STEP_TOKENS;
 /// the streams sums.
 pub enum Output {
     Summed(Buffer<f32>),
-    /// The shared expert's output, ungated, and the picked experts' outputs, weighted, a row each.
+    /// The shared expert's output, ungated, with a gate a token, and the picked experts' outputs, weighted,
+    /// a row each.
     Parts {
         shared: Buffer<f32>,
+        gates: Buffer<f32>,
         picked: Buffer<f32>,
     },
 }
@@ -38,10 +40,11 @@ pub enum Output {
 pub enum Started<'g> {
     /// The shared expert's outputs, gated, and the routes on their way to the host.
     Routed(Early<'g>),
-    /// A few tokens' shared expert's outputs, ungated, and the picks the GPU runs by itself.
+    /// A few tokens' shared expert's outputs, ungated, their gates, and the picks the GPU runs by itself.
     Picked {
         shared: Buffer<f32>,
-        picking: Picking<'g>,
+        gates: Buffer<f32>,
+        picking: Box<Picking<'g>>,
     },
 }
 
@@ -112,9 +115,12 @@ impl<'a> Moe<'a> {
         let rounded = &*x.tokens().int8_rows(gpu, dim, Rounding::Plain)?;
         let read = || Tokens::Rounded(x.floats(), rounded);
         let ones = self.ones.slice(..tokens);
-        // The shared expert reads the tokens alone, so it runs beside the routing and the picks.
-        let (shared, picking) = gpu.beside(
-            || self.shared.weighed_on_gpu(rows, read(), &ones),
+        // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
+        let ((shared, gates), picking) = gpu.beside(
+            || {
+                let shared = self.shared.weighed_on_gpu(rows, read(), &ones)?;
+                Ok((shared, kernels.shared_gates(x.floats(), &self.shared_gate)?))
+            },
             || {
                 let (ids, weights) = match route {
                     Some(Route { ids, weights }) => (ids, weights),
@@ -123,7 +129,11 @@ impl<'a> Moe<'a> {
                 held.start_picks(&self.routed, read(), (&ids, &weights))
             },
         )?;
-        Ok(Started::Picked { shared, picking })
+        Ok(Started::Picked {
+            shared,
+            gates,
+            picking: Box::new(picking),
+        })
     }
 
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
@@ -144,10 +154,18 @@ impl<'a> Moe<'a> {
                 let summed = held.finish(&self.routed, x.tokens(), early)?;
                 Ok(Output::Summed(summed))
             }
-            Started::Picked { shared, picking } => {
+            Started::Picked {
+                shared,
+                gates,
+                picking,
+            } => {
                 let tokens = x.tokens().len() / self.routed.width();
-                let picked = held.finish_picks(&self.routed, picking, tokens)?;
-                Ok(Output::Parts { shared, picked })
+                let picked = held.finish_picks(&self.routed, *picking, tokens)?;
+                Ok(Output::Parts {
+                    shared,
+                    gates,
+                    picked,
+                })
             }
         }
     }
