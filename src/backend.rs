@@ -126,6 +126,10 @@ pub(crate) trait Backend: Sync {
     /// How `Qwen4` reads the streams of many tokens in f16, by how many a token has.
     fn many_reads(&self) -> &'static [ManyReads];
 
+    /// How `Qwen4` adds a block's write to the streams as it reads them in one launch, by their
+    /// shape and the type of their up projection.
+    fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)];
+
     /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
@@ -500,6 +504,39 @@ impl Reads {
     }
 }
 
+/// The kernels that add a block's write to `Qwen4`'s streams and read them in one launch, through
+/// projections of one shape and pair of types.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteReads<K = Entry> {
+    /// A single token.
+    pub(crate) one: K,
+    /// Up to 8 tokens.
+    pub(crate) few: K,
+    /// The picked experts a token of an output that comes in parts.
+    pub(crate) picks: usize,
+    /// The fewest tokens for which the launch outruns a summed output's write and the read, where
+    /// any do.
+    pub(crate) summed: Option<usize>,
+    /// The same for an output in parts.
+    pub(crate) parts: Option<usize>,
+}
+
+impl WriteReads {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<WriteReads<L>, E> {
+        Ok(WriteReads {
+            one: load(self.one)?,
+            few: load(self.few)?,
+            picks: self.picks,
+            summed: self.summed,
+            parts: self.parts,
+        })
+    }
+}
+
 /// The kernels of [`Reads`] that route their token, by the type of the router.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoutedReads<K = Entry> {
@@ -538,6 +575,32 @@ pub(crate) struct ReadShape {
     pub(crate) dim: usize,
     pub(crate) rank: usize,
     pub(crate) apart: bool,
+}
+
+/// A row of [`Backend::write_reads`]: the up projection's type, the shape, the picked experts a
+/// token, and the fewest tokens of a summed output and of one in parts that the launch is for.
+macro_rules! write_reads {
+    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $picks:literal, $summed:expr, $parts:expr) => {
+        pastey::paste! {
+            (
+                crate::backend::ReadShape {
+                    down: crate::quant::WeightType::Q8_0,
+                    copies: $copies,
+                    dim: $dim,
+                    rank: $rank,
+                    apart: crate::backend::reads!(@ $($apart)?),
+                },
+                crate::quant::WeightType::$up,
+                crate::backend::WriteReads {
+                    one: $qwen4::[<HYPER_WRITE_READ_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>],
+                    few: $qwen4::[<HYPER_WRITE_READ_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
+                    picks: $picks,
+                    summed: $summed,
+                    parts: $parts,
+                },
+            )
+        }
+    };
 }
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
@@ -611,7 +674,7 @@ macro_rules! reads {
         }
     };
 }
-use reads;
+use {reads, write_reads};
 
 /// The shared memory of CUDA's reads of `tokens` tokens through `BF16` matrices: the kernels'
 /// `FLOAT_SHARED`, or `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each of a few.

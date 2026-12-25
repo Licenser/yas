@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
-use crate::backend::{ManyReads, Qwen4, ReadShape, Reads};
+use crate::backend::{ManyReads, Qwen4, ReadShape, Reads, WriteReads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
     self, Buffer, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
@@ -31,6 +31,8 @@ pub struct Kernels<'g> {
     functions: Qwen4<Function>,
     /// The reads in one launch, by their shape and the type of their up projection.
     reads: Vec<(ReadShape, WeightType, Reads<Function>)>,
+    /// The same that add a write to the streams first.
+    write_reads: Vec<(ReadShape, WeightType, WriteReads<Function>)>,
     /// The reads of many tokens in f16, by how many streams a token has.
     many: Vec<ManyReads<Function>>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
@@ -131,10 +133,33 @@ pub struct HyperRead {
 /// A block's output, `out`, to add to each of its tokens' streams, weighted by the injections from `rank` on in
 /// each token's row of `projected`.
 #[derive(Clone, Copy)]
-pub struct Write<'w> {
-    pub out: &'w Slice<f32>,
+pub struct Write<'w, O = &'w Slice<f32>> {
+    pub out: O,
     pub projected: &'w Slice<f32>,
     pub rank: usize,
+}
+
+/// A few tokens' output of a block: summed, or a mixture of experts' in parts, which a write sums.
+#[derive(Clone, Copy)]
+pub enum BlockOutput<'w> {
+    Summed(&'w Slice<f32>),
+    Parts(MoeParts<'w>),
+}
+
+/// The streams of a read: as they are, or with the write that waits for the read, which adds it to them.
+pub enum Source<'s> {
+    Settled(&'s Slice<f32>),
+    Writing(&'s mut Slice<f32>, Write<'s, BlockOutput<'s>>),
+}
+
+impl Source<'_> {
+    /// The floats of the streams.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Settled(streams) => streams.len(),
+            Self::Writing(streams, _) => streams.len(),
+        }
+    }
 }
 
 /// Many tokens' hyper reads: their mixes in the forms asked for, and their projections, whose values
@@ -179,10 +204,43 @@ pub struct RoutedRead {
 
 /// A few tokens' output of a mixture of experts in its parts: their shared expert's output, ungated,
 /// with a gate a token, and their picked experts' outputs, weighted, a row each.
+#[derive(Clone, Copy)]
 pub struct MoeParts<'a> {
     pub shared: &'a Slice<f32>,
     pub gates: &'a Slice<f32>,
     pub picked: &'a Slice<f32>,
+}
+
+/// A write as the kernels take it that read the streams after it: the output or the shared expert's, the
+/// gates and the picked experts' outputs of parts, and the injections; then the floats of a token's row
+/// of injections, and the first of them that weighs a stream.
+struct WriteArgs<'w> {
+    rows: [Option<&'w Slice<f32>>; 4],
+    sizes: [i32; 2],
+}
+
+impl<'w> WriteArgs<'w> {
+    /// Those of `write` for the `copies` streams of `dim` values of `tokens` tokens.
+    ///
+    /// # Panics
+    ///
+    /// When the output or the injections are not of as many tokens.
+    fn of(write: &Write<'w, BlockOutput<'w>>, tokens: usize, dim: usize, copies: usize) -> Self {
+        let stride = write.rank + copies;
+        assert_eq!(write.projected.len(), tokens * stride, "tokens' injections");
+        let (out, gates, picked) = match write.out {
+            BlockOutput::Summed(out) => (out, None, None),
+            BlockOutput::Parts(parts) => {
+                assert_eq!(parts.gates.len(), tokens, "a gate a token");
+                (parts.shared, Some(parts.gates), Some(parts.picked))
+            }
+        };
+        assert_eq!(out.len(), tokens * dim, "tokens' outputs");
+        Self {
+            rows: [Some(out), gates, picked, Some(write.projected)],
+            sizes: [stride, write.rank].map(int),
+        }
+    }
 }
 
 /// `rows`, checked to hold the int8 rows of `floats` values `cols` to a token, in whole groups.
@@ -248,6 +306,9 @@ impl<'g> Kernels<'g> {
                 Ok((*shape, *up, reads.load(load(1), load(PERSIST_TOKENS))?))
             })
             .collect::<Result<_, GpuError>>()?;
+        let write_reads = (gpu.backend().write_reads().iter())
+            .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
+            .collect::<Result<_, GpuError>>()?;
         let many = (gpu.backend().many_reads().iter()).map(|many| {
             Ok(ManyReads {
                 copies: many.copies,
@@ -269,6 +330,7 @@ impl<'g> Kernels<'g> {
             index: IndexKernels::new(gpu)?,
             attention: AttentionKernels::new(gpu)?,
             reads,
+            write_reads,
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
@@ -516,11 +578,17 @@ impl<'g> Kernels<'g> {
         copies: usize,
         tokens: usize,
     ) -> bool {
+        ReadShape::through(by, dim, copies).is_some_and(|shape| {
+            (self.persistent_read(by.up.kind(), shape, tokens))
+                .is_some_and(|read| self.persists(by, shape, read))
+        })
+    }
+
+    /// Whether the persistent kernel `function` for `shape` reads streams through `by`, all its blocks at
+    /// once.
+    fn persists(&self, by: Projections, shape: ReadShape, function: &Function) -> bool {
         let Projections { down, up, inject } = by;
-        let width = copies * dim;
-        let Some(shape) = ReadShape::through(by, dim, copies) else {
-            return false;
-        };
+        let (width, copies) = (shape.copies * shape.dim, shape.copies);
         let injects = |m: &GpuMatrix| {
             m.kind() == Some(WeightType::BF16) && (m.cols(), m.rows()) == (width, copies)
         };
@@ -529,8 +597,7 @@ impl<'g> Kernels<'g> {
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= shape.rank
             && inject.is_none_or(injects)
-            && (self.persistent_read(up.kind(), shape, tokens))
-                .is_some_and(|read| shape.blocks(down.rows()) <= self.resident(read, shape))
+            && shape.blocks(down.rows()) <= self.resident(function, shape)
     }
 
     /// Names the reads of `copies` streams of `dim` values through `by` where
@@ -759,8 +826,52 @@ impl<'g> Kernels<'g> {
         }
     }
 
+    /// The kernel that adds a write to the streams of `shape` for `tokens` tokens and reads them through an
+    /// up projection of type `up`, with its row of the backend's table.
+    fn write_read(
+        &self,
+        up: Option<WeightType>,
+        shape: ReadShape,
+        tokens: usize,
+    ) -> Option<(&Function, &WriteReads<Function>)> {
+        let (up, mut reads) = (up?, self.write_reads.iter());
+        let (.., reads) = reads.find(|(read, kind, _)| (*read, *kind) == (shape, up))?;
+        match tokens {
+            1 => Some((&reads.one, reads)),
+            2..=PERSIST_TOKENS => Some((&reads.few, reads)),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Kernels::hyper_read_persistent`] adds the write of a block's output to the streams of
+    /// `tokens` tokens before it reads them through `by`, in less time than the two take by the backend's
+    /// timings: a summed output's, or one's in parts with `picks` picked experts a token.
+    #[must_use]
+    pub fn adds_write(
+        &self,
+        by: Projections,
+        dim: usize,
+        copies: usize,
+        tokens: usize,
+        picks: Option<usize>,
+    ) -> bool {
+        // TODO: add the write in the reads through BF16 too, which have no kernels for it.
+        let Some(shape) = ReadShape::through(by, dim, copies) else {
+            return false;
+        };
+        let Some((function, reads)) = self.write_read(by.up.kind(), shape, tokens) else {
+            return false;
+        };
+        let from = match picks {
+            None => reads.summed,
+            Some(picks) => reads.parts.filter(|_| picks == reads.picks),
+        };
+        from.is_some_and(|from| tokens >= from) && self.persists(by, shape, function)
+    }
+
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels
-    /// of each step.
+    /// of each step, after the write that waits for the read as [`Kernels::hyper_write`] or
+    /// [`Kernels::hyper_write_parts`] adds it.
     ///
     /// # Errors
     ///
@@ -768,15 +879,16 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When [`Kernels::reads_persistent`] refuses the projections and tokens, `norm` is not a
-    /// weight a value of `streams`, or `rows` not the mixes' int8 rows.
+    /// When [`Kernels::reads_persistent`] refuses the projections and tokens, or for a write no kernel adds
+    /// it, `norm` is not a weight a value of `streams`, `rows` not the mixes' int8 rows, or the write not of
+    /// the streams' tokens.
     #[expect(
         clippy::too_many_arguments,
         reason = "the streams' shape, weights and outputs"
     )]
     pub fn hyper_read_persistent(
         &self,
-        streams: &Slice<f32>,
+        streams: Source,
         norm: &Slice<f32>,
         by: Projections,
         dim: usize,
@@ -790,15 +902,25 @@ impl<'g> Kernels<'g> {
         assert_eq!(norm.len(), width, "a weight a value");
         assert!(streams.len().is_multiple_of(width), "whole tokens");
         let tokens = streams.len() / width;
-        assert!(
-            self.reads_persistent(by, dim, copies, tokens),
-            "a shape, types and tokens the blocks read"
-        );
+        let write = match &streams {
+            Source::Settled(_) => None,
+            Source::Writing(_, write) => Some(*write),
+        };
+        let function = match &write {
+            None => self.persistent_read(up.kind(), shape, tokens),
+            Some(write) => (self.write_read(up.kind(), shape, tokens))
+                .filter(|(_, reads)| match write.out {
+                    BlockOutput::Summed(_) => true,
+                    BlockOutput::Parts(parts) => parts.picked.len() == tokens * reads.picks * dim,
+                })
+                .map(|(function, _)| function),
+        };
+        let function = (function.filter(|function| self.persists(by, shape, function)))
+            .expect("a kernel for the shape, types and tokens, whose blocks all run at once");
+        let write = write.map(|write| WriteArgs::of(&write, tokens, dim, copies));
         if let Some(rows) = rows.as_deref_mut() {
             int8_rows(rows, tokens * dim, dim);
         }
-        let function = (self.persistent_read(up.kind(), shape, tokens))
-            .expect("a kernel for the shape reads_persistent takes");
         let blocks = shape.blocks(down_rows);
         // An injection's parts lie behind the norms' sums, one for each block's 32 columns.
         let parts = if inject.is_some() { dim / 32 } else { 0 };
@@ -823,11 +945,11 @@ impl<'g> Kernels<'g> {
         let config = self.cooperative(function, shape, shared.map_or(0, |shared| shared(tokens)));
         let bytes = weights.iter().chain(&inject).map(View::len).sum();
         let mut launch = self.gpu.launcher(function);
-        launch
-            .arg(streams)
-            .arg(norm)
-            .arg(&weights[0])
-            .arg(&weights[1]);
+        match streams {
+            Source::Settled(streams) => launch.arg(streams),
+            Source::Writing(streams, _) => launch.arg(streams),
+        };
+        launch.arg(norm).arg(&weights[0]).arg(&weights[1]);
         let null: u64 = 0;
         match &inject {
             Some(inject) => launch.arg(inject),
@@ -852,10 +974,21 @@ impl<'g> Kernels<'g> {
             launch.arg(size);
         }
         launch.arg(&eps).arg(&count);
+        if let Some(write) = &write {
+            for rows in write.rows {
+                match rows {
+                    Some(rows) => launch.arg(rows),
+                    None => launch.arg(&null),
+                };
+            }
+            for size in &write.sizes {
+                launch.arg(size);
+            }
+        }
         self.gpu.timed(c"hyper_read_persistent", bytes, || {
-            // SAFETY: the blocks read the streams, the weights and what the blocks wrote before
-            // the barrier they passed; a cooperative launch runs them all at once, as the
-            // barriers need.
+            // SAFETY: the blocks read the streams, the write, the weights and what the blocks wrote
+            // before the barrier they passed, and write the streams once all have read them; a
+            // cooperative launch runs them all at once, as the barriers need.
             unsafe { launch.launch_cooperative(config) }?;
             Ok(())
         })?;

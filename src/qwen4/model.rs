@@ -38,7 +38,9 @@ use crate::probes;
 use crate::products::{self, Written};
 use crate::quant::Rounding;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{Kernels, MoeParts, Projections, Route, RoutedRead, Write};
+use crate::qwen4::kernels::{
+    BlockOutput, Kernels, MoeParts, Projections, Route, RoutedRead, Source, Write,
+};
 use crate::qwen4::memory;
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
@@ -1339,6 +1341,7 @@ impl<'a> Model<'a> {
             reaches,
             start,
             back,
+            captures,
             parts,
             streams: streams.into(),
         };
@@ -1359,10 +1362,10 @@ impl<'a> Model<'a> {
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
-        match self.start_block(layer, (state, None), streams, start, held)? {
-            Some(started) => self.finish_block(layer, streams, started, held),
-            None => Ok(()),
+        if let Some(started) = self.start_block(layer, (state, None), streams, start, held)? {
+            streams.write = Some(Self::finish_block(layer, started, held)?);
         }
+        Ok(())
     }
 
     /// Runs `layer` with its `state` on the streams of tokens from position `start` on as far as it
@@ -1396,7 +1399,7 @@ impl<'a> Model<'a> {
         if started.experts.waits() {
             return Ok(Some(started));
         }
-        self.finish_block(layer, streams, started, held)?;
+        streams.write = Some(Self::finish_block(layer, started, held)?);
         Ok(None)
     }
 
@@ -1418,11 +1421,18 @@ impl<'a> Model<'a> {
         let forms = layer.mix.reads(self.gpu, count);
         let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
-        if self.merges(&layer.before_moe, count) {
-            let out = out.apply_on_gpu(self.gpu, y.tokens())?;
-            streams.write = Some(Waiting { out, injections });
+        let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
+        // A single token's write goes with its products, unless the experts' read adds it.
+        let added = (layer.before_moe.matrices_on(gpu))
+            .is_some_and(|by| k.adds_write(by, self.config.dim, copies, count, None));
+        let merges = count == 1 && !added;
+        if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| merges && k.writes_out(m, copies)) {
+            let y = y.tokens().int8_rows(gpu, out.cols(), Rounding::Plain)?;
+            let Injections { rows, from } = &injections;
+            k.hyper_write_out(&mut streams.rows, matrix, &y, rows, *from, copies)?;
         } else {
-            self.write_out(&mut streams.rows, out, y.tokens(), &injections)?;
+            let out = Output::Summed(out.apply_on_gpu(gpu, y.tokens())?);
+            streams.write = Some(Waiting { out, injections });
         }
         probes::mixer_done(layer.number);
         Ok(())
@@ -1502,50 +1512,20 @@ impl<'a> Model<'a> {
         (self.kernels.attention).keep(new, kept, start, tokens)
     }
 
-    /// Runs the rest of `layer` after the work `started`: its experts' write into the streams.
+    /// Runs the rest of `layer` after the work `started`; gives its experts' write into the streams.
     fn finish_block(
-        &self,
         layer: &Layer<'a>,
-        streams: &mut Streams,
         started: Started<'a>,
         held: &mut Held<'_, 'a>,
-    ) -> Result<(), GpuError> {
-        let copies = self.config.hyper.copies;
-        let count = streams.rows.len() / (copies * self.config.dim);
+    ) -> Result<Waiting, GpuError> {
         let Started {
             x,
             injections,
             experts,
         } = started;
-        let Injections { rows, from } = &injections;
-        match layer.moe.finish(held, &x, experts)? {
-            Output::Summed(out) if self.merges(&layer.before_moe, count) => {
-                streams.write = Some(Waiting { out, injections });
-            }
-            Output::Summed(out) => {
-                (self.kernels).hyper_write(&mut streams.rows, &out, rows, *from, copies)?;
-            }
-            Output::Parts {
-                shared,
-                gates,
-                picked,
-            } => {
-                let parts = MoeParts {
-                    shared: &shared,
-                    gates: &gates,
-                    picked: &picked,
-                };
-                let to = &mut streams.rows;
-                (self.kernels).hyper_write_parts(to, &parts, rows, *from, copies)?;
-            }
-        }
+        let out = layer.moe.finish(held, &x, experts)?;
         probes::moe_done(layer.number);
-        Ok(())
-    }
-
-    /// Whether `tokens` tokens' read by `hyper` adds the write before it as it goes over the streams.
-    fn merges(&self, hyper: &Hyper, tokens: usize) -> bool {
-        self.projections_of_many(hyper, tokens).is_some()
+        Ok(Waiting { out, injections })
     }
 
     /// The projections by which `hyper` reads the streams of `tokens` tokens in f16, where it does.
@@ -1562,17 +1542,24 @@ impl<'a> Model<'a> {
 
     /// Adds the write that waits for the next read to the `streams`.
     fn settle(&self, streams: &mut Streams) -> Result<(), GpuError> {
-        let Some(waiting) = streams.write.take() else {
-            return Ok(());
-        };
-        let (write, copies) = (waiting.write(), self.config.hyper.copies);
-        (self.kernels).hyper_write(
-            &mut streams.rows,
-            write.out,
-            write.projected,
-            write.rank,
-            copies,
-        )
+        match streams.write.take() {
+            Some(waiting) => self.write(&mut streams.rows, &waiting),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds the write `waiting` to the streams `rows`.
+    fn write(&self, rows: &mut Slice<f32>, waiting: &Waiting) -> Result<(), GpuError> {
+        let (k, copies) = (&self.kernels, self.config.hyper.copies);
+        let write = waiting.write();
+        match write.out {
+            BlockOutput::Summed(out) => {
+                k.hyper_write(rows, out, write.projected, write.rank, copies)
+            }
+            BlockOutput::Parts(parts) => {
+                k.hyper_write_parts(rows, &parts, write.projected, write.rank, copies)
+            }
+        }
     }
 
     /// The tokens' read of the streams, in `forms` in a long pass, else in f32 and plain int8 rows, and what weighs
@@ -1584,16 +1571,28 @@ impl<'a> Model<'a> {
         forms: Forms,
         router: Option<&Router>,
     ) -> Result<Read<Formed>, GpuError> {
-        let tokens = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
+        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        let tokens = streams.rows.len() / (copies * dim);
         if let Some(by) = self.projections_of_many(hyper, tokens) {
             return self.read_many(streams, &hyper.norm, by, forms);
         }
-        self.settle(streams)?;
+        let joined = hyper.matrices_on(self.gpu).and_then(|by| {
+            let waiting = streams.write.take_if(|waiting| {
+                (self.kernels).adds_write(by, dim, copies, tokens, waiting.picks(tokens * dim))
+            })?;
+            Some((by, waiting))
+        });
         let Read {
             x,
             injections,
             route,
-        } = self.read_few(&streams.rows, hyper, forms.plain(), router)?;
+        } = if let Some((by, waiting)) = joined {
+            let streams = Source::Writing(&mut streams.rows, waiting.write());
+            self.read_at_once(streams, &hyper.norm, by, forms.plain())?
+        } else {
+            self.settle(streams)?;
+            self.read_few(&streams.rows, hyper, forms.plain(), router)?
+        };
         Ok(Read {
             x: x.into(),
             injections,
@@ -1610,10 +1609,11 @@ impl<'a> Model<'a> {
         forms: Forms,
     ) -> Result<Read<Formed>, GpuError> {
         let (config, hyper) = (&self.config, &self.config.hyper);
-        let waiting = streams.write.take();
+        let waiting = (streams.write).take_if(|waiting| matches!(waiting.out, Output::Summed(_)));
+        self.settle(streams)?;
         let read = (self.kernels).hyper_read_many(
             &mut streams.rows,
-            waiting.as_ref().map(Waiting::write),
+            waiting.as_ref().and_then(Waiting::summed),
             norm,
             by,
             config.dim,
@@ -1624,6 +1624,37 @@ impl<'a> Model<'a> {
         Ok(Read {
             x: read.mixed,
             injections: Injections::after(hyper.rank, read.projected),
+            route: None,
+        })
+    }
+
+    /// [`Model::read_on`] of a few tokens in one launch, which adds the write that waits for it.
+    fn read_at_once(
+        &self,
+        streams: Source,
+        norm: &Slice<f32>,
+        by: Projections,
+        int8: bool,
+    ) -> Result<Read<TokenFloats>, GpuError> {
+        let (gpu, dim, hyper) = (self.gpu, self.config.dim, &self.config.hyper);
+        let tokens = streams.len() / (hyper.copies * dim);
+        // SAFETY: the kernel given them writes every group of every row.
+        let mut rounded = unsafe { products::int8_room(gpu, tokens, dim, int8) }?;
+        let read = (self.kernels).hyper_read_persistent(
+            streams,
+            norm,
+            by,
+            dim,
+            hyper.copies,
+            self.config.norm_eps,
+            rounded.as_deref_mut(),
+        )?;
+        Ok(Read {
+            x: TokenFloats::new(read.mixed, rounded),
+            injections: match read.injected {
+                Some(rows) => Injections::after(0, rows),
+                None => Injections::after(hyper.rank, read.projected),
+            },
             route: None,
         })
     }
@@ -1645,12 +1676,12 @@ impl<'a> Model<'a> {
         if let Some(by) = hyper.matrices_on(gpu)
             && k.reads_persistent(by, dim, copies, tokens)
         {
-            let mut rounded = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);
             let at_once = (router.filter(|_| tokens == 1))
                 .and_then(|router| Some((router, router.matrix_on(gpu)?)))
                 .filter(|(r, matrix)| k.routes_in_read(by, matrix, dim, copies, r.used()));
             if let Some((router, matrix)) = at_once {
+                let mut rounded = rows_of(int8, dim)?;
                 let RoutedRead { read, route } = k.hyper_read_routed(
                     streams,
                     norm,
@@ -1668,24 +1699,7 @@ impl<'a> Model<'a> {
                     route: Some(route),
                 });
             }
-            let read = k.hyper_read_persistent(
-                streams,
-                norm,
-                by,
-                dim,
-                copies,
-                eps,
-                rounded.as_deref_mut(),
-            )?;
-            let floats = read.mixed;
-            return Ok(Read {
-                x: TokenFloats::new(floats, rounded),
-                injections: match read.injected {
-                    Some(rows) => Injections::after(0, rows),
-                    None => Injections::after(rank, read.projected),
-                },
-                route: None,
-            });
+            return self.read_at_once(Source::Settled(streams), norm, by, int8);
         }
         let norm = Norm {
             weight: &hyper.norm,
@@ -1864,25 +1878,6 @@ impl<'a> Model<'a> {
             picks,
             out.takes_halves(gpu, tokens),
         )
-    }
-
-    /// Adds the products of `out` with the tokens of `y` to the streams, weighted by the write's
-    /// `injections`: one launch for a single token that `out` multiplies in int8.
-    fn write_out(
-        &self,
-        streams: &mut Slice<f32>,
-        out: &Weights,
-        y: Tokens,
-        Injections { rows, from }: &Injections,
-    ) -> Result<(), GpuError> {
-        let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
-        let single = y.len() == out.cols();
-        if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
-            let y = y.int8_rows(gpu, out.cols(), Rounding::Plain)?;
-            return k.hyper_write_out(streams, matrix, &y, rows, *from, copies);
-        }
-        let products = out.apply_on_gpu(gpu, y)?;
-        k.hyper_write(streams, &products, rows, *from, copies)
     }
 
     /// Adds the index keys of the tokens of `x`, from position `start` on, to the unfinished
@@ -2091,6 +2086,8 @@ struct Pass<'p, 'a> {
     start: usize,
     /// Whether it can be taken back inside.
     back: bool,
+    /// Whether a layer's work may be captured ahead of the rest of the one before it.
+    captures: bool,
     parts: &'p mut Remembered,
     streams: Streams,
 }
@@ -2103,14 +2100,46 @@ struct Streams {
 
 /// A block's output, and what weighs its write.
 struct Waiting {
-    out: Buffer<f32>,
+    out: Output,
     injections: Injections,
 }
 
 impl Waiting {
-    fn write(&self) -> Write<'_> {
+    fn write(&self) -> Write<'_, BlockOutput<'_>> {
+        let out = match &self.out {
+            Output::Summed(out) => BlockOutput::Summed(out),
+            Output::Parts {
+                shared,
+                gates,
+                picked,
+            } => BlockOutput::Parts(MoeParts {
+                shared,
+                gates,
+                picked,
+            }),
+        };
+        self.of(out)
+    }
+
+    /// The picked experts a token of an output in parts, `len` values.
+    fn picks(&self, len: usize) -> Option<usize> {
+        match &self.out {
+            Output::Summed(_) => None,
+            Output::Parts { picked, .. } => Some(picked.len() / len),
+        }
+    }
+
+    /// The write of a summed output.
+    fn summed(&self) -> Option<Write<'_>> {
+        match &self.out {
+            Output::Summed(out) => Some(self.of(out)),
+            Output::Parts { .. } => None,
+        }
+    }
+
+    fn of<O>(&self, out: O) -> Write<'_, O> {
         Write {
-            out: &self.out,
+            out,
             projected: &self.injections.rows,
             rank: self.injections.from,
         }
@@ -2157,7 +2186,10 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
     fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {
         match looked_up.take(layer) {
             Some(rows) => {
-                self.model.settle(&mut self.streams)?;
+                // Where the layer is captured, the write that waits is its own, which follows the embedding.
+                if !self.captures {
+                    self.model.settle(&mut self.streams)?;
+                }
                 (self.model).add_ple(&rows, &mut self.streams.rows, self.parts, self.back)
             }
             None => Ok(()),
@@ -2175,7 +2207,13 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
             self.parts.state(layer, self.back),
             &self.model.layers[layer],
         );
-        (self.model).start_block(block, state, &mut self.streams, self.start, held)
+        let streams = &mut self.streams;
+        let started = (self.model).start_block(block, state, streams, self.start, held)?;
+        // The next layer's read may be captured ahead of the per-layer embedding, which adds to the streams first.
+        if layer + 1 == self.model.config.ple.layer {
+            self.model.settle(streams)?;
+        }
+        Ok(started)
     }
 
     fn finish(
@@ -2184,11 +2222,16 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         started: Self::Started,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
-        let block = &self.model.layers[layer];
-        match started {
-            Some(started) => (self.model).finish_block(block, &mut self.streams, started, held),
-            None => Ok(()),
+        let Some(started) = started else {
+            return Ok(());
+        };
+        let write = Model::finish_block(&self.model.layers[layer], started, held)?;
+        if self.captures {
+            // The next layer may be captured already, without this write and with its own waiting.
+            return self.model.write(&mut self.streams.rows, &write);
         }
+        self.streams.write = Some(write);
+        Ok(())
     }
 
     fn keep(&mut self, layer: usize) -> Result<(), GpuError> {

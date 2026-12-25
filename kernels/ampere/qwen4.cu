@@ -16,6 +16,12 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, _apart)
 
+// Those of Qwen3.8-Flash-Next's streams, of one token and of a few, that add a write first, of 10 experts a token.
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, 10, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, 10, _few)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, 10, _apart)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, 10, _apart_few)
+
 // Reads of both models' streams through bf16 matrices, of a single token and of a few.
 HYPER_READ_FLOATS(Ampere, 4, 2048, 256)
 HYPER_READ_FLOATS(Ampere, 4, 2560, 320)

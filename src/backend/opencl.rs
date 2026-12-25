@@ -5,8 +5,8 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes,
-    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats,
-    kib, levels, reads, rotated,
+    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps,
+    WriteReads, floats, kib, levels, reads, rotated, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -240,6 +240,20 @@ macro_rules! opencl_backend {
 
             fn many_routes(&self) -> ManyRoutes {
                 ManyRoutes::Full
+            }
+
+            fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
+                use crate::kernels::$variant::qwen4;
+                const {
+                    &[
+                        // TODO: time them on an Arc card; the token counts are those of the NVIDIA cards.
+                        write_reads!(qwen4, Q4_K, 4 2048 256, 8, Some(2), Some(1)),
+                        write_reads!(qwen4, Q6_K, 4 2048 256, 8, Some(2), Some(1)),
+                        write_reads!(qwen4, Q8_0, 4 2048 256, 8, Some(2), Some(1)),
+                        write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(2), Some(1)),
+                        write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(2), Some(1)),
+                    ]
+                }
             }
 
             // TODO: port the reads of many tokens' streams in f16; they need `decode_half_*`, `half_gemm` and with

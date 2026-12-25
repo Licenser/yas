@@ -4,7 +4,7 @@
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -136,6 +136,11 @@ impl Backend for Blackwell {
 
     fn many_reads(&self) -> &'static [ManyReads] {
         Ampere.many_reads()
+    }
+
+    fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
+        // TODO: time them on this architecture; the token counts are an A40's.
+        Ampere.write_reads()
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {

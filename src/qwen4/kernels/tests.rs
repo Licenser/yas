@@ -1,8 +1,8 @@
 #[cfg(feature = "arc")]
 use super::NORM_WARPS;
 use super::{
-    Kernels, MoeParts, PERSIST_TOKENS, Projections, ROUTE_SHAPE, ReadShape, Route, RouteShape,
-    Write,
+    BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Projections, ROUTE_SHAPE, ReadShape, Route,
+    RouteShape, Source, Write,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -530,7 +530,7 @@ proptest! {
             prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
             let mut got_rows = int8_rows(gpu, tokens * dim, dim);
             let got = kernels
-                .hyper_read_persistent(&streams, &weight, by, dim, copies, 1e-6, Some(&mut *got_rows))
+                .hyper_read_persistent(Source::Settled(&streams), &weight, by, dim, copies, 1e-6, Some(&mut *got_rows))
                 .unwrap();
             let got_rows = gpu.download(&got_rows).unwrap();
             let (projected, mixed) = (bits(&got.projected), floats(gpu, &got.mixed));
@@ -563,6 +563,73 @@ proptest! {
             }
         }
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// A read that adds the write that waits for it leaves the streams, and gives the projections, the
+    /// injections, the mix and its int8 rows, with the bits of the write and then the read.
+    #[test]
+    fn a_read_adds_the_write_before_it_as_the_write_by_itself(
+        architecture in architecture(),
+        shape in prop::sample::select(SHAPES.as_slice()),
+        kind in prop::sample::select(UPS.as_slice()),
+        tokens in 1..=PERSIST_TOKENS,
+        in_parts in any::<bool>(),
+        rank in prop_oneof![Just(0_usize), Just(64)],
+        seed in any::<u64>(),
+    ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let ReadShape { copies, dim, apart, .. } = shape;
+        let (width, rows) = (copies * dim, shape.rank + if apart { 0 } else { copies });
+        let Some((function, reads)) = kernels.write_read(WeightType::of(kind), shape, tokens) else {
+            return Ok(());
+        };
+        if shape.blocks(rows) > kernels.resident(function, shape) {
+            return Ok(());
+        }
+        let picks = in_parts.then_some(reads.picks);
+        let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
+        let up = drawn_to_size(gpu, kind, width, shape.rank, seed ^ 1);
+        let inject = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 2));
+        let by = Projections { inject: inject.as_ref(), ..through(&down, &up) };
+        let sent = |n: u64, len, size| gpu.upload(&values(seed ^ n, len, size)).unwrap();
+        let weight = sent(3, width, 1.5);
+        let (out, projected) = (sent(4, tokens * dim, 2.0), sent(5, tokens * (rank + copies), 4.0));
+        let gates = sent(6, tokens, 1.0);
+        let picked = picks.map(|picks| sent(7, tokens * picks * dim, 1.0));
+        let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: &gates, picked });
+        let read = |streams: Source| {
+            let mut rows = int8_rows(gpu, tokens * dim, dim);
+            let read = kernels
+                .hyper_read_persistent(streams, &weight, by, dim, copies, 1e-6, Some(&mut *rows))
+                .unwrap();
+            let floats = [Some(read.projected), Some(read.mixed), read.injected];
+            let bits = floats.map(|part| part.map(|part| bits_of(gpu, &part)));
+            (bits, gpu.download(&rows).unwrap())
+        };
+
+        let mut apart = sent(8, tokens * width, 3.0);
+        match &parts {
+            Some(parts) => kernels.hyper_write_parts(&mut apart, parts, &projected, rank, copies),
+            None => kernels.hyper_write(&mut apart, &out, &projected, rank, copies),
+        }
+        .unwrap();
+        let want = read(Source::Settled(&apart));
+
+        let mut together = sent(8, tokens * width, 3.0);
+        let out = parts.map_or(BlockOutput::Summed(&out), BlockOutput::Parts);
+        let got = read(Source::Writing(&mut together, Write { out, projected: &projected, rank }));
+        prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
+        prop_assert!(got == want, "a read of {tokens}");
+    }
+}
+
+/// The bits of the floats of `v`.
+fn bits_of(gpu: &'static Gpu, v: &Slice<f32>) -> Vec<u32> {
+    floats(gpu, v).iter().map(|f| f.to_bits()).collect()
 }
 
 proptest! {
@@ -608,7 +675,7 @@ proptest! {
 
             let rows = rounds.then_some(&mut *got_rows);
             let got = kernels
-                .hyper_read_persistent(&streams, &weight, by, dim, copies, 1e-6, rows)
+                .hyper_read_persistent(Source::Settled(&streams), &weight, by, dim, copies, 1e-6, rows)
                 .unwrap();
             prop_assert!(bits(&got.projected) == bits(&projected), "projected of {tokens}");
             prop_assert!(bits(&got.mixed) == bits(&mixed), "mixed of {tokens}");
@@ -654,7 +721,7 @@ proptest! {
                 kernels.hyper_write(&mut streams, &out, &projected, rank, copies).unwrap();
                 (out, projected, rank)
             });
-            let write = written.as_ref().map(|(out, projected, rank)| Write { out, projected, rank: *rank });
+            let write = written.as_ref().map(|(out, projected, rank)| Write { out: &**out, projected, rank: *rank });
 
             let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
             let projected = product(gpu, &down, &normed);
@@ -805,7 +872,15 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         let fits = runs_at_once(&kernels, shape, rows);
         if fits {
             kernels
-                .hyper_read_persistent(&streams, &norm, through(down, up), dim, copies, 1e-6, None)
+                .hyper_read_persistent(
+                    Source::Settled(&streams),
+                    &norm,
+                    through(down, up),
+                    dim,
+                    copies,
+                    1e-6,
+                    None,
+                )
                 .unwrap();
         }
         kernels.check_reads().unwrap();
@@ -847,6 +922,7 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         let ended = gpu.mark().unwrap();
         if let Some((other, ([down, up], [streams, norm]))) = &beside {
             let by = through(down, up);
+            let streams = Source::Settled(streams);
             (other.hyper_read_persistent(streams, norm, by, dim, copies, 1e-6, None)).unwrap();
             other.check_reads().unwrap();
             assert!(ended.reached().unwrap(), "a read ran beside a waiting one");
@@ -936,7 +1012,7 @@ proptest! {
             prop_assert!(kernels.routes_in_read(through(&down, &up), router, dim, copies, used));
             let mut want_rows = int8_rows(gpu, dim, dim);
             let want = kernels
-                .hyper_read_persistent(&streams, &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows))
+                .hyper_read_persistent(Source::Settled(&streams), &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows))
                 .unwrap();
             let mut logits = gpu.zeros(experts).unwrap();
             router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();

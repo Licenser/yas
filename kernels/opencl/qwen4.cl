@@ -219,6 +219,9 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
 #define UP_WHOLE(RANK) ((((RANK) / 64) & ((RANK) / 64 - 1)) == 0)
 #define UP_SUMS(COPIES, RANK) (UP_WHOLE(RANK) ? (COPIES) : PERSIST_WARPS(COPIES, RANK))
 
+// Runs of 32 columns that a warp of `norm_rows` sums of a stream.
+#define NORM_RUNS(DIM) ((DIM) / (32 * NORM_WARPS))
+
 // The local memory of `persist_down` and `persist_mix` for a shape of streams: rows of a warp's 32 lanes where a warp
 // or a copy has some.
 #define PERSIST_ONE(COPIES, DIM, RANK)                                                                             \
@@ -229,16 +232,19 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
         int4 low[INT8_ROW_BYTES(RANK) / 16];                                                                       \
         float sums[UP_SUMS(COPIES, RANK) * 32];                                                                    \
         float normed[COPIES * 32];                                                                                 \
+        float fresh[COPIES * NORM_RUNS(DIM) * 32];                                                                 \
     };
 
 // Pieces of 16 bytes of an int8 row's levels and scales.
 #define INT8_ROW_CHUNKS(COLS) ((COLS) / 16 + (COLS) / 128)
 
-// The local memory of a read of a few tokens, which its steps take in turn: the normed streams for their injections;
-// the int8 rows of a round's tokens, their scales behind them; the steps of the down projection's sums, the rows'
-// scales first; and for the mix each token's int8 row of the bottleneck and sums, and the normed streams.
+// The local memory of a read of a few tokens, which its steps take in turn: the columns whose squares a warp of
+// `norm_rows` sums, of a token's streams after a write; the normed streams for their injections; the int8 rows of a
+// round's tokens, their scales behind them; the steps of the down projection's sums, the rows' scales first; and for
+// the mix each token's int8 row of the bottleneck and sums, and the normed streams.
 #define PERSIST_FEW(COPIES, DIM, RANK)                                                                             \
     union PersistFew_##COPIES##_##DIM##_##RANK {                                                                   \
+        float fresh[COPIES * NORM_RUNS(DIM) * 32];                                                                 \
         float normed[PERSIST_TOKENS * COPIES * 32];                                                                \
         int4 staged[PERSIST_ROUND * INT8_ROW_CHUNKS(COPIES * DIM)];                                                \
         float2 steps[(PERSIST_ROUND + 1) * PERSIST_WARPS(COPIES, RANK) * 32];                                      \
@@ -565,28 +571,99 @@ PERSIST_MIX_FEW(q4_k, Q4_K)
 PERSIST_MIX_FEW(q6_k, Q6_K)
 PERSIST_MIX_FEW(q8_0, Q8_0)
 
-// Puts a thread's `values`, a column of stream `copy` of each `turns`-th of the `tokens` from `turn` on, among the
-// block's `normed` streams, `copies` a token.
-inline void hold_streams(__local float* normed, const float* values, int turn, int turns, int copy, int tokens,
-                         int copies) {
-    for (int t = turn; t < tokens; t += turns) {
-        normed[32 * (t * copies + copy) + LANE] = values[t / turns];
+// Most picked experts whose outputs a read adds.
+#define MOST_PICKS 10
+
+// The write a read adds to the streams first: `out` as hyper_write adds it, or where there are `picked` rows, `picks` a
+// token, the parts hyper_write_parts adds; stream c's injection is value `from + c` of a token's row of `injections`,
+// `stride` floats a row.
+typedef struct {
+    __global const float *out, *gates, *picked, *injections;
+    int picks, stride, from;
+} WaitingWrite;
+
+// Column `j` of token `t`'s output of `write`, `dim` wide.
+inline float written_column(const WaitingWrite* write, int dim, int t, int j) {
+    const float own = write->out[(size_t)t * dim + j];
+    if (write->picked == 0) {
+        return own;
+    }
+    const float gate = write->gates[t];
+    float picks[MOST_PICKS];
+    for (int k = 0; k < MOST_PICKS; ++k) {
+        picks[k] = k < write->picks ? write->picked[((size_t)t * write->picks + k) * dim + j] : 0.0f;
+    }
+    float sum = 0.0f;
+    sum = fma(gate, own, sum);
+    for (int k = 0; k < MOST_PICKS; ++k) {
+        if (k < write->picks) {
+            sum = fadd_rn(sum, picks[k]);
+        }
+    }
+    return sum;
+}
+
+// Puts a thread's `held` values, value k a column of stream `copy + k copy_step` of token `token + k token_step`, among
+// the block's `normed` streams, `copies` a token.
+inline void hold_streams(__local float* normed, const float* values, int held, int token, int token_step, int copy,
+                         int copy_step, int tokens, int copies) {
+    for (int k = 0; k < held; ++k) {
+        if (token + k * token_step < tokens) {
+            normed[32 * ((token + k * token_step) * copies + copy + k * copy_step) + LANE] = values[k];
+        }
+    }
+}
+
+// Adds `write` to the `values` of an `own` thread, a column of each of its warp's token's streams, and sums the squares
+// of the streams as written as persist_norm_sums does: block 8 t + w those that warp w of `norm_rows` adds for token t,
+// the last of the `warps` that work a run of 32 columns each, which warp c sums for stream c through `fresh`.
+inline void persist_write_sums(const WaitingWrite* write, __global const float* streams, __global float* sums, int dim,
+                               int copies, int tokens, int warps, bool own, float* values, __local float* fresh) {
+    const int runs = NORM_RUNS(dim), b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE;
+    const int run = warp - (warps - runs), t = own ? warp : b / NORM_WARPS;
+    const bool sums_here = b < NORM_WARPS * tokens, stages = sums_here && run >= 0 && run < runs;
+    const int j = own ? 32 * b + lane : 32 * (b % NORM_WARPS) + lane + 32 * NORM_WARPS * run;
+    if (own || stages) {
+        const float out = written_column(write, dim, t, j);
+        for (int c = 0; c < copies; ++c) {
+            const float share = 2.0f * sigmoid(write->injections[(size_t)t * write->stride + write->from + c] / copies);
+            const float before = stages ? streams[((size_t)t * copies + c) * dim + j] : values[c];
+            values[c] = before + out * share;
+            if (stages) {
+                fresh[32 * (c * runs + run) + lane] = values[c];
+            }
+        }
+    }
+    if (!sums_here) {
+        return;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (warp < copies) {
+        float squares = 0.0f;
+        for (int k = 0; k < runs; ++k) {
+            const float value = fresh[32 * (warp * runs + k) + lane];
+            squares = fma(value, value, squares);
+        }
+        squares = warp_sum(squares);
+        if (lane == 0) {
+            sums[NORM_WARPS * (copies * (b / NORM_WARPS) + warp) + b % NORM_WARPS] = squares;
+        }
     }
 }
 
 // Each of `tokens` tokens' hyper read through a q8_0 `down` and an `up` of type `NAME` in one launch, `COPIES`
 // streams of `DIM` through a bottleneck of `RANK`, `MOST` tokens at most: the bits of norm_rows, the single-token
-// product and hyper_read_up; spare blocks warm the caches. Where APART each token's injections, its products with the
-// bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then also holds DIM / 32 floats an injection behind the
-// norms' sums. Returns the sense of its grid barriers.
-#define HYPER_READ_PERSISTENT(function, name, NAME, COPIES, DIM, RANK, APART, MOST, Shared, DOWN, MIX)             \
-    inline uint function(__global const float* restrict streams, __global const float* restrict weight,            \
+// product and hyper_read_up, where WRITES after the `write` that waits for it; spare blocks warm the caches. Where
+// APART each token's injections, its products with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then
+// also holds DIM / 32 floats an injection behind the norms' sums. Returns the sense of its grid barriers.
+#define HYPER_READ_PERSISTENT(function, name, NAME, COPIES, DIM, RANK, APART, MOST, WRITES, Shared, DOWN, MIX)     \
+    inline uint function(__global float* streams, __global const float* restrict weight,                           \
                          __global const Block_q8_0* restrict down, __global const Block_##name* restrict up,       \
                          __global const ushort* restrict inject, __global float* projected,                        \
                          __global float* restrict mixed, __global uchar* restrict rows,                            \
                          __global float* restrict injected, __global uchar* x_row, __global float* sums,           \
                          __global uint* arrived, int down_rows, int blocks, float eps, int tokens,                 \
-                         __local Shared* s) {                                                                      \
+                         const WaitingWrite* write, __local Shared* s) {                                           \
         const int WIDTH = COPIES * DIM, WARPS = PERSIST_WARPS(COPIES, RANK), WAITER = 32 * WARPS;                  \
         const int PARTS = DIM / 32, dim = DIM, copies = COPIES, rank = RANK;                                       \
         const int b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE;                                            \
@@ -599,35 +676,53 @@ inline void hold_streams(__local float* normed, const float* values, int turn, i
         }                                                                                                          \
         uint sense = threadIdx_x == WAITER ? barrier_sense(arrived) : 0u;                                          \
         tokens = MOST == 1 ? 1 : tokens;                                                                           \
-        /* Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on. */    \
-        const int TURNS = WARPS / COPIES < MOST ? WARPS / COPIES : MOST;                                           \
+        /* Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on; before a\
+           write, whose column of the output all streams take, warp t holds one of each of token t's streams. */   \
+        const int TURNS = WARPS / COPIES < MOST ? WARPS / COPIES : MOST, EACH = (MOST + TURNS - 1) / TURNS;        \
         const int copy = warp % COPIES, turn = warp / COPIES, first_col = 32 * b + lane;                           \
-        const bool holds = turn < TURNS && b < PARTS;                                                              \
-        const float scale = holds ? weight[copy * DIM + first_col] : 0.0f;                                         \
-        float values[MOST], into[COPIES];                                                                          \
-        for (int t = turn; holds && t < tokens; t += TURNS) {                                                      \
-            values[t / TURNS] = streams[(size_t)t * WIDTH + copy * DIM + first_col];                               \
+        const bool deals = turn < TURNS && b < PARTS, holds = WRITES ? warp < tokens && b < PARTS : deals;         \
+        const int held = WRITES ? COPIES : EACH, token = WRITES ? warp : turn, token_step = WRITES ? 0 : TURNS;    \
+        const int from = WRITES ? 0 : copy, copy_step = WRITES ? 1 : 0;                                            \
+        float values[COPIES], scales[COPIES], into[COPIES];                                                        \
+        for (int k = 0; k < held; ++k) {                                                                           \
+            const int t = token + k * token_step, j = (from + k * copy_step) * DIM + first_col;                    \
+            values[k] = holds && t < tokens ? streams[(size_t)t * WIDTH + j] : 0.0f;                               \
+            scales[k] = holds ? weight[j] : 0.0f;                                                                  \
         }                                                                                                          \
         /* The weights of the warp's injection. */                                                                 \
         for (int c = 0; c < COPIES; ++c) {                                                                         \
-            into[c] = APART && holds ? from_bf16(inject[copy * WIDTH + c * DIM + first_col]) : 0.0f;               \
+            into[c] = APART && deals ? from_bf16(inject[copy * WIDTH + c * DIM + first_col]) : 0.0f;               \
         }                                                                                                          \
-        persist_norm_sums(streams, sums, DIM, COPIES, tokens);                                                     \
+        if (WRITES) {                                                                                              \
+            persist_write_sums(write, streams, sums, DIM, COPIES, tokens, WARPS, holds, values, s->fresh);         \
+        } else {                                                                                                   \
+            persist_norm_sums(streams, sums, DIM, COPIES, tokens);                                                 \
+        }                                                                                                          \
         __global float* parts = sums + NORM_WARPS * COPIES * tokens;                                               \
         grid_barrier(arrived, &sense, blocks, WAITER);                                                             \
-        for (int t = turn; holds && t < tokens; t += TURNS) {                                                      \
-            __global const float* own_sums = sums + NORM_WARPS * (COPIES * t + copy);                              \
-            const float part = lane < NORM_WARPS ? ldcg_f(own_sums + lane) : 0.0f;                                 \
-            const float value = values[t / TURNS] * rsqrt(warp_sum(part) / DIM + eps) * scale;                     \
-            values[t / TURNS] = value;                                                                             \
-            round_group(value, x_row + t * int8_row_bytes(WIDTH), WIDTH, copy * PARTS + b, lane);                  \
+        if (holds) {                                                                                               \
+            float part[COPIES];                                                                                    \
+            for (int k = 0; k < held; ++k) {                                                                       \
+                const int t = token + k * token_step, c = from + k * copy_step;                                    \
+                part[k] = t < tokens && lane < NORM_WARPS ? ldcg_f(sums + NORM_WARPS * (COPIES * t + c) + lane) : 0.0f;\
+                if (WRITES) {                                                                                      \
+                    streams[(size_t)t * WIDTH + c * DIM + first_col] = values[k];                                  \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int k = 0; k < held; ++k) {                                                                       \
+                const int t = token + k * token_step, c = from + k * copy_step;                                    \
+                if (t < tokens) {                                                                                  \
+                    values[k] = values[k] * rsqrt(warp_sum(part[k]) / DIM + eps) * scales[k];                      \
+                    round_group(values[k], x_row + t * int8_row_bytes(WIDTH), WIDTH, c * PARTS + b, lane);         \
+                }                                                                                                  \
+            }                                                                                                      \
         }                                                                                                          \
         if ((APART || MOST == 1) && holds) {                                                                       \
-            hold_streams(s->normed, values, turn, TURNS, copy, tokens, COPIES);                                    \
+            hold_streams(s->normed, values, held, token, token_step, from, copy_step, tokens, COPIES);             \
         }                                                                                                          \
         if (APART) {                                                                                               \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
-            for (int t = turn; holds && t < tokens; t += TURNS) {                                                  \
+            for (int t = turn; deals && t < tokens; t += TURNS) {                                                  \
                 float sum = 0.0f;                                                                                  \
                 for (int c = 0; c < COPIES; ++c) {                                                                 \
                     sum = fma(into[c], s->normed[32 * (t * COPIES + c) + lane], sum);                              \
@@ -658,51 +753,101 @@ inline void hold_streams(__local float* normed, const float* values, int turn, i
         return sense;                                                                                              \
     }
 
-// The reads of `COPIES` streams of `DIM` through a bottleneck of `RANK`, for a single token and for a few, with the
-// suffix `apart` where the injections lie so.
-#define PERSISTENT_READS(name, NAME, COPIES, DIM, RANK, APART, apart)                                              \
-    HYPER_READ_PERSISTENT(read_one_##name##_##DIM##apart, name, NAME, COPIES, DIM, RANK, APART, 1,                 \
+// The function `one##suffix` that reads a single token's streams, with the write before where WRITES.
+#define READ_ONE(name, NAME, COPIES, DIM, RANK, APART, suffix, WRITES, one)                                        \
+    HYPER_READ_PERSISTENT(one##_##name##_##DIM##suffix, name, NAME, COPIES, DIM, RANK, APART, 1, WRITES,           \
                           struct PersistOne_##COPIES##_##DIM##_##RANK,                                             \
                           persist_down(down, x_row, projected, WARPS, WIDTH, down_rows, s->staged, s->x_scales,    \
                                        s->steps_of),                                                               \
                           persist_mix_##name(projected, up, mixed, rows, dim, copies, rank, s->low, s->sums,       \
-                                             s->normed))                                                           \
-    HYPER_READ_PERSISTENT(read_few_##name##_##DIM##apart, name, NAME, COPIES, DIM, RANK, APART, PERSIST_TOKENS,    \
-                          union PersistFew_##COPIES##_##DIM##_##RANK,                                              \
+                                             s->normed))
+
+// The function `few##suffix` that reads the streams of up to PERSIST_TOKENS tokens so.
+#define READ_FEW(name, NAME, COPIES, DIM, RANK, APART, suffix, WRITES, few)                                        \
+    HYPER_READ_PERSISTENT(few##_##name##_##DIM##suffix, name, NAME, COPIES, DIM, RANK, APART, PERSIST_TOKENS,      \
+                          WRITES, union PersistFew_##COPIES##_##DIM##_##RANK,                                      \
                           persist_down_few(down, x_row, projected, WARPS, WIDTH, down_rows, tokens, s->staged,     \
                                            s->steps),                                                              \
                           if (holds) {                                                                             \
-                              hold_streams(s->mix.normed, values, turn, TURNS, copy, tokens, COPIES);              \
+                              hold_streams(s->mix.normed, values, held, token, token_step, from, copy_step, tokens,\
+                                           COPIES);                                                                \
                           }                                                                                        \
                           persist_mix_few_##name(projected, up, mixed, rows, dim, copies, rank, down_rows, tokens, \
-                                                 s->mix.low, s->mix.sums, s->mix.normed))                          \
-    PERSISTENT_READ(name, COPIES, DIM, RANK, apart, read_one_##name##_##DIM##apart,                                \
-                    struct PersistOne_##COPIES##_##DIM##_##RANK)                                                   \
-    PERSISTENT_READ(name, COPIES, DIM, RANK, apart##_few, read_few_##name##_##DIM##apart,                          \
-                    union PersistFew_##COPIES##_##DIM##_##RANK)
+                                                 s->mix.low, s->mix.sums, s->mix.normed))
 
 // The kernel of `read`, with its local memory. Its blocks' size has the compiler fit their registers.
 #define PERSISTENT_READ(name, COPIES, DIM, RANK, suffix, read, Shared)                                             \
     KERNEL_OF(32 * PERSIST_WARPS(COPIES, RANK) + 32)                                                               \
     void hyper_read_persistent_##name##_##COPIES##_##DIM##_##RANK##suffix(                                         \
-        __global const float* restrict streams, __global const float* restrict weight,                             \
+        __global float* streams, __global const float* restrict weight, __global const Block_q8_0* restrict down,  \
+        __global const Block_##name* restrict up, __global const ushort* restrict inject,                          \
+        __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,                  \
+        __global float* restrict injected, __global uchar* x_row, __global float* sums, __global uint* arrived,    \
+        int down_rows, int blocks, float eps, int tokens) {                                                        \
+        __local Shared shared;                                                                                     \
+        read(streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows, \
+             blocks, eps, tokens, 0, &shared);                                                                     \
+    }
+
+// The kernel of `read` that adds the write that waits for it, `out` or its parts with `picks` picked experts a token.
+#define WRITE_READ(name, COPIES, DIM, RANK, picks, suffix, read, Shared)                                           \
+    KERNEL_OF(32 * PERSIST_WARPS(COPIES, RANK) + 32)                                                               \
+    void hyper_write_read_##name##_##COPIES##_##DIM##_##RANK##suffix(                                              \
+        __global float* streams, __global const float* restrict weight, __global const Block_q8_0* restrict down,  \
+        __global const Block_##name* restrict up, __global const ushort* restrict inject,                          \
+        __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,                  \
+        __global float* restrict injected, __global uchar* x_row, __global float* sums, __global uint* arrived,    \
+        int down_rows, int blocks, float eps, int tokens, __global const float* restrict out,                      \
+        __global const float* restrict gates, __global const float* restrict picked,                               \
+        __global const float* restrict injections, int stride, int from) {                                         \
+        __local Shared shared;                                                                                     \
+        const WaitingWrite write = {out, gates, picked, injections, picks, stride, from};                          \
+        read(streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows, \
+             blocks, eps, tokens, &write, &shared);                                                                \
+    }
+
+// The reads of `COPIES` streams of `DIM` through a bottleneck of `RANK`, for a single token and for a few, and those
+// that add a write first, of `picks` picked experts a token, with the suffix `apart` where the injections lie so.
+#define PERSISTENT_READS(name, NAME, COPIES, DIM, RANK, APART, picks, apart)                                       \
+    READ_ONE(name, NAME, COPIES, DIM, RANK, APART, apart, false, read_alone)                                       \
+    READ_FEW(name, NAME, COPIES, DIM, RANK, APART, apart, false, read_few)                                         \
+    READ_ONE(name, NAME, COPIES, DIM, RANK, APART, apart, true, write_read_one)                                    \
+    READ_FEW(name, NAME, COPIES, DIM, RANK, APART, apart, true, write_read_few)                                    \
+    PERSISTENT_READ(name, COPIES, DIM, RANK, apart, read_alone_##name##_##DIM##apart,                              \
+                    struct PersistOne_##COPIES##_##DIM##_##RANK)                                                   \
+    PERSISTENT_READ(name, COPIES, DIM, RANK, apart##_few, read_few_##name##_##DIM##apart,                          \
+                    union PersistFew_##COPIES##_##DIM##_##RANK)                                                    \
+    WRITE_READ(name, COPIES, DIM, RANK, picks, apart, write_read_one_##name##_##DIM##apart,                        \
+               struct PersistOne_##COPIES##_##DIM##_##RANK)                                                        \
+    WRITE_READ(name, COPIES, DIM, RANK, picks, apart##_few, write_read_few_##name##_##DIM##apart,                  \
+               union PersistFew_##COPIES##_##DIM##_##RANK)
+
+// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, 8 experts a token.
+PERSISTENT_READS(q4_k, Q4_K, 4, 2048, 256, false, 8, )
+PERSISTENT_READS(q6_k, Q6_K, 4, 2048, 256, false, 8, )
+PERSISTENT_READS(q8_0, Q8_0, 4, 2048, 256, false, 8, )
+
+// The read of a token's streams as they are, for the routed read.
+#define ROUTED_READ(name)                                                                                          \
+    inline uint read_one_##name##_2048(                                                                            \
+        __global const float* streams, __global const float* restrict weight,                                      \
         __global const Block_q8_0* restrict down, __global const Block_##name* restrict up,                        \
         __global const ushort* restrict inject, __global float* projected, __global float* restrict mixed,         \
         __global uchar* restrict rows, __global float* restrict injected, __global uchar* x_row,                   \
-        __global float* sums, __global uint* arrived, int down_rows, int blocks, float eps, int tokens) {          \
-        __local Shared shared;                                                                                     \
-        read(streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows, \
-             blocks, eps, tokens, &shared);                                                                        \
+        __global float* sums, __global uint* arrived, int down_rows, int blocks, float eps, int tokens,            \
+        __local struct PersistOne_4_2048_256* s) {                                                                 \
+        return read_alone_##name##_2048((__global float*)streams, weight, down, up, inject, projected, mixed, rows,\
+                                        injected, x_row, sums, arrived, down_rows, blocks, eps, tokens, 0, s);     \
     }
 
-// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256.
-PERSISTENT_READS(q4_k, Q4_K, 4, 2048, 256, false, )
-PERSISTENT_READS(q6_k, Q6_K, 4, 2048, 256, false, )
-PERSISTENT_READS(q8_0, Q8_0, 4, 2048, 256, false, )
+ROUTED_READ(q4_k)
+ROUTED_READ(q6_k)
+ROUTED_READ(q8_0)
 
-// Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
-PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, false, )
-PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, _apart)
+// Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, 10 experts a token, their injections in `down`
+// or apart.
+PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, false, 10, )
+PERSISTENT_READS(q8_0, Q8_0, 4, 2560, 320, true, 10, _apart)
 
 // Columns of the streams a step of a read through bf16 matrices takes, and their quads of 16 bytes.
 #define FLOAT_STEP 512

@@ -543,9 +543,10 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
 // of shared memory a kernel may declare hold.
 constexpr int PERSIST_ROUND = 4;
 
-// The shared memory of a read of up to MOST tokens, which its steps take in turn: the normed streams for their
-// injections; the int8 rows of a round's tokens, their scales behind them; the steps of the down projection's sums, the
-// rows' scales last; and for the mix the normed streams, and each token's sums and int8 row of the bottleneck.
+// The shared memory of a read of up to MOST tokens, which its steps take in turn: the columns whose squares a warp of
+// `norm_rows` sums, of a token's streams after a write; the normed streams for their injections; the int8 rows of a
+// round's tokens, their scales behind them; the steps of the down projection's sums, the rows' scales last; and for the
+// mix the normed streams, and each token's sums and int8 row of the bottleneck.
 template <int COPIES, int DIM, int RANK, int MOST>
 struct FewShared {
     static constexpr int LEVELS = COPIES * DIM / 16, CHUNKS = LEVELS + COPIES * DIM / 128;
@@ -554,6 +555,7 @@ struct FewShared {
         __align__(16) uint8_t row[int8_row_bytes(RANK)];
     };
     union {
+        float fresh[COPIES][DIM / (32 * NORM_WARPS)][32];
         float normed[MOST][COPIES][32];
         int4 staged[PERSIST_ROUND][CHUNKS];
         float2 steps[PERSIST_ROUND + 1][persist_warps(COPIES, RANK)][32];
@@ -741,12 +743,97 @@ __device__ __forceinline__ constexpr size_t quads_of(int rows) {
     return static_cast<size_t>(rows) * (COLS / Levels::VALUES) * sizeof(typename Levels::Block) / 16;
 }
 
+// A read whose streams stand as they are.
+struct NoWrite {
+    static constexpr bool ADDS = false;
+};
+
+// The write a read adds to the `streams` first: `out` as hyper_write adds it, or where there are `picked` rows, PICKS a
+// token, the parts hyper_write_parts adds; stream c's injection is value `from + c` of a token's row of `injections`,
+// `stride` floats a row.
+template <int PICKS>
+struct WaitingWrite {
+    static constexpr bool ADDS = true;
+    float* streams;
+    const float *out, *gates, *picked, *injections;
+    int stride, from;
+
+    // Column `j` of token `t`'s output, `dim` wide.
+    __device__ __forceinline__ float column(int dim, int t, int j) const {
+        const float own = out[static_cast<size_t>(t) * dim + j];
+        if (picked == nullptr) {
+            return own;
+        }
+        const float gate = gates[t];
+        float picks[PICKS];
+#pragma unroll
+        for (int k = 0; k < PICKS; ++k) {
+            picks[k] = picked[(static_cast<size_t>(t) * PICKS + k) * dim + j];
+        }
+        float sum = 0.0f;
+        sum += gate * own;
+#pragma unroll
+        for (int k = 0; k < PICKS; ++k) {
+            sum = __fadd_rn(sum, picks[k]);
+        }
+        return sum;
+    }
+};
+
+// Adds `write` to the `values` of an `own` thread, a column of each of its warp's token's streams, and sums the
+// squares of the streams as written as persist_norm_sums does: block 8 t + w those that warp w of `norm_rows` adds for
+// token t, its last warps a run of 32 columns each, which warp c sums for stream c through `fresh`.
+template <int COPIES, int DIM, int RUNS>
+__device__ __forceinline__ void persist_write_sums(const auto& write, float* sums, int tokens, bool own,
+                                                   float (&values)[COPIES], float (&fresh)[COPIES][RUNS][32]) {
+    constexpr int APART = 32 * NORM_WARPS;
+    static_assert(RUNS * APART == DIM, "whole runs of a warp's columns");
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int run = warp - (blockDim.x / 32 - 1 - RUNS), t = own ? warp : b / NORM_WARPS;
+    const bool sums_here = b < NORM_WARPS * tokens, runs = sums_here && run >= 0 && run < RUNS;
+    const int j = own ? 32 * b + lane : 32 * (b % NORM_WARPS) + lane + APART * run;
+    if (own || runs) {
+        const float out = write.column(DIM, t, j);
+        float shares[COPIES];
+#pragma unroll
+        for (int c = 0; c < COPIES; ++c) {
+            shares[c] = write.injections[static_cast<size_t>(t) * write.stride + write.from + c];
+            if (runs) {
+                values[c] = write.streams[(static_cast<size_t>(t) * COPIES + c) * DIM + j];
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < COPIES; ++c) {
+            values[c] = values[c] + out * write_weight(shares[c], COPIES);
+            if (runs) {
+                fresh[c][run][lane] = values[c];
+            }
+        }
+    }
+    if (!sums_here) {
+        return;
+    }
+    __syncthreads();
+    if (warp < COPIES) {
+        float squares = 0.0f;
+#pragma unroll
+        for (int k = 0; k < RUNS; ++k) {
+            const float value = fresh[warp][k][lane];
+            squares += value * value;
+        }
+        squares = warp_sum(squares);
+        if (lane == 0) {
+            sums[NORM_WARPS * (COPIES * (b / NORM_WARPS) + warp) + b % NORM_WARPS] = squares;
+        }
+    }
+}
+
 // Each of `tokens` tokens' hyper read through a q8_0 `down` and `up` in one launch, the bits of norm_rows, the
-// single-token product and hyper_read_up; spare blocks warm the L2. With APART each token's injections, its products
-// with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then also holds DIM / 32 floats an injection
-// behind the norms' sums. Returns the sense of its grid barriers.
-template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST>
-__device__ __forceinline__ unsigned hyper_read_persistent(const float* __restrict__ streams,
+// single-token product and hyper_read_up, after the `write` that waits for it; spare blocks warm the L2. With APART
+// each token's injections, its products with the bf16 matrix `inject`'s row a copy, go to `injected`; `sums` then also
+// holds DIM / 32 floats an injection behind the norms' sums. Returns the sense of its grid barriers.
+template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
+__device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           const float* __restrict__ weight,
                                                           const BlockQ8_0* __restrict__ down,
                                                           const typename Up::Block* __restrict__ up,
@@ -754,7 +841,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
                                                           float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                           float* __restrict__ injected, uint8_t* x_row, float* sums,
                                                           unsigned* arrived, int down_rows, int blocks, float eps,
-                                                          int tokens) {
+                                                          int tokens, const Write& write = {}) {
     constexpr int WIDTH = COPIES * DIM, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS, PARTS = DIM / 32;
     static_assert(WIDTH % DOWN_STEP == 0 && WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
@@ -771,59 +858,76 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
         return 0;
     }
     static_assert(MOST <= PERSIST_TOKENS && MOST <= WARPS, "tokens whose sums a block's warps add");
+    constexpr int RUNS = DIM / (32 * NORM_WARPS);
+    static_assert(!Write::ADDS || MOST <= WARPS - RUNS, "warps for the tokens beside those for a write's runs");
     struct OneShared {
-        float normed[1][COPIES][32];
+        union {
+            float fresh[COPIES][RUNS][32];
+            float normed[1][COPIES][32];
+        };
     };
     using Shared = std::conditional_t<MOST == 1, OneShared, FewShared<COPIES, DIM, RANK, MOST>>;
     __shared__ __align__(16) uint8_t memory[sizeof(Shared)];
     auto& shared = *reinterpret_cast<Shared*>(memory);
     unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
     tokens = MOST == 1 ? 1 : tokens;
-    // Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on.
+    // Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on; before a write,
+    // whose column of the output all streams take, warp t holds one of each of token t's streams.
     constexpr int TURNS = WARPS / COPIES < MOST ? WARPS / COPIES : MOST, EACH = (MOST + TURNS - 1) / TURNS;
+    constexpr int HELD = Write::ADDS ? COPIES : EACH;
     const int copy = warp % COPIES, turn = warp / COPIES, first_col = 32 * b + lane;
-    const bool holds = turn < TURNS && b < PARTS;
-    const auto token_of = [&](int k) { return turn + k * TURNS; };
-    const float scale = holds ? weight[copy * DIM + first_col] : 0.0f;
-    float values[EACH] = {}, into[COPIES] = {};
+    const bool deals = turn < TURNS && b < PARTS, holds = Write::ADDS ? warp < tokens && b < PARTS : deals;
+    const auto token_of = [&](int k) { return Write::ADDS ? warp : turn + k * TURNS; };
+    const auto copy_of = [&](int k) { return Write::ADDS ? k : copy; };
+    float values[HELD] = {}, scales[HELD] = {}, into[COPIES] = {};
 #pragma unroll
-    for (int k = 0; k < EACH; ++k) {
+    for (int k = 0; k < HELD; ++k) {
         if (holds && token_of(k) < tokens) {
-            values[k] = streams[static_cast<size_t>(token_of(k)) * WIDTH + copy * DIM + first_col];
+            values[k] = streams[static_cast<size_t>(token_of(k)) * WIDTH + copy_of(k) * DIM + first_col];
+        }
+        if (holds) {
+            scales[k] = weight[copy_of(k) * DIM + first_col];
         }
     }
     // The weights of the warp's injection.
 #pragma unroll
     for (int c = 0; c < COPIES; ++c) {
-        if (APART && holds) {
+        if (APART && deals) {
             into[c] = from_bf16(inject[copy * WIDTH + c * DIM + first_col]);
         }
     }
-    persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [] {});
+    if constexpr (Write::ADDS) {
+        persist_write_sums<COPIES, DIM>(write, sums, tokens, holds, values, shared.fresh);
+    } else {
+        persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [] {});
+    }
     float* parts = sums + NORM_WARPS * COPIES * tokens;
     grid_barrier(arrived, sense, blocks, WAITER);
     if (holds) {
-        float part[EACH];
+        float part[HELD];
 #pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            const float* own_sums = sums + NORM_WARPS * (COPIES * token_of(k) + copy);
+        for (int k = 0; k < HELD; ++k) {
+            const float* own_sums = sums + NORM_WARPS * (COPIES * token_of(k) + copy_of(k));
             part[k] = token_of(k) < tokens && lane < NORM_WARPS ? __ldcg(own_sums + lane) : 0.0f;
+            if constexpr (Write::ADDS) {
+                write.streams[static_cast<size_t>(warp) * WIDTH + k * DIM + first_col] = values[k];
+            }
         }
 #pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            const int t = token_of(k);
+        for (int k = 0; k < HELD; ++k) {
+            const int t = token_of(k), c = copy_of(k);
             if (t < tokens) {
-                values[k] = values[k] * rsqrtf(warp_sum(part[k]) / DIM + eps) * scale;
-                round_group(values[k], x_row + t * int8_row_bytes(WIDTH), WIDTH, copy * PARTS + b, lane);
+                values[k] = values[k] * rsqrtf(warp_sum(part[k]) / DIM + eps) * scales[k];
+                round_group(values[k], x_row + t * int8_row_bytes(WIDTH), WIDTH, c * PARTS + b, lane);
             }
         }
     }
     // Puts the held values among the block's normed streams.
     const auto held = [&](float (&normed)[MOST][COPIES][32]) {
 #pragma unroll
-        for (int k = 0; k < EACH; ++k) {
+        for (int k = 0; k < HELD; ++k) {
             if (holds && token_of(k) < tokens) {
-                normed[token_of(k)][copy][lane] = values[k];
+                normed[token_of(k)][copy_of(k)][lane] = values[k];
             }
         }
     };
@@ -834,8 +938,8 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < EACH; ++k) {
-            const int t = token_of(k);
-            if (holds && t < tokens) {
+            const int t = turn + k * TURNS;
+            if (deals && t < tokens) {
                 float sum = 0.0f;
 #pragma unroll
                 for (int c = 0; c < COPIES; ++c) {
@@ -898,6 +1002,22 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
                                                                   blocks, eps, tokens);                                \
     }
 
+// The read of HYPER_READ_PERSISTENT that adds the write that waits for it first: `out`, or its parts with `picks`
+// picked experts a token.
+#define HYPER_WRITE_READ(name, Up, copies, dim, rank, apart, most, picks, suffix)                                      \
+    extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
+        hyper_write_read_##name##_##copies##_##dim##_##rank##suffix(                                                   \
+            float* streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,                      \
+            const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
+            float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
+            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens,                          \
+            const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
+            const float* __restrict__ injections, int stride, int from) {                                              \
+        hyper_read_persistent<Up, copies, dim, rank, apart, most>(                                                     \
+            streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows,      \
+            blocks, eps, tokens, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});          \
+    }
+
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
@@ -906,6 +1026,15 @@ HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
+
+// The reads of one token and of a few that add a write first: Qwen4-35B-A3B's, 8 experts a token.
+// TODO: build them in kernels/turing/qwen4.cu alone, as Ampere's backend never picks them.
+HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q6_k, Q6KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
 // The most shared memory a block of a token's read through bf16 matrices takes, in bytes, and what one of a few tokens'
 // takes, with that for each token.

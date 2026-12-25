@@ -4,8 +4,8 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, IQ3_S_TABLES,
     Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, Warps, few_bit, float_reads_shared, floats, head_rows,
-    in_order, kib, levels, reads, rotated, row_and_tiles,
+    RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads, few_bit, float_reads_shared, floats,
+    head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -435,6 +435,19 @@ impl Backend for Ampere {
         ManyRoutes::Near {
             norms: rows::ROW_NORMS,
             bf16: rows::ROUTE_NEAR_BF16,
+        }
+    }
+
+    fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
+        const {
+            &[
+                // Qwen4-35B-A3B's write and read take no longer in two launches, by an A40's timings.
+                write_reads!(qwen4, Q4_K, 4 2048 256, 8, None, None),
+                write_reads!(qwen4, Q6_K, 4 2048 256, 8, None, None),
+                write_reads!(qwen4, Q8_0, 4 2048 256, 8, None, None),
+                write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(2), Some(1)),
+                write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(2), Some(1)),
+            ]
         }
     }
 
