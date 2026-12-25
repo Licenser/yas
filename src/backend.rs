@@ -26,7 +26,12 @@ pub(crate) use turing::Turing;
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
-use crate::tokens::TokenCount;
+use std::ops::Range;
+
+/// `count` kibibytes.
+const fn kib(count: usize) -> Bytes {
+    Bytes(count << 10)
+}
 
 /// An architecture of GPUs, with the kernels it runs for each operation.
 pub(crate) trait Backend: Sync {
@@ -47,9 +52,8 @@ pub(crate) trait Backend: Sync {
     /// expert once for its picks outruns reading it for each.
     fn read_once_from(&self) -> Bytes;
 
-    /// The tokens of a pass from which on a write to residual streams runs in the launch of the read after
-    /// it; in a shorter pass each is a launch of its own.
-    fn joined_streams_from(&self) -> TokenCount;
+    /// The bytes of a pass's residual streams between which a write takes less time before its one read than joined.
+    fn streams_apart(&self) -> Range<Bytes>;
 
     /// How the blocks of the float row kernels share a pass's tokens.
     fn row_share(&self) -> RowShare;

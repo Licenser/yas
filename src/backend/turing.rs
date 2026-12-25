@@ -4,13 +4,13 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
     ManyRoutes, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, few_bit,
-    float_reads_shared, floats, head_rows, levels, reads, rotated, row_and_tiles,
+    float_reads_shared, floats, head_rows, kib, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
-use crate::tokens::TokenCount;
+use std::ops::Range;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
 const DECODED_FROM: usize = 512;
@@ -222,10 +222,10 @@ impl Backend for Turing {
         Bytes::mib(13)
     }
 
-    fn joined_streams_from(&self) -> TokenCount {
-        // Timed on a 2080 Ti with Mistral 5 Nano's streams at 1 to 2,048 tokens.
-        // TODO: a count by width: one read of 5,632 floats takes less apart at 1 and 8 tokens.
-        TokenCount(1)
+    fn streams_apart(&self) -> Range<Bytes> {
+        // Timed on a 2080 Ti with 3 streams of 3,072 and of 5,632 floats at 1 to 2,048 tokens.
+        // TODO: by a stream's width too: before one read of 5,632 floats a write takes less apart at 1 and 8 tokens.
+        kib(3840)..kib(6656)
     }
 
     fn row_share(&self) -> RowShare {

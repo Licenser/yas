@@ -8,7 +8,7 @@ use super::{
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
-use crate::tokens::TokenCount;
+use std::ops::Range;
 
 pub(crate) struct Blackwell;
 
@@ -34,9 +34,9 @@ impl Backend for Blackwell {
         Ampere.read_once_from()
     }
 
-    fn joined_streams_from(&self) -> TokenCount {
-        // TODO: time Ampere's count on a Blackwell card.
-        Ampere.joined_streams_from()
+    fn streams_apart(&self) -> Range<Bytes> {
+        // TODO: time Ampere's sizes on a Blackwell card.
+        Ampere.streams_apart()
     }
 
     fn row_share(&self) -> RowShare {

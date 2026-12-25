@@ -1,6 +1,27 @@
+#[cfg(feature = "cuda")]
+use super::joins;
 use super::{Waited, Writes};
+#[cfg(feature = "cuda")]
+use crate::backend::{Ampere, Backend, Turing};
 use proptest::collection::vec;
 use proptest::prelude::*;
+
+/// The tokens from and up to which Mistral 5 Nano's and Flash's streams are written before their one read on each card.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_write_is_made_before_its_one_read_in_the_sizes_timed() {
+    let widths = [3 * 3072, 3 * 5632];
+    let apart = |backend: &dyn Backend, reads| {
+        widths.map(|width| {
+            let apart = |tokens: &usize| !joins(backend, tokens * width, reads);
+            let tokens: Vec<usize> = (1..=2048).filter(apart).collect();
+            tokens.first().copied().zip(tokens.last().copied())
+        })
+    };
+    assert_eq!(apart(&Ampere, 1), [Some((121, 184)), Some((66, 100))]);
+    assert_eq!(apart(&Turing, 1), [Some((107, 184)), Some((59, 100))]);
+    assert_eq!([apart(&Ampere, 2), apart(&Turing, 2)], [[None; 2]; 2]);
+}
 
 /// A write waits for the reads after it: their launch makes it where they join it, else one before theirs.
 #[test]

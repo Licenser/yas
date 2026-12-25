@@ -4,9 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice};
+use crate::backend::Backend;
+use crate::gpu::{Buffer, Bytes, Formed, Forms, GpuError, Slice};
 use crate::rows::{RowKernels, StreamRead, StreamWrite};
-use crate::tokens::TokenCount;
 
 /// A read of the streams: their weighted sum, normed.
 pub(super) struct Read {
@@ -116,6 +116,13 @@ impl<W> Writes<W> {
     }
 }
 
+/// Whether a write to `floats` floats of a pass's streams runs in the launch of the `reads` reads after it.
+fn joins(backend: &dyn Backend, floats: usize, reads: usize) -> bool {
+    // TODO: time a write with rows beside it before its one read: the sizes are those of a write alone.
+    let apart = backend.streams_apart();
+    reads > 1 || !apart.contains(&Bytes(floats * size_of::<f32>()))
+}
+
 /// The streams of a pass's tokens, their writes made when [`Writes`] says.
 pub(super) struct TokenStreams<'w> {
     values: Buffer<f32>,
@@ -170,12 +177,6 @@ impl<'w> TokenStreams<'w> {
         self.writes.waits()
     }
 
-    /// Whether a pass of their tokens makes a write in the launch of the reads after it.
-    fn joined(&self, kernels: &RowKernels) -> bool {
-        let from = kernels.gpu.backend().joined_streams_from();
-        TokenCount::of(self.tokens()) >= from
-    }
-
     /// Writes the rows of `update`, those `beside` them added, to them by `write`.
     ///
     /// # Errors
@@ -210,7 +211,7 @@ impl<'w> TokenStreams<'w> {
         read: &Read,
         forms: Forms,
     ) -> Result<Formed, GpuError> {
-        let Some(write) = self.joined_write(kernels)? else {
+        let Some(write) = self.joined_write(kernels, 1)? else {
             return read.of(kernels, &self.values, forms);
         };
         let write = write.as_kernels_take_it();
@@ -229,7 +230,7 @@ impl<'w> TokenStreams<'w> {
         kernels: &RowKernels,
         reads: [(&Read, Forms); 2],
     ) -> Result<[Formed; 2], GpuError> {
-        let Some(write) = self.joined_write(kernels)? else {
+        let Some(write) = self.joined_write(kernels, 2)? else {
             let [first, second] = reads.map(|(read, forms)| read.of(kernels, &self.values, forms));
             return Ok([first?, second?]);
         };
@@ -237,9 +238,14 @@ impl<'w> TokenStreams<'w> {
         kernels.write_and_read_streams(&mut self.values, &write.as_kernels_take_it(), reads)
     }
 
-    /// The write that waits, for the reads after it to make in their launch; else it is made first.
-    fn joined_write(&mut self, kernels: &RowKernels) -> Result<Option<Pending<'w>>, GpuError> {
-        match self.writes.before_reads(self.joined(kernels)) {
+    /// The write that waits, for the `reads` reads after it to make in their launch; else it is made first.
+    fn joined_write(
+        &mut self,
+        kernels: &RowKernels,
+        reads: usize,
+    ) -> Result<Option<Pending<'w>>, GpuError> {
+        let joins = joins(kernels.gpu.backend(), self.values.len(), reads);
+        match self.writes.before_reads(joins) {
             Waited::Joined(write) => Ok(Some(write)),
             Waited::First(write) => self.make(kernels, write).map(|()| None),
             Waited::Nothing => Ok(None),

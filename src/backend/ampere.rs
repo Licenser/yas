@@ -4,12 +4,12 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
     ManyRoutes, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, few_bit,
-    float_reads_shared, floats, head_rows, levels, reads, rotated, row_and_tiles,
+    float_reads_shared, floats, head_rows, kib, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
-use crate::tokens::TokenCount;
+use std::ops::Range;
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles.
 const DECODED_FROM: usize = 1024;
@@ -165,9 +165,9 @@ impl Backend for Ampere {
         Bytes::mib(17)
     }
 
-    fn joined_streams_from(&self) -> TokenCount {
-        // Timed on an A40 with Mistral 5 Nano's streams at 1 to 2,048 tokens.
-        TokenCount(1)
+    fn streams_apart(&self) -> Range<Bytes> {
+        // Timed on an A40 with 3 streams of 3,072 and of 5,632 floats at 1 to 2,048 tokens.
+        kib(4352)..kib(6656)
     }
 
     fn row_share(&self) -> RowShare {

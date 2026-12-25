@@ -5,12 +5,12 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, levels, reads,
+    Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, kib, levels, reads,
     rotated,
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
-use crate::tokens::TokenCount;
+use std::ops::Range;
 
 /// The backend of the OpenCL sources of the variant `$variant`, its groups `$GROUPS`.
 macro_rules! opencl_backend {
@@ -119,9 +119,9 @@ macro_rules! opencl_backend {
                 Bytes::mib(17)
             }
 
-            fn joined_streams_from(&self) -> TokenCount {
-                // TODO: time Ampere's count on an Arc card.
-                TokenCount(1)
+            fn streams_apart(&self) -> Range<Bytes> {
+                // TODO: time Ampere's sizes on an Arc card.
+                kib(4352)..kib(6656)
             }
 
             fn row_share(&self) -> RowShare {
