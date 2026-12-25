@@ -8,9 +8,10 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
-/// Numbers of a row, positions of a window and of a group, and the most a sequence holds.
+/// Numbers of a row, positions of a window and of a group, and the most a sequence holds. A step's
+/// pass is up to four times as long as the window.
 const WIDTH: usize = 3;
-const REACH: usize = 20;
+const REACH: usize = 4;
 const RATIO: usize = 4;
 const MOST: usize = 2000;
 

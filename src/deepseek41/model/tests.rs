@@ -14,6 +14,7 @@ use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::pass::length::SLACK;
 use crate::pass::reach::reaches;
+use crate::sequence::window_slots;
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
@@ -646,9 +647,8 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 }
 
 /// A sequence on the GPU cut back inside its last pass, one whose every row it gave, goes on as one
-/// that read up to the cut: cuts inside a group and at a group's end, and in a pass of more tokens
-/// than the window reaches. One that gave its last row alone and one cut at its start stay as they
-/// are.
+/// that read up to the cut: cuts inside a group and at a group's end. One that gave its last row
+/// alone and one cut at its start stay as they are.
 #[test]
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
     for gpu in one_card() {
@@ -658,7 +658,7 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let position = |at: usize| Position(u32::try_from(at).unwrap());
-        for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13), (7, 6, 9)] {
+        for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
             let mut sequence = model.sequence();
             model.forward(&tokens[..at], &mut sequence);
             model.forward_each(&tokens[at..at + read], &mut sequence);
@@ -683,6 +683,36 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
             assert!(!model.cut(&mut sequence, position(to)).unwrap());
             assert_eq!(sequence.next(), position(7 + read), "left as it is");
         }
+    }
+}
+
+/// Cut back inside a pass of more tokens than the window reaches, whose keys went past the end of
+/// the window's ring, a sequence goes on as one that never read the tokens cut off.
+#[test]
+fn a_sequence_cut_inside_a_pass_past_the_rings_end_goes_on_as_one_that_read_up_to_the_cut() {
+    let tiny = Reference::open("tiny.gguf");
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
+    let vocab = u32::try_from(model.vocab()).unwrap();
+    let ids = |from: u32, step: u32| (0..48).map(move |i| TokenId((from + step * i) % vocab));
+    let (tokens, others): (Vec<_>, Vec<_>) = (ids(3, 7).collect(), ids(5, 11).collect());
+    let slots = window_slots(tiny.config().attention.window);
+    for (at, read, kept) in [
+        (slots - 1, 6, 2),
+        (slots + 1, 16, 1),
+        (2 * slots - 3, 16, 9),
+    ] {
+        let to = at + kept;
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..at], &mut sequence);
+        let pass = [&tokens[at..to], &others[kept..read]].concat();
+        model.forward_each(&pass, &mut sequence);
+        assert!(model.cut(&mut sequence, Position::after(to)).unwrap());
+        let went = model.forward(&tokens[to..to + 2], &mut sequence);
+        let mut uncut = model.sequence();
+        model.forward(&tokens[..at], &mut uncut);
+        model.forward_each(&tokens[at..to], &mut uncut);
+        let straight = model.forward(&tokens[to..to + 2], &mut uncut);
+        assert_eq!(bits(&went), bits(&straight), "{at} {read} {kept}");
     }
 }
 
