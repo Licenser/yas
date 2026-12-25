@@ -2453,7 +2453,8 @@ impl Gpu {
                 .then(|| self.spreads_picked(of.kind))
                 .flatten();
             let bytes = count * of.all_bytes() / span;
-            let by = match picked.by(spreads.map(|spreads| spreads.tables), self.spread_shared) {
+            let kind = picked::Kind::new(of.kind, spreads.map(|spreads| spreads.tables));
+            let by = match picked.by(kind, self.spread_shared) {
                 // Packed rows also share a read among up to four picks of their matrix.
                 PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => PickedBy::Packed {
                     single: tokens == 1 && !awaited,

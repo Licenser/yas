@@ -776,7 +776,8 @@ proptest! {
         runs in 1..=2_usize,
         // Up to three blocks' rows, as a block takes 64 of four lanes each.
         rows in 1..=130_usize,
-        steps in 1..=18_usize,
+        // Rows of 4096 columns or more have a choice of kernel of their own.
+        steps in prop_oneof![3 => 1..=18_usize, 1 => select(vec![32_usize, 40])],
         seed in any::<u64>(),
     ) {
         let used = used.min(count);

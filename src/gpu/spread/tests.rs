@@ -1,5 +1,5 @@
 use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
-use crate::gpu::picked::{Picked, PickedBy};
+use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
     FEW_TOKENS, Form, Gpu, GpuMatrix, Roundings, TokenPicks, each_architecture, gpu_of, spreading,
@@ -151,7 +151,7 @@ fn each(kinds: &[NumberFormat], tokens: usize) -> impl Strategy<Value = (NumberF
 fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
     let tables = gpu.spreads_picked(kind).map(|spreads| spreads.tables);
     matches!(
-        picked.by(tables, gpu.spread_shared),
+        picked.by(Kind::new(kind, tables), gpu.spread_shared),
         PickedBy::Spread { .. }
     )
 }

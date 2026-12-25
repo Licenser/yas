@@ -5,6 +5,7 @@ mod tests;
 
 use super::spread::{POSITIVE, Sums, THREADS};
 use super::{idles, packed_lanes, single_lanes};
+use crate::quant::WeightType;
 
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
@@ -26,6 +27,13 @@ const WARPS: usize = 8;
 /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
 const BLOCKS_BESIDE: u32 = 3;
 
+/// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
+const WIDE: usize = 4096;
+
+/// Bytes of 256 weights, 3 bits each, from which wide rows whose last step idles are better read once for
+/// several tokens in the types with spread kernels too.
+const READ_ONCE: usize = 96;
+
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Picked {
@@ -43,6 +51,25 @@ pub(super) struct Picked {
     pub(super) aside: Option<u32>,
 }
 
+/// A type of matrices, by what the choice of their kernel goes by.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kind {
+    /// Bytes of 256 weights.
+    pub(super) bytes: usize,
+    /// Bytes of the tables of the type's spread kernels, if it has those.
+    pub(super) tables: Option<usize>,
+}
+
+impl Kind {
+    pub(super) fn new(kind: WeightType, tables: Option<usize>) -> Self {
+        let layout = kind.format().layout();
+        Self {
+            bytes: 256 * layout.bytes / layout.block,
+            tables,
+        }
+    }
+}
+
 /// What multiplies [`Picked`] matrices, `single` in the kernel for one token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickedBy {
@@ -57,16 +84,16 @@ pub(super) enum PickedBy {
 }
 
 impl Picked {
-    /// What multiplies them, where the spread kernels of their type, if it has those, take `tables` bytes
-    /// of the at most `room` bytes of shared memory of a block.
-    pub(super) fn by(self, tables: Option<usize>, room: usize) -> PickedBy {
-        if let Some(spread) = tables.and_then(|tables| self.spread(tables, room)) {
+    /// What multiplies them, of the type `of`, whose spread kernels take at most `room` bytes of shared memory
+    /// a block.
+    pub(super) fn by(self, of: Kind, room: usize) -> PickedBy {
+        if let Some(spread) = of.tables.and_then(|tables| self.spread(tables, room)) {
             return spread;
         }
-        // Packed rows leave no lanes idle, which outruns a warp to a row where that would.
-        if !idles(self.cols) {
+        if self.takes_warps(of) {
             // The types with spread kernels have the one of several rounds too.
-            let rounds = tables.map_or(1, |_| self.rounds());
+            // TODO: time several rounds where a warp's last step idles, as in Mistral 5 Flash's downs.
+            let rounds = (of.tables.filter(|_| !idles(self.cols))).map_or(1, |_| self.rounds());
             return if rounds > 1 {
                 PickedBy::Rounds(rounds)
             } else {
@@ -77,6 +104,16 @@ impl Picked {
         // launches would come before the products that wait for these.
         let single = self.tokens == 1 && !self.awaited;
         PickedBy::Packed { single }
+    }
+
+    /// Whether a warp a row outruns packed rows, which leave no lanes idle and are read once for several tokens.
+    fn takes_warps(self, of: Kind) -> bool {
+        let whole = !idles(self.cols);
+        if self.cols < WIDE {
+            return whole;
+        }
+        // As timed on an A40 and a 2080 Ti; one token shares no reads.
+        self.tokens == 1 || of.tables.is_some() && (whole || of.bytes < READ_ONCE)
     }
 
     /// The rounds of a block: one, but for one token's last picks so many that longer work starts beside them.

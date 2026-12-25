@@ -1,13 +1,25 @@
-use super::{LANES, Picked, PickedBy, ROWS, rounds_of};
+use super::{Kind, LANES, Picked, PickedBy, ROWS, rounds_of};
 use crate::gpu::tests::assert_picked_as_alone;
 use crate::gpu::{in_turn, packed_lanes};
 use crate::model_files::NumberFormat;
 use proptest::prelude::*;
 
-/// Bytes of shared memory a block may take, those of the tables of `IQ2_S`, and none for `IQ4_NL`.
+/// Bytes of shared memory a block may take.
 const ROOM: usize = 64 << 10;
-const IQ2_S: Option<usize> = Some(5120);
-const IQ4_NL: Option<usize> = None;
+
+/// Two types with spread kernels, and one without.
+const IQ2_S: Kind = Kind {
+    bytes: 82,
+    tables: Some(5120),
+};
+const IQ3_XXS: Kind = Kind {
+    bytes: 98,
+    tables: Some(2048),
+};
+const IQ4_NL: Kind = Kind {
+    bytes: 144,
+    tables: None,
+};
 
 /// One token's ten gates and ten ups of Flash-Next, which its downs wait for.
 const FLASH_NEXT_GATES: Picked = Picked {
@@ -45,6 +57,20 @@ const NANO_DOWNS: Picked = Picked {
     ..FLASH_NEXT_DOWNS
 };
 
+/// One token's six gates and six ups of `DeepSeek` 1214, and its ten downs of Mistral 5 Flash.
+const DEEPSEEK_GATES: Picked = Picked {
+    rows: 2304,
+    cols: 5120,
+    count: 6,
+    per_row: 6,
+    ..FLASH_NEXT_GATES
+};
+const FLASH_DOWNS: Picked = Picked {
+    rows: 1536,
+    cols: 7168,
+    ..FLASH_NEXT_DOWNS
+};
+
 /// `picked` by one token, as `tokens` tokens pick them.
 fn of(tokens: usize, picked: Picked) -> Picked {
     let count = tokens * picked.count;
@@ -57,11 +83,12 @@ fn of(tokens: usize, picked: Picked) -> Picked {
 
 /// Experts' matrices go to the kernels that the models run fastest with: one token's own kernels
 /// spread Flash-Next's gates and ups and pack its downs; Nano's ups keep the few tokens' kernel, as
-/// the mixer beside them would come before the products that wait for them.
+/// the mixer beside them would come before the products that wait for them. Rows of 4096 columns or
+/// more take a warp each for one token, and in the types of few bits for several.
 #[test]
 fn experts_take_the_kernels_that_suit_their_layer() {
     let packed = |single| PickedBy::Packed { single };
-    for (picked, tables, by) in [
+    for (picked, kind, by) in [
         (FLASH_NEXT_DOWNS, IQ4_NL, packed(true)),
         (FLASH_NEXT_DOWNS, IQ2_S, packed(true)),
         (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(false)),
@@ -70,8 +97,17 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (NANO_DOWNS, IQ2_S, PickedBy::Rows),
         (of(2, NANO_DOWNS), IQ2_S, PickedBy::Rows),
         (FLASH_NEXT_GATES, IQ4_NL, packed(false)),
+        (NANO_DOWNS, IQ4_NL, PickedBy::Rows),
+        (of(2, NANO_DOWNS), IQ4_NL, packed(false)),
+        (DEEPSEEK_GATES, IQ4_NL, PickedBy::Rows),
+        (of(2, DEEPSEEK_GATES), IQ4_NL, packed(false)),
+        (DEEPSEEK_GATES, IQ3_XXS, PickedBy::Rows),
+        (of(2, DEEPSEEK_GATES), IQ3_XXS, packed(false)),
+        (of(8, DEEPSEEK_GATES), IQ2_S, PickedBy::Rows),
+        (of(8, FLASH_DOWNS), IQ2_S, PickedBy::Rows),
+        (of(8, NANO_DOWNS), IQ3_XXS, PickedBy::Rows),
     ] {
-        assert_eq!(picked.by(tables, ROOM), by, "{picked:?}");
+        assert_eq!(picked.by(kind, ROOM), by, "{picked:?} of {kind:?}");
     }
     for (picked, one) in [(FLASH_NEXT_GATES, true), (of(2, FLASH_NEXT_GATES), false)] {
         let by = picked.by(IQ2_S, ROOM);
@@ -94,7 +130,7 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
         awaited: true,
         ..NANO_DOWNS
     };
-    for (picked, tables, by) in [
+    for (picked, kind, by) in [
         (aside(84, NANO_DOWNS), IQ2_S, PickedBy::Rounds(4)),
         (aside(68, NANO_DOWNS), IQ2_S, PickedBy::Rounds(5)),
         // As many multiprocessors as start all blocks of one round with room left.
@@ -104,7 +140,7 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
         (aside(84, of(2, NANO_DOWNS)), IQ2_S, PickedBy::Rows),
         (aside(84, NANO_DOWNS), IQ4_NL, PickedBy::Rows),
     ] {
-        assert_eq!(picked.by(tables, ROOM), by, "{picked:?}");
+        assert_eq!(picked.by(kind, ROOM), by, "{picked:?}");
     }
     for picked in [NANO_UPS, FLASH_NEXT_GATES, FLASH_NEXT_DOWNS] {
         let [alone, beside] = [picked, aside(84, picked)].map(|picked| picked.by(IQ2_S, ROOM));
