@@ -1115,6 +1115,8 @@ impl<'a> Model<'a> {
         held.end()?;
         let logits = logits.read()?;
         // The pass that reads a step's drafts checks the reads that made them too.
+        // TODO: have the logits wait for the trunk's reads alone on an OpenCL card, where this check waits for the
+        // next-token layer's too: a flag of its own for those, checked before the sequence is marked.
         self.kernels.check_reads()?;
         probes::head_done();
         probes::forward_done(tokens.len());
