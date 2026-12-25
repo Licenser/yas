@@ -1166,7 +1166,7 @@ struct FloatRead {
 };
 
 // A token's read through bf16 `down` and `up`, the bits of norm_rows, matrix_bf16, hyper_low and hyper_mix; each block
-// norms the streams itself.
+// norms the streams itself; spare blocks warm the L2.
 template <typename Arch, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ streams, const float* __restrict__ weight,
                                                   const uint16_t* __restrict__ down, const uint16_t* __restrict__ up,
@@ -1182,7 +1182,10 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
     auto& shared = *reinterpret_cast<typename Read::Shared*>(memory);
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
-        // TODO: warm the L2 from these spare blocks, as the reads through int8 projections do.
+        const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
+        const size_t quads[2] = {static_cast<size_t>(down_rows) * COPIES * DIM / 8,
+                                 static_cast<size_t>(COPIES) * DIM * RANK / 8};
+        warm_l2<12>(weights, quads, blocks, arrived + 1);
         return;
     }
     const bool works = warp < Read::WARPS;
@@ -1293,7 +1296,6 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     auto& shared = *reinterpret_cast<typename Read::FewShared*>(memory);
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
-        // TODO: warm the L2 from these spare blocks, as the reads through int8 projections do.
         return;
     }
     const bool works = warp < WARPS;
