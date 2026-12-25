@@ -100,8 +100,10 @@ impl AddAssign<&Self> for Doublings {
 pub struct DeviceWork {
     /// What its runs of experts took, where they are timed.
     pub timed: Option<Seconds>,
-    /// The bytes its runs of experts went over.
+    /// The bytes its runs of experts went over, for the runs that go at its rates.
     pub over: Doublings,
+    /// What its other runs of experts take by prices of their own, as those of a prompt's pass do.
+    pub priced: Seconds,
     /// How often it ran each item besides its experts.
     pub items: BTreeMap<Item, RunCount>,
 }
@@ -112,6 +114,7 @@ impl AddAssign<&Self> for DeviceWork {
             *self.timed.get_or_insert_default() += took;
         }
         self.over += &other.over;
+        self.priced += other.priced;
         for (&item, runs) in &other.items {
             self.items.entry(item).or_default().0 += runs.0;
         }
@@ -194,6 +197,11 @@ impl Flows {
         if let Some(took) = took {
             *work.timed.get_or_insert_default() += took;
         }
+    }
+
+    /// Counts a run of experts on `device` that takes `takes` by a price of its own.
+    pub fn priced(&mut self, device: DeviceId, takes: Seconds) {
+        at(&mut self.devices, usize::from(device.0)).priced += takes;
     }
 
     /// Counts a run of `item` on `device`, its experts aside.

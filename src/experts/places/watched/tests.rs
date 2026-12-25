@@ -1,9 +1,10 @@
-use super::{Span, Watched};
+use super::{Span, Watched, device_of};
+use crate::gpu::Bytes;
 use crate::stats::glados::Watch;
 use crate::tokens::TokenCount;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use yas_plan::flow::Flows;
+use yas_plan::flow::{Doublings, Flows};
 use yas_plan::live::HOST;
 use yas_plan::units::{self, MoveCount, Seconds};
 
@@ -55,6 +56,31 @@ fn an_answers_tokens_count_while_a_page_watches() {
     watched.answers();
     watched.answered();
     assert!(!watch.reading());
+}
+
+/// A card's runs in a long pass count the time that its own times of such passes give them, and those in a step the
+/// bytes they went over; a card without such times has none that is known.
+#[test]
+fn a_long_passs_runs_count_by_their_own_times() {
+    let (mut watched, watch) = watched();
+    watch.cut(Instant::now(), EVERY);
+    watched.begin();
+    let over = [Bytes(4000), Bytes(0), Bytes(500)];
+    let takes = |card: usize, bytes: Bytes| {
+        (card == 0).then(|| Duration::from_millis(bytes.0 as u64 / 1000))
+    };
+    watched.count_ran(&over, None, Some(&takes));
+    let work =
+        |watched: &Watched, card| watched.flows.devices[usize::from(device_of(card).0)].clone();
+    assert_eq!(work(&watched, 0).priced, Seconds(0.004));
+    assert_eq!(work(&watched, 1).priced, Seconds(0.0));
+    assert!(work(&watched, 2).priced.0.is_nan());
+    assert_eq!(work(&watched, 0).over, Doublings::default());
+    watched.count_ran(&over, None, None);
+    let mut stepped = Doublings::default();
+    stepped.add(units::Bytes(4000));
+    assert_eq!(work(&watched, 0).over, stepped);
+    assert_eq!(work(&watched, 0).priced, Seconds(0.004));
 }
 
 /// Passes that begin while a page watches tell it their time and what they counted; a step counts as one,

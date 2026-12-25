@@ -514,6 +514,26 @@ fn what_was_never_measured_is_drawn_as_such() {
     );
 }
 
+/// Runs with prices of their own take what they are priced at, beside those that go at the device's rates.
+#[test]
+fn a_device_is_as_busy_as_its_priced_runs_and_its_others_together() {
+    let machine = live(1);
+    let card = DeviceId(1);
+    let busy = |priced: f64, over: u64| {
+        let mut flows = Flows::default();
+        flows.passed(Seconds(0.5), Seconds(0.0));
+        flows.priced(card, Seconds(priced));
+        if over > 0 {
+            flows.ran(card, Bytes::mib(over), None);
+        }
+        let scene = shown(&machine, &flows, &quiet());
+        let id = machine.pools.len() + usize::from(card.0);
+        scene.components[id].saturation.unwrap().0
+    };
+    assert!(near(busy(0.2, 0), 0.4));
+    assert!(near(busy(0.2, 64), 0.4 + busy(0.0, 64)));
+}
+
 /// A device that only timed its runs shows the time taken; one that also ran items is busier than its
 /// runs alone, by GLADOS's model.
 #[test]

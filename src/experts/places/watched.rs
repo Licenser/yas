@@ -133,15 +133,28 @@ impl Watched {
     }
 
     /// Counts what the experts of a layer ran: each card's that went over `over`, by place, and the host's
-    /// that went over the bytes of `host` and took its time.
-    pub(super) fn count_ran(&mut self, over: &[Bytes], host: Option<(Bytes, Duration)>) {
+    /// that went over the bytes of `host` and took its time. In a long pass, whose tokens cost less than a step's,
+    /// `long` tells what a card's take by its times of such passes, once it has any.
+    pub(super) fn count_ran(
+        &mut self,
+        over: &[Bytes],
+        host: Option<(Bytes, Duration)>,
+        long: Option<&dyn Fn(usize, Bytes) -> Option<Duration>>,
+    ) {
         let Some(counts) = self.counts() else {
             return;
         };
         let cards = over.iter().enumerate().filter(|(_, bytes)| bytes.0 > 0);
         for (card, &bytes) in cards {
-            // TODO: price long passes by their own rates; by a step's a card shows far above 100%.
-            counts.ran(device_of(card), sized(bytes), None);
+            let device = device_of(card);
+            match long {
+                Some(takes) => counts.priced(
+                    device,
+                    takes(card, bytes)
+                        .map_or(Seconds::UNMEASURED, |took| Seconds(took.as_secs_f64())),
+                ),
+                None => counts.ran(device, sized(bytes), None),
+            }
         }
         if let Some((bytes, took)) = host {
             counts.ran(CPU, sized(bytes), Some(Seconds(took.as_secs_f64())));

@@ -2571,7 +2571,8 @@ impl<'a> Held<'_, 'a> {
         if !timed && !self.state.watched.counting() {
             return;
         }
-        let state = &*self.state;
+        let (state, tokens) = (&*self.state, self.tokens);
+        let step = state.is_step(tokens);
         let over = gone_over::by_card(
             picked,
             state.cards.len(),
@@ -2580,7 +2581,9 @@ impl<'a> Held<'_, 'a> {
             |c, id| state.cards[c].runs((row, id)),
             |id| state.needs((row, id)),
         );
-        self.state.watched.count_ran(&over, host);
+        let State { cards, watched, .. } = &mut *self.state;
+        let takes = |c: usize, bytes| cards[c].takes(tokens, bytes);
+        watched.count_ran(&over, host, (!step).then_some(&takes));
         let Some(turn) = self.turn.as_mut().filter(|_| timed) else {
             return;
         };

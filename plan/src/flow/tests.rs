@@ -19,6 +19,7 @@ enum Event {
     WaitedForSlot(LaneId),
     Dropped(PoolId),
     Ran(DeviceId, Bytes, Option<Seconds>),
+    Priced(DeviceId, Seconds),
     Computed(DeviceId, Item),
 }
 
@@ -33,6 +34,7 @@ fn record(flows: &mut Flows, event: &Event) {
         Event::WaitedForSlot(lane) => flows.waited_for_slot(lane),
         Event::Dropped(pool) => flows.dropped(pool),
         Event::Ran(device, over, took) => flows.ran(device, over, took),
+        Event::Priced(device, takes) => flows.priced(device, takes),
         Event::Computed(device, item) => flows.computed(device, item),
     }
 }
@@ -71,6 +73,7 @@ fn events() -> impl Strategy<Value = Vec<Event>> {
         (0_u16..4).prop_map(|pool| Event::Dropped(PoolId(pool))),
         (device.clone(), bytes, proptest::option::of(seconds()))
             .prop_map(|(device, over, took)| Event::Ran(device, over, took)),
+        (device.clone(), seconds()).prop_map(|(device, takes)| Event::Priced(device, takes)),
         (device, item).prop_map(|(device, item)| Event::Computed(device, item)),
     ];
     vec(event, 0..64)

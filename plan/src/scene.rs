@@ -322,7 +322,8 @@ fn undrawn(machine: &Machine, names: &Names, flows: &Flows, now: &Now) -> Scene 
     let work = |id: DeviceId| flows.devices.get(usize::from(id.0)).unwrap_or(&idle);
     let experts = |id: DeviceId| {
         let (its, work) = (machine.device(id), work(id));
-        work.timed.unwrap_or_else(|| work.over.takes(&its.rates))
+        let modelled = || work.over.takes(&its.rates) + work.priced;
+        work.timed.unwrap_or_else(modelled)
     };
     let devices = machine.device_ids().map(|(id, its)| {
         let at = usize::from(id.0);
