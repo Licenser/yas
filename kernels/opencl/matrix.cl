@@ -11,6 +11,16 @@
 // The row this warp computes.
 inline int warp_row(void) { return blockIdx_x * (blockDim_x / 32) + threadIdx_x / 32; }
 
+// This block's row tile and, in `token_tile`, its token tile, in a launch with a row tile in the grid's x and a
+// token tile in its y: groups of `group` token tiles pass over every row tile one after another.
+inline int block_tiles(int group, int* token_tile) {
+    const int row_tiles = gridDim_x, block = blockIdx_y * row_tiles + blockIdx_x;
+    const int index = block / (group * row_tiles), within = block - index * group * row_tiles;
+    const int first = index * group, here = min(group, gridDim_y - first);
+    *token_tile = first + within % here;
+    return within / here;
+}
+
 // Adds the products of a run of decoded values with a token's inputs at the same columns to `sum`.
 inline float accumulate(float sum, const float* w, int run, __global const float* inputs) {
     if (run % 4 == 0) {
@@ -833,11 +843,12 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 #define INT8_TILES(name, NAME)                                                                                     \
     inline void int8_tile_##name(__global const Block_##name* w, __global const uchar* x,                          \
                                  __global const uint* x_rows, __global float* out, int rows, int cols,             \
-                                 int first_token, int count, int first_step, int last_step, int summed,            \
-                                 int tokens, __local uchar* xq, __local uchar* wq, __local float* x_scales,        \
-                                 __local float* x_sums, __local float* w_scales, __local float* w_minimums) {      \
+                                 int first_row, int first_token, int count, int first_step, int last_step,         \
+                                 int summed, int tokens, __local uchar* xq, __local uchar* wq,                     \
+                                 __local float* x_scales, __local float* x_sums, __local float* w_scales,          \
+                                 __local float* w_minimums) {                                                      \
         const int SCALE = NAME##_SCALE, SCALES = 128 / NAME##_SCALE;                                               \
-        const int first_row = blockIdx_x * 128, tid = threadIdx_x, ty = tid / 16, tx = tid % 16;                   \
+        const int tid = threadIdx_x, ty = tid / 16, tx = tid % 16;                                                 \
         const int per = tokens / 16;                                                                               \
         const size_t row_bytes = int8_row_bytes(cols);                                                             \
         const int decoded_row = tid / 2, side = tid % 2;                                                           \
@@ -956,10 +967,10 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 #define XE2_TILE(name, NAME, TOKENS)                                                                               \
     inline void xe2_tile_##name##_##TOKENS(__global const Block_##name* w, __global const uchar* x,               \
                                            __global const uint* x_rows, __global float* out, int rows, int cols,  \
-                                           int first_token, int count, int first_step, int last_step,              \
-                                           int summed) {                                                           \
+                                           int first_row, int first_token, int count, int first_step,              \
+                                           int last_step, int summed) {                                            \
         const int lane = lane_16(), sub = threadIdx_x / 16;                                                        \
-        const int row = blockIdx_x * 128 + 16 * (sub % 8) + lane, first = sub / 8 * (TOKENS / 2);                 \
+        const int row = first_row + 16 * (sub % 8) + lane, first = sub / 8 * (TOKENS / 2);                         \
         const size_t row_bytes = int8_row_bytes(cols);                                                             \
         __global const Block_##name* blocks = w + (size_t)min(row, rows - 1) * (cols / NAME##_VALUES);            \
         float acc[TOKENS / 16][8];                                                                                 \
@@ -1037,18 +1048,22 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 #define INT8_PRODUCTS(name, NAME)                                                                                  \
     XE2_TILE(name, NAME, 32)                                                                                       \
     XE2_TILE(name, NAME, 128)                                                                                      \
-    __kernel SUBGROUPS_16 void int8_##name(__global const Block_##name* w, __global const uchar* x,               \
+    __kernel SUBGROUPS_16 void int8_##name(__global const Block_##name* w, __global const uchar* x,                \
                                            __global float* out, int rows, int cols, int tokens, int steps,         \
-                                           int part, int sum) {                                                    \
-        const int first = blockIdx_y * 128, step = (blockIdx_z + part) * steps;                                    \
-        xe2_tile_##name##_128(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                \
+                                           int part, int sum, int group) {                                         \
+        int token_tile;                                                                                            \
+        const int first_row = block_tiles(group, &token_tile) * 128;                                               \
+        const int first = token_tile * 128, step = (blockIdx_z + part) * steps;                                    \
+        xe2_tile_##name##_128(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first_row, first,     \
                               min(128, tokens - first), step, min(step + steps, cols / 128), sum ? part : -1);     \
     }                                                                                                              \
     __kernel SUBGROUPS_16 void int8_##name##_32(__global const Block_##name* w, __global const uchar* x,           \
                                                 __global float* out, int rows, int cols, int tokens, int steps,    \
-                                                int part, int sum) {                                               \
-        const int first = blockIdx_y * 32, step = (blockIdx_z + part) * steps;                                     \
-        xe2_tile_##name##_32(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                 \
+                                                int part, int sum, int group) {                                    \
+        int token_tile;                                                                                            \
+        const int first_row = block_tiles(group, &token_tile) * 128;                                               \
+        const int first = token_tile * 32, step = (blockIdx_z + part) * steps;                                     \
+        xe2_tile_##name##_32(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first_row, first,      \
                              min(32, tokens - first), step, min(step + steps, cols / 128), sum ? part : -1);       \
     }                                                                                                              \
     __kernel SUBGROUPS_16 void int8_grouped_##name(__global const ulong* matrices, __global const int* tiles,      \
@@ -1056,35 +1071,40 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
                                                    __global float* out, int rows, int cols) {                      \
         __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
         xe2_tile_##name##_32((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,          \
-                             tile[1], tile[2], 0, cols / 128, -1);                                                 \
+                             blockIdx_x * 128, tile[1], tile[2], 0, cols / 128, -1);                               \
     }                                                                                                              \
     __kernel SUBGROUPS_16 void int8_grouped_##name##_128(__global const ulong* matrices, __global const int* tiles,\
                                                          __global const uchar* x, __global const uint* x_rows,     \
                                                          __global float* out, int rows, int cols) {                \
         __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
         xe2_tile_##name##_128((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,         \
-                              tile[1], tile[2], 0, cols / 128, -1);                                                \
+                              blockIdx_x * 128, tile[1], tile[2], 0, cols / 128, -1);                              \
     }
 #else
 // The int8 kernels of several tokens in tiles. Each tile of the grouped kernels is three ints: the matrix of
 // `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a
 // list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into their
-// part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there.
+// part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there. Their blocks
+// take the tiles that `block_tiles` gives for `group`.
 #define INT8_PRODUCTS(name, NAME)                                                                                  \
     INT8_TILES(name, NAME)                                                                                         \
-    KERNEL void int8_##name(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows, \
-                            int cols, int tokens, int steps, int part, int sum) {                                  \
+    KERNEL void int8_##name(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows,\
+                            int cols, int tokens, int steps, int part, int sum, int group) {                       \
         TILE_SHARED(NAME, 128)                                                                                     \
-        const int first = blockIdx_y * 128, step = (blockIdx_z + part) * steps;                                    \
-        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                     \
+        int token_tile;                                                                                            \
+        const int first_row = block_tiles(group, &token_tile) * 128;                                               \
+        const int first = token_tile * 128, step = (blockIdx_z + part) * steps;                                    \
+        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first_row, first,          \
                          min(128, tokens - first), step, min(step + steps, cols / 128), sum ? part : -1, 128,      \
                          TILE_LOCALS);                                                                             \
     }                                                                                                              \
     KERNEL void int8_##name##_32(__global const Block_##name* w, __global const uchar* x, __global float* out,     \
-                                 int rows, int cols, int tokens, int steps, int part, int sum) {                   \
+                                 int rows, int cols, int tokens, int steps, int part, int sum, int group) {        \
         TILE_SHARED(NAME, 32)                                                                                      \
-        const int first = blockIdx_y * 32, step = (blockIdx_z + part) * steps;                                     \
-        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                     \
+        int token_tile;                                                                                            \
+        const int first_row = block_tiles(group, &token_tile) * 128;                                               \
+        const int first = token_tile * 32, step = (blockIdx_z + part) * steps;                                     \
+        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first_row, first,          \
                          min(32, tokens - first), step, min(step + steps, cols / 128), sum ? part : -1, 32,        \
                          TILE_LOCALS);                                                                             \
     }                                                                                                              \
@@ -1093,16 +1113,16 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
                                     int rows, int cols) {                                                          \
         TILE_SHARED(NAME, 32)                                                                                      \
         __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
-        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols, tile[1],     \
-                         tile[2], 0, cols / 128, -1, 32, TILE_LOCALS);                                             \
+        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,              \
+                         blockIdx_x * 128, tile[1], tile[2], 0, cols / 128, -1, 32, TILE_LOCALS);                  \
     }                                                                                                              \
     KERNEL void int8_grouped_##name##_128(__global const ulong* matrices, __global const int* tiles,               \
                                           __global const uchar* x, __global const uint* x_rows,                    \
                                           __global float* out, int rows, int cols) {                               \
         TILE_SHARED(NAME, 128)                                                                                     \
         __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
-        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols, tile[1],     \
-                         tile[2], 0, cols / 128, -1, 128, TILE_LOCALS);                                            \
+        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,              \
+                         blockIdx_x * 128, tile[1], tile[2], 0, cols / 128, -1, 128, TILE_LOCALS);                 \
     }
 
 #endif

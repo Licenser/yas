@@ -63,7 +63,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::num::ParseIntError;
+use std::num::{NonZeroU32, ParseIntError};
 use std::ops::{Deref, DerefMut, Range};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -237,6 +237,10 @@ const IN_TURN_PARTS: u32 = 4;
 /// Launches in turn may run one more round of blocks for each this many of a launch of all parts:
 /// what sparing the sum of the parts is worth.
 const IN_TURN_ROUNDS: u32 = 6;
+
+/// Token tiles whose blocks pass over a matrix's row tiles together in a launch of the int8 kernels
+/// of several tokens: those blocks share a tile of the matrix while their tokens stay in the cache.
+const INT8_TOKEN_GROUP: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
 /// enough to keep each multiprocessor busy.
@@ -4824,18 +4828,27 @@ impl GpuMatrix {
             self.rows.unsigned_abs().div_ceil(INT8_ROWS) * count.div_ceil(int8_tile(count));
         let at_once = INT8_BLOCKS * gpu.multiprocessors();
         let parts = parts_order(self.column_parts, blocks, at_once);
-        self.tiled_in_int8(gpu, kernels, (rounded, tokens), parts, out)
+        self.tiled_in_int8(
+            gpu,
+            kernels,
+            (rounded, tokens),
+            parts,
+            INT8_TOKEN_GROUP,
+            out,
+        )
     }
 
     /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens
     /// as given beside them, in tiles on the tensor cores, into `out` a token's outputs after
-    /// another's. The parts of a matrix split by its columns add up as `parts` says.
+    /// another's. The parts of a matrix split by its columns add up as `parts` says, and the blocks
+    /// take the token tiles in groups of `group`.
     fn tiled_in_int8(
         &self,
         gpu: &Gpu,
         kernels: &Int8<Kernel>,
         (rounded, tokens): (&Slice<u8>, usize),
         parts: Parts,
+        group: NonZeroU32,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
@@ -4871,6 +4884,7 @@ impl GpuMatrix {
             .transpose()?;
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
         let (steps, sum) = (steps.cast_signed(), i32::from(launches > 1));
+        let group = group.get().cast_signed();
         for part in 0..launches.cast_signed() {
             let mut launch = gpu.launcher(function);
             launch.arg(&bytes).arg(rounded);
@@ -4884,7 +4898,8 @@ impl GpuMatrix {
                 .arg(&tokens)
                 .arg(&steps)
                 .arg(&part)
-                .arg(&sum);
+                .arg(&sum)
+                .arg(&group);
             gpu.timed(name, self.at.len(), || {
                 // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
                 // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats

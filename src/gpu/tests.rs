@@ -1,10 +1,10 @@
 use super::picked::Picked;
 use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix,
-    IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES,
-    OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, Timing, TokenPicks, TokenRows,
-    Tokens, architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, LANDING,
+    MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
+    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -21,6 +21,7 @@ use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use std::{ptr, thread};
@@ -950,10 +951,41 @@ proptest! {
             let tiled = |parts: Parts| {
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let x = (&*rounded, tokens);
-                split.tiled_in_int8(gpu, kernels, x, parts, &mut out).unwrap();
+                split.tiled_in_int8(gpu, kernels, x, parts, INT8_TOKEN_GROUP, &mut out).unwrap();
                 bits(&gpu.download(&out).unwrap())
             };
             prop_assert_eq!(tiled(Parts::InTurn), tiled(Parts::Apart));
+        }
+    }
+
+    /// Blocks that take their tiles in groups of token tiles give every token the floats of blocks
+    /// in any other order: each block keeps rows and tokens of its own.
+    #[test]
+    fn blocks_in_groups_of_token_tiles_multiply_as_in_any_order(
+        architecture in architecture(),
+        kind in int8_kind(),
+        rows in 1..300_usize,
+        tokens in 257..600_usize,
+        group in 2..5_u32,
+        seed in any::<u64>(),
+    ) {
+        let (gpu, cols) = (gpu_of(architecture), 512);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        if let Some(kernels) = gpu.int8_of(&matrix) {
+            let rounding = matrix.row_type().rounding();
+            let rounded = gpu.rounded(rounding, &gpu.upload(&x).unwrap(), cols).unwrap();
+            let tiled = |group: u32| {
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                let (x, group) = ((&*rounded, tokens), NonZeroU32::new(group).unwrap());
+                matrix.tiled_in_int8(gpu, kernels, x, Parts::Apart, group, &mut out).unwrap();
+                let floats = gpu.download(&out).unwrap();
+                floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            prop_assert_eq!(tiled(group), tiled(1));
         }
     }
 
