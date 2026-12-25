@@ -1885,6 +1885,51 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
     }
 }
 
+/// Matrices that lie by turns in two allocations, several in each, give the decoded rows' dot products when one call
+/// multiplies them all, for spans of a few tokens and of more than a tile.
+#[test]
+fn matrices_of_two_allocations_multiply_together_as_decoded() {
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(16);
+        let (kind, rows, cols) = (NumberFormat::Q6_K, 24, 256);
+        let bytes = [(); 6].map(|()| drawn(kind, rows, cols, &mut rng));
+        let matrix = |bytes| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap();
+        let mut memory = [CopyMemory::default(), CopyMemory::default()];
+        let [first, second] = [0, 1].map(|from| {
+            let its: Vec<&[u8]> = (bytes.iter().skip(from).step_by(2))
+                .map(Vec::as_slice)
+                .collect();
+            let matrices: Vec<Matrix> = its.iter().copied().map(matrix).collect();
+            // SAFETY: the bytes outlive the copy.
+            unsafe { copied_within(gpu, &its, &matrices, &mut memory[from], WHOLE) }
+        });
+        let on: Vec<&GpuMatrix> = (first.iter().zip(&second))
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        let shared = |a: usize, b: usize| Arc::ptr_eq(&on[a].memory, &on[b].memory);
+        assert!(shared(0, 2) && shared(2, 4) && shared(1, 3) && shared(3, 5) && !shared(0, 1));
+        let spans = [(0, 3), (3, 2), (5, 33), (38, 40), (78, 1), (79, 34)];
+        let tokens = 113;
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let rounded = rows_for(gpu, &on, &gpu.upload(&x).unwrap(), cols);
+        let mut out = gpu.zeros(tokens * rows).unwrap();
+        gpu.grouped_products(&on, &spans, &rounded, None, &mut out)
+            .unwrap();
+        let got = gpu.download(&out).unwrap();
+        for (m, (bytes, (start, count))) in bytes.iter().zip(spans).enumerate() {
+            let (x, got) = (&x[start * cols..], &got[start * rows..]);
+            let off = off_from_decoded(gpu, &matrix(bytes), &x[..count * cols], got);
+            assert!(
+                off.is_none(),
+                "matrix {m} on {gpu:?}: {}",
+                off.unwrap_or_default()
+            );
+        }
+    }
+}
+
 /// Matrices whose copies are queued in pieces of any size hold the bytes they hold in memory,
 /// whichever spans the pieces end in.
 #[test]

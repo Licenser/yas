@@ -12,9 +12,11 @@ proptest! {
         routes in vec(btree_set(0_u8..16, 0..6), 0..40),
         left_out in 0_usize..16,
     ) {
-        let choice = |&e: &u8| Choice { expert: ExpertId(e.into()), weight: e.into() };
+        // A weight of its own for each pick.
+        let mut weights = (0_u16..).map(f32::from);
+        let mut choice = |&e: &u8| Choice { expert: ExpertId(e.into()), weight: weights.next().unwrap() };
         let routes: Vec<Vec<Choice>> = (routes.iter())
-            .map(|experts| experts.iter().map(choice).collect())
+            .map(|experts| experts.iter().map(&mut choice).collect())
             .collect();
         let picks = by_expert(each_pick(&routes), 16);
         let groups: Vec<&[Pick]> = (picks.chunk_by(|a, b| a.0 == b.0))
