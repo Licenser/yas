@@ -4701,6 +4701,14 @@ fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
     }
 }
 
+/// The blocks that `count` tokens on `row_tiles` tiles of rows take in tiles of [`INT8_WIDER`]
+/// tokens, where their blocks in tiles of [`int8_tile`] tokens fill a GPU's `multiprocessors`
+/// `rounds` times or more: from there the larger tiles run sooner.
+fn wider_blocks(row_tiles: u32, count: u32, rounds: u32, multiprocessors: u32) -> Option<u32> {
+    let wide = row_tiles * count.div_ceil(int8_tile(count));
+    (wide >= rounds * multiprocessors).then(|| row_tiles * count.div_ceil(INT8_WIDER))
+}
+
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
 /// on the shape alone, so a token's products are the same in any batch.
 fn column_parts(rows: u32, cols: u32) -> u32 {
@@ -5159,16 +5167,15 @@ impl GpuMatrix {
             return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
         }
         let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
-        let blocks = row_tiles * count.div_ceil(int8_tile(count));
         // TODO: time split matrices whose parts launch apart: they fill the GPU with fewer blocks a part.
         if let Some((tile, rounds)) = gpu.wider_of(self.row_type())
-            && blocks >= rounds * gpu.multiprocessors()
+            && let Some(blocks) = wider_blocks(row_tiles, count, rounds, gpu.multiprocessors())
         {
-            let blocks = row_tiles * count.div_ceil(tile.tokens);
             let parts = parts_order(self.column_parts, blocks, gpu.multiprocessors());
             let x = (rounded, tokens);
             return self.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, out);
         }
+        let blocks = row_tiles * count.div_ceil(int8_tile(count));
         let at_once = INT8_BLOCKS * gpu.multiprocessors();
         let parts = parts_order(self.column_parts, blocks, at_once);
         self.tiled_in_int8(

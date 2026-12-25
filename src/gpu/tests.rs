@@ -2,10 +2,11 @@ use super::picked::Picked;
 use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu,
     GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
-    LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings,
-    SPAN_ALIGN, STAGE, Slice, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens,
-    architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, parts_order, reads_once, token_blocks,
+    INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK,
+    Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks,
+    TokenRows, Tokens, architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes,
+    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, token_blocks,
+    wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1058,6 +1059,43 @@ proptest! {
     ) {
         prop_assert_eq!(parts_order(parts, blocks, at_once), Parts::Apart);
     }
+
+    /// A launch in the tiles of 256 tokens has a block for each of its tokens on every tile of
+    /// rows, and more tokens keep those tiles: a read never goes back to the tiles of 128.
+    #[test]
+    fn the_tiles_of_256_tokens_hold_every_token_and_stay_for_more(
+        row_tiles in 1u32..128,
+        count in 1u32..20_000,
+        more in 0u32..20_000,
+        rounds in 1u32..8,
+        multiprocessors in 1u32..256,
+    ) {
+        if let Some(blocks) = wider_blocks(row_tiles, count, rounds, multiprocessors) {
+            prop_assert_eq!(blocks % row_tiles, 0);
+            prop_assert!(blocks / row_tiles * INT8_WIDER >= count);
+            prop_assert!(wider_blocks(row_tiles, count + more, rounds, multiprocessors).is_some());
+        }
+    }
+}
+
+/// On a GPU of 68 multiprocessors, a launch takes the tiles of 256 tokens where those were timed
+/// faster on a 2080 Ti: from three rounds of its blocks of the tiles of 128 tokens on.
+#[test]
+fn a_launch_takes_the_tiles_of_256_tokens_where_they_were_faster() {
+    for (row_tiles, tokens, blocks) in [
+        (72, 200, None),
+        (72, 300, Some(144)),
+        (72, 14_183, Some(4032)),
+        (96, 14_183, Some(5376)),
+        (24, 1000, None),
+        (24, 14_183, Some(1344)),
+    ] {
+        assert_eq!(
+            wider_blocks(row_tiles, tokens, 3, 68),
+            blocks,
+            "{row_tiles} tiles of rows, {tokens} tokens"
+        );
+    }
 }
 
 /// Tokens a block takes of `tokens` that `blocks` blocks share, the kernels' `token_share`.
@@ -1555,44 +1593,6 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
                 assert_eq!(bits(&got), bits(&want), "{kind:?}, {parts:?}");
             }
         }
-    }
-}
-
-/// A launch that fills the GPU gives every token the floats of the tiles of 128 tokens, to the bit,
-/// whichever tiles the GPU takes for it.
-#[test]
-fn a_launch_that_fills_the_gpu_multiplies_as_the_tiles_of_128() {
-    for gpu in in_turn() {
-        let mut rng = StdRng::seed_from_u64(31);
-        let (kind, rows, cols) = (NumberFormat::S8_K, 2100, 256);
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
-        let weights = gpu.matrix(&matrix).unwrap();
-        let Some((_, rounds)) = gpu.wider_of(weights.row_type()) else {
-            continue;
-        };
-        // Tokens whose tiles of 128, with the 17 tiles of the rows, fill the GPU `rounds` times.
-        let tokens = (rounds * gpu.multiprocessors()).div_ceil(17) as usize * 128 + 5;
-        let x: Vec<f32> = (0..tokens * cols)
-            .map(|_| rng.random_range(-1.0..1.0))
-            .collect();
-        let input = gpu.upload(&x).unwrap();
-        let mut got = gpu.zeros(tokens * rows).unwrap();
-        weights.apply(gpu, &input, &mut got).unwrap();
-        let rounded = gpu
-            .rounded(weights.row_type().rounding(), &input, cols)
-            .unwrap();
-        let kernels = gpu.int8_of(&weights).unwrap();
-        let mut want = gpu.zeros(tokens * rows).unwrap();
-        let (x, group) = ((&*rounded, tokens), INT8_TOKEN_GROUP);
-        weights
-            .tiled_in_int8(gpu, kernels, x, Parts::Apart, group, &mut want)
-            .unwrap();
-        let bits = |out: &Slice<f32>| {
-            let floats = gpu.download(out).unwrap();
-            floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        };
-        assert_eq!(bits(&got), bits(&want));
     }
 }
 
