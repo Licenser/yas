@@ -122,14 +122,23 @@ struct Q5KLevels {
     static constexpr bool MINIMUMS = true;
     // Blocks of four rows leave a shorter tail at a launch's end than blocks of eight.
     static constexpr int ROWS = 4;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+    // The words that 64 columns lie in, which `load` gives apart from their decoding.
+    using Words = uint4[5];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
         // Blocks are 176 bytes, so 16-aligned: the scales, fifth bits and this pair's low bits, in wide loads.
         // The L2 fetches whole 128-byte lines, which measures faster on a token's scattered experts.
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
         const int pair = (col % 256) / 64;
-        const uint4 head = load_line(bytes);
-        const uint4 fifths[2] = {load_line(bytes + 16), load_line(bytes + 32)};
-        const uint4 lows[2] = {load_line(bytes + 48 + 32 * pair), load_line(bytes + 64 + 32 * pair)};
+        w[0] = load_line(bytes);
+        w[1] = load_line(bytes + 16);
+        w[2] = load_line(bytes + 32);
+        w[3] = load_line(bytes + 48 + 32 * pair);
+        w[4] = load_line(bytes + 64 + 32 * pair);
+    }
+    // The levels, scales and minimums of the words `load` gives of the 64 columns from `col`.
+    __device__ static void unpack(const Words& w, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        const int pair = (col % 256) / 64;
+        const uint4 head = w[0], fifths[2] = {w[1], w[2]}, lows[2] = {w[3], w[4]};
         const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
         const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
 #pragma unroll
@@ -152,6 +161,29 @@ struct Q5KLevels {
             q[8 + k] =
                 static_cast<int>(((low >> 4) & 0x0F0F0F0Fu) | (((fifth >> (2 * pair + 1)) & 0x01010101u) << 4));
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        Words w;
+        load(blocks, col, w);
+        unpack(w, col, q, d, m);
+    }
+};
+
+// Q5_K with a block's words by ordinary loads, which tiles of 32 tokens that fill an Ampere GPU run sooner with.
+struct Q5KPlainLevels : Q5KLevels {
+    __device__ static void load(const Block* blocks, int col, Words& w) {
+        const uint4* words = reinterpret_cast<const uint4*>(blocks + col / 256);
+        const int pair = (col % 256) / 64;
+        w[0] = words[0];
+        w[1] = words[1];
+        w[2] = words[2];
+        w[3] = words[3 + 2 * pair];
+        w[4] = words[4 + 2 * pair];
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        Words w;
+        load(blocks, col, w);
+        unpack(w, col, q, d, m);
     }
 };
 

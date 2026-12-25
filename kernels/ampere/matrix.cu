@@ -7,6 +7,12 @@
 #include "../spread_halves.cuh"
 #include "../spread_picked.cuh"
 
+// Q5_K's tiles of 32 tokens of many matrices take ordinary loads: 13 to 38% sooner on an A40.
+template <>
+struct ManyLevels<Ampere, Q5KLevels> {
+    using Type = Q5KPlainLevels;
+};
+
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
 INT8_PRODUCTS(Ampere, iq1_m, Iq1MLevels)

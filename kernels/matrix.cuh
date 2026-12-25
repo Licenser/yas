@@ -2563,6 +2563,12 @@ PICKED_ROUNDS(iq1_s, Iq1SLevels)
 PICKED_ROUNDS(iq3_s, Iq3SLevels)
 PICKED_ROUNDS(iq2_s, Iq2SLevels)
 
+// The levels that the tiles of 32 tokens of many matrices decode by on `Arch`: `Levels`, or what `Arch` names for them.
+template <typename Arch, typename Levels>
+struct ManyLevels {
+    using Type = Levels;
+};
+
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
 // without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
@@ -2591,8 +2597,9 @@ PICKED_ROUNDS(iq2_s, Iq2SLevels)
         int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,            \
                             const unsigned* x_rows, float* out, int rows, int cols) {                            \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Arch, Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS,  \
-                                        tile[1], tile[2], 0, cols / 128);                                        \
+        int8_products<Arch, ManyLevels<Arch, Levels>::Type, 32>(matrices[tile[0]], x, x_rows, out, rows, cols,   \
+                                                                blockIdx.x * Arch::ROWS, tile[1], tile[2], 0,    \
+                                                                cols / 128);                                     \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,      \
