@@ -2025,7 +2025,8 @@ fn spans_are_reported_once() {
         assert!(timing.spans().unwrap().is_empty());
         let zeroed = || gpu.stream.zero(&mut buffer.slice_mut(..));
         timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
-        gpu.stream.synchronize().unwrap();
+        // The work's own event tells that the device is past it.
+        timing.queued[0].end.synchronize().unwrap();
         assert_eq!(timing.spans().unwrap().len(), 1);
         assert!(
             timing.anchor.is_none(),
