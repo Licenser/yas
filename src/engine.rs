@@ -380,7 +380,6 @@ struct Spacing {
 /// turn runs to thousands of tokens.
 const SPACING: Spacing = Spacing {
     front: 256,
-    // TODO: mark the end of shorter instructions too, which several agents share.
     rest: 2048,
     apart: 8192,
 };
@@ -445,7 +444,7 @@ pub(crate) struct Held<S, D> {
     /// Whether another user turn stands in front of that one.
     several: bool,
     /// Whether its prompts replace their last user turn, as the last prompt to part within the one
-    /// before it showed.
+    /// before it showed, or for the first one another conversation that opens alike.
     replaces: bool,
     spacing: Spacing,
 }
@@ -940,6 +939,18 @@ impl<'d, 'a> Idle<'d, 'a> {
         Some(conversation)
     }
 
+    /// Whether a kept conversation opens with all that `prompt` holds in front of the last of its user turns,
+    /// which start at `users`.
+    fn opens_as(&self, prompt: &[TokenId], users: &[Position]) -> bool {
+        let Some(last) = users.last() else {
+            return false;
+        };
+        let opening = &prompt[..last.0 as usize];
+        let on_gpu = self.gpu.iter().map(|resting| &resting.conversation.read);
+        let in_host = self.host.iter().map(|(conversation, _)| &conversation.read);
+        (on_gpu.chain(in_host)).any(|read| read.starts_with(opening))
+    }
+
     /// Keeps `conversation` of `model` on the GPU as the most recently used.
     fn put(&mut self, conversation: Conversation<'d, 'a>, model: &Model) {
         let held = model.holds(&conversation.sequence);
@@ -1100,7 +1111,10 @@ pub fn serve(
             job.prompt.len(),
         );
         let mut conversation = (idle.take(&job.prompt, model, holding.slots, &job.form))
-            .unwrap_or_else(|| Conversation::new(model, drafts.map(Drafting::fresh)));
+            .unwrap_or_else(|| Conversation {
+                replaces: idle.opens_as(&job.prompt, &job.users),
+                ..Conversation::new(model, drafts.map(Drafting::fresh))
+            });
         let answered = answer(
             job,
             model,

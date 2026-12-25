@@ -536,6 +536,40 @@ fn conversations_that_open_alike_each_go_on_in_their_own() {
     });
 }
 
+/// Agents that share their instructions and part in a short message, each in a slot of its own, have them read
+/// twice: the second shows them shared, and the read from then on starts in front of the message.
+#[test]
+fn instructions_that_several_conversations_share_are_read_twice() {
+    on_each(|tiny| {
+        let front = u32::try_from(SPACING.front).unwrap();
+        let shared = (0..front + 20).map(|i| 4 + i % 23);
+        let instructions: Vec<u32> = [0, 2].into_iter().chain(shared).chain([1]).collect();
+        let turn = u32::try_from(instructions.len()).unwrap();
+        let (jobs, events): (Vec<Job>, Vec<_>) = [30, 31, 32, 33]
+            .map(|word| {
+                let prompt = [&instructions[..], &[2, word, 1, 2, 3]].concat();
+                let (job, events) = asking(ids(&prompt), 2);
+                (
+                    Job {
+                        users: at(&[turn]),
+                        ..job
+                    },
+                    events,
+                )
+            })
+            .into_iter()
+            .unzip();
+        let holding = Holding {
+            context: TokenCount(2 * turn),
+            ..holding(3)
+        };
+        answered(tiny, jobs, false, holding);
+        let kept = events.into_iter().map(|events| apart(sent(events)).1);
+        let kept: Vec<u32> = kept.map(|kept| kept.unwrap().0).collect();
+        assert_eq!(kept, [0, 0, turn, turn]);
+    });
+}
+
 /// The prompt of turn `turn` of a conversation whose prompts hold a trailer longer than the rest,
 /// its text changed each turn, in front of the last message or after it; where the prompt's user
 /// turns start, and where its trailer does. Token 2 begins a message, a trailer and an answer.
