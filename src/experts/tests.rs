@@ -5,9 +5,10 @@ use super::fixture::{
 };
 use super::places::Settings;
 use super::{
-    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, Moe,
-    PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks, Spread, Steps,
-    Sums, added_at_once, adds_of, picked_of, picks, sqrt_softplus, together_on,
+    ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, List,
+    Moe, PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks, Spread,
+    Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, sqrt_softplus,
+    together_on,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -308,7 +309,7 @@ fn softmax_routes_are_the_gpus() {
             .collect();
         let want = router.routes(&logits);
         let got = (router.routes_on_gpu(kernels, &gpu.upload(&logits).unwrap()))
-            .and_then(Routes::choices)
+            .and_then(|routes| choices(&routes))
             .unwrap();
         for ((got, want), logits) in got.iter().zip(&want).zip(logits.chunks_exact(experts)) {
             assert_eq!(ids(got), ids(want));
@@ -492,6 +493,19 @@ impl Copied {
     }
 }
 
+/// Each token's choices of `routes`, once they are on the host.
+fn choices(routes: &Routes) -> Result<Vec<Vec<Choice>>, GpuError> {
+    let picks: Vec<Pick> = routes.picks()?.collect();
+    let choice = |&(expert, _, weight): &Pick| Choice { expert, weight };
+    let tokens = picks.chunk_by(|a, b| a.1 == b.1);
+    Ok(tokens.map(|its| its.iter().map(choice).collect()).collect())
+}
+
+/// Every token's picks of `routes`, of experts with ids below `experts`, by expert.
+fn picks(routes: &[Vec<Choice>], experts: usize) -> List<Pick> {
+    by_expert(each_pick(routes), experts)
+}
+
 /// A single token's picks of the experts of `picked` with their weights.
 fn token_picks(picked: &[(usize, f32)]) -> Vec<Pick> {
     (picked.iter())
@@ -632,7 +646,7 @@ fn routes_on_the_gpu_are_the_hosts() {
             let want = router.routes(&logits);
             let logits = kernels.gpu.upload(&logits).unwrap();
             let got = (router.routes_on_gpu(kernels, &logits))
-                .and_then(Routes::choices)
+                .and_then(|routes| choices(&routes))
                 .unwrap();
             for (token, (got, want)) in got.iter().zip(&want).enumerate() {
                 let what = format!("{used} of {experts} by {score:?}, token {token}");
@@ -693,12 +707,12 @@ proptest! {
             let x = gpu.upload(&x).unwrap();
             let both = Formed::of(gpu, &x, cols, Forms::FLOATS | Forms::HALVES);
             let logits = router.scores_on_gpu(gpu, (&x).into()).unwrap();
-            let want = router.routes_on_gpu(kernels, &logits).and_then(Routes::choices).unwrap();
+            let want = router.routes_on_gpu(kernels, &logits).and_then(|routes| choices(&routes)).unwrap();
             for tokens in [Tokens::Floats(&x), both.tokens()] {
                 let got = router.near_routes_on_gpu(kernels, tokens).unwrap();
                 prop_assert_eq!(got.is_some(), near, "a route from f16 logits");
                 let Some(got) = got else { continue };
-                for (token, (got, want)) in got.choices().unwrap().iter().zip(&want).enumerate() {
+                for (token, (got, want)) in choices(&got).unwrap().iter().zip(&want).enumerate() {
                     prop_assert_eq!(ids(got), ids(want), "token {}", token);
                     let bits = |choices: &[Choice]| {
                         choices.iter().map(|c| c.weight.to_bits()).collect::<Vec<_>>()
@@ -865,7 +879,7 @@ proptest! {
 }
 
 /// Two tokens' picks of the experts of a layer in memory, two of them shared.
-fn shared_picks() -> Vec<Pick> {
+fn shared_picks() -> List<Pick> {
     let choice = |(expert, weight)| Choice {
         expert: ExpertId(expert),
         weight,
@@ -1215,21 +1229,6 @@ proptest! {
                 prop_assert!(completed.iter().all(|completed| *completed == whole));
             }
         }
-    }
-
-    /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.
-    #[test]
-    fn picks_list_each_experts_tokens_in_order(
-        routes in vec(vec((0_usize..16, -2.0_f32..2.0), 0..6), 0..40),
-    ) {
-        let routes: Vec<Vec<Choice>> = (routes.into_iter())
-            .map(|choices| choices.into_iter().map(|(e, weight)| Choice { expert: ExpertId(e), weight }).collect())
-            .collect();
-        let mut expected: Vec<Pick> = (routes.iter().enumerate())
-            .flat_map(|(t, choices)| choices.iter().map(move |c| (c.expert, t, c.weight)))
-            .collect();
-        expected.sort_by_key(|&(expert, token, _)| (expert, token));
-        prop_assert_eq!(picks(&routes, 16), expected);
     }
 }
 

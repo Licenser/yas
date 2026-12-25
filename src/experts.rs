@@ -11,6 +11,7 @@ mod costs;
 mod fixture;
 mod heat;
 pub(crate) mod limits;
+mod lists;
 pub mod matrices;
 pub(crate) mod placement;
 pub mod places;
@@ -24,6 +25,7 @@ use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
 use crate::experts::limits::EARLY_TOKENS;
+use crate::experts::lists::{List, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
@@ -1040,23 +1042,15 @@ struct Routes<'g> {
 }
 
 impl Routes<'_> {
-    /// Each token's choices, once they are on the host.
-    fn choices(self) -> Result<Vec<Vec<Choice>>, GpuError> {
-        let chosen = self.chosen.values()?;
+    /// Every token's picks in the tokens' order, once they are on the host.
+    fn picks(&self) -> Result<impl Iterator<Item = Pick> + Clone, GpuError> {
+        let chosen = self.chosen.read()?;
         let (ids, weights) = chosen.split_at(chosen.len() / 2);
-        let choices = ids
-            .chunks_exact(self.used)
-            .zip(weights.chunks_exact(self.used));
-        Ok(choices
-            .map(|(ids, weights)| {
-                (ids.iter().zip(weights))
-                    .map(|(&id, &weight)| Choice {
-                        expert: ExpertId(id as usize),
-                        weight: f32::from_bits(weight),
-                    })
-                    .collect()
-            })
-            .collect())
+        let tokens = (ids.chunks_exact(self.used)).zip(weights.chunks_exact(self.used));
+        Ok((tokens.enumerate()).flat_map(|(token, (ids, weights))| {
+            let pick = move |(&id, &bits)| (ExpertId(id as usize), token, f32::from_bits(bits));
+            ids.iter().zip(weights).map(pick)
+        }))
     }
 }
 
@@ -1103,7 +1097,8 @@ impl Weighed {
         roundings: impl IntoIterator<Item = Rounding>,
         order: impl IntoIterator<Item = u32>,
     ) -> Result<Self, GpuError> {
-        let mut values: Vec<u32> = weights.into_iter().map(f32::to_bits).collect();
+        let mut values = List::of_words();
+        values.extend(weights.into_iter().map(f32::to_bits));
         let picks = values.len();
         values.extend(roundings.into_iter().map(|rounding| rounding as u32));
         let rounded = values.len() > picks;
@@ -1285,11 +1280,11 @@ impl<'a> Moe<'a> {
         self.routed.width()
     }
 
-    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted with those of
-    /// its kind of pass.
-    fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
-        let picks = picks(routes, self.routed.count());
-        let pass = PickedIn::of(routes.len());
+    /// The picks of `tokens` tokens that `chosen` gives in their order, as [`by_expert`] lists them, each
+    /// expert's counted with those of its kind of pass.
+    fn counted(&self, chosen: impl Iterator<Item = Pick> + Clone, tokens: usize) -> List<Pick> {
+        let picks = by_expert(chosen, self.routed.count());
+        let pass = PickedIn::of(tokens);
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
             self.routed.count_picks(group[0].0, Picks(picked), pass);
@@ -1315,18 +1310,22 @@ impl<'a> Moe<'a> {
         )
     }
 
-    /// Each token's choices of `routing`, once it is back; a steered step's bonus goes to the
-    /// experts the cards of `spread` run.
-    fn choices(&self, routing: Routing, spread: &Spread) -> Result<Vec<Vec<Choice>>, GpuError> {
+    /// The picks of `routing` for `tokens` tokens, [`Moe::counted`] once it is back; a steered step's
+    /// bonus goes to the experts the cards of `spread` run.
+    fn picks_of(
+        &self,
+        routing: Routing,
+        tokens: usize,
+        spread: &Spread,
+    ) -> Result<List<Pick>, GpuError> {
         match routing {
-            Routing::Picked(routes) => routes.choices(),
+            Routing::Picked(routes) => Ok(self.counted(routes.picks()?, tokens)),
             Routing::Steered(logits, bonus) => {
                 let on = |id| spread.here(id).is_some() || spread.other(id).is_some();
-                let logits = logits.values()?;
-                let rows = logits.chunks_exact(self.routed.count());
-                Ok(rows
-                    .map(|row| self.router.steered(row, bonus, on))
-                    .collect())
+                let rows = logits.read()?.chunks_exact(self.routed.count());
+                let steered = rows.map(|row| self.router.steered(row, bonus, on));
+                let steered: Vec<Vec<Choice>> = steered.collect();
+                Ok(self.counted(each_pick(&steered), tokens))
             }
         }
     }
@@ -1365,7 +1364,8 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
-        let picks = self.counted(&self.router.route(by));
+        let routes = self.router.route(by);
+        let picks = self.counted(each_pick(&routes), routes.len());
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
@@ -1470,7 +1470,7 @@ impl<'a> Moe<'a> {
         } = early;
         #[cfg(feature = "glados-program")]
         program::queued(gpu);
-        let picks = self.counted(&self.choices(routing, &spread)?);
+        let picks = self.picks_of(routing, tokens, &spread)?;
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
         spread.bring(&groups)?;
@@ -1957,32 +1957,10 @@ impl<'a> Moe<'a> {
             .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
         let activation = self.routed.activation(groups[0][0].0);
-        let mut spans = Vec::with_capacity(groups.len());
-        let (mut rows, mut weights) = (Vec::new(), Vec::new());
-        let mut per_token = vec![Vec::new(); tokens];
-        for group in groups {
-            spans.push((rows.len(), group.len()));
-            for &(_, token, weight) in *group {
-                per_token[token].push(u32::try_from(rows.len()).expect("picks fit in u32"));
-                rows.push(u32::try_from(token).expect("tokens fit in u32"));
-                weights.push(weight);
-            }
-        }
-        let most = per_token.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let picks = per_token.iter().flat_map(|p| {
-            p.iter()
-                .copied()
-                .chain(std::iter::repeat(u32::MAX))
-                .take(most)
-        });
-        let count = rows.len();
+        let picks = PicksByExpert::of(groups);
+        let (spans, count) = (&picks.spans, picks.rows.len());
         let capacity = capacity.max(count);
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
-        let several = matches!(gpu.form(&downs), Form::Int8(taken) if taken.several());
-        let by_pick = (downs.iter().zip(&spans).filter(|_| several))
-            .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
-            .flatten();
-        let sent = Weighed::sent(gpu, weights, by_pick, picks)?;
         let hidden = matrices[0].down.cols();
         let steps = steps_in(&matrices);
         let inner = steps.concat();
@@ -2018,7 +1996,10 @@ impl<'a> Moe<'a> {
                     .map(move |&(first, n)| (step * count + first, n))
             })
             .collect();
-        let inner_rows = rows.repeat(steps.len());
+        let mut inner_rows = List::of_words();
+        for _ in &steps {
+            inner_rows.extend_from_slice(&picks.rows);
+        }
         // Buffers of one size whatever the count, so the pool takes back the same blocks, each
         // let go once read.
         // SAFETY: the products write the first `count` rows of each step; only those are read.
@@ -2040,12 +2021,20 @@ impl<'a> Moe<'a> {
             }
         }
         drop((converted, rounded));
-        let (by, form) = (&sent.weights(), gpu.form(&downs));
+        // The GPU runs the products above while the host lists what is read after them.
+        let form = gpu.form(&downs);
+        let several = matches!(form, Form::Int8(taken) if taken.several());
+        let by_pick = (downs.iter().zip(spans).filter(|_| several))
+            .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
+            .flatten();
+        let (order, per_token) = picks.by_token(tokens);
+        let weights = picks.weights.iter().copied();
+        let sent = Weighed::sent(gpu, weights, by_pick, order.iter().copied())?;
         let activated = activated_rows(
             kernels,
             &mut hiddens,
             hidden,
-            by,
+            &sent.weights(),
             activation,
             form,
             sent.roundings().as_ref(),
@@ -2054,9 +2043,9 @@ impl<'a> Moe<'a> {
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
-        gpu.grouped(&downs, &spans, &activated, None, &mut products)?;
+        gpu.grouped(&downs, spans, &activated, None, &mut products)?;
         drop(activated);
-        kernels.add_picks(&products, &sent.picks(), out, most)
+        kernels.add_picks(&products, &sent.picks(), out, per_token)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
@@ -2188,10 +2177,14 @@ impl<'a> Moe<'a> {
         groups: &[&[Pick]],
         at: impl Fn(usize) -> usize,
     ) -> Result<Download<'a, f32>, GpuError> {
-        let picks = groups.iter().copied().flatten();
-        let picks: Vec<Pick> = picks
-            .map(|&(id, token, weight)| (id, at(token), weight))
-            .collect();
+        let mut picks = List::of_picks();
+        for group in groups {
+            picks.extend(
+                group
+                    .iter()
+                    .map(|&(id, token, weight)| (id, at(token), weight)),
+            );
+        }
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let sums = card.gpu.zeros(inputs.len())?;
         let (here, capacity) = (Spread::on(card, row), picks.len());
@@ -2635,23 +2628,9 @@ fn by_token(by_row: &[f32], rows: usize, tokens: usize) -> Vec<f32> {
 /// An expert, a token that picked it, and the weight of its output for the token.
 type Pick = (ExpertId, usize, f32);
 
-/// Every token's picks of `routes`, of experts with ids below `experts`, by expert and then by token.
-fn picks(routes: &[Vec<Choice>], experts: usize) -> Vec<Pick> {
-    // Each expert runs once on all its tokens; adding in expert order matches the reference.
-    let mut starts = vec![0; experts + 1];
-    for choice in routes.iter().flatten() {
-        starts[choice.expert.0 + 1] += 1;
-    }
-    for e in 1..=experts {
-        starts[e] += starts[e - 1];
-    }
-    let mut picks = vec![(ExpertId(0), 0, 0.0); starts[experts]];
-    for (token, choices) in routes.iter().enumerate() {
-        for c in choices {
-            let at = &mut starts[c.expert.0];
-            picks[*at] = (c.expert, token, c.weight);
-            *at += 1;
-        }
-    }
-    picks
+/// Every token's picks of `routes`, a token's together, the tokens in order.
+fn each_pick(routes: &[Vec<Choice>]) -> impl Iterator<Item = Pick> + Clone {
+    (routes.iter().enumerate()).flat_map(|(token, choices)| {
+        (choices.iter()).map(move |choice| (choice.expert, token, choice.weight))
+    })
 }

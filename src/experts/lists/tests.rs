@@ -1,0 +1,69 @@
+use super::{List, PicksByExpert, by_expert};
+use crate::experts::{Choice, ExpertId, Pick, each_pick};
+use proptest::collection::{btree_set, vec};
+use proptest::prelude::*;
+
+proptest! {
+    /// The flat lists of some experts' picks hold every pick in the experts' order, and each token's
+    /// picks in that order too, all tokens in as many entries as the one of the most picks fills.
+    #[test]
+    fn flat_lists_hold_each_pick_once_for_its_expert_and_its_token(
+        routes in vec(btree_set(0_u8..16, 0..6), 0..40),
+        left_out in 0_usize..16,
+    ) {
+        let choice = |&e: &u8| Choice { expert: ExpertId(e.into()), weight: e.into() };
+        let routes: Vec<Vec<Choice>> = (routes.iter())
+            .map(|experts| experts.iter().map(choice).collect())
+            .collect();
+        let picks = by_expert(each_pick(&routes), 16);
+        let groups: Vec<&[Pick]> = (picks.chunk_by(|a, b| a.0 == b.0))
+            .filter(|group| group[0].0 != ExpertId(left_out))
+            .collect();
+        let lists = PicksByExpert::of(&groups);
+        prop_assert_eq!(lists.spans.len(), groups.len());
+        for (&(first, count), group) in lists.spans.iter().zip(&groups) {
+            let listed = first..first + count;
+            let tokens = lists.rows[listed.clone()].iter().map(|&row| row as usize);
+            prop_assert!(tokens.eq(group.iter().map(|pick| pick.1)));
+            prop_assert!(lists.weights[listed].iter().eq(group.iter().map(|pick| &pick.2)));
+        }
+        let mut most = 1;
+        let (order, each) = lists.by_token(routes.len());
+        prop_assert_eq!(order.len(), routes.len() * each);
+        for (token, order) in order.chunks_exact(each).enumerate() {
+            let its = (0_u32..).zip(lists.rows.iter()).filter(|&(_, &row)| row as usize == token);
+            let mut want: Vec<u32> = its.map(|(pick, _)| pick).collect();
+            most = most.max(want.len());
+            want.resize(each, u32::MAX);
+            prop_assert_eq!(order, want);
+        }
+        prop_assert_eq!(each, most);
+    }
+
+    /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.
+    #[test]
+    fn picks_list_each_experts_tokens_in_order(
+        routes in vec(vec((0_usize..16, -2.0_f32..2.0), 0..6), 0..40),
+    ) {
+        let routes: Vec<Vec<Choice>> = (routes.into_iter())
+            .map(|choices| choices.into_iter().map(|(e, weight)| Choice { expert: ExpertId(e), weight }).collect())
+            .collect();
+        let mut expected: Vec<Pick> = (routes.iter().enumerate())
+            .flat_map(|(t, choices)| choices.iter().map(move |c| (c.expert, t, c.weight)))
+            .collect();
+        expected.sort_by_key(|&(expert, token, _)| (expert, token));
+        prop_assert_eq!(&*by_expert(each_pick(&routes), 16), &expected);
+    }
+}
+
+/// A list starts empty in the memory that the last one of its thread left.
+#[test]
+fn a_list_takes_the_memory_of_the_last_one() {
+    let mut list = List::of_words();
+    list.extend(0..1000);
+    let memory = list.as_ptr();
+    drop(list);
+    let list = List::of_words();
+    assert!(list.is_empty());
+    assert_eq!(list.as_ptr(), memory);
+}

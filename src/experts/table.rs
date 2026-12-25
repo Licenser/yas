@@ -6,7 +6,7 @@ use crate::experts::card::Card;
 use crate::experts::matrices::Matrices;
 use crate::experts::{
     Choice, Copies, ExpertId, Inputs, Moe, Pick, Picked, Spread, Sums, activate_steps,
-    activated_to_int8, picked_of,
+    activated_to_int8, each_pick, picked_of,
 };
 use crate::gpu::{
     Beside, Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
@@ -340,7 +340,7 @@ impl<'a> Moe<'a> {
             })
             .collect();
         let routes: Vec<Vec<Choice>> = chosen.chunks_exact(used).map(<[_]>::to_vec).collect();
-        let picks = self.counted(&routes);
+        let picks = self.counted(each_pick(&routes), routes.len());
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
         self.tell_placed(&groups, routes.len(), &spread, &[]);
