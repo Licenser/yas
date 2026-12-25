@@ -60,6 +60,7 @@ impl Backend for Blackwell {
     }
 
     fn attend_held(&self) -> Option<AttendHeld> {
+        // TODO: time `attend_groups_held` against `attend_groups` on a Blackwell card.
         Ampere.attend_held()
     }
 
