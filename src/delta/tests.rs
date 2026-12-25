@@ -1,4 +1,6 @@
-use super::{Delta, DeltaRules, DeltaSizes, DeltaState, DeltaWeights, OutputGate, Projected};
+use super::{
+    Delta, DeltaRules, DeltaSizes, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
+};
 use crate::backend::DeltaMany;
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
 use crate::products::{ReadAs, Written};
@@ -713,6 +715,68 @@ proptest! {
                 let [on_back, on_short] = [back, short].map(|state| run(layer, at..at + 2, state));
                 prop_assert_eq!(bits(&on_back), bits(&on_short));
             }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// Calls taken back to their first tokens, by the next call or before it, hold the bits of calls of
+    /// those tokens alone, whatever count of tokens the next has.
+    #[test]
+    fn the_next_call_takes_the_last_one_back(
+        net in prop::sample::select([SMALL, MODEL, THRICE].as_slice()),
+        room in prop::sample::select([8, STEP].as_slice()),
+        calls in prop::collection::vec((1..=STEP, 1..=STEP, any::<bool>()), 1..4),
+        last in prop_oneof![1..=STEP, 24_usize..40],
+        seed: u64,
+    ) {
+        let (sizes, rules) = net;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let weights = Weights::drawn(net, &mut rng);
+        let (projected, gates) = inputs(sizes, 3 * STEP + 40, &mut rng);
+        // GPUs of the test's own, as their queues go unsynced while states are taken back.
+        for gpu in own_with_stand_ins() {
+            let gpu = &*gpu;
+            let delta = Delta::new(gpu, sizes, rules).unwrap();
+            let on_gpu = weights.on(gpu);
+            let mut steps = delta.steps(room).unwrap();
+            let (mut back, mut short) = (state(&delta), state(&delta));
+            let ran = |tokens: std::ops::Range<usize>, state: &mut State, steps: Option<&mut DeltaSteps>| {
+                let up = |values: &[f32], width: usize| {
+                    gpu.upload(&values[tokens.start * width..tokens.end * width]).unwrap()
+                };
+                let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
+                let held = (&mut state.parts_mut().held, steps);
+                let rows = Projected::Together(&projected);
+                let y = delta.forward(&on_gpu, rows, &gates, tokens.len(), held, ReadAs::Floats).unwrap();
+                bits(&gpu.download(&y.into_floats()).unwrap())
+            };
+            let held = |state: &State| {
+                let held = &state.parts().held;
+                [&held.history, &held.recurrent].map(|part| bits(&gpu.download(part.on_gpu()).unwrap()))
+            };
+            let mut at = 0;
+            for &(tokens, kept, settles) in &calls {
+                let tokens = tokens.min(room);
+                let kept = kept.min(tokens);
+                let all = ran(at..at + tokens, &mut back, steps.for_call(tokens > 1));
+                let alone = ran(at..at + kept, &mut short, None);
+                prop_assert!(all[..alone.len()] == alone, "a call from {}", at);
+                if kept < tokens {
+                    delta.go_back([(&mut steps, &mut back.parts_mut().held)], kept).unwrap();
+                }
+                if settles {
+                    delta.settle([(&mut steps, &mut back.parts_mut().held)]).unwrap();
+                    prop_assert!(held(&back) == held(&short), "states after {}", at + kept);
+                }
+                at += kept;
+            }
+            let all = ran(at..at + last, &mut back, steps.for_call(false));
+            let alone = ran(at..at + last, &mut short, None);
+            prop_assert!(all == alone, "the last call");
+            prop_assert!(held(&back) == held(&short), "states after the last call");
         }
     }
 }

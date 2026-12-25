@@ -64,13 +64,52 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
     ((U) == 3 ? (size_t)((column) / 4 * 512 + (row) % 16 * 32 + (row) / 16 * 4 + (column) % 4)                     \
               : (size_t)(row) * (V) + (column))
 
+// Most tokens whose changes `delta_replay` takes, and by updates a token most of the call before that a scan takes
+// before its own.
+#define REPLAYED 15
+#define SCANNED_BACK(U) ((U) == 1 ? 6 : 0)
+
+// Floats of a token's changes as a block takes a head's matrix through them: the keys by row group, a group's 4 floats
+// past the one before's, the columns' gains, then the decay.
+#define REPLAY_FLOATS(D, V, U, GROUPS) ((U) * ((GROUPS) * ((D) / (GROUPS) + 4) + (V)) + 1)
+
+// Has a block's GROUPS * V threads stage the changes of `tokens` tokens in `updates`, `change` the head's of the first
+// of them and `to_next` the floats to the next's; a barrier goes before `delta_rerun`.
+inline void delta_stage(__local float* updates, __global const float* change, size_t to_next, int tokens, int D, int V,
+                        int U, int GROUPS) {
+    const int ROWS = D / GROUPS, KEY = GROUPS * (ROWS + 4), UPDATE = U * (D + V) + 1;
+    for (int i = threadIdx_x; i < tokens * UPDATE; i += GROUPS * V) {
+        const int t = i / UPDATE, at = i % UPDATE, r = at % D;
+        const int to = at < U * D ? at / D * KEY + r / ROWS * (ROWS + 4) + r % ROWS : U * KEY + at - U * D;
+        updates[t * REPLAY_FLOATS(D, V, U, GROUPS) + to] = change[t * to_next + CHANNELS(D, V, U) + at];
+    }
+}
+
+// Takes a thread's rows `m` of `column` through the changes of `tokens` tokens, the bits `delta_scan` had then.
+inline void delta_rerun(float* m, __local const float* updates, int group, int column, int tokens, int D, int V, int U,
+                        int GROUPS) {
+    const int ROWS = D / GROUPS, KEY = GROUPS * (ROWS + 4);
+    for (int t = 0; t < tokens; ++t) {
+        __local const float* const update = updates + t * REPLAY_FLOATS(D, V, U, GROUPS);
+        const float decay = update[U * KEY + U * V];
+        for (int u = 0; u < U; ++u) {
+            const float delta = update[U * KEY + u * V + column];
+            __local const float* const k = update + u * KEY + group * (ROWS + 4);
+            for (int r = 0; r < ROWS; ++r) {
+                m[r] = fma(k[r], delta, u == 0 ? m[r] * decay : m[r]);
+            }
+        }
+    }
+}
+
 // One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. An output is gated by a sigmoid once
 // it is normed or, with GATES_FIRST, by a SiLU before; a net that gates first norms each head by weights of its own.
 // Outputs normalize behind the next token's barrier. With `changes`, what each token but the last changes goes there
 // and the state after them to `next_history` and `next_state`, else over the one before. With `rows`, a token's outputs
-// also go there as an int8 row, where a head is whole groups of 32.
+// also go there as an int8 row, where a head is whole groups of 32. With `back`, history and matrix are first taken
+// through the `changes` of that many tokens, and where a call of more tokens than one can be taken back, kept so.
 #define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATES_FIRST)                                                          \
     KERNEL_OF(GROUPS * V)                                                                                          \
     void delta_scan_##NAME(__global const float* restrict queries, __global const float* restrict keys_in,         \
@@ -82,7 +121,7 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
                            int value_heads, int tokens, int query_width, int key_width, int value_width,           \
                            int gate_width, float key_eps, float eps, float least_decay,                            \
                            __global float* restrict next_history, __global float* restrict next_state,             \
-                           __global float* restrict changes, __global uchar* restrict rows) {                      \
+                           __global float* restrict changes, __global uchar* restrict rows, int back) {            \
         /* Lanes COLUMNS apart hold rows of the same column, a warp COLUMNS columns. */                            \
         const int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, WARPS = V * GROUPS / 32, THREADS = GROUPS * V;         \
         const int LANES = LANES_OF(D), PARTS = D / LANES_OF(D);                                                    \
@@ -97,6 +136,7 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
         __local float outputs[2][V * GROUPS / 32];                                                                 \
         /* Two tokens' outputs by parity, for the warps that round them. */                                        \
         __local float written[2][V];                                                                               \
+        __local float updates[(SCANNED_BACK(U) + 1) * REPLAY_FLOATS(D, V, U, GROUPS)];                           \
         const int head = blockIdx_x, key = head % key_heads, tid = threadIdx_x;                                    \
         const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS;                      \
         const int group = lane / COLUMNS;                                                                          \
@@ -138,6 +178,34 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
         float m[D / GROUPS];                                                                                       \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
             m[r] = matrix[r * MATRIX_ROW(V, U)];                                                                   \
+        }                                                                                                          \
+        if (SCANNED_BACK(U) > 0 && back > 0) {                                                                     \
+            __global const float* const change = changes + (size_t)head * CHANGE(D, V, U);                         \
+            const size_t to_next = (size_t)value_heads * CHANGE(D, V, U);                                          \
+            delta_stage(updates, change, to_next, back, D, V, U, GROUPS);                                          \
+            for (int n = 0; n < PASSES(D, V, U, GROUPS); ++n) {                                                    \
+                const int c = tid + n * THREADS;                                                                   \
+                if (c < ALL) {                                                                                     \
+                    float after[K - 1];                                                                            \
+                    for (int i = 0; i < K - 1; ++i) {                                                              \
+                        const int from = back + i;                                                                 \
+                        after[i] = from < K - 1 ? held[n][from * ALL] : change[(from - (K - 1)) * to_next + c];    \
+                    }                                                                                              \
+                    for (int i = 0; i < K - 1; ++i) {                                                              \
+                        window[n][i] = after[i];                                                                   \
+                        if (tokens > 1) {                                                                          \
+                            held[n][i * ALL] = after[i];                                                           \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            delta_rerun(m, updates, group, column, back, D, V, U, GROUPS);                                         \
+            if (tokens > 1) {                                                                                      \
+                for (int r = 0; r < ROWS; ++r) {                                                                   \
+                    matrix[r * MATRIX_ROW(V, U)] = m[r];                                                           \
+                }                                                                                                  \
+            }                                                                                                      \
         }                                                                                                          \
         const bool writes = group == 0;                                                                            \
         const float scale = writes ? norm[(GATES_FIRST ? head * V : 0) + column] : 0.0f;                           \
@@ -294,9 +362,6 @@ DELTA_SCAN(16, 16, 16, 1, 4, 4, 0)
 DELTA_SCAN(128, 128, 128, 1, 4, 4, 0)
 DELTA_SCAN(128_64_3, 128, 64, 3, 4, 8, 1)
 
-// Most tokens whose changes `delta_replay` takes.
-#define REPLAYED 15
-
 // Where `delta_replay` takes a layer's state from and where it goes, as delta.rs lays it out: addresses of floats.
 typedef struct {
     ulong history, state, changes, next_history, next_state;
@@ -314,20 +379,13 @@ typedef struct {
         __global float* const next_history = (__global float*)layer.next_history;                                  \
         __global float* const next_state = (__global float*)layer.next_state;                                      \
         const int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, THREADS = GROUPS * V, ALL = CHANNELS(D, V, U);         \
-        /* A token's keys by row group, the groups apart as in `delta_scan`, then the gains and the decay. */      \
-        const int STRIDE = D / GROUPS + 4, KEY = GROUPS * (D / GROUPS + 4), GAINS = U * GROUPS * (D / GROUPS + 4); \
-        const int UPDATE = U * (D + V) + 1;                                                                        \
-        __local float updates[REPLAYED][U * GROUPS * (D / GROUPS + 4) + U * V + 1];                                \
+        __local float updates[REPLAYED * REPLAY_FLOATS(D, V, U, GROUPS)];                                          \
         const int head = blockIdx_x, tid = threadIdx_x, lane = tid % 32, group = lane / COLUMNS;                   \
         const int column = tid / 32 * COLUMNS + lane % COLUMNS;                                                    \
         /* The head's part of a token's changes, and the floats from it to the next token's. */                    \
         __global const float* const change = changes + (size_t)head * CHANGE(D, V, U);                             \
         const size_t to_next = (size_t)value_heads * CHANGE(D, V, U);                                              \
-        for (int i = tid; i < tokens * UPDATE; i += THREADS) {                                                     \
-            const int t = i / UPDATE, at = i % UPDATE, r = at % D;                                                 \
-            const int to = at < U * D ? at / D * KEY + r / ROWS * STRIDE + r % ROWS : GAINS + at - U * D;          \
-            updates[t][to] = change[t * to_next + ALL + at];                                                       \
-        }                                                                                                          \
+        delta_stage(updates, change, to_next, tokens, D, V, U, GROUPS);                                            \
         for (int c = tid; c < ALL; c += THREADS) {                                                                 \
             const size_t held = (size_t)head * (K - 1) * ALL + c;                                                  \
             for (int i = 0; i < K - 1; ++i) {                                                                      \
@@ -342,16 +400,7 @@ typedef struct {
             m[r] = state[matrix + r * MATRIX_ROW(V, U)];                                                           \
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
-        for (int t = 0; t < tokens; ++t) {                                                                         \
-            const float decay = updates[t][GAINS + U * V];                                                         \
-            for (int u = 0; u < U; ++u) {                                                                          \
-                const float delta = updates[t][GAINS + u * V + column];                                            \
-                __local const float* const k = &updates[t][u * KEY + group * STRIDE];                              \
-                for (int r = 0; r < ROWS; ++r) {                                                                   \
-                    m[r] = fma(k[r], delta, u == 0 ? m[r] * decay : m[r]);                                         \
-                }                                                                                                  \
-            }                                                                                                      \
-        }                                                                                                          \
+        delta_rerun(m, updates, group, column, tokens, D, V, U, GROUPS);                                           \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
             next_state[matrix + r * MATRIX_ROW(V, U)] = m[r];                                                      \
         }                                                                                                          \

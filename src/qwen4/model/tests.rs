@@ -649,6 +649,27 @@ fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
     });
 }
 
+/// A sequence marked where its last pass was cut goes back there, and reads on as one that read the
+/// tokens kept alone.
+#[test]
+fn a_mark_after_a_cut_holds_the_tokens_kept_alone() {
+    on_one(|model| {
+        let tokens = text(30);
+        let (mut marked, mut straight) = (model.sequence(), model.sequence());
+        read(model, &mut marked, &tokens[..5], &[5]);
+        assert!(model.cut(&mut marked, position(2)).unwrap());
+        model.settle_states(&mut marked).unwrap();
+        marked.mark(Some(model.gpu())).unwrap();
+        read(model, &mut marked, &tokens[2..20], &[3, 15]);
+        let back = marked.rewind(Some(model.gpu()), position(2)).unwrap();
+        assert_eq!(back, Some(position(2)));
+        read(model, &mut straight, &tokens[..2], &[2]);
+        let rest =
+            |sequence: &mut Sequence| bits(&read(model, sequence, &tokens[2..], &[4, 1, 23]));
+        assert!(rest(&mut marked) == rest(&mut straight), "the same logits");
+    });
+}
+
 /// A sequence is cut only after a token of its last pass of a few, or where it ends, and else stays
 /// as it is.
 #[test]

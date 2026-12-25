@@ -286,7 +286,17 @@ impl Remembered {
     /// The part of `layer`, and its delta net's room for the steps of a pass that can be taken `back`.
     fn state(&mut self, layer: usize, back: bool) -> (&mut LayerState, Option<&mut DeltaSteps>) {
         let steps = self.steps.get_mut(layer).and_then(Option::as_mut);
-        (&mut self.layers[layer], steps.filter(|_| back))
+        let steps = steps.and_then(|steps| steps.for_call(back));
+        (&mut self.layers[layer], steps)
+    }
+
+    /// Each delta net's state, and the steps of its last pass where it has room for them.
+    fn deltas(&mut self) -> impl Iterator<Item = (&mut DeltaSteps, &mut DeltaState)> {
+        let layers = self.layers.iter_mut().zip(&mut self.steps);
+        layers.filter_map(|(state, steps)| match (state, steps) {
+            (LayerState::Delta(state), Some(steps)) => Some((steps, state)),
+            _ => None,
+        })
     }
 }
 
@@ -311,6 +321,7 @@ impl Parts for Remembered {
     }
 
     fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        DeltaSteps::walked(self.steps.iter_mut().flatten(), walk);
         for layer in &mut self.layers {
             layer.walk(next, walk)?;
         }
@@ -1202,12 +1213,7 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        let layers = held.layers.iter_mut().zip(&held.steps);
-        let back = layers.filter_map(|(state, steps)| match (state, steps) {
-            (LayerState::Delta(state), Some(steps)) => Some((steps, state)),
-            _ => None,
-        });
-        self.delta.take_back(back, kept.len())?;
+        self.delta.go_back(held.deltas(), kept.len())?;
         let width = self.config.hyper.copies * self.config.dim;
         if let Some(normed) = &held.normed {
             let normed = normed.slice(..kept.len() * width);
@@ -1216,6 +1222,15 @@ impl<'a> Model<'a> {
         self.ngrams.follow(&kept, &mut held.notes.lookback);
         held.notes.next.passed(&kept);
         Ok(true)
+    }
+
+    /// Has the delta nets' states stand where `sequence` does, for what reads them but a pass.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work; the sequence is then of no use.
+    pub fn settle_states(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        self.delta.settle(sequence.parts_mut().deltas())
     }
 
     /// Has the next-token layer read what it has yet to of the trunk's rows that `sequence` keeps,

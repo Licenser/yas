@@ -209,9 +209,11 @@ impl<'a> Model<'a> {
                 sequence.mark(model.gpu()).map(drop)
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.mark(Some(model.gpu())).map(drop)
             }
             (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.mark(Some(model.gpu())).map(drop)
             }
             _ => panic!("a sequence of another model"),
@@ -316,9 +318,11 @@ impl<'a> Model<'a> {
                 sequence.save_part(model.gpu())
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.save_part(Some(model.gpu()))
             }
             (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.save_part(Some(model.gpu()))
             }
             _ => panic!("a sequence of another model"),
@@ -340,9 +344,11 @@ impl<'a> Model<'a> {
                 sequence.save(model.gpu()).map(Saved::DeepSeek)
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.save(Some(model.gpu())).map(Saved::Qwen4)
             }
             (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                model.settle_states(sequence)?;
                 sequence.save(Some(model.gpu())).map(Saved::NemoChonk)
             }
             _ => panic!("a sequence of another model"),

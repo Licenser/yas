@@ -79,12 +79,54 @@ __device__ __forceinline__ size_t matrix_at(int row, int column) {
     return static_cast<size_t>(row) * V + column;
 }
 
+// Most tokens of the call before that a scan takes a head's matrix through again before its own, by updates a token: as
+// many as it does in less time than `delta_replay` ahead of it.
+template <int U>
+constexpr int SCANNED_BACK = U == 1 ? 6 : 0;
+
+// The changes of a call's first tokens as a block takes a head's matrix through them: each token's keys by row group, a
+// group's 4 floats past the one before's so that the groups' loads take other banks, the columns' gains, the decay.
+template <int D, int V, int U, int GROUPS>
+struct Replay {
+    static constexpr int ROWS = D / GROUPS, STRIDE = ROWS + 4, KEY = GROUPS * STRIDE, GAINS = U * KEY;
+    static constexpr int FLOATS = GAINS + U * V + 1, UPDATE = U * (D + V) + 1;
+
+    // Has the block's threads stage the changes of `tokens` tokens, `change` the head's of the first of them and
+    // `to_next` the floats to the next's; a barrier goes before `run`.
+    static __device__ __forceinline__ void stage(float (*updates)[FLOATS], const float* __restrict__ change,
+                                                 size_t to_next, int tokens) {
+        for (int i = threadIdx.x; i < tokens * UPDATE; i += GROUPS * V) {
+            const int t = i / UPDATE, at = i % UPDATE, r = at % D;
+            const int to = at < U * D ? at / D * KEY + r / ROWS * STRIDE + r % ROWS : GAINS + at - U * D;
+            updates[t][to] = change[t * to_next + CHANNELS<D, V, U> + at];
+        }
+    }
+
+    // Takes the thread's rows `m` of `column` through the changes of `tokens` tokens, the bits `delta_scan` had then.
+    static __device__ __forceinline__ void run(float (&m)[ROWS], const float (*updates)[FLOATS], int group, int column,
+                                               int tokens) {
+        for (int t = 0; t < tokens; ++t) {
+            const float decay = updates[t][GAINS + U * V];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const float delta = updates[t][GAINS + u * V + column];
+                const float* const k = &updates[t][u * KEY + group * STRIDE];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    m[r] = fmaf(k[r], delta, u == 0 ? m[r] * decay : m[r]);
+                }
+            }
+        }
+    }
+};
+
 // One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
 // token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
 // of its U keys in turn, decays it before the first and reads it after the last. Outputs normalize behind the next
 // token's barrier. With `changes`, what each token but the last changes goes there and the state after them to
 // `next_history` and `next_state`, else over the one before. With `rows`, a token's outputs also go there as an int8
-// row, where a head is whole groups of 32.
+// row, where a head is whole groups of 32. With `kept`, history and matrix are first taken through the `changes` of
+// that many tokens, and where a call of more tokens than one can be taken back, kept so.
 template <int D, int V, int U, int K, int GROUPS, Gate GATE>
 __device__ __forceinline__ void delta_scan(
     const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,
@@ -93,7 +135,7 @@ __device__ __forceinline__ void delta_scan(
     float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads, int value_heads,
     int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, float eps,
     float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,
-    float* __restrict__ changes, uint8_t* __restrict__ rows) {
+    float* __restrict__ changes, uint8_t* __restrict__ rows, int kept) {
     static_assert(D % 16 == 0 && (D < 32 ? 32 % D == 0 : D % 32 == 0), "whole warps of a head");
     // Lanes COLUMNS apart hold rows of the same column, a warp COLUMNS columns.
     constexpr int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, WARPS = V / COLUMNS, THREADS = GROUPS * V;
@@ -110,6 +152,9 @@ __device__ __forceinline__ void delta_scan(
     __shared__ __align__(16) float outputs[2][WARPS];
     // Two tokens' outputs by parity, for the warps that round them.
     __shared__ float written[2][V];
+    using Back = Replay<D, V, U, GROUPS>;
+    constexpr int BACK = SCANNED_BACK<U>;
+    __shared__ __align__(16) float updates[BACK > 0 ? BACK : 1][Back::FLOATS];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
     const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS, group = lane / COLUMNS;
 
@@ -150,6 +195,39 @@ __device__ __forceinline__ void delta_scan(
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         m[r] = matrix[r * MATRIX_ROW<V, U>];
+    }
+    if (BACK > 0 && kept > 0) {
+        const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
+        const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
+        Back::stage(updates, change, to_next, kept);
+#pragma unroll
+        for (int n = 0; n < PASSES; ++n) {
+            const int c = tid + n * THREADS;
+            if (c < ALL) {
+                Channel<K>& one = mine[n];
+                float after[K - 1];
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    const int from = kept + i;
+                    after[i] = from < K - 1 ? one.held[from * ALL] : change[(from - (K - 1)) * to_next + c];
+                }
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    one.window[i] = after[i];
+                    if (tokens > 1) {
+                        one.held[i * ALL] = after[i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        Back::run(m, updates, group, column, kept);
+        if (tokens > 1) {
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                matrix[r * MATRIX_ROW<V, U>] = m[r];
+            }
+        }
     }
     const bool writes = group == 0;
     const float scale = writes ? norm[(GATE == Gate::FIRST ? head * V : 0) + column] : 0.0f;
@@ -334,11 +412,11 @@ __device__ __forceinline__ void delta_scan(
         float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads,                \
         int value_heads, int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, \
         float eps, float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,              \
-        float* __restrict__ changes, uint8_t* __restrict__ rows) {                                                   \
+        float* __restrict__ changes, uint8_t* __restrict__ rows, int kept) {                                         \
         delta_scan<D, V, U, K, GROUPS, GATE>(queries, keys, values, output_gates, gates, conv, dt, a, norm, history, \
                                              state, y, key_heads, value_heads, tokens, query_width, key_width,       \
                                              value_width, gate_width, key_eps, eps, least_decay, next_history,       \
-                                             next_state, changes, rows);                                             \
+                                             next_state, changes, rows, kept);                                       \
     }
 
 DELTA_SCAN(16, 16, 16, 1, 4, 4, Gate::LAST)
@@ -356,19 +434,14 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
                                              float* __restrict__ next_state, int value_heads, int tokens) {
     constexpr int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, THREADS = GROUPS * V, ALL = CHANNELS<D, V, U>;
     constexpr int PASSES = (ALL + THREADS - 1) / THREADS;
-    // A token's keys by row group, the groups apart as in `delta_scan`, then the columns' gains and the decay.
-    constexpr int STRIDE = ROWS + 4, KEY = GROUPS * STRIDE, GAINS = U * KEY, UPDATE = U * (D + V) + 1;
-    __shared__ float updates[REPLAYED][GAINS + U * V + 1];
+    using Back = Replay<D, V, U, GROUPS>;
+    __shared__ float updates[REPLAYED][Back::FLOATS];
     const int head = blockIdx.x, tid = threadIdx.x, lane = tid % 32, group = lane / COLUMNS;
     const int column = tid / 32 * COLUMNS + lane % COLUMNS;
     // The head's part of a token's changes, and the floats from it to the next token's.
     const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
     const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
-    for (int i = tid; i < tokens * UPDATE; i += THREADS) {
-        const int t = i / UPDATE, at = i % UPDATE, r = at % D;
-        const int to = at < U * D ? at / D * KEY + r / ROWS * STRIDE + r % ROWS : GAINS + at - U * D;
-        updates[t][to] = change[t * to_next + ALL + at];
-    }
+    Back::stage(updates, change, to_next, tokens);
 #pragma unroll
     for (int n = 0; n < PASSES; ++n) {
         const int c = tid + n * THREADS;
@@ -389,18 +462,7 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
         m[r] = state[matrix + r * MATRIX_ROW<V, U>];
     }
     __syncthreads();
-    for (int t = 0; t < tokens; ++t) {
-        const float decay = updates[t][GAINS + U * V];
-#pragma unroll
-        for (int u = 0; u < U; ++u) {
-            const float delta = updates[t][GAINS + u * V + column];
-            const float* const k = &updates[t][u * KEY + group * STRIDE];
-#pragma unroll
-            for (int r = 0; r < ROWS; ++r) {
-                m[r] = fmaf(k[r], delta, u == 0 ? m[r] * decay : m[r]);
-            }
-        }
-    }
+    Back::run(m, updates, group, column, tokens);
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         next_state[matrix + r * MATRIX_ROW<V, U>] = m[r];

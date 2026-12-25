@@ -11,7 +11,7 @@ use super::memory;
 use super::moe::{FEW, Started};
 use super::streams::{Read, TokenStreams};
 use crate::attention::{AttentionKernels, GROUP_DIM};
-use crate::delta::{Delta, DeltaSteps};
+use crate::delta::{Delta, DeltaState, DeltaSteps};
 use crate::drafting::behind;
 use crate::drafting::next_token::{NextNotes, NextRows};
 use crate::experts;
@@ -109,6 +109,17 @@ struct NextState {
     rows: NextRows,
 }
 
+impl Remembered {
+    /// Each delta net's state, and the steps of its last pass where it has room for them.
+    fn deltas(&mut self) -> impl Iterator<Item = (&mut DeltaSteps, &mut DeltaState)> {
+        let layers = self.layers.iter_mut().zip(&mut self.steps);
+        layers.filter_map(|(state, steps)| match (state, steps) {
+            (LayerState::Delta(state), Some(steps)) => Some((steps, state)),
+            _ => None,
+        })
+    }
+}
+
 impl Parts for Remembered {
     type Notes = NextNotes;
 
@@ -123,6 +134,7 @@ impl Parts for Remembered {
     }
 
     fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        DeltaSteps::walked(self.steps.iter_mut().flatten(), walk);
         for layer in &mut self.layers {
             layer.walk(next, walk)?;
         }
@@ -579,7 +591,8 @@ impl<'a> Model<'a> {
             reaches,
             start,
             states: layers,
-            steps: if back { steps } else { &mut [] },
+            steps,
+            back,
             streams: TokenStreams::new(streams, self.head.width()),
         };
         let mut none = LookedUp::new(gpu, held.lane(), []);
@@ -676,14 +689,18 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        let layers = held.layers.iter_mut().zip(&held.steps);
-        let back = layers.filter_map(|(state, steps)| match (state, steps) {
-            (LayerState::Delta(state), Some(steps)) => Some((steps, state)),
-            _ => None,
-        });
-        self.delta.take_back(back, kept.len())?;
+        self.delta.go_back(held.deltas(), kept.len())?;
         held.notes.passed(&kept);
         Ok(true)
+    }
+
+    /// Has the delta nets' states stand where `sequence` does, for what reads them but a pass.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work; the sequence is then of no use.
+    pub fn settle_states(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        self.delta.settle(sequence.parts_mut().deltas())
     }
 
     /// Has the next-token layer read what it has yet to of the trunk's rows that `sequence` keeps,
@@ -758,6 +775,7 @@ impl<'a> Model<'a> {
             start: read.start,
             states: slice::from_mut(state),
             steps: &mut [],
+            back: false,
             streams: TokenStreams::new(streams, next.head.width()),
         };
         if let Some(waiting) = pass.start_block(&next.layer, held)? {
@@ -791,8 +809,10 @@ struct Pass<'p, 'a> {
     start: usize,
     /// By layer from the first, the sequence's state.
     states: &'p mut [LayerState],
-    /// By layer from the first, the room for a delta net's steps, where it can be taken back inside.
+    /// By layer from the first, the room for a delta net's steps.
     steps: &'p mut [Option<DeltaSteps>],
+    /// Whether it can be taken back inside.
+    back: bool,
     streams: TokenStreams<'p>,
 }
 
@@ -802,6 +822,7 @@ impl<'p, 'a> Pass<'p, 'a> {
         let (model, at) = (self.model, mixed.number - self.first);
         let (kernels, delta, config) = (&model.kernels, &model.delta, &model.config);
         let steps = self.steps.get_mut(at).and_then(Option::as_mut);
+        let steps = steps.and_then(|steps| steps.for_call(self.back));
         let state = (&mut self.states[at], steps);
         let streams = (&mut self.streams, x);
         mixed.run(kernels, delta, config, state, streams, self.start)

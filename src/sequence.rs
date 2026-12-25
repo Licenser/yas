@@ -794,6 +794,18 @@ enum Doing<'w> {
 }
 
 impl Walk<'_> {
+    /// Whether it copies what states hold.
+    #[must_use]
+    pub const fn copies_states(&self) -> bool {
+        matches!(self.doing, Doing::Mark { .. } | Doing::Save { .. })
+    }
+
+    /// Whether it gives states what they held elsewhere.
+    #[must_use]
+    pub const fn replaces_states(&self) -> bool {
+        matches!(self.doing, Doing::Back { .. } | Doing::Load { .. })
+    }
+
     /// Does it to `part`, which holds what the first `at` positions leave.
     ///
     /// # Errors
