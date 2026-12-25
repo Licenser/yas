@@ -1078,6 +1078,23 @@ proptest! {
     }
 }
 
+/// Tokens that fit one tile of 128 keep the tiles of 32 and of 128 tokens on any count of rows: a
+/// tile of 256 tokens takes as many blocks for them. 262,144 rows are 2048 tiles of rows.
+#[test]
+fn tokens_of_one_tile_keep_the_smaller_tiles() {
+    for (tokens, blocks) in [
+        (9, None),
+        (32, None),
+        (33, None),
+        (128, None),
+        (129, Some(2048)),
+        (256, Some(2048)),
+        (257, Some(4096)),
+    ] {
+        assert_eq!(wider_blocks(2048, tokens, 3, 68), blocks, "{tokens} tokens");
+    }
+}
+
 /// On a GPU of 68 multiprocessors, a launch takes the tiles of 256 tokens where those were timed
 /// faster on a 2080 Ti: from three rounds of its blocks of the tiles of 128 tokens on.
 #[test]

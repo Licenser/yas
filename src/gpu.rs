@@ -4702,11 +4702,12 @@ fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
 }
 
 /// The blocks that `count` tokens on `row_tiles` tiles of rows take in tiles of [`INT8_WIDER`]
-/// tokens, where their blocks in tiles of [`int8_tile`] tokens fill a GPU's `multiprocessors`
-/// `rounds` times or more: from there the larger tiles run sooner.
+/// tokens, where they fill more than one tile of [`INT8_WIDE`] and their blocks of those tiles
+/// fill a GPU's `multiprocessors` `rounds` times or more: from there the larger tiles run sooner.
 fn wider_blocks(row_tiles: u32, count: u32, rounds: u32, multiprocessors: u32) -> Option<u32> {
-    let wide = row_tiles * count.div_ceil(int8_tile(count));
-    (wide >= rounds * multiprocessors).then(|| row_tiles * count.div_ceil(INT8_WIDER))
+    let wide = row_tiles * count.div_ceil(INT8_WIDE);
+    (count > INT8_WIDE && wide >= rounds * multiprocessors)
+        .then(|| row_tiles * count.div_ceil(INT8_WIDER))
 }
 
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
