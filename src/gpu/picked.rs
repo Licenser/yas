@@ -177,8 +177,13 @@ impl Picked {
         };
         let shared = tables + count / self.per_row * Sums::Single.staged_bytes(cols) + noted;
         let narrow = !cols.is_multiple_of(64 * 8);
-        let (lanes, most) = if narrow { (4, FOUR_LANES) } else { (8, WIDE) };
-        ((NARROW..most).contains(&cols)
+        let (lanes, takes) = if narrow {
+            (4, cols < FOUR_LANES)
+        } else {
+            (8, cols < WIDE || packed_lanes(cols) == 8)
+        };
+        (takes
+            && cols >= NARROW
             && cols.is_multiple_of(64 * lanes)
             && rows.is_multiple_of(32 / lanes)
             && count <= MOST

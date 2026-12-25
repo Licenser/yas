@@ -195,6 +195,27 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
     }
 }
 
+/// Rows that eight lanes divide spread up to 4,096 columns, and beyond where packed ones take eight lanes too.
+#[test]
+fn rows_spread_by_their_width() {
+    let spread = |cols: usize| {
+        let picked = Picked {
+            cols,
+            ..FLASH_NEXT_GATES
+        };
+        matches!(picked.by(IQ2_S, ROOM), PickedBy::Spread { .. })
+    };
+    let widths: Vec<usize> = (256..=8192)
+        .step_by(256)
+        .filter(|&cols| spread(cols))
+        .collect();
+    let up_to_4096 = [768, 1024, 1280, 1536, 2048, 2560, 3072, 3584];
+    assert_eq!(
+        widths,
+        [&up_to_4096[..], &[4608, 5632, 6656, 7680]].concat()
+    );
+}
+
 /// Matrices spread where a block has the shared memory for it, to the byte, and warps take whole rows.
 #[test]
 fn matrices_spread_where_a_block_holds_what_they_need() {
