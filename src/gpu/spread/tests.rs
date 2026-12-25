@@ -1,8 +1,9 @@
-use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches};
+use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches, same_tokens};
 use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
-    FEW_TOKENS, Form, Gpu, GpuMatrix, Roundings, TokenPicks, each_architecture, gpu_of, spreading,
+    FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, TokenPicks, each_architecture,
+    gpu_of, spreading,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -14,6 +15,31 @@ use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
+
+/// Pieces read the same tokens where all name one run of rows, for single sums of as many pieces as a
+/// launch takes, with products row after row.
+#[test]
+fn only_pieces_of_one_run_read_the_same_tokens() {
+    let piece = |rows: &[u32]| Piece {
+        at: 0,
+        out: 0,
+        rows: rows.to_vec(),
+    };
+    let run = [piece(&[3, 4, 5]), piece(&[3, 4, 5])];
+    let many: Vec<Piece> = (0..=MOST_MATRICES).map(|_| piece(&[1])).collect();
+    assert_eq!(same_tokens(Sums::Single, &run, 1), Some(3));
+    assert_eq!(same_tokens(Sums::Single, &[piece(&[7])], 3), Some(1));
+    assert_eq!(same_tokens(Sums::Single, &many[1..], 1), Some(1));
+    assert_eq!(same_tokens(Sums::Single, &many, 1), None);
+    assert_eq!(same_tokens(Sums::Single, &run, 2), None);
+    assert_eq!(same_tokens(Sums::Grouped, &run, 1), None);
+    assert_eq!(same_tokens(Sums::Single, &[piece(&[3, 5])], 1), None);
+    assert_eq!(
+        same_tokens(Sums::Single, &[piece(&[3, 4]), piece(&[4, 5])], 1),
+        None
+    );
+    assert_eq!(same_tokens(Sums::Single, &[], 1), None);
+}
 
 proptest! {
     /// The launches give each matrix its products once, in order: at its address, for its tokens'
@@ -202,6 +228,42 @@ proptest! {
                 let want = gpu.download(&alone).unwrap();
                 prop_assert_eq!(bits(&got[i * rows..(i + 1) * rows]), bits(&want), "row {}", i);
             }
+        }
+    }
+
+    /// Matrices that all read the same run of tokens give each token the floats their own
+    /// single-token kernels give it, whichever row the run starts at.
+    #[test]
+    fn one_run_of_tokens_gives_the_single_token_kernels(
+        architecture in spreading(&DENSE),
+        kinds in vec(select(DENSE.to_vec()), 1..=3),
+        rows in (1..5_usize).prop_map(|warps| warps * 8),
+        cols in select(vec![256_usize, 2304, 3072]),
+        count in 1..=MOST,
+        from in 0..3_usize,
+        seed in any::<u64>(),
+    ) {
+        let Some(architecture) = architecture else { return Ok(()) };
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let on = matrices(gpu, &kinds, (rows, cols), &mut rng);
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        prop_assert!(on.iter().all(|m| gpu.one_row_spread(&[*m], count).is_some()));
+        // Each matrix's products of the run lie one after another.
+        let spans: Vec<(usize, usize)> = (0..on.len()).map(|m| (m * count, count)).collect();
+        let x = tokens(from + count, cols, &mut rng);
+        let rounded = rows_for(gpu, &on, &gpu.upload(&x).unwrap(), cols);
+        let rounded = |kind: WeightType| &**rounded.get(kind.rounding());
+        let mut out = gpu.zeros(on.len() * count * rows).unwrap();
+        let to = &mut out.slice_mut(..);
+        gpu.spread_products(Sums::Single, &on, (&spans, 1), |i| from + i % count, &rounded, to)
+            .unwrap();
+        let got = gpu.download(&out).unwrap();
+        for (i, got) in got.chunks_exact(rows).enumerate() {
+            let token = &x[(from + i % count) * cols..][..cols];
+            let mut alone = gpu.zeros(rows).unwrap();
+            on[i / count].apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
+            prop_assert_eq!(bits(got), bits(&gpu.download(&alone).unwrap()), "row {}", i);
         }
     }
 

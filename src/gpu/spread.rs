@@ -4,7 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, Kind, MatrixTable, OfKind, TokenPicks, int8_row_bytes};
+use super::{
+    Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, TokenPicks,
+    int8_row_bytes,
+};
 use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
@@ -175,6 +178,18 @@ struct Piece {
     out: u32,
     /// Its tokens' int8 rows.
     rows: Vec<u32>,
+}
+
+/// The tokens that every one of `pieces` reads, where the kernel of matrices that read the same
+/// tokens gives their products: single sums of up to [`MOST_MATRICES`] pieces that read one run of
+/// rows, a token's products in the row after the last one's.
+fn same_tokens(sums: Sums, pieces: &[Piece], step: usize) -> Option<usize> {
+    let rows = &pieces.first()?.rows;
+    let run = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    let same = pieces.iter().all(|piece| piece.rows == *rows);
+    let takes =
+        sums == Sums::Single && pieces.len() <= MOST_MATRICES && (step == 1 || rows.len() == 1);
+    (takes && run && same).then_some(rows.len())
 }
 
 /// A launch's matrices, in groups of as many matrices and staged rows each, which share out the
@@ -388,11 +403,13 @@ impl Gpu {
                 (self.spreading(sums, kind, (rows, cols))).expect("a shape that spreads");
             let mut read = Vec::new();
             let mut pieces = Vec::new();
+            let mut its = Vec::new();
             for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
                 if matrix.kind != Kind::Rows(kind) || tokens == 0 {
                     continue;
                 }
                 assert_eq!((matrix.rows(), matrix.cols()), (rows, cols), "one shape");
+                its.push(*matrix);
                 let last = first + (tokens - 1) * step;
                 assert!(out.len() >= (last + 1) * rows, "a row of products a token");
                 let (base, sync) = matrix.memory.device_ptr(&self.stream);
@@ -411,6 +428,13 @@ impl Gpu {
                             .collect(),
                     }
                 }));
+            }
+            let together = same_tokens(sums, &pieces, step)
+                .and_then(|tokens| self.one_row_spread(&its, tokens));
+            if let Some(spread) = together {
+                // The rows of matrices that read the same tokens come sooner from their own kernel.
+                self.launch_together(spread, (&pieces, like), x, out)?;
+                continue;
             }
             for launch in launches(&pieces, spreading.most_rows) {
                 let ones = launch.matrices == launch.picks();
@@ -487,6 +511,60 @@ impl Gpu {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+
+    /// The blocks of a launch of [`Gpu::one_row_spread`]'s kernel, each with `shared` bytes of shared
+    /// memory.
+    pub(super) fn one_row_blocks(&self, shared: usize) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (self.multiprocessors, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
+        }
+    }
+
+    /// Runs `kernel`, of [`Gpu::one_row_spread`] with `shared` bytes of shared memory a block, for
+    /// `pieces` of matrices of the shape of `like`, which all read the same run of rows of `x`.
+    fn launch_together<T: DeviceRepr>(
+        &self,
+        (kernel, shared): (&Kernel, usize),
+        (pieces, like): (&[Piece], &GpuMatrix),
+        x: &Slice<T>,
+        out: &mut ViewMut<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, tokens) = (like.rows(), &pieces[0].rows);
+        let (base, written) = out.device_ptr_mut(&self.stream);
+        let mut table = OneRow {
+            at: [0; MOST_MATRICES],
+            out: [0; MOST_MATRICES],
+            rows: [0; MOST_MATRICES],
+            first: [i32::MAX; MOST_MATRICES],
+        };
+        for (m, piece) in pieces.iter().enumerate() {
+            table.at[m] = piece.at;
+            table.out[m] = base + (piece.out as usize * rows * size_of::<f32>()) as u64;
+            table.rows[m] = like.rows;
+            table.first[m] = i32::try_from(m * rows).expect("rows fit in i32");
+        }
+        let first = tokens[0] as usize * Sums::Single.row_bytes(like.cols()) / size_of::<T>();
+        let x = x.slice(first..);
+        let count = i32::try_from(tokens.len()).expect("a few tokens fit in i32");
+        let all_rows = i32::try_from(pieces.len() * rows).expect("rows fit in i32");
+        let mut launch = self.launcher(&kernel.function);
+        launch
+            .arg(&table)
+            .arg(&x)
+            .arg(&like.cols)
+            .arg(&count)
+            .arg(&all_rows);
+        self.timed(kernel.name, pieces.len() * like.at.len(), || {
+            // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
+            // each piece's products of its tokens, which `out` holds.
+            unsafe { launch.launch(self.one_row_blocks(shared)) }?;
+            Ok(())
+        })?;
+        drop(written);
+        Ok(())
     }
 
     /// Runs `launch` of matrices of the shape of `like` with `shared` bytes of shared memory a

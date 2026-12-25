@@ -2283,12 +2283,7 @@ impl Gpu {
             held.extend([read, written]);
         }
         let config = match spread {
-            Some((_, shared)) => LaunchConfig {
-                grid_dim: (self.multiprocessors, 1, 1),
-                block_dim: (spread::THREADS, 1, 1),
-                shared_mem_bytes: u32::try_from(shared)
-                    .expect("a block's shared memory fits in u32"),
-            },
+            Some((_, shared)) => self.one_row_blocks(shared),
             None => LaunchConfig {
                 grid_dim: (each, 1, 1),
                 block_dim: (kernel.threads, 1, 1),
