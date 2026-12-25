@@ -1,5 +1,6 @@
 use super::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::{Choice, ExpertId, Pick, each_pick};
+use crate::tokens::TokenCount;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -31,7 +32,7 @@ proptest! {
             prop_assert!(lists.weights[listed].iter().eq(group.iter().map(|pick| &pick.2)));
         }
         let mut most = 1;
-        let (order, each) = lists.by_token(routes.len());
+        let (order, each) = lists.by_token(TokenCount::of(routes.len()));
         prop_assert_eq!(order.len(), routes.len() * each);
         for (token, order) in order.chunks_exact(each).enumerate() {
             let its = (0_u32..).zip(lists.rows.iter()).filter(|&(_, &row)| row as usize == token);
@@ -59,7 +60,7 @@ proptest! {
             .filter(|group| !left_out.contains(&group[0].0.0))
             .collect();
         let want: BTreeSet<usize> = groups.iter().copied().flatten().map(|pick| pick.1).collect();
-        let picked = PickedTokens::of(&groups, routes.len());
+        let picked = PickedTokens::of(&groups, TokenCount::of(routes.len()));
         prop_assert!(picked.tokens.iter().map(|&token| token as usize).eq(want.iter().copied()));
         for (row, &token) in want.iter().enumerate() {
             prop_assert_eq!(picked.row(token), row);

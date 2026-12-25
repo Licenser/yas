@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::experts::{ExpertId, Pick};
+use crate::tokens::TokenCount;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::thread::LocalKey;
@@ -134,7 +135,8 @@ impl PicksByExpert {
 
     /// The picks of each of `tokens` tokens in the order they add up, as many entries for each as this
     /// gives beside them, [`u32::MAX`] past a token's last.
-    pub(super) fn by_token(&self, tokens: usize) -> (List<u32>, usize) {
+    pub(super) fn by_token(&self, tokens: TokenCount) -> (List<u32>, usize) {
+        let tokens = tokens.0 as usize;
         let mut counts = List::of_words();
         counts.resize(tokens, 0);
         for &token in self.rows.iter() {
@@ -166,9 +168,9 @@ pub(super) struct PickedTokens {
 
 impl PickedTokens {
     /// Those of a pass of `tokens` tokens that `groups` are the picks of.
-    pub(super) fn of(groups: &[&[Pick]], tokens: usize) -> Self {
+    pub(super) fn of(groups: &[&[Pick]], tokens: TokenCount) -> Self {
         let mut rows = List::of_words();
-        rows.resize(tokens, u32::MAX);
+        rows.resize(tokens.0 as usize, u32::MAX);
         for (_, token, _) in groups.iter().copied().flatten() {
             rows[*token] = 0;
         }

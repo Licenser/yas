@@ -15,6 +15,7 @@ use crate::gpu::{
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::rows::{Activated, RowKernels};
+use crate::tokens::TokenCount;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -340,7 +341,7 @@ impl<'a> Moe<'a> {
             })
             .collect();
         let routes: Vec<Vec<Choice>> = chosen.chunks_exact(used).map(<[_]>::to_vec).collect();
-        let picks = self.counted(each_pick(&routes), routes.len());
+        let picks = self.counted(each_pick(&routes), TokenCount::of(routes.len()));
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
         self.tell_placed(&groups, routes.len(), &spread, &[]);

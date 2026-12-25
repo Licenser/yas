@@ -1164,7 +1164,7 @@ impl<'g> OnHost<'g> {
         let gpu = kernels.gpu;
         let floats = x.floats().expect("the tokens in f32");
         let tokens = x.len() / dim;
-        let listed = PickedTokens::of(groups, tokens);
+        let listed = PickedTokens::of(groups, TokenCount::of(tokens));
         if listed.tokens.len() == tokens {
             let rows = gpu.queue_download(floats)?;
             let listed = Listed(None);
@@ -1276,9 +1276,13 @@ impl<'a> Moe<'a> {
 
     /// The picks of `tokens` tokens that `chosen` gives in their order, as [`by_expert`] lists them, each
     /// expert's counted with those of its kind of pass.
-    fn counted(&self, chosen: impl Iterator<Item = Pick> + Clone, tokens: usize) -> List<Pick> {
+    fn counted(
+        &self,
+        chosen: impl Iterator<Item = Pick> + Clone,
+        tokens: TokenCount,
+    ) -> List<Pick> {
         let picks = by_expert(chosen, self.routed.count());
-        let pass = PickedIn::of(tokens);
+        let pass = PickedIn::of(tokens.0 as usize);
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
             self.routed.count_picks(group[0].0, Picks(picked), pass);
@@ -1309,7 +1313,7 @@ impl<'a> Moe<'a> {
     fn picks_of(
         &self,
         routing: Routing,
-        tokens: usize,
+        tokens: TokenCount,
         spread: &Spread,
     ) -> Result<List<Pick>, GpuError> {
         match routing {
@@ -1359,7 +1363,7 @@ impl<'a> Moe<'a> {
             "whole tokens"
         );
         let routes = self.router.route(by);
-        let picks = self.counted(each_pick(&routes), routes.len());
+        let picks = self.counted(each_pick(&routes), TokenCount::of(routes.len()));
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
@@ -1464,7 +1468,7 @@ impl<'a> Moe<'a> {
         } = early;
         #[cfg(feature = "glados-program")]
         program::queued(gpu);
-        let picks = self.picks_of(routing, tokens, &spread)?;
+        let picks = self.picks_of(routing, TokenCount::of(tokens), &spread)?;
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
         spread.bring(&groups)?;
@@ -2021,7 +2025,7 @@ impl<'a> Moe<'a> {
         let by_pick = (downs.iter().zip(spans).filter(|_| several))
             .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
             .flatten();
-        let (order, per_token) = picks.by_token(tokens);
+        let (order, per_token) = picks.by_token(TokenCount::of(tokens));
         let weights = picks.weights.iter().copied();
         let sent = Weighed::sent(gpu, weights, by_pick, order.iter().copied())?;
         let activated = activated_rows(
