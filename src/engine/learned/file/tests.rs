@@ -97,3 +97,22 @@ fn a_model_is_named_by_its_file_whichever_shard_it_is() {
         assert_eq!(name(Path::new(path)), expected);
     }
 }
+
+/// A file that its owner alone may read, as settings with a key are, stays so.
+#[test]
+#[cfg(unix)]
+fn a_replaced_file_keeps_who_may_read_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "before").unwrap();
+    for mode in [0o600, 0o640] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        super::replace(&path, b"after").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+}

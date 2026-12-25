@@ -134,12 +134,15 @@ impl File {
     }
 }
 
-/// Replaces the file at `path` with one of `bytes`, written whole beside it first, under a name that another
-/// yas does not write to.
+/// Replaces the file at `path` with one of `bytes` that the same users may read and write, written whole beside it
+/// first, under a name that another yas does not write to.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(".{}.tmp", process::id()));
     let mut file = fs::File::create(&beside)?;
+    if let Ok(before) = fs::metadata(path) {
+        file.set_permissions(before.permissions())?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&beside, path)
