@@ -8,11 +8,13 @@
 #include "../spread_picked.cuh"
 
 // Q5_K's tiles of 32 tokens of many matrices take ordinary loads: 13 to 38% sooner on an A40.
+// TODO: time these ordinary loads on an Ada and on a Blackwell card: both run this module.
 template <>
 struct ManyLevels<Ampere, Q5KLevels> {
     using Type = Q5KPlainLevels;
 };
 
+// TODO: time `INT8_WIDER_PRODUCTS` on an Ada and on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
 INT8_PRODUCTS(Ampere, iq1_m, Iq1MLevels)

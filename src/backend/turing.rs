@@ -20,7 +20,7 @@ const DECODED_FROM: usize = 512;
 const DECODED_SHARED: u32 = 2 * 2 * 128 * 32 * 2;
 
 /// [`Many::Decoded`] of `$kind`.
-// TODO: tiles of 256 tokens for these types' launches below `DECODED_FROM`.
+// TODO: for the int8 types, tiles of 256 tokens below `DECODED_FROM`, of 192 where 256 take over a block's 64 KB.
 macro_rules! decoded {
     ($kind:ident) => {
         pastey::paste! {

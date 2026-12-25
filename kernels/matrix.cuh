@@ -2193,7 +2193,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         if (decodes) {
             Levels::decode(blocks, step * 128 + half * 64, q, d, m);
         }
-        // TODO: tiles of 32 tokens, a block a multiprocessor, ran 11 to 16% sooner through `decode` on an A40.
+        // TODO: an entry of 32 tokens through `decode` for launches of a block a multiprocessor: 11 to 16% less on an A40.
         // TODO: time Q8_0's and Q8_F32's levels as chunks.
         if constexpr (Arch::CHUNKED_LEVELS && Int8Levels<Levels>) {
             // The levels are the matrix's bytes: thread `i` copies chunk `i` of the tile, 8 chunks a row.
@@ -2225,7 +2225,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         Arch::copies_landed();
         __syncthreads();
         if (wm < count) {
-            // TODO: fragments by `ldmatrix` : S8_K's experts of 768 x 4,096 ran 7.5 to 8.8% sooner on an A40.
+            // TODO: Ampere's `int8_grouped_<type>_128` with fragments by `ldmatrix` : S8_K and S3_K 6 to 11% less on an A40.
 #pragma unroll 1
             for (int h = 0; h < SCALES; ++h) {
                 uint32_t b[N_TILES][2];
