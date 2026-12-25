@@ -8,6 +8,7 @@
 - Every kernel exists for every architecture: the CPU and each supported GPU architecture.
 - Keep unit tests in their own file (`src/foo/tests.rs`, declared with `#[cfg(test)] mod tests;`), apart from the code.
 - Test our code, not that a library works.
+- A new test that needs a GPU goes into `.github/needs-gpu.txt` by its full name: CI has no GPU and skips the tests named there.
 - Putting work off is fine, but only with a `// TODO:` comment in the place where the change was skipped; `grep '// TODO:'` is the list.
 - No merge commits only clean fast forward, rebaser then FF merge.
 
