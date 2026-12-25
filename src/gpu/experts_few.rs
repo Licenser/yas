@@ -112,13 +112,23 @@ fn staged_bytes(sums: Sums, kind: WeightType, cols: usize) -> usize {
     (sums.row_bytes(cols) + sums_bytes).next_multiple_of(128) + 16
 }
 
+/// Bytes of shared memory that a warp's rows take, `columns` of a matrix of `kind` at a time: a level a column, and a
+/// scale with a minimum for each of the kernels' `Levels::SCALE` columns.
+const fn warp_bytes(kind: WeightType, columns: usize) -> usize {
+    let scaled = match kind {
+        WeightType::Q2_K | WeightType::Q3_K | WeightType::Q6_K => 16,
+        _ => 32,
+    };
+    WARP_ROWS as usize * (columns + columns / scaled * size_of::<[f32; 2]>())
+}
+
 /// Shared memory of one of `blocks` with `tokens` tokens for a matrix of `kind` with `cols` columns.
 fn shared_bytes<K>(
     blocks: &FewBlocks<K>,
     (sums, kind, cols): (Sums, WeightType, usize),
     tokens: usize,
 ) -> Bytes {
-    let warps = blocks.warps.0 as usize * blocks.warp_bytes.0;
+    let warps = blocks.warps.0 as usize * warp_bytes(kind, blocks.columns);
     let staged = tokens * staged_bytes(sums, kind, cols);
     Bytes(blocks.tables.0 + warps + staged + POSITIVE)
 }

@@ -216,8 +216,9 @@ pub(crate) struct FewBlocks<K = Entry> {
     pub(crate) most: TokenCount,
     /// The warps of a block, each of 16 rows.
     pub(crate) warps: Warps,
-    /// Shared memory that each warp's rows take, that a block's tables take, and that a block takes at most.
-    pub(crate) warp_bytes: Bytes,
+    /// Columns of its rows that a warp decodes into shared memory at a time.
+    pub(crate) columns: usize,
+    /// Shared memory that a block's tables take, and that a block takes at most.
     pub(crate) tables: Bytes,
     pub(crate) shared: Bytes,
 }
@@ -252,7 +253,7 @@ impl ExpertsFew {
                 kernel: load(blocks.kernel)?,
                 most: blocks.most,
                 warps: blocks.warps,
-                warp_bytes: blocks.warp_bytes,
+                columns: blocks.columns,
                 tables: blocks.tables,
                 shared: blocks.shared,
             })

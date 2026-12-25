@@ -83,7 +83,7 @@ const FEW_128: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_128,
     most: TokenCount(8),
     warps: Warps(8),
-    warp_bytes: kib(3),
+    columns: 128,
     tables: Bytes(0),
     shared: Bytes(usize::MAX),
 };
@@ -91,7 +91,7 @@ const FEW_128: FewBlocks = FewBlocks {
 /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
 const FEW_256: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_256,
-    warp_bytes: kib(6),
+    columns: 256,
     ..FEW_128
 };
 

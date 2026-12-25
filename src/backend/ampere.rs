@@ -79,7 +79,7 @@ const FEW_128: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_128,
     most: TokenCount(32),
     warps: Warps(8),
-    warp_bytes: kib(3),
+    columns: 128,
     tables: Bytes(0),
     shared: Bytes(usize::MAX),
 };
@@ -88,7 +88,7 @@ const FEW_128: FewBlocks = FewBlocks {
 const FEW_256: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_256,
     most: TokenCount(16),
-    warp_bytes: kib(6),
+    columns: 256,
     ..FEW_128
 };
 
@@ -260,9 +260,9 @@ impl Backend for Ampere {
             | WeightType::S6_K
             | WeightType::S3_K
             | WeightType::S2_E8P => {
-                // Timed on an A40: at 640 and 768 columns blocks of 46 KiB outrun those of 50.
+                // Timed on an A40: at 640 and 768 columns blocks of 48 KiB outrun those of 42 and 46.
                 let two_at_once = FewBlocks {
-                    shared: kib(46),
+                    shared: kib(48),
                     ..FEW_128
                 };
                 Some(blocks(two_at_once, FEW_256))
@@ -290,7 +290,7 @@ impl Backend for Ampere {
             kernel,
             most: TokenCount(16),
             warps: Warps(16),
-            warp_bytes: Bytes(0),
+            columns: 0,
             tables: Bytes(tables),
             shared: Bytes(usize::MAX),
         };

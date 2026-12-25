@@ -49,7 +49,7 @@ fn blocks_too_small_for_their_tables_do_not_load() {
         kernel: INT8_EXPERTS_FEW_128,
         most: TokenCount(32),
         warps: Warps(4),
-        warp_bytes: kib(3),
+        columns: 128,
         tables: kib(4),
         shared: kib(100),
     };
