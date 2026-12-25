@@ -4,6 +4,7 @@ use crate::deepseek41::config::{self, ConfigError};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::{Hidden, Model};
 use crate::experts::PlaceId;
+use crate::experts::limits::HALVED_OVER;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::gpu::{Bytes, MATRIX_ALIGN, own_of_each_architecture};
@@ -219,6 +220,36 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
             let logits =
                 |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
             assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+        }
+    }
+}
+
+/// A prompt leaves the experts of a drafter beside the model as hot as if each of its tokens had picked among them.
+#[test]
+fn a_prompt_keeps_a_drafters_experts_hot() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (alone, _) = tiny(&tiny_model, &draft_model);
+    let config = tiny_model.config();
+    let places = Places::new([], Settings::default()).unwrap();
+    let (files, vocab) = (draft_model.gguf(), alone.vocab());
+    let drafter = Drafter::load_among(files, &config, vocab, None, Arc::clone(&places)).unwrap();
+    let model = Model::load_among(tiny_model.gguf(), None, config, TokenCount(64), places).unwrap();
+    let count = |count: usize| f64::from(u32::try_from(count).unwrap());
+    let (rows, used) = (drafter.rows(), count(drafter.settings.stages.moe.used));
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let mut want = 0.0;
+    for prompt in [&tokens[..], &tokens[..3], &tokens[..11]] {
+        model.forward(prompt, &mut model.sequence());
+        // Half as hot after so many tokens, those of a pass counted by the share of all layers it runs.
+        let halvings = count(prompt.len()) / HALVED_OVER;
+        let cooled = (-halvings * count(rows.start) / count(rows.end)).exp2();
+        want = want * cooled + used * (1.0 - (-halvings).exp2());
+        for stage in &model.places().rates()[rows.clone()] {
+            let rate: f64 = stage.iter().sum();
+            assert!(
+                (rate / want - 1.0).abs() < 1e-9,
+                "{rate} picks a token for {want}"
+            );
         }
     }
 }

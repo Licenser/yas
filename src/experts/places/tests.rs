@@ -26,6 +26,8 @@ use crate::stats::ExpertCount;
 use crate::timings::count;
 use crate::tokens::{Position, TokenCount};
 use crate::weights::plan::Plan;
+use proptest::collection::vec;
+use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
@@ -899,31 +901,46 @@ pub(super) fn laid_in<'a>(
     (places, layers)
 }
 
-/// A read leaves the experts of a drafter's layer, which it runs none of, as hot as those of a layer it runs, for the
-/// steps after it; and the plan that readies places for a read counts none of them.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    /// A read leaves a drafter's experts as hot as those of a layer it runs, whether its pass names the drafter's layer or not.
+    #[test]
+    fn a_read_keeps_a_drafters_experts_as_hot_as_the_trunks(
+        reads in vec((2_usize..2_000, 1_usize..=2), 1..5),
+    ) {
+        let files = [layer(960), layer(961)];
+        let (places, _) = laid_in(&files, None, Settings::default(), |_| MEMORY, 1);
+        for (count, rows) in reads {
+            places.pass(None, 0..rows, count, None).unwrap().end().unwrap();
+            let picked = Picked {
+                expert: ExpertId(3),
+                tokens: Picks(u32::try_from(2 * count).unwrap()),
+                first: FirstTokens::default(),
+            };
+            places.state().learn(0, count, vec![picked], false);
+            let rates: Vec<f64> = places.rates().iter().map(|row| row.iter().sum()).collect();
+            let [trunk, drafter] = rates[..] else { panic!("two layers") };
+            prop_assert!((drafter / trunk - 1.0).abs() < 1e-9, "{drafter} for {trunk}");
+        }
+    }
+
+    /// A pass of a drafter's layers alone, which runs their experts, notes no picks but theirs, however long it is.
+    #[test]
+    fn a_pass_of_drafts_heats_no_expert_it_did_not_pick(count in 1_usize..40) {
+        let files = [layer(960), layer(961)];
+        let (places, _) = laid_in(&files, None, Settings::default(), |_| MEMORY, 1);
+        places.pass(None, 1..2, count, None).unwrap().end().unwrap();
+        prop_assert!(places.rates().concat().iter().all(|&rate| rate == 0.0));
+    }
+}
+
+/// A plan that readies places for a read counts no picks of a layer that reads run none of the experts of.
 #[test]
-fn a_read_keeps_a_drafters_experts_as_hot_as_the_trunks() {
+fn a_read_picks_none_of_a_drafters_experts() {
     let files = [layer(960), layer(961)];
     let (places, _) = laid_in(&files, None, Settings::default(), |_| MEMORY, 1);
-    for count in [40, 300] {
-        places.pass(None, 0..2, count, None).unwrap().end().unwrap();
-        let mut state = places.state();
-        let picked = Picked {
-            expert: ExpertId(3),
-            tokens: Picks(u32::try_from(2 * count).unwrap()),
-            first: FirstTokens::default(),
-        };
-        state.learn(0, count, vec![picked], false);
-        let [trunk, drafter] = [0, 1].map(|row| -> f64 {
-            let rates = (0..EXPERTS).map(|id| state.heats.rate((row, ExpertId(id))));
-            rates.sum()
-        });
-        assert!(
-            (drafter / trunk - 1.0).abs() < 1e-9,
-            "{drafter} for {trunk}"
-        );
-        assert_eq!([0, 1].map(|row| state.layer(row).read_picks()), [2, 0]);
-    }
+    let state = places.state();
+    assert_eq!([0, 1].map(|row| state.layer(row).read_picks()), [2, 0]);
 }
 
 /// Half of each layer's experts on disk, the rest in memory.

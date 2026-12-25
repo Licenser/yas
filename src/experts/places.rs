@@ -773,7 +773,9 @@ impl<'a> Places<'a> {
             if step {
                 state.step_heats.pass(tokens, rows.clone());
             } else {
-                state.keep_hot(rows.clone(), tokens);
+                if !looped_alone {
+                    state.keep_hot(rows.clone(), tokens);
+                }
                 if let Some(read) = &mut state.read {
                     read.pass(tokens, rows.len());
                 }
@@ -965,6 +967,16 @@ impl<'a> Places<'a> {
     #[must_use]
     pub(crate) fn picked_in(&self, pass: PickedIn) -> Vec<Vec<f64>> {
         self.state().by_row(|_, layer| layer.routed.picked_in(pass))
+    }
+
+    /// The picks each expert got of a token of late, by rows.
+    #[cfg(test)]
+    pub(crate) fn rates(&self) -> Vec<Vec<f64>> {
+        let state = self.state();
+        state.by_row(|row, layer| {
+            let ids = (0..layer.routed.count()).map(ExpertId);
+            ids.map(|id| state.heats.rate((row, id))).collect()
+        })
     }
 
     /// How often each expert was picked since the last call, by rows.
@@ -2093,10 +2105,9 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Keeps the experts of the layers of `rows` that a read of `tokens` tokens leaves out as hot as the others, as the
-    /// steps after it run them.
+    /// Keeps the experts that a read of `tokens` tokens through `rows` leaves out hot for steps, a drafter's after them too.
     fn keep_hot(&mut self, rows: Range<usize>, tokens: usize) {
-        for row in rows {
+        for row in self.with_looped(rows) {
             let layer = self.layer(row);
             if layer.read_picks() == 0 {
                 self.heats.left_out(row, tokens, layer.used);

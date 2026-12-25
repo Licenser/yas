@@ -262,7 +262,7 @@ impl<'a> State<'a> {
     }
 
     /// `rows` and the rows of the looped layers right after them, which steps through `rows` run once more.
-    fn with_looped(&self, rows: Range<usize>) -> Range<usize> {
+    pub(super) fn with_looped(&self, rows: Range<usize>) -> Range<usize> {
         let joined = self.layers.len().max(rows.end);
         let end = (rows.end..joined).find(|&row| !self.looped(row));
         rows.start..end.unwrap_or(joined)
