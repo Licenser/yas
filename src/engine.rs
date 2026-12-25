@@ -674,6 +674,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// token among it.
     fn save(&mut self, model: &Model) -> Result<SavedConversation<'d, 'a>, GpuError> {
         let sequence = model.saved(&mut self.sequence)?;
+        // TODO: copy what the drafter keeps ahead of time too, in pieces between answers as the sequence.
         let drafts = self.drafts.as_mut().map(Drafting::save).transpose()?;
         Ok(Held {
             sequence,
@@ -927,6 +928,8 @@ impl<'d, 'a> Idle<'d, 'a> {
         let index = choice?;
         let mut conversation = self.gpu.remove(index).conversation;
         if !on_gpu[index].continues {
+            // TODO: let the prompt start beside this conversation where the GPU has room, and copy the rest of it
+            // after the answer: here the prompt waits for all that no copy made ahead holds.
             self.shelve(model, &mut conversation);
         }
         self.answering = conversation.sequence.copied();

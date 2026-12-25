@@ -235,6 +235,8 @@ impl State<'_> {
             return Ok(false);
         }
         let began = Instant::now();
+        // TODO: keep this memory for the next time: locking an expert's takes about 0.6 ms a MiB, for which a
+        // request that comes meanwhile waits.
         let memory = blank(file, gpu)?;
         let places = file.with(memory.matrices(file.iter()));
         let copy = card.copies(row).get(id).expect("a copy in use");

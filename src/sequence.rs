@@ -196,6 +196,8 @@ impl<T: Number> Values<T> {
             return Ok(Bytes(0));
         }
         // New memory comes in the system's small pages: a large one can take longer than the piece waits.
+        // TODO: take large pages, as `host::room_for` does, where /proc/buddyinfo shows them free: a copy made whole on
+        // a prompt's time is slower in small ones.
         saved.reserve(span.len() * size - saved.len());
         match (self, gpu) {
             (Self::Host(values), _) => saved.extend_from_slice(bytes_of(&values[start..end])),
