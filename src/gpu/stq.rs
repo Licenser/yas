@@ -260,27 +260,32 @@ impl StqKernels<'_> {
         let mut tokens = unsafe { self.gpu.unwritten::<f16>(count * cols) }?;
         // SAFETY: the products write every row of each part before `stq_finish` reads them.
         let mut sums = unsafe { self.gpu.unwritten::<f32>(count * rows * parts) }?;
-        self.prepare(&inputs, cols, x, &mut tokens)?;
-        for (name, function, pieces) in [
+        // Every upload goes first, so that the kernels follow each other on the queue.
+        let (inputs, outputs) = (self.gpu.upload(&inputs)?, self.gpu.upload(&outputs)?);
+        let kernels = [
             (c"stq_few", &self.functions.stq_few, few),
             (c"stq_many", &self.functions.stq_many, many),
-        ] {
-            if pieces.is_empty() {
-                continue;
+        ];
+        let mut multiplied = Vec::with_capacity(kernels.len());
+        for (name, function, pieces) in kernels {
+            if !pieces.is_empty() {
+                let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
+                multiplied.push((name, function, bytes, self.gpu.upload(&pieces)?));
             }
+        }
+        self.prepare(&inputs, cols, x, &mut tokens)?;
+        for (name, function, bytes, pieces) in &multiplied {
             let config = LaunchConfig {
                 grid_dim: (fits(rows / ROWS * parts), fits(pieces.len()), 1),
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
-            let pieces = self.gpu.upload(&pieces)?;
             let [rows, cols, parts] = [rows, cols, parts].map(signed);
             let stride = sums.len() as u64 / u64::from(parts.unsigned_abs());
             let mut launch = self.gpu.launcher(function);
-            launch.arg(&pieces).arg(&tokens).arg(&mut sums);
+            launch.arg(pieces).arg(&tokens).arg(&mut sums);
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
-            self.gpu.timed(name, bytes, || {
+            self.gpu.timed(name, *bytes, || {
                 // SAFETY: the blocks read their piece's matrix, held by the caller, and its tokens, and write
                 // each of its tokens' sums of a part once, which `sums` holds.
                 unsafe { launch.launch(config) }?;
@@ -379,17 +384,16 @@ impl StqKernels<'_> {
     /// Scales and rotates the tokens of `x` that `rows` names into the rows of `tokens`, in order.
     fn prepare(
         &self,
-        rows: &[Row],
+        rows: &Slice<Row>,
         cols: usize,
         x: &Slice<f32>,
         tokens: &mut Slice<f16>,
     ) -> Result<(), GpuError> {
         let config = by_row(rows.len(), cols);
-        let rows = self.gpu.upload(rows)?;
         let bytes = tokens.len() * size_of::<f32>();
         let cols = signed(cols);
         let mut launch = self.gpu.launcher(&self.functions.stq_prepare);
-        launch.arg(tokens).arg(x).arg(&rows).arg(&cols);
+        launch.arg(tokens).arg(x).arg(rows).arg(&cols);
         self.gpu.timed(c"stq_prepare", bytes, || {
             // SAFETY: the blocks read the tokens that `rows` names, which `x` holds, and the scales of matrices
             // held by the caller, and write a row of `tokens` each, which holds one a name.
@@ -401,17 +405,16 @@ impl StqKernels<'_> {
     /// Adds up the parts of each row of `sums`, rotates and scales it into the row of `out` that `rows` names.
     fn finish(
         &self,
-        rows: &[Row],
+        rows: &Slice<Row>,
         (width, parts): (usize, usize),
         sums: &Slice<f32>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let config = by_row(rows.len(), width);
         let stride = (rows.len() * width) as u64;
-        let rows = self.gpu.upload(rows)?;
         let [width, parts] = [width, parts].map(signed);
         let mut launch = self.gpu.launcher(&self.functions.stq_finish);
-        launch.arg(out).arg(sums).arg(&rows);
+        launch.arg(out).arg(sums).arg(rows);
         launch.arg(&width).arg(&parts).arg(&stride);
         self.gpu.timed(c"stq_finish", sums.num_bytes(), || {
             // SAFETY: the blocks read every part of `sums` and the scales of matrices held by the caller, and
