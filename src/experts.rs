@@ -2204,7 +2204,7 @@ impl<'a> Moe<'a> {
         }
         let landed = Landed::of(x);
         let added = !adds.is_empty();
-        let (mut steps, split) = steps_of(held);
+        let mut steps = steps_of(held);
         let is_down = |step: &&Step| matches!(step, Step::Down { .. });
         let downs = Left::of(steps.iter().filter(is_down).count());
         let adding = Left::of(adds.len());
@@ -2237,18 +2237,17 @@ impl<'a> Moe<'a> {
                         let part = if blocks.is_some() { BLOCK } else { rows };
                         let _ = by_parts[e].set((Parts::of(rows, part), blocks));
                     }
-                    Step::Inner { expert: e, first } => {
+                    Step::Inner { expert: e, rows } => {
                         let (group, matrices) = &held[e];
                         let (inner, down) = (matrices.inner(), &matrices.down);
                         let (tokens, up_tokens) = job.wait(&prepared[e], spin_loop);
                         let tokens = [tokens, up_tokens.as_ref().unwrap_or(tokens)];
-                        let each = inner[0].rows();
-                        let count = split.rows(&inner[0], group.len()).min(each - first);
+                        let (first, count) = (rows.start, rows.len());
                         let activation = self.routed.activation(group[0].0);
                         activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
                         // The task of a part's last rows prepares it as its down's input.
                         let (parts, blocks) = job.wait(&by_parts[e], spin_loop);
-                        parts.there(first..first + count, |part| {
+                        parts.there(rows, |part| {
                             let picks = group.len();
                             let by_row = outs[e][0].read(part.start * picks..part.end * picks);
                             let h = by_token(&by_row, part.len(), picks);
@@ -2264,11 +2263,10 @@ impl<'a> Moe<'a> {
                             }
                         });
                     }
-                    Step::Down { expert: e, first } => {
-                        let (group, Matrices { down, .. }) = &held[e];
+                    Step::Down { expert: e, rows } => {
+                        let down = held[e].1.down;
                         let tokens = job.wait(&down_tokens[e], spin_loop);
-                        let count = split.rows(down, group.len()).min(down.rows() - first);
-                        multiply_rows(*down, first, count, tokens, &outs[e][1]);
+                        multiply_rows(down, rows.start, rows.len(), tokens, &outs[e][1]);
                         downs.one_done();
                     }
                     Step::Add(add) => {
@@ -2368,10 +2366,10 @@ fn unset<T>(count: usize) -> Vec<OnceLock<T>> {
 enum Step<'o> {
     /// An expert's input, prepared for its inner matrices.
     Prepare(usize),
-    /// An expert's inner products from row `first` on, activated as its down's input.
-    Inner { expert: usize, first: usize },
-    /// An expert's down products from row `first` on.
-    Down { expert: usize, first: usize },
+    /// An expert's inner products of `rows`, activated as its down's input.
+    Inner { expert: usize, rows: Range<usize> },
+    /// An expert's down products of `rows`.
+    Down { expert: usize, rows: Range<usize> },
     /// The sums of some of a token's floats, once every down product is there.
     Add(Add<'o>),
 }
@@ -2449,23 +2447,20 @@ fn adds_of<'o>(
 }
 
 /// The steps of the job of the experts `held` in memory, each expert's inner rows before any
-/// down rows, and how the rows split into tasks.
-fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> (Vec<Step<'o>>, Split) {
+/// down rows.
+fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
     let shapes = held
         .iter()
         .flat_map(|(group, m)| m.iter().map(|m| (*m, group.len())));
     let split = Split::new(shapes);
     let mut steps: Vec<Step> = (0..held.len()).map(Step::Prepare).collect();
-    let firsts = |matrix: &Matrix, tokens| (0..matrix.rows()).step_by(split.rows(matrix, tokens));
-    for (expert, (group, matrices)) in held.iter().enumerate() {
-        let firsts = firsts(&matrices.inner()[0], group.len());
-        steps.extend(firsts.map(|first| Step::Inner { expert, first }));
-    }
-    for (expert, (group, matrices)) in held.iter().enumerate() {
-        let firsts = firsts(&matrices.down, group.len());
-        steps.extend(firsts.map(|first| Step::Down { expert, first }));
-    }
-    (steps, split)
+    let inners: Vec<_> = (held.iter().map(|(group, m)| (m.inner()[0], group.len()))).collect();
+    let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, group.len()))).collect();
+    let inner = |(expert, rows)| Step::Inner { expert, rows };
+    let down = |(expert, rows)| Step::Down { expert, rows };
+    steps.extend(split.cut(&inners).into_iter().map(inner));
+    steps.extend(split.cut(&downs).into_iter().map(down));
+    steps
 }
 
 /// The rows, columns of the first matrix, tokens and bytes of the matrices of experts `held`

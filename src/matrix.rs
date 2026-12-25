@@ -20,6 +20,8 @@ use half::f16;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
+use std::mem;
+use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -29,6 +31,11 @@ const TASK_WORK: usize = 16 << 10;
 
 /// Tasks of rows for each thread of the crew, so threads that finish early take from slow ones.
 const TASKS_PER_THREAD: usize = 16;
+
+/// The most work of a task of rows of [`Split::cut`] where an even task is smaller: 128 KiB that a
+/// token reads.
+// TODO: timed on a Threadripper 3960X alone; a CPU whose cores read faster may gain from more.
+const SHARE_WORK: usize = 256 << 10;
 
 /// Whether a product is the quicker over the [`crew`] or on the calling thread alone, by the type of
 /// its matrix and the bytes it reads. A row's products are the same either way.
@@ -51,8 +58,8 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
-/// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks: about
-/// [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
+/// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks: even ones are
+/// about [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
     per_task: usize,
@@ -81,12 +88,33 @@ impl Split {
         }
     }
 
-    /// The rows of a task of `matrix` multiplying `tokens` tokens, whole runs of those that multiply
-    /// together.
+    /// The tasks of `matrices`, each beside how many tokens it multiplies, in their order: a
+    /// matrix's index and some of its rows, whole runs of those that multiply together.
     #[must_use]
-    pub fn rows(self, matrix: &Matrix, tokens: usize) -> usize {
-        let rows = (self.per_task / row_work(matrix, tokens)).max(1);
-        rows.next_multiple_of(matrix.layout.together())
+    pub fn cut(self, matrices: &[(Matrix, usize)]) -> Vec<(usize, Range<usize>)> {
+        let work = |(matrix, tokens): &(Matrix, usize)| matrix.rows() * row_work(matrix, *tokens);
+        let mut left: usize = matrices.iter().map(work).sum();
+        let mut tasks = Vec::new();
+        for (at, (matrix, tokens)) in matrices.iter().enumerate() {
+            let work = row_work(matrix, *tokens);
+            let mut first = 0;
+            while first < matrix.rows() {
+                let rows = (self.share(left) / work).max(1);
+                let rows = rows.next_multiple_of(matrix.layout.together());
+                let rows = rows.min(matrix.rows() - first);
+                tasks.push((at, first..first + rows));
+                first += rows;
+                left -= rows * work;
+            }
+        }
+        tasks
+    }
+
+    /// The work of the next task where `left` is left: a thread's share, so the last tasks are
+    /// small and the threads end together.
+    fn share(self, left: usize) -> usize {
+        let least = (self.per_task / 4).max(TASK_WORK);
+        (left / crew().threads()).clamp(least, self.per_task.max(SHARE_WORK))
     }
 }
 
@@ -692,13 +720,17 @@ impl<'a> Matrix<'a> {
 
     /// Fills `out` with each row's products with `count` `tokens`, over the [`crew`].
     fn spread(&self, count: usize, tokens: &Tokens, out: &mut [f32]) {
-        let rows = Split::new([(*self, count)]).rows(self, count);
-        let tasks = out.chunks_mut((rows * count).max(1)).enumerate();
-        crew().for_each(tasks.collect(), |(task, out): (usize, &mut [f32])| {
-            let (first, held) = (task * rows, out.len() / count);
-            probes::rows_start(first, held, held * self.layout.row_bytes());
-            self.products(first, tokens, out);
-            probes::rows_done(first);
+        let split = Split::new([(*self, count)]);
+        let mut rest = out;
+        let tasks = split.cut(&[(*self, count)]).into_iter().map(|(_, rows)| {
+            let (out, after) = mem::take(&mut rest).split_at_mut(rows.len() * count);
+            rest = after;
+            (rows, out)
+        });
+        crew().for_each(tasks.collect(), |(rows, out)| {
+            probes::rows_start(rows.start, rows.len(), rows.len() * self.layout.row_bytes());
+            self.products(rows.start, tokens, out);
+            probes::rows_done(rows.start);
         });
     }
 }

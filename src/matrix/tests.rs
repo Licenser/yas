@@ -10,6 +10,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::cmp::Reverse;
 
 /// MXFP4's levels by code, as an exponent of 128 scales them: by 1.
 const MXFP4_LEVELS: [f32; 16] = [
@@ -201,28 +202,38 @@ proptest! {
         prop_assert_eq!(bits(&alone), bits(&spread));
     }
 
-    /// Tasks hold about equal work, whichever matrix of a job they are of: a row of twice the
-    /// bytes, or read by twice the tokens, makes a task of about half the rows.
+    /// The tasks of a job hold each row of its matrices once, in order, and none is larger than one
+    /// before it of the same matrix. But for the last of a matrix, they hold from a quarter of an
+    /// even task up to the most of a share.
     #[test]
-    fn tasks_hold_about_equal_work(
-        (rows, blocks) in (200_usize..400, 1_usize..3),
-        [tokens, other] in [1_usize..40, 1_usize..40],
+    fn tasks_are_shares_of_the_work_left(
+        shapes in vec((1_usize..400, 1_usize..12, 1_usize..40), 1..5),
     ) {
-        let matrix = |blocks: usize, bytes| {
-            Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap()
-        };
-        let bytes = vec![0; 4 * rows * blocks * 34];
-        let narrow = matrix(blocks, &bytes[..rows * blocks * 34]);
-        let wide = matrix(4 * blocks, &bytes);
-        let split = Split::new([(narrow, tokens), (wide, other)]);
-        let [a, b] = [(narrow, tokens), (wide, other)].map(|(matrix, tokens)| {
-            let row = matrix.bytes().len() / matrix.rows() * (tokens + 1);
-            (split.rows(&matrix, tokens), row)
-        });
-        // Each takes as many rows as fit the same work, or one.
-        prop_assert!(a.0 >= 1 && b.0 >= 1);
-        prop_assert!(a.0 == 1 || a.0 * a.1 < (b.0 + 1) * b.1, "{a:?} {b:?}");
-        prop_assert!(b.0 == 1 || b.0 * b.1 < (a.0 + 1) * a.1, "{a:?} {b:?}");
+        let bytes = vec![0; 400 * 12 * 34];
+        let matrices: Vec<_> = (shapes.iter())
+            .map(|&(rows, blocks, tokens)| {
+                let bytes = &bytes[..rows * blocks * 34];
+                (Matrix::new(NumberFormat::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap(), tokens)
+            })
+            .collect();
+        let split = Split::new(matrices.iter().copied());
+        let row = |at: usize| shapes[at].1 * 34 * (shapes[at].2 + 1);
+        let work: usize = (0..shapes.len()).map(|at| shapes[at].0 * row(at)).sum();
+        let even = work.div_ceil(super::tasks().0).max(super::TASK_WORK);
+        let tasks = split.cut(&matrices);
+        for (at, (matrix, _)) in matrices.iter().enumerate() {
+            let of_matrix: Vec<_> = (tasks.iter().filter(|task| task.0 == at)).map(|task| task.1.clone()).collect();
+            let held: Vec<usize> = of_matrix.iter().cloned().flatten().collect();
+            prop_assert_eq!(held, (0..matrix.rows()).collect::<Vec<_>>());
+            prop_assert!(of_matrix.is_sorted_by_key(|rows| Reverse(rows.len())));
+            for (task, rows) in of_matrix.iter().enumerate() {
+                let most = even.max(super::SHARE_WORK).max(row(at));
+                prop_assert!(rows.len() * row(at) <= most, "{rows:?} of {at}");
+                let last = task + 1 == of_matrix.len();
+                prop_assert!(last || (rows.len() + 1) * row(at) > even / 4, "{rows:?} of {at}");
+            }
+        }
+        prop_assert!(tasks.is_sorted_by_key(|task| task.0));
     }
 
     /// Rows with an integer product multiply each token quantized to 8 bits.
@@ -314,7 +325,8 @@ proptest! {
                     prop_assert_eq!(bits(got[t * rows + r]), bits(*want));
                 }
             }
-            prop_assert!(Split::new([(matrix, count)]).rows(&matrix, count).is_multiple_of(TURNED));
+            let tasks = Split::new([(matrix, count)]).cut(&[(matrix, count)]);
+            prop_assert!(tasks.iter().all(|(_, rows)| rows.start.is_multiple_of(TURNED)));
         }
     }
 }

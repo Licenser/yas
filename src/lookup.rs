@@ -56,6 +56,7 @@ fn decode<N: Copy + Sync>(
             table.row(row(name), out);
         }
     };
+    // TODO: time look-ups cut by `Split::cut`, as products are.
     let each = Split::decoding(table, names.len());
     // A single task is done sooner than the crew wakes.
     if names.len() <= each {
