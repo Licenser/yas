@@ -39,41 +39,40 @@ of forcing you to select those values upfront.
 Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
 Strata and Maya on my machine (obviously YMMV).
 
-| tok/s on an A40, drafts on | read 3-4K | read 12-16K | answer a question | answer with thinking |
-| -------------------------- | --------: | ----------: | ----------------: | -------------------: |
-| **DeepSeek** ¹             |           |             |                   |                      |
-| yas 0.3.2                  |     2,000 |       2,942 |                67 |                   65 |
-| Maya 1.2.16                |       693 |       1,512 |                46 |                   49 |
-| **Qwen4** ²                |           |             |                   |                      |
-| yas 0.3.2                  |     6,354 |       6,813 |               276 |                  232 |
-| Maya 1.2.16                |     3,597 |       3,877 |               216 |                  175 |
-| Strata 0.2.26              |     3,652 |       4,018 |               214 |                  202 |
-| **Flash-Next** ³           |           |             |                   |                      |
-| yas 0.3.2                  |     3,555 |       3,556 |               203 |                  139 |
-| yas 0.3.2, full drafter ⁴  |     3,537 |       3,605 |               195 |                  138 |
-| Maya 1.2.16                |     2,168 |       2,627 |                69 |                   58 |
-| Strata 0.2.26              |     2,608 |       3,250 |               152 |                  118 |
-| **Mistral 5 Nano** ⁵       |           |             |                   |                      |
-| yas 0.3.2, Maya-S          |     3,743 |       4,133 |                 – |                  151 |
-| Maya 1.2.33, Maya-S        |     2,764 |       2,759 |                 – |                  109 |
-| yas 0.3.2, Compact         |     3,473 |       3,642 |                 – |                  130 |
-| Strata 0.2.35, Compact     |     3,174 |       3,063 |                 – |                  108 |
+| tok/s on an A40                                                           | read 4K | read 16K | generate | 4 at once |
+| ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
+| **DeepSeek** ¹                                                            |         |          |          |           |
+| [yas 0.3.4](https://www.myaibenchmark.com/runs/cg68ff93e8q4)              |   2,149 |    3,062 |       70 |        59 |
+| [Maya 1.2.39](https://www.myaibenchmark.com/runs/3p7c5xhgt7ef)            |     512 |    1,706 |       38 |        35 |
+| **Qwen4** ²                                                               |         |          |          |           |
+| [yas 0.3.4](https://www.myaibenchmark.com/runs/rvjhxxtuc44s)              |   7,289 |    8,135 |      205 |       204 |
+| [Strata 0.2.40](https://www.myaibenchmark.com/runs/y3nxhq7u5n6w)          |   5,079 |    5,815 |      169 |       164 |
+| [Maya 1.2.39](https://www.myaibenchmark.com/runs/nngrn5zeu6mb) ⁴          |   3,901 |    4,257 |      127 |       114 |
+| **Flash-Next** ³                                                          |         |          |          |           |
+| [yas 0.3.4](https://www.myaibenchmark.com/runs/gf39b0jegnpq)              |   3,707 |    4,082 |      146 |       141 |
+| [Strata 0.2.40](https://www.myaibenchmark.com/runs/ukpsz5hwwd9s)          |   2,736 |    3,314 |      116 |       106 |
+| [Maya 1.2.39](https://www.myaibenchmark.com/runs/u4spwtrhj2pp)            |   2,169 |    2,644 |       72 |        75 |
+| **Mistral 5 Nano** ⁵                                                      |         |          |          |           |
+| [yas 0.3.4](https://www.myaibenchmark.com/runs/9vbzt2fedz6t), Maya-S      |   4,879 |    5,427 |      155 |       147 |
+| [Maya 1.2.39](https://www.myaibenchmark.com/runs/3gqkzc1hc1f2), Maya-S ⁴  |   2,995 |    2,934 |       91 |        87 |
+| [yas 0.3.4](https://www.myaibenchmark.com/runs/z28xswek43e2), Compact     |   4,709 |    5,230 |      148 |       142 |
+| [Strata 0.2.40](https://www.myaibenchmark.com/runs/rpvqpgibytz8), Compact |   4,196 |    4,126 |      147 |       144 |
 
 ¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
 [tables](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS),
-[drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE)<br>
+[drafter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)<br>
 ² [Qwen4-35B-A3B-UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_XL),
-[drafter](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf),
-conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 8-bit<br>
+[drafter](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf)<br>
 ³ [Qwen3.8-Flash-Next-UD-IQ2_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ2_XS),
-[drafter](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf),
-conversations kept in 8 bits (`--cache-precision q8`) as in Maya and Strata, whose drafters are 2-bit<br>
-⁴ The 8-bit drafter as downloaded (`--full-drafter-precision`); without the flag yas rounds its experts to 2 bits
-where the model's do not all fit on the GPU, as here<br>
+[drafter](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf)<br>
+⁴ Maya's setup measures drafting on the machine and keeps it off where it changes an answer, as here<br>
 ⁵ Two files, each run by yas and by the engine it was made for:
 [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF/tree/main/Maya-S) with its built-in drafter, and
-[Compact](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) with its DMTP5 drafter; thinking at temperature 0,
-first 512 tokens; answers without thinking were not compared
+[Compact](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) with its DMTP5 drafter
+
+Every row is a run of [myaibench](https://www.myaibenchmark.com) 0.5.0 and links to it: the model thinks and the engine
+keeps its own settings, Strata with a context of 32K tokens in place of its 4K. `generate` is 512 tokens,
+`4 at once` the sum over four requests.
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 
