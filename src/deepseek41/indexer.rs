@@ -8,6 +8,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
+use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, Gpu, GpuError, Slice};
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::ops::{dot, rms_norm};
@@ -15,7 +16,6 @@ use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use std::ops::Range;
-use std::sync::OnceLock;
 
 /// The weights that turn compressed latents into index keys.
 #[derive(Debug)]
@@ -49,8 +49,8 @@ pub struct Indexer<'a> {
     rope_dim: usize,
     norm_eps: f32,
     scale: f32,
-    /// The index keys' norm on the GPU that runs the indexer, once it has run there.
-    norm_on_gpu: OnceLock<Buffer<f32>>,
+    /// The index keys' norm on each GPU that runs the indexer.
+    norm_on_gpu: PerGpu<Buffer<f32>>,
 }
 
 /// Rows each token of a chunk holds on a GPU, `per_token` slots a token, and how many of them.
@@ -226,7 +226,7 @@ impl<'a> Indexer<'a> {
             rope_dim: config.attention.rope_dim,
             norm_eps: config.norm_eps,
             scale,
-            norm_on_gpu: OnceLock::new(),
+            norm_on_gpu: PerGpu::default(),
         }
     }
 
@@ -249,12 +249,7 @@ impl<'a> Indexer<'a> {
         let gpu = kernels.gpu;
         let weights = self.weights.keys.as_ref().expect("a layer that compresses");
         let mut keys = weights.project.apply_on_gpu(gpu, latents)?;
-        let norm = match self.norm_on_gpu.get() {
-            Some(norm) => norm,
-            None => self
-                .norm_on_gpu
-                .get_or_init(|| gpu.upload(&weights.norm).expect("the GPU holds the norm")),
-        };
+        let norm = (self.norm_on_gpu).get(gpu.ordinal(), || gpu.upload(&weights.norm))?;
         let norm = Norm::as_host(norm, self.norm_eps);
         kernels.rows.norm_rows(&mut keys, &norm)?;
         let groups = keys.len() / self.head_dim;

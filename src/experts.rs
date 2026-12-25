@@ -29,6 +29,7 @@ use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
+use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
     GpuMatrix, Int8Rows, Lane, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
@@ -163,8 +164,8 @@ pub struct Router<'a> {
     project: Weights<'a>,
     /// Steers which experts are picked, leaving their weights alone.
     bias: Vec<f32>,
-    /// `bias` on the GPU that runs the blocks, once it routes there.
-    bias_on_gpu: OnceLock<Buffer<f32>>,
+    /// `bias` on each GPU that routes.
+    bias_on_gpu: PerGpu<Buffer<f32>>,
     /// The norms of the rows of `project` on the GPU that holds it, once it routes many tokens.
     norms_on_gpu: OnceLock<Buffer<f32>>,
     picking: Picking,
@@ -289,7 +290,7 @@ impl<'a> Router<'a> {
         Self {
             project,
             bias,
-            bias_on_gpu: OnceLock::new(),
+            bias_on_gpu: PerGpu::default(),
             norms_on_gpu: OnceLock::new(),
             picking,
         }
@@ -380,12 +381,7 @@ impl<'a> Router<'a> {
 
     /// The bias on `gpu`, which routes the tokens.
     pub(crate) fn bias_on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
-        // TODO: keep one for each card, as this gives any card the first one's.
-        if let Some(bias) = self.bias_on_gpu.get() {
-            return Ok(bias);
-        }
-        let bias = gpu.upload(&self.bias)?;
-        Ok(self.bias_on_gpu.get_or_init(|| bias))
+        (self.bias_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.bias))
     }
 
     /// The matrix that scores the experts, when it is on `gpu`.

@@ -7,6 +7,7 @@ mod tests;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
+use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Tokens};
 use crate::ops::rms_norm;
 use crate::rows::Norm;
@@ -14,7 +15,6 @@ use crate::sequence::{Part, Walk};
 use crate::tokens::Position;
 use crate::weights::Weights;
 use std::iter;
-use std::sync::OnceLock;
 
 /// The weights of one layer's compressor.
 #[derive(Debug)]
@@ -35,8 +35,8 @@ pub struct Compressor<'a> {
     rope: Rope,
     rope_dim: usize,
     norm_eps: f32,
-    /// The norm on the GPU that runs the compressor, once it has run there.
-    norm_on_gpu: OnceLock<Buffer<f32>>,
+    /// The norm on each GPU that runs the compressor.
+    norm_on_gpu: PerGpu<Buffer<f32>>,
 }
 
 /// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
@@ -122,7 +122,7 @@ impl<'a> Compressor<'a> {
             ),
             rope_dim: config.attention.rope_dim,
             norm_eps: config.norm_eps,
-            norm_on_gpu: OnceLock::new(),
+            norm_on_gpu: PerGpu::default(),
         }
     }
 
@@ -175,13 +175,7 @@ impl<'a> Compressor<'a> {
             latents
         };
         let groups = latents.len() / width;
-        let norm = match self.norm_on_gpu.get() {
-            Some(norm) => norm,
-            None => self.norm_on_gpu.get_or_init(|| {
-                gpu.upload(&self.weights.norm)
-                    .expect("the GPU holds the norm")
-            }),
-        };
+        let norm = (self.norm_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.weights.norm))?;
         let norm = Norm::as_host(norm, self.norm_eps);
         kernels.rows.norm_rows(&mut latents, &norm)?;
         let first = start.0 as usize / ratio;

@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::deepseek41::config::Config;
+use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Slice};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Table;
@@ -12,7 +13,6 @@ use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::rows::{Match, Ngrams, RowKernels};
 use crate::weights::Weights;
-use std::sync::OnceLock;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
@@ -35,8 +35,8 @@ pub struct Engram<'a> {
     kv: Weights<'a>,
     /// How much each copy's match with its key counts, per copy and value.
     weight: Vec<f32>,
-    /// `weight` on the GPU, copied there at first use.
-    weight_on_gpu: OnceLock<Buffer<f32>>,
+    /// `weight` on each GPU, copied there at first use.
+    weight_on_gpu: PerGpu<Buffer<f32>>,
     /// Which engram layer of the hashes this one reads.
     index: usize,
     copies: usize,
@@ -73,7 +73,7 @@ impl<'a> Engram<'a> {
             table,
             kv,
             weight: gate,
-            weight_on_gpu: OnceLock::new(),
+            weight_on_gpu: PerGpu::default(),
             index: config.layers[..layer].iter().filter(|l| l.engram).count(),
             copies,
             norm_eps: config.norm_eps,
@@ -161,8 +161,7 @@ impl<'a> Engram<'a> {
             "a stream per token"
         );
         let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
-        let weight = (self.weight_on_gpu)
-            .get_or_init(|| gpu.upload(&self.weight).expect("the GPU holds the weight"));
+        let weight = (self.weight_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.weight))?;
         let ngrams = Ngrams {
             keys: keys_and_values.slice(..),
             key_stride: self.kv.rows(),

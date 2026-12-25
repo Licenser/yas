@@ -15,6 +15,7 @@ mod launches;
 #[cfg(feature = "arc")]
 pub mod opencl;
 mod pci;
+pub(crate) mod per_gpu;
 mod picked;
 mod reads;
 mod rounded;
