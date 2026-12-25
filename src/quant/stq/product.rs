@@ -3,7 +3,7 @@
 use super::{Rate, SIDE, TURNED, UNITS, tile, units};
 
 /// What the largest value of a run of a token rounds to: a lane's sum over the run stays below 2^31.
-const LARGEST: f32 = 4095.0;
+pub(super) const LARGEST: f32 = 4095.0;
 
 /// Tiles across a run.
 pub(super) const ACROSS: usize = TURNED / SIDE;
@@ -30,42 +30,10 @@ pub(super) type Run<'a> = (&'a [[i16; SIDE]; ACROSS], f32);
 impl Tokens {
     /// The tokens of `x`, `cols` values each, which are scaled and rotated.
     pub(super) fn new(x: &[f32], cols: usize) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(tokens) = super::avx2::rounded(x, cols) {
-            return tokens;
-        }
-        Self::rounded(x, cols)
-    }
-
-    /// [`Tokens::new`], inlined where it is compiled for the CPU's vector units.
-    #[expect(
-        clippy::inline_always,
-        reason = "takes on the vector units of its caller"
-    )]
-    #[inline(always)]
-    pub(super) fn rounded(x: &[f32], cols: usize) -> Self {
+        let round = rounding();
         let mut values = vec![0; x.len()];
-        let runs = x.as_chunks::<TURNED>().0;
-        let rounded = values.as_chunks_mut::<TURNED>().0.iter_mut();
-        let scales = runs.iter().zip(rounded).map(|(run, values)| {
-            let largest = run.iter().fold(0.0_f32, |most, x| most.max(x.abs()));
-            let inverse = if largest > 0.0 {
-                LARGEST / largest
-            } else {
-                0.0
-            };
-            let inputs = run.as_chunks::<SIDE>().0;
-            for (inputs, values) in inputs.iter().zip(values.as_chunks_mut::<SIDE>().0) {
-                for (value, col) in values.iter_mut().zip(PLACES) {
-                    // The scale bounds every value to 4095.
-                    #[expect(clippy::cast_possible_truncation, reason = "within i16 by the scale")]
-                    let rounded = (inputs[col] * inverse).round_ties_even() as i16;
-                    *value = rounded;
-                }
-            }
-            largest / LARGEST
-        });
-        let scales = scales.collect();
+        let runs = x.as_chunks().0.iter().zip(values.as_chunks_mut().0);
+        let scales = runs.map(|(run, values)| round(run, values)).collect();
         Self {
             values,
             scales,
@@ -88,6 +56,43 @@ impl Tokens {
         let places = self.values.as_chunks::<SIDE>().0.as_chunks::<ACROSS>().0;
         let runs = places.iter().zip(self.scales.iter().copied());
         runs.skip(run).step_by(self.cols / TURNED)
+    }
+}
+
+/// Rounds a run of a token into the last, each 16 inputs in the order of [`PLACES`], and gives its scale.
+pub(super) type Rounding = fn(&[f32; TURNED], &mut [i16; TURNED]) -> f32;
+
+/// The fastest rounding on this CPU.
+pub(super) fn rounding() -> Rounding {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(rounding) = super::avx2::rounding() {
+        return rounding;
+    }
+    rounded
+}
+
+/// The rounding for any CPU.
+pub(super) fn rounded(run: &[f32; TURNED], values: &mut [i16; TURNED]) -> f32 {
+    let largest = run.iter().fold(0.0_f32, |most, x| most.max(x.abs()));
+    let inverse = inverse(largest);
+    let inputs = run.as_chunks::<SIDE>().0;
+    for (inputs, values) in inputs.iter().zip(values.as_chunks_mut::<SIDE>().0) {
+        for (value, col) in values.iter_mut().zip(PLACES) {
+            // The scale bounds every value to 4095.
+            #[expect(clippy::cast_possible_truncation, reason = "within i16 by the scale")]
+            let rounded = (inputs[col] * inverse).round_ties_even() as i16;
+            *value = rounded;
+        }
+    }
+    largest / LARGEST
+}
+
+/// What the values of a run are multiplied by, whose `largest` rounds to [`LARGEST`].
+pub(super) fn inverse(largest: f32) -> f32 {
+    if largest > 0.0 {
+        LARGEST / largest
+    } else {
+        0.0
     }
 }
 

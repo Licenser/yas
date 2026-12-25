@@ -1,9 +1,10 @@
-use super::product::{kernel, portable};
+use super::product::{kernel, portable, rounded, rounding};
 use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::quant::TURNED;
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 
 /// A tile at each rate in order, and the f16 of its weights, a row of outputs to each input, from sushi's
 /// `exl3_pair1_tiles.safetensors`.
@@ -198,6 +199,18 @@ proptest! {
             }
         }
         prop_assert!(off.sqrt() < 1e-3 * all.sqrt(), "off by {off} of {all}");
+    }
+
+    /// Every rounding gives a run the same values and the same scale, one of zeros too.
+    #[test]
+    fn runs_are_rounded_alike(run in vec(-1.0_f32..1.0, TURNED), size in select(vec![0.0, 1e-30, 1.0, 1e30])) {
+        let run: Vec<f32> = run.iter().map(|x| x * size).collect();
+        let [want, got] = [rounded, rounding()].map(|round| {
+            let mut values = [i16::MIN; TURNED];
+            let scale = round(run.as_array().unwrap(), &mut values);
+            (values, scale.to_bits())
+        });
+        prop_assert_eq!(got, want);
     }
 
     /// Bytes that are not those of the matrix are refused.

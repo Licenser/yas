@@ -1,6 +1,11 @@
 //! The rotation of tokens that some types of weights are stored for: each run of [`TURNED`] values times the
 //! normalised Walsh-Hadamard matrix, which spreads an outlier over its run.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(test)]
+mod tests;
+
 /// Values that are rotated together.
 pub const TURNED: usize = 128;
 
@@ -25,6 +30,23 @@ pub enum Rounding {
 pub fn rotate(values: &mut [f32]) {
     let (runs, rest) = values.as_chunks_mut::<TURNED>();
     assert!(rest.is_empty(), "whole runs of {TURNED} values");
+    kernel()(runs);
+}
+
+/// Rotates each run.
+type Kernel = fn(&mut [[f32; TURNED]]);
+
+/// The fastest kernel on this CPU.
+fn kernel() -> Kernel {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kernel) = avx2::kernel() {
+        return kernel;
+    }
+    portable
+}
+
+/// The kernel for any CPU.
+fn portable(runs: &mut [[f32; TURNED]]) {
     for run in runs {
         let mut half = 1;
         while half < TURNED {

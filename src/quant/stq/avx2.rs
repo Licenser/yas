@@ -1,16 +1,18 @@
 //! The products in AVX2 vectors, eight windows of a tile in one.
 
-use super::product::{ACROSS, Kernel, Tokens};
-use super::{CODEBOOKS, Codebook, Rate, SIDE, UNITS};
+use super::product::{ACROSS, Kernel, LARGEST, Rounding, Tokens, inverse};
+use super::{CODEBOOKS, Codebook, Rate, SIDE, TURNED, UNITS};
 use std::arch::is_x86_feature_detected;
 use std::arch::x86_64::{
     __m256, __m256i, _mm_cvtss_f32, _mm_hadd_ps, _mm_insert_epi32, _mm_loadu_si128, _mm_slli_si128,
-    _mm256_add_epi16, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_blend_epi16,
-    _mm256_broadcastsi128_si256, _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
-    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_mul_ps, _mm256_mullo_epi32, _mm256_or_si256,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps, _mm256_setzero_si256,
-    _mm256_shuffle_epi8, _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_sign_epi16,
-    _mm256_slli_epi32, _mm256_srli_epi32, _mm256_srlv_epi32, _mm256_subs_epu16,
+    _mm256_add_epi16, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_andnot_ps,
+    _mm256_blend_epi16, _mm256_broadcastsi128_si256, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
+    _mm256_cvtps_epi32, _mm256_extractf128_ps, _mm256_loadu_ps, _mm256_loadu_si256,
+    _mm256_madd_epi16, _mm256_max_ps, _mm256_mul_ps, _mm256_mullo_epi32, _mm256_or_si256,
+    _mm256_packs_epi32, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_shufflehi_epi16,
+    _mm256_shufflelo_epi16, _mm256_sign_epi16, _mm256_slli_epi32, _mm256_srli_epi32,
+    _mm256_srlv_epi32, _mm256_storeu_ps, _mm256_storeu_si256, _mm256_subs_epu16,
 };
 
 /// Vectors of windows in a tile, two to each row of the upper half and the row eight below it.
@@ -88,14 +90,39 @@ pub(super) fn kernel() -> Option<Kernel> {
     })
 }
 
-/// [`Tokens::rounded`] in vectors, if this CPU has them.
-pub(super) fn rounded(x: &[f32], cols: usize) -> Option<Tokens> {
-    #[target_feature(enable = "avx2")]
-    fn rounded(x: &[f32], cols: usize) -> Tokens {
-        Tokens::rounded(x, cols)
+/// The rounding, if this CPU has its instructions.
+pub(super) fn rounding() -> Option<Rounding> {
+    is_x86_feature_detected!("avx2").then_some(|run, values| {
+        // SAFETY: the CPU has AVX2.
+        unsafe { rounded(run, values) }
+    })
+}
+
+/// Rounds a `run` of a token into `values` and gives its scale.
+#[target_feature(enable = "avx2")]
+fn rounded(run: &[f32; TURNED], values: &mut [i16; TURNED]) -> f32 {
+    // SAFETY: the values are as many as the vector holds.
+    let load = |x: &[f32; 8]| unsafe { _mm256_loadu_ps(x.as_ptr()) };
+    let sign = _mm256_set1_ps(-0.0);
+    let vectors = run.as_chunks().0;
+    let most = vectors.iter().fold(_mm256_setzero_ps(), |most, x| {
+        _mm256_max_ps(_mm256_andnot_ps(sign, load(x)), most)
+    });
+    let mut lanes = [0.0; 8];
+    // SAFETY: the lanes are as many as the vector holds.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), most) };
+    let largest = lanes.into_iter().fold(0.0, f32::max);
+    let inverse = _mm256_set1_ps(inverse(largest));
+    let round = |x| _mm256_cvtps_epi32(_mm256_mul_ps(load(x), inverse));
+    let inputs = vectors.as_chunks::<2>().0.iter();
+    for ([low, high], values) in inputs.zip(values.as_chunks_mut::<SIDE>().0) {
+        // Packing takes four inputs of each half in turn, which leaves the middle pairs of a lane to swap.
+        let packed = _mm256_packs_epi32(round(low), round(high));
+        let placed = _mm256_shuffle_epi32::<0b11_01_10_00>(packed);
+        // SAFETY: the values are as many as the vector holds.
+        unsafe { _mm256_storeu_si256(values.as_mut_ptr().cast(), placed) };
     }
-    // SAFETY: the CPU has AVX2.
-    is_x86_feature_detected!("avx2").then(|| unsafe { rounded(x, cols) })
+    largest / LARGEST
 }
 
 /// Fills `out` with the products of two rows of tiles with `tokens`.

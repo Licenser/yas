@@ -10,6 +10,7 @@ mod tests;
 
 use super::{TURNED, rotate};
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use product::Kernel;
 pub use product::Tokens;
 use serde::{Deserialize, Serialize};
@@ -358,9 +359,15 @@ fn turn(run: &mut [f32], stride: usize, scales: &[[u8; 2]; TURNED]) {
     }
 }
 
-/// Multiplies each of `values` by its f16 in `scales`.
+/// Multiplies each of `values`, whole runs of [`TURNED`], by its f16 in `scales`.
 fn scale(values: &mut [f32], scales: &[[u8; 2]]) {
-    for (value, scale) in values.iter_mut().zip(scales) {
-        *value *= f16::from_le_bytes(*scale).to_f32();
+    let runs = values.as_chunks_mut::<TURNED>().0.iter_mut();
+    for (run, scales) in runs.zip(scales.as_chunks::<TURNED>().0) {
+        let mut floats = [0.0; TURNED];
+        let scales = scales.map(f16::from_le_bytes);
+        scales.convert_to_f32_slice(&mut floats);
+        for (value, scale) in run.iter_mut().zip(floats) {
+            *value *= scale;
+        }
     }
 }
