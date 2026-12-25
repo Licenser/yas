@@ -2298,8 +2298,33 @@ __device__ __forceinline__ void packed_products(const typename Levels::Block* w,
 // Threads of a block of the packed picked kernel.
 constexpr int PACKED_THREADS = 256;
 
+// `packed_products` of `w` with the int8 rows of the `naming` picks `same`, at most `FEW_TOKENS`, its rows decoded once for
+// each four.
+template <typename Levels>
+__device__ __forceinline__ void shared_products(const typename Levels::Block* w, const int (&same)[FEW_TOKENS],
+                                                int naming, const uint8_t* x, float* out, int rows, int cols,
+                                                int x_stride, int per_row, int lanes) {
+#pragma unroll 1
+    for (int first = 0; first < naming; first += PACKED_TOKENS) {
+        int four[PACKED_TOKENS];
+#pragma unroll
+        for (int t = 0; t < PACKED_TOKENS; ++t) {
+            four[t] = first == 0 ? same[t] : same[PACKED_TOKENS + t];
+        }
+        const int left = naming - first;
+        if (left == 1) {
+            packed_products<Levels, 1>(w, four, 1, x, out, rows, cols, x_stride, per_row, lanes);
+        } else if (left == 2) {
+            packed_products<Levels, 2>(w, four, 2, x, out, rows, cols, x_stride, per_row, lanes);
+        } else {
+            packed_products<Levels, PACKED_TOKENS>(w, four, min(left, PACKED_TOKENS), x, out, rows, cols, x_stride,
+                                                   per_row, lanes);
+        }
+    }
+}
+
 // As the single-token picked kernel, for picks of which at most `FEW_TOKENS` name a matrix, with `lanes` threads to a
-// row: the first of the picks that name a matrix takes them all, so that its rows are decoded once for each four.
+// row: the first of the picks that name a matrix takes them all.
 template <typename Levels>
 __device__ __forceinline__ void picked_products(const typename Levels::Block* const* table, const unsigned* picks,
                                                 const uint8_t* x, float* out, int rows, int cols, int x_stride,
@@ -2312,23 +2337,7 @@ __device__ __forceinline__ void picked_products(const typename Levels::Block* co
     int same[FEW_TOKENS];
     const int naming = same_picks(picks, count, pick, same);
     float* to = out + static_cast<size_t>(m - pick) * rows;
-#pragma unroll 1
-    for (int first = 0; first < naming; first += PACKED_TOKENS) {
-        int four[PACKED_TOKENS];
-#pragma unroll
-        for (int t = 0; t < PACKED_TOKENS; ++t) {
-            four[t] = first == 0 ? same[t] : same[PACKED_TOKENS + t];
-        }
-        const int left = naming - first;
-        if (left == 1) {
-            packed_products<Levels, 1>(w, four, 1, x, to, rows, cols, x_stride, per_row, lanes);
-        } else if (left == 2) {
-            packed_products<Levels, 2>(w, four, 2, x, to, rows, cols, x_stride, per_row, lanes);
-        } else {
-            packed_products<Levels, PACKED_TOKENS>(w, four, min(left, PACKED_TOKENS), x, to, rows, cols, x_stride,
-                                                   per_row, lanes);
-        }
-    }
+    shared_products<Levels>(w, same, naming, x, to, rows, cols, x_stride, per_row, lanes);
 }
 
 // Threads of a block of `picked_once`: smaller blocks finish Flash-Next's downs sooner on an A40.

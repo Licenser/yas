@@ -691,11 +691,41 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 // `blockIdx.y` with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after
 // another's. The spans one takes tiles as the grouped int8 kernels do, of at most FEW_TOKENS tokens. In the picked one,
 // `lanes` threads to a row, the first of the picks that name a matrix takes all of those; the packed one of one token
-// takes picks that each name a matrix of their own.
+// takes picks that each name a matrix of their own. `shared_products` multiplies `w` with the int8 rows of the `naming`
+// picks `same`, at most FEW_TOKENS, its rows decoded once for each four.
 #define FEW_PRODUCTS(name, NAME)                                                                                   \
     PACKED_PRODUCT(name, NAME, 1)                                                                                  \
     PACKED_PRODUCT(name, NAME, 2)                                                                                  \
     PACKED_PRODUCT(name, NAME, 4)                                                                                  \
+    inline void shared_products_##name(__global const Block_##name* w, const int* same, int naming,                \
+                                       __global const uchar* x, __global float* out, int rows, int cols,           \
+                                       int x_stride, int per_row, int lanes) {                                     \
+        for (int first = 0; first < naming; first += PACKED_TOKENS) {                                              \
+            const int left = naming - first;                                                                       \
+            __global const uchar* tokens[PACKED_TOKENS];                                                           \
+            int four[PACKED_TOKENS], row = rows;                                                                   \
+            float sums[PACKED_TOKENS];                                                                             \
+            for (int t = 0; t < PACKED_TOKENS; ++t) {                                                              \
+                four[t] = first == 0 ? same[t] : same[PACKED_TOKENS + t];                                          \
+                tokens[t] = x + (size_t)(four[t] / per_row) * x_stride;                                            \
+            }                                                                                                      \
+            if (left == 1) {                                                                                       \
+                packed_product_##name##_1(w, tokens, rows, cols, blockIdx_x, 1, lanes, &row, sums);                \
+            } else if (left == 2) {                                                                                \
+                packed_product_##name##_2(w, tokens, rows, cols, blockIdx_x, 2, lanes, &row, sums);                \
+            } else {                                                                                               \
+                packed_product_##name##_4(w, tokens, rows, cols, blockIdx_x, min(left, PACKED_TOKENS), lanes, &row,\
+                                          sums);                                                                   \
+            }                                                                                                      \
+            if (threadIdx_x % lanes == 0 && row < rows) {                                                          \
+                for (int t = 0; t < PACKED_TOKENS; ++t) {                                                          \
+                    if (t < left) {                                                                                \
+                        out[(size_t)four[t] * rows + row] = sums[t];                                               \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }                                                                                                              \
     KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
     void int8_##name##_8(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows,   \
                          int cols, int tokens) {                                                                   \
@@ -786,32 +816,8 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
         if (w == 0) {                                                                                              \
             return;                                                                                                \
         }                                                                                                          \
-        __global float* to = out + (size_t)(m - pick) * rows;                                                      \
-        for (int first = 0; first < naming; first += PACKED_TOKENS) {                                              \
-            const int left = naming - first;                                                                       \
-            __global const uchar* tokens[PACKED_TOKENS];                                                           \
-            int four[PACKED_TOKENS], row = rows;                                                                   \
-            float sums[PACKED_TOKENS];                                                                             \
-            for (int t = 0; t < PACKED_TOKENS; ++t) {                                                              \
-                four[t] = first == 0 ? same[t] : same[PACKED_TOKENS + t];                                          \
-                tokens[t] = x + (size_t)(four[t] / per_row) * x_stride;                                            \
-            }                                                                                                      \
-            if (left == 1) {                                                                                       \
-                packed_product_##name##_1(w, tokens, rows, cols, blockIdx_x, 1, lanes, &row, sums);                \
-            } else if (left == 2) {                                                                                \
-                packed_product_##name##_2(w, tokens, rows, cols, blockIdx_x, 2, lanes, &row, sums);                \
-            } else {                                                                                               \
-                packed_product_##name##_4(w, tokens, rows, cols, blockIdx_x, min(left, PACKED_TOKENS), lanes, &row,\
-                                          sums);                                                                   \
-            }                                                                                                      \
-            if (threadIdx_x % lanes == 0 && row < rows) {                                                          \
-                for (int t = 0; t < PACKED_TOKENS; ++t) {                                                          \
-                    if (t < left) {                                                                                \
-                        to[(size_t)four[t] * rows + row] = sums[t];                                                \
-                    }                                                                                              \
-                }                                                                                                  \
-            }                                                                                                      \
-        }                                                                                                          \
+        shared_products_##name(w, same, naming, x, out + (size_t)(m - pick) * rows, rows, cols, x_stride, per_row, \
+                               lanes);                                                                             \
     }                                                                                                              \
     KERNEL_OF(256)                                                                                                 \
     void int8_picked_##name##_packed_1(__global const ulong* table, __global const uint* picks,                    \
