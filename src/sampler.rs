@@ -14,6 +14,7 @@ use rand::{RngExt, SeedableRng};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use weigh::weigh;
 
 /// How many of the likeliest tokens the nucleus is first looked for in; doubled until it fits.
 const FIRST_CANDIDATES: usize = 64;
@@ -328,12 +329,8 @@ fn pick(
         return token;
     }
     candidates.clear();
-    // TODO: weigh a whole row faster; another exp may change which token a seed draws.
-    candidates.extend(
-        (0..)
-            .zip(logits)
-            .map(|(id, &logit)| (((logit - max) / temperature).exp().max(0.0), id)),
-    );
+    candidates.extend((0..).zip(logits).map(|(id, &logit)| (logit, id)));
+    weigh(candidates, max, temperature);
     let total: f64 = candidates.iter().map(|&(w, _)| f64::from(w)).sum();
     if top_p >= 1.0 {
         return walk(candidates, u * total);
@@ -371,9 +368,7 @@ fn pick_heavy(
         }
     }
     let candidates = &mut candidates[..heavy];
-    for candidate in candidates.iter_mut() {
-        candidate.0 = ((candidate.0 - max) / temperature).exp().max(0.0);
-    }
+    weigh(candidates, max, temperature);
     let light = light_weight();
     #[expect(
         clippy::cast_precision_loss,
@@ -435,7 +430,6 @@ fn pick_cut(
     if !max.is_finite() {
         return first;
     }
-    let weight = |logit: f32| ((logit - max) / temperature).exp().max(0.0);
     // Where `min_p` cuts every light token, those of a whole vocabulary are left unweighed; and
     // unless `top_p` needs the mass of the heavy ones, so are those `min_p` cuts by far.
     let heavy_only = top_k >= logits.len() && f64::from(min_p) > light_weight();
@@ -447,9 +441,7 @@ fn pick_cut(
     let floor = floor_at(max, temperature, depth).filter(|_| heavy_only);
     let below = floor.map_or(f32::NEG_INFINITY, f32::next_down);
     likeliest(logits, below, top_k, candidates);
-    for candidate in candidates.iter_mut() {
-        candidate.0 = weight(candidate.0);
-    }
+    weigh(candidates, max, temperature);
     let mass: f64 = candidates.iter().map(|&(w, _)| f64::from(w)).sum();
     let unweighed = if heavy_only {
         logits.len() - candidates.len()
@@ -474,7 +466,9 @@ fn pick_cut(
         let error = (tokens + 4.0) * 2.0_f64.powi(-50);
         let most = (mass + unweighed * light_weight()) * (1.0 + error);
         if nucleus(candidates, top_p * most).0 != size {
-            let total: f64 = logits.iter().map(|&l| f64::from(weight(l))).sum();
+            let total: f64 = (logits.iter())
+                .map(|&logit| f64::from(weigh::one(logit, max, temperature)))
+                .sum();
             (size, kept) = nucleus(candidates, top_p * total);
         }
     }
@@ -588,6 +582,8 @@ fn walk(candidates: &[(f32, u32)], target: f64) -> TokenId {
         .rfind(|&&(weight, _)| weight > 0.0)
         .map_or(TokenId(0), |&(_, id)| TokenId(id))
 }
+
+mod weigh;
 
 #[cfg(test)]
 mod tests;
