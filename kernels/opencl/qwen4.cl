@@ -914,6 +914,7 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
     const int width = copies * dim, warps = FLOAT_WARPS(copies), waiter = 32 * warps, parts = dim / 32;
     const int b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE;
     if (b >= blocks) {
+        // TODO: warm the caches from here, as the reads through int8 projections do, and time it on an Arc card.
         return;
     }
     const bool works = warp < warps;

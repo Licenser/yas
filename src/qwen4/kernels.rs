@@ -179,6 +179,7 @@ struct RouteShape {
 }
 
 /// The shape the routed read has a kernel for.
+// TODO: one for Flash-Next: 512 experts to pick from in 80 mixing blocks of 256 threads.
 const ROUTE_SHAPE: RouteShape = RouteShape {
     read: ReadShape {
         down: WeightType::Q8_0,
