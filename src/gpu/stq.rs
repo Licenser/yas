@@ -278,6 +278,7 @@ impl StqKernels<'_> {
         }
         self.prepare(&inputs, cols, x, &mut tokens)?;
         for (name, function, bytes, pieces, busy) in &multiplied {
+            // TODO: time a matrix's pieces side by side, so that the blocks running at once share its tiles.
             let config = LaunchConfig {
                 grid_dim: (fits(rows / ROWS * parts), fits(pieces.len()), 1),
                 block_dim: (THREADS, 1, 1),

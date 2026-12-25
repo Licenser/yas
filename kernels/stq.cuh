@@ -211,6 +211,7 @@ struct StqCodebook {
 };
 
 // What a lane fetches of a chunk: up to 32 bytes of its tiles, and its part of the tokens' fragments.
+// TODO: time the tiles copied straight into shared memory (`Arch::copy_16`) on each architecture.
 template <int EIGHTS>
 struct StqFetched {
     uint4 tiles[2], tokens[EIGHTS][2];
