@@ -200,6 +200,19 @@ pub(crate) fn drafts(most: usize, plan: &Plan, chances: &[f32], read: usize) {
     });
 }
 
+/// The step reads `read` drafts copied from the text alone, `most` at most.
+pub(crate) fn copied_drafts(most: usize, read: usize) {
+    note_step(|step| {
+        step.drafted = Some(Instant::now());
+        step.draft = Some(Draft {
+            most: counted(most),
+            rule: "copied".into(),
+            chances: Vec::new(),
+            read: counted(read),
+        });
+    });
+}
+
 /// `kept` of the drafts the step read hit.
 pub(crate) fn kept(kept: usize) {
     note_step(|step| step.kept = Some(counted(kept)));

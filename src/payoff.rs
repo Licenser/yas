@@ -9,6 +9,7 @@ use measured::{Costs, Measured};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
+pub use yas_plan::drafting::Copies;
 use yas_plan::drafting::{Choice, Drafting, StepCosts};
 use yas_plan::machine::Drafter;
 use yas_plan::units::{Belief, Seconds};
@@ -62,6 +63,16 @@ impl Plan {
         }
     }
 
+    /// How many of the drafts `copied` it reads after the `read` it reads of those made with `chances`.
+    #[must_use]
+    pub fn reads_on(&self, read: usize, chances: &[f32], copied: Copies) -> usize {
+        let Self::Chosen(choice) = self else {
+            return 0;
+        };
+        let chances: Vec<Belief> = chances.iter().copied().map(belief).collect();
+        choice.reads_on(read, &chances, copied)
+    }
+
     /// Whether a drafter that scores a draft once made makes another after `made` of them, with the
     /// `chance` that they all hit.
     #[must_use]
@@ -105,6 +116,21 @@ impl Chooser {
         }
     }
 
+    /// How many of the drafts `copied` the next step, of `phase`, reads without the drafter; it reads `most` drafts at
+    /// most, and `foreseen` is as for [`Chooser::plan`].
+    pub fn alone(
+        &mut self,
+        phase: Phase,
+        most: usize,
+        foreseen: Option<&StepCosts>,
+        copied: Copies,
+    ) -> usize {
+        match self {
+            Self::Tuned(tuners) => (tuners.borrow_mut().of(phase)).alone(most, foreseen, copied),
+            Self::Always(_) => 0,
+        }
+    }
+
     /// Learns from a step of `phase`.
     pub fn push(&mut self, phase: Phase, step: Step) {
         match self {
@@ -122,10 +148,12 @@ pub struct Step<'a> {
     /// The chance the drafter gave each draft made that it and all before it hit, or `None` when
     /// the drafter did not run.
     pub chances: Option<&'a [f32]>,
-    /// The drafts read, the first of those made.
+    /// The drafts read: the first of those made, then the copied ones.
     pub read: usize,
     /// The drafts the sampler picked.
     pub kept: usize,
+    /// The match that the copied drafts follow and how many of them it read, or one it read none of.
+    pub copied: Option<Copies>,
     /// From the token before to the logits of all it read.
     pub time: Duration,
     /// What making the first draft took of it.
@@ -146,34 +174,60 @@ impl Payoff {
     /// drafter: by what steps take as `foreseen`, or else as measured.
     #[must_use]
     pub fn plan(&self, most: usize, foreseen: Option<&StepCosts>) -> Option<Plan> {
+        if foreseen.is_none() && self.measured.checks() {
+            return None;
+        }
+        if let Some((costs, drafter)) = self.costs(most, foreseen) {
+            return self.drafting.choose(costs, drafter).map(Plan::Chosen);
+        }
         let measured = &self.measured;
-        let (costs, drafter) = if let Some(foreseen) = foreseen {
-            let Some(drafter) = measured.drafter() else {
-                return Some(Plan::Count(1));
+        if foreseen.is_some() {
+            return Some(Plan::Count(1));
+        }
+        measured.plain().map(|_| Plan::Count(measured.tries()))
+    }
+
+    /// How many of the drafts `copied` the next step reads without the drafter, where it reads `most` at most: by what
+    /// steps take as `foreseen`, or else as last measured; none until that is known.
+    #[must_use]
+    pub fn alone(&self, most: usize, foreseen: Option<&StepCosts>, copied: Copies) -> usize {
+        let last = || self.measured.last();
+        let costs = (self.costs(most, foreseen))
+            .or_else(|| last().map(|(plain, costs)| of_steps(plain, costs, most)));
+        costs.map_or(0, |(costs, drafter)| {
+            let costs = match foreseen {
+                Some(_) => costs,
+                None => costs.but(|drafts| self.measured.copied(drafts)),
             };
-            (foreseen.up_to(most), drafter)
-        } else {
-            if measured.checks() {
-                return None;
-            }
-            let plain = measured.plain()?;
-            let Some(costs) = measured.costs() else {
-                return Some(Plan::Count(measured.tries()));
-            };
-            of_steps(plain, costs, most)
-        };
-        self.drafting.choose(costs, drafter).map(Plan::Chosen)
+            self.drafting.alone(&costs, drafter, copied)
+        })
+    }
+
+    /// What steps of up to `most` drafts take, as `foreseen` or else as measured, and what the drafter does.
+    fn costs(&self, most: usize, foreseen: Option<&StepCosts>) -> Option<(StepCosts, Drafter)> {
+        let measured = &self.measured;
+        if let Some(foreseen) = foreseen {
+            return Some((foreseen.up_to(most), measured.drafter()?));
+        }
+        Some(of_steps(measured.plain()?, measured.costs()?, most))
     }
 
     /// Learns from a step.
     pub fn push(&mut self, step: Step) {
+        let made = step.read - step.copied.map_or(0, |copied| copied.drafts);
+        if let Some(Copies { matched, drafts }) = step.copied
+            && (drafts == 0 || step.kept >= made)
+        {
+            let kept = step.kept.saturating_sub(made);
+            self.drafting.copied(matched, drafts, kept);
+        }
         if let Some(chances) = step.chances {
             let chances: Vec<Belief> = chances.iter().copied().map(belief).collect();
             let choice = match step.plan {
                 Some(Plan::Chosen(choice)) => Some(choice),
                 _ => None,
             };
-            (self.drafting).drafted(choice, &chances, step.read, step.kept);
+            (self.drafting).drafted(choice, &chances, made, step.kept.min(made));
         } else {
             self.drafting.rested(Seconds(step.time.as_secs_f64()));
         }

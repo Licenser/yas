@@ -26,11 +26,13 @@ pub(super) struct Measured {
     /// The times of steps with the drafter less those of making further drafts, by how many drafts
     /// they read.
     drafted: Vec<Times>,
+    /// The times of steps on copied drafts alone, by how many they read.
+    copied: Vec<Times>,
     /// The times of making a further draft.
     further: Times,
     /// The times until the first draft is made.
     first: Times,
-    /// Whether the latest step drafted.
+    /// Whether the latest step read or made drafts.
     drafting: bool,
     measuring: Measuring,
     /// The time since the costs were measured or passed a check, in steps without the drafter.
@@ -82,6 +84,16 @@ impl Measured {
         self.checking
     }
 
+    /// The time of a step that reads `drafts` copied drafts alone, once measured.
+    pub fn copied(&self, drafts: usize) -> Option<Seconds> {
+        self.copied.get(drafts)?.typical().map(Seconds)
+    }
+
+    /// The seconds of a step without the drafter and the costs of one with it, as last measured or checked together.
+    pub fn last(&self) -> Option<(f64, Costs)> {
+        self.together
+    }
+
     /// The drafts that the next step reads to measure the costs.
     pub fn tries(&self) -> usize {
         MEASURING[self.measuring.steps % MEASURING.len()]
@@ -100,9 +112,17 @@ impl Measured {
     pub fn push(&mut self, step: Step, token: impl Fn(f64, Costs) -> f64) {
         let seconds = step.time.as_secs_f64();
         let measuring = self.known().is_none();
-        // A drafted step slows the next, so one without drafts is typical only after another.
-        let slowed = mem::replace(&mut self.drafting, step.chances.is_some());
+        let copied = step.chances.is_none() && step.read > 0;
+        // A step with drafts slows the next, so one without is typical only after another.
+        let slowed = mem::replace(&mut self.drafting, copied || step.chances.is_some());
+        let typical = step.chances.is_some() || !(copied || slowed);
         match step.chances {
+            None if copied => {
+                if self.copied.len() <= step.read {
+                    self.copied.resize_with(step.read + 1, Times::default);
+                }
+                self.copied[step.read].push(seconds);
+            }
             None if slowed => {}
             None => self.plain.push(seconds),
             Some(chances) => {
@@ -118,7 +138,7 @@ impl Measured {
                 self.first.push(step.first.as_secs_f64());
             }
         }
-        if measuring {
+        if measuring && !copied {
             self.measuring.steps += 1;
             self.measuring.seconds += seconds;
             self.measuring.tokens += count(1 + step.kept);
@@ -133,11 +153,11 @@ impl Measured {
             let first = count(self.measuring.steps);
             self.stand = Some(self.stand.map_or(first, |before| 2.0 * before));
             self.together = Some((plain, costs));
-        } else if !(slowed && step.chances.is_none()) {
+        } else if typical {
             self.stray(step);
         }
         self.stood += seconds / plain;
-        if self.checking && step.chances.is_none() && !slowed {
+        if self.checking && step.chances.is_none() && typical {
             self.checked(seconds > token(plain, costs));
             return;
         }
@@ -178,7 +198,6 @@ impl Measured {
         self.plain = Timings::default();
         self.drafted.clear();
         self.measuring = Measuring::default();
-        self.together = None;
         self.strayed = 0.0;
         self.checking = false;
         self.passed = 0;

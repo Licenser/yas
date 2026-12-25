@@ -1,7 +1,7 @@
 //! What decoding with drafts shares, whatever makes the drafts.
 
-// TODO: drafts copied from the text so far, for every model.
 pub mod behind;
+pub mod copied;
 mod decode;
 pub mod head_ids;
 pub mod next_token;

@@ -2,13 +2,14 @@ use super::{Drafting, Drafts, Made};
 use crate::fixture::needed;
 use crate::gpu::{Gpu, GpuError};
 use crate::logits::{Logits, Needs};
-use crate::payoff::{Chooser, Phase, Plan};
+use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::sequence::{Parts, Sequence, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::time::Duration;
 use yas_plan::drafting::StepCosts;
+use yas_plan::units::Seconds;
 
 /// Positions a sequence holds at most.
 const CONTEXT: TokenCount = TokenCount(48);
@@ -63,8 +64,12 @@ fn end(tokens: usize) -> Position {
 }
 
 /// Drafts by the tokens before, this many at the most, and one less than the model reads of them.
-#[derive(Clone, Copy)]
-struct Toy(usize);
+#[derive(Clone, Copy, Debug)]
+struct Toy {
+    drafts: usize,
+    /// Whether it is foreseen what steps take: each draft read a hundredth of a step more.
+    foreseen: bool,
+}
 
 /// The draft after `tokens`, of which the first is the token drafted after.
 fn guess(tokens: &[TokenId]) -> TokenId {
@@ -86,7 +91,8 @@ impl Drafts for Toy {
     }
 
     fn foreseen(&self, (): &()) -> Option<StepCosts> {
-        None
+        let line = || StepCosts::line(Seconds(0.01), Seconds(0.0001), Read::BACK - 1);
+        self.foreseen.then(line)
     }
 
     fn read(
@@ -113,11 +119,12 @@ impl Drafts for Toy {
         assert!(0 < most && most < Read::BACK, "{plan:?}");
         assert!(sequence.parts().0.ends_with(&memory.parts().0));
         let mut tokens = vec![token];
-        for _ in 0..self.0 {
+        for _ in 0..self.drafts {
             tokens.push(guess(&tokens));
         }
-        let chances = (1..=self.0).map(|n| 1.0 / logits(&[TokenId(u32::try_from(n).unwrap())])[0]);
-        Ok((self.0 > 0).then(|| Made {
+        let chances =
+            (1..=self.drafts).map(|n| 1.0 / logits(&[TokenId(u32::try_from(n).unwrap())])[0]);
+        Ok((self.drafts > 0).then(|| Made {
             chances: chances.collect(),
             tokens: tokens.split_off(1),
             further: Duration::ZERO,
@@ -171,8 +178,9 @@ enum Event {
     Away,
 }
 
+/// Events whose few different tokens make texts that repeat themselves.
 fn events() -> impl Strategy<Value = Vec<Event>> {
-    let token = 0..9_u32;
+    let token = 0..3_u32;
     let next = (any::<bool>(), token.clone());
     let event = prop_oneof![
         2 => vec(token, 1..8).prop_map(Event::Read),
@@ -189,7 +197,27 @@ fn chooser() -> impl Strategy<Value = Chooser> {
         (0..8_usize).prop_map(|n| Chooser::Always(Plan::Count(n))),
         (0.0..1.0_f32).prop_map(|read| Chooser::Always(Plan::Chances { read, make: 0.0 })),
         any::<()>().prop_map(|()| Chooser::default()),
+        any::<()>().prop_map(|()| knowing()),
     ]
+}
+
+/// The tuned rule once it knows what the drafter takes: a hundredth of a foreseen step.
+fn knowing() -> Chooser {
+    let mut chooser = Chooser::default();
+    for _ in 0..5 {
+        let step = Step {
+            plan: None,
+            chances: Some(&[0.5]),
+            read: 1,
+            kept: 0,
+            copied: None,
+            time: Duration::from_millis(10),
+            first: Duration::from_micros(100),
+            further: Duration::ZERO,
+        };
+        chooser.push(Phase::Answer, step);
+    }
+    chooser
 }
 
 fn needs() -> impl Strategy<Value = Needs> {
@@ -206,10 +234,11 @@ fn needs() -> impl Strategy<Value = Needs> {
 /// and the drafts counted as read are those that steps leave ahead.
 #[test]
 fn decoding_with_drafts_is_decoding_without() {
-    proptest!(|(makes in 0..8_usize, chooser in chooser(), needs in needs(), events in events())| {
+    let toy = (0..8_usize, any::<bool>()).prop_map(|(drafts, foreseen)| Toy { drafts, foreseen });
+    proptest!(|(toy in toy, chooser in chooser(), needs in needs(), events in events())| {
         let mut read: Vec<TokenId> = Vec::new();
         let mut sequence = unread();
-        let mut drafting = Drafting::new(Toy(makes), chooser, CONTEXT);
+        let mut drafting = Drafting::new(toy, chooser, CONTEXT);
         let (mut picked, mut read_by, mut left) = (0, 0, 0);
         for event in events {
             if !matches!(event, Event::Next { .. }) {
@@ -277,7 +306,11 @@ fn fails(drafting: &mut Drafting<Toy>, sequence: &mut Sequence<Read>) -> bool {
 /// after enough steps without drafts both draft.
 #[test]
 fn a_tuned_rule_is_learned_from_the_steps_of_every_drafting() {
-    let first = Drafting::new(Toy(3), Chooser::default(), CONTEXT);
+    let toy = Toy {
+        drafts: 3,
+        foreseen: false,
+    };
+    let first = Drafting::new(toy, Chooser::default(), CONTEXT);
     let next = first.fresh();
     let mut reads = Vec::new();
     for mut drafting in [first, next] {
@@ -287,4 +320,35 @@ fn a_tuned_rule_is_learned_from_the_steps_of_every_drafting() {
     let plain = "the costs of steps without drafts first";
     assert_eq!(reads[..4], [false; 4], "{plain}");
     assert!(reads[4..].contains(&true), "{reads:?}");
+}
+
+/// The drafts left ahead by a step after `text` whose drafter makes `drafts`.
+fn ahead(drafts: usize, text: &[u32]) -> Vec<u32> {
+    let toy = Toy {
+        drafts,
+        foreseen: true,
+    };
+    let mut drafting = Drafting::new(toy, knowing(), CONTEXT);
+    let mut sequence = unread();
+    let text: Vec<_> = text.iter().copied().map(TokenId).collect();
+    let (last, before) = text.split_last().unwrap();
+    drafting.read(&(), &mut sequence, before).unwrap();
+    (drafting.next(&(), &mut sequence, *last, Phase::Answer, Needs::All)).unwrap();
+    drafting.ahead().iter().map(|token| token.0).collect()
+}
+
+/// A step whose text ends as it did before reads what followed then, without a drafter's drafts.
+#[test]
+fn a_repeated_text_is_copied() {
+    let text = [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4];
+    assert_eq!(ahead(0, &text), [5, 6, 7, 8]);
+    assert_eq!(ahead(0, &text[..12]), [0; 0]);
+}
+
+/// Drafts of the drafter that lead into a text read before are followed by what followed there.
+#[test]
+fn drafts_that_lead_into_a_text_go_on_with_it() {
+    let made = [3, 6, 5];
+    assert_eq!(ahead(3, &[8, 8, 3]), made);
+    assert_eq!(ahead(3, &[3, 3, 6, 5, 7, 8, 8, 8, 3]), [3, 6, 5, 7]);
 }

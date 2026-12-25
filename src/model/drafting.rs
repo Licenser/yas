@@ -58,6 +58,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
         chooser: Chooser,
         context: TokenCount,
     ) -> Option<Self> {
+        // TODO: draft copies of the text for models without a drafter too.
         match model {
             Model::DeepSeek(_) => {
                 drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, chooser, context)))

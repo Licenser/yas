@@ -1,5 +1,5 @@
 //! Whether the next step drafts and how far: by what a step of each size takes with the experts where they
-//! lie, and by what the drafter's chances turned out to be worth.
+//! lie, and by what the drafter's chances and the drafts copied from the text turned out to be worth.
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,13 @@ const TRIES: u32 = 64;
 
 /// The share of the time that test drafts may take.
 const SPENT: f64 = 0.01;
+
+/// The spans of match lengths whose copied drafts are judged apart: the fewest tokens of each, and how often a draft
+/// after one hits, taken for seen before the first.
+const MATCHES: [(u32, f64); 4] = [(4, 0.65), (8, 0.78), (16, 0.9), (32, 0.95)];
+
+/// What a token by the drafter takes where the text repeats, as a share of what it takes on average.
+const REPEATING: f64 = 0.7;
 
 /// What steps are expected to take, by their tokens, from one on.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +75,14 @@ impl StepCosts {
     pub fn line(plain: Seconds, each: Seconds, most: usize) -> Self {
         let with = |drafts| Seconds(plain.0 + each.0 * drafts as f64);
         Self((0..=most).map(with).collect())
+    }
+
+    /// The same, but for steps of so many drafts that `timed` knows better.
+    pub fn but(mut self, timed: impl Fn(usize) -> Option<Seconds>) -> Self {
+        for (drafts, seconds) in self.0.iter_mut().enumerate() {
+            *seconds = timed(drafts).unwrap_or(*seconds);
+        }
+        self
     }
 
     /// Those of steps that read up to `most` drafts.
@@ -180,9 +195,33 @@ impl Over {
     }
 }
 
+/// Tokens copied from the text so far, which a step may read as drafts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copies {
+    /// How many tokens before them stood before the place they are copied from too.
+    pub matched: Tokens,
+    pub drafts: usize,
+}
+
+/// How often a copied draft hits where all before it did, by the span of its match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hits([f64; MATCHES.len()]);
+
+impl Hits {
+    /// The chance of each of the drafts `copied` that it and all before it hit.
+    fn chances(self, copied: Copies) -> impl Iterator<Item = f64> {
+        (0..copied.drafts as u32).scan(1.0, move |all, hit| {
+            *all *= self.0[matches(Tokens(copied.matched.0 + hit))];
+            Some(*all)
+        })
+    }
+}
+
 /// What drafting gave so far, in answers or in thinking.
 #[derive(Clone, Debug, Default)]
 pub struct Drafting {
+    /// How often copied drafts hit where all before them did, by the span of their match.
+    copied: [Average; MATCHES.len()],
     /// The hits of each span of chances, and those the drafter said.
     trust: [Average; SPANS],
     /// The seconds that further drafts saved beyond their reading, by the span of the chance before.
@@ -226,6 +265,7 @@ pub struct Choice {
     worth: [f64; SPANS],
     /// Whether a further draft is made after one of each span.
     makes: [bool; SPANS],
+    hits: Hits,
 }
 
 impl Choice {
@@ -237,6 +277,25 @@ impl Choice {
             let net = saved - (self.costs.with(read) - self.costs.with(0));
             if net > best.1 {
                 best = (read, net);
+            }
+        }
+        best.0
+    }
+
+    /// How many of the drafts `copied` it reads after the `read` it reads of those with `chances`: as many as save
+    /// the most.
+    pub fn reads_on(&self, read: usize, chances: &[Belief], copied: Copies) -> usize {
+        let Some(last) = read.checked_sub(1).map(|last| chances[last]) else {
+            return 0;
+        };
+        let all = last.0 * self.worth[span(last)];
+        let (mut best, mut saved) = ((0, 0.0), 0.0);
+        let more = 1..=self.costs.most().saturating_sub(read);
+        for (more, chance) in more.zip(self.hits.chances(copied)) {
+            saved += all * chance * self.token;
+            let net = saved - (self.costs.with(read + more) - self.costs.with(read));
+            if net > best.1 {
+                best = (more, net);
             }
         }
         best.0
@@ -291,7 +350,37 @@ impl Drafting {
             token,
             worth,
             makes,
+            hits: self.hits(),
         })
+    }
+
+    /// How many of the drafts `copied` the next step reads without the drafter, where steps take `costs` and the
+    /// drafter `drafter`: as many as make its tokens the quickest, none where other steps' tokens are quicker.
+    pub fn alone(&self, costs: &StepCosts, drafter: Drafter, copied: Copies) -> usize {
+        let plain = costs.with(0);
+        let drafted = self.token(costs, drafter);
+        let token = drafted.map_or(plain, |token| plain.min(REPEATING * token.0));
+        let (mut best, mut tokens) = ((0, token), 1.0);
+        for (read, chance) in (1..=costs.most()).zip(self.hits().chances(copied)) {
+            tokens += chance;
+            let token = costs.with(read) / tokens;
+            if token < best.1 {
+                best = (read, token);
+            }
+        }
+        best.0
+    }
+
+    /// Learns from a match of `matched` tokens of which a step read `read` drafts and `kept` hit. What was learned
+    /// fades where it read none, so that a match that once misled is tried again.
+    pub fn copied(&mut self, matched: Tokens, read: usize, kept: usize) {
+        if read == 0 {
+            self.copied[matches(matched)].push(0.0, 0.0);
+        }
+        for at in 0..read.min(kept + 1) {
+            let of = matches(Tokens(matched.0 + at as u32));
+            self.copied[of].push(f64::from(u8::from(at < kept)), 1.0);
+        }
     }
 
     /// The most drafts that a step read.
@@ -353,6 +442,13 @@ impl Drafting {
         (self.tokens > 0.0).then(|| Seconds(all / self.tokens))
     }
 
+    /// How often copied drafts are taken to hit.
+    fn hits(&self) -> Hits {
+        Hits(std::array::from_fn(|of| {
+            self.copied[of].with(TRUSTED * MATCHES[of].1, TRUSTED)
+        }))
+    }
+
     /// How often a draft of `span` hits for each time the drafter says it does.
     fn worth(&self, span: usize) -> f64 {
         let seen = TRUSTED * middle(span);
@@ -368,4 +464,10 @@ fn middle(span: usize) -> f64 {
 /// The span of chances that holds `chance`.
 fn span(chance: Belief) -> usize {
     ((chance.0 * SPANS as f64) as usize).min(SPANS - 1)
+}
+
+/// The span of matches that holds one of `matched` tokens; the first holds shorter ones too.
+fn matches(matched: Tokens) -> usize {
+    let longer = |(least, _): &(u32, f64)| matched.0 >= *least;
+    MATCHES.iter().rposition(longer).unwrap_or(0)
 }

@@ -1,10 +1,10 @@
-use super::{Chooser, Payoff, Phase, Plan, Step, Tuners};
+use super::{Chooser, Copies, Payoff, Phase, Plan, Step, Tuners};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::time::Duration;
 use yas_plan::drafting::StepCosts;
-use yas_plan::units::Seconds;
+use yas_plan::units::{Seconds, Tokens};
 
 /// A number of drafts.
 fn count(n: usize) -> f64 {
@@ -127,6 +127,7 @@ impl Decoding {
                 chances: drafts.map(|_| &chances[..made]),
                 read,
                 kept,
+                copied: None,
                 time: Duration::from_secs_f64(took / 1e3),
                 first: Duration::ZERO,
                 further: Duration::from_secs_f64(self.machine.further(made) / 1e3),
@@ -320,6 +321,7 @@ fn a_run_of_slow_steps_does_not_mislead_it() {
                     chances: drafts.map(|_| &chances[..]),
                     read: drafts.unwrap_or(0),
                     kept,
+                    copied: None,
                     time: Duration::from_secs_f64(took / 1e3),
                     first: Duration::ZERO,
                     further: Duration::ZERO,
@@ -485,6 +487,7 @@ fn it_learns_the_costs_from_its_tries() {
                 chances: drafts.map(|[made, _]| &chances[..made]),
                 read: drafts.map_or(0, |[_, read]| read),
                 kept: 0,
+                copied: None,
                 time: Duration::from_secs_f64(drafts.map_or(1.0, reads) / 1e3),
                 first: Duration::ZERO,
                 further: Duration::ZERO,
@@ -558,6 +561,7 @@ fn conversations_share_what_the_tuned_rule_learns() {
             chances: None,
             read: 0,
             kept: 0,
+            copied: None,
             time: Duration::from_millis(1),
             first: Duration::ZERO,
             further: Duration::ZERO,
@@ -587,6 +591,7 @@ fn its_first_steps_measure_each_cost() {
             chances: drafts,
             read,
             kept: 0,
+            copied: None,
             time: Duration::from_millis(1 + read as u64),
             first: Duration::ZERO,
             further: Duration::ZERO,
@@ -696,6 +701,7 @@ fn a_check_that_fails_measures_every_cost_anew() {
             chances: drafts.map(|_| &chances[..made]),
             read,
             kept: read,
+            copied: None,
             time: Duration::from_secs_f64(took / 1e3),
             first: Duration::ZERO,
             further: Duration::ZERO,
@@ -706,6 +712,36 @@ fn a_check_that_fails_measures_every_cost_anew() {
     assert_eq!(fixed(&first), 10);
     let later: Vec<_> = (0..40).map(|_| step(7.0)).collect();
     assert_eq!(fixed(&later), 10);
+}
+
+/// A step on copied drafts alone, which costs what reading them does, leaves a check to a later step without drafts.
+#[test]
+fn a_step_on_copied_drafts_ends_no_check() {
+    let mut payoff = Payoff::default();
+    let mut decoding = Decoding::new(PAYING, EASY, 1);
+    let steps = (0..600).take_while(|_| {
+        decoding.step(&mut Reader::Payoff(&mut payoff));
+        !payoff.measured.checks()
+    });
+    assert!(steps.count() < 600, "costs that are to be checked");
+    let copied = Copies {
+        matched: Tokens(40),
+        drafts: 2,
+    };
+    for copied in [None, Some(copied)] {
+        let read = copied.map_or(0, |copied| copied.drafts);
+        payoff.push(Step {
+            plan: None,
+            chances: None,
+            read,
+            kept: read,
+            copied,
+            time: Duration::from_micros(7_100),
+            first: Duration::ZERO,
+            further: Duration::ZERO,
+        });
+        assert!(payoff.measured.checks(), "after {read} copied drafts");
+    }
 }
 
 /// Drafts that paid are left out once steps that read them are foreseen to take longer than they save, whatever
@@ -728,4 +764,96 @@ fn foreseen_steps_outweigh_those_measured() {
         plan.map_or(0, |plan| plan.reads(&[0.9, 0.8]))
     };
     assert_eq!([1.0, 40.0, 1.0].map(reads), [2, 0, 2]);
+}
+
+/// Milliseconds a token of an answer on `machine` whose drafter hits by `text`, where every step may copy the `BLOCK`
+/// tokens after a match of 40, each of which hits as often as `copies` says; `None` offers no copies.
+fn copying(machine: Machine, text: Text, copies: Option<f64>, seed: u64) -> f64 {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut payoff = Payoff::default();
+    let (mut time, mut given, mut after) = (0.0, 0, false);
+    for at in 0.. {
+        if given >= ANSWER {
+            break;
+        }
+        let offer = |drafts| Copies {
+            matched: Tokens(40),
+            drafts,
+        };
+        let hit = copies.unwrap_or(0.0);
+        let hits = (0..BLOCK).take_while(|_| rng.random_bool(hit)).count();
+        let alone = copies.map_or(0, |_| payoff.alone(BLOCK, None, offer(BLOCK)));
+        let ease: [f64; BLOCK] = std::array::from_fn(|_| rng.random::<f64>().powf(1.0 / text.ease));
+        let kept_at_most = ease.iter().take_while(|p| rng.random_bool(**p)).count();
+        let mut all = 1.0;
+        let chances = ease.map(|p| {
+            all *= p.powf(text.boast);
+            #[allow(clippy::cast_possible_truncation)]
+            let chance = all as f32;
+            chance
+        });
+        let plan = (alone == 0).then(|| payoff.plan(BLOCK, None)).flatten();
+        let drafts = plan.as_ref().map(|plan| drafted(plan, &chances));
+        let [made, read] = drafts.unwrap_or([0, 0]);
+        let on = match (&plan, copies) {
+            (Some(plan), Some(_)) if read < BLOCK => {
+                plan.reads_on(read, &chances[..made], offer(BLOCK - read))
+            }
+            _ => 0,
+        };
+        let kept = if alone > 0 {
+            hits.min(alone)
+        } else if kept_at_most >= read {
+            read + hits.min(on)
+        } else {
+            kept_at_most
+        };
+        let took = if alone > 0 {
+            let copying = Machine {
+                run: 0.0,
+                ..machine
+            };
+            copying.step(at, Some([0, alone]), after, &mut rng)
+        } else {
+            machine.step(at, drafts.map(|_| [made, read + on]), after, &mut rng)
+        };
+        after = drafts.is_some() || alone > 0;
+        payoff.push(Step {
+            plan: plan.as_ref(),
+            chances: drafts.map(|_| &chances[..made]),
+            read: read + on + alone,
+            kept,
+            copied: copies.map(|_| offer(on + alone)),
+            time: Duration::from_secs_f64(took / 1e3),
+            first: Duration::ZERO,
+            further: Duration::from_secs_f64(machine.further(made) / 1e3),
+        });
+        time += took;
+        given += 1 + kept;
+    }
+    time / count(given)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// On any machine and beside any drafter, copies that nearly always hit make tokens quicker by most of what
+    /// reading only them would, as a drafter is taken to do better where they stand, and copies that never hit cost
+    /// little, though every step offers them.
+    #[test]
+    fn copies_are_read_where_they_save_time(machine in machines(), text in texts(), seed in any::<u64>()) {
+        let average = |copies| {
+            let one = |seed: u64| copying(machine, text, copies, seed);
+            (0..4).map(|more| one(seed.wrapping_add(more))).sum::<f64>() / 4.0
+        };
+        let without = average(None);
+        let missing = average(Some(0.0));
+        prop_assert!(missing <= 1.15 * without, "{} ms with copies that miss, {} without", missing, without);
+        let hitting = average(Some(0.98));
+        let block = count(BLOCK);
+        let hits: f64 = (1..=BLOCK).map(|n| 0.98_f64.powf(count(n))).sum();
+        let only = (machine.plain + machine.after + machine.read * block) / (1.0 + hits);
+        let least = without.min(only);
+        prop_assert!(hitting <= 1.45 * least, "{} ms with copies that hit, {} at least", hitting, least);
+    }
 }

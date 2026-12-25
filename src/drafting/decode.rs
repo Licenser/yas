@@ -4,10 +4,12 @@
 #[cfg(test)]
 mod tests;
 
+use super::copied::Text;
 use super::{DraftCounts, DraftTimes, DraftTook};
+use crate::experts::STEP_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::logits::{Logits, Needs};
-use crate::payoff::{Chooser, Phase, Plan, Step};
+use crate::payoff::{Chooser, Copies, Phase, Plan, Step};
 use crate::probes;
 #[cfg(feature = "glados-program")]
 use crate::program;
@@ -117,6 +119,8 @@ pub struct Drafting<D: Drafts> {
     context: TokenCount,
     /// What the drafter keeps of the sequence, marked where the sequence is.
     pub(crate) memory: Sequence<D::Kept>,
+    /// The tokens read and picked so far.
+    text: Text,
     ahead: Option<Ahead<D::Pass>>,
     counts: DraftCounts,
     times: DraftTimes,
@@ -129,6 +133,8 @@ struct Ahead<P> {
     plan: Option<Plan>,
     /// The chance of each draft made that it and all before it hit, when the drafter ran.
     chances: Option<Vec<f32>>,
+    /// The match that the copied drafts follow and how many of them it read, or one it read none of.
+    copied: Option<Copies>,
     /// From the token before to the logits.
     time: Duration,
     /// What making the first draft took of it, and those after it.
@@ -149,6 +155,7 @@ pub struct SavedDrafting<D: Drafts> {
     chooser: Chooser,
     context: TokenCount,
     memory: Saved<<D::Kept as Parts>::Notes>,
+    text: Text,
     counts: DraftCounts,
     times: DraftTimes,
 }
@@ -157,7 +164,7 @@ impl<D: Drafts> SavedDrafting<D> {
     /// Host memory it takes.
     #[must_use]
     pub fn bytes(&self) -> Bytes {
-        self.memory.bytes()
+        Bytes(self.memory.bytes().0 + self.text.bytes().0)
     }
 
     /// The drafting it holds, what the drafter keeps back on its GPU where it has one.
@@ -170,6 +177,7 @@ impl<D: Drafts> SavedDrafting<D> {
         memory.load(self.drafter.gpu(), self.memory)?;
         Ok(Drafting {
             memory,
+            text: self.text,
             counts: self.counts,
             times: self.times,
             ..Drafting::new(self.drafter, self.chooser, self.context)
@@ -186,6 +194,7 @@ impl<D: Drafts> Drafting<D> {
             context,
             memory: drafter.memory(),
             drafter,
+            text: Text::default(),
             ahead: None,
             counts: DraftCounts::default(),
             times: DraftTimes::default(),
@@ -216,6 +225,7 @@ impl<D: Drafts> Drafting<D> {
     /// When the GPU cannot copy the mark back.
     pub fn rewind(&mut self, to: Position) {
         self.ahead = None;
+        self.text.go_back(to);
         let back = self.memory.rewind(self.drafter.gpu(), to);
         if back.expect("the GPU copies the mark back") != Some(to) {
             self.memory = self.drafter.memory();
@@ -233,6 +243,7 @@ impl<D: Drafts> Drafting<D> {
             chooser: self.chooser.clone(),
             context: self.context,
             memory: self.memory.save(self.drafter.gpu())?,
+            text: self.text.bare(),
             counts: self.counts,
             times: self.times.clone(),
         })
@@ -267,12 +278,13 @@ impl<D: Drafts> Drafting<D> {
         tokens: &[TokenId],
     ) -> Result<Vec<f32>, GpuError> {
         self.settle(model, sequence)?;
+        self.text.read(tokens);
         (self.drafter).read(model, sequence, tokens, &mut self.memory)
     }
 
     /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives the
     /// logits after it: from the step's pass when it is the next draft read, else from a pass of it
-    /// and the drafts made after it, whose logits are given as far as `needs` says.
+    /// and the drafts after it, made or copied from the text, whose logits are given as far as `needs` says.
     ///
     /// # Errors
     ///
@@ -285,6 +297,7 @@ impl<D: Drafts> Drafting<D> {
         phase: Phase,
         needs: Needs,
     ) -> Result<Logits, GpuError> {
+        self.text.read(&[token]);
         if self.ahead().first() == Some(&token) {
             self.counts.kept += 1;
             return Ok(self.taken());
@@ -298,6 +311,7 @@ impl<D: Drafts> Drafting<D> {
                 chances: ahead.chances.as_deref(),
                 read: ahead.fed.len() - 1,
                 kept: ahead.taken - 1,
+                copied: ahead.copied,
                 time: ahead.time + began.elapsed(),
                 first: ahead.first,
                 further: ahead.further,
@@ -312,11 +326,23 @@ impl<D: Drafts> Drafting<D> {
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
         let most = room.min(sequence.back() - 1);
         let foreseen = self.drafter.foreseen(model);
-        let plan = (most > 0)
+        let mut fed = vec![token];
+        // TODO: copy further than STEP_TOKENS once longer steps are timed.
+        let few = most.min(STEP_TOKENS - 1);
+        let mut copied = None;
+        if let Some(found) = self.text.after(&[], few) {
+            let read = (self.chooser).alone(phase, few, foreseen.as_ref(), found.all());
+            fed.extend_from_slice(&found.tokens[..read]);
+            copied = Some(found.first(read));
+            #[cfg(feature = "glados-program")]
+            if read > 0 {
+                program::copied_drafts(few, read);
+            }
+        }
+        let plan = (most > 0 && fed.len() == 1)
             .then(|| self.chooser.plan(phase, most, foreseen.as_ref()))
             .flatten();
         let plan = plan.filter(|plan| *plan != Plan::Count(0));
-        let mut fed = vec![token];
         let (mut chances, mut first, mut further) = (None, Duration::ZERO, Duration::ZERO);
         if let Some(plan) = &plan {
             probes::draft_start(at);
@@ -331,7 +357,15 @@ impl<D: Drafts> Drafting<D> {
                 for (token, chance) in made.tokens.iter().zip(&made.chances) {
                     probes::draft_made(*token, *chance);
                 }
-                fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
+                let read = plan.reads(&made.chances).min(most);
+                fed.extend_from_slice(&made.tokens[..read]);
+                if let Some(found) = self.text.after(&fed[1..], few.saturating_sub(read)) {
+                    let on = plan.reads_on(read, &made.chances, found.all());
+                    if on > 0 {
+                        fed.extend_from_slice(&found.tokens[..on]);
+                        copied = Some(found.first(on));
+                    }
+                }
                 #[cfg(feature = "glados-program")]
                 program::drafts(most, plan, &made.chances, fed.len() - 1);
                 (chances, further) = (Some(made.chances), made.further);
@@ -346,6 +380,7 @@ impl<D: Drafts> Drafting<D> {
             phase,
             plan,
             chances,
+            copied,
             time,
             first,
             further,
