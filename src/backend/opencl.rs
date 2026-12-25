@@ -126,6 +126,7 @@ macro_rules! opencl_backend {
             }
 
             fn score_block(&self) -> ScoreBlock {
+                // TODO: time CUDA's block on an Arc card; by calculation it takes 288 of Xe2's registers.
                 ScoreBlock {
                     keys: 64,
                     tokens: 64,
@@ -134,6 +135,7 @@ macro_rules! opencl_backend {
             }
 
             fn attention(&self) -> Attention {
+                // TODO: time `attend_lists` on an Arc card, for a token alone against `attend_groups` too.
                 Attention::$groups
             }
 
@@ -147,6 +149,7 @@ macro_rules! opencl_backend {
             }
 
             fn attend_held(&self) -> Option<AttendHeld> {
+                // TODO: port CUDA's queries in registers and time them on an Arc card.
                 None
             }
 
@@ -163,10 +166,12 @@ macro_rules! opencl_backend {
             }
 
             fn attend_wide(&self) -> AttendWide {
+                // TODO: port `attend_tiles` and `attend_tiles_few`.
                 AttendWide::Parts
             }
 
             fn index_wide(&self) -> IndexWide {
+                // TODO: port `index_tiles` and `index_tiles_few`.
                 IndexWide::Scores
             }
 
