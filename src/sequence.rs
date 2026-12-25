@@ -216,8 +216,7 @@ impl<T: Number> Values<T> {
                 match step {
                     // A large page can take longer to get than the piece may.
                     Step::Piece(_) => copy(saved)?,
-                    // TODO: take small pages where /proc/buddyinfo shows no large ones free: a vain search takes 12 ms.
-                    Step::Whole => host::in_large_pages(saved, copy)?,
+                    Step::Whole => host::in_free_pages(saved, copy)?,
                 }
             }
             (Self::Gpu(_), None) => panic!("the GPU of the part"),

@@ -1,6 +1,7 @@
 use super::{
-    LARGE_PAGE, available, block, evictable, group, in_large_pages, interleave, left_in, list,
-    make_writable, movable, near, page, read_into, room, room_for, swapless,
+    KEPT, LARGE_PAGE, Pages, advise, available, block, evictable, group, installed, interleave,
+    left_in, list, make_writable, movable, near, node, page, pages_for, pages_from, read_into,
+    room, room_for, swapless, write_in,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -218,37 +219,151 @@ fn advised(values: &Vec<u32>, flag: &str) -> bool {
     panic!("no mapping holds {first:x}");
 }
 
-/// Whether the system has large pages.
-fn has_large_pages() -> bool {
+/// Whether the system gives large pages at all.
+fn gives_large_pages() -> bool {
     Path::new("/sys/kernel/mm/transparent_hugepage").exists()
 }
 
-/// Room for many values lies in memory that the system may give large pages.
+/// The room of many values is in the pages it was given, and that of a few in any.
 #[test]
-fn room_for_many_values_is_in_large_pages() {
-    if !has_large_pages() {
-        return;
-    }
+fn room_for_many_values_is_in_the_pages_it_is_given() {
     let many: Vec<u32> = room_for(64 * LARGE_PAGE / size_of::<u32>());
     assert!(many.is_empty() && many.capacity() * size_of::<u32>() >= 64 * LARGE_PAGE);
-    assert!(advised(&many, "hg"));
     assert!(room_for::<u32>(10).capacity() >= 10);
+    if !gives_large_pages() {
+        return;
+    }
+    assert_ne!(advised(&many, "hg"), advised(&many, "nh"));
+    for (pages, flag) in [(Pages::Large, "hg"), (Pages::Small, "nh")] {
+        advise(&many, pages);
+        assert!(advised(&many, flag), "{pages:?}");
+    }
 }
 
 /// Memory asks for large pages only while it is written in them, and room added to it later for small ones.
 #[test]
 fn memory_asks_for_large_pages_while_it_is_written() {
-    if !has_large_pages() {
+    if !gives_large_pages() {
         return;
     }
     let count = 64 * LARGE_PAGE / size_of::<u32>();
-    let mut values: Vec<u32> = Vec::with_capacity(count);
-    let large = in_large_pages(&mut values, |values| {
-        values.extend([1, 2, 3]);
-        advised(values, "hg")
-    });
-    assert!(large && advised(&values, "nh"));
-    values.reserve_exact(2 * count);
-    assert!(advised(&values, "nh"));
-    assert_eq!(values, [1, 2, 3]);
+    for (pages, flag) in [(Pages::Large, "hg"), (Pages::Small, "nh")] {
+        let mut values: Vec<u32> = Vec::with_capacity(count);
+        let given = write_in(pages, &mut values, |values| {
+            values.extend([1, 2, 3]);
+            advised(values, flag)
+        });
+        assert!(given && advised(&values, "nh"), "{pages:?}");
+        values.reserve_exact(2 * count);
+        assert!(advised(&values, "nh"), "{pages:?}");
+        assert_eq!(values, [1, 2, 3]);
+    }
+}
+
+/// The line of `/proc/buddyinfo` for `zone` of the memory node `node`, with `blocks` free of one page, two, four...
+fn zone(node: usize, zone: &str, blocks: &[usize]) -> String {
+    let blocks: Vec<String> = blocks.iter().map(|count| format!("{count:>6}")).collect();
+    format!("Node {node}, zone {zone:>8} {} \n", blocks.join(" "))
+}
+
+/// Free blocks by their pages, as many of each size as `large` tells for those that hold `LARGE_PAGE` and `small` for
+/// the others.
+fn blocks(small: usize, large: [usize; 2]) -> Vec<usize> {
+    let order = (LARGE_PAGE / page()).ilog2() as usize;
+    [vec![small; order], large.to_vec()].concat()
+}
+
+/// Large pages are for memory of which the system has as much free in large blocks beside what it keeps, in the zones
+/// that programs' memory comes from, on the node of the thread that writes.
+#[test]
+fn large_pages_are_for_what_the_nodes_large_blocks_hold() {
+    let bytes = Bytes(10 * LARGE_PAGE);
+    let machine = Bytes(4 * LARGE_PAGE * KEPT);
+    let pages = |text: &str, node| pages_from(text, node, bytes, machine);
+    let enough = zone(0, "Normal", &blocks(0, [4, 5]));
+    assert_eq!(pages(&enough, 0), Pages::Large);
+    assert_eq!(
+        pages(&zone(0, "Normal", &blocks(1 << 20, [3, 5])), 0),
+        Pages::Small
+    );
+    let shared = zone(0, "Normal", &blocks(0, [2, 5])) + &zone(0, "Movable", &blocks(0, [2, 0]));
+    assert_eq!(pages(&shared, 0), Pages::Large);
+    for other in ["DMA", "DMA32", "Device"] {
+        assert_eq!(
+            pages(&zone(0, other, &blocks(9, [99, 99])), 0),
+            Pages::Small,
+            "{other}"
+        );
+    }
+    let nodes = zone(0, "Normal", &blocks(9, [0, 1])) + &zone(1, "Normal", &blocks(0, [4, 5]));
+    assert_eq!(
+        [0, 1, 2].map(|node| pages(&nodes, node)),
+        [Pages::Small, Pages::Large, Pages::Small]
+    );
+}
+
+/// Pages are small where the list cannot be read or tells something else, whatever its other lines tell.
+#[test]
+fn pages_are_small_where_the_list_has_another_shape() {
+    let enough = zone(0, "Normal", &blocks(9, [99, 99]));
+    let pages = |text: &str| pages_from(text, 0, Bytes(LARGE_PAGE), Bytes(LARGE_PAGE));
+    assert_eq!(pages(&enough), Pages::Large);
+    let small_blocks_only = zone(0, "Normal", &blocks(9, [9, 9])[..3]);
+    let too_many = zone(0, "Normal", &blocks(9, [usize::MAX, 1]));
+    for other in [
+        "",
+        "\n",
+        "Node 0\n",
+        "Node 0, zone Normal\n",
+        &small_blocks_only,
+        &too_many,
+    ] {
+        assert_eq!(pages(other), Pages::Small, "{other:?}");
+    }
+    for line in [
+        "Free blocks",
+        "Node 0, zone Normal 1 2 x 4",
+        "Node 0, zone Normal -1",
+        "Node x, zone Normal 1",
+    ] {
+        assert_eq!(
+            pages(&format!("{enough}{line}\n")),
+            Pages::Small,
+            "{line:?}"
+        );
+    }
+}
+
+/// The system tells the node of a thread, its memory and its free blocks, so that a look decides from numbers.
+#[test]
+fn the_system_tells_what_a_look_needs() {
+    let blocks = fs::read_to_string("/proc/buddyinfo").unwrap();
+    let node = node().unwrap();
+    assert!(
+        blocks
+            .lines()
+            .any(|line| line.starts_with(&format!("Node {node}, zone ")))
+    );
+    assert!(installed().unwrap() >= available().unwrap());
+    assert_eq!(pages_for(Bytes(usize::MAX)), Pages::Small);
+}
+
+proptest! {
+    /// The most memory that gets large pages is what the large blocks hold less a share of the machine's, to the byte.
+    #[test]
+    fn large_pages_leave_a_share_of_the_machine_free(
+        small in 0_usize..1 << 20,
+        large in [0_usize..1 << 16, 0_usize..1 << 16],
+        machine in 0_usize..1 << 40,
+    ) {
+        let text = zone(0, "DMA32", &blocks(small, [9, 9])) + &zone(0, "Normal", &blocks(small, large));
+        let pages = |bytes| pages_from(&text, 0, Bytes(bytes), Bytes(machine));
+        let free = (large[0] + 2 * large[1]) * LARGE_PAGE;
+        if let Some(most) = free.checked_sub(machine / KEPT) {
+            prop_assert_eq!(pages(most), Pages::Large);
+            prop_assert_eq!(pages(most + 1), Pages::Small);
+        } else {
+            prop_assert_eq!(pages(0), Pages::Small);
+        }
+    }
 }

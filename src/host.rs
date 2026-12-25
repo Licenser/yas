@@ -29,38 +29,121 @@ pub fn page() -> usize {
 /// Bytes of a large page of the system's memory.
 const LARGE_PAGE: usize = 2 << 20;
 
-/// An empty vector with room for `len` values, in large pages where it has room for whole ones: the
-/// system clears each page as it is first written, which takes longer than a GPU's copy for small ones.
+/// The part of the machine's memory, one in so many, that large blocks hold beside what is asked for. The system gives
+/// not all of them: it keeps up to 1 % of a zone and what its watermarks ask, and others take some meanwhile.
+const KEPT: usize = 64;
+
+/// The size of the pages that the system gives new memory as it is first written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pages {
+    Small,
+    /// Cleared sooner than small ones of as many bytes; where none is free, a search for each took 4 to 12 ms.
+    Large,
+}
+
+/// An empty vector with room for `len` values, in the pages that [`pages_for`] tells.
 pub(crate) fn room_for<T>(len: usize) -> Vec<T> {
     let values = Vec::with_capacity(len);
-    advise(&values, libc::MADV_HUGEPAGE);
+    if has_large_pages(&values) {
+        advise(&values, pages_for(Bytes(len * size_of::<T>())));
+    }
     values
 }
 
-/// Has `write` write to the room of `values` while the system gives its new pages as large ones, as for [`room_for`].
-pub(crate) fn in_large_pages<T, R>(values: &mut Vec<T>, write: impl FnOnce(&mut Vec<T>) -> R) -> R {
-    advise(values, libc::MADV_HUGEPAGE);
+/// Has `write` write to the room of `values`, in the pages that [`pages_for`] tells for it.
+pub(crate) fn in_free_pages<T, R>(values: &mut Vec<T>, write: impl FnOnce(&mut Vec<T>) -> R) -> R {
+    if !has_large_pages(values) {
+        return write(values);
+    }
+    let room = values.capacity() - values.len();
+    write_in(pages_for(Bytes(room * size_of::<T>())), values, write)
+}
+
+/// Has `write` write to the room of `values` while the system gives its new pages as `pages`.
+fn write_in<T, R>(pages: Pages, values: &mut Vec<T>, write: impl FnOnce(&mut Vec<T>) -> R) -> R {
+    advise(values, pages);
     let written = write(values);
     // Room added later gets the pages asked for last, and a large one can take longer than a short piece of a copy.
-    advise(values, libc::MADV_NOHUGEPAGE);
+    advise(values, Pages::Small);
     written
 }
 
-/// Gives the system `advice` on the memory of `values` where it has room for whole large pages: on every page that it
-/// touches, as memory under more than one advice moves when it grows.
-fn advise<T>(values: &Vec<T>, advice: libc::c_int) {
-    let bytes = values.capacity() * size_of::<T>();
-    if bytes < 2 * LARGE_PAGE {
-        return;
-    }
+/// Whether the memory of `values` holds whole large pages.
+fn has_large_pages<T>(values: &Vec<T>) -> bool {
+    values.capacity() * size_of::<T>() >= 2 * LARGE_PAGE
+}
+
+/// Has the system give the memory of `values` its new pages as `pages`, on every page that it touches: memory under more
+/// than one advice moves when it grows.
+fn advise<T>(values: &Vec<T>, pages: Pages) {
     let before = values.as_ptr().addr() % page();
-    let pages = (before + bytes).next_multiple_of(page());
+    let bytes = (before + values.capacity() * size_of::<T>()).next_multiple_of(page());
+    let advice = match pages {
+        Pages::Small => libc::MADV_NOHUGEPAGE,
+        Pages::Large => libc::MADV_HUGEPAGE,
+    };
     // SAFETY: the pages are mapped, as each holds bytes of the vector's memory, and advice on the size of pages leaves
     // their bytes as they are; a system without large pages only says so.
     unsafe {
         let from = values.as_ptr().byte_sub(before).cast_mut().cast();
-        libc::madvise(from, pages, advice);
+        libc::madvise(from, bytes, advice);
     }
+}
+
+/// The pages for `bytes` that this thread writes next: large ones where the system has them free, else small ones.
+fn pages_for(bytes: Bytes) -> Pages {
+    let blocks = fs::read_to_string("/proc/buddyinfo").unwrap_or_default();
+    match (node(), installed()) {
+        (Some(node), Some(machine)) => pages_from(&blocks, node, bytes, machine),
+        _ => Pages::Small,
+    }
+}
+
+/// The pages for `bytes` on the memory node `node`, from `blocks`, the text of `/proc/buddyinfo`, on a machine with so
+/// much memory.
+fn pages_from(blocks: &str, node: usize, bytes: Bytes, machine: Bytes) -> Pages {
+    let free = in_large_blocks(blocks, node).and_then(|free| free.0.checked_sub(machine.0 / KEPT));
+    if free.is_some_and(|free| free >= bytes.0) {
+        Pages::Large
+    } else {
+        Pages::Small
+    }
+}
+
+/// The bytes that the node `node` has free in blocks of a large page and more, from `blocks`, a line for each zone with
+/// its free blocks of one page, of two, of four and so on; `None` where a line has another shape.
+fn in_large_blocks(blocks: &str, node: usize) -> Option<Bytes> {
+    let mut free = 0_usize;
+    for line in blocks.lines() {
+        let (of, zone) = line.strip_prefix("Node ")?.split_once(", zone ")?;
+        let of: usize = of.parse().ok()?;
+        let mut words = zone.split_whitespace();
+        let programs = matches!(words.next()?, "Normal" | "Movable");
+        let mut size = page();
+        for count in words {
+            let count: usize = count.parse().ok()?;
+            if programs && of == node && size >= LARGE_PAGE {
+                free = free.checked_add(count.checked_mul(size)?)?;
+            }
+            size = size.saturating_mul(2);
+        }
+    }
+    Some(Bytes(free))
+}
+
+/// The memory node of the CPU that this thread runs on, which its new pages come from first.
+fn node() -> Option<usize> {
+    let (mut node, unused) = (0 as libc::c_uint, std::ptr::null_mut::<libc::c_void>());
+    // SAFETY: the system writes the node, and nothing through the null pointers.
+    let done = unsafe { libc::syscall(libc::SYS_getcpu, unused, &raw mut node, unused) };
+    (done == 0).then_some(node as usize)
+}
+
+/// The machine's memory.
+fn installed() -> Option<Bytes> {
+    // SAFETY: sysconf only reads a number of the system.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    usize::try_from(pages).ok()?.checked_mul(page()).map(Bytes)
 }
 
 /// Lets the process write the pages that hold `bytes`, mapped memory of its own.
