@@ -68,7 +68,10 @@ macro_rules! by_row {
                 $kind,
                 decoded!($kind),
                 Grouped::Tiles,
-                Few::Row(matrix::[<INT8_SPREAD_ $kind>])
+                Few::Row {
+                    row: matrix::[<INT8_SPREAD_ $kind>],
+                    one_row: matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
+                }
             )
         }
     };
@@ -105,7 +108,10 @@ impl Backend for Turing {
                 None,
                 decoded!(Q8_F32),
                 Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q8_F32)
+                Few::Row {
+                    row: matrix::INT8_SPREAD_Q8_F32,
+                    one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
+                }
             ),
             WeightType::MXFP4 => levels!(
                 matrix,

@@ -111,7 +111,9 @@ impl Levels<Kernel> {
                 Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16),
                 Grouped::Whole { .. } | Grouped::Tiles => return None,
             },
-            (Sums::Single, Few::Row(row) | Few::RowAndTiles { row, .. }) => (row, row, 0, MOST, 1),
+            (Sums::Single, Few::Row { row, .. } | Few::RowAndTiles { row, .. }) => {
+                (row, row, 0, MOST, 1)
+            }
             (
                 Sums::Single,
                 Few::Rows {
@@ -124,7 +126,7 @@ impl Levels<Kernel> {
             }
             (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => (tiles, tiles, 0, FEW, 8),
             (Sums::Grouped, Few::Rows { whole, tables, .. }) => (whole, whole, *tables, FEW, 8),
-            (_, Few::Row(_) | Few::Rows { .. } | Few::Apart) => return None,
+            (_, Few::Row { .. } | Few::Rows { .. } | Few::Apart) => return None,
         };
         let most_rows = (shared - tables - POSITIVE) / sums.staged_bytes(cols);
         (cols.is_multiple_of(COLUMNS) && rows.is_multiple_of(at_once) && most_rows >= FEW)
@@ -297,6 +299,29 @@ impl Gpu {
     /// in all, and sooner than the kernels that give each matrix blocks of its own.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
+    }
+
+    /// The kernel that spreads the rows of `matrices`, of one type and width, which all read the same
+    /// `tokens` tokens, with the bytes of shared memory a block of it takes; none where the type
+    /// has none, or it does not take the width or so many tokens.
+    pub(super) fn one_row_spread(
+        &self,
+        matrices: &[&GpuMatrix],
+        tokens: usize,
+    ) -> Option<(&Kernel, usize)> {
+        let first = matrices.first()?;
+        let kernel = match &self.levels_of(first.kind()?)?.few {
+            Few::Row { one_row, .. } | Few::RowAndTiles { one_row, .. } => one_row,
+            Few::Rows { .. } | Few::Apart => return None,
+        };
+        let shared = tokens * Sums::Single.staged_bytes(first.cols());
+        // The kernel counts a row's place in its matrix in a u32 of bytes.
+        let near = |matrix: &&GpuMatrix| u32::try_from(matrix.at.len()).is_ok();
+        let takes = tokens <= MOST
+            && first.cols().is_multiple_of(COLUMNS)
+            && shared <= self.spread_shared
+            && matrices.iter().all(near);
+        takes.then_some((kernel, shared))
     }
 
     /// Multiplies those of `matrices`, all of one shape, whose spans of the rows that `x` gives for

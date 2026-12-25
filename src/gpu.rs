@@ -1596,9 +1596,17 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 picked_rounds: load(picked_rounds)?,
                 tables,
             },
-            Few::Row(row) => Few::Row(sharing(row, spread)?),
-            Few::RowAndTiles { row, tiles } => Few::RowAndTiles {
+            Few::Row { row, one_row } => Few::Row {
                 row: sharing(row, spread)?,
+                one_row: sharing(one_row, spread)?,
+            },
+            Few::RowAndTiles {
+                row,
+                one_row,
+                tiles,
+            } => Few::RowAndTiles {
+                row: sharing(row, spread)?,
+                one_row: sharing(one_row, spread)?,
                 tiles: sharing(tiles, spread)?,
             },
             Few::Apart => Few::Apart,
@@ -2201,7 +2209,8 @@ impl Gpu {
     }
 
     /// Multiplies each of `matrices` with the `tokens` int8 rows of `rounded`, up to
-    /// [`FEW_TOKENS`], into its own of `outs`, a token's products after another's: one launch.
+    /// [`FEW_TOKENS`], into its own of `outs`, a token's products after another's: one launch, of a
+    /// warp to each row or of the rows spread over the GPU, which gives the same floats.
     ///
     /// # Errors
     ///
@@ -2236,12 +2245,16 @@ impl Gpu {
             first: [i32::MAX; MOST_MATRICES],
         };
         let kernels = self.int8_of(first).expect("checked above");
-        let kernel = if tokens == 1 {
-            &kernels.one_row
-        } else {
-            &kernels.one_row_few
+        // More tokens than a multiprocessor's caches keep come sooner from a block's shared memory.
+        let spreads = tokens > self.backend().kept_tokens();
+        let spread = (self.one_row_spread(matrices, tokens)).filter(|_| spreads);
+        let kernel = match spread {
+            Some((kernel, _)) => kernel,
+            None if tokens == 1 => &kernels.one_row,
+            None => &kernels.one_row_few,
         };
-        let mut blocks = 0;
+        // The blocks before each matrix, or where the rows spread, the rows.
+        let mut each = 0;
         let mut held = Vec::with_capacity(2 * matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
             assert_eq!(out.len(), tokens * matrix.rows(), "the matrix's products");
@@ -2250,25 +2263,40 @@ impl Gpu {
             table.at[m] = base + matrix.at.start as u64;
             table.out[m] = at;
             table.rows[m] = matrix.rows;
-            table.first[m] = i32::try_from(blocks).expect("blocks fit in i32");
-            blocks += single_blocks(kernel, matrix.rows(), cols);
+            table.first[m] = i32::try_from(each).expect("blocks and rows fit in i32");
+            each += match spread {
+                Some(_) => matrix.rows.unsigned_abs(),
+                None => single_blocks(kernel, matrix.rows(), cols),
+            };
             held.extend([read, written]);
         }
-        let config = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
-            block_dim: (kernel.threads, 1, 1),
-            shared_mem_bytes: 0,
+        let config = match spread {
+            Some((_, shared)) => LaunchConfig {
+                grid_dim: (self.multiprocessors, 1, 1),
+                block_dim: (spread::THREADS, 1, 1),
+                shared_mem_bytes: u32::try_from(shared)
+                    .expect("a block's shared memory fits in u32"),
+            },
+            None => LaunchConfig {
+                grid_dim: (each, 1, 1),
+                block_dim: (kernel.threads, 1, 1),
+                shared_mem_bytes: 0,
+            },
         };
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
+        let all_rows = i32::try_from(each).expect("blocks and rows fit in i32");
         let mut launch = self.launcher(&kernel.function);
         launch.arg(&table).arg(rounded).arg(&first.cols);
-        if tokens > 1 {
+        if tokens > 1 || spread.is_some() {
             launch.arg(&count);
+        }
+        if spread.is_some() {
+            launch.arg(&all_rows);
         }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
         self.timed(kernel.name, bytes, || {
-            // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
-            // the tokens' int8 rows of `rounded`, and writes its rows of its matrix's output for
+            // SAFETY: the blocks read each matrix, `rows` rows of `cols` values of their type, and
+            // the tokens' int8 rows of `rounded`, and write each row of a matrix's output for
             // each token, which holds the matrix's rows a token.
             unsafe { launch.launch(config) }?;
             Ok(())

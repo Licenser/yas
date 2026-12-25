@@ -902,9 +902,67 @@ SPREAD_SINGLE(iq3_s, Iq3SSpread)
 SPREAD_SINGLE(iq2_s, Iq2SSpread)
 SPREAD_SINGLE(iq1_s, Iq1SSpread)
 
-// The products a single token's kernels give, for up to SPREAD_MOST tokens.
+// A warp's row of a launch whose matrices all read the same tokens: row `row` of the matrix of `rows` rows at `w`,
+// `at` bytes into it.
+struct OneRowOf {
+    const uint8_t* w;
+    float* out;
+    uint32_t rows, row, at;
+    __device__ __forceinline__ const uint8_t* weights() const {
+        __builtin_assume(__isGlobal(w));
+        return w;
+    }
+    // Where the row's product with token `t` goes, a token's products after another's.
+    __device__ __forceinline__ float& product(const SpreadShape&, uint32_t t, uint32_t r) const {
+        return out[static_cast<size_t>(t) * rows + row + r];
+    }
+};
+
+// Row `i` of all rows of `matrices`, whose `first` name each matrix's first among them.
+__device__ __forceinline__ OneRowOf one_row_at(const OneRow& matrices, uint32_t i, uint32_t row_bytes) {
+    const void* w = matrices.at[0];
+    float* out = matrices.out[0];
+    int rows = matrices.rows[0], first = 0;
+    // Selects keep the struct in the parameter bank.
+#pragma unroll
+    for (int m = 1; m < MOST_MATRICES; ++m) {
+        const bool here = static_cast<int>(i) >= matrices.first[m];
+        w = here ? matrices.at[m] : w;
+        out = here ? matrices.out[m] : out;
+        rows = here ? matrices.rows[m] : rows;
+        first = here ? matrices.first[m] : first;
+    }
+    const uint32_t row = i - first;
+    return {static_cast<const uint8_t*>(w), out, static_cast<uint32_t>(rows), row, row * row_bytes};
+}
+
+// A block of a launch that spreads the `all_rows` rows of `matrices`, which all read the `tokens` int8 rows from `x`
+// on: each warp of the blocks takes the same share of the rows, a row with every token at a time.
+template <typename Levels>
+__device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uint8_t* x, int cols, int tokens,
+                                               int all_rows) {
+    using Rows = SpreadRow<Levels>;
+    const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) / 256 * NoTables<Levels>::BYTES,
+                            0, 1};
+    const uint32_t all = all_rows, staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
+    spread_stage<NoTables<Levels>, Int8Tokens>(InOrder{}, tokens, x, cols, staged_bytes);
+    __syncthreads();
+    typename Rows::Ahead ahead;
+    for (uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < all; i += gridDim.x * (SPREAD_THREADS / 32)) {
+        spread_tokens<Rows, SPREAD_MOST>(one_row_at(matrices, i, shape.row_bytes), shape, 0, staged_bytes, InOrder{},
+                                         tokens, ahead);
+    }
+}
+
+// The products a single token's kernels give, for up to SPREAD_MOST tokens: of matrices of one shape with tokens of
+// their own, and of matrices of any rows that read the same tokens.
 #define SPREAD_ROW(name, Levels)                                                                                 \
-    SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)
+    SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)                        \
+    extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
+        int8_spread_one_row_##name(const __grid_constant__ OneRow matrices, const uint8_t* x, int cols,          \
+                                   int tokens, int all_rows) {                                                   \
+        spread_one_row<Levels>(matrices, x, cols, tokens, all_rows);                                             \
+    }
 
 SPREAD_ROW(q2_k, Q2KLevels)
 SPREAD_ROW(q3_k, Q3KLevels)

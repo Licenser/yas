@@ -755,11 +755,13 @@ pub(crate) enum Grouped<K = Entry> {
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
 pub(crate) enum Few<K = Entry> {
-    /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
-    Row(K),
+    /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens:
+    /// `row` of matrices of one shape with tokens of their own, `one_row` of matrices of any rows
+    /// that read the same tokens.
+    Row { row: K, one_row: K },
     /// As [`Few::Row`], and for the floats of [`Int8`]'s tiles a warp to eight rows, with up to 4
     /// tokens.
-    RowAndTiles { row: K, tiles: K },
+    RowAndTiles { row: K, one_row: K, tiles: K },
     /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
     /// tokens.
     Rows {
@@ -817,6 +819,7 @@ macro_rules! row_and_tiles {
         pastey::paste! {
             crate::backend::Few::RowAndTiles {
                 row: $matrix::[<INT8_SPREAD_ $kind>],
+                one_row: $matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
                 tiles: $matrix::[<INT8_SPREAD_TILES_ $kind>],
             }
         }

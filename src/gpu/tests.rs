@@ -641,6 +641,53 @@ proptest! {
     }
 }
 
+/// Matrices whose rows outnumber the warps of all a GPU's blocks, multiplied with a few rounded rows
+/// in one launch, each give each token the floats they give it alone: where the rows spread, a warp
+/// takes one row of each round, of whichever matrix that row is.
+#[test]
+fn rows_of_more_than_a_round_of_warps_give_their_own_products() {
+    let (cols, tokens) = (2304, 5);
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let on: Vec<GpuMatrix> = [1700, 37, 400]
+            .iter()
+            .map(|&rows: &usize| {
+                let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+                let bytes = drawn(NumberFormat::Q8_0, rows, cols, &mut rng);
+                gpu.matrix(&Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let all: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let floats = gpu.upload(&all).unwrap();
+        let rounded = gpu
+            .rounded(on[0].rounding().unwrap(), &floats, cols)
+            .unwrap();
+        let mut outs: Vec<Buffer<f32>> = (on.iter())
+            .map(|matrix| gpu.zeros(tokens * matrix.rows()).unwrap())
+            .collect();
+        let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+        gpu.one_row_int8_products(&on, &rounded, tokens, &mut each)
+            .unwrap();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (m, (matrix, got)) in on.iter().zip(&outs).enumerate() {
+            let got = gpu.download(got).unwrap();
+            for (t, token) in all.chunks_exact(cols).enumerate() {
+                let mut alone = gpu.zeros(matrix.rows()).unwrap();
+                matrix
+                    .apply(gpu, &gpu.upload(token).unwrap(), &mut alone)
+                    .unwrap();
+                let own = &got[t * matrix.rows()..(t + 1) * matrix.rows()];
+                let want = gpu.download(&alone).unwrap();
+                assert_eq!(bits(own), bits(&want), "matrix {m} token {t}");
+            }
+        }
+    }
+}
+
 proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
