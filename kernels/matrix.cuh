@@ -2731,21 +2731,27 @@ struct ManyLevels {
 template <typename Arch, typename Levels>
 constexpr bool MANY_BY_LDMATRIX = false;
 
+// As `MANY_BY_LDMATRIX`, for `int8_<type>`.
+template <typename Arch, typename Levels>
+constexpr bool ONE_BY_LDMATRIX = false;
+
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
 // without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
 // their part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there. Their
 // blocks take the tiles that `block_tiles` gives for `group`.
 // TODO: time the grouped kernels, `half_grouped_*` and `int8_whole_*` too, by an expert's tiles of one row tile.
+// TODO: name the types whose tiles of 32 tokens gain by `ldmatrix`: 8% less to 9% more on an A40, by type and shape.
 #define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,        \
                     int steps, int part, int sum, int group) {                                                   \
         const BlockTiles at = block_tiles(group);                                                                \
         const int first = at.tokens * 128, step = (blockIdx.z + part) * steps;                                   \
-        int8_products<Arch, Levels, 128>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,   \
-                                         rows, cols, at.rows * Arch::ROWS, first, min(128, tokens - first),      \
-                                         step, min(step + steps, cols / 128), sum ? part : -1);                  \
+        int8_products<Arch, Levels, 128, ONE_BY_LDMATRIX<Arch, Levels>>(                                         \
+            w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows, rows, cols,                    \
+            at.rows * Arch::ROWS, first, min(128, tokens - first), step, min(step + steps, cols / 128),          \
+            sum ? part : -1);                                                                                    \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,   \

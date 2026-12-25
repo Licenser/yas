@@ -21,6 +21,23 @@ struct ManyLevels<Ampere, Q5KLevels> {
 template <typename Levels>
 constexpr bool MANY_BY_LDMATRIX<Ampere, Levels> = Levels::SCALE == 32;
 
+// These types' tiles of 128 tokens of one matrix load them by `ldmatrix` too: 2 to 6% sooner on an A40.
+// TODO: time the types that leave these tiles at 1,024 tokens below that: eight took 1 to 7% less at 14,183 tokens.
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, Iq2XxsLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, Iq3XxsLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, Iq1SLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, Iq3SLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, Iq4NlLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, S8KLevels> = true;
+template <>
+constexpr bool ONE_BY_LDMATRIX<Ampere, S2E8PLevels> = true;
+
 // TODO: time `INT8_WIDER_PRODUCTS` on an Ada and on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
