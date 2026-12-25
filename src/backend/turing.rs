@@ -181,8 +181,8 @@ impl Backend for Turing {
         AttentionShared {
             // The queries, a tile of keys and one of values.
             groups: head_rows(64 + 2 * 32),
-            // A tile of keys and one of values.
-            lists: head_rows(2 * 32),
+            // A tile that keys and values take turns in, and 16 bytes of scores a thread.
+            lists: head_rows(32) + 128 * 16,
             // A tile of keys and one of values.
             shared: head_rows(2 * 16),
         }

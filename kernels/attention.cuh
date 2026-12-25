@@ -606,8 +606,10 @@ constexpr int LIST_QUERIES = 16;
 // that attend each over rows of their own, numbered in the order the token attends over them: those of the blocks of
 // `block_rows` rows in its `slots` of `blocks`, as many as `counts` says or all without, then those of the block it
 // does not see whole yet. Each warp scores a quarter of a tile's keys by every query, and sums a quarter of the
-// outputs' dims over all of the tile's values, both in the order of attend_groups. A warp passes its scores on in a
-// row of the tile's keys that it alone reads, and that it alone copies, once every warp has them.
+// outputs' dims over all of the tile's values, both in the order of attend_groups. Keys and values take TURNS in one
+// tile where two each leave a multiprocessor no room for three blocks; else the next keys load while the block works,
+// and a warp passes its scores on in a row of the tile's keys that it alone reads, and that it alone copies, once every
+// warp has them.
 template <Architecture Arch, typename Heads>
 __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads keys, Heads values, const float* gates,
                                                    int gate_stride, int gate_offset, Written out, int heads,
@@ -616,9 +618,12 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
                                                    int block_rows) {
     constexpr int D = GROUP_DIM, T = GROUP_KEYS, WARPS = GROUP_WARPS, ROWS = T / WARPS, COLUMNS = D / 8 / WARPS;
     static_assert(T == 8 * WARPS && D / 8 == 32, "8 keys a warp, and a lane a chunk of a row");
+    constexpr bool TURNS = !fit_beside<Arch>(3, 2 * T);
+    // The groups of copies that the products run beside.
+    constexpr int AHEAD = TURNS ? 0 : 1;
     extern __shared__ __align__(16) uint16_t list_tiles[];
-    uint16_t* ks = list_tiles;  // [T][D] a tile of keys
-    uint16_t* vs = ks + T * D;  // [T][D] a tile of values
+    uint16_t* ks = list_tiles;               // [T][D] a tile of keys
+    uint16_t* vs = TURNS ? ks : ks + T * D;  // [T][D] a tile of values
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const int r8 = (lane & 7) + 8 * ((lane >> 3) & 1), c8 = lane >> 4;
     const int group = heads / kv_heads, each = (group + LIST_QUERIES - 1) / LIST_QUERIES;
@@ -662,26 +667,30 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
         const size_t head = static_cast<size_t>(max(at, 0)) * kv_heads + blockIdx.y;
         rows.template copy<Arch>(to + chunk_at(warp + WARPS * k, lane), head, lane, at >= 0);
     };
-    // Where the lane finds the scores of warp w: in the (2 w)-th row that warp copies, one of the 8 keys it scores.
+    // Where the lane finds the scores of warp w: behind the tile that takes TURNS, else in the (2 w)-th row that warp
+    // copies, one of the 8 keys it scores.
+    const auto passed = [&](int w) {
+        return reinterpret_cast<float4*>(ks + (TURNS ? T * D + 8 * 32 * w : (w + WARPS * 2 * w) * D)) + lane;
+    };
     const int passing = 2 * warp;
-    const auto passed = [&](int w) { return reinterpret_cast<float4*>(ks + (w + WARPS * 2 * w) * D) + lane; };
     int at[ROWS];
-    find(at, begin);
+    const auto copy_all = [&](uint16_t* to, Heads rows) {
 #pragma unroll
-    for (int k = 0; k < ROWS; k++) {
-        copy(ks, keys, k, at[k]);
-    }
-    Arch::copies_grouped();
+        for (int k = 0; k < ROWS; k++) {
+            copy(to, rows, k, at[k]);
+        }
+        Arch::copies_grouped();
+    };
+    find(at, begin);
+    copy_all(ks, keys);
     const float factor = scale * 1.4426950408889634f;
     float o[COLUMNS][4] = {}, most[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
 #pragma unroll 1
     for (int first = begin; first < end; first += T) {
-#pragma unroll
-        for (int k = 0; k < ROWS; k++) {
-            copy(vs, values, k, at[k]);
+        if constexpr (!TURNS) {
+            copy_all(vs, values);
         }
-        Arch::copies_grouped();
-        Arch::template copies_pending<1>();
+        Arch::template copies_pending<AHEAD>();
         __syncthreads();
         float own[4] = {};
 #pragma unroll
@@ -695,18 +704,22 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
         __syncthreads();
         const bool more = first + T < end;
         int last = -1;
-        if (more) {
-            find(at, first + T);
+        if constexpr (TURNS) {
+            copy_all(vs, values);
+        } else {
+            if (more) {
+                find(at, first + T);
 #pragma unroll
-            for (int k = 0; k < ROWS; k++) {
-                if (k == passing) {
-                    last = at[k];
-                } else {
-                    copy(ks, keys, k, at[k]);
+                for (int k = 0; k < ROWS; k++) {
+                    if (k == passing) {
+                        last = at[k];
+                    } else {
+                        copy(ks, keys, k, at[k]);
+                    }
                 }
             }
+            Arch::copies_grouped();
         }
-        Arch::copies_grouped();
         float s[T / 8][4], top[2] = {most[0], most[1]};
 #pragma unroll
         for (int n = 0; n < T / 8; n++) {
@@ -750,9 +763,9 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
             o[j][2] *= fade[1];
             o[j][3] *= fade[1];
         }
-        Arch::template copies_pending<1>();
+        Arch::template copies_pending<AHEAD>();
         __syncthreads();
-        if (more) {
+        if (!TURNS && more) {
             copy(ks, keys, passing, last);
         }
         Arch::copies_grouped();
@@ -767,6 +780,10 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
             }
         }
         __syncthreads();
+        if (TURNS && more) {
+            find(at, first + T);
+            copy_all(ks, keys);
+        }
     }
 #pragma unroll
     for (int i = 0; i < 2; i++) {
