@@ -13,7 +13,7 @@ use super::{Block, Hidden, Model, OnGpu, Pending, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::{DraftBlock, Memory};
 use crate::deepseek41::config::{self, AttentionSizes, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
-use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, Ring};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
@@ -867,8 +867,9 @@ impl<'a> Drafter<'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<(Buffer<f32>, Pending), GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
-        let (tokens, window) = (self.settings.block, self.settings.stages.attention.window);
-        let mut block = DraftBlock::new(gpu, last, tokens, window)?;
+        let tokens = self.settings.block;
+        let ring = Ring::reaching(self.settings.stages.attention.window);
+        let mut block = DraftBlock::new(gpu, last, tokens, ring)?;
         let mut streams = model.streams_on_gpu(kernels, &self.block(anchor))?;
         let mut last = Pending {
             output: None,

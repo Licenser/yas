@@ -584,15 +584,15 @@ KERNEL void average_streams(__global const float* streams, __global float* out, 
     out[t * stride + j] = sum / (float)copies;
 }
 
-// Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A thread a
+// Writes the keys of the chunk's last tokens, up to `slots` of them, to their slots of the ring. A thread a
 // float.
-KERNEL void store_window(__global float* ring, __global const float* chunk, int start, int tokens, int window,
+KERNEL void store_window(__global float* ring, __global const float* chunk, int start, int tokens, int slots,
                          int head_dim) {
-    const int kept = min(tokens, window), first = tokens - kept;
+    const int kept = min(tokens, slots), first = tokens - kept;
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
     if (i < (size_t)kept * head_dim) {
         const int t = first + (int)(i / head_dim), j = (int)(i % head_dim);
-        ring[(size_t)((start + t) % window) * head_dim + j] = chunk[(size_t)t * head_dim + j];
+        ring[(size_t)((start + t) % slots) * head_dim + j] = chunk[(size_t)t * head_dim + j];
     }
 }
 
@@ -739,10 +739,11 @@ KERNEL void candidate_blocks(__global const float* best, int best_stride, __glob
 }
 
 // Each of `tokens` tokens' key rows as `attend_part` numbers them, the first token at `start`: its window's
-// oldest first, from the ring's `window` slots or the chunk's keys, then the compressed rows of its picks, `k`
+// oldest first, from the ring's `slots` slots or the chunk's keys, then the compressed rows of its picks, `k`
 // slots a token; `stride` entries a token, and how many it reads. A thread an entry.
 KERNEL void key_lists(__global uint* lists, __global int* counts, __global const uint* picks,
-                      __global const int* pick_counts, int k, int tokens, int stride, int start, int window) {
+                      __global const int* pick_counts, int k, int tokens, int stride, int start, int window,
+                      int slots) {
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
     if (i >= (size_t)tokens * stride) {
         return;
@@ -756,9 +757,9 @@ KERNEL void key_lists(__global uint* lists, __global int* counts, __global const
     uint row = 0;
     if (entry < in_window) {
         const int p = first + entry;
-        row = (uint)(p >= start ? window + p - start : p % window);
+        row = (uint)(p >= start ? slots + p - start : p % slots);
     } else if (entry < in_window + picked) {
-        row = (uint)(window + tokens) + picks[(size_t)token * k + entry - in_window];
+        row = (uint)(slots + tokens) + picks[(size_t)token * k + entry - in_window];
     }
     lists[i] = row;
 }

@@ -624,15 +624,15 @@ extern "C" __global__ void average_streams(const float* streams, float* out, int
     out[t * stride + j] = sum / static_cast<float>(copies);
 }
 
-// Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A
+// Writes the keys of the chunk's last tokens, up to `slots` of them, to their slots of the ring. A
 // thread a float.
-extern "C" __global__ void store_window(float* ring, const float* chunk, int start, int tokens, int window,
+extern "C" __global__ void store_window(float* ring, const float* chunk, int start, int tokens, int slots,
                                         int head_dim) {
-    const int kept = min(tokens, window), first = tokens - kept;
+    const int kept = min(tokens, slots), first = tokens - kept;
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < static_cast<size_t>(kept) * head_dim) {
         const int t = first + static_cast<int>(i / head_dim), j = static_cast<int>(i % head_dim);
-        ring[static_cast<size_t>((start + t) % window) * head_dim + j] = chunk[static_cast<size_t>(t) * head_dim + j];
+        ring[static_cast<size_t>((start + t) % slots) * head_dim + j] = chunk[static_cast<size_t>(t) * head_dim + j];
     }
 }
 
@@ -785,10 +785,10 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 // Each of `tokens` tokens' key rows as `attend_part` numbers them, the first token at `start`: its window's
-// oldest first, from the ring's `window` slots or the chunk's keys, then the compressed rows of its picks,
-// `k` slots a token; `stride` entries a token, and how many it reads. A thread an entry.
+// oldest first, from the ring's `slots` or the chunk's keys, then the compressed rows of its picks, `k` slots a
+// token; `stride` entries a token, and how many it reads. A thread an entry.
 extern "C" __global__ void key_lists(unsigned* lists, int* counts, const unsigned* picks, const int* pick_counts, int k,
-                                     int tokens, int stride, int start, int window) {
+                                     int tokens, int stride, int start, int window, int slots) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(tokens) * stride) {
         return;
@@ -802,9 +802,9 @@ extern "C" __global__ void key_lists(unsigned* lists, int* counts, const unsigne
     unsigned row = 0;
     if (entry < in_window) {
         const int p = first + entry;
-        row = static_cast<unsigned>(p >= start ? window + p - start : p % window);
+        row = static_cast<unsigned>(p >= start ? slots + p - start : p % slots);
     } else if (entry < in_window + picked) {
-        row = static_cast<unsigned>(window + tokens) + picks[static_cast<size_t>(token) * k + entry - in_window];
+        row = static_cast<unsigned>(slots + tokens) + picks[static_cast<size_t>(token) * k + entry - in_window];
     }
     lists[i] = row;
 }

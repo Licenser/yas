@@ -20,6 +20,13 @@ pub const MARKS: usize = 6;
 /// The most tokens of a pass that any model takes back inside: a step's token and its drafts.
 pub const STEP: usize = 16;
 
+/// The slots of a window that reaches `reach` positions back: those a pass of [`STEP`] tokens takes
+/// held positions that none of its own reach.
+#[must_use]
+pub const fn window_slots(reach: usize) -> usize {
+    reach + STEP
+}
+
 /// The positions a sequence's rows get room for beyond those they must hold, at the least.
 const LEAST_GROWTH: usize = 1024;
 
@@ -230,8 +237,9 @@ fn viewed_mut<'v, T: Number>(values: &'v mut ViewMut<'_, T>) -> ViewMut<'v, u8> 
 enum Shape {
     /// A row for each whole group of `per` positions.
     Rows { per: usize },
-    /// The last `slots` positions' rows, each in the slot of its position modulo `slots`.
-    Window { slots: usize },
+    /// The last `reach` positions' rows and, so that a pass that is taken back leaves them all, room
+    /// for [`STEP`] more, each in the slot of its position modulo [`window_slots`].
+    Window { reach: usize },
     /// A row for each position of the unfinished group of `ratio`, and for those before it from
     /// `first` on, whose row is the first.
     Group { ratio: usize, first: usize },
@@ -263,11 +271,11 @@ impl<T: Number> Part<T> {
         Self::new(width, Shape::Rows { per })
     }
 
-    /// A row of `width` for each of the last `slots` positions, in the slot of its position modulo
-    /// `slots`.
+    /// A row of `width` for each of the last `reach` positions, in the slot of its position modulo
+    /// [`Part::slots`].
     #[must_use]
-    pub fn window(width: usize, slots: usize) -> Self {
-        Self::new(width, Shape::Window { slots })
+    pub fn window(width: usize, reach: usize) -> Self {
+        Self::new(width, Shape::Window { reach })
     }
 
     /// A row of `width` for each position of the unfinished group of `ratio` positions.
@@ -379,6 +387,24 @@ impl<T: Number> Part<T> {
         gpu.copy_into(&new.slice(..), &mut self.on_gpu_mut().slice_mut(span))
     }
 
+    /// The slots of a window.
+    ///
+    /// # Panics
+    ///
+    /// When it is no window.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        window_slots(self.reach())
+    }
+
+    /// The positions a window reaches back.
+    fn reach(&self) -> usize {
+        let Shape::Window { reach } = self.shape else {
+            panic!("a window")
+        };
+        reach
+    }
+
     /// The numbers of the slot of `position` in a window.
     ///
     /// # Panics
@@ -386,24 +412,17 @@ impl<T: Number> Part<T> {
     /// When it is no window.
     #[must_use]
     pub fn slot(&self, position: usize) -> Range<usize> {
-        let Shape::Window { slots } = self.shape else {
-            panic!("a window")
-        };
-        let slot = position % slots;
+        let slot = position % self.slots();
         slot * self.width..(slot + 1) * self.width
     }
 
-    /// The numbers of each slot of a window that holds the positions up to `last`, the earliest
-    /// first.
+    /// The numbers of each slot of a window that `last` reaches, the earliest position's first.
     ///
     /// # Panics
     ///
     /// When it is no window.
     pub fn held_slots(&self, last: usize) -> impl Iterator<Item = Range<usize>> {
-        let Shape::Window { slots } = self.shape else {
-            panic!("a window")
-        };
-        (last + 1 - slots.min(last + 1)..=last).map(|position| self.slot(position))
+        (last + 1 - self.reach().min(last + 1)..=last).map(|position| self.slot(position))
     }
 
     /// The numbers a copy of what it holds after `at` positions takes: all of them, or without the
@@ -412,32 +431,17 @@ impl<T: Number> Part<T> {
         let rows = match self.shape {
             Shape::Rows { per } if all => 0..at / per,
             Shape::Rows { .. } => 0..0,
-            Shape::Window { slots } => 0..at.min(slots),
+            Shape::Window { reach } => 0..at.min(window_slots(reach)),
             Shape::Group { ratio, first } => at - at % ratio - first..at - first,
             Shape::State { .. } => 0..usize::from(at > 0),
         };
         rows.start * self.width..rows.end * self.width
     }
 
-    /// What a pass over the positions `from..to` writes over and going back inside it needs: the
-    /// slots of a window that it takes, each run's first position and its numbers, or a state that
-    /// is read again.
-    fn slots(
-        &self,
-        from: usize,
-        to: usize,
-    ) -> impl Iterator<Item = (usize, Range<usize>)> + use<T> {
-        let (slots, width, count) = match self.shape {
-            Shape::Window { slots } => (slots, self.width, to - from),
-            Shape::State { again: true } => (1, self.width, 1),
-            _ => (1, 0, 0),
-        };
-        let first = from % slots;
-        let before = count.min(slots - first);
-        [(from, first, before), (from + before, 0, count - before)]
-            .into_iter()
-            .map(move |(at, slot, rows)| (at, slot * width..(slot + rows) * width))
-            .filter(|(_, span)| !span.is_empty())
+    /// What a pass that can be taken back writes over and going back inside it needs: the numbers
+    /// of a state that is read again.
+    fn written_over(&self) -> Option<Range<usize>> {
+        (self.shape == Shape::State { again: true }).then_some(0..self.width)
     }
 
     /// Brings `saved`, the bytes of what it held before, to what it holds after `at` positions: of
@@ -474,7 +478,7 @@ impl<T: Number> Part<T> {
     const fn rows_for(&self, positions: usize) -> usize {
         match self.shape {
             Shape::Rows { per } => positions.div_ceil(per),
-            Shape::Window { slots } => slots,
+            Shape::Window { reach } => window_slots(reach),
             Shape::Group { ratio, .. } => Self::group_rows(ratio),
             Shape::State { .. } => 1,
         }
@@ -762,17 +766,13 @@ enum Doing<'w> {
     Mark { to: &'w mut Values<u8>, end: usize },
     /// Takes what a mark holds from the bytes of `from` from `end` on.
     Back { from: &'w Values<u8>, end: usize },
-    /// Finds the most tokens that a pass writes to slots of their own in every window.
-    Least { tokens: usize },
-    /// Copies what a pass over the positions `pass` writes over to the bytes of `to` from `end` on,
-    /// or only counts it.
-    Slots {
-        pass: Range<usize>,
+    /// Copies what a pass writes over to the bytes of `to` from `end` on, or only counts it.
+    Over {
         to: Option<&'w mut Values<u8>>,
         end: usize,
     },
-    /// Takes what `pass` wrote over for the positions from `cut` on from the bytes of `from`, which
-    /// hold what it wrote over for all of them, from `end` on.
+    /// Takes what `pass` wrote over from the bytes of `from` from `end` on, to go on from `cut`
+    /// inside it.
     Cut {
         pass: Range<usize>,
         cut: usize,
@@ -834,13 +834,8 @@ impl Walk<'_> {
                     *end += len;
                 }
             }
-            Doing::Least { tokens } => {
-                if let Shape::Window { slots } = part.shape {
-                    *tokens = slots.min(*tokens);
-                }
-            }
-            Doing::Slots { pass, to, end } => {
-                for (_, span) in part.slots(pass.start, pass.end) {
+            Doing::Over { to, end } => {
+                if let Some(span) = part.written_over() {
                     let len = bytes(&span);
                     if let Some(to) = to {
                         part.values.copy_out(gpu, span, to, *end)?;
@@ -854,15 +849,13 @@ impl Walk<'_> {
                 from,
                 end,
             } => {
-                let row = part.width * size_of::<T>();
-                let windowed = matches!(part.shape, Shape::Window { .. });
-                for (position, span) in part.slots(*cut, pass.end) {
-                    let before = if windowed { position - pass.start } else { 0 };
-                    part.values.copy_in(gpu, span, from, *end + before * row)?;
+                // A window's slots of the positions from `cut` on hold none that `cut` reaches.
+                assert!(pass.end - *cut < STEP, "a pass inside a window's room");
+                if let Some(span) = part.written_over() {
+                    let len = bytes(&span);
+                    part.values.copy_in(gpu, span, from, *end)?;
+                    *end += len;
                 }
-                *end += (part.slots(pass.start, pass.end))
-                    .map(|(_, span)| bytes(&span))
-                    .sum::<usize>();
             }
             Doing::Save {
                 part: n,
@@ -900,7 +893,7 @@ struct Undo<N> {
     start: usize,
     tokens: Vec<TokenId>,
     notes: N,
-    /// The window slots it took, and the states that are read again.
+    /// What it wrote over that going back inside it needs.
     slots: Values<u8>,
 }
 
@@ -912,8 +905,6 @@ pub struct Sequence<P: Parts> {
     next: usize,
     /// The most positions it holds.
     most: usize,
-    /// The most tokens of a pass it can be taken back inside.
-    back: usize,
     /// The positions its rows have room for.
     room: usize,
     /// The bytes its parts take.
@@ -982,19 +973,10 @@ impl<N> Saved<N> {
 impl<P: Parts> Sequence<P> {
     /// A sequence of at most `most` tokens that holds none yet, in `parts`.
     #[must_use]
-    pub fn new(mut parts: P, most: TokenCount) -> Self {
-        let doing = Doing::Least {
-            tokens: P::BACK.min(STEP),
-        };
-        let mut walk = Walk { gpu: None, doing };
-        let back = match (parts.walk(0, &mut walk), walk.doing) {
-            (Ok(()), Doing::Least { tokens }) => tokens,
-            _ => 1,
-        };
+    pub fn new(parts: P, most: TokenCount) -> Self {
         Self {
             parts,
             next: 0,
-            back,
             most: most.0 as usize,
             room: 0,
             bytes: 0,
@@ -1033,8 +1015,8 @@ impl<P: Parts> Sequence<P> {
 
     /// The most tokens of a pass that [`Sequence::cut`] takes it back inside.
     #[must_use]
-    pub const fn back(&self) -> usize {
-        self.back
+    pub fn back(&self) -> usize {
+        P::BACK.min(STEP)
     }
 
     /// The positions its rows have room for.
@@ -1166,22 +1148,16 @@ impl<P: Parts> Sequence<P> {
         back: bool,
     ) -> Result<(), GpuError> {
         self.settle();
-        let pass = self.next..self.next + tokens.len();
-        self.make_room(gpu, Position::after(pass.end))?;
-        if !back || !(2..=self.back).contains(&tokens.len()) {
+        self.make_room(gpu, Position::after(self.next + tokens.len()))?;
+        if !back || !(2..=self.back()).contains(&tokens.len()) {
             return Ok(());
         }
-        let count = Doing::Slots {
-            pass: pass.clone(),
-            to: None,
-            end: 0,
-        };
-        let Doing::Slots { end: bytes, .. } = self.walk(gpu, count)? else {
+        let count = Doing::Over { to: None, end: 0 };
+        let Doing::Over { end: bytes, .. } = self.walk(gpu, count)? else {
             unreachable!("a walk does what it was given");
         };
         let mut slots = roomy(gpu, mem::take(&mut self.spare), bytes)?;
-        let copy = Doing::Slots {
-            pass,
+        let copy = Doing::Over {
             to: Some(&mut slots),
             end: 0,
         };

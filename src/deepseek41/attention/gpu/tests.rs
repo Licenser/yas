@@ -1,7 +1,7 @@
 use crate::deepseek41::attention::{Attention, window_keys};
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::fixture::{Reference, onto};
-use crate::deepseek41::kernels::{Kernels, Picked};
+use crate::deepseek41::kernels::{Kernels, Picked, Ring};
 use crate::deepseek41::load::Loader;
 use crate::gpu::{Each, Gpu, architecture};
 use crate::matrix::Matrix;
@@ -27,7 +27,7 @@ fn key_lists(
     kernels: &'static Kernels<'static>,
     start: Position,
     tokens: usize,
-    window: usize,
+    ring: Ring,
     picks: Option<&[Vec<usize>]>,
 ) -> (Vec<u32>, Vec<i32>, usize) {
     let gpu = kernels.gpu;
@@ -50,7 +50,7 @@ fn key_lists(
         counts,
         per_token,
     });
-    let (lists, counts, stride) = kernels.key_lists(picked, start, tokens, window).unwrap();
+    let (lists, counts, stride) = kernels.key_lists(picked, start, tokens, ring).unwrap();
     (
         gpu.download(&lists).unwrap(),
         gpu.download(&counts).unwrap(),
@@ -82,18 +82,26 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let picks = picks.map(|p| p[..tokens].to_vec());
-        let (lists, counts, stride) =
-            key_lists(kernels, Position(u32::try_from(start).unwrap()), tokens, window, picks.as_deref());
         let mut host = Part::<f32>::window(1, window);
-        *host.on_host_mut() = vec![f32::NAN; window];
-        let mut ring = vec![usize::MAX; window];
+        let ring = Ring::reaching(window);
+        let slots = ring.slots;
+        prop_assert_eq!(slots, host.slots());
+        let (lists, counts, stride) = key_lists(
+            kernels,
+            Position(u32::try_from(start).unwrap()),
+            tokens,
+            ring,
+            picks.as_deref(),
+        );
+        *host.on_host_mut() = vec![f32::NAN; slots];
+        let mut ring = vec![usize::MAX; slots];
         for p in 0..start {
-            ring[p % window] = p;
-            host.on_host_mut()[p % window] = float(p);
+            ring[p % slots] = p;
+            host.on_host_mut()[p % slots] = float(p);
         }
         for t in 0..tokens {
             let position = start + t;
-            host.on_host_mut()[position % window] = float(position);
+            host.on_host_mut()[position % slots] = float(position);
             let held = window_keys(&host, position).map(|k| Key::Position(k[0]));
             let picked = picks.iter().flat_map(|p| &p[t]).map(|g| Key::Group(*g));
             let want: Vec<Key> = held.chain(picked).collect();
@@ -102,12 +110,12 @@ proptest! {
                 .iter()
                 .map(|row| {
                     let row = *row as usize;
-                    if row < window {
+                    if row < slots {
                         Key::Position(float(ring[row]))
-                    } else if row < window + tokens {
-                        Key::Position(float(start + row - window))
+                    } else if row < slots + tokens {
+                        Key::Position(float(start + row - slots))
                     } else {
-                        Key::Group(row - window - tokens)
+                        Key::Group(row - slots - tokens)
                     }
                 })
                 .collect();

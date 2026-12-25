@@ -12,6 +12,7 @@ use crate::gpu::{
 use crate::index::{IndexKernels, Seen};
 use crate::products::Written;
 use crate::rows::{RowKernels, THREADS, int, spread};
+use crate::sequence::window_slots;
 use crate::tokens::Position;
 
 /// The copies of a token's residual stream the kernels are written for.
@@ -150,13 +151,31 @@ pub struct Heads {
     pub scale: f32,
 }
 
+/// A ring of the latest tokens' keys: its slots, and the positions of it a token reaches back, its
+/// own among them.
+#[derive(Clone, Copy, Debug)]
+pub struct Ring {
+    pub slots: usize,
+    pub reach: usize,
+}
+
+impl Ring {
+    /// The ring of a sequence's window that reaches `reach` positions back.
+    pub(crate) const fn reaching(reach: usize) -> Self {
+        Self {
+            slots: window_slots(reach),
+            reach,
+        }
+    }
+}
+
 /// The key rows a chunk's tokens attend to, numbered across the ring, then the chunk's own rows,
 /// then the compressed rows; and the list of them each token reads.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyRows<'k> {
-    /// `window` slots of the keys of earlier tokens.
+    /// `slots` slots of the keys of earlier tokens.
     pub ring: &'k Slice<f32>,
-    pub window: usize,
+    pub slots: usize,
     /// The keys of the chunk's own tokens.
     pub chunk: &'k Slice<f32>,
     /// Both in f16, the chunk's after the ring's, where attention reads them so.
@@ -545,9 +564,9 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Each of `tokens` tokens' key rows as [`Kernels::attend`] numbers them across the ring's
-    /// `window` slots, the chunk's keys and the compressed rows: its window's oldest first, then
-    /// its `picked` rows. Gives the lists, `stride` entries a token, how many of each it reads,
+    /// Each of `tokens` tokens' key rows as [`Kernels::attend`] numbers them across the slots of
+    /// `ring`, the chunk's keys and the compressed rows: those of the ring it reaches, oldest first,
+    /// then its `picked` rows. Gives the lists, `stride` entries a token, how many of each it reads,
     /// and the stride.
     ///
     /// # Errors
@@ -562,10 +581,10 @@ impl<'g> Kernels<'g> {
         picked: Option<Picked>,
         start: Position,
         tokens: usize,
-        window: usize,
+        ring: Ring,
     ) -> Result<(Buffer<u32>, Buffer<i32>, usize), GpuError> {
         let per_token = picked.map_or(0, |p| p.per_token);
-        let stride = window + per_token;
+        let stride = ring.reach + per_token;
         // SAFETY: key_lists writes each entry of each list, a thread each, and each count.
         let (mut lists, mut counts) = unsafe {
             (
@@ -575,7 +594,7 @@ impl<'g> Kernels<'g> {
         };
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [per_token, tokens, stride].map(int);
-        let window = int(window);
+        let [reach, slots] = [ring.reach, ring.slots].map(int);
         let mut launch = self.gpu.launcher(&self.functions.key_lists);
         launch.arg(&mut lists).arg(&mut counts);
         let none = 0_u64;
@@ -586,7 +605,7 @@ impl<'g> Kernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
-        launch.arg(&start).arg(&window);
+        launch.arg(&start).arg(&reach).arg(&slots);
         self.gpu.timed(c"key_lists", 0, || {
             // SAFETY: a thread writes one entry of a token's list, reading the token's picks.
             unsafe { launch.launch(spread(tokens * stride)) }?;
@@ -767,7 +786,7 @@ impl<'g> Kernels<'g> {
         if tokens == 0 {
             return Ok(outs);
         }
-        let own = keys.window + tokens;
+        let own = keys.slots + tokens;
         let rows = keys.halves.expect("f16 rows for tiles");
         assert_eq!(
             rows.len(),
@@ -858,7 +877,7 @@ impl<'g> Kernels<'g> {
         Ok(outs)
     }
 
-    /// The rows of the `ring`'s `window` slots in f16 and after them room for those of a chunk of
+    /// The rows of the `ring`'s `slots` slots in f16 and after them room for those of a chunk of
     /// `tokens`, where attention with `heads` reads them so.
     ///
     /// # Safety
@@ -871,33 +890,33 @@ impl<'g> Kernels<'g> {
     pub(crate) unsafe fn ring_halves(
         &self,
         ring: &Slice<f32>,
-        window: usize,
+        slots: usize,
         tokens: usize,
         heads: Heads,
     ) -> Result<Option<Buffer<u16>>, GpuError> {
         if !self.in_tiles(heads) {
             return Ok(None);
         }
-        let ring = ring.slice(..window * heads.dim);
+        let ring = ring.slice(..slots * heads.dim);
         // SAFETY: the halves below write the ring's rows and the caller the chunk's.
         let mut rows = unsafe { (self.gpu).unwritten::<u16>(ring.len() + tokens * heads.dim) }?;
         self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
         Ok(Some(rows))
     }
 
-    /// The rows of the `ring`'s `window` slots and after them the `chunk`'s in f16, where attention
+    /// The rows of the `ring`'s `slots` slots and after them the `chunk`'s in f16, where attention
     /// with `heads` reads them so.
     #[cfg(test)]
     pub(crate) fn own_halves(
         &self,
         ring: &Slice<f32>,
-        window: usize,
+        slots: usize,
         chunk: &Slice<f32>,
         heads: Heads,
     ) -> Option<Buffer<u16>> {
         let tokens = chunk.len() / heads.dim;
         // SAFETY: the halves below write the chunk's rows.
-        let mut rows = unsafe { self.ring_halves(ring, window, tokens, heads) }.unwrap()?;
+        let mut rows = unsafe { self.ring_halves(ring, slots, tokens, heads) }.unwrap()?;
         let at = rows.len() - chunk.len();
         self.halves(&chunk.slice(..), &mut rows.slice_mut(at..))
             .unwrap();
@@ -1001,11 +1020,11 @@ impl<'g> Kernels<'g> {
         }
         let most_parts = keys.stride.div_ceil(split.keys).max(1);
         let launched = split.tokens.min(tokens);
-        let slots = launched * heads.count * most_parts;
+        let left = launched * heads.count * most_parts;
         // SAFETY: a merge reads the parts its token's count reaches, which the launch before wrote.
-        let mut parts = unsafe { self.gpu.unwritten(slots * (heads.dim + 2)) }?;
+        let mut parts = unsafe { self.gpu.unwritten(left * (heads.dim + 2)) }?;
         let [
-            window,
+            slots,
             chunk_tokens,
             stride,
             part,
@@ -1013,7 +1032,7 @@ impl<'g> Kernels<'g> {
             head_count,
             head_dim,
         ] = [
-            keys.window,
+            keys.slots,
             tokens,
             keys.stride,
             split.keys,
@@ -1050,7 +1069,7 @@ impl<'g> Kernels<'g> {
                 Some(compressed) => launch.arg(compressed),
                 None => launch.arg(&null),
             };
-            launch.arg(&window).arg(&chunk_tokens);
+            launch.arg(&slots).arg(&chunk_tokens);
             launch
                 .arg(&lists)
                 .arg(&counts)
@@ -1117,8 +1136,8 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Writes the keys in `chunk` of the tokens from `start`, the last `window` of them, into their
-    /// slots of `ring`.
+    /// Writes the keys in `chunk` of the tokens from `start`, the last `slots` of them, into their
+    /// slots of `ring`, which holds so many.
     ///
     /// # Errors
     ///
@@ -1132,14 +1151,14 @@ impl<'g> Kernels<'g> {
         ring: &mut Slice<f32>,
         chunk: &View<f32>,
         start: Position,
-        window: usize,
+        slots: usize,
     ) -> Result<(), GpuError> {
-        let head_dim = ring.len() / window;
+        let head_dim = ring.len() / slots;
         let tokens = chunk.len() / head_dim;
         assert_eq!(chunk.len(), tokens * head_dim, "whole keys");
-        let config = spread(tokens.min(window) * head_dim);
+        let config = spread(tokens.min(slots) * head_dim);
         let start = i32::try_from(start.0).expect("positions fit in i32");
-        let sizes = [tokens, window, head_dim].map(int);
+        let sizes = [tokens, slots, head_dim].map(int);
         let mut launch = self.gpu.launcher(&self.functions.store_window);
         launch.arg(ring).arg(chunk).arg(&start);
         for size in &sizes {
@@ -1200,8 +1219,8 @@ fn attended_tokens(
     assert_eq!(keys.chunk.len(), tokens * heads.dim, "a key a token");
     assert_eq!(
         keys.ring.len(),
-        keys.window * heads.dim,
-        "a ring of the window"
+        keys.slots * heads.dim,
+        "a ring of its slots"
     );
     assert!(keys.lists.len() == tokens * keys.stride && keys.counts.len() == tokens);
     tokens

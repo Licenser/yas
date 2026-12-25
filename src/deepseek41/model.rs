@@ -33,7 +33,7 @@ use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::probes;
 use crate::rows::{QueuedLogits, RowKernels};
-use crate::sequence::{self, MARKS, Parts, STEP, Walk};
+use crate::sequence::{self, MARKS, Parts, STEP, Walk, window_slots};
 use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -341,8 +341,8 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let per_token = size_of::<f32>() * (rows + attention + output) + int8;
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
-    // The sequence's and its marks', and the slots a step takes.
-    let slots = (1 + MARKS) * a.window + STEP;
+    // The sequence's and its marks'.
+    let slots = (1 + MARKS) * window_slots(a.window);
     let windows = slots * config.layers.len() * a.head_dim * size_of::<f32>();
     Bytes(tokens * per_token + parts + windows)
 }

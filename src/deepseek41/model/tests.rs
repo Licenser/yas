@@ -646,8 +646,9 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 }
 
 /// A sequence on the GPU cut back inside its last pass, one whose every row it gave, goes on as one
-/// that read up to the cut: cuts inside a group and at a group's end. One of more tokens than the
-/// window holds, one that gave its last row alone, and one cut at its start stay as they are.
+/// that read up to the cut: cuts inside a group and at a group's end, and in a pass of more tokens
+/// than the window reaches. One that gave its last row alone and one cut at its start stay as they
+/// are.
 #[test]
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
     for gpu in one_card() {
@@ -657,7 +658,7 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let position = |at: usize| Position(u32::try_from(at).unwrap());
-        for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
+        for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13), (7, 6, 9)] {
             let mut sequence = model.sequence();
             model.forward(&tokens[..at], &mut sequence);
             model.forward_each(&tokens[at..at + read], &mut sequence);
@@ -671,7 +672,7 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
             let straight = bits(&straight[straight.len() - model.vocab()..]);
             assert_eq!(bits(&went), straight, "{at} {read} {to}");
         }
-        for (read, each, to) in [(6, true, 9), (4, false, 9), (4, true, 7)] {
+        for (read, each, to) in [(4, false, 9), (4, true, 7)] {
             let mut sequence = model.sequence();
             model.forward(&tokens[..7], &mut sequence);
             if each {

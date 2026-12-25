@@ -1,4 +1,6 @@
-use super::{GROUP_ROOM, LEAST_GROWTH, MARKS, Part, Parts, STEP, Sequence, Walk, room_for};
+use super::{
+    GROUP_ROOM, LEAST_GROWTH, MARKS, Part, Parts, STEP, Sequence, Walk, room_for, window_slots,
+};
 use crate::gpu::{Bytes, Gpu, GpuError, each_architecture};
 use crate::tokens::{Position, TokenCount, TokenId};
 use half::f16;
@@ -8,7 +10,7 @@ use proptest::test_runner::TestCaseError;
 
 /// Numbers of a row, positions of a window and of a group, and the most a sequence holds.
 const WIDTH: usize = 3;
-const SLOTS: usize = 20;
+const REACH: usize = 20;
 const RATIO: usize = 4;
 const MOST: usize = 2000;
 
@@ -29,7 +31,7 @@ impl Toy {
             tokens: 0,
             each: Part::rows(WIDTH, 1),
             groups: Part::rows(1, RATIO),
-            window: Part::window(WIDTH, SLOTS),
+            window: Part::window(WIDTH, REACH),
             group: Part::group(WIDTH, RATIO),
             state: Part::state(2),
             again: Part::state_read_again(2),
@@ -116,8 +118,9 @@ fn read(
                 .unwrap();
         };
         put(&mut toy.each, start, &flat);
-        for (position, row) in (start..).zip(&rows).skip(rows.len().saturating_sub(SLOTS)) {
-            put(&mut toy.window, position % SLOTS, row);
+        for (position, row) in (start..).zip(&rows).skip(rows.len().saturating_sub(REACH)) {
+            let slot = toy.window.slot(position).start / WIDTH;
+            put(&mut toy.window, slot, row);
         }
         let mut joined = toy
             .group
@@ -188,7 +191,7 @@ fn assert_holds(
     let held: Vec<f32> = (toy.window.held_slots(len - 1))
         .flat_map(|slot| window[slot].to_vec())
         .collect();
-    prop_assert_eq!(held, all[len.saturating_sub(SLOTS)..].concat());
+    prop_assert_eq!(held, all[len.saturating_sub(REACH)..].concat());
     let group = numbers(&toy.group, gpu);
     prop_assert_eq!(
         &group[toy.group.held(len, true)],
@@ -465,11 +468,11 @@ fn the_bytes_count_the_parts_and_marks() {
     read(&mut sequence, None, &[], &tokens, false);
     let rows = room_for(tokens.len(), 1 << 20);
     let halves = (rows.div_ceil(RATIO) + (RATIO + GROUP_ROOM) * WIDTH) * size_of::<f16>();
-    let floats = (rows * WIDTH + SLOTS * WIDTH + 2 * 2) * size_of::<f32>();
+    let floats = (rows * WIDTH + window_slots(REACH) * WIDTH + 2 * 2) * size_of::<f32>();
     assert_eq!(sequence.bytes().0, halves + floats);
     sequence.mark(None).unwrap();
     // The window and the states; the group ends with the tokens, and rows stay where they are.
-    let mark = (SLOTS * WIDTH + 2 * 2) * size_of::<f32>();
+    let mark = (window_slots(REACH) * WIDTH + 2 * 2) * size_of::<f32>();
     assert_eq!(sequence.bytes().0, halves + floats + mark);
     let saved = sequence.save(None).unwrap();
     let held = (tokens.len() * WIDTH) * size_of::<f32>() + tokens.len() / RATIO * size_of::<f16>();

@@ -1,4 +1,4 @@
-use super::{COPIES, Columns, Heads, Kernels, KeyRows, Picked, Split, Turn, averaged};
+use super::{COPIES, Columns, Heads, Kernels, KeyRows, Picked, Ring, Split, Turn, averaged};
 use crate::attention::fours;
 use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
@@ -347,7 +347,7 @@ impl Case {
         let halves = kernels.own_halves(&ring, self.window, &chunk, self.shape());
         let keys = KeyRows {
             ring: &ring,
-            window: self.window,
+            slots: self.window,
             chunk: &chunk,
             halves: halves.as_deref(),
             compressed: compressed.as_deref(),
@@ -630,29 +630,29 @@ proptest! {
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
-    /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of
+    /// The ring keeps each slot's latest key: the chunk's last `slots` keys land in the slots of
     /// their positions, and the other slots keep theirs.
     #[test]
-    fn rings_keep_the_last_window_of_keys(
+    fn rings_keep_the_last_keys(
         architecture in architecture(),
-        window in 1_usize..8,
+        slots in 1_usize..8,
         tokens in 1_usize..12,
         start in 0_u32..100,
         head_dim in select(vec![32_usize, 64]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
-        let ring: Vec<f32> = (0..window * head_dim).map(|i| -float(i)).collect();
+        let ring: Vec<f32> = (0..slots * head_dim).map(|i| -float(i)).collect();
         let chunk: Vec<f32> = (0..tokens * head_dim).map(|i| float(i) + 1.0).collect();
         let mut want = ring.clone();
-        for t in tokens.saturating_sub(window)..tokens {
-            let slot = (usize::try_from(start).unwrap() + t) % window;
+        for t in tokens.saturating_sub(slots)..tokens {
+            let slot = (usize::try_from(start).unwrap() + t) % slots;
             want[slot * head_dim..(slot + 1) * head_dim]
                 .copy_from_slice(&chunk[t * head_dim..(t + 1) * head_dim]);
         }
         let mut got = gpu.upload(&ring).unwrap();
         let chunk = gpu.upload(&chunk).unwrap();
-        kernels.store_window(&mut got, &chunk.slice(..), Position(start), window).unwrap();
+        kernels.store_window(&mut got, &chunk.slice(..), Position(start), slots).unwrap();
         prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
 }
@@ -666,6 +666,7 @@ proptest! {
         start in 0_usize..300,
         tokens in 1_usize..20,
         window in 1_usize..10,
+        room in 0_usize..4,
         picks in proptest::option::of(vec(0_i32..4, 20)),
     ) {
         let kernels = kernels_of(architecture);
@@ -677,7 +678,8 @@ proptest! {
         });
         let picked = held.as_ref().map(|(rows, counts)| Picked { rows, counts, per_token });
         let position = Position(u32::try_from(start).unwrap());
-        let (lists, counts, stride) = kernels.key_lists(picked, position, tokens, window).unwrap();
+        let ring = Ring { slots: window + room, reach: window };
+        let (lists, counts, stride) = kernels.key_lists(picked, position, tokens, ring).unwrap();
         let (lists, counts) = (gpu.download(&lists).unwrap(), gpu.download(&counts).unwrap());
         prop_assert_eq!(lists.len(), tokens * stride);
         for t in 0..tokens {
