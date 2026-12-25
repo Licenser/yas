@@ -1,5 +1,8 @@
 // Products of matrices in STQ with tokens, each scaled, rotated and halved for its matrix. A tile of 16 x 16 weights
 // is 128 windows of 16 bits, each two neighbouring weights: a lane's four are what it holds of a tensor-core fragment.
+// Where a kernel waits for the one queued before it, lets its dependents start and asks for its weights derives
+// from Aether's `src/kernels/cuda/exl3_kernels.cu` and `stq_dense.cu`, under its MIT licence in
+// `third_party/aether/LICENSE`.
 
 #pragma once
 
@@ -83,21 +86,31 @@ __device__ __forceinline__ void stq_prepare_row(__half* out, const float* x, Stq
     }
 }
 
-// The tokens that `rows` names.
-extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const float* x, const StqRow* rows,
-                                                              int cols) {
-    stq_prepare_row(out, x, rows[blockIdx.x], cols);
+// The rows that the kernels queued before a kernel wrote can be read from here on, and the kernels launched as its
+// dependents start.
+template <Architecture Arch>
+__device__ __forceinline__ void stq_follow() {
+    Arch::wait_for_previous();
+    Arch::start_dependents();
 }
 
-// The tokens of the picks that have a matrix, `per_row` picks in turn the same one's.
-extern "C" __global__ void __launch_bounds__(256) stq_prepare_picked(__half* out, const float* x, const StqPiece* table,
-                                                                     const uint32_t* ids, int rows, int cols,
-                                                                     int per_row, int count, int span) {
-    const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);
-    if (piece.count > 0) {
-        stq_prepare_row(out, x, {stq_scales(piece, rows, cols), blockIdx.x % count / per_row}, cols);
+// The tokens that `rows` names, and the tokens of the picks that have a matrix, `per_row` picks in turn the same
+// one's.
+#define STQ_PREPARE(Arch)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(256) stq_prepare(__half* out, const float* x, const StqRow* rows, \
+                                                                  int cols) {                                       \
+        stq_follow<Arch>();                                                                                         \
+        stq_prepare_row(out, x, rows[blockIdx.x], cols);                                                            \
+    }                                                                                                               \
+    extern "C" __global__ void __launch_bounds__(256)                                                               \
+        stq_prepare_picked(__half* out, const float* x, const StqPiece* table, const uint32_t* ids, int rows,       \
+                           int cols, int per_row, int count, int span) {                                            \
+        stq_follow<Arch>();                                                                                         \
+        const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);                                     \
+        if (piece.count > 0) {                                                                                      \
+            stq_prepare_row(out, x, {stq_scales(piece, rows, cols), blockIdx.x % count / per_row}, cols);           \
+        }                                                                                                           \
     }
-}
 
 // Block (row of `sums`, 1,024 values), a warp 128 of them: the row, in `parts` parts `stride` floats apart, added up,
 // rotated and scaled into the row `to` of `out`, zeros where `to` has no scales.
@@ -126,22 +139,23 @@ __device__ __forceinline__ void stq_finish_row(float* out, const float* sums, St
     *into = make_float4(values[0], values[1], values[2], values[3]);
 }
 
-// Into the rows of `out` that `rows` names.
-extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows,
-                                                             int width, int parts, size_t stride) {
-    stq_finish_row(out, sums, rows[blockIdx.x], width, parts, stride);
-}
-
-// Into a row of `out` for each pick, zeros for one that has no matrix.
+// Into the rows of `out` that `rows` names, and into a row of `out` for each pick, zeros for one that has no
+// matrix.
 // TODO: add up a layer's picks before one rotation back, where its experts' scales are the same.
-extern "C" __global__ void __launch_bounds__(256) stq_finish_picked(float* out, const float* sums,
-                                                                    const StqPiece* table, const uint32_t* ids,
-                                                                    int width, int cols, int parts, size_t stride,
-                                                                    int count, int span) {
-    const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);
-    const __half* scales = piece.count > 0 ? stq_scales(piece, width, cols) + cols : nullptr;
-    stq_finish_row(out, sums, {scales, blockIdx.x}, width, parts, stride);
-}
+#define STQ_FINISH(Arch)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const float* sums, const StqRow* rows, \
+                                                                 int width, int parts, size_t stride) {            \
+        stq_follow<Arch>();                                                                                        \
+        stq_finish_row(out, sums, rows[blockIdx.x], width, parts, stride);                                         \
+    }                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256)                                                              \
+        stq_finish_picked(float* out, const float* sums, const StqPiece* table, const uint32_t* ids, int width,    \
+                          int cols, int parts, size_t stride, int count, int span) {                               \
+        stq_follow<Arch>();                                                                                        \
+        const StqPiece piece = stq_picked(table, ids, blockIdx.x, count, span);                                    \
+        const __half* scales = piece.count > 0 ? stq_scales(piece, width, cols) + cols : nullptr;                  \
+        stq_finish_row(out, sums, {scales, blockIdx.x}, width, parts, stride);                                     \
+    }
 
 // Where a lane finds its four windows in a tile: the two words that hold each 4 / SPANS of them, how far down the 32
 // bits of those lie, and the factors that move each window to their top.
@@ -216,6 +230,25 @@ struct StqFetched {
     }
 };
 
+// Quads of 16 bytes in the 128 bytes that one request brings into the L2.
+constexpr int STQ_LINE = 8;
+
+// Asks the L2 for the chunks of `quads` quads that a warp reads over `cols` columns, one each `stride` columns and
+// `apart` quads after the one before, from `tiles` on: eight lanes a chunk take 128 bytes of it each, and every
+// fourth chunk after it.
+template <Architecture Arch>
+__device__ __forceinline__ void stq_prefetch(const uint4* tiles, int quads, size_t apart, int cols, int stride,
+                                             int lane) {
+    const int line = STQ_LINE * (lane % 8);
+    if (line < quads) {
+        size_t chunk = lane / 8;
+        for (int col = lane / 8 * stride; col < cols; col += 4 * stride) {
+            Arch::prefetch(tiles + chunk * apart + line);
+            chunk += 4;
+        }
+    }
+}
+
 // Warp (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 EIGHTS tokens over
 // every `parts`-th chunk of columns, a part's `stride` floats after another's.
 template <Architecture Arch, int EIGHTS, int SPANS>
@@ -237,6 +270,12 @@ __device__ __forceinline__ void stq_sums(const StqPiece& piece, const __half* x,
     const uint4* tiles = piece.tiles + (static_cast<size_t>(two_rows) * (cols / STQ_CHUNK) + part) * quads;
     float acc[2][EIGHTS][4] = {};
     StqFetched<EIGHTS> next;
+    // TODO: time letting the dependents start after the columns, as Aether's dense kernels do, on a Blackwell card.
+    Arch::start_dependents();
+    // The weights wait for no kernel: the warp asks for its chunks while the kernels queued before this one run.
+    // TODO: time the sums without the L2 asked for the chunks on a Blackwell card.
+    stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols - part * STQ_CHUNK, stride_cols, lane);
+    Arch::wait_for_previous();
     next.fetch(tiles, quads, tokens, part * STQ_CHUNK, lane);
 #pragma unroll 1
     for (int col = part * STQ_CHUNK; col < cols; col += stride_cols) {
@@ -333,8 +372,11 @@ __device__ __forceinline__ void stq_piece(StqPiece piece, const __half* x, float
         }                                                                                                           \
     }
 
-// The kernels of an architecture for up to 8 and up to 32 tokens a piece, and for picks.
+// The kernels of an architecture: those around the sums, and the sums for up to 8 and up to 32 tokens a piece, and
+// for picks.
 #define STQ_KERNELS(Arch)           \
+    STQ_PREPARE(Arch)               \
+    STQ_FINISH(Arch)                \
     STQ_SUMS(Arch, stq_few, 1, 16)  \
     STQ_SUMS(Arch, stq_many, 4, 10) \
     STQ_PICKED_SUMS(Arch, stq_few_picked, 16)

@@ -76,10 +76,12 @@ impl Backend for Blackwell {
     }
 
     fn rows(&self) -> Rows {
+        // TODO: find the likeliest token in a cluster of blocks, as Aether's `sampler.cu` does.
         Forms.rows()
     }
 
     fn index(&self) -> Index {
+        // TODO: split a key's rows over a cluster of blocks, as Aether's `attn_index.cu` does.
         Forms.index()
     }
 
@@ -106,6 +108,7 @@ impl Backend for Blackwell {
     }
 
     fn delta(&self) -> Delta {
+        // TODO: update a head's state in a cluster of blocks, as Aether's `gdn_window.cu` does.
         Forms.delta()
     }
 

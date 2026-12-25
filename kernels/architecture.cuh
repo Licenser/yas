@@ -5,8 +5,8 @@
 #include <concepts>
 #include <cstdint>
 
-// An architecture: the shape of a block's tiles, how a block copies tiles into shared memory, and how it loads
-// fragments of them and multiplies those on the tensor cores.
+// An architecture: the shape of a block's tiles, how a block copies tiles into shared memory, how it loads
+// fragments of them and multiplies those on the tensor cores, and how a kernel stands to the one queued before it.
 template <typename Arch>
 concept Architecture = requires(void* to, const void* from, int bytes, uint32_t (&fragment)[4], int (&c)[4],
                                 float (&f)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t word) {
@@ -31,4 +31,10 @@ concept Architecture = requires(void* to, const void* from, int bytes, uint32_t 
     Arch::mma_k32(c, a, b);
     Arch::mma_k16(c, a, b);
     Arch::mma_f16(f, a, word, word);
+    // A kernel in a row of launches: letting the kernels launched as its dependents start, and waiting until what
+    // the kernels queued before it wrote can be read.
+    Arch::start_dependents();
+    Arch::wait_for_previous();
+    // Asking the L2 for the 128 bytes of weights around an address.
+    Arch::prefetch(from);
 };

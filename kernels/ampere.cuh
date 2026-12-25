@@ -76,6 +76,13 @@ struct Ampere {
             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
     }
+
+    // A kernel starts once the kernels queued before it are done.
+    __device__ __forceinline__ static void start_dependents() {}
+    __device__ __forceinline__ static void wait_for_previous() {}
+
+    // Weights come into the L2 with their loads.
+    __device__ __forceinline__ static void prefetch(const void*) {}
 };
 
 static_assert(Architecture<Ampere>);
