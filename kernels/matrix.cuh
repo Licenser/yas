@@ -2044,6 +2044,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
             const uint8_t* from = x_row(first_token + min(r, count - 1)) + step * 128 + chunk * 16;
             int8_t* to = xq + r * TILE_STRIDE + chunk * 16;
             if constexpr (ADDED<Levels>) {
+                // TODO: time these tokens by `copy_16` , their totals added up from the tile.
                 constexpr int ONES = 0x01010101;
                 const int4 values = r < count ? *reinterpret_cast<const int4*>(from) : make_int4(0, 0, 0, 0);
                 *reinterpret_cast<int4*>(to) = values;
@@ -2068,6 +2069,8 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         if (decodes) {
             Levels::decode(blocks, step * 128 + half * 64, q, d, m);
         }
+        // TODO: tiles of 32 tokens, a block a multiprocessor, ran 11 to 16% sooner through `decode` on an A40.
+        // TODO: time Q8_0's and Q8_F32's levels as chunks.
         if constexpr (Arch::CHUNKED_LEVELS && Int8Levels<Levels>) {
             // The levels are the matrix's bytes: thread `i` copies chunk `i` of the tile, 8 chunks a row.
             for (int i = threadIdx.x; i < ROWS * 8; i += blockDim.x) {
@@ -2098,6 +2101,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         Arch::copies_landed();
         __syncthreads();
         if (wm < count) {
+            // TODO: fragments by `ldmatrix` : S8_K's experts of 768 x 4,096 ran 7.5 to 8.8% sooner on an A40.
 #pragma unroll 1
             for (int h = 0; h < SCALES; ++h) {
                 uint32_t b[N_TILES][2];
@@ -2114,6 +2118,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                         wmin[nt][e] = MINIMUMS ? w_minimums[h][n + 2 * t + e] : 0.0f;
                     }
                 }
+                // TODO: stop at the last group with tokens in tiles of 32 and of many matrices: up to 14% less.
 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     const int r = wm + mt * 16 + g;
@@ -2574,6 +2579,7 @@ struct ManyLevels {
 // without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
 // their part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there. Their
 // blocks take the tiles that `block_tiles` gives for `group`.
+// TODO: time the grouped kernels, `half_grouped_*` and `int8_whole_*` too, by an expert's tiles of one row tile.
 #define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,        \
@@ -2681,6 +2687,7 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
     const size_t row_blocks = cols / Levels::VALUES;
+    // TODO: time other rows of the matrix past its end: 0.6 to 4.7% slower in `int8_products` .
     const auto row_bytes = [&](int r) {
         return reinterpret_cast<const uint8_t*>(w + static_cast<size_t>(min(first_row + r, rows - 1)) * row_blocks);
     };
@@ -3139,6 +3146,7 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
         const int token = first_token + min(r, count - 1);
         return x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * token_bytes;
     };
+    // TODO: time other rows of the matrix past its end: 0.6 to 4.7% slower in `int8_products` .
     const auto row_at = [&](int r) { return w + static_cast<size_t>(min(first_row + r, rows - 1)) * row_bytes; };
     // This thread's copies, the same each stage: chunk `c` of tokens r0 + 32 k, a token's scales, rows' segments.
     constexpr int TOKEN_COPIES = WHOLE_TOKENS * 8 / 256, WEIGHT_COPIES = (WHOLE_ROWS * Whole::SEGMENTS + 255) / 256;

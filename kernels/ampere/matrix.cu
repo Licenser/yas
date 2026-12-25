@@ -58,6 +58,7 @@ FLOATS_TO_HALF(bf16, uint16_t)
 DECODE_TO_HALF(q2_k, Q2KLevels)
 DECODE_TO_HALF(q3_k, Q3KLevels)
 DECODE_TO_HALF(q4_k, Q4KLevels)
+// TODO: time this by `Q5KPlainLevels` : its blocks fill the GPU as the tiles of many matrices do.
 DECODE_TO_HALF(q5_k, Q5KLevels)
 DECODE_TO_HALF(q6_k, Q6KLevels)
 DECODE_TO_HALF(q8_0, Q8_0Levels)

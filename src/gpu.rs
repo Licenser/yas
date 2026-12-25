@@ -248,6 +248,7 @@ const ROUNDED_AT_ONCE: usize = 4;
 
 /// Blocks of the int8 kernels of several tokens that a multiprocessor runs at once, their launch
 /// bounds'.
+// TODO: Turing's 64 KB of shared memory hold one block of 41 KB: take the count from the GPU.
 const INT8_BLOCKS: u32 = 2;
 
 /// The most parts of a split matrix that take launches in turn: each launch after the first reads
@@ -5112,6 +5113,7 @@ impl GpuMatrix {
         }
         let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
         let blocks = row_tiles * count.div_ceil(int8_tile(count));
+        // TODO: time split matrices whose parts launch apart: they fill the GPU with fewer blocks a part.
         if let Some((tile, rounds)) = gpu.wider_of(self.row_type())
             && blocks >= rounds * gpu.multiprocessors()
         {

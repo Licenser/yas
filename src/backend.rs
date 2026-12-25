@@ -949,6 +949,7 @@ use levels;
 
 /// The product of `$kind`, rotated int8 levels, whose tokens are rotated as they are rounded: the tiles of
 /// [`Int8`] beside `$few`.
+// TODO: decoded to f16, `half_gemm` alone ran S8_K's 14,183 tokens 3 to 29% sooner on an A40; it changes the bits.
 macro_rules! rotated {
     ($matrix:ident, $kind:ident, $few:expr) => {
         crate::backend::levels!(
