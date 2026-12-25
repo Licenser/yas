@@ -1,6 +1,7 @@
 use super::{FIRST, LEAST, Pace, WAIT};
 use crate::gpu::Bytes;
 use proptest::prelude::*;
+use proptest::sample::select;
 use std::time::Duration;
 
 /// The time `copied` bytes take at `rate` bytes a millisecond.
@@ -9,13 +10,20 @@ fn time(copied: Bytes, rate: u64) -> Duration {
 }
 
 proptest! {
-    /// However fast copies go, a few pieces find how many bytes take as long as a request may wait: no more, unless
-    /// so few that the call takes longer, and no less than half as many.
+    /// However fast copies of numbers of any size go, and however long one was held up, a few pieces find how many
+    /// bytes take as long as a request may wait: no more, unless so few that the call takes longer, and no less than
+    /// half as many.
     #[test]
-    fn pieces_grow_to_what_a_request_may_wait_for(rate in 1_u64 << 10..1 << 36) {
+    fn pieces_grow_to_what_a_request_may_wait_for(
+        rate in 1_u64 << 10..1 << 36,
+        size in select(vec![1_usize, 2, 4]),
+        held_up in 0_u64..1000,
+    ) {
         let mut pace = Pace { piece: FIRST };
-        for _ in 0..24 {
-            pace.took(pace.piece, time(pace.piece, rate));
+        for n in 0..60 {
+            let copied = Bytes(pace.piece.0 / size * size);
+            let more = Duration::from_millis(if n == 30 { held_up } else { 0 });
+            pace.took(copied, time(copied, rate) + more);
         }
         prop_assert!(pace.piece == LEAST || time(pace.piece, rate) <= WAIT);
         prop_assert!(time(Bytes(pace.piece.0 * 2), rate) >= WAIT);

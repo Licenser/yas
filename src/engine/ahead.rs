@@ -18,6 +18,9 @@ const FIRST: Bytes = Bytes::mib(1);
 /// The fewest bytes of a piece: of fewer, most of the time is the call's.
 const LEAST: Bytes = Bytes(1 << 16);
 
+/// The bytes of a piece are a multiple of this, so that numbers of any size fill it.
+const NUMBERS: usize = 1 << 6;
+
 /// How many bytes of a copy go between two looks for a job, by the time the pieces before took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pace {
@@ -33,7 +36,8 @@ impl Pace {
         }
         let fit = copied.0 as u128 * WAIT.as_nanos() / time.as_nanos().max(1);
         let most = copied.0.saturating_mul(2).max(LEAST.0);
-        self.piece = Bytes(usize::try_from(fit).map_or(most, |fit| fit.clamp(LEAST.0, most)));
+        let fit = usize::try_from(fit).map_or(most, |fit| fit.clamp(LEAST.0, most));
+        self.piece = Bytes(fit / NUMBERS * NUMBERS);
     }
 }
 
