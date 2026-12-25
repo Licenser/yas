@@ -1812,8 +1812,7 @@ impl<'a> Moe<'a> {
     }
 
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
-    // TODO: DeepSeek's norms ask this alone and round rows for experts that read f16; let them write the
-    // forms of `Moe::reads`.
+    // TODO: let DeepSeek's norms, which ask this alone, write the forms of `Moe::reads`.
     #[must_use]
     pub fn reads_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
         let inner = |id| self.routed.file(ExpertId(id)).inner();
@@ -1828,13 +1827,13 @@ impl<'a> Moe<'a> {
                 .any(|(kind, cols)| gpu.reads_int8(kind, cols, tokens))
     }
 
-    /// The forms in which the router, the shared expert and the routed ones, where the GPU of `kernels`
-    /// holds them, read `tokens` tokens there.
+    /// The forms in which a pass takes `tokens` tokens' rows on the GPU of `kernels`, where it holds the experts:
+    /// what their matrices and the router read, and f32, which the routed experts' launches take beside them.
     pub(crate) fn reads(&self, kernels: &RowKernels, tokens: usize) -> Forms {
         let gpu = kernels.gpu;
         let near = self.router.routes_near(kernels, tokens);
         let halves = if near { Forms::HALVES } else { Forms::NONE };
-        let routing = halves | self.router.reads(gpu, tokens);
+        let routing = Forms::FLOATS | halves | self.router.reads(gpu, tokens);
         let shared = self.shared.iter().map(|expert| expert.reads(gpu, tokens));
         let grouped = |&(kind, cols): &_| gpu.grouped_reads(kind, cols, tokens);
         let each = shared.chain(self.routed.inner().iter().map(grouped));
