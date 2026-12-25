@@ -1029,7 +1029,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         }
         let lacks = Bytes(self.taken().0.saturating_sub(room.0));
         let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
-        // TODO: give the memory back on another thread: the system takes about 10 ms for 122 MB in small pages.
+        // TODO: write the next conversation into this memory: 690 MiB take 62 ms there, and 388 in new small pages.
         self.host.drain(..leaving(&held, lacks));
     }
 }

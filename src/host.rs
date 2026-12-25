@@ -63,7 +63,7 @@ pub(crate) fn in_free_pages<T, R>(values: &mut Vec<T>, write: impl FnOnce(&mut V
 fn write_in<T, R>(pages: Pages, values: &mut Vec<T>, write: impl FnOnce(&mut Vec<T>) -> R) -> R {
     advise(values, pages);
     let written = write(values);
-    // Room added later gets the pages asked for last, and a large one can take longer than a short piece of a copy.
+    // Room added later gets the pages asked for last, and no look tells then whether large ones are free.
     advise(values, Pages::Small);
     written
 }

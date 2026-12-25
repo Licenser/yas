@@ -212,12 +212,7 @@ impl<T: Number> Values<T> {
             (Self::Host(values), _) => saved.extend_from_slice(bytes_of(&values[start..end])),
             (Self::Gpu(values), Some(gpu)) => {
                 let rest = values.slice(start..end);
-                let copy = |saved: &mut Vec<u8>| gpu.download_onto(&viewed(&rest), saved);
-                match step {
-                    // A large page can take longer to get than the piece may.
-                    Step::Piece(_) => copy(saved)?,
-                    Step::Whole => host::in_free_pages(saved, copy)?,
-                }
+                host::in_free_pages(saved, |saved| gpu.download_onto(&viewed(&rest), saved))?;
             }
             (Self::Gpu(_), None) => panic!("the GPU of the part"),
         }
@@ -1419,7 +1414,7 @@ impl<P: Parts> Sequence<P> {
         if let Some(copied) = self.save_part(gpu, &mut copy.saved, false, step)? {
             return Ok(Some(copied));
         }
-        // TODO: give a mark's memory back in pieces too: the system takes about 10 ms for the 122 MB of Flash-Next's.
+        // TODO: give a mark's memory back in pieces too: in small pages, Flash-Next's 122 MB take about 11 ms.
         if copy.spare.pop().is_some() {
             return Ok(Some(Bytes(0)));
         }
