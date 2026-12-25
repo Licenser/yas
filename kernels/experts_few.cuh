@@ -1,16 +1,17 @@
-// Products of a prompt's experts with the few tokens that picked each. A block takes rows of one matrix and stages that
-// matrix's tokens alone, so a launch holds any number of matrices, of any types.
+// Products of a prompt's experts with the few tokens that picked each: a block takes rows of one matrix and its tokens.
 
 #pragma once
 
 #include "spread_halves.cuh"
 
-// A matrix with tokens of its own: its products with the rows of `x` that the launch's list names in the `count` places
-// from `first` on, into the rows of products from `to` on. `type` is its type's place in the crate's `WeightType::ALL`.
+// A matrix with tokens of its own.
 struct FewTile {
     const uint8_t* w;
     const uint8_t* x;
-    uint32_t to, first, count, type;
+    // Its first row of products, its first place in the launch's list of rows of `x` , and its tokens.
+    uint32_t to, first, count;
+    // Its type's place in the crate's `WeightType::ALL` .
+    uint32_t type;
 };
 
 // `Levels` in the place of a decoder of `spread.cuh`, with the minimums of the types that have them.
@@ -73,8 +74,7 @@ __device__ __forceinline__ void stage_rows(uint32_t at, const uint8_t* x, uint32
     }
 }
 
-// How a warp adds up 16 rows' products with eight tokens, in the order of `AsTiles` : a row's scale and minimum to each
-// group of columns.
+// How a warp adds up 16 rows' products with eight tokens, in the order of `int8_products` .
 template <typename Decoder>
 struct FewSums {
     using Of = typename Decoder::Of;
@@ -104,9 +104,7 @@ struct FewSums {
     }
 };
 
-// Block of a warp to 16 rows: the products of the tile's rows with its tokens' int8 rows, as the grouped int8 kernels
-// give them. A warp decodes CHUNKS * 64 columns of its rows at a time into shared memory of its own and multiplies them
-// with all the tokens on the tensor cores, the rows the left operand; its next columns are on their way meanwhile.
+// Block of a warp to 16 rows: the tile's products as the grouped int8 kernels give them, in steps of 64 `CHUNKS` columns.
 // A function of its own, so that a kernel of many types holds the registers of one.
 template <Architecture Arch, typename Decoder, int MOST, int CHUNKS>
 __device__ __noinline__ void few_warps(const FewTile& tile, const unsigned* x_rows, float* out, int rows, int cols) {
@@ -182,6 +180,7 @@ __device__ __noinline__ void few_warps(const FewTile& tile, const unsigned* x_ro
         }
         __syncwarp();
         if (first + CHUNKS < chunks) {
+            // The next columns load while the tensor cores multiply these.
             decode(first + CHUNKS);
         }
 #pragma unroll
@@ -257,9 +256,7 @@ __device__ __noinline__ void few_warps(const FewTile& tile, const unsigned* x_ro
     }
 }
 
-// Block of a warp to 16 rows: the products of the tile's rows with its tokens' f16 rows, as the grouped f16 kernels
-// give them, a multiple of 256 columns. Each lane loads a chunk of two rows' blocks, and the four lanes of those rows
-// give one another its words, from which each decodes its fragment of the rows, the tensor cores' left operand.
+// Block of a warp to 16 rows: the tile's products as the grouped f16 kernels give them, a multiple of 256 columns.
 template <Architecture Arch, typename Decoder, int MOST>
 __device__ __forceinline__ void few_halves(const FewTile& tile, const unsigned* x_rows, float* out, int rows,
                                            int cols) {
@@ -303,6 +300,7 @@ __device__ __forceinline__ void few_halves(const FewTile& tile, const unsigned* 
                 uint32_t its[Decoder::HELD];
 #pragma unroll
                 for (int i = 0; i < Decoder::HELD; ++i) {
+                    // Each of a row's four lanes holds the words of a quarter of its columns.
                     its[i] = __shfl_sync(0xffffffffu, held[r][i], part, 4);
                 }
                 Decoder::pairs(its, d[r], t, h[r]);
@@ -346,8 +344,8 @@ struct FewTables {
     using Decoder = FromTables<Tables>;
 };
 
-// Tile `blockIdx.y` of `tiles`, of one of the types that follow, with up to `MOST` tokens, whose rows the list `x_rows`
-// names, in steps of `COLUMNS` columns. The bounds leave a thread 128 registers, so that two blocks of 256 run at once.
+// Tile `blockIdx.y` of `tiles` with up to `MOST` tokens, their rows named by `x_rows` , in steps of `COLUMNS` columns.
+// The bounds leave a thread 128 registers, so that two blocks of 256 run at once.
 #define EXPERTS_FEW(Arch, COLUMNS, MOST, ...)                                                                      \
     extern "C" __global__ void __launch_bounds__(512, 1) int8_experts_few_##COLUMNS(                               \
         const FewTile* tiles, const unsigned* x_rows, float* out, int rows, int cols) {                            \

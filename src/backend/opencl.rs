@@ -151,6 +151,7 @@ macro_rules! opencl_backend {
                 None
             }
 
+            // TODO: the same in f16, for the types that a card multiplies so.
             fn experts_few_halves(&self, _kind: WeightType) -> Option<ExpertsFew> {
                 None
             }

@@ -224,6 +224,7 @@ impl Backend for Ampere {
         let blocks = |narrow, wide| ExpertsFew {
             narrow,
             wide,
+            // TODO: time the widths between 768 and 2,048 columns.
             wide_from: 1024,
             outruns_spread: true,
         };
@@ -259,7 +260,7 @@ impl Backend for Ampere {
             | WeightType::S6_K
             | WeightType::S3_K
             | WeightType::S2_E8P => {
-                // Tokens past what two blocks of a multiprocessor hold cost more than they save.
+                // Timed on an A40: at 640 and 768 columns blocks of 46 KiB outrun those of 50.
                 let two_at_once = FewBlocks {
                     shared: kib(46),
                     ..FEW_128
@@ -299,6 +300,7 @@ impl Backend for Ampere {
                 ..blocks
             },
             wide: blocks,
+            // TODO: time the widths between 512 and 2,048 columns.
             wide_from: 1024,
             outruns_spread: true,
         })

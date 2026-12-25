@@ -57,10 +57,12 @@ impl Backend for Blackwell {
     }
 
     fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
+        // TODO: time them on a card of this architecture.
         Ampere.experts_few(kind)
     }
 
     fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
+        // TODO: time them on a card of this architecture.
         Ampere.experts_few_halves(kind)
     }
 

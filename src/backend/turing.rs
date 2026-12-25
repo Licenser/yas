@@ -315,6 +315,7 @@ impl Backend for Turing {
         let blocks = |narrow, wide| ExpertsFew {
             narrow,
             wide,
+            // TODO: time the widths between 768 and 2,048 columns.
             wide_from: 1024,
             outruns_spread: true,
         };
@@ -345,6 +346,7 @@ impl Backend for Turing {
             | WeightType::S6_K
             | WeightType::S3_K
             | WeightType::S2_E8P => Some(ExpertsFew {
+                // TODO: time all but IQ4_NL where the spread kernels take no rows, as of 640 columns.
                 outruns_spread: false,
                 ..blocks(FEW_128, FEW_128)
             }),

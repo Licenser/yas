@@ -231,7 +231,7 @@ impl Gpu {
         Ok(others)
     }
 
-    /// Runs `launch` of matrices of the shape of `like` and `read` bytes in `blocks` of `shared` bytes of shared memory.
+    /// Runs `launch` of matrices of the shape of `like`, `read` in all, in `blocks` with `shared` memory each.
     fn launch_experts_few(
         &self,
         blocks: &FewBlocks<Kernel>,
