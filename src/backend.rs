@@ -754,8 +754,11 @@ pub(crate) enum Grouped<K = Entry> {
 /// How a GPU multiplies a few tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "CUDA's architectures run the other forms")
+    not(all(feature = "cuda", feature = "arc")),
+    expect(
+        dead_code,
+        reason = "CUDA's architectures run the spread forms and OpenCL the other"
+    )
 )]
 pub(crate) enum Few<K = Entry> {
     /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens:
