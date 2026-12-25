@@ -9,7 +9,6 @@ use super::{
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
-use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -74,24 +73,6 @@ macro_rules! halves {
 /// `TileAttention::BYTES`.
 const ATTEND_SHARED: u32 = 100_992;
 
-/// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
-const FEW_128: FewBlocks = FewBlocks {
-    kernel: matrix::INT8_EXPERTS_FEW_128,
-    most: TokenCount(32),
-    warps: Warps(8),
-    columns: 128,
-    tables: Bytes(0),
-    shared: Bytes(usize::MAX),
-};
-
-/// [`FEW_128`] with 256 columns at a time, for types that decode fast.
-const FEW_256: FewBlocks = FewBlocks {
-    kernel: matrix::INT8_EXPERTS_FEW_256,
-    most: TokenCount(16),
-    columns: 256,
-    ..FEW_128
-};
-
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
     ($kind:ident) => {
@@ -111,372 +92,409 @@ macro_rules! by_row {
     };
 }
 
+/// Implements [`Backend`] for `$architecture` with these forms, over the kernels of
+/// `crate::kernels::$kernels` and each group's `$group` of them.
+macro_rules! forms {
+    ($architecture:ident, $kernels:ident, $group:ident) => {
+        impl Backend for $architecture {
+            fn product(&self, kind: WeightType) -> Product {
+                use crate::kernels::$kernels::matrix;
+                match kind {
+                    WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
+                    WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
+                    WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
+                    WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
+                    WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
+                    WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
+                    WeightType::Q2_K => by_row!(Q2_K),
+                    WeightType::Q3_K => by_row!(Q3_K),
+                    WeightType::Q4_K => by_row!(Q4_K),
+                    WeightType::Q5_K => by_row!(Q5_K),
+                    WeightType::Q6_K => by_row!(Q6_K),
+                    WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
+                    WeightType::Q8_F32 => levels!(
+                        matrix,
+                        Q8_F32,
+                        None,
+                        decoded!(Q8_F32),
+                        Grouped::Tiles,
+                        Few::Row {
+                            row: matrix::INT8_SPREAD_Q8_F32,
+                            one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
+                        }
+                    ),
+                    WeightType::MXFP4 => levels!(
+                        matrix,
+                        MXFP4,
+                        Many::Tiles,
+                        Grouped::Tiles,
+                        row_and_tiles!(matrix, MXFP4)
+                    )
+                    .in_order(in_order!(matrix, MXFP4)),
+                    WeightType::IQ3_XXS => {
+                        few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, IQ3_XXS_HALVES), TILES)
+                    }
+                    WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, IQ1_S_HALVES), TILES),
+                    WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
+                    WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, IQ2_S_HALVES), TILES),
+                    WeightType::IQ4_NL => levels!(
+                        matrix,
+                        IQ4_NL,
+                        Many::Tiles,
+                        Grouped::Tiles,
+                        row_and_tiles!(matrix, IQ4_NL)
+                    )
+                    .in_order(in_order!(matrix, IQ4_NL)),
+                    WeightType::IQ4_XS => by_row!(IQ4_XS),
+                    WeightType::Q4_0 => by_row!(Q4_0).in_order(in_order!(matrix, Q4_0)),
+                    WeightType::Q4_1 => by_row!(Q4_1).in_order(in_order!(matrix, Q4_1)),
+                    WeightType::Q5_0 => by_row!(Q5_0).in_order(in_order!(matrix, Q5_0)),
+                    WeightType::Q5_1 => by_row!(Q5_1).in_order(in_order!(matrix, Q5_1)),
+                    WeightType::Q2_0 => by_row!(Q2_0).in_order(in_order!(matrix, Q2_0)),
+                    WeightType::S8_K => rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
+                    WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
+                    WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
+                    WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
+                }
+            }
+
+            fn common(&self) -> Common {
+                Common::$group
+            }
+
+            fn kept_tokens(&self) -> usize {
+                // Timed on an A40, a matrix alone and several in a launch.
+                1
+            }
+
+            fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
+                // TODO: time blocks of 12 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
+                // TODO: blocks of 12 warps for Q8_0 and S8_K from 8,192 rows on: up to 5 us sooner on an A40.
+                // Timed on an A40 in seven types against blocks of 12, 8 and 4 warps.
+                Warps(24)
+            }
+
+            fn read_once_from(&self) -> Bytes {
+                // Timed on an A40 with a third of four tokens' picks repeated.
+                // TODO: give S2_E8P a bound of its own: two tokens' gates and ups come sooner read once.
+                Bytes::mib(17)
+            }
+
+            fn streams_apart(&self) -> Range<Bytes> {
+                // Timed on an A40 with 3 streams of 3,072 and of 5,632 floats at 1 to 2,048 tokens.
+                kib(4352)..kib(6656)
+            }
+
+            fn row_share(&self) -> RowShare {
+                // Timed on an A40 with `matrix_bf16` of 128 to 3,072 rows.
+                RowShare {
+                    alone: 2,
+                    tokens: 4,
+                    resident: 4,
+                }
+            }
+
+            fn joined_in_parts(&self) -> Bytes {
+                // Timed on an A40 with 3 streams of 5,632 floats at 20 to 40 tokens.
+                Bytes::mib(6)
+            }
+
+            fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
+                PickedTokens::on_a40(kind)
+            }
+
+            fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
+                use crate::kernels::$kernels::matrix;
+                /// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
+                const FEW_128: FewBlocks = FewBlocks {
+                    kernel: matrix::INT8_EXPERTS_FEW_128,
+                    most: TokenCount(32),
+                    warps: Warps(8),
+                    columns: 128,
+                    tables: Bytes(0),
+                    shared: Bytes(usize::MAX),
+                };
+                /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
+                const FEW_256: FewBlocks = FewBlocks {
+                    kernel: matrix::INT8_EXPERTS_FEW_256,
+                    most: TokenCount(16),
+                    columns: 256,
+                    ..FEW_128
+                };
+
+                // Timed on an A40 over the experts of reads of 16 to 1,000 tokens, of 512 to 768 columns and 2,048 to 5,120.
+                let blocks = |narrow, wide| ExpertsFew {
+                    narrow,
+                    wide,
+                    // TODO: time the widths between 768 and 2,048 columns.
+                    wide_from: 1024,
+                    outruns_spread: true,
+                };
+                match kind {
+                    WeightType::Q2_K
+                    | WeightType::Q3_K
+                    | WeightType::Q5_K
+                    | WeightType::Q6_K
+                    | WeightType::S8_K => Some(blocks(FEW_128, FEW_128)),
+                    WeightType::Q8_0 | WeightType::Q8_F32 => {
+                        let four = FewBlocks {
+                            warps: Warps(4),
+                            ..FEW_128
+                        };
+                        Some(blocks(four, four))
+                    }
+                    WeightType::IQ3_S => {
+                        let with_tables = FewBlocks {
+                            tables: Bytes(IQ3_S_TABLES),
+                            ..FEW_128
+                        };
+                        Some(blocks(with_tables, with_tables))
+                    }
+                    WeightType::Q4_K
+                    | WeightType::MXFP4
+                    | WeightType::IQ4_NL
+                    | WeightType::IQ4_XS
+                    | WeightType::Q4_0
+                    | WeightType::Q4_1
+                    | WeightType::Q5_0
+                    | WeightType::Q5_1
+                    | WeightType::Q2_0
+                    | WeightType::S6_K
+                    | WeightType::S3_K
+                    | WeightType::S2_E8P => {
+                        // Timed on an A40: at 640 and 768 columns blocks of 48 KiB outrun those of 42 and 46.
+                        let two_at_once = FewBlocks {
+                            shared: kib(48),
+                            ..FEW_128
+                        };
+                        Some(blocks(two_at_once, FEW_256))
+                    }
+                    WeightType::F32
+                    | WeightType::F16
+                    | WeightType::BF16
+                    | WeightType::IQ2_XXS
+                    | WeightType::IQ2_XS
+                    | WeightType::IQ1_M
+                    | WeightType::IQ3_XXS
+                    | WeightType::IQ1_S
+                    | WeightType::IQ2_S => None,
+                }
+            }
+
+            fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
+                use crate::kernels::$kernels::matrix;
+                let (kernel, tables) = match kind {
+                    WeightType::IQ3_XXS => (matrix::HALF_EXPERTS_FEW_IQ3_XXS, IQ3_XXS_HALVES),
+                    WeightType::IQ1_S => (matrix::HALF_EXPERTS_FEW_IQ1_S, IQ1_S_HALVES),
+                    WeightType::IQ2_S => (matrix::HALF_EXPERTS_FEW_IQ2_S, IQ2_S_HALVES),
+                    _ => return None,
+                };
+                let blocks = FewBlocks {
+                    kernel,
+                    most: TokenCount(16),
+                    warps: Warps(16),
+                    columns: 0,
+                    tables: Bytes(tables),
+                    shared: Bytes(usize::MAX),
+                };
+                Some(ExpertsFew {
+                    narrow: FewBlocks {
+                        warps: Warps(8),
+                        ..blocks
+                    },
+                    wide: blocks,
+                    // TODO: time the widths between 512 and 2,048 columns.
+                    wide_from: 1024,
+                    outruns_spread: true,
+                })
+            }
+
+            fn rows(&self) -> Rows {
+                Rows::$group
+            }
+
+            fn index(&self) -> Index {
+                Index::$group
+            }
+
+            fn score_block(&self) -> ScoreBlock {
+                ScoreBlock::CUDA
+            }
+
+            fn attention(&self) -> Attention {
+                Attention::$group
+            }
+
+            fn attention_shared(&self) -> AttentionShared {
+                AttentionShared {
+                    // The queries, a tile of keys and one of values.
+                    groups: head_rows(64 + 2 * 32),
+                    // A tile of keys and one of values.
+                    lists: head_rows(2 * 32),
+                    // The queries, a tile of keys and one of values.
+                    shared: head_rows(64 + 2 * 16),
+                }
+            }
+
+            fn attend_eight(&self) -> Option<[Entry; 2]> {
+                use crate::kernels::$kernels::attention;
+                Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
+            }
+
+            fn attend_held(&self) -> Option<AttendHeld> {
+                use crate::kernels::$kernels::attention;
+                Some(AttendHeld {
+                    kernels: [
+                        attention::ATTEND_GROUPS_HELD,
+                        attention::ATTEND_GROUPS_HELD_BYTES,
+                    ],
+                    // A tile of keys and one of values.
+                    shared: head_rows(2 * 32),
+                    past: [[4, 1], [5, 2]],
+                })
+            }
+
+            fn delta(&self) -> Delta {
+                Delta::$group
+            }
+
+            fn delta_many(&self, net: DeltaNet) -> DeltaMany {
+                use crate::kernels::$kernels::delta;
+                match net {
+                    DeltaNet::Small => DeltaMany::Steps,
+                    DeltaNet::Once => DeltaMany::Chunks(DeltaChunks {
+                        prep: delta::DELTA_PREP_128,
+                        whole: DeltaWalk {
+                            kernel: delta::DELTA_CHUNKS_128,
+                            columns: 128,
+                            threads: 256,
+                            shared: 86_048,
+                        },
+                        split: DeltaWalk {
+                            kernel: delta::DELTA_WALK_128,
+                            columns: 64,
+                            threads: 256,
+                            shared: 79_008,
+                        },
+                        // The two forms measure alike near 20 tokens.
+                        from: 24,
+                    }),
+                    DeltaNet::Thrice => DeltaMany::Chunks(DeltaChunks {
+                        prep: delta::DELTA_PREP_128_64_3,
+                        whole: DeltaWalk {
+                            kernel: delta::DELTA_CHUNKS_128_64_3,
+                            columns: 64,
+                            threads: 128,
+                            shared: 100_128,
+                        },
+                        split: DeltaWalk {
+                            kernel: delta::DELTA_WALK_128_64_3,
+                            columns: 32,
+                            threads: 256,
+                            shared: 97_888,
+                        },
+                        // The two forms measure alike near 20 tokens of 24 heads, and near 28 of 40.
+                        // TODO: time these again, as both forms have become faster; another count changes bits.
+                        from: 24,
+                    }),
+                }
+            }
+
+            fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
+                match net {
+                    DeltaNet::Small | DeltaNet::Once => TokenCount(7),
+                    // Timed at 1 to 4 and 7 kept tokens: from 2 on the launch ahead takes less.
+                    DeltaNet::Thrice => TokenCount(1),
+                }
+            }
+
+            fn deepseek(&self) -> DeepSeek {
+                DeepSeek::$group
+            }
+
+            fn attend_wide(&self) -> AttendWide {
+                use crate::kernels::$kernels::deepseek;
+                AttendWide::Tiles {
+                    all: deepseek::ATTEND_TILES,
+                    few: deepseek::ATTEND_TILES_FEW,
+                    shared: ATTEND_SHARED,
+                    scores: deepseek::ATTEND_SCORES,
+                    sums: deepseek::ATTEND_SUMS,
+                }
+            }
+
+            fn index_wide(&self) -> IndexWide {
+                use crate::kernels::$kernels::index;
+                IndexWide::Tiles {
+                    all: index::INDEX_TILES,
+                    few: index::INDEX_TILES_FEW,
+                }
+            }
+
+            fn qwen4(&self) -> Qwen4 {
+                Qwen4::$group
+            }
+
+            fn stq(&self) -> Stq {
+                Stq::$group
+            }
+
+            fn many_routes(&self) -> ManyRoutes {
+                use crate::kernels::$kernels::rows;
+                ManyRoutes::Near {
+                    norms: rows::ROW_NORMS,
+                    bf16: rows::ROUTE_NEAR_BF16,
+                }
+            }
+
+            fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
+                use crate::kernels::$kernels::qwen4;
+                const {
+                    &[
+                        // Qwen4-35B-A3B's write and read take no longer in two launches, by an A40's timings.
+                        write_reads!(qwen4, Q4_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q6_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q8_0, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1))),
+                        write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1))),
+                    ]
+                }
+            }
+
+            fn many_reads(&self) -> &'static [ManyReads] {
+                use crate::kernels::$kernels::qwen4;
+                &[ManyReads {
+                    copies: 4,
+                    norm: qwen4::HYPER_NORM_HALF,
+                    write_norm: qwen4::HYPER_WRITE_NORM_HALF,
+                    low: qwen4::HYPER_LOW_HALF,
+                    up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
+                    up_mix: qwen4::HYPER_UP_MIX_4,
+                    // TODO: time this on Ada and Blackwell, which take it from here.
+                    up_mix_rounded: Some(qwen4::HYPER_UP_MIX_ROUNDED_4),
+                    shared: DECODED_SHARED,
+                }]
+            }
+
+            fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
+                use crate::kernels::$kernels::qwen4;
+                const {
+                    &[
+                        reads!(qwen4, Q4_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q6_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q8_0, 4 2048 256, one few routed),
+                        reads!(qwen4, Q8_0, 4 2560 320, one few),
+                        reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
+                        // TODO: route in the read through BF16, as through int8 projections.
+                        reads!(qwen4, BF16, 4 2048 256, one few, Some(float_reads_shared)),
+                        reads!(qwen4, BF16, 4 2560 320, one few, Some(float_reads_shared)),
+                    ]
+                }
+            }
+        }
+    };
+}
+
 pub(crate) struct Ampere;
 
-impl Backend for Ampere {
-    fn product(&self, kind: WeightType) -> Product {
-        match kind {
-            WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
-            WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
-            WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
-            WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
-            WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
-            WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
-            WeightType::Q2_K => by_row!(Q2_K),
-            WeightType::Q3_K => by_row!(Q3_K),
-            WeightType::Q4_K => by_row!(Q4_K),
-            WeightType::Q5_K => by_row!(Q5_K),
-            WeightType::Q6_K => by_row!(Q6_K),
-            WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
-            WeightType::Q8_F32 => levels!(
-                matrix,
-                Q8_F32,
-                None,
-                decoded!(Q8_F32),
-                Grouped::Tiles,
-                Few::Row {
-                    row: matrix::INT8_SPREAD_Q8_F32,
-                    one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
-                }
-            ),
-            WeightType::MXFP4 => levels!(
-                matrix,
-                MXFP4,
-                Many::Tiles,
-                Grouped::Tiles,
-                row_and_tiles!(matrix, MXFP4)
-            )
-            .in_order(in_order!(matrix, MXFP4)),
-            WeightType::IQ3_XXS => {
-                few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, IQ3_XXS_HALVES), TILES)
-            }
-            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, IQ1_S_HALVES), TILES),
-            WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
-            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, IQ2_S_HALVES), TILES),
-            WeightType::IQ4_NL => levels!(
-                matrix,
-                IQ4_NL,
-                Many::Tiles,
-                Grouped::Tiles,
-                row_and_tiles!(matrix, IQ4_NL)
-            )
-            .in_order(in_order!(matrix, IQ4_NL)),
-            WeightType::IQ4_XS => by_row!(IQ4_XS),
-            WeightType::Q4_0 => by_row!(Q4_0).in_order(in_order!(matrix, Q4_0)),
-            WeightType::Q4_1 => by_row!(Q4_1).in_order(in_order!(matrix, Q4_1)),
-            WeightType::Q5_0 => by_row!(Q5_0).in_order(in_order!(matrix, Q5_0)),
-            WeightType::Q5_1 => by_row!(Q5_1).in_order(in_order!(matrix, Q5_1)),
-            WeightType::Q2_0 => by_row!(Q2_0).in_order(in_order!(matrix, Q2_0)),
-            WeightType::S8_K => rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
-            WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
-            WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
-            WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
-        }
-    }
-
-    fn common(&self) -> Common {
-        Common::AMPERE
-    }
-
-    fn kept_tokens(&self) -> usize {
-        // Timed on an A40, a matrix alone and several in a launch.
-        1
-    }
-
-    fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
-        // TODO: time blocks of 12 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
-        // TODO: blocks of 12 warps for Q8_0 and S8_K from 8,192 rows on: up to 5 us sooner on an A40.
-        // Timed on an A40 in seven types against blocks of 12, 8 and 4 warps.
-        Warps(24)
-    }
-
-    fn read_once_from(&self) -> Bytes {
-        // Timed on an A40 with a third of four tokens' picks repeated.
-        // TODO: give S2_E8P a bound of its own: two tokens' gates and ups come sooner read once.
-        Bytes::mib(17)
-    }
-
-    fn streams_apart(&self) -> Range<Bytes> {
-        // Timed on an A40 with 3 streams of 3,072 and of 5,632 floats at 1 to 2,048 tokens.
-        kib(4352)..kib(6656)
-    }
-
-    fn row_share(&self) -> RowShare {
-        // Timed on an A40 with `matrix_bf16` of 128 to 3,072 rows.
-        RowShare {
-            alone: 2,
-            tokens: 4,
-            resident: 4,
-        }
-    }
-
-    fn joined_in_parts(&self) -> Bytes {
-        // Timed on an A40 with 3 streams of 5,632 floats at 20 to 40 tokens.
-        Bytes::mib(6)
-    }
-
-    fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
-        PickedTokens::on_a40(kind)
-    }
-
-    fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
-        // Timed on an A40 over the experts of reads of 16 to 1,000 tokens, of 512 to 768 columns and 2,048 to 5,120.
-        let blocks = |narrow, wide| ExpertsFew {
-            narrow,
-            wide,
-            // TODO: time the widths between 768 and 2,048 columns.
-            wide_from: 1024,
-            outruns_spread: true,
-        };
-        match kind {
-            WeightType::Q2_K
-            | WeightType::Q3_K
-            | WeightType::Q5_K
-            | WeightType::Q6_K
-            | WeightType::S8_K => Some(blocks(FEW_128, FEW_128)),
-            WeightType::Q8_0 | WeightType::Q8_F32 => {
-                let four = FewBlocks {
-                    warps: Warps(4),
-                    ..FEW_128
-                };
-                Some(blocks(four, four))
-            }
-            WeightType::IQ3_S => {
-                let with_tables = FewBlocks {
-                    tables: Bytes(IQ3_S_TABLES),
-                    ..FEW_128
-                };
-                Some(blocks(with_tables, with_tables))
-            }
-            WeightType::Q4_K
-            | WeightType::MXFP4
-            | WeightType::IQ4_NL
-            | WeightType::IQ4_XS
-            | WeightType::Q4_0
-            | WeightType::Q4_1
-            | WeightType::Q5_0
-            | WeightType::Q5_1
-            | WeightType::Q2_0
-            | WeightType::S6_K
-            | WeightType::S3_K
-            | WeightType::S2_E8P => {
-                // Timed on an A40: at 640 and 768 columns blocks of 48 KiB outrun those of 42 and 46.
-                let two_at_once = FewBlocks {
-                    shared: kib(48),
-                    ..FEW_128
-                };
-                Some(blocks(two_at_once, FEW_256))
-            }
-            WeightType::F32
-            | WeightType::F16
-            | WeightType::BF16
-            | WeightType::IQ2_XXS
-            | WeightType::IQ2_XS
-            | WeightType::IQ1_M
-            | WeightType::IQ3_XXS
-            | WeightType::IQ1_S
-            | WeightType::IQ2_S => None,
-        }
-    }
-
-    fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
-        let (kernel, tables) = match kind {
-            WeightType::IQ3_XXS => (matrix::HALF_EXPERTS_FEW_IQ3_XXS, IQ3_XXS_HALVES),
-            WeightType::IQ1_S => (matrix::HALF_EXPERTS_FEW_IQ1_S, IQ1_S_HALVES),
-            WeightType::IQ2_S => (matrix::HALF_EXPERTS_FEW_IQ2_S, IQ2_S_HALVES),
-            _ => return None,
-        };
-        let blocks = FewBlocks {
-            kernel,
-            most: TokenCount(16),
-            warps: Warps(16),
-            columns: 0,
-            tables: Bytes(tables),
-            shared: Bytes(usize::MAX),
-        };
-        Some(ExpertsFew {
-            narrow: FewBlocks {
-                warps: Warps(8),
-                ..blocks
-            },
-            wide: blocks,
-            // TODO: time the widths between 512 and 2,048 columns.
-            wide_from: 1024,
-            outruns_spread: true,
-        })
-    }
-
-    fn rows(&self) -> Rows {
-        Rows::AMPERE
-    }
-
-    fn index(&self) -> Index {
-        Index::AMPERE
-    }
-
-    fn score_block(&self) -> ScoreBlock {
-        ScoreBlock::CUDA
-    }
-
-    fn attention(&self) -> Attention {
-        Attention::AMPERE
-    }
-
-    fn attention_shared(&self) -> AttentionShared {
-        AttentionShared {
-            // The queries, a tile of keys and one of values.
-            groups: head_rows(64 + 2 * 32),
-            // A tile of keys and one of values.
-            lists: head_rows(2 * 32),
-            // The queries, a tile of keys and one of values.
-            shared: head_rows(64 + 2 * 16),
-        }
-    }
-
-    fn attend_eight(&self) -> Option<[Entry; 2]> {
-        Some([attention::ATTEND_GROUPS_8, attention::ATTEND_GROUPS_BYTES_8])
-    }
-
-    fn attend_held(&self) -> Option<AttendHeld> {
-        Some(AttendHeld {
-            kernels: [
-                attention::ATTEND_GROUPS_HELD,
-                attention::ATTEND_GROUPS_HELD_BYTES,
-            ],
-            // A tile of keys and one of values.
-            shared: head_rows(2 * 32),
-            past: [[4, 1], [5, 2]],
-        })
-    }
-
-    fn delta(&self) -> Delta {
-        Delta::AMPERE
-    }
-
-    fn delta_many(&self, net: DeltaNet) -> DeltaMany {
-        match net {
-            DeltaNet::Small => DeltaMany::Steps,
-            DeltaNet::Once => DeltaMany::Chunks(DeltaChunks {
-                prep: delta::DELTA_PREP_128,
-                whole: DeltaWalk {
-                    kernel: delta::DELTA_CHUNKS_128,
-                    columns: 128,
-                    threads: 256,
-                    shared: 86_048,
-                },
-                split: DeltaWalk {
-                    kernel: delta::DELTA_WALK_128,
-                    columns: 64,
-                    threads: 256,
-                    shared: 79_008,
-                },
-                // The two forms measure alike near 20 tokens.
-                from: 24,
-            }),
-            DeltaNet::Thrice => DeltaMany::Chunks(DeltaChunks {
-                prep: delta::DELTA_PREP_128_64_3,
-                whole: DeltaWalk {
-                    kernel: delta::DELTA_CHUNKS_128_64_3,
-                    columns: 64,
-                    threads: 128,
-                    shared: 100_128,
-                },
-                split: DeltaWalk {
-                    kernel: delta::DELTA_WALK_128_64_3,
-                    columns: 32,
-                    threads: 256,
-                    shared: 97_888,
-                },
-                // The two forms measure alike near 20 tokens of 24 heads, and near 28 of 40.
-                // TODO: time these again, as both forms have become faster; another count changes bits.
-                from: 24,
-            }),
-        }
-    }
-
-    fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
-        match net {
-            DeltaNet::Small | DeltaNet::Once => TokenCount(7),
-            // Timed at 1 to 4 and 7 kept tokens: from 2 on the launch ahead takes less.
-            DeltaNet::Thrice => TokenCount(1),
-        }
-    }
-
-    fn deepseek(&self) -> DeepSeek {
-        DeepSeek::AMPERE
-    }
-
-    fn attend_wide(&self) -> AttendWide {
-        AttendWide::Tiles {
-            all: deepseek::ATTEND_TILES,
-            few: deepseek::ATTEND_TILES_FEW,
-            shared: ATTEND_SHARED,
-            scores: deepseek::ATTEND_SCORES,
-            sums: deepseek::ATTEND_SUMS,
-        }
-    }
-
-    fn index_wide(&self) -> IndexWide {
-        IndexWide::Tiles {
-            all: index::INDEX_TILES,
-            few: index::INDEX_TILES_FEW,
-        }
-    }
-
-    fn qwen4(&self) -> Qwen4 {
-        Qwen4::AMPERE
-    }
-
-    fn stq(&self) -> Stq {
-        Stq::AMPERE
-    }
-
-    fn many_routes(&self) -> ManyRoutes {
-        ManyRoutes::Near {
-            norms: rows::ROW_NORMS,
-            bf16: rows::ROUTE_NEAR_BF16,
-        }
-    }
-
-    fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
-        const {
-            &[
-                // Qwen4-35B-A3B's write and read take no longer in two launches, by an A40's timings.
-                write_reads!(qwen4, Q4_K, 4 2048 256, 8, None, None),
-                write_reads!(qwen4, Q6_K, 4 2048 256, 8, None, None),
-                write_reads!(qwen4, Q8_0, 4 2048 256, 8, None, None),
-                write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1))),
-                write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1))),
-            ]
-        }
-    }
-
-    fn many_reads(&self) -> &'static [ManyReads] {
-        &[ManyReads {
-            copies: 4,
-            norm: qwen4::HYPER_NORM_HALF,
-            write_norm: qwen4::HYPER_WRITE_NORM_HALF,
-            low: qwen4::HYPER_LOW_HALF,
-            up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
-            up_mix: qwen4::HYPER_UP_MIX_4,
-            // TODO: time this on Ada and Blackwell, which take it from here.
-            up_mix_rounded: Some(qwen4::HYPER_UP_MIX_ROUNDED_4),
-            shared: DECODED_SHARED,
-        }]
-    }
-
-    fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
-        const {
-            &[
-                reads!(qwen4, Q4_K, 4 2048 256, one few routed),
-                reads!(qwen4, Q6_K, 4 2048 256, one few routed),
-                reads!(qwen4, Q8_0, 4 2048 256, one few routed),
-                reads!(qwen4, Q8_0, 4 2560 320, one few),
-                reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
-                // TODO: route in the read through BF16, as through int8 projections.
-                reads!(qwen4, BF16, 4 2048 256, one few, Some(float_reads_shared)),
-                reads!(qwen4, BF16, 4 2560 320, one few, Some(float_reads_shared)),
-            ]
-        }
-    }
-}
+forms!(Ampere, ampere, AMPERE);
