@@ -40,6 +40,10 @@ pub(crate) trait Backend: Sync {
     /// with the kernels of [`Few`] than with a warp to each row, as far as no GPU has timed its own.
     fn kept_tokens(&self) -> usize;
 
+    /// The most warps a block of the kernels of [`Few`] takes where they decode without tables: with
+    /// more, a row's products come later on the GPUs timed.
+    fn spread_warps(&self) -> Warps;
+
     /// The bytes of experts that a pass's tokens past the first pick on the GPU from which on reading an
     /// expert once for its picks outruns reading it for each.
     fn read_once_from(&self) -> Bytes;
@@ -96,6 +100,17 @@ pub(crate) trait Backend: Sync {
     /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
+}
+
+/// A count of warps, of 32 threads each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Warps(pub(crate) u32);
+
+impl Warps {
+    /// Their threads.
+    pub(crate) const fn threads(self) -> u32 {
+        self.0 * 32
+    }
 }
 
 /// What a block of [`Index::index_scores`] takes: keys, tokens, and bytes of shared memory.

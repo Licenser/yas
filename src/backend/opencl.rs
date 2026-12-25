@@ -5,7 +5,7 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, floats, levels, reads, rotated,
+    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, floats, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
@@ -104,6 +104,11 @@ macro_rules! opencl_backend {
 
             fn kept_tokens(&self) -> usize {
                 1
+            }
+
+            fn spread_warps(&self) -> Warps {
+                // TODO: time the warps of a block once OpenCL has kernels that spread a few tokens' rows.
+                Warps(24)
             }
 
             fn read_once_from(&self) -> Bytes {

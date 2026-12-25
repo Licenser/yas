@@ -8,7 +8,7 @@ use super::{
     Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, TokenPicks,
     int8_row_bytes,
 };
-use crate::backend::{Few, Grouped, Levels};
+use crate::backend::{Few, Grouped, Levels, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
 use crate::quant::WeightType;
@@ -269,6 +269,14 @@ impl Launch {
     }
 }
 
+/// The warps of each block of a launch that deals `rows` rows to the warps of `blocks` blocks of up
+/// to `most`: as many as fill the fewest rounds of them evenly, so that no round leaves most idle.
+fn even_warps(rows: usize, blocks: u32, most: Warps) -> Warps {
+    let each = rows.div_ceil(blocks as usize).max(1);
+    let rounds = each.div_ceil(most.0 as usize);
+    Warps(u32::try_from(each.div_ceil(rounds)).expect("no more than the most"))
+}
+
 /// The launches that give `pieces` with up to `most_rows` rows staged by a block: one, where it
 /// holds them all in as few groups as that takes, or several filled in turn.
 fn launches(pieces: &[Piece], most_rows: usize) -> Vec<Launch> {
@@ -445,7 +453,10 @@ impl Gpu {
                 };
                 let rows = launch.staged / launch.groups;
                 let shared = spreading.tables + rows * sums.staged_bytes(cols) + POSITIVE;
-                self.launch_spread(kernel, &launch, (like, step), shared, x, out)?;
+                // Kernels of a warp to a row without tables stage the tokens with any warps.
+                let even = sums == Sums::Single && spreading.tables == 0;
+                let most = even.then(|| self.backend().spread_warps());
+                self.launch_spread(kernel, &launch, (like, step), (shared, most), x, out)?;
             }
             drop(read);
         }
@@ -513,12 +524,13 @@ impl Gpu {
         })
     }
 
-    /// The blocks of a launch of [`Gpu::one_row_spread`]'s kernel, each with `shared` bytes of shared
-    /// memory.
-    pub(super) fn one_row_blocks(&self, shared: usize) -> LaunchConfig {
+    /// The blocks of a launch of [`Gpu::one_row_spread`]'s kernel that deals `rows` rows, each with
+    /// `shared` bytes of shared memory.
+    pub(super) fn one_row_blocks(&self, rows: usize, shared: usize) -> LaunchConfig {
+        let warps = even_warps(rows, self.multiprocessors, self.backend().spread_warps());
         LaunchConfig {
             grid_dim: (self.multiprocessors, 1, 1),
-            block_dim: (THREADS, 1, 1),
+            block_dim: (warps.threads(), 1, 1),
             shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
         }
     }
@@ -560,7 +572,7 @@ impl Gpu {
         self.timed(kernel.name, pieces.len() * like.at.len(), || {
             // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
             // each piece's products of its tokens, which `out` holds.
-            unsafe { launch.launch(self.one_row_blocks(shared)) }?;
+            unsafe { launch.launch(self.one_row_blocks(pieces.len() * rows, shared)) }?;
             Ok(())
         })?;
         drop(written);
@@ -568,20 +580,24 @@ impl Gpu {
     }
 
     /// Runs `launch` of matrices of the shape of `like` with `shared` bytes of shared memory a
-    /// block, a matrix's tokens' products `step` rows apart.
+    /// block, a matrix's tokens' products `step` rows apart: in blocks of [`THREADS`] threads, or
+    /// of the warps up to `most` that fill its rounds evenly.
     fn launch_spread<T: DeviceRepr>(
         &self,
         Kernel { name, function, .. }: &Kernel,
         launch: &Launch,
         (like, step): (&GpuMatrix, usize),
-        shared: usize,
+        (shared, most): (usize, Option<Warps>),
         x: &Slice<T>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let groups = u32::try_from(launch.groups).expect("at most MATRICES");
+        let blocks = (self.multiprocessors / groups).max(1);
+        let dealt = like.rows() * launch.matrices / launch.groups;
+        let threads = most.map_or(THREADS, |most| even_warps(dealt, blocks, most).threads());
         let config = LaunchConfig {
-            grid_dim: ((self.multiprocessors / groups).max(1), groups, 1),
-            block_dim: (THREADS, 1, 1),
+            grid_dim: (blocks, groups, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
         };
         let each = |all: usize| i32::try_from(all / launch.groups).expect("at most PICKS");

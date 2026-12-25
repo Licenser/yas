@@ -2283,7 +2283,7 @@ impl Gpu {
             held.extend([read, written]);
         }
         let config = match spread {
-            Some((_, shared)) => self.one_row_blocks(shared),
+            Some((_, shared)) => self.one_row_blocks(each as usize, shared),
             None => LaunchConfig {
                 grid_dim: (each, 1, 1),
                 block_dim: (kernel.threads, 1, 1),

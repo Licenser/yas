@@ -4,7 +4,7 @@
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Index, IndexWide, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
-    Rows, ScoreBlock, Stq,
+    Rows, ScoreBlock, Stq, Warps,
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
@@ -23,6 +23,11 @@ impl Backend for Blackwell {
 
     fn kept_tokens(&self) -> usize {
         Ampere.kept_tokens()
+    }
+
+    fn spread_warps(&self) -> Warps {
+        // TODO: time the warps of a block on a Blackwell card.
+        Ampere.spread_warps()
     }
 
     fn read_once_from(&self) -> Bytes {

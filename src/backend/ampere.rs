@@ -3,8 +3,8 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, few_bit, float_reads_shared, floats, head_rows,
-    levels, reads, rotated, row_and_tiles,
+    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, few_bit, float_reads_shared, floats,
+    head_rows, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4, rows};
@@ -158,6 +158,10 @@ impl Backend for Ampere {
 
     fn kept_tokens(&self) -> usize {
         2
+    }
+
+    fn spread_warps(&self) -> Warps {
+        Warps(24)
     }
 
     fn read_once_from(&self) -> Bytes {

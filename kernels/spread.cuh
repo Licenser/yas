@@ -5,7 +5,7 @@
 
 #include "matrix.cuh"
 
-// Threads of a block: with fewer warps the registers hold four tokens' sums, with more they spill.
+// Most threads of a block: with up to as many warps the registers hold four tokens' sums, with more they spill.
 constexpr int SPREAD_THREADS = 24 * 32;
 
 // Most matrices, tokens of all of them, and rows of tokens a launch takes.
@@ -794,20 +794,21 @@ struct Idle {
 };
 
 // Fills the block's shared memory with `Decoder`'s tables and the rows of `x`, `meanwhile` run as the first loads come.
+// Tables take a block of SPREAD_THREADS threads, the rows one of any warps.
 template <typename Decoder, typename Tokens, typename Rows, typename Meanwhile = Idle>
 __device__ __forceinline__ void spread_stage(Rows rows, uint32_t count, const uint8_t* x, uint32_t cols,
                                              uint32_t staged_bytes, Meanwhile meanwhile = {}) {
     constexpr uint32_t WORDS = Decoder::WORDS, EACH = (WORDS + SPREAD_THREADS - 1) / SPREAD_THREADS;
     constexpr uint32_t AT_ONCE = 4, NONE = 0xFFFFFFFF;
     const uint32_t me = threadIdx.x, row_bytes = static_cast<uint32_t>(Tokens::row_bytes(cols)), quads = row_bytes / 16;
-    const uint32_t values = cols / 16, rows_on = SPREAD_THREADS / quads, quads_on = SPREAD_THREADS % quads;
+    const uint32_t values = cols / 16, rows_on = blockDim.x / quads, quads_on = blockDim.x % quads;
     uint32_t words[EACH + 1];
 #pragma unroll
     for (uint32_t i = 0; i < EACH; ++i) {
         const uint32_t word = me + i * SPREAD_THREADS;
         words[i] = word < WORDS ? static_cast<const uint32_t*>(Decoder::grid())[word] : 0;
     }
-    // A thread's 16 bytes are SPREAD_THREADS apart, several loads of them under way at once beside the tables'.
+    // A thread's 16 bytes are the block's threads apart, several loads of them under way at once beside the tables'.
     uint32_t row = me / quads, quad = me % quads;
     for (bool filled = false; !filled || row < count; filled = true) {
         int4 got[AT_ONCE];
@@ -873,7 +874,7 @@ __device__ __forceinline__ void spread_products(const Spread& spread, int count,
     __syncthreads();
     // Read from shared memory, the positive bytes stay in a register rather than being set anew for each use.
     shape.positive = shared_at<uint32_t>(positive_at);
-    for (; i < all; i += gridDim.x * (SPREAD_THREADS / 32)) {
+    for (; i < all; i += gridDim.x * (blockDim.x / 32)) {
         const SpreadRows to = rows_at<Rows>(spread, from, i, shape, out);
         const uint32_t first = spread.first[to.matrix], tokens = spread.first[to.matrix + 1] - first;
         spread_tokens<Rows, TOKENS>(to, shape, Decoder::TABLES, staged_bytes, spread.row + first, tokens, ahead);
@@ -948,7 +949,7 @@ __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uin
     spread_stage<NoTables<Levels>, Int8Tokens>(InOrder{}, tokens, x, cols, staged_bytes);
     __syncthreads();
     typename Rows::Ahead ahead;
-    for (uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < all; i += gridDim.x * (SPREAD_THREADS / 32)) {
+    for (uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < all; i += gridDim.x * (blockDim.x / 32)) {
         spread_tokens<Rows, SPREAD_MOST>(one_row_at(matrices, i, shape.row_bytes), shape, 0, staged_bytes, InOrder{},
                                          tokens, ahead);
     }

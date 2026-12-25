@@ -1,4 +1,5 @@
-use super::{FEW, Launch, MOST, Piece, Sums, int8_row_bytes, launches, same_tokens};
+use super::{FEW, Launch, MOST, Piece, Sums, even_warps, int8_row_bytes, launches, same_tokens};
+use crate::backend::Warps;
 use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
@@ -70,6 +71,22 @@ proptest! {
             }
         }
         prop_assert_eq!(given, pieces);
+    }
+
+    /// A launch's blocks take no more warps than the most, deal its rows in as few rounds as the
+    /// most would, and with a warp less would take a round more.
+    #[test]
+    fn even_warps_fill_the_fewest_rounds(
+        rows in 1..40_000_usize,
+        blocks in 1..200_u32,
+        most in 1..=24_u32,
+    ) {
+        let Warps(warps) = even_warps(rows, blocks, Warps(most));
+        let each = rows.div_ceil(blocks as usize);
+        let rounds = |warps: u32| each.div_ceil(warps as usize);
+        prop_assert!((1..=most).contains(&warps));
+        prop_assert_eq!(rounds(warps), rounds(most));
+        prop_assert!(warps == 1 || rounds(warps - 1) > rounds(warps));
     }
 
     /// Matrices that each read as many rows of their own as half a block holds go in one launch,
