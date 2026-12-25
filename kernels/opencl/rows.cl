@@ -252,6 +252,7 @@ KERNEL void write_and_read_streams(ulong streams, ulong written, __global const 
             added = fadd4_rn(added, vload4(0, beside + token * n + j));
         }
         float4 sums = (float4)(0.0f), other_sums = (float4)(0.0f);
+        // TODO: load a write's weights once before the steps, as the CUDA kernel does, timed on an Arc card.
         for (int to = 0; to < count; ++to) {
             __global const float* by = turns + to * (count + 1);
             float4 turned = fmul4_rn((float4)(by[count]), added);

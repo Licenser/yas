@@ -111,6 +111,7 @@ __device__ __forceinline__ void by_streams(int count, const auto& body) {
     case 4:
         return body.template operator()<4>(4);
     default:
+        // TODO: time bodies of their own for 5 to 8 streams on a model that has as many.
         return body.template operator()<MOST_STREAMS>(count);
     }
 }
