@@ -38,6 +38,15 @@ inline void put_byte(ulong at, int dim, int d, float v) {
     }
 }
 
+// Writes `v` as value `d` of a head of `dim` to `out`, in 8 bits where `bytes`: a warp puts the values of a group.
+inline void put_value(Written out, bool bytes, int dim, int d, float v) {
+    if (bytes) {
+        put_byte(out.at, dim, d, v);
+    } else {
+        put(out, d, v);
+    }
+}
+
 // A warp: writes the head of `head_dim` values `in` gives to `out`, in 8 bits where `bytes`, else f16 where
 // `is_half`, scaled to a root mean square of one and by `weight` unless it is null, its first `rope_dim` values turned by `position` as halves
 // `rope_dim / 2` apart.
@@ -54,8 +63,13 @@ inline void prepare_head(HeadIn in, Written out, bool bytes, __global const floa
         scale = rsqrt(warp_sum(squares) / head_dim + eps);
     }
     const int side = rope_dim / 2;
+    // The lane that turns a pair has the places of both its values where they lie whole warps apart.
+    const bool both = side % 32 == 0;
     for (int d = lane; d < head_dim; d += 32) {
-        float v;
+        if (both && d >= side && d < rope_dim) {
+            continue;
+        }
+        float v, second = 0.0f;
         if (d < rope_dim) {
             const int pair = d % side;
             const float theta = position * pow(base, -2.0f * pair / rope_dim);
@@ -63,27 +77,27 @@ inline void prepare_head(HeadIn in, Written out, bool bytes, __global const floa
             const float sin_ = sincos(theta, &cos_);
             const float a = head_in(in, pair) * scale * (weight != 0 ? weight[pair] : 1.0f);
             const float b = head_in(in, pair + side) * scale * (weight != 0 ? weight[pair + side] : 1.0f);
-            v = d < side ? a * cos_ - b * sin_ : a * sin_ + b * cos_;
+            second = a * sin_ + b * cos_;
+            v = d < side ? a * cos_ - b * sin_ : second;
         } else {
             v = head_in(in, d) * scale * (weight != 0 ? weight[d] : 1.0f);
         }
-        if (bytes) {
-            put_byte(out.at, head_dim, d, v);
-        } else {
-            put(out, d, v);
+        put_value(out, bytes, head_dim, d, v);
+        if (both && d < side) {
+            put_value(out, bytes, head_dim, d + side, second);
         }
     }
 }
 
-// Block (token), a warp a head: copies each of the token's `heads` heads of `head_dim` values from `from`, a head
-// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
-// `first_row + token` on, prepared as prepare_head says for the position `start + token`.
+// Block (token, some of its heads), a warp a head: copies each of the token's `heads` heads of `head_dim` values from
+// `from`, a head every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to`
+// from row `first_row + token` on, prepared as prepare_head says for the position `start + token`.
 inline void prepare_heads_into(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                                __global const float* restrict weight, Written to, bool bytes, int heads, int head_dim,
                                int rope_dim, float base, int first_row, int start, float eps) {
-    const int token = blockIdx_x, warp = threadIdx_x / 32;
+    const int token = blockIdx_x, warps = blockDim_x / 32;
     const size_t width = bytes ? HEAD_BYTES(head_dim) : head_dim * (to.is_half ? 2 : 4);
-    for (int head = warp; head < heads; head += blockDim_x / 32) {
+    for (int head = blockIdx_y * warps + threadIdx_x / 32; head < heads; head += gridDim_y * warps) {
         const HeadIn in = {from + (size_t)token * from_heads * from_stride + head * from_stride + from_offset, 0, 1,
                            head_dim};
         const Written out = {to.at + ((size_t)(first_row + token) * heads + head) * width, to.is_half};

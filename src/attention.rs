@@ -22,6 +22,9 @@ pub(crate) const GROUP_DIM: usize = 256;
 /// The widest head `prepare_heads` takes.
 pub(crate) const MOST_HEAD: usize = 256;
 
+/// The heads of a token that a block of `prepare_heads` takes, a warp each.
+const PREPARED: usize = 4;
+
 /// The warps of a block of `attend_groups`, and the queries and keys it takes at a time.
 const GROUP_WARPS: usize = 4;
 const GROUP_QUERIES: usize = 16 * GROUP_WARPS;
@@ -476,9 +479,15 @@ impl<'g> AttentionKernels<'g> {
             .arg(&first_row)
             .arg(&start)
             .arg(&prepare.eps);
+        let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (dim(tokens), dim(layout.heads.div_ceil(PREPARED)), 1),
+            block_dim: (dim(32 * PREPARED), 1, 1),
+            shared_mem_bytes: 0,
+        };
         self.gpu.timed(c"prepare_heads", 0, || {
             // SAFETY: a warp reads one head of a token and writes its row of `to`.
-            unsafe { launch.launch(blocks((tokens, 1))) }?;
+            unsafe { launch.launch(config) }?;
             Ok(())
         })
     }

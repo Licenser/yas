@@ -65,32 +65,42 @@ __device__ __forceinline__ void prepare_head(In in, HeadOut<Out> out, const floa
     }
     auto value = [&](int d) { return in(d) * scale * (weight != nullptr ? weight[d] : 1.0f); };
     const int half = rope_dim / 2;
+    // The lane that turns a pair has the places of both its values where they lie whole warps apart.
+    const bool both = half % 32 == 0;
     for (int d = lane; d < head_dim; d += 32) {
-        float v;
+        if (both && d >= half && d < rope_dim) {
+            continue;
+        }
+        float v, second = 0.0f;
         if (d < rope_dim) {
             const int pair = d % half;
             const float theta = position * powf(base, -2.0f * pair / rope_dim);
             float sin, cos;
             sincosf(theta, &sin, &cos);
             const float a = value(pair), b = value(pair + half);
-            v = d < half ? a * cos - b * sin : a * sin + b * cos;
+            v = a * cos - b * sin;
+            second = a * sin + b * cos;
+            v = d < half ? v : second;
         } else {
             v = value(d);
         }
         out.put(head_dim, d, v);
+        if (both && d < half) {
+            out.put(head_dim, d + half, second);
+        }
     }
 }
 
-// Block (token), a warp a head: copies each of the token's `heads` heads of `head_dim` values from `from`, a head
-// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
-// `first_row + token` on, prepared as prepare_head says for the position `start + token`.
+// Block (token, some of its heads), a warp a head: copies each of the token's `heads` heads of `head_dim` values from
+// `from`, a head every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to`
+// from row `first_row + token` on, prepared as prepare_head says for the position `start + token`.
 template <typename Out>
 __device__ __forceinline__ void prepare_heads_into(const float* __restrict__ from, int from_stride, int from_offset,
                                                    int from_heads, const float* __restrict__ weight, Out* to,
                                                    int heads, int head_dim, int rope_dim, float base, int first_row,
                                                    int start, float eps) {
-    const int token = blockIdx.x, warp = threadIdx.x / 32;
-    for (int head = warp; head < heads; head += blockDim.x / 32) {
+    const int token = blockIdx.x, warps = blockDim.x / 32;
+    for (int head = blockIdx.y * warps + threadIdx.x / 32; head < heads; head += gridDim.y * warps) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
         const size_t width = sizeof(Out) == 1 ? head_bytes(head_dim) : head_dim;

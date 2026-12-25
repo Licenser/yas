@@ -48,93 +48,105 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
     out
 }
 
-/// Heads taken from a strided layout are normed and turned by their positions into their rows.
+/// Heads taken from a strided layout are normed and turned by their positions into their rows: pairs
+/// whose values two lanes write or one, and more heads than a block takes.
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
-        let gpu = kernels.gpu;
-        let (tokens, heads, dim, rope_dim, start) = (3, 4, 64, 16, 5);
-        let from = values(6, tokens * heads * 2 * dim, 2.0);
-        let weight = values(7, dim, 1.5);
-        let mut want = vec![0.0; (start + tokens) * heads * dim];
-        for t in 0..tokens {
-            for h in 0..heads {
-                let head = &from[(t * heads + h) * 2 * dim..][..dim];
-                let row = prepared(head, &weight, rope_dim, 1e4, start + t);
-                want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
-            }
+        heads_are_prepared(kernels, 4, 64, 16);
+        heads_are_prepared(kernels, 5, 128, 64);
+    }
+}
+
+/// `heads` heads a token of `dim` values, `rope_dim` of them turned, against the host's.
+fn heads_are_prepared(
+    kernels: &'static AttentionKernels<'static>,
+    heads: usize,
+    dim: usize,
+    rope_dim: usize,
+) {
+    let gpu = kernels.gpu;
+    let (tokens, start) = (3, 5);
+    let from = values(6, tokens * heads * 2 * dim, 2.0);
+    let weight = values(7, dim, 1.5);
+    let mut want = vec![0.0; (start + tokens) * heads * dim];
+    for t in 0..tokens {
+        for h in 0..heads {
+            let head = &from[(t * heads + h) * 2 * dim..][..dim];
+            let row = prepared(head, &weight, rope_dim, 1e4, start + t);
+            want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
-        let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
-        let weight_on = gpu.upload(&weight).unwrap();
-        let prepare = Prepare {
-            norm: Some(&weight_on),
-            rope_dim,
-            rope_base: 1e4,
-            eps: 1e-6,
-        };
-        let layout = HeadsIn {
-            stride: 2 * dim,
-            offset: 0,
-            heads,
-        };
-        kernels
-            .prepare_heads(
-                &gpu.upload(&from).unwrap(),
-                layout,
-                prepare,
-                &mut got,
-                dim,
-                start,
-                start,
-                tokens,
-            )
-            .unwrap();
-        let got: Vec<f32> = (gpu.download(&got).unwrap().iter())
-            .map(|v| v.to_f32())
-            .collect();
-        assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
-        let mut got = gpu.zeros(want.len()).unwrap();
-        kernels
-            .prepare_heads_f32(
-                &gpu.upload(&from).unwrap(),
-                layout,
-                prepare,
-                &mut got,
-                dim,
-                start,
-                start,
-                tokens,
-            )
-            .unwrap();
-        assert_close(
-            &gpu.download(&got).unwrap(),
-            &want,
-            1e-4,
-            "prepared heads in f32",
+    }
+    let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
+    let weight_on = gpu.upload(&weight).unwrap();
+    let prepare = Prepare {
+        norm: Some(&weight_on),
+        rope_dim,
+        rope_base: 1e4,
+        eps: 1e-6,
+    };
+    let layout = HeadsIn {
+        stride: 2 * dim,
+        offset: 0,
+        heads,
+    };
+    kernels
+        .prepare_heads(
+            &gpu.upload(&from).unwrap(),
+            layout,
+            prepare,
+            &mut got,
+            dim,
+            start,
+            start,
+            tokens,
+        )
+        .unwrap();
+    let got: Vec<f32> = (gpu.download(&got).unwrap().iter())
+        .map(|v| v.to_f32())
+        .collect();
+    assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
+    let mut got = gpu.zeros(want.len()).unwrap();
+    kernels
+        .prepare_heads_f32(
+            &gpu.upload(&from).unwrap(),
+            layout,
+            prepare,
+            &mut got,
+            dim,
+            start,
+            start,
+            tokens,
+        )
+        .unwrap();
+    assert_close(
+        &gpu.download(&got).unwrap(),
+        &want,
+        1e-4,
+        "prepared heads in f32",
+    );
+    let mut got = gpu.upload(&in_bytes(&vec![0.0; want.len()], dim)).unwrap();
+    kernels
+        .prepare_heads_bytes(
+            &gpu.upload(&from).unwrap(),
+            layout,
+            prepare,
+            &mut got,
+            dim,
+            start,
+            start,
+            tokens,
+        )
+        .unwrap();
+    // A level apart at most, where a value lies between two.
+    let got = of_bytes(&gpu.download(&got).unwrap(), dim);
+    let kept = of_bytes(&in_bytes(&want, dim), dim);
+    let largest = want.iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+    for (got, want) in got.iter().zip(&kept) {
+        assert!(
+            (got - want).abs() <= 1.01 * largest / 127.0,
+            "{got} for {want} in 8 bits"
         );
-        let mut got = gpu.upload(&in_bytes(&vec![0.0; want.len()], dim)).unwrap();
-        kernels
-            .prepare_heads_bytes(
-                &gpu.upload(&from).unwrap(),
-                layout,
-                prepare,
-                &mut got,
-                dim,
-                start,
-                start,
-                tokens,
-            )
-            .unwrap();
-        // A level apart at most, where a value lies between two.
-        let got = of_bytes(&gpu.download(&got).unwrap(), dim);
-        let kept = of_bytes(&in_bytes(&want, dim), dim);
-        let largest = want.iter().fold(0.0_f32, |most, v| most.max(v.abs()));
-        for (got, want) in got.iter().zip(&kept) {
-            assert!(
-                (got - want).abs() <= 1.01 * largest / 127.0,
-                "{got} for {want} in 8 bits"
-            );
-        }
     }
 }
 
