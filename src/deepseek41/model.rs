@@ -1135,6 +1135,7 @@ impl<'a> Block<'a> {
         };
         let output = attended.output.as_deref();
         let rounded = self.moe.reads_int8(kernels.gpu, tokens);
+        // TODO: pick on the card by Held::start_picks, as the other models do.
         let start = |x: &TokenFloats| held.start(&self.moe, x.tokens(), x.tokens());
         let (x, mixes, experts) =
             step.mix_beside(output, streams, &self.moe_hyper, rounded, start)?;

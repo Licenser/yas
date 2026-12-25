@@ -2026,6 +2026,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         }
         int q[16];
         float d[64 / SCALE], m[64 / SCALE];
+        // TODO: ask for the weights before the tokens above, and time the experts of a prompt.
         Levels::decode(blocks, step * 128 + half * 64, q, d, m);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {

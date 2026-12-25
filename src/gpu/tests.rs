@@ -179,6 +179,7 @@ proptest! {
     /// Tokens never mix on the GPU: a batch gives each token what it gets beside copies of itself
     /// in a batch the same kernels take, bit for bit, however its blocks share the tokens.
     #[test]
+    // TODO: give the copies the batch's kernel: Turing's differ for 285 tokens of 367 rows.
     fn tokens_of_a_batch_multiply_as_in_any_other(
         architecture in architecture(),
         kind in kind(),

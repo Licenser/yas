@@ -437,6 +437,7 @@ impl<'g> Delta<'g> {
         back: impl IntoIterator<Item = (&'s DeltaSteps, &'s mut DeltaState)>,
         kept: usize,
     ) -> Result<(), GpuError> {
+        // TODO: take back inside the next scan, which loads the states anyway.
         // SAFETY: the states and their steps are a sequence's, which the work's queue alone uses, and
         // the thread that takes a sequence back is the only one on its GPU.
         unsafe { self.gpu.unshared(|queue| self.replay_on(queue, back, kept)) }

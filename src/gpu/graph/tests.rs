@@ -390,6 +390,7 @@ fn work_beside_starts_and_ends_with_the_other() {
 /// after a join waits for the work joined alone.
 #[test]
 fn forks_join_one_at_a_time() {
+    // TODO: check too that work after a leave does not wait for the work left.
     for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };

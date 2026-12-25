@@ -800,6 +800,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         }
         for (card, expert) in alone {
             let heat = self.heats.of(expert);
+            // TODO: keep two cards from undoing each other's answer by the two halves of this condition.
             let less = |one: InMemory, on: usize| on > card || one.heat > heat;
             self.back(&mut room, card, expert, less, |_, _| false);
         }
@@ -962,6 +963,7 @@ impl<'a, 'p> Draft<'a, 'p> {
     /// Whether steps save more by card `c` running `expert`, and no longer `over`, until its heat halved than the
     /// copies for it add to them.
     fn pays(&self, c: usize, expert: ExpertId, over: Option<ExpertId>) -> bool {
+        // TODO: price a layer's first pick on the CPU apart from each further one.
         let of = self.of;
         let Some(adds) = of.adds else {
             return true;

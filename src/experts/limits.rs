@@ -50,6 +50,7 @@ pub(crate) const LENT_PIECE: Bytes = Bytes::mib(256);
 pub(crate) const AT_ONCE: usize = 512;
 
 /// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
+// TODO: size it by the model's longest pass, which may need more.
 pub(crate) const SPARE: Bytes = Bytes::gib(2);
 
 /// A share of a count, `part` of every `whole`.

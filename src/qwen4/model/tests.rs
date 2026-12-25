@@ -158,6 +158,7 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
 /// directly, also where the host reads the picks or runs some of the experts.
 #[test]
 fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
+    // TODO: check it for layers with experts off the card, which this never captures.
     let tokens = text(20);
     // Between passes, experts move as their copies land, so those that move run one pass alone.
     let passes: [(usize, &[usize]); 4] = [

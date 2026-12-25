@@ -1005,6 +1005,7 @@ impl<'a> Places<'a> {
             begins: state.besides.begins(),
             layers: state.layer_times(),
             heads: state.besides.heads(),
+            // TODO: tell first prices from the trial's times until the steps tell theirs.
             mib_copied_adds: state.added.copied(),
             mib_on_host_adds: state.added.on_host(),
             experts: experts.collect(),
@@ -2004,6 +2005,7 @@ impl<'a> State<'a> {
             if over.is_some() && blocked < READY {
                 blocked += 1;
                 let card = c;
+                // TODO: bound the list where plans move experts, as only choose_trades empties it.
                 self.blocked.push(Blocked { card, expert });
             }
             let why = over.map_or(Refusal::Hotter, |_| Refusal::Alone);
@@ -2220,6 +2222,7 @@ impl<'a> Held<'_, 'a> {
         let table = card.table(moe.row);
         let timed =
             table.is_none_or(|table| card.prices(tokens, table.over(tokens, moe.router.used())));
+        // TODO: capture layers too whose picks the host makes.
         (self.settled || timed) && (self.still(moe) || self.keeps_table(moe, tokens))
     }
 

@@ -645,6 +645,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
         const size_t quads[2] = {quads_of<Q8_0Levels, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
         // More loads than 12 a thread would end after a single token's read.
+        // TODO: find out why 12 loads are slower than 14 that load the same, with 3 to 6 spare blocks.
         warm_l2<MOST == 1 ? 12 : WARM_LOADS>(weights, quads, blocks, arrived + 1);
         return 0;
     }
@@ -909,6 +910,7 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
     auto& shared = *reinterpret_cast<typename Read::Shared*>(memory);
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
+        // TODO: warm the L2 from these spare blocks, as the reads through int8 projections do.
         return;
     }
     const bool works = warp < Read::WARPS;
@@ -1019,6 +1021,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     auto& shared = *reinterpret_cast<typename Read::FewShared*>(memory);
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
+        // TODO: warm the L2 from these spare blocks, as the reads through int8 projections do.
         return;
     }
     const bool works = warp < WARPS;

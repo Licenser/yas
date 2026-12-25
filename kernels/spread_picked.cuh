@@ -294,6 +294,7 @@ __device__ __forceinline__ void spread_picked_single(const uint8_t* const* table
     }
 
 SPREAD_PICKED(iq2_xxs, Iq2XxsSpread)
+// TODO: time iq2_xs, iq1_m and iq1_s.
 SPREAD_PICKED(iq2_xs, Iq2XsSpread)
 SPREAD_PICKED(iq1_m, Iq1MSpread)
 SPREAD_PICKED(iq3_xxs, Iq3XxsSpread)

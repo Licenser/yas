@@ -164,6 +164,7 @@ fn template<'a>(
     let format = settings
         .get("tokenizer.chat_protocol")
         .and_then(Json::as_str);
+    // TODO: load DeepSeek V4.1 Flash's files too.
     Ok((format == Some("qwen4")).then_some(QWEN4))
 }
 
@@ -176,6 +177,7 @@ fn tell_unread(sections: &Sections, read: &[String]) {
     if !unread.is_empty() {
         // A load opens the file once for its settings and once for its tensors.
         static TOLD: Once = Once::new();
+        // TODO: read those for drafts, vision, the cache's scales and 8-bit hyper-connections.
         TOLD.call_once(|| tracing::warn!("sections yas does not read: {}", unread.join(", ")));
     }
 }

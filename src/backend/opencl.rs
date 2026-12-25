@@ -163,6 +163,7 @@ macro_rules! opencl_backend {
                 use crate::kernels::$variant::qwen4;
                 const {
                     &[
+                        // TODO: time these on an Arc card.
                         reads!(qwen4, Q4_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q6_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0, 4 2048 256, one few routed),

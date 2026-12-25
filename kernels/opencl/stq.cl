@@ -1,6 +1,7 @@
 // Products of matrices in STQ with tokens, each scaled, rotated and halved for its matrix. A tile of 16 x 16 weights
 // is 128 windows of 16 bits, each two neighbouring weights: a lane decodes four and multiplies them as f32.
 
+// TODO: time these kernels on an Arc card.
 #include "common.h"
 
 // Rows a work-group multiplies, two of tiles, and the columns whose tiles it holds at once.

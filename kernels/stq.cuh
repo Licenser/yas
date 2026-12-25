@@ -133,6 +133,7 @@ extern "C" __global__ void __launch_bounds__(256) stq_finish(float* out, const f
 }
 
 // Into a row of `out` for each pick, zeros for one that has no matrix.
+// TODO: add up a layer's picks before one rotation back, where its experts' scales are the same.
 extern "C" __global__ void __launch_bounds__(256) stq_finish_picked(float* out, const float* sums,
                                                                     const StqPiece* table, const uint32_t* ids,
                                                                     int width, int cols, int parts, size_t stride,

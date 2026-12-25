@@ -76,6 +76,7 @@ impl Backend for Ada {
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
+        // TODO: time Ampere's reads on an Ada card.
         Ampere.reads()
     }
 }

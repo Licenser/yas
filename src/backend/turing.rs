@@ -235,6 +235,7 @@ impl Backend for Turing {
                 reads!(qwen4, Q8_0, 4 2048 256, few),
                 reads!(qwen4, Q8_0, 4 2560 320, few),
                 reads!(qwen4, Q8_0, 4 2560 320 apart, few),
+                // TODO: time reads through BF16 in one launch, for one token and for a few.
                 reads!(qwen4, BF16, 4 2048 256, few, Some(float_reads_shared)),
                 reads!(qwen4, BF16, 4 2560 320, few, Some(float_reads_shared)),
             ]

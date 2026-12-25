@@ -133,6 +133,7 @@ struct Q5KLevels {
         const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
         const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
         const uint32_t sw[3] = {head.y, head.z, head.w};
+        // TODO: read the scales by shifts, as Q4_K's, and time the experts of a prompt.
         auto byte = [&](int k) { return static_cast<int>((sw[k / 4] >> (8 * (k % 4))) & 0xFF); };
 #pragma unroll
         for (int i = 0; i < 2; ++i) {

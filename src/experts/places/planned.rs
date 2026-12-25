@@ -725,6 +725,7 @@ impl<'a> Planned<'a> {
 
     /// Ends readying where the plan taken last leads to a layout the planner was asked from before.
     fn end_round(&mut self) {
+        // TODO: test this and its call in replan on the CPU.
         let HeatsOf::Reads(_, layouts) = &mut self.by else {
             return;
         };

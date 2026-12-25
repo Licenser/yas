@@ -1241,6 +1241,7 @@ impl<P: Parts> Sequence<P> {
             from: &undo.slots,
             end: 0,
         };
+        // TODO: copy a window's slots back in one launch.
         self.walk(gpu, back)?;
         self.spare = undo.slots;
         *self.parts.notes_mut() = undo.notes;

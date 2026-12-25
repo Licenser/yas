@@ -77,6 +77,7 @@ impl Backend for Blackwell {
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
+        // TODO: time Ampere's reads on a Blackwell card.
         Ampere.reads()
     }
 }

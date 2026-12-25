@@ -148,6 +148,7 @@ inline void grid_barrier(__global uint* arrived, uint* sense, int blocks, int wa
 }
 
 // 16-byte loads of each matrix a thread of the warming blocks keeps in flight.
+// TODO: load one word a line, as CUDA's warm_l2 does, once it is timed on an Arc card.
 #define WARM_LOADS 14
 
 // Blocks from `first_block` on: load the `n` regions of `quads[r]` 16-byte quads in turn, where their threads have each
