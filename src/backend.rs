@@ -445,6 +445,7 @@ group! {
         hyper_mix,
         hyper_write,
         hyper_write_parts,
+        hyper_write_parts_gating,
         hyper_read_up_q4_k,
         hyper_read_up_q5_k,
         hyper_read_up_q6_k,

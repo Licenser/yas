@@ -6,7 +6,7 @@ use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
 use crate::gpu::{Buffer, Formed, Forms, GpuError, Tokens};
 use crate::quant::Rounding;
-use crate::qwen4::kernels::{Kernels, Route};
+use crate::qwen4::kernels::{Kernels, Route, SharedGates};
 use crate::weights::Weights;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub struct Moe<'a> {
     pub(crate) routed: experts::Moe<'a>,
     pub(crate) shared: Expert<'a>,
-    pub(crate) shared_gate: Buffer<f32>,
+    pub(crate) shared_gate: Arc<Buffer<f32>>,
     /// A one for each of up to [`FEW`] tokens: the weights of their shared expert.
     pub(crate) ones: Arc<Buffer<f32>>,
 }
@@ -27,23 +27,44 @@ pub const FEW: usize = experts::STEP_TOKENS;
 /// the streams sums.
 pub enum Output {
     Summed(Buffer<f32>),
-    /// The shared expert's output, ungated, with a gate a token, and the picked experts' outputs, weighted,
+    /// The shared expert's output, ungated, with what gates it, and the picked experts' outputs, weighted,
     /// a row each.
     Parts {
         shared: Buffer<f32>,
-        gates: Buffer<f32>,
+        gates: Gates,
         picked: Buffer<f32>,
     },
+}
+
+/// What gates a few tokens' shared expert, as [`SharedGates`] says.
+pub enum Gates {
+    Made(Buffer<f32>),
+    Of {
+        x: Buffer<f32>,
+        weight: Arc<Buffer<f32>>,
+    },
+}
+
+impl Gates {
+    /// The gates as the kernels take them.
+    #[must_use]
+    pub fn of(&self) -> SharedGates<'_> {
+        match self {
+            Self::Made(gates) => SharedGates::Made(gates),
+            Self::Of { x, weight } => SharedGates::Of { x, weight },
+        }
+    }
 }
 
 /// The work of a layer's experts queued ahead of its routes.
 pub enum Started<'g> {
     /// The shared expert's outputs, gated, and the routes on their way to the host.
     Routed(Early<'g>),
-    /// A few tokens' shared expert's outputs, ungated, their gates, and the picks the GPU runs by itself.
+    /// A few tokens' shared expert's outputs, ungated, their gates where they are made ahead of the write,
+    /// and the picks the GPU runs by itself.
     Picked {
         shared: Buffer<f32>,
-        gates: Buffer<f32>,
+        gates: Option<Buffer<f32>>,
         picking: Box<Picking<'g>>,
     },
 }
@@ -116,10 +137,16 @@ impl<'a> Moe<'a> {
         let read = || Tokens::Rounded(x.floats(), rounded);
         let ones = self.ones.slice(..tokens);
         // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
+        // TODO: time the gates in a branch of their own, as they wait for none of the shared expert's products.
         let ((shared, gates), picking) = gpu.beside(
             || {
                 let shared = self.shared.weighed_on_gpu(rows, read(), &ones)?;
-                Ok((shared, kernels.shared_gates(x.floats(), &self.shared_gate)?))
+                // Queued rather than beside the experts, the launch takes an A40 longer than the write takes for them.
+                // TODO: queue it for 4 tokens and more, whose write then goes into the read: by the sums of single
+                // launches 0.9 and 1.5 us a layer less at 4 and 8 tokens of Flash-Next on an A40.
+                let ahead = gpu.is_capturing();
+                let gates = ahead.then(|| kernels.shared_gates(x.floats(), &self.shared_gate));
+                Ok((shared, gates.transpose()?))
             },
             || {
                 let (ids, weights) = match route {
@@ -143,10 +170,14 @@ impl<'a> Moe<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the write makes the gates and `x` is not in f32.
     pub fn finish(
         &self,
         held: &mut Held<'_, 'a>,
-        x: &Formed,
+        mut x: Formed,
         started: Started<'a>,
     ) -> Result<Output, GpuError> {
         match started {
@@ -161,6 +192,13 @@ impl<'a> Moe<'a> {
             } => {
                 let tokens = x.tokens().len() / self.routed.width();
                 let picked = held.finish_picks(&self.routed, *picking, tokens)?;
+                let gates = gates.map_or_else(
+                    || Gates::Of {
+                        x: x.floats.take().expect("the tokens in f32"),
+                        weight: Arc::clone(&self.shared_gate),
+                    },
+                    Gates::Made,
+                );
                 Ok(Output::Parts {
                     shared,
                     gates,

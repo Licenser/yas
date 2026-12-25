@@ -22,7 +22,7 @@ use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{
     FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, keeping, tiny, tiny_with,
 };
-use crate::qwen4::moe::Output;
+use crate::qwen4::moe::{Gates, Output};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::sequence::fixture::parts;
@@ -272,7 +272,7 @@ fn writes_as_the_host(model: &Model, tokens: usize, picks: Option<usize>) {
             let picked = values(5, tokens * picks * dim, 1.0);
             let parts = Output::Parts {
                 shared: up(&out),
-                gates: up(&gates),
+                gates: Gates::Made(up(&gates)),
                 picked: up(&picked),
             };
             for (at, value) in out.iter_mut().enumerate() {

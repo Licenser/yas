@@ -2,7 +2,7 @@
 use super::NORM_WARPS;
 use super::{
     BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Projections, ROUTE_SHAPE, ReadShape, Route,
-    RouteShape, Source, Write,
+    RouteShape, SharedGates, Source, Write,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -241,12 +241,12 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// Each token's MoE output written in its parts adds to its streams the bits that
-    /// `add_gated`, `add_picks` and `hyper_write` add, one after another.
+    /// Each token's MoE output written in its parts, its gate made ahead or by the write, adds to its
+    /// streams the bits that `add_gated`, `add_picks` and `hyper_write` add, one after another.
     #[test]
     fn moe_parts_write_as_their_sum(
         architecture in architecture(),
-        tokens in 1_usize..4,
+        tokens in 1..=PERSIST_TOKENS,
         copies in 1_usize..5,
         dim in 1_usize..2600,
         count in 1_usize..13,
@@ -270,11 +270,13 @@ proptest! {
         kernels.rows.add_picks(&picked, &order.slice(..), &mut out, count).unwrap();
         kernels.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
 
-        let mut got = gpu.upload(&streams).unwrap();
-        let gates = kernels.shared_gates(&x, &gate).unwrap();
-        let parts = MoeParts { shared: &shared, gates: &gates, picked: &picked };
-        kernels.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
-        prop_assert_eq!(bits(&got), bits(&want));
+        let made = kernels.shared_gates(&x, &gate).unwrap();
+        for gates in [SharedGates::Made(&made), SharedGates::Of { x: &x, weight: &gate }] {
+            let mut got = gpu.upload(&streams).unwrap();
+            let parts = MoeParts { shared: &shared, gates, picked: &picked };
+            kernels.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
+            prop_assert_eq!(bits(&got), bits(&want));
+        }
     }
 }
 
@@ -600,7 +602,7 @@ proptest! {
         let (out, projected) = (sent(4, tokens * dim, 2.0), sent(5, tokens * (rank + copies), 4.0));
         let gates = sent(6, tokens, 1.0);
         let picked = picks.map(|picks| sent(7, tokens * picks * dim, 1.0));
-        let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: &gates, picked });
+        let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: SharedGates::Made(&gates), picked });
         let read = |streams: Source| {
             let mut rows = int8_rows(gpu, tokens * dim, dim);
             let read = kernels

@@ -203,12 +203,24 @@ pub struct RoutedRead {
 }
 
 /// A few tokens' output of a mixture of experts in its parts: their shared expert's output, ungated,
-/// with a gate a token, and their picked experts' outputs, weighted, a row each.
+/// with what gates it, and their picked experts' outputs, weighted, a row each.
 #[derive(Clone, Copy)]
 pub struct MoeParts<'a> {
     pub shared: &'a Slice<f32>,
-    pub gates: &'a Slice<f32>,
+    pub gates: SharedGates<'a>,
     pub picked: &'a Slice<f32>,
+}
+
+/// What gates a few tokens' shared expert in a write of the experts' parts.
+#[derive(Clone, Copy)]
+pub enum SharedGates<'a> {
+    /// A gate a token, from [`Kernels::shared_gates`].
+    Made(&'a Slice<f32>),
+    /// The tokens and the gate's weight, from which the write makes the gates itself.
+    Of {
+        x: &'a Slice<f32>,
+        weight: &'a Slice<f32>,
+    },
 }
 
 /// A write as the kernels take it that read the streams after it: the output or the shared expert's, the
@@ -224,15 +236,18 @@ impl<'w> WriteArgs<'w> {
     ///
     /// # Panics
     ///
-    /// When the output or the injections are not of as many tokens.
+    /// When the output or the injections are not of as many tokens, or the gates of parts not made.
     fn of(write: &Write<'w, BlockOutput<'w>>, tokens: usize, dim: usize, copies: usize) -> Self {
         let stride = write.rank + copies;
         assert_eq!(write.projected.len(), tokens * stride, "tokens' injections");
         let (out, gates, picked) = match write.out {
             BlockOutput::Summed(out) => (out, None, None),
             BlockOutput::Parts(parts) => {
-                assert_eq!(parts.gates.len(), tokens, "a gate a token");
-                (parts.shared, Some(parts.gates), Some(parts.picked))
+                let SharedGates::Made(gates) = parts.gates else {
+                    panic!("a read adds parts whose gates are made")
+                };
+                assert_eq!(gates.len(), tokens, "a gate a token");
+                (parts.shared, Some(gates), Some(parts.picked))
             }
         };
         assert_eq!(out.len(), tokens * dim, "tokens' outputs");
@@ -1332,7 +1347,7 @@ impl<'g> Kernels<'g> {
         rank: usize,
         copies: usize,
     ) -> Result<(), GpuError> {
-        let tokens = parts.gates.len();
+        let tokens = projected.len() / (rank + copies);
         assert!(tokens > 0, "a token to write");
         let dim = parts.shared.len() / tokens;
         assert!(
@@ -1342,16 +1357,33 @@ impl<'g> Kernels<'g> {
                 && projected.len() == tokens * (rank + copies),
             "each token's parts"
         );
-        let count = parts.picked.len() / (tokens * dim);
+        let (count, width) = (parts.picked.len() / (tokens * dim), dim);
         let [count, dim, copies, rank] = [count, dim, copies, rank].map(int);
         let n = streams.len() / tokens;
-        let mut launch = self.gpu.launcher(&self.functions.hyper_write_parts);
-        launch
-            .arg(streams)
-            .arg(parts.shared)
-            .arg(parts.gates)
-            .arg(parts.picked);
-        launch.arg(&count).arg(projected);
+        let (function, name) = match parts.gates {
+            SharedGates::Made(_) => (&self.functions.hyper_write_parts, c"hyper_write_parts"),
+            SharedGates::Of { .. } => (
+                &self.functions.hyper_write_parts_gating,
+                c"hyper_write_parts_gating",
+            ),
+        };
+        let mut launch = self.gpu.launcher(function);
+        launch.arg(streams).arg(parts.shared);
+        match parts.gates {
+            SharedGates::Made(gates) => {
+                assert_eq!(gates.len(), tokens, "a gate a token");
+                launch.arg(gates)
+            }
+            SharedGates::Of { x, weight } => {
+                assert_eq!(
+                    [x.len(), weight.len()],
+                    [tokens * width, width],
+                    "a weight a value of a token"
+                );
+                launch.arg(x).arg(weight)
+            }
+        };
+        launch.arg(parts.picked).arg(&count).arg(projected);
         launch.arg(&dim).arg(&copies).arg(&rank);
         let config = LaunchConfig {
             grid_dim: (
@@ -1361,7 +1393,7 @@ impl<'g> Kernels<'g> {
             ),
             ..spread(n)
         };
-        self.gpu.timed(c"hyper_write_parts", 0, || {
+        self.gpu.timed(name, 0, || {
             // SAFETY: a thread reads its token's parts and adds to one value of its streams.
             unsafe { launch.launch(config) }?;
             Ok(())

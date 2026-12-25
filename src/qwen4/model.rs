@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::attention::kept::KeyValues;
-use crate::attention::{AttentionKernels, Gates, HeadsIn, Mask, Picks, Prepare};
+use crate::attention::{self, AttentionKernels, HeadsIn, Mask, Picks, Prepare};
 use crate::delta::{
     Delta, DeltaRules, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
 };
@@ -42,7 +42,7 @@ use crate::qwen4::kernels::{
     BlockOutput, Kernels, MoeParts, Projections, Route, RoutedRead, Source, Write,
 };
 use crate::qwen4::memory;
-use crate::qwen4::moe::{self, FEW, Moe, Output};
+use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
@@ -625,7 +625,9 @@ impl<'a> Model<'a> {
             moe: Moe {
                 routed: experts::Moe::new(router, &experts, None),
                 shared: Expert::new(Matrices::gated(gate?, up_shared?, down?), activation),
-                shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
+                shared_gate: Arc::new(up(
+                    tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?
+                )?),
                 ones: Arc::clone(few),
             },
         })
@@ -1523,7 +1525,7 @@ impl<'a> Model<'a> {
             injections,
             experts,
         } = started;
-        let out = layer.moe.finish(held, &x, experts)?;
+        let out = layer.moe.finish(held, x, experts)?;
         probes::moe_done(layer.number);
         Ok(Waiting { out, injections })
     }
@@ -1578,7 +1580,8 @@ impl<'a> Model<'a> {
         }
         let joined = hyper.matrices_on(self.gpu).and_then(|by| {
             let waiting = streams.write.take_if(|waiting| {
-                (self.kernels).adds_write(by, dim, copies, tokens, waiting.picks(tokens * dim))
+                let picks = waiting.picks(tokens * dim);
+                !waiting.makes_gates() && (self.kernels).adds_write(by, dim, copies, tokens, picks)
             })?;
             Some((by, waiting))
         });
@@ -1859,7 +1862,7 @@ impl<'a> Model<'a> {
         };
         let picks = (index.as_ref()).map(|index| index.picks(self.config.indexer.ratio));
         let (heads, rows) = (a.grouped(), full.slice(..));
-        let gates = Some(Gates {
+        let gates = Some(attention::Gates {
             rows: &rows,
             layout,
         });
@@ -2114,7 +2117,7 @@ impl Waiting {
                 picked,
             } => BlockOutput::Parts(MoeParts {
                 shared,
-                gates,
+                gates: gates.of(),
                 picked,
             }),
         };
@@ -2127,6 +2130,17 @@ impl Waiting {
             Output::Summed(_) => None,
             Output::Parts { picked, .. } => Some(picked.len() / len),
         }
+    }
+
+    /// Whether the write makes the gates of an output in parts itself, which no read does.
+    const fn makes_gates(&self) -> bool {
+        matches!(
+            self.out,
+            Output::Parts {
+                gates: Gates::Of { .. },
+                ..
+            }
+        )
     }
 
     /// The write of a summed output.
