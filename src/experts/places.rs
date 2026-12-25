@@ -1048,6 +1048,7 @@ impl<'a> State<'a> {
             self.end_read();
         } else if self.read.is_none() && !self.cards.is_empty() {
             self.score_all();
+            // TODO: where the pass's card holds every expert, plan this once its first layer is queued.
             self.read = Some(self.reading());
         }
     }
