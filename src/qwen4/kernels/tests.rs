@@ -473,47 +473,41 @@ fn mixed_through(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
 
-    /// A few tokens' hyper reads in one persistent launch give each token the bits of the norm and
-    /// the down projection's product, its injections and its mix through the bottleneck's int8 row,
-    /// for each shape and type of up it has a kernel for; where a launch reads through up alone, the
-    /// bits and int8 row of that.
+    /// Each count of tokens that a persistent launch reads gives each token the bits of the norm and the down
+    /// projection's product, its injections and its mix through the bottleneck's int8 row, for each shape and
+    /// type of up it has a kernel for; the bits and int8 row of its read alone or through up alone, where a
+    /// launch does either.
     #[test]
     fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
         architecture in architecture(),
         shape in any::<prop::sample::Index>(),
-        // A token alone has a kernel of its own on some architectures.
-        alone in any::<bool>(),
-        few in 2..=PERSIST_TOKENS,
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let ups = |shape: ReadShape, tokens| {
+        let ups = |shape: ReadShape| {
             let whole = UPS.into_iter().filter(move |&kind| whole_blocks(kind, shape.rank));
             whole.filter(move |&kind| {
-                kernels.persistent_read(WeightType::of(kind), shape, tokens).is_some()
+                kernels.persistent_read(WeightType::of(kind), shape, PERSIST_TOKENS).is_some()
             })
         };
         let down_rows = |shape: ReadShape| {
             shape.rank + if injects && !shape.apart { shape.copies } else { 0 }
         };
         let shapes = (SHAPES.into_iter())
-            .filter(|&shape| ups(shape, few).next().is_some())
+            .filter(|&shape| ups(shape).next().is_some())
             .filter(|&shape| runs_at_once(kernels, shape, down_rows(shape)))
             .collect::<Vec<_>>();
         if shapes.is_empty() {
             return Ok(());
         }
         let shape = *shape.get(&shapes);
-        let tokens = if alone && ups(shape, 1).next().is_some() { 1 } else { few };
         let ReadShape { copies, dim, rank, apart, .. } = shape;
-        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        let width = copies * dim;
-        let rows = down_rows(shape);
+        let (width, rows, row_bytes) = (copies * dim, down_rows(shape), int8_row_bytes(dim));
         let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
         let apart = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 4));
-        let all = values(seed ^ 2, tokens * width, 3.0);
+        let all = values(seed ^ 2, PERSIST_TOKENS * width, 3.0);
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
         let parts = (all.chunks_exact(width))
             .map(|stream| {
@@ -521,48 +515,77 @@ proptest! {
                 let normed = normed_rows(kernels, &streams, &weight, dim, true);
                 let mut projected = gpu.zeros(down.rows()).unwrap();
                 down.apply(gpu, normed.tokens(), &mut projected).unwrap();
-                (normed, projected)
+                let injected = apart.as_ref().map(|inject| {
+                    let mut injected = gpu.zeros(copies).unwrap();
+                    inject.apply(gpu, normed.tokens(), &mut injected).unwrap();
+                    floats(gpu, &injected)
+                });
+                (normed, projected, injected)
             })
             .collect::<Vec<_>>();
-        let streams = gpu.upload(&all).unwrap();
 
-        for kind in ups(shape, tokens) {
+        for kind in ups(shape) {
             let up = drawn_to_size(gpu, kind, width, rank, seed ^ 1);
             let by = Projections { down: &down, up: &up, inject: apart.as_ref() };
-            prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
-            let mut got_rows = int8_rows(gpu, tokens * dim, dim);
-            let got = kernels
-                .hyper_read_persistent(Source::Settled(&streams), &weight, by, dim, copies, 1e-6, Some(&mut *got_rows))
-                .unwrap();
-            let got_rows = gpu.download(&got_rows).unwrap();
-            let (projected, mixed) = (bits(&got.projected), floats(gpu, &got.mixed));
-            for (t, (normed, its)) in parts.iter().enumerate() {
-                let (from, row) = (t * rows, t * int8_row_bytes(dim));
-                prop_assert_eq!(&projected[from..from + rows], bits(its), "projected before {:?}", kind);
-                let (got_mix, got_row) = (&mixed[t * dim..][..dim], &got_rows[row..][..int8_row_bytes(dim)]);
-                let (want, want_row) =
-                    mixed_through(kernels, (its, rows), &up, normed.floats(), shape);
-                assert_close(got_mix, &want, 1e-5, "mixed through the bottleneck's int8 row");
-                if kernels.reads_up(&up, dim, copies) {
-                    let mut want_row = int8_rows(gpu, dim, dim);
-                    let want = kernels
-                        .hyper_read_up(its, &up, normed.floats(), dim, copies, Some(&mut *want_row))
-                        .unwrap();
-                    let got_bits: Vec<u32> = got_mix.iter().map(|v| v.to_bits()).collect();
-                    prop_assert_eq!(got_bits, bits(&want), "mixed through {:?}", kind);
-                    prop_assert_eq!(got_row, gpu.download(&want_row).unwrap(), "int8 row of {:?}", kind);
-                } else {
-                    let off = got_row[..dim].iter().zip(&want_row[..dim])
+            // The projections, the mixes, their int8 rows and the injections of the streams `of` tokens.
+            let read = |of: &[f32]| {
+                let (streams, tokens) = (gpu.upload(of).unwrap(), of.len() / width);
+                let mut rows = int8_rows(gpu, tokens * dim, dim);
+                let source = Source::Settled(&streams);
+                let read = kernels
+                    .hyper_read_persistent(source, &weight, by, dim, copies, 1e-6, Some(&mut *rows))
+                    .unwrap();
+                let injected = read.injected.as_ref().map(|injected| floats(gpu, injected));
+                let rows = gpu.download(&rows).unwrap();
+                (bits_of(gpu, &read.projected), floats(gpu, &read.mixed), rows, injected)
+            };
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let through = (parts.iter())
+                .map(|(normed, projected, _)| {
+                    mixed_through(kernels, (projected, rows), &up, normed.floats(), shape)
+                })
+                .collect::<Vec<_>>();
+            // Each token's mix and int8 row to the bit, by a kernel of its own.
+            let exact = (all.chunks_exact(width).zip(&parts))
+                .map(|(stream, (normed, projected, _))| {
+                    if kernels.reads_up(&up, dim, copies) {
+                        let mut row = int8_rows(gpu, dim, dim);
+                        let mixed = kernels
+                            .hyper_read_up(projected, &up, normed.floats(), dim, copies, Some(&mut *row))
+                            .unwrap();
+                        return Some((bits_of(gpu, &mixed), gpu.download(&row).unwrap()));
+                    }
+                    kernels.reads_persistent(by, dim, copies, 1).then(|| {
+                        let (_, mixed, row, _) = read(stream);
+                        (bits(&mixed), row)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let counts = (1..=PERSIST_TOKENS).filter(|&n| kernels.reads_persistent(by, dim, copies, n));
+            let mut read_counts = 0;
+            for tokens in counts {
+                read_counts += 1;
+                let (projected, mixed, got_rows, injected) = read(&all[..tokens * width]);
+                for (t, (_, its, its_injected)) in parts[..tokens].iter().enumerate() {
+                    let what = format!("token {t} of {tokens} through {kind:?}");
+                    prop_assert_eq!(&projected[t * rows..][..rows], bits_of(gpu, its), "projected, {}", what);
+                    let (mix, row) = (&mixed[t * dim..][..dim], &got_rows[t * row_bytes..][..row_bytes]);
+                    let (want, want_row) = &through[t];
+                    assert_close(mix, want, 1e-5, &what);
+                    let off = (row[..dim].iter().zip(&want_row[..dim]))
                         .map(|(a, b)| a.cast_signed().abs_diff(b.cast_signed()));
-                    prop_assert!(off.max().unwrap() <= 1, "int8 row of {:?}", kind);
-                }
-                if let Some(inject) = &apart {
-                    let mut want = gpu.zeros(copies).unwrap();
-                    inject.apply(gpu, normed.tokens(), &mut want).unwrap();
-                    let got = floats(gpu, got.injected.as_ref().unwrap());
-                    assert_close(&got[t * copies..][..copies], &floats(gpu, &want), 1e-4, "injections");
+                    prop_assert!(off.max().unwrap() <= 1, "int8 row, {}", what);
+                    if let Some((want, want_row)) = &exact[t] {
+                        prop_assert_eq!(&bits(mix), want, "mixed, {}", what);
+                        prop_assert_eq!(row, &want_row[..], "int8 row, {}", what);
+                    }
+                    if let Some(want) = its_injected {
+                        let got = &injected.as_ref().unwrap()[t * copies..][..copies];
+                        assert_close(got, want, 1e-4, "injections");
+                    }
                 }
             }
+            prop_assert!(read_counts >= PERSIST_TOKENS - 1, "each count of tokens from 2");
         }
     }
 }
@@ -575,8 +598,7 @@ proptest! {
     #[test]
     fn a_read_adds_the_write_before_it_as_the_write_by_itself(
         architecture in architecture(),
-        shape in prop::sample::select(SHAPES.as_slice()),
-        kind in prop::sample::select(UPS.as_slice()),
+        read in any::<prop::sample::Index>(),
         tokens in 1..=PERSIST_TOKENS,
         in_parts in any::<bool>(),
         rank in prop_oneof![Just(0_usize), Just(64)],
@@ -584,15 +606,22 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let ReadShape { copies, dim, apart, .. } = shape;
-        let (width, rows) = (copies * dim, shape.rank + if apart { 0 } else { copies });
-        let Some((function, reads)) = kernels.write_read(WeightType::of(kind), shape, tokens) else {
-            return Ok(());
-        };
-        if shape.blocks(rows) > kernels.resident(function, shape) {
+        let down_rows = |shape: ReadShape| shape.rank + if shape.apart { 0 } else { shape.copies };
+        let pairs = SHAPES.into_iter().flat_map(|shape| UPS.map(|kind| (shape, kind)));
+        let reads = pairs
+            .filter_map(|(shape, kind)| {
+                let (function, reads) = kernels.write_read(WeightType::of(kind), shape, tokens)?;
+                let fits = shape.blocks(down_rows(shape)) <= kernels.resident(function, shape);
+                fits.then_some((shape, kind, reads.picks))
+            })
+            .collect::<Vec<_>>();
+        if reads.is_empty() {
             return Ok(());
         }
-        let picks = in_parts.then_some(reads.picks);
+        let (shape, kind, picks) = *read.get(&reads);
+        let ReadShape { copies, dim, apart, .. } = shape;
+        let (width, rows) = (copies * dim, down_rows(shape));
+        let picks = in_parts.then_some(picks);
         let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
         let up = drawn_to_size(gpu, kind, width, shape.rank, seed ^ 1);
         let inject = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 2));
@@ -603,14 +632,20 @@ proptest! {
         let gates = sent(6, tokens, 1.0);
         let picked = picks.map(|picks| sent(7, tokens * picks * dim, 1.0));
         let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: SharedGates::Made(&gates), picked });
-        let read = |streams: Source| {
-            let mut rows = int8_rows(gpu, tokens * dim, dim);
+        // What the read of `count` tokens' streams gives of the first `tokens`.
+        let read = |streams: Source, count: usize| {
+            let mut rows = int8_rows(gpu, count * dim, dim);
             let read = kernels
                 .hyper_read_persistent(streams, &weight, by, dim, copies, 1e-6, Some(&mut *rows))
                 .unwrap();
             let floats = [Some(read.projected), Some(read.mixed), read.injected];
-            let bits = floats.map(|part| part.map(|part| bits_of(gpu, &part)));
-            (bits, gpu.download(&rows).unwrap())
+            let bits = floats.map(|part| {
+                let part = part?;
+                let bits = bits_of(gpu, &part);
+                Some(bits[..bits.len() / count * tokens].to_vec())
+            });
+            let rows = gpu.download(&rows).unwrap();
+            (bits, rows[..rows.len() / count * tokens].to_vec())
         };
 
         let mut apart = sent(8, tokens * width, 3.0);
@@ -619,11 +654,15 @@ proptest! {
             None => kernels.hyper_write(&mut apart, &out, &projected, rank, copies),
         }
         .unwrap();
-        let want = read(Source::Settled(&apart));
+        // Where no launch reads so few settled streams, it reads one token's more.
+        let count = if kernels.reads_persistent(by, dim, copies, tokens) { tokens } else { tokens + 1 };
+        let mut settled = floats(gpu, &apart);
+        settled.resize(count * width, 1.0);
+        let want = read(Source::Settled(&gpu.upload(&settled).unwrap()), count);
 
         let mut together = sent(8, tokens * width, 3.0);
         let out = parts.map_or(BlockOutput::Summed(&out), BlockOutput::Parts);
-        let got = read(Source::Writing(&mut together, Write { out, projected: &projected, rank }));
+        let got = read(Source::Writing(&mut together, Write { out, projected: &projected, rank }), tokens);
         prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
         prop_assert!(got == want, "a read of {tokens}");
     }
@@ -1070,6 +1109,23 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         assert!(!kernels.routes_in_read(through(&down, &up), &q8(256, 2048, 5), 2048, 4, 8));
         let q5_up = drawn(gpu, NumberFormat::Q5_K, 8192, 256, 6);
         assert!(!kernels.routes_in_read(through(&down, &q5_up), &router, 2048, 4, 8));
+    }
+}
+
+/// A launch makes the gate of each of up to 8 tokens: the sigmoid of its row dotted with the weight.
+#[test]
+fn a_launch_makes_a_gate_a_token() {
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        for (tokens, dim) in [(1, 300), (3, 2048), (PERSIST_TOKENS, 2560)] {
+            let (x, weight) = (values(16, tokens * dim, 1.0), values(17, dim, 0.2));
+            let dots =
+                (x.chunks_exact(dim)).map(|row| row.iter().zip(&weight).map(|(a, b)| a * b).sum());
+            let want = dots.map(sigmoid).collect::<Vec<_>>();
+            let [x, weight] = [&x, &weight].map(|v| gpu.upload(v).unwrap());
+            let got = kernels.shared_gates(&x, &weight).unwrap();
+            assert_close(&floats(gpu, &got), &want, 1e-5, "gates");
+        }
     }
 }
 
