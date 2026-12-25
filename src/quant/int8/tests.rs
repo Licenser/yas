@@ -4,7 +4,9 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Barrier, LazyLock};
+use std::thread;
 
 /// The types with an integer product.
 static KINDS: LazyLock<Vec<WeightType>> = LazyLock::new(|| {
@@ -192,6 +194,43 @@ proptest! {
             product(&row, std::slice::from_ref(token), &mut alone);
             prop_assert_eq!(alone[0].to_bits(), together.to_bits());
         }
+    }
+}
+
+/// Of threads that round a block at once one does, and one of them gives the tokens.
+#[test]
+fn one_thread_rounds_each_block() {
+    const BLOCKS: usize = 4;
+    let kind = WeightType::Q4_1;
+    let x: [Vec<f32>; 2] = [0.5, -0.25].map(|step| {
+        (0..BLOCKS * BLOCK)
+            .map(|i| f32::from(u8::try_from(i % 37).unwrap()) * step)
+            .collect()
+    });
+    let of_block = |block: usize| x.each_ref().map(|x| &x[block * BLOCK..][..BLOCK]).concat();
+    let blocks = Q8Blocks::new(kind, BLOCKS, x.len());
+    let at_once = Barrier::new(3);
+    let round = |block: usize| {
+        let x = of_block(block);
+        at_once.wait();
+        catch_unwind(AssertUnwindSafe(|| blocks.round(block, &x)))
+    };
+    let rounds: Vec<Vec<_>> = thread::scope(|scope| {
+        let threads = [(); 3].map(|()| scope.spawn(|| (0..BLOCKS).map(round).collect()));
+        threads.map(|thread| thread.join().unwrap()).into()
+    });
+    for block in 0..BLOCKS {
+        let rounded = rounds.iter().filter(|rounds| rounds[block].is_ok()).count();
+        assert_eq!(rounded, 1, "block {block}");
+    }
+    let given: Vec<Vec<Q8Token>> = rounds.into_iter().flatten().flatten().flatten().collect();
+    let [tokens] = given.try_into().expect("the tokens once");
+    for (token, x) in tokens.iter().zip(&x) {
+        let want = Q8Token::of(kind, x);
+        assert_eq!(
+            (&token.values, &token.scales, &token.sums),
+            (&want.values, &want.scales, &want.sums)
+        );
     }
 }
 
