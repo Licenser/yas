@@ -62,7 +62,7 @@ pub(super) enum Sums {
 
 impl Sums {
     /// Bytes of a token's row of `cols` values.
-    const fn row_bytes(self, cols: usize) -> usize {
+    pub(super) const fn row_bytes(self, cols: usize) -> usize {
         match self {
             Self::Single | Self::Grouped => int8_row_bytes(cols),
             Self::Halves => cols * size_of::<f16>(),

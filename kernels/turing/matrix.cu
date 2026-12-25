@@ -3,6 +3,7 @@
 
 #include "../turing.cuh"
 #include "../in_order.cuh"
+#include "../experts_few.cuh"
 #include "../matrix.cuh"
 #include "../picked_mixed.cuh"
 #include "../quads.cuh"
@@ -75,3 +76,11 @@ INT8_WHOLE(Turing, iq1_m, Iq1MWhole)
 INT8_WHOLE(Turing, iq3_xxs, Iq3XxsWhole)
 INT8_WHOLE(Turing, iq1_s, Iq1SWhole)
 INT8_WHOLE(Turing, iq2_s, Iq2SWhole)
+
+EXPERTS_FEW(Turing, 128, 8, FewOf<6, Q2KLevels>, FewOf<8, Q4KLevels>, FewOf<9, Q5KLevels>, FewOf<10, Q6KLevels>,
+            FewOf<12, Mxfp4Levels>, FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>,
+            FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>,
+            FewOf<24, S8KLevels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>,
+            FewOf<28, Q8F32Levels>)
+EXPERTS_FEW(Turing, 256, 8, FewOf<8, Q4KLevels>, FewOf<11, Q8_0Levels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>,
+            FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>)

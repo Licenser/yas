@@ -2,8 +2,8 @@
 
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4,
-    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps,
+    DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -52,6 +52,10 @@ impl Backend for Ada {
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
         // TODO: time them on a card of this architecture.
         Ampere.picked_tokens(kind)
+    }
+
+    fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
+        Ampere.experts_few(kind)
     }
 
     fn rows(&self) -> Rows {

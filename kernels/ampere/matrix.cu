@@ -2,6 +2,7 @@
 
 #include "../ampere.cuh"
 #include "../in_order.cuh"
+#include "../experts_few.cuh"
 #include "../matrix.cuh"
 #include "../picked_mixed.cuh"
 #include "../spread.cuh"
@@ -74,3 +75,13 @@ DECODE_TO_HALF(q5_1, Q5_1Levels)
 DECODE_TO_HALF(q2_0, Q2_0Levels)
 
 HALF_GEMM(Ampere)
+
+EXPERTS_FEW(Ampere, 128, 32, FewOf<6, Q2KLevels>, FewOf<7, Q3KLevels>, FewOf<8, Q4KLevels>, FewOf<9, Q5KLevels>,
+            FewOf<10, Q6KLevels>, FewOf<11, Q8_0Levels>, FewOf<12, Mxfp4Levels>, FewTables<15, Iq3SSpread>,
+            FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>,
+            FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<24, S8KLevels>,
+            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>)
+EXPERTS_FEW(Ampere, 256, 16, FewOf<8, Q4KLevels>, FewOf<12, Mxfp4Levels>, FewOf<17, Iq4NlLevels>,
+            FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>,
+            FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>,
+            FewOf<27, S2E8PLevels>)

@@ -2,10 +2,10 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
-    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
-    Warps, few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
-    row_and_tiles,
+    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, Index,
+    IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
+    RowShare, Rows, ScoreBlock, Stq, Warps, few_bit, float_reads_shared, floats, head_rows,
+    in_order, kib, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -76,6 +76,23 @@ macro_rules! whole {
 /// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
 /// `TileAttention::BYTES`.
 const ATTEND_SHARED: u32 = 35_456;
+
+/// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
+const FEW_128: FewBlocks = FewBlocks {
+    kernel: matrix::INT8_EXPERTS_FEW_128,
+    most: 8,
+    warps: 8,
+    warp_bytes: 3 << 10,
+    tables: 0,
+    shared: usize::MAX,
+};
+
+/// [`FEW_128`] with 256 columns at a time, for types that decode fast.
+const FEW_256: FewBlocks = FewBlocks {
+    kernel: matrix::INT8_EXPERTS_FEW_256,
+    warp_bytes: 6 << 10,
+    ..FEW_128
+};
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
@@ -285,6 +302,58 @@ impl Backend for Turing {
             WeightType::F32 | WeightType::F16 | WeightType::BF16 => {
                 PickedTokens::of([0; 2], [0; 5])
             }
+        }
+    }
+
+    fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
+        // Timed on a 2080 Ti over the experts of reads of 16 to 1,000 tokens, of 512 to 768 columns and 2,048 to 5,120.
+        let blocks = |narrow, wide| ExpertsFew {
+            narrow,
+            wide,
+            wide_from: 1024,
+            outruns_spread: true,
+        };
+        let four = FewBlocks {
+            warps: 4,
+            ..FEW_128
+        };
+        match kind {
+            WeightType::Q2_K | WeightType::Q5_K | WeightType::Q2_0 => {
+                Some(blocks(FEW_128, FEW_128))
+            }
+            WeightType::Q6_K | WeightType::S8_K | WeightType::Q8_F32 => Some(blocks(four, four)),
+            WeightType::Q8_0 => {
+                let four = FewBlocks {
+                    warps: 4,
+                    ..FEW_256
+                };
+                Some(blocks(four, four))
+            }
+            WeightType::Q4_K
+            | WeightType::IQ4_XS
+            | WeightType::Q4_0
+            | WeightType::Q4_1
+            | WeightType::Q5_0
+            | WeightType::Q5_1 => Some(blocks(FEW_128, FEW_256)),
+            WeightType::MXFP4
+            | WeightType::IQ4_NL
+            | WeightType::S6_K
+            | WeightType::S3_K
+            | WeightType::S2_E8P => Some(ExpertsFew {
+                outruns_spread: false,
+                ..blocks(FEW_128, FEW_128)
+            }),
+            WeightType::F32
+            | WeightType::F16
+            | WeightType::BF16
+            | WeightType::IQ2_XXS
+            | WeightType::IQ2_XS
+            | WeightType::IQ1_M
+            | WeightType::Q3_K
+            | WeightType::IQ3_XXS
+            | WeightType::IQ1_S
+            | WeightType::IQ3_S
+            | WeightType::IQ2_S => None,
         }
     }
 

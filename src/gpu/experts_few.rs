@@ -1,0 +1,230 @@
+//! Products of a prompt's experts with the few tokens that picked each, in launches that hold any number of
+//! matrices of any types: a block takes rows of one matrix and that matrix's tokens.
+
+#[cfg(test)]
+mod tests;
+
+use super::spread::{Spans, Sums};
+use super::{DeviceRepr, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
+use crate::backend::{Backend, ExpertsFew, FewBlocks};
+use crate::kernels::{Kernel, Loader};
+use crate::quant::WeightType;
+
+/// Rows of a matrix that a warp multiplies.
+const WARP_ROWS: u32 = 16;
+
+/// Columns the kernels take a whole number of.
+const COLUMNS: usize = 128;
+
+/// Bytes of shared memory a block takes past its tables, its warps' rows and its tokens.
+const POSITIVE: usize = 16;
+
+/// The kernels for each type, at its place in [`WeightType::ALL`].
+pub(super) struct ExpertsFewKernels(Vec<Option<ExpertsFew<Kernel>>>);
+
+impl ExpertsFewKernels {
+    /// Those of `backend` loaded by `loader`, for blocks of up to `shared` bytes of shared memory.
+    pub(super) fn load(
+        backend: &dyn Backend,
+        loader: &Loader,
+        shared: u32,
+    ) -> Result<Self, GpuError> {
+        let on_gpu = |&kind: &WeightType| {
+            (backend.experts_few(kind))
+                .map(|few| few.load(|entry| loader.kernel_sharing(entry, shared)))
+                .transpose()
+        };
+        (WeightType::ALL.iter().map(on_gpu))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+/// A matrix with its tokens, the kernels' `FewTile`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tile {
+    /// The address of the matrix.
+    matrix: u64,
+    /// The address of the tokens' rows that its type reads.
+    x: u64,
+    /// The row of its first token's products.
+    to: u32,
+    /// Where its tokens' rows stand in the launch's list.
+    first: u32,
+    tokens: u32,
+    /// Its type, by its place in [`WeightType::ALL`].
+    kind: u32,
+}
+
+// SAFETY: addresses and counts, without padding.
+unsafe impl DeviceRepr for Tile {}
+
+/// What a launch takes: its matrices' tiles, those of the most tokens first, so that the short ones fill
+/// up the last blocks, and the rows of `x` that their tokens name.
+#[derive(Debug, Default)]
+struct Launch {
+    tiles: Vec<Tile>,
+    rows: Vec<u32>,
+}
+
+impl Launch {
+    /// The launch of `tiles`, whose tokens' rows `row` gives by their rows of products.
+    fn of(mut tiles: Vec<Tile>, row: impl Fn(usize) -> usize) -> Self {
+        tiles.sort_by_key(|tile| std::cmp::Reverse(tile.tokens));
+        let mut rows = Vec::new();
+        for tile in &mut tiles {
+            tile.first = u32::try_from(rows.len()).expect("tokens fit in u32");
+            let named = (tile.to..tile.to + tile.tokens).map(|to| row(to as usize));
+            rows.extend(named.map(|row| u32::try_from(row).expect("tokens' rows fit in u32")));
+        }
+        Self { tiles, rows }
+    }
+}
+
+/// Bytes between rows of tokens of `cols` values in a block's shared memory, the kernels' `few_stride`.
+fn staged_bytes(sums: Sums, kind: WeightType, cols: usize) -> usize {
+    // Q2_K's minimums each multiply the sum of 16 levels, which a block keeps beside them.
+    let sums_bytes = if kind == WeightType::Q2_K {
+        cols / 16 * size_of::<f32>()
+    } else {
+        0
+    };
+    (sums.row_bytes(cols) + sums_bytes).next_multiple_of(128) + 16
+}
+
+/// Bytes of shared memory of one of `blocks` with `tokens` tokens for a matrix of `kind` with `cols` columns.
+fn shared_bytes<K>(
+    blocks: &FewBlocks<K>,
+    (sums, kind, cols): (Sums, WeightType, usize),
+    tokens: usize,
+) -> usize {
+    blocks.tables
+        + blocks.warps as usize * blocks.warp_bytes
+        + tokens * staged_bytes(sums, kind, cols)
+        + POSITIVE
+}
+
+impl Gpu {
+    /// The blocks that multiply `matrix` with `tokens` tokens of its own, for `sums`, where they outrun
+    /// the other kernels.
+    fn few_of(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> Option<&FewBlocks<Kernel>> {
+        let (kind, cols) = (matrix.kind()?, matrix.cols());
+        let few = self.experts_few.0[kind as usize].as_ref()?;
+        let blocks = if cols < few.wide_from {
+            &few.narrow
+        } else {
+            &few.wide
+        };
+        let room = blocks.shared.min(self.spread_shared);
+        let takes = (1..=blocks.most).contains(&tokens)
+            && cols.is_multiple_of(COLUMNS)
+            && shared_bytes(blocks, (sums, kind, cols), tokens) <= room
+            && (few.outruns_spread || !self.takes_spread(sums, matrix));
+        takes.then_some(blocks)
+    }
+
+    /// Multiplies those of `matrices`, all of one shape, that few tokens read, as [`Gpu::spread_few`]
+    /// does, a launch for each kernel, and gives the other matrices with their spans.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn multiply_experts_few<'m, 'x, T: DeviceRepr + 'x>(
+        &self,
+        sums: Sums,
+        (matrices, spans): (&[&'m GpuMatrix], &[(usize, usize)]),
+        x: &impl Fn(WeightType) -> &'x Slice<T>,
+        listed: Option<&[u32]>,
+        out: &mut Slice<f32>,
+    ) -> Result<Spans<'m>, GpuError> {
+        let mut others = Spans::default();
+        // The blocks with their tiles and the most shared memory that one takes.
+        let mut launches: Vec<(&FewBlocks<Kernel>, Vec<Tile>, usize)> = Vec::new();
+        let mut read = Vec::new();
+        let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
+        for (&matrix, &(first, tokens)) in matrices.iter().zip(spans) {
+            let Some(blocks) = self.few_of(sums, matrix, tokens) else {
+                others.0.push(matrix);
+                others.1.push((first, tokens));
+                continue;
+            };
+            let (kind, cols) = (matrix.row_type(), matrix.cols());
+            let like = matrices[0];
+            assert_eq!(
+                (matrix.rows, matrix.cols),
+                (like.rows, like.cols),
+                "one shape"
+            );
+            assert!(
+                out.len() >= (first + tokens) * matrix.rows(),
+                "a row of products a token"
+            );
+            let x = x(kind);
+            let held = x.len() * size_of::<T>() / sums.row_bytes(cols);
+            assert!(
+                (first..first + tokens).all(|token| row(token) < held),
+                "the tokens' rows"
+            );
+            let (base, matrix_read) = matrix.memory.device_ptr(&self.stream);
+            let (x, x_read) = x.device_ptr(&self.stream);
+            read.extend([matrix_read, x_read]);
+            let tile = Tile {
+                matrix: base + matrix.at.start as u64,
+                x,
+                to: u32::try_from(first).expect("rows of products fit in u32"),
+                first: 0,
+                tokens: u32::try_from(tokens).expect("a few tokens"),
+                kind: kind as u32,
+            };
+            let shared = shared_bytes(blocks, (sums, kind, cols), tokens);
+            match launches
+                .iter_mut()
+                .find(|(of, ..)| (of.kernel.name, of.warps) == (blocks.kernel.name, blocks.warps))
+            {
+                Some((_, tiles, most)) => {
+                    tiles.push(tile);
+                    *most = shared.max(*most);
+                }
+                None => launches.push((blocks, vec![tile], shared)),
+            }
+        }
+        for (blocks, tiles, shared) in launches {
+            self.launch_experts_few(blocks, &Launch::of(tiles, row), shared, matrices[0], out)?;
+        }
+        drop(read);
+        Ok(others)
+    }
+
+    /// Runs `launch` of matrices of the shape of `like` in `blocks` of `shared` bytes of shared memory.
+    fn launch_experts_few(
+        &self,
+        blocks: &FewBlocks<Kernel>,
+        launch: &Launch,
+        shared: usize,
+        like: &GpuMatrix,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let Kernel { name, function, .. } = &blocks.kernel;
+        let (tiles, rows) = (self.upload(&launch.tiles)?, self.upload(&launch.rows)?);
+        let config = LaunchConfig {
+            grid_dim: (
+                like.rows.unsigned_abs().div_ceil(blocks.warps * WARP_ROWS),
+                u32::try_from(launch.tiles.len()).expect("tiles fit in u32"),
+                1,
+            ),
+            block_dim: (blocks.warps * 32, 1, 1),
+            shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
+        };
+        let mut builder = self.launcher(function);
+        (builder.arg(&tiles).arg(&rows).arg(&mut *out))
+            .arg(&like.rows)
+            .arg(&like.cols);
+        self.timed(name, launch.tiles.len() * like.at.len(), || {
+            // SAFETY: each block reads rows of its tile's matrix and of `x` that `rows` names within it, and
+            // writes those rows' products with the tile's tokens, which `out` holds.
+            unsafe { builder.launch(config) }?;
+            Ok(())
+        })
+    }
+}

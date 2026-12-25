@@ -2034,7 +2034,7 @@ const OWN_SUMS: [NumberFormat; 3] = [
 ];
 
 /// The types of the matrices that are multiplied together, one of them twice.
-const TOGETHER: [NumberFormat; 27] = [
+pub(super) const TOGETHER: [NumberFormat; 27] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ1_M,
     NumberFormat::IQ2_XXS,

@@ -9,7 +9,7 @@ use crate::gpu::picked::{Kind, Picked, PickedBy};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
     Buffer, FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, Slice, TokenPicks,
-    each_architecture, gpu_of, spreading, spreads_all,
+    TokenRows, each_architecture, gpu_of, spreading, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -22,6 +22,9 @@ use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
+
+/// Tokens of a matrix that the tiles multiply.
+const TILED: usize = 40;
 
 /// Pieces read the same tokens where they name one run of rows that a launch for single sums takes.
 #[test]
@@ -499,9 +502,9 @@ proptest! {
         let gpu = gpu_of(architecture);
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
         let of = |picks: &[usize]| {
-            grouped((gpu, Sums::Grouped), &kinds, (rows, cols), picks, FEW + 1, seed)
+            grouped((gpu, Sums::Grouped), &kinds, (rows, cols), picks, seed)
         };
-        let many = of(&vec![FEW + 1; picks.len()]);
+        let many = of(&vec![TILED; picks.len()]);
         for (few, many) in of(&picks).iter().zip(&many) {
             prop_assert_eq!(few, &many[..few.len()]);
         }
@@ -520,9 +523,9 @@ proptest! {
         let Some(gpu) = each_architecture().iter().find(in_halves) else { return Ok(()) };
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
         let of = |picks: &[usize]| {
-            grouped((gpu, Sums::Halves), &kinds, (rows, cols), picks, MOST + 1, seed)
+            grouped((gpu, Sums::Halves), &kinds, (rows, cols), picks, seed)
         };
-        let many = of(&vec![MOST + 1; picks.len()]);
+        let many = of(&vec![TILED; picks.len()]);
         for (few, many) in of(&picks).iter().zip(&many) {
             prop_assert_eq!(few, &many[..few.len()]);
         }
@@ -595,33 +598,41 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
     }
 }
 
-/// The products' bits that `gpu` gives the first `picks` of `count` tokens with matrices of `kinds`,
-/// spread for `sums` where a launch takes them.
+/// The products' bits that `gpu` gives the first `picks` of [`TILED`] tokens with matrices of `kinds`,
+/// spread for `sums` where a launch takes them, else of the tiles.
 fn grouped(
     (gpu, sums): (&Gpu, Sums),
     kinds: &[NumberFormat],
     (rows, cols): (usize, usize),
     picks: &[usize],
-    count: usize,
     seed: u64,
 ) -> Vec<Vec<u32>> {
     let mut rng = StdRng::seed_from_u64(seed);
     let on = matrices(gpu, kinds, (rows, cols), &mut rng);
     let on: Vec<&GpuMatrix> = on.iter().collect();
     assert!(on.iter().all(|m| gpu.takes_spread(sums, m)));
-    let x = gpu.upload(&tokens(count, cols, &mut rng)).unwrap();
+    let x = gpu.upload(&tokens(TILED, cols, &mut rng)).unwrap();
     let form = match sums {
         Sums::Halves => Form::Half,
         Sums::Single | Sums::Grouped => Form::Int8(Roundings::taken_by(on.iter().copied())),
     };
-    let x = gpu.token_rows(&x.slice(..), cols, count, form).unwrap();
-    let spans: Vec<(usize, usize)> = (0..).step_by(count).zip(picks.iter().copied()).collect();
+    let x = gpu.token_rows(&x.slice(..), cols, TILED, form).unwrap();
+    let spans: Vec<(usize, usize)> = (0..).step_by(TILED).zip(picks.iter().copied()).collect();
     let listed: Vec<u32> = (on.iter())
-        .flat_map(|_| 0..u32::try_from(count).unwrap())
+        .flat_map(|_| 0..u32::try_from(TILED).unwrap())
         .collect();
     let mut out = gpu.zeros(listed.len() * rows).unwrap();
-    gpu.grouped(&on, &spans, &x, Some(&listed), &mut out)
-        .unwrap();
+    let (all, list) = ((on.as_slice(), spans.as_slice()), Some(listed.as_slice()));
+    let (on, left) = match &x {
+        TokenRows::Int8(rounded) => {
+            let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
+            gpu.spread_few(sums, all, &rows, list, &mut out)
+        }
+        TokenRows::Half(half) => gpu.spread_few(sums, all, &|_| half, list, &mut out),
+        TokenRows::Floats(_) => panic!("rows for `sums`"),
+    }
+    .unwrap();
+    gpu.grouped(&on, &left, &x, list, &mut out).unwrap();
     let out = gpu.download(&out).unwrap();
     let of = |&(first, take): &(usize, usize)| bits(&out[first * rows..(first + take) * rows]);
     spans.iter().map(of).collect()

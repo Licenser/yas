@@ -66,6 +66,10 @@ pub(crate) trait Backend: Sync {
     /// Up to how many tokens each form of the kernels for picked matrices of `kind` is the faster one.
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens;
 
+    /// What multiplies a prompt's experts of `kind` with the few tokens that picked each, in int8, where
+    /// that outruns the kernels of [`Backend::product`].
+    fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew>;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
@@ -186,6 +190,57 @@ impl<K> AttendHeld<K> {
 #[cfg(feature = "cuda")]
 const fn head_rows(rows: u32) -> u32 {
     rows * 256 * 2
+}
+
+/// What multiplies any number of matrices with a few tokens of their own each, for the floats of their
+/// types' [`Grouped`] kernels: matrices of any types that have the same blocks go in one launch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpertsFew<K = Entry> {
+    /// The blocks for matrices of fewer than `wide_from` columns, and for wider ones.
+    pub(crate) narrow: FewBlocks<K>,
+    pub(crate) wide: FewBlocks<K>,
+    pub(crate) wide_from: usize,
+    /// Whether it outruns the kernels that spread the rows of a type's matrices, too.
+    pub(crate) outruns_spread: bool,
+}
+
+/// How a launch of [`ExpertsFew`] runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FewBlocks<K = Entry> {
+    pub(crate) kernel: K,
+    /// The tokens of a matrix up to which it outruns the type's other kernels.
+    pub(crate) most: usize,
+    /// The warps of a block, each of 16 rows.
+    pub(crate) warps: u32,
+    /// Bytes of shared memory that each warp's rows take, that a block's tables take, and that a block may take.
+    pub(crate) warp_bytes: usize,
+    pub(crate) tables: usize,
+    pub(crate) shared: usize,
+}
+
+impl ExpertsFew {
+    /// The kernels with what `load` makes of them.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<ExpertsFew<L>, E> {
+        let loaded = |blocks: FewBlocks| {
+            Ok(FewBlocks {
+                kernel: load(blocks.kernel)?,
+                most: blocks.most,
+                warps: blocks.warps,
+                warp_bytes: blocks.warp_bytes,
+                tables: blocks.tables,
+                shared: blocks.shared,
+            })
+        };
+        Ok(ExpertsFew {
+            narrow: loaded(self.narrow)?,
+            wide: loaded(self.wide)?,
+            wide_from: self.wide_from,
+            outruns_spread: self.outruns_spread,
+        })
+    }
 }
 
 /// The kernels that read many tokens' `copies` streams each through projections in f16.

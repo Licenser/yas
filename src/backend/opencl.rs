@@ -4,9 +4,9 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, kib, levels,
-    reads, rotated,
+    DeltaMany, DeltaNet, ExpertsFew, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes,
+    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats,
+    kib, levels, reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -143,6 +143,11 @@ macro_rules! opencl_backend {
             fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
                 // TODO: time them on an Intel card.
                 PickedTokens::on_a40(kind)
+            }
+
+            // TODO: kernels for a prompt's experts of few tokens, timed on an Arc card.
+            fn experts_few(&self, _kind: WeightType) -> Option<ExpertsFew> {
+                None
             }
 
             fn rows(&self) -> Rows {

@@ -8,6 +8,7 @@ mod tests;
 mod alone;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
+mod experts_few;
 mod formed;
 mod graph;
 mod handles;
@@ -79,6 +80,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{fmt, ptr, slice};
 
+use experts_few::ExpertsFewKernels;
 use spare::{Freed, Kept};
 use spread::Sums;
 
@@ -412,6 +414,8 @@ pub struct Gpu {
     api: Api,
     /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
     products: Vec<Product<Kernel>>,
+    /// What multiplies a prompt's experts with a few tokens each.
+    experts_few: ExpertsFewKernels,
     /// What multiplies matrices in STQ, loaded with the first of them.
     stq: OnceLock<Stq<Function>>,
     common: Common<Function>,
@@ -1710,6 +1714,7 @@ impl Gpu {
                 })
             })
             .collect::<Result<_, GpuError>>()?;
+        let experts_few = ExpertsFewKernels::load(backend, &kernels, shared)?;
         let common = (backend.common()).load(|entry| kernels.function(entry))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
         #[cfg(feature = "cuda")]
@@ -1727,6 +1732,7 @@ impl Gpu {
             landings: Mutex::default(),
             api,
             products,
+            experts_few,
             stq: OnceLock::new(),
             common,
             architecture,
@@ -2006,9 +2012,10 @@ impl Gpu {
             "matrices with grouped kernels"
         );
         let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
+        let (sums, all) = (Sums::Grouped, (matrices, spans));
+        let (matrices, spans) = self.multiply_experts_few(sums, all, &rows, listed, out)?;
         // A tile takes as long for one token as for a whole tile of them.
-        let (matrices, spans) =
-            self.spread_few(Sums::Grouped, (matrices, spans), &rows, listed, out)?;
+        let (matrices, spans) = self.spread_few(sums, (&matrices, &spans), &rows, listed, out)?;
         self.grouped_with(&matrices, &spans, &rows, listed, out, |kind| {
             let levels = self
                 .levels_of(kind)
