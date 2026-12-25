@@ -571,9 +571,8 @@ KERNEL void ngram_gate(__global const float* restrict keys, int key_stride, __gl
     }
 }
 
-// Block (copy, token, part), a thread four neighbours: a half of the next-token layer's input, in the even parts the
-// token's embedding normed by `enorm`, in the odd ones stream `copy` normed by its part of `hnorm`, which lies behind it
-// in the row; its int8 row goes to `rows` unless null. The parts of a half share it as those of norm_rows share a row.
+// Block (copy, token, part), a thread four neighbours: the next-token layer's input, in the even parts the embedding
+// normed by `enorm`, in the odd ones behind it stream `copy` normed by `hnorm`, and its int8 row in `rows` unless null.
 KERNEL void next_rows(__global const float* restrict embedded, __global const float* restrict streams,
                       __global const float* restrict enorm, __global const float* restrict hnorm,
                       __global float* restrict out, int dim, float eps, __global uchar* rows) {

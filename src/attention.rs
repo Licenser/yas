@@ -659,7 +659,7 @@ impl<'g> AttentionKernels<'g> {
     }
 
     /// [`Self::attend`] for a few tokens, each in launches of its own, so that its outputs have the bits
-    /// they have in a pass of that token alone; a capture runs the tokens beside each other.
+    /// they have in a pass of that token alone, the tokens beside each other as [`Gpu::each_beside`] runs them.
     ///
     /// # Errors
     ///

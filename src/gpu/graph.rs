@@ -237,7 +237,10 @@ impl Gpu {
         // Synced queues record events around each use of a buffer, which a capture cannot hold.
         assert!(!self.tracks(), "a capture of unsynced work");
         // The launch goes to the queue's own stream.
-        assert!(!self.stream.is_aside(), "a capture beside no work");
+        assert!(
+            !self.stream.is_aside(),
+            "a capture starts outside forked work"
+        );
         self.stream.rejoin()?;
         if let Some(launched) = &graph.launched {
             launched.synchronize()?;

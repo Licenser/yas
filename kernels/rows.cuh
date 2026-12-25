@@ -650,10 +650,8 @@ extern "C" __global__ void ngram_gate(const float* __restrict__ keys, int key_st
     }
 }
 
-// Block (copy, token, part), a thread four neighbours: a half of the next-token layer's input, in the even parts the
-// token's embedding normed by `enorm`, in the odd ones stream `copy` normed by its part of `hnorm`, which lies behind it
-// in the row; its int8 row goes to `rows` unless null. The parts of a half share it as those of norm_rows share a row,
-// whose sum it takes.
+// Block (copy, token, part), a thread four neighbours: the next-token layer's input, in the even parts the embedding
+// normed by `enorm`, in the odd ones behind it stream `copy` normed by `hnorm`, and its int8 row in `rows` unless null.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     next_rows(const float* __restrict__ embedded, const float* __restrict__ streams, const float* __restrict__ enorm,
               const float* __restrict__ hnorm, float* __restrict__ out, int dim, float eps, uint8_t* rows) {

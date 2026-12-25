@@ -182,7 +182,7 @@ impl<'a> Attention<'a> {
     ) -> Result<Written, GpuError> {
         let (gpu, k, heads) = (kernels.rows.gpu, &kernels.attention, config.attention);
         let tokens = x.len() / config.dim;
-        // The indexer's queries read the tokens alone, so a capture makes them beside the heads.
+        // The indexer's queries read the tokens alone, so they are made beside the heads.
         let asks = asks(config, start + tokens);
         let asking = || {
             let floats = x.floats().expect("the tokens in f32");

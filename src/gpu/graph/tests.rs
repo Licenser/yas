@@ -646,7 +646,7 @@ fn work_aside_hands_memory_back_on_a_full_gpu() {
 
 /// Work forked off queues no capture, whose launch would not wait for it.
 #[test]
-#[should_panic(expected = "a capture beside no work")]
+#[should_panic(expected = "a capture starts outside forked work")]
 fn work_aside_is_not_captured() {
     for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.

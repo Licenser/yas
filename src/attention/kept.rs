@@ -140,8 +140,8 @@ impl KeyValues {
 }
 
 impl AttentionKernels<'_> {
-    /// Writes the keys and, beside them in a capture, the values of `tokens` tokens from position `start`
-    /// on into their rows of `kept`: the heads of `new`, back to back, each prepared as told beside it.
+    /// Writes the keys and, beside them, the values of `tokens` tokens from position `start` on into
+    /// their rows of `kept`: the heads of `new`, back to back, each prepared as told beside it.
     ///
     /// # Errors
     ///

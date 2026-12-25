@@ -1807,7 +1807,7 @@ impl<'a> Model<'a> {
         let alone = (2..=FEW).contains(&tokens);
         // So do more whose picked blocks no mask tells apart.
         let lists = alone || !AttentionKernels::masks(self.config.indexer.ratio);
-        // The index reads the tokens alone, so a capture runs it beside the heads.
+        // The index reads the tokens alone, so it runs beside the heads.
         let index = gpu.fork(|| self.index(indexer, x, index_keys, blocks, start, lists))?;
         let [full, new_keys, new_values] = products::of_each(gpu, [q, k, v], x)?;
         let prepare = |norm, rope_dim| Prepare {
@@ -1904,7 +1904,7 @@ impl<'a> Model<'a> {
         let tokens = x.len() / self.config.dim;
         let seen = (start + tokens) / i.ratio;
         let budget = i.top_k / i.ratio;
-        // The queries read the tokens alone, so a capture makes them beside the keys.
+        // The queries read the tokens alone, so they are made beside the keys.
         let queries = || gpu.fork(|| self.index_queries(indexer, x, start));
         let queries = (seen > budget).then(queries).transpose()?;
         let new = indexer.k.apply_on_gpu(gpu, x)?;

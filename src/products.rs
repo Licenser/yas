@@ -209,8 +209,8 @@ pub(crate) unsafe fn int8_room(
 
 /// The products on `gpu` of the tokens of `x` with each of `matrices`, which all read them: the
 /// bits each gives alone, from one rounding of each kind, in one launch for those that multiply them
-/// in f16 and, for a few tokens, for those of a type that the GPU multiplies in int8. A capture runs
-/// the launches beside each other.
+/// in f16 and, for a few tokens, for those of a type that the GPU multiplies in int8. The launches
+/// run beside each other where [`Gpu::fork`] runs work so.
 ///
 /// # Errors
 ///
@@ -274,7 +274,7 @@ pub(crate) fn of_all(
             _ => x,
         }
     };
-    // What the changes add needs only the tokens, so a capture runs it beside the larger products.
+    // What the changes add needs only the tokens, so it runs beside the larger products.
     let mut added = Vec::with_capacity(changes.len());
     for change in &changes {
         let beside = |change: &LowRank| gpu.fork(|| change.products_on_gpu(gpu, x));
