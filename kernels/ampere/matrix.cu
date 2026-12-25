@@ -16,38 +16,6 @@ struct ManyLevels<Ampere, Q5KLevels> {
     using Type = Q5KPlainLevels;
 };
 
-// The tiles of 128 tokens of many matrices take their fragments by `ldmatrix`: 1 to 12% sooner on an A40.
-// TODO: time the fragments by `ldmatrix` on an Ada and on a Blackwell card: both run this module.
-template <typename Levels>
-constexpr bool MANY_BY_LDMATRIX<Ampere, Levels> = Levels::SCALE == 32;
-
-// These types' tiles of 128 tokens of one matrix load them by `ldmatrix` too: 8% sooner to 1% later on an A40.
-// TODO: both forms as kernels, chosen by token count: Q8_0 took 1% more at 128 tokens and 2% less at 1,000.
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Iq2XxsLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Q4KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Q5KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Iq3XxsLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Iq1SLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Iq3SLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Iq4NlLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Q4_0Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Q4_1Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, Q5_1Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, S8KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Ampere, S2E8PLevels> = true;
-
 // TODO: time `INT8_WIDER_PRODUCTS` on an Ada and on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
@@ -75,6 +43,8 @@ INT8_PRODUCTS(Ampere, s8_k, S8KLevels)
 INT8_PRODUCTS(Ampere, s6_k, S6KLevels)
 INT8_PRODUCTS(Ampere, s3_k, S3KLevels)
 INT8_PRODUCTS(Ampere, s2_e8p, S2E8PLevels)
+
+INT8_LDMATRIX_TYPES(Ampere)
 
 HALF_PRODUCTS(Ampere, iq3_xxs, Iq3XxsLevels)
 HALF_PRODUCTS(Ampere, iq1_s, Iq1SLevels)

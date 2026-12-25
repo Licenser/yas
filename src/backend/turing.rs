@@ -4,8 +4,9 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, Index,
     IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads, few_bit, float_reads_shared, floats,
-    head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, write_reads,
+    RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
+    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
+    write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -150,11 +151,21 @@ fn with_wider(mut product: Product, kernel: Entry) -> Product {
     product
 }
 
+/// The forms that the tiles of 128 tokens of `kind` begin with, of one matrix and of many, as timed on
+/// a 2080 Ti.
+const fn first_forms(kind: WeightType) -> [TileForm; 2] {
+    let many = match kind {
+        WeightType::IQ3_S | WeightType::IQ4_NL => TileForm::Ldmatrix,
+        _ => TileForm::Words,
+    };
+    [TileForm::Words, many]
+}
+
 pub(crate) struct Turing;
 
 impl Backend for Turing {
     fn product(&self, kind: WeightType) -> Product {
-        match kind {
+        let product = match kind {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
             WeightType::F16 => {
                 floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
@@ -245,7 +256,8 @@ impl Backend for Turing {
                     rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P))
                 )
             }
-        }
+        };
+        product.by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
     }
 
     fn common(&self) -> Common {

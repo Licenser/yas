@@ -4,8 +4,9 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, IQ3_S_TABLES,
     Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads, few_bit, float_reads_shared, floats,
-    head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, write_reads,
+    RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
+    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
+    write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -105,6 +106,23 @@ macro_rules! by_row {
     };
 }
 
+/// The forms that the tiles of 128 tokens of `kind` begin with, of one matrix and of many, as timed on
+/// an A40.
+const fn first_forms(kind: WeightType) -> [TileForm; 2] {
+    let one = match kind {
+        WeightType::Q8_0
+        | WeightType::Q8_F32
+        | WeightType::MXFP4
+        | WeightType::IQ4_XS
+        | WeightType::Q5_0
+        | WeightType::Q2_0
+        | WeightType::S6_K
+        | WeightType::S3_K => TileForm::Words,
+        _ => TileForm::Ldmatrix,
+    };
+    [one, TileForm::Ldmatrix]
+}
+
 /// Implements [`Backend`] for `$architecture` with these forms over `crate::kernels::$kernels`,
 /// each group's `$group` of them; `$dependents` says whether they start early as dependents.
 macro_rules! forms {
@@ -112,7 +130,7 @@ macro_rules! forms {
         impl Backend for $architecture {
             fn product(&self, kind: WeightType) -> Product {
                 use crate::kernels::$kernels::matrix;
-                match kind {
+                let product = match kind {
                     WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
                     WeightType::F16 => floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
@@ -168,7 +186,8 @@ macro_rules! forms {
                     WeightType::S6_K => rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)),
                     WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
                     WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
-                }
+                };
+                product.by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
             }
 
             fn common(&self) -> Common {

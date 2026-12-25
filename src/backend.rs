@@ -843,7 +843,45 @@ impl Product {
         }
         self
     }
+
+    /// The product with `kernels` by `ldmatrix` beside its tiles of 128 tokens, of one matrix and of
+    /// many, where its type has them; launches of each begin with the form of `first`.
+    fn by_ldmatrix(mut self, kernels: Option<[Entry; 2]>, first: [TileForm; 2]) -> Self {
+        if let (Product::Levels(levels), Some(kernels)) = (&mut self, kernels) {
+            let tiles = [&mut levels.int8.wide, &mut levels.int8.grouped_wide];
+            for ((wide, kernel), first) in tiles.into_iter().zip(kernels).zip(first) {
+                (wide.ldmatrix, wide.first) = (Some(kernel), first);
+            }
+        }
+        self
+    }
 }
+
+/// The tiles by `ldmatrix` in the module `$matrix` of `$kind`, of one matrix and of many, where its
+/// fragments hold as many levels as share a scale.
+#[cfg(feature = "cuda")]
+macro_rules! by_ldmatrix {
+    ($matrix:ident, $kind:expr) => {
+        crate::backend::by_ldmatrix!(
+            $matrix, $kind,
+            IQ2_XXS Q4_K Q5_K Q8_0 Q8_F32 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1
+            Q2_0 S8_K S6_K S3_K S2_E8P
+        )
+    };
+    ($matrix:ident, $kind:expr, $($type:ident)+) => {
+        pastey::paste! {
+            match $kind {
+                $(WeightType::$type => Some([
+                    $matrix::[<INT8_ $type _LDMATRIX>],
+                    $matrix::[<INT8_GROUPED_ $type _128_LDMATRIX>],
+                ]),)+
+                _ => None,
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use by_ldmatrix;
 
 /// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
 pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
@@ -940,6 +978,59 @@ pub(crate) struct Levels<K = Entry> {
     pub(crate) few: Few<K>,
 }
 
+/// How the kernels of a type's tiles multiply, with the same bits in each form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileForm {
+    /// In tiles of 128 tokens, a lane loading the words of its fragments.
+    Words,
+    /// As [`TileForm::Words`], a warp loading its fragments by `ldmatrix`.
+    Ldmatrix,
+}
+
+/// A kernel of tiles of 128 tokens, in the forms that its type has.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wide<K = Entry> {
+    words: K,
+    ldmatrix: Option<K>,
+    /// The form that launches begin with.
+    first: TileForm,
+}
+
+impl<K> Wide<K> {
+    /// The kernel in `form`, where the type has it.
+    pub(crate) fn of(&self, form: TileForm) -> Option<&K> {
+        match form {
+            TileForm::Words => Some(&self.words),
+            TileForm::Ldmatrix => self.ldmatrix.as_ref(),
+        }
+    }
+
+    /// The kernel that launches begin with.
+    pub(crate) fn first(&self) -> &K {
+        self.of(self.first).unwrap_or(&self.words)
+    }
+}
+
+impl Wide {
+    /// The kernel `words`, for a type that has no other form.
+    pub(crate) const fn words(words: Entry) -> Self {
+        Self {
+            words,
+            ldmatrix: None,
+            first: TileForm::Words,
+        }
+    }
+
+    /// The kernels with what `load` makes of each.
+    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Wide<L>, E> {
+        Ok(Wide {
+            words: load(self.words)?,
+            ldmatrix: self.ldmatrix.map(load).transpose()?,
+            first: self.first,
+        })
+    }
+}
+
 /// The kernels every architecture has for a type of int8 levels: those on the tensor cores in
 /// tiles of 128 tokens and of 32, and those of a single token and a few, a warp a row.
 #[derive(Clone, Copy, Debug)]
@@ -947,10 +1038,10 @@ pub(crate) struct Int8<K = Entry> {
     /// Any tokens in f32, for columns the int8 kernels do not take, where the type's rows can have them.
     pub(crate) floats: Option<K>,
     /// Tiles of 128 tokens, and of 32.
-    pub(crate) wide: K,
+    pub(crate) wide: Wide<K>,
     pub(crate) narrow: K,
     /// The same over several matrices that read a span of tokens each.
-    pub(crate) grouped_wide: K,
+    pub(crate) grouped_wide: Wide<K>,
     pub(crate) grouped: K,
     /// A single token.
     pub(crate) single: K,
@@ -976,9 +1067,9 @@ impl Int8 {
     pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Int8<L>, E> {
         Ok(Int8 {
             floats: self.floats.map(&load).transpose()?,
-            wide: load(self.wide)?,
+            wide: self.wide.load(&load)?,
             narrow: load(self.narrow)?,
-            grouped_wide: load(self.grouped_wide)?,
+            grouped_wide: self.grouped_wide.load(&load)?,
             grouped: load(self.grouped)?,
             single: load(self.single)?,
             few: load(self.few)?,
@@ -1399,9 +1490,9 @@ macro_rules! levels {
             crate::backend::Product::Levels(Box::new(crate::backend::Levels {
                 int8: crate::backend::Int8 {
                     floats: $floats,
-                    wide: $matrix::[<INT8_ $kind>],
+                    wide: crate::backend::Wide::words($matrix::[<INT8_ $kind>]),
                     narrow: $matrix::[<INT8_ $kind _32>],
-                    grouped_wide: $matrix::[<INT8_GROUPED_ $kind _128>],
+                    grouped_wide: crate::backend::Wide::words($matrix::[<INT8_GROUPED_ $kind _128>]),
                     grouped: $matrix::[<INT8_GROUPED_ $kind>],
                     single: $matrix::[<INT8_ $kind _1>],
                     few: $matrix::[<INT8_ $kind _8>],

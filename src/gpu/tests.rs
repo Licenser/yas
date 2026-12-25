@@ -1,17 +1,18 @@
 use super::picked::Picked;
 use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
-    Formed, Forms, Gpu, GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE,
-    INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDER, LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES,
-    OfKind, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS,
-    TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
-    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
-    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
-    row_form_for, tile_for, tiles_of, token_blocks, wider_blocks,
+    Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
+    INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, INT8_WIDER, Int8Tile, LANDING,
+    LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings,
+    SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP,
+    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
+    group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, parts_order, reads_once, row_form_for, tile_for, tiles_of,
+    token_blocks, wider_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
-use crate::backend::{Grouped, Many, ROW_FORMS, RowShare, TILE_TOKENS};
+use crate::backend::{Grouped, Many, ROW_FORMS, RowShare, TILE_TOKENS, TileForm};
 use crate::deepseek41::fixture::Reference;
 use crate::kernels::Kernel;
 use crate::matrix::{Matrix, Region};
@@ -1064,7 +1065,8 @@ proptest! {
             let tiled = |parts: Parts| {
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let x = (&*rounded, tokens);
-                split.tiled_in_int8(gpu, kernels, x, parts, INT8_TOKEN_GROUP, &mut out).unwrap();
+                let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
+                split.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, &mut out).unwrap();
                 bits(&gpu.download(&out).unwrap())
             };
             prop_assert_eq!(tiled(Parts::InTurn), tiled(Parts::Apart));
@@ -1094,7 +1096,8 @@ proptest! {
             let tiled = |group: u32| {
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let (x, group) = ((&*rounded, tokens), NonZeroU32::new(group).unwrap());
-                matrix.tiled_in_int8(gpu, kernels, x, Parts::Apart, group, &mut out).unwrap();
+                let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
+                matrix.tiled_with(gpu, tile, x, Parts::Apart, group, &mut out).unwrap();
                 let floats = gpu.download(&out).unwrap();
                 floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
@@ -1702,6 +1705,7 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
                 continue;
             };
             let kernels = gpu.int8_of(&whole).unwrap();
+            let tile = Int8Tile::first(kernels, u32::try_from(tokens).unwrap());
             let mut split = gpu.matrix(&matrix).unwrap();
             split.split_columns();
             assert!(split.column_parts > 1);
@@ -1724,7 +1728,7 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
             ] {
                 let mut want = gpu.zeros(tokens * rows).unwrap();
                 weights
-                    .tiled_in_int8(gpu, kernels, x, parts, INT8_TOKEN_GROUP, &mut want)
+                    .tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, &mut want)
                     .unwrap();
                 for group in [INT8_TOKEN_GROUP, NonZeroU32::MIN] {
                     let mut got = gpu.zeros(tokens * rows).unwrap();
@@ -1737,6 +1741,68 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
                         "{kind:?}, {parts:?}, groups of {group}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// On each architecture, the tiles of 128 tokens of each int8 type give the decoded rows' dot products,
+/// and the same bits in each form the type has: those of one matrix, whole or split by its columns, and
+/// those of many, with a tile of rows and one of tokens cut short.
+#[test]
+fn the_forms_of_each_types_tiles_give_the_same_bits() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let (rows, cols, tokens) = (130, 2048, 133);
+    for gpu in each_architecture() {
+        for &kind in &KINDS[1] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let whole = gpu.matrix(&matrix).unwrap();
+            let mut split = gpu.matrix(&matrix).unwrap();
+            split.split_columns();
+            assert!(split.column_parts > 1);
+            let int8 = gpu.int8_of(&whole).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let rounding = whole.row_type().rounding();
+            let rounded = gpu
+                .rounded(rounding, &gpu.upload(&x).unwrap(), cols)
+                .unwrap();
+            let products = |form: TileForm| {
+                let one = |weights: &GpuMatrix, parts| {
+                    let tile = Int8Tile::of(int8.wide.of(form)?, INT8_WIDE);
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    let x = (&*rounded, tokens);
+                    weights
+                        .tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, &mut out)
+                        .unwrap();
+                    Some(gpu.download(&out).unwrap())
+                };
+                let kernels = [int8.grouped_wide.of(form)?, &int8.grouped];
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                let spans = [(0, tokens)];
+                gpu.grouped_with(&[&whole], &spans, &|_| &*rounded, None, &mut out, |_| {
+                    GroupedKernels::tiles(kernels)
+                })
+                .unwrap();
+                Some([
+                    one(&whole, Parts::Apart)?,
+                    gpu.download(&out).unwrap(),
+                    one(&split, Parts::Apart)?,
+                    one(&split, Parts::InTurn)?,
+                ])
+            };
+            let of = products(TileForm::Words).unwrap();
+            let off = off_from_decoded(gpu, &matrix, &x, &of[0]);
+            assert!(off.is_none(), "{kind:?}: {}", off.unwrap_or_default());
+            let bits = |floats: &[Vec<f32>; 4]| {
+                (floats.each_ref()).map(|v| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+            };
+            let [one, many, apart, in_turn] = bits(&of);
+            assert!(one == many && apart == in_turn, "{kind:?} on {gpu:?}");
+            if let Some(other) = products(TileForm::Ldmatrix) {
+                assert!(bits(&other) == bits(&of), "{kind:?} on {gpu:?}");
             }
         }
     }

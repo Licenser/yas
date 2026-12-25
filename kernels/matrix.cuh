@@ -2906,31 +2906,22 @@ struct ManyLevels {
     using Type = Levels;
 };
 
-// Whether `Arch` loads the fragments of `int8_grouped_<type>_128` by `ldmatrix`: for the types it names.
-template <typename Arch, typename Levels>
-constexpr bool MANY_BY_LDMATRIX = false;
-
-// As `MANY_BY_LDMATRIX`, for `int8_<type>`.
-template <typename Arch, typename Levels>
-constexpr bool ONE_BY_LDMATRIX = false;
-
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
 // without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
 // their part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there. Their
 // blocks take the tiles that `block_tiles` gives for `group`.
 // TODO: time the grouped kernels, `half_grouped_*` and `int8_whole_*` too, by an expert's tiles of one row tile.
-// TODO: name the types whose tiles of 32 tokens gain by `ldmatrix`: 8% less to 9% more on an A40, by type and shape.
+// TODO: a form by `ldmatrix` of the tiles of 32 tokens, for yas to time: 8% less to 9% more on an A40, by type and shape.
 #define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,        \
                     int steps, int part, int sum, int group) {                                                   \
         const BlockTiles at = block_tiles(group);                                                                \
         const int first = at.tokens * 128, step = (blockIdx.z + part) * steps;                                   \
-        int8_products<Arch, Levels, 128, ONE_BY_LDMATRIX<Arch, Levels>>(                                         \
-            w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows, rows, cols,                    \
-            at.rows * Arch::ROWS, first, min(128, tokens - first), step, min(step + steps, cols / 128),          \
-            sum ? part : -1);                                                                                    \
+        int8_products<Arch, Levels, 128>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,   \
+                                         rows, cols, at.rows * Arch::ROWS, first, min(128, tokens - first),      \
+                                         step, min(step + steps, cols / 128), sum ? part : -1);                  \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,   \
@@ -2953,10 +2944,54 @@ constexpr bool ONE_BY_LDMATRIX = false;
         int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,      \
                                   const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Arch, Levels, 128, MANY_BY_LDMATRIX<Arch, Levels>>(                                        \
-            matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS, tile[1], tile[2], 0,         \
-            cols / 128);                                                                                         \
+        int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, blockIdx.x * Arch::ROWS, \
+                                         tile[1], tile[2], 0, cols / 128);                                       \
     }
+
+// `int8_<name>` and `int8_grouped_<name>_128` with their fragments loaded by `ldmatrix`: the same bits, sooner or later
+// by type, shape and card.
+#define INT8_LDMATRIX_PRODUCTS(Arch, name, Levels)                                                               \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_##name##_ldmatrix(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols,         \
+                               int tokens, int steps, int part, int sum, int group) {                            \
+        const BlockTiles at = block_tiles(group);                                                                \
+        const int first = at.tokens * 128, step = (blockIdx.z + part) * steps;                                   \
+        int8_products<Arch, Levels, 128, true>(                                                                  \
+            w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows, rows, cols,                    \
+            at.rows * Arch::ROWS, first, min(128, tokens - first), step, min(step + steps, cols / 128),          \
+            sum ? part : -1);                                                                                    \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_grouped_##name##_128_ldmatrix(const Levels::Block* const* matrices, const int* tiles,               \
+                                           const uint8_t* x, const unsigned* x_rows, float* out, int rows,       \
+                                           int cols) {                                                           \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        int8_products<Arch, Levels, 128, true>(matrices[tile[0]], x, x_rows, out, rows, cols,                    \
+                                               blockIdx.x * Arch::ROWS, tile[1], tile[2], 0, cols / 128);        \
+    }
+
+// `INT8_LDMATRIX_PRODUCTS` for every type with a scale for 32 levels, as many as a fragment by `ldmatrix` holds.
+#define INT8_LDMATRIX_TYPES(Arch)                       \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq2_xxs, Iq2XxsLevels) \
+    INT8_LDMATRIX_PRODUCTS(Arch, q4_k, Q4KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, q5_k, Q5KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, q8_0, Q8_0Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, q8_f32, Q8F32Levels)   \
+    INT8_LDMATRIX_PRODUCTS(Arch, mxfp4, Mxfp4Levels)    \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq3_xxs, Iq3XxsLevels) \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq1_s, Iq1SLevels)     \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq3_s, Iq3SLevels)     \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq4_nl, Iq4NlLevels)   \
+    INT8_LDMATRIX_PRODUCTS(Arch, iq4_xs, Iq4XsLevels)   \
+    INT8_LDMATRIX_PRODUCTS(Arch, q4_0, Q4_0Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, q4_1, Q4_1Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, q5_0, Q5_0Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, q5_1, Q5_1Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, q2_0, Q2_0Levels)      \
+    INT8_LDMATRIX_PRODUCTS(Arch, s8_k, S8KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, s6_k, S6KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, s3_k, S3KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, s2_e8p, S2E8PLevels)
 
 // Bytes of shared memory a launch gives a block of `int8_<name>_256`: the tiles of a type with a scale every 16
 // columns.

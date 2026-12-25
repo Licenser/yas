@@ -16,39 +16,6 @@ struct ManyLevels<Blackwell, Q5KLevels> {
     using Type = Q5KPlainLevels;
 };
 
-// The tiles of 128 tokens of many matrices take their fragments by `ldmatrix`: 1 to 12% sooner on an A40.
-// TODO: time the fragments by `ldmatrix` on a Blackwell card.
-template <typename Levels>
-constexpr bool MANY_BY_LDMATRIX<Blackwell, Levels> = Levels::SCALE == 32;
-
-// These types' tiles of 128 tokens of one matrix load them by `ldmatrix` too: 8% sooner to 1% later on an A40.
-// TODO: both forms as kernels, chosen by token count: Q8_0 took 1% more at 128 tokens and 2% less at 1,000.
-// TODO: time this choice of Ampere's on a Blackwell card.
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq2XxsLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Q5KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq3XxsLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq1SLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq3SLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Iq4NlLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4_0Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Q4_1Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, Q5_1Levels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, S8KLevels> = true;
-template <>
-constexpr bool ONE_BY_LDMATRIX<Blackwell, S2E8PLevels> = true;
-
 // TODO: time `INT8_WIDER_PRODUCTS` on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Blackwell, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Blackwell, iq2_xs, Iq2XsLevels)
@@ -76,6 +43,8 @@ INT8_PRODUCTS(Blackwell, s8_k, S8KLevels)
 INT8_PRODUCTS(Blackwell, s6_k, S6KLevels)
 INT8_PRODUCTS(Blackwell, s3_k, S3KLevels)
 INT8_PRODUCTS(Blackwell, s2_e8p, S2E8PLevels)
+
+INT8_LDMATRIX_TYPES(Blackwell)
 
 HALF_PRODUCTS(Blackwell, iq3_xxs, Iq3XxsLevels)
 HALF_PRODUCTS(Blackwell, iq1_s, Iq1SLevels)

@@ -1542,6 +1542,27 @@ struct Int8Tile<'a> {
     shared: Bytes,
 }
 
+impl<'a> Int8Tile<'a> {
+    /// A tile of `tokens` tokens of `kernel`, which declares its shared memory itself.
+    const fn of(kernel: &'a Kernel, tokens: u32) -> Self {
+        Self {
+            kernel,
+            tokens: TokenCount(tokens),
+            threads: INT8_THREADS,
+            shared: Bytes(0),
+        }
+    }
+
+    /// The tile of `kernels` that a launch of `count` tokens begins with.
+    fn first(kernels: &'a Int8<Kernel>, count: u32) -> Self {
+        if count <= INT8_NARROW {
+            Self::of(&kernels.narrow, INT8_NARROW)
+        } else {
+            Self::of(kernels.wide.first(), INT8_WIDE)
+        }
+    }
+}
+
 /// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
 /// than [`INT8_NARROW`] tokens, in tiles of `wide` tokens, the narrow one for the others, and what
 /// a block of either takes: rows of the matrix, threads and shared memory.
@@ -2063,7 +2084,7 @@ impl Gpu {
                 },
                 Grouped::Halves { .. } | Grouped::Tiles => {
                     let int8 = &levels.int8;
-                    GroupedKernels::tiles([&int8.grouped_wide, &int8.grouped])
+                    GroupedKernels::tiles([int8.grouped_wide.first(), &int8.grouped])
                 }
             }
         })
@@ -5387,50 +5408,17 @@ impl GpuMatrix {
             let x = (rounded, tokens);
             return self.tiled_with(gpu, tile, x, parts, INT8_TOKEN_GROUP, out);
         }
-        let blocks = row_tiles * count.div_ceil(int8_tile(count));
+        let tile = Int8Tile::first(kernels, count);
+        let blocks = row_tiles * count.div_ceil(tile.tokens.0);
         let at_once = INT8_BLOCKS * gpu.multiprocessors();
         let parts = parts_order(self.column_parts, blocks, at_once);
-        self.tiled_in_int8(
-            gpu,
-            kernels,
-            (rounded, tokens),
-            parts,
-            INT8_TOKEN_GROUP,
-            out,
-        )
+        self.tiled_with(gpu, tile, (rounded, tokens), parts, INT8_TOKEN_GROUP, out)
     }
 
     /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens
-    /// as given beside them, in tiles on the tensor cores, into `out` a token's outputs after
-    /// another's. The parts of a matrix split by its columns add up as `parts` says, and the blocks
-    /// take the token tiles in groups of `group`.
-    fn tiled_in_int8(
-        &self,
-        gpu: &Gpu,
-        kernels: &Int8<Kernel>,
-        (rounded, tokens): (&Slice<u8>, usize),
-        parts: Parts,
-        group: NonZeroU32,
-        out: &mut Slice<f32>,
-    ) -> Result<(), GpuError> {
-        let (rows, cols) = (self.rows(), self.cols());
-        let count = u32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
-        let tile = int8_tile(count);
-        let kernel = if tile == INT8_NARROW {
-            &kernels.narrow
-        } else {
-            &kernels.wide
-        };
-        let tile = Int8Tile {
-            kernel,
-            tokens: TokenCount(tile),
-            threads: INT8_THREADS,
-            shared: Bytes(0),
-        };
-        self.tiled_with(gpu, tile, (rounded, tokens), parts, group, out)
-    }
-
-    /// [`GpuMatrix::tiled_in_int8`] in the tiles of `tile`.
+    /// as given beside them, in the tiles of `tile`, into `out` a token's outputs after another's.
+    /// The parts of a matrix split by its columns add up as `parts` says, and the blocks take the
+    /// token tiles in groups of `group`.
     fn tiled_with(
         &self,
         gpu: &Gpu,
@@ -5498,14 +5486,5 @@ impl GpuMatrix {
             Some(split) => gpu.sum_parts(&split, out, apart),
             None => Ok(()),
         }
-    }
-}
-
-/// Tokens a block of the int8 kernels multiplies where a launch takes `tokens` of them.
-const fn int8_tile(tokens: u32) -> u32 {
-    if tokens <= INT8_NARROW {
-        INT8_NARROW
-    } else {
-        INT8_WIDE
     }
 }
