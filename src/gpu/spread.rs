@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{
-    Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, TokenPicks,
+    Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads, TokenPicks,
     int8_row_bytes,
 };
 use crate::backend::{Few, Grouped, Levels, Warps};
@@ -409,7 +409,7 @@ impl Gpu {
             let held = x.len() * size_of::<T>() / sums.row_bytes(cols);
             let spreading =
                 (self.spreading(sums, kind, (rows, cols))).expect("a shape that spreads");
-            let mut read = Vec::new();
+            let mut read = Reads::new(&self.stream);
             let mut pieces = Vec::new();
             let mut its = Vec::new();
             for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
@@ -420,12 +420,11 @@ impl Gpu {
                 its.push(*matrix);
                 let last = first + (tokens - 1) * step;
                 assert!(out.len() >= (last + 1) * rows, "a row of products a token");
-                let (base, sync) = matrix.memory.device_ptr(&self.stream);
-                read.push(sync);
+                let at = read.address(matrix);
                 let places: Vec<usize> = (first..=last).step_by(step).collect();
                 pieces.extend(places.chunks(spreading.most_tokens).map(|places| {
                     Piece {
-                        at: base + matrix.at.start as u64,
+                        at,
                         out: u32::try_from(places[0]).expect("rows of products fit in u32"),
                         rows: (places.iter())
                             .map(|&place| {

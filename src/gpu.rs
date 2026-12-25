@@ -15,6 +15,7 @@ mod handles;
 pub mod opencl;
 mod pci;
 mod picked;
+mod reads;
 mod rounded;
 mod slots;
 mod spare;
@@ -33,6 +34,7 @@ pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Host, Waits};
 use picked::{Picked, PickedBy};
+use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
 pub(crate) use stq::stq_product_bytes;
@@ -2133,11 +2135,9 @@ impl Gpu {
         let mut addresses = Matrices {
             at: [0; MOST_MATRICES],
         };
-        let mut read = Vec::with_capacity(matrices.len());
+        let mut read = Reads::new(&self.stream);
         for (matrix, at) in matrices.iter().zip(&mut addresses.at) {
-            let (base, sync) = matrix.memory.device_ptr(&self.stream);
-            *at = base + matrix.at.start as u64;
-            read.push(sync);
+            *at = read.address(matrix);
         }
         let kernels = self.int8_of(first).expect("checked above");
         let kernel = if tokens == 1 {
@@ -2250,12 +2250,12 @@ impl Gpu {
         };
         // The blocks before each matrix, or where the rows spread, the rows.
         let mut each = 0;
-        let mut held = Vec::with_capacity(2 * matrices.len());
+        let mut read = Reads::new(&self.stream);
+        let mut held = Vec::with_capacity(matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
             assert_eq!(out.len(), tokens * matrix.rows(), "the matrix's products");
-            let (base, read) = matrix.memory.device_ptr(&self.stream);
             let (at, written) = out.device_ptr_mut(&self.stream);
-            table.at[m] = base + matrix.at.start as u64;
+            table.at[m] = read.address(matrix);
             table.out[m] = at;
             table.rows[m] = matrix.rows;
             table.first[m] = i32::try_from(each).expect("blocks and rows fit in i32");
@@ -2263,7 +2263,7 @@ impl Gpu {
                 Some(_) => matrix.rows.unsigned_abs(),
                 None => single_blocks(kernel, matrix.rows(), cols),
             };
-            held.extend([read, written]);
+            held.push(written);
         }
         let config = match spread {
             Some((_, shared)) => self.one_row_blocks(each as usize, shared),
@@ -2291,7 +2291,7 @@ impl Gpu {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        drop(held);
+        drop((read, held));
         Ok(())
     }
 
@@ -3073,7 +3073,7 @@ impl Gpu {
                 shared: shared_mem_bytes,
             } = kernels(kind);
             let mut pointers = Vec::new();
-            let mut syncs = Vec::new();
+            let mut read = Reads::new(&self.stream);
             let (mut tiles, mut wide_tiles): (Vec<i32>, Vec<i32>) = (Vec::new(), Vec::new());
             for (matrix, &(first_token, count)) in matrices.iter().zip(spans) {
                 if matrix.row_type() != kind || count == 0 {
@@ -3084,10 +3084,8 @@ impl Gpu {
                     (rows, cols),
                     "matrices of one shape"
                 );
-                let (base, sync) = matrix.memory.device_ptr(&self.stream);
                 let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
-                pointers.push(base + matrix.at.start as u64);
-                syncs.push(sync);
+                pointers.push(read.address(matrix));
                 // A wide tile decodes the matrix once for more tokens.
                 let (step, into) = if count > INT8_NARROW as usize {
                     (wide_tokens, &mut wide_tiles)
@@ -3130,7 +3128,7 @@ impl Gpu {
                     Ok(())
                 })?;
             }
-            drop(syncs);
+            drop(read);
         }
         Ok(())
     }
