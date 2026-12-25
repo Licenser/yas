@@ -120,3 +120,74 @@ fn work_captured_ahead_reads_what_a_later_write_leaves() {
         }
     }
 }
+
+/// In captured work with other work beside it, a write that waits is made in the launch of the reads
+/// after it, each token in several blocks, as a pass of few tokens queues them: the rows read and the
+/// streams at the end are those of the same writes and reads made one by one.
+#[test]
+fn writes_join_their_reads_in_captured_work_beside_other_work() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let kernels = RowKernels::new(&gpu).unwrap();
+        let tokens = gpu.backend().joined_streams_from().0 as usize;
+        let (count, n, floats) = (3, 3072, Forms::FLOATS);
+        let drawn = |nth: u64, len, scale| gpu.upload(&values(nth, len, scale)).unwrap();
+        let read = |nth| Read {
+            weights: drawn(nth, count, 2.0),
+            norm: drawn(nth + 1, n, 1.5),
+            eps: 1e-5,
+        };
+        let [experts, mixer, shared] = [0, 2, 4].map(read);
+        let [after_experts, after_mixer] =
+            [6, 7].map(|nth| Write(drawn(nth, count * (count + 1), 0.4)));
+        let update = |nth| drawn(nth, tokens * n, 3.0);
+        let width = count * n;
+
+        let mut streams = TokenStreams::new(drawn(8, tokens * width, 3.0), width);
+        let (first, beside, second, mut added) = (update(9), update(10), update(11), update(12));
+        streams
+            .write(&kernels, first, Some(beside), &after_experts)
+            .unwrap();
+        let mut graph = Graph::default();
+        let got = gpu
+            .capture(&mut graph, || {
+                let reads = [(&experts, floats), (&mixer, floats)];
+                let [x, next] = streams.read_twice(&kernels, reads)?;
+                let side = || kernels.add(&mut added, x.floats());
+                let main = || {
+                    streams.write(&kernels, second, None, &after_mixer)?;
+                    streams.read(&kernels, &shared, floats)
+                };
+                let ((), once) = gpu.beside(side, main)?;
+                Ok([x, next, once])
+            })
+            .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        let left = streams.settled(&kernels).unwrap();
+
+        let mut apart = drawn(8, tokens * width, 3.0);
+        let (mut sum, mut want_added) = (update(9), update(12));
+        kernels.add(&mut sum, &update(10)).unwrap();
+        kernels
+            .write_streams(&mut apart, &sum, &after_experts.0, n)
+            .unwrap();
+        let [x, next] = [&experts, &mixer].map(|read| read.of(&kernels, &apart, floats).unwrap());
+        kernels.add(&mut want_added, x.floats()).unwrap();
+        kernels
+            .write_streams(&mut apart, &update(11), &after_mixer.0, n)
+            .unwrap();
+        let once = shared.of(&kernels, &apart, floats).unwrap();
+        for (got, want) in got.iter().zip([&x, &next, &once]) {
+            assert!(
+                bits(&gpu, got.floats()) == bits(&gpu, want.floats()),
+                "rows read"
+            );
+        }
+        assert!(
+            bits(&gpu, &added) == bits(&gpu, &want_added),
+            "the work beside"
+        );
+        assert!(bits(&gpu, &left) == bits(&gpu, &apart), "streams");
+    }
+}

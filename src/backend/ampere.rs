@@ -171,8 +171,8 @@ impl Backend for Ampere {
     }
 
     fn joined_streams_from(&self) -> TokenCount {
-        // Timed on an A40 with Mistral 5 Nano's streams: 16 tokens take less apart, 32 joined.
-        TokenCount(32)
+        // Timed on an A40 with Mistral 5 Nano's streams at 1 to 2,048 tokens.
+        TokenCount(1)
     }
 
     fn rows(&self) -> Rows {

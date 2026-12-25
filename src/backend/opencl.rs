@@ -119,7 +119,7 @@ macro_rules! opencl_backend {
 
             fn joined_streams_from(&self) -> TokenCount {
                 // TODO: time Ampere's count on an Arc card.
-                TokenCount(32)
+                TokenCount(1)
             }
 
             fn rows(&self) -> Rows {
