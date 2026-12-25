@@ -60,6 +60,22 @@ impl Profile {
         Ok(Self { experts, picks })
     }
 
+    /// The profile with room for the picks of at least `experts` a layer, none of those it did not count.
+    #[must_use]
+    pub fn widened(self, experts: usize) -> Self {
+        if experts <= self.experts {
+            return self;
+        }
+        let none = iter::repeat_n(0, experts - self.experts);
+        let picks = self
+            .rows()
+            .flat_map(|row| row.iter().copied().chain(none.clone()));
+        Self {
+            experts,
+            picks: picks.collect(),
+        }
+    }
+
     /// The profile of `rows`, each a layer's picks of each of its `experts`.
     pub(crate) fn of_rows<'r>(experts: usize, rows: impl IntoIterator<Item = &'r [u32]>) -> Self {
         let picks: Vec<u32> = rows.into_iter().flatten().copied().collect();

@@ -91,6 +91,32 @@ fn a_layer_of_fewer_experts_fills_the_start_of_its_row() {
     assert_eq!(profile.picks, [1, 2, 3, 5, 7, 6, 7, 0, 0]);
 }
 
+proptest! {
+    /// A widened profile has every share it had, and counts the picks of a layer of as many experts whole.
+    #[test]
+    fn a_widened_profile_counts_a_layer_of_more_experts(
+        (experts, picks) in layers(),
+        wide in 1_usize..12,
+        added in vec(1_u32..1000, 1..12),
+    ) {
+        let profile = Profile::from_bytes(&bytes(&picks), experts).unwrap();
+        let mut widened = profile.clone().widened(wide);
+        let layers = profile.layers();
+        prop_assert_eq!(widened.layers(), layers);
+        for (layer, id) in (0..layers).flat_map(|layer| (0..12).map(move |id| (layer, id))) {
+            let share = |of: &Profile| of.share(layer, ExpertId(id)).to_bits();
+            prop_assert_eq!(share(&widened), share(&profile));
+        }
+        let added = &added[..added.len().min(wide)];
+        widened.add(layers, &added.iter().copied().map(Picks).collect::<Vec<_>>());
+        let all: u32 = added.iter().sum();
+        for (id, picks) in added.iter().enumerate() {
+            let share = widened.share(layers, ExpertId(id));
+            prop_assert!((share - f64::from(*picks) / f64::from(all)).abs() < 1e-12);
+        }
+    }
+}
+
 /// A count, small or as large as it gets.
 fn count() -> impl Strategy<Value = u32> {
     prop_oneof![0_u32..1024, any::<u32>()]

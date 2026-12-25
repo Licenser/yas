@@ -146,8 +146,10 @@ struct Routed {
     layers: usize,
     /// Those of the network that drafts for the model, once it is known which one does.
     beside: Option<usize>,
-    /// The experts of each layer.
+    /// The experts of each layer, as a profile's file counts them.
     experts: usize,
+    /// The most experts of a layer of either network.
+    widest: usize,
 }
 
 /// The networks that draft for a model.
@@ -295,21 +297,25 @@ impl Architecture {
                 let settings = drafter
                     .map(|files| drafter_settings(files, config))
                     .transpose()?;
+                let (model, stages) = (&config.moe, settings.map(|settings| settings.stages));
                 Routed {
                     layers: config.layers.len(),
-                    beside: settings.map(|settings| settings.stages.layers.len()),
-                    experts: config.moe.experts,
+                    beside: stages.as_ref().map(|stages| stages.layers.len()),
+                    experts: model.experts,
+                    widest: stages.map_or(model.experts, |of| of.moe.experts.max(model.experts)),
                 }
             }
             Self::Qwen4(config) => Routed {
                 layers: config.layers.len(),
                 beside: Some(usize::from(config.next.is_some())),
                 experts: config.moe.experts,
+                widest: config.moe.experts,
             },
             Self::NemoChonk(config) => Routed {
                 layers: config.routed_layers(),
                 beside: Some(usize::from(config.next)),
                 experts: config.moe.experts,
+                widest: config.moe.experts,
             },
         })
     }
@@ -706,10 +712,9 @@ fn profiles(
                 path: path.clone(),
                 source,
             };
-            // TODO: take a drafter with more experts a layer than its model.
             let profile = Profile::from_bytes(&bytes, routed.experts).map_err(unfit)?;
             fits(&profile).map_err(unfit)?;
-            Some(profile)
+            Some(profile.widened(routed.widest))
         }
         None => None,
     };
@@ -723,7 +728,7 @@ fn profiles(
     let of = Counted {
         model: name(path),
         layers: routed.layers,
-        experts: routed.experts,
+        experts: routed.widest,
         drafter: drafter.zip(routed.beside),
     };
     Ok(match Learned::open(folder, of, shipped.clone()) {
