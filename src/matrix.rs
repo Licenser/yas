@@ -32,8 +32,7 @@ const TASK_WORK: usize = 16 << 10;
 /// Tasks of rows for each thread of the crew, so threads that finish early take from slow ones.
 const TASKS_PER_THREAD: usize = 16;
 
-/// The most work of a task of rows of [`Split::cut`] where an even task is smaller: 128 KiB that a
-/// token reads.
+/// The most work of a task's rows of one matrix, where an equal split's is less: 128 KiB a token reads.
 // TODO: timed on a Threadripper 3960X alone; a CPU whose cores read faster may gain from more.
 const SHARE_WORK: usize = 256 << 10;
 

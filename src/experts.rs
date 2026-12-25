@@ -2476,6 +2476,7 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
         .flat_map(|(group, m)| m.iter().map(|m| (*m, group.len())));
     let split = Split::new(shapes);
     let mut steps: Vec<Step> = (0..held.len()).map(Step::Prepare).collect();
+    // A task's limits count the gate alone: with the up beside it, it reads about twice as much.
     let inners: Vec<_> = (held.iter().map(|(group, m)| (m.inner()[0], group.len()))).collect();
     let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, group.len()))).collect();
     let inner = |(expert, rows)| Step::Inner { expert, rows };
