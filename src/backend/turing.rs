@@ -88,10 +88,11 @@ macro_rules! by_row {
     };
 }
 
-/// `product` with one token's packed picks in the few tokens' kernel, which runs sooner on a 2080 Ti.
-fn picks_as_few(mut product: Product) -> Product {
+/// `product` with its packed picks, one token's too, in `kernel`.
+fn packed_by(mut product: Product, kernel: Entry) -> Product {
     if let Product::Levels(levels) = &mut product {
-        levels.int8.picked_packed_single = levels.int8.picked_packed;
+        levels.int8.picked_packed = kernel;
+        levels.int8.picked_packed_single = kernel;
     }
     product
 }
@@ -113,7 +114,7 @@ pub(crate) struct Turing;
 
 impl Backend for Turing {
     fn product(&self, kind: WeightType) -> Product {
-        let product = match kind {
+        match kind {
             WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
             WeightType::F16 => floats!(matrix, F16, decoded!(F16)),
             WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16)),
@@ -130,7 +131,7 @@ impl Backend for Turing {
             WeightType::Q3_K => by_row!(Q3_K),
             WeightType::Q4_K => by_row!(Q4_K),
             WeightType::Q5_K => by_row!(Q5_K),
-            WeightType::Q6_K => by_row!(Q6_K),
+            WeightType::Q6_K => packed_by(by_row!(Q6_K), matrix::INT8_PICKED_QUADS_Q6_K_8),
             WeightType::Q8_0 => by_row!(Q8_0),
             WeightType::Q8_F32 => levels!(
                 matrix,
@@ -163,15 +164,18 @@ impl Backend for Turing {
             WeightType::IQ2_S => {
                 wider!(IQ2_S, few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES))
             }
-            WeightType::IQ4_NL => wider!(
-                IQ4_NL,
-                levels!(
-                    matrix,
+            WeightType::IQ4_NL => packed_by(
+                wider!(
                     IQ4_NL,
-                    Many::Tiles,
-                    Grouped::Tiles,
-                    row_and_tiles!(matrix, IQ4_NL)
-                )
+                    levels!(
+                        matrix,
+                        IQ4_NL,
+                        Many::Tiles,
+                        Grouped::Tiles,
+                        row_and_tiles!(matrix, IQ4_NL)
+                    )
+                ),
+                matrix::INT8_PICKED_QUADS_IQ4_NL_8,
             ),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
@@ -179,9 +183,10 @@ impl Backend for Turing {
             WeightType::Q5_0 => by_row!(Q5_0),
             WeightType::Q5_1 => by_row!(Q5_1),
             WeightType::Q2_0 => by_row!(Q2_0),
-            WeightType::S8_K => {
-                wider!(S8_K, rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)))
-            }
+            WeightType::S8_K => packed_by(
+                wider!(S8_K, rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K))),
+                matrix::INT8_PICKED_QUADS_S8_K_8,
+            ),
             WeightType::S6_K => {
                 wider!(S6_K, rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)))
             }
@@ -194,11 +199,6 @@ impl Backend for Turing {
                     rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P))
                 )
             }
-        };
-        if kind == WeightType::IQ4_NL {
-            picks_as_few(product)
-        } else {
-            product
         }
     }
 

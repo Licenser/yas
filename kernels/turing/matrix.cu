@@ -4,6 +4,7 @@
 #include "../turing.cuh"
 #include "../matrix.cuh"
 #include "../picked_mixed.cuh"
+#include "../quads.cuh"
 #include "../spread.cuh"
 #include "../spread_picked.cuh"
 

@@ -700,6 +700,7 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
 // takes picks that each name a matrix of their own. `shared_products` multiplies `w` with the int8 rows of the `naming`
 // picks `same`, at most FEW_TOKENS, its rows decoded once for each four.
 // TODO: time the packed ones' blocks of 128 threads against 256 on an Intel card.
+// TODO: time Q6_K, S8_K and IQ4_NL there with their words loaded 16 bytes at a time, as `kernels/quads.cuh` does.
 #define FEW_PRODUCTS(name, NAME)                                                                                   \
     PACKED_PRODUCT(name, NAME, 1)                                                                                  \
     PACKED_PRODUCT(name, NAME, 2)                                                                                  \
