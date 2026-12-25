@@ -483,6 +483,7 @@ impl<'g> RowKernels<'g> {
         let tokens = streams.len() / (count * n);
         // SAFETY: read_streams writes every value of the rows in each form.
         let mut rows = unsafe { Formed::unwritten(gpu, tokens, n, forms) }?;
+        // TODO: time a read in the fewest blocks that store as few steps each, as the joined launch has them.
         let config = blocks((tokens, self.parts(tokens, n / READ_AT_ONCE)));
         let [count, n] = [count, n].map(int);
         let mut launch = gpu.launcher(&self.functions.read_streams);
@@ -632,8 +633,8 @@ impl<'g> RowKernels<'g> {
         // SAFETY: write_and_read_streams writes every value of the rows in each form.
         let room = |&(_, forms): &_| unsafe { Formed::unwritten(gpu, tokens, n, forms) };
         let mut rows = reads.iter().map(room).collect::<Result<Vec<_>, _>>()?;
-        // TODO: time this launch's blocks a token on each card: the count is that of a read alone.
-        let parts = self.parts(tokens, n / READ_AT_ONCE);
+        let steps = (n / READ_AT_ONCE).div_ceil(THREADS as usize);
+        let parts = fewest_parts(gpu.multiprocessors() as usize / tokens.max(1), steps);
         // Blocks that share a token read the streams that the others write, so those go elsewhere.
         // SAFETY: write_and_read_streams writes every value of every stream.
         let apart = || unsafe { gpu.unwritten::<f32>(streams.len()) };
@@ -1365,6 +1366,12 @@ impl<'g> RowKernels<'g> {
         })?;
         Ok(keys)
     }
+}
+
+/// The fewest blocks, `idle` at most, that leave a block as few of a row's `steps` steps to store as `idle` do.
+fn fewest_parts(idle: usize, steps: usize) -> usize {
+    let stored = steps.div_ceil(idle.clamp(1, steps));
+    steps.div_ceil(stored)
 }
 
 /// A block of [`THREADS`] threads for each of `parts` parts of each of `rows` rows.

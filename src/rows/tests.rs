@@ -1,6 +1,6 @@
 use super::{
     Activated, Biased, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm, RowKernels, Score, Squares,
-    StreamRead, StreamWrite,
+    StreamRead, StreamWrite, fewest_parts,
 };
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
@@ -143,6 +143,17 @@ fn ones_are_uploaded_for_the_longest_pass_alone() {
             Arc::ptr_eq(&five, &ones(1)),
             "uploaded again for fewer tokens"
         );
+    }
+}
+
+proptest! {
+    /// A row gets the fewest blocks that store as few steps each as all the idle ones would: each sums the whole row.
+    #[test]
+    fn a_row_gets_the_fewest_blocks_that_store_as_few_steps_each(idle in 0..=128_usize, steps in 1..=64_usize) {
+        let (parts, most) = (fewest_parts(idle, steps), idle.clamp(1, steps));
+        prop_assert!((1..=most).contains(&parts), "{parts} of {most}");
+        prop_assert_eq!(steps.div_ceil(parts), steps.div_ceil(most));
+        prop_assert!(parts == 1 || steps.div_ceil(parts - 1) > steps.div_ceil(parts), "{parts} blocks");
     }
 }
 
