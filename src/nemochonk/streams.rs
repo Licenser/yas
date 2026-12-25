@@ -48,25 +48,90 @@ impl Read {
 /// A write to the streams: for each, the weights of them all and then that of the update.
 pub(super) struct Write(pub Buffer<f32>);
 
-/// The streams of a pass's tokens. From the token count that the GPU's backend names on, the last write
-/// to them waits for the next read, which makes it in its own launch, unless writes are made at once.
+/// When a pass's writes to its streams are made: each at once, or the last by the reads after it.
+#[derive(Debug)]
+pub(super) struct Writes<W> {
+    /// The last write, which the reads after it are to make.
+    waiting: Option<W>,
+    /// Whether each write is made at once.
+    at_once: bool,
+}
+
+/// What the reads of a pass's streams do about the write that waits for them.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Waited<W> {
+    /// No write waits.
+    Nothing,
+    /// Their launch makes it.
+    Joined(W),
+    /// A launch of its own makes it before theirs.
+    First(W),
+}
+
+impl<W> Default for Writes<W> {
+    fn default() -> Self {
+        Self {
+            waiting: None,
+            at_once: false,
+        }
+    }
+}
+
+impl<W> Writes<W> {
+    /// Has each write made at once from here on, or lets the last wait for its reads again.
+    ///
+    /// # Panics
+    ///
+    /// When a write waits that is to be made at once.
+    pub fn make_at_once(&mut self, at_once: bool) {
+        assert!(!at_once || !self.waits(), "no write waits");
+        self.at_once = at_once;
+    }
+
+    /// Whether a write waits for the reads after it.
+    pub fn waits(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Takes in `write` and gives the write to make now: itself at once, else the one that waited.
+    pub fn write(&mut self, write: W) -> Option<W> {
+        if self.at_once {
+            return Some(write);
+        }
+        self.waiting.replace(write)
+    }
+
+    /// Hands the write that waits to the reads after it: theirs to make where `joins`.
+    pub fn before_reads(&mut self, joins: bool) -> Waited<W> {
+        match self.waiting.take() {
+            None => Waited::Nothing,
+            Some(write) if joins => Waited::Joined(write),
+            Some(write) => Waited::First(write),
+        }
+    }
+
+    /// The write that waits, to make now.
+    pub fn settle(&mut self) -> Option<W> {
+        self.waiting.take()
+    }
+}
+
+/// The streams of a pass's tokens, their writes made when [`Writes`] says.
 pub(super) struct TokenStreams<'w> {
     values: Buffer<f32>,
     /// Floats of a token's streams.
     width: usize,
-    waiting: Option<Waiting<'w>>,
-    /// Whether each write is made at once, into the memory the streams lie in.
-    at_once: bool,
+    writes: Writes<Pending<'w>>,
 }
 
-/// A write that waits: the sum of `update`'s rows and those `beside` them, a row for each token.
-struct Waiting<'w> {
+/// A write to make: the sum of `update`'s rows and those `beside` them, a row for each token.
+struct Pending<'w> {
     update: Buffer<f32>,
     beside: Option<Buffer<f32>>,
     write: &'w Write,
 }
 
-impl Waiting<'_> {
+impl Pending<'_> {
     fn as_kernels_take_it(&self) -> StreamWrite<'_> {
         StreamWrite {
             update: &self.update,
@@ -82,20 +147,17 @@ impl<'w> TokenStreams<'w> {
         Self {
             values,
             width,
-            waiting: None,
-            at_once: false,
+            writes: Writes::default(),
         }
     }
 
-    /// Has each write made at once, into the memory the streams lie in, or lets writes wait again. At
-    /// once is for work captured ahead: writes queued after it run before it, and it reads what they leave.
+    /// Has each write made at once, in the memory that work captured ahead reads, or lets writes wait again.
     ///
     /// # Panics
     ///
     /// When a write waits that is to be made at once.
     pub fn write_at_once(&mut self, at_once: bool) {
-        assert!(!at_once || self.waiting.is_none(), "no write waits");
-        self.at_once = at_once;
+        self.writes.make_at_once(at_once);
     }
 
     /// How many tokens they are of.
@@ -105,8 +167,13 @@ impl<'w> TokenStreams<'w> {
 
     /// Whether a write waits for the read after it, which then makes both in one launch.
     pub fn joins(&self, kernels: &RowKernels) -> bool {
+        !self.writes.at_once && self.joined(kernels)
+    }
+
+    /// Whether a pass of their tokens makes a write in the launch of the reads after it.
+    fn joined(&self, kernels: &RowKernels) -> bool {
         let from = kernels.gpu.backend().joined_streams_from();
-        !self.at_once && TokenCount::of(self.tokens()) >= from
+        TokenCount::of(self.tokens()) >= from
     }
 
     /// Writes the rows of `update`, those `beside` them added, to them by `write`.
@@ -121,16 +188,15 @@ impl<'w> TokenStreams<'w> {
         beside: Option<Buffer<f32>>,
         write: &'w Write,
     ) -> Result<(), GpuError> {
-        self.settle(kernels)?;
-        self.waiting = Some(Waiting {
+        let pending = Pending {
             update,
             beside,
             write,
-        });
-        if self.joins(kernels) {
-            return Ok(());
+        };
+        match self.writes.write(pending) {
+            Some(now) => self.make(kernels, now),
+            None => Ok(()),
         }
-        self.settle(kernels)
     }
 
     /// The rows `read` reads from them, in `forms`.
@@ -144,12 +210,11 @@ impl<'w> TokenStreams<'w> {
         read: &Read,
         forms: Forms,
     ) -> Result<Formed, GpuError> {
-        let Some(waiting) = self.waiting.take() else {
+        let Some(write) = self.joined_write(kernels)? else {
             return read.of(kernels, &self.values, forms);
         };
-        let write = waiting.as_kernels_take_it();
-        let read = read.as_kernels_take_it();
-        let reads = [(read, forms)];
+        let write = write.as_kernels_take_it();
+        let reads = [(read.as_kernels_take_it(), forms)];
         let [rows] = kernels.write_and_read_streams(&mut self.values, &write, reads)?;
         Ok(rows)
     }
@@ -164,26 +229,28 @@ impl<'w> TokenStreams<'w> {
         kernels: &RowKernels,
         reads: [(&Read, Forms); 2],
     ) -> Result<[Formed; 2], GpuError> {
-        let Some(waiting) = self.waiting.take() else {
+        let Some(write) = self.joined_write(kernels)? else {
             let [first, second] = reads.map(|(read, forms)| read.of(kernels, &self.values, forms));
             return Ok([first?, second?]);
         };
         let reads = reads.map(|(read, forms)| (read.as_kernels_take_it(), forms));
-        kernels.write_and_read_streams(&mut self.values, &waiting.as_kernels_take_it(), reads)
+        kernels.write_and_read_streams(&mut self.values, &write.as_kernels_take_it(), reads)
     }
 
-    /// Makes the write that waits, if any.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn settle(&mut self, kernels: &RowKernels) -> Result<(), GpuError> {
-        let Some(waiting) = self.waiting.take() else {
-            return Ok(());
-        };
-        let (mut update, Write(weights)) = (waiting.update, waiting.write);
+    /// The write that waits, for the reads after it to make in their launch; else it is made first.
+    fn joined_write(&mut self, kernels: &RowKernels) -> Result<Option<Pending<'w>>, GpuError> {
+        match self.writes.before_reads(self.joined(kernels)) {
+            Waited::Joined(write) => Ok(Some(write)),
+            Waited::First(write) => self.make(kernels, write).map(|()| None),
+            Waited::Nothing => Ok(None),
+        }
+    }
+
+    /// Makes `write` in launches of its own.
+    fn make(&mut self, kernels: &RowKernels, write: Pending<'w>) -> Result<(), GpuError> {
+        let (mut update, Write(weights)) = (write.update, write.write);
         // TODO: add the rows beside in the write's own launch.
-        if let Some(beside) = &waiting.beside {
+        if let Some(beside) = &write.beside {
             kernels.add(&mut update, beside)?;
         }
         let width = update.len() / self.tokens();
@@ -196,7 +263,9 @@ impl<'w> TokenStreams<'w> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub fn settled(mut self, kernels: &RowKernels) -> Result<Buffer<f32>, GpuError> {
-        self.settle(kernels)?;
+        if let Some(write) = self.writes.settle() {
+            self.make(kernels, write)?;
+        }
         Ok(self.values)
     }
 }
