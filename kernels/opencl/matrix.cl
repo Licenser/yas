@@ -41,6 +41,7 @@ inline float accumulate(float sum, const float* w, int run, __global const float
     return sum;
 }
 
+// TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
 // Defines `matrix_name`: each token's product with a warp's row into `out`, a token's outputs after another's;
 // `run_name(blocks, col, w)` decodes the `RUN` values of the row from column `col`, which `cols` holds whole,
 // a row being `cols / PER_BLOCK` of its blocks. The blocks along the grid's second dimension share the tokens,

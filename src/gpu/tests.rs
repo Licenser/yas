@@ -2,10 +2,10 @@ use super::picked::Picked;
 use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu,
     GpuError, GpuMatrix, IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP,
-    LANDING, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice,
-    TILED_FROM, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, gpu_of,
-    idles, in_turn, int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order,
-    reads_once,
+    LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, OfKind, Parts, ROWS_PER_BLOCK, Roundings,
+    SPAN_ALIGN, STAGE, Slice, TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens,
+    architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, parts_order, reads_once,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1784,6 +1784,82 @@ proptest! {
             }
         }
         prop_assert_eq!(got, want);
+    }
+}
+
+/// Queues the row kernel's products of `weights` with `x`'s `tokens` tokens, each block taking all.
+fn rows_in_one_block(
+    gpu: &Gpu,
+    weights: &GpuMatrix,
+    x: &Slice<f32>,
+    out: &mut Slice<f32>,
+    tokens: i32,
+) {
+    let kernel = gpu.matrix_kernel(weights.kind().unwrap());
+    let config = LaunchConfig {
+        grid_dim: (weights.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1, 1),
+        block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let bytes = weights.bytes();
+    let mut launch = gpu.launcher(&kernel.function);
+    launch
+        .arg(&bytes)
+        .arg(x)
+        .arg(out)
+        .arg(&weights.rows)
+        .arg(&weights.cols)
+        .arg(&tokens);
+    // SAFETY: the kernel reads the matrix's rows from `bytes` and `tokens` tokens of its columns from
+    // `x`, and writes an output a row and token to `out`: the sizes of the buffers the test gives.
+    unsafe { launch.launch(config) }.unwrap();
+}
+
+/// A warp of the float row kernels gives a token the sums it has alone among up to seven others it
+/// takes at once, over rows of whole batches of steps and of each count of steps left of one.
+#[test]
+fn float_rows_give_a_token_its_sums_among_others() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let (rows, most) = (9, usize::try_from(TOKENS_PER_WARP).unwrap());
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for gpu in each_architecture() {
+        // Most lanes take 47 and 20 steps of 32 columns, the first ones a step more.
+        for (&kind, cols) in KINDS[0].iter().flat_map(|kind| [(kind, 1511), (kind, 653)]) {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+            let weights = gpu
+                .matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+                .unwrap();
+            let x: Vec<f32> = (0..most * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let alone: Vec<u32> = (x.chunks_exact(cols))
+                .flat_map(|token| {
+                    let input = gpu.upload(token).unwrap();
+                    let mut out = gpu.zeros(rows).unwrap();
+                    weights.apply(gpu, &input, &mut out).unwrap();
+                    bits(&gpu.download(&out).unwrap())
+                })
+                .collect();
+            for tokens in 2..=most {
+                let input = gpu.upload(&x[..tokens * cols]).unwrap();
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                rows_in_one_block(
+                    gpu,
+                    &weights,
+                    &input,
+                    &mut out,
+                    i32::try_from(tokens).unwrap(),
+                );
+                let got = bits(&gpu.download(&out).unwrap());
+                let architecture = gpu.architecture();
+                assert_eq!(
+                    got,
+                    alone[..tokens * rows],
+                    "{tokens} tokens, {kind:?} on {architecture:?}"
+                );
+            }
+        }
     }
 }
 

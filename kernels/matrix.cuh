@@ -46,6 +46,7 @@ __device__ __forceinline__ void accumulate(float& sum, const float (&w)[RUN], co
 
 // Writes `N` tokens' products with this warp's row; each lane decodes `RUN` consecutive values at
 // a time with `decode(col, w)`. `N` is known when compiling, so the sums stay in registers.
+// TODO: load several runs of a row before their sums, as `add_steps` does for floats, timed for each type.
 template <int N, int RUN, typename Decode>
 __device__ __forceinline__ void some_products(Decode decode, int row, const float* x, float* out,
                                               int rows, int cols) {
@@ -103,6 +104,126 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
     }
 }
 
+// Steps of a row, 32 columns each, that a lane loads at once in a warp of `N` tokens, and the tokens whose inputs
+// it loads before their products: a row waits for its loads once a batch. Timed on an A40 and a 2080 Ti.
+template <int N>
+constexpr int BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
+template <int N>
+constexpr int GROUP = N == 2 || N == 4 ? 2 : N;
+
+// The batch that takes the steps left after whole batches of `steps`: the largest power of two under it.
+__host__ __device__ constexpr int rest_of(int steps) {
+    int rest = 1;
+    while (2 * rest < steps) {
+        rest *= 2;
+    }
+    return rest;
+}
+
+// Adds the products of `STEPS` steps of this lane from column `col` with each token's inputs to its sum,
+// the inputs of `TOGETHER` tokens loaded before their products.
+template <int N, int STEPS, int TOGETHER, typename Value>
+__device__ __forceinline__ void add_steps(float (&sums)[N], Value value, const float* x, int cols,
+                                          int col) {
+    float w[STEPS];
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        w[s] = value(col + 32 * s);
+    }
+#pragma unroll
+    for (int first = 0; first < N; first += TOGETHER) {
+        float in[TOGETHER][STEPS];
+#pragma unroll
+        for (int t = first; t < min(first + TOGETHER, N); ++t) {
+#pragma unroll
+            for (int s = 0; s < STEPS; ++s) {
+                in[t - first][s] = x[static_cast<size_t>(t) * cols + col + 32 * s];
+            }
+        }
+#pragma unroll
+        for (int t = first; t < min(first + TOGETHER, N); ++t) {
+#pragma unroll
+            for (int s = 0; s < STEPS; ++s) {
+                sums[t] += w[s] * in[t - first][s];
+            }
+        }
+    }
+}
+
+// Adds the steps left under twice `STEPS` from `col` on: a batch of `STEPS` where it fits, then of half.
+template <int N, int STEPS, typename Value>
+__device__ __forceinline__ void add_rest(float (&sums)[N], Value value, const float* x, int cols,
+                                         int& col) {
+    if (col + 32 * (STEPS - 1) < cols) {
+        add_steps<N, STEPS, GROUP<N>>(sums, value, x, cols, col);
+        col += 32 * STEPS;
+    }
+    if constexpr (STEPS > 1) {
+        add_rest<N, STEPS / 2>(sums, value, x, cols, col);
+    }
+}
+
+// Writes `N` tokens' products with this warp's row of floats, `value(col)` its value in column `col`:
+// the sums of `some_products<N, 1>`, a lane's loads in batches of `BATCH<N>` steps.
+template <int N, typename Value>
+__device__ __forceinline__ void some_float_products(Value value, int row, const float* x, float* out,
+                                                    int rows, int cols) {
+    if constexpr (BATCH<N> == 1) {
+        some_products<N, 1>([=](int col, float (&w)[1]) { w[0] = value(col); }, row, x, out, rows, cols);
+    } else {
+        const int lane = threadIdx.x % 32;
+        float sums[N] = {};
+        int col = lane;
+        for (; col + 32 * (BATCH<N> - 1) < cols; col += 32 * BATCH<N>) {
+            add_steps<N, BATCH<N>, GROUP<N>>(sums, value, x, cols, col);
+        }
+        add_rest<N, rest_of(BATCH<N>)>(sums, value, x, cols, col);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float sum = warp_sum(sums[t]);
+            if (lane == 0) {
+                out[static_cast<size_t>(t) * rows + row] = sum;
+            }
+        }
+    }
+}
+
+// Writes `count` tokens' products with a row of floats, `count` from 1 to `N`.
+template <int N, typename Value>
+__device__ __forceinline__ void counted_float_products(int count, Value value, int row,
+                                                       const float* x, float* out, int rows,
+                                                       int cols) {
+    if constexpr (N > 1) {
+        if (count < N) {
+            counted_float_products<N - 1>(count, value, row, x, out, rows, cols);
+            return;
+        }
+    }
+    some_float_products<N>(value, row, x, out, rows, cols);
+}
+
+// Tokens a warp multiplies its row of floats with at once.
+constexpr int FLOAT_TOKENS = 8;
+
+// `products<1>` for a row of floats, a warp taking `FLOAT_TOKENS` of its block's tokens at once.
+template <typename Value>
+__device__ void float_products(Value value, int row, const float* x, float* out, int rows, int cols,
+                               int tokens) {
+    if (static_cast<int>(gridDim.y) == tokens) {
+        const size_t t = blockIdx.y;
+        some_float_products<1>(value, row, x + t * cols, out + t * rows, rows, cols);
+        return;
+    }
+    const int groups = (tokens + TOKENS - 1) / TOKENS;
+    const int share = (groups + gridDim.y - 1) / gridDim.y * TOKENS;
+    const int begin = blockIdx.y * share, end = min(tokens, begin + share);
+    for (int first = begin; first < end; first += FLOAT_TOKENS) {
+        counted_float_products<FLOAT_TOKENS>(min(FLOAT_TOKENS, end - first), value, row,
+                                             x + static_cast<size_t>(first) * cols,
+                                             out + static_cast<size_t>(first) * rows, rows, cols);
+    }
+}
+
 // Eight bytes from `at`, which is 2-byte aligned.
 __device__ __forceinline__ void eight_bytes(const uint8_t* at, uint8_t (&bytes)[8]) {
     const uint16_t* pairs = reinterpret_cast<const uint16_t*>(at);
@@ -132,8 +253,7 @@ extern "C" __global__ void FOUR_BLOCKS matrix_f32(const float* w, const float* x
         return;
     }
     const float* values = w + static_cast<size_t>(row) * cols;
-    products<1>([=](int col, float (&run)[1]) { run[0] = values[col]; }, row, x, out, rows, cols,
-                tokens);
+    float_products([=](int col) { return values[col]; }, row, x, out, rows, cols, tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_f16(const uint16_t* w, const float* x, float* out, int rows,
@@ -143,8 +263,7 @@ extern "C" __global__ void FOUR_BLOCKS matrix_f16(const uint16_t* w, const float
         return;
     }
     const uint16_t* values = w + static_cast<size_t>(row) * cols;
-    products<1>([=](int col, float (&run)[1]) { run[0] = from_f16(values[col]); }, row, x, out,
-                rows, cols, tokens);
+    float_products([=](int col) { return from_f16(values[col]); }, row, x, out, rows, cols, tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const float* x, float* out, int rows,
@@ -154,8 +273,7 @@ extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const floa
         return;
     }
     const uint16_t* values = w + static_cast<size_t>(row) * cols;
-    products<1>([=](int col, float (&run)[1]) { run[0] = from_bf16(values[col]); }, row, x, out,
-                rows, cols, tokens);
+    float_products([=](int col) { return from_bf16(values[col]); }, row, x, out, rows, cols, tokens);
 }
 
 // Tokens and rows of a block of the tiled kernels, and the columns they take a step.
