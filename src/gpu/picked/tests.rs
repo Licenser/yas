@@ -118,11 +118,17 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         single: true,
         lanes: 2,
     };
+    let awaited_downs = Picked {
+        awaited: true,
+        ..FLASH_NEXT_DOWNS
+    };
     for (picked, kind, by) in [
         (FLASH_NEXT_DOWNS, IQ4_NL, alone),
         (FLASH_NEXT_DOWNS, IQ2_S, alone),
         (FLASH_NEXT_DOWNS, Q8_0, packed(4)),
         (DEEPSEEK_DOWNS, IQ3_XXS, packed(4)),
+        // Other streams' launches would come before the products that wait for these.
+        (awaited_downs, IQ4_NL, packed(2)),
         (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(2)),
         (NANO_UPS, Q2_K, packed(4)),
         (of(2, NANO_UPS), Q2_K, packed(4)),
@@ -208,13 +214,34 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
     }
 }
 
+/// A table that holds the three types one launch multiplies, and one more, gives each pick its own matrix's floats, at
+/// the width of Mistral 5 Nano's ups.
+#[test]
+fn mixed_types_and_one_more_are_the_single_token_kernels() {
+    let kinds = [
+        NumberFormat::S2_E8P,
+        NumberFormat::S3_K,
+        NumberFormat::MXFP4,
+        NumberFormat::Q8_0,
+    ];
+    for gpu in in_turn() {
+        for tokens in [1, 3] {
+            let picked = Picked {
+                rows: 64,
+                ..of(tokens, NANO_UPS)
+            };
+            assert_picked_as_alone(gpu, &kinds, picked);
+        }
+    }
+}
+
 /// One token's downs of Flash-Next are the floats of their own single-token kernels, in the types its
 /// files hold them in.
 #[test]
 fn a_tokens_downs_are_the_single_token_kernels() {
     for gpu in in_turn() {
         for kind in [NumberFormat::IQ4_NL, NumberFormat::Q2_0] {
-            assert_picked_as_alone(gpu, kind, FLASH_NEXT_DOWNS);
+            assert_picked_as_alone(gpu, &[kind], FLASH_NEXT_DOWNS);
         }
     }
 }

@@ -594,7 +594,7 @@ fn a_tokens_gates_and_ups_are_the_single_token_kernels() {
                 continue;
             }
             assert!(spreads(gpu, picked, weights), "{kind:?}");
-            assert_picked_as_alone(gpu, kind, picked);
+            assert_picked_as_alone(gpu, &[kind], picked);
         }
     }
 }

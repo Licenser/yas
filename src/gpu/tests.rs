@@ -409,9 +409,9 @@ pub(super) fn rows_for(
     (roundings.each(|rounding| gpu.rounded(rounding, x, cols))).unwrap()
 }
 
-/// Asserts that the products of `picked`, one token's picks of matrices of `kind`, are the floats of
-/// the matrices' own single-token kernels.
-pub(super) fn assert_picked_as_alone(gpu: &Gpu, kind: NumberFormat, picked: Picked) {
+/// Asserts that the products of `picked` from a table of matrices of `kinds` in turn are the floats of the
+/// matrices' own single-token kernels.
+pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: Picked) {
     const PLACES: usize = 16;
     let Picked {
         rows,
@@ -423,23 +423,32 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kind: NumberFormat, picked: Pick
         awaited,
         ..
     } = picked;
-    assert_eq!(tokens, 1);
     let mut rng = StdRng::seed_from_u64(7);
     let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
-    let on: [GpuMatrix; 3] = std::array::from_fn(|_| {
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
-            .unwrap()
-    });
+    let on: Vec<GpuMatrix> = (kinds.iter().cycle().take(kinds.len().max(3)))
+        .map(|&kind| {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+                .unwrap()
+        })
+        .collect();
     let at = |place: usize| &on[place % on.len()];
     let there: Vec<_> = (0..runs * PLACES).map(|place| Some(at(place))).collect();
     let table = gpu.matrix_table(&there, None).unwrap();
-    let picks = sample(&mut rng, PLACES, count).into_vec();
+    // A token picks no matrix twice.
+    let picks: Vec<usize> = (0..tokens)
+        .flat_map(|_| sample(&mut rng, PLACES, count / tokens).into_vec())
+        .collect();
     let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
     let x: Vec<f32> = (0..count / per_row * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    let rounded = rows_for(gpu, &on.each_ref(), &gpu.upload(&x).unwrap(), cols);
+    let rounded = rows_for(
+        gpu,
+        &on.iter().collect::<Vec<_>>(),
+        &gpu.upload(&x).unwrap(),
+        cols,
+    );
     let named = TokenPicks {
         ids: &gpu.upload(&ids).unwrap(),
         tokens,
@@ -466,7 +475,7 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kind: NumberFormat, picked: Pick
         at(run * PLACES + picks[pick])
             .apply(gpu, &token, &mut alone)
             .unwrap();
-        assert!(got == bits(&alone), "{kind:?}, product {i}");
+        assert!(got == bits(&alone), "{kinds:?}, product {i}");
     }
 }
 
