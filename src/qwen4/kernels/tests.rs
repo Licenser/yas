@@ -621,78 +621,80 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4))]
+    #![proptest_config(ProptestConfig::with_cases(3))]
 
-    /// Many tokens' read in f16 gives the bits of the kernels it merges in every set of forms, with the injections in
-    /// rows of the down projection or of a matrix of their own, and leaves the streams as the write before it does by
-    /// itself.
+    /// Many tokens' read in f16 gives the bits of the kernels it merges in the forms that delta nets, a shared expert
+    /// and routed ones read and in any others, with the injections in rows of the down projection or of a matrix of
+    /// their own, and leaves the streams as the write before it does by itself.
     #[test]
     fn many_tokens_read_in_f16_as_kernel_by_kernel(
-        architecture in architecture(),
         tokens in 1024_usize..1200,
         dim in (1_usize..9).prop_map(|n| 32 * n),
         rank in (1_usize..3).prop_map(|n| 64 * n),
         apart in any::<bool>(),
         written in proptest::option::of(prop_oneof![Just(0_usize), Just(64)]),
-        forms in forms(),
+        drawn_forms in forms(),
         seed in any::<u64>(),
     ) {
-        let kernels = KERNELS.of(architecture);
-        let (gpu, copies) = (kernels.gpu, 4);
-        if gpu.backend().many_reads().is_empty() {
-            return Ok(());
-        }
-        let width = copies * dim;
-        let drawn = |rows, cols, n| drawn_to_size(gpu, NumberFormat::Q8_0, rows, cols, seed ^ n);
-        let down = drawn(if apart { rank } else { rank + copies }, width, 2);
-        let (up, own) = (drawn(width, rank, 3), drawn(copies, width, 4));
-        let by = Projections { inject: apart.then_some(&own), ..through(&down, &up) };
-        prop_assert!(kernels.reads_many(by, dim, copies, tokens));
-        let mut streams = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
-        let mut together = gpu.upload(&values(seed, tokens * width, 3.0)).unwrap();
-        let weight = gpu.upload(&values(seed ^ 1, width, 1.5)).unwrap();
-        let written = written.map(|rank| {
-            let out = gpu.upload(&values(seed ^ 5, tokens * dim, 2.0)).unwrap();
-            let projected = gpu.upload(&values(seed ^ 6, tokens * (rank + copies), 4.0)).unwrap();
-            kernels.hyper_write(&mut streams, &out, &projected, rank, copies).unwrap();
-            (out, projected, rank)
-        });
-        let write = written.as_ref().map(|(out, projected, rank)| Write { out, projected, rank: *rank });
+        let reading = |kernels: &&Kernels| !kernels.gpu.backend().many_reads().is_empty();
+        for kernels in KERNELS.each().filter(reading) {
+            let (gpu, copies) = (kernels.gpu, 4);
+            let width = copies * dim;
+            let drawn = |rows, cols, n| drawn_to_size(gpu, NumberFormat::Q8_0, rows, cols, seed ^ n);
+            let down = drawn(if apart { rank } else { rank + copies }, width, 2);
+            let (up, own) = (drawn(width, rank, 3), drawn(copies, width, 4));
+            let by = Projections { inject: apart.then_some(&own), ..through(&down, &up) };
+            prop_assert!(kernels.reads_many(by, dim, copies, tokens));
+            let start = values(seed, tokens * width, 3.0);
+            let mut streams = gpu.upload(&start).unwrap();
+            let weight = gpu.upload(&values(seed ^ 1, width, 1.5)).unwrap();
+            let written = written.map(|rank| {
+                let out = gpu.upload(&values(seed ^ 5, tokens * dim, 2.0)).unwrap();
+                let projected = gpu.upload(&values(seed ^ 6, tokens * (rank + copies), 4.0)).unwrap();
+                kernels.hyper_write(&mut streams, &out, &projected, rank, copies).unwrap();
+                (out, projected, rank)
+            });
+            let write = written.as_ref().map(|(out, projected, rank)| Write { out, projected, rank: *rank });
 
-        let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
-        let projected = product(gpu, &down, &normed);
-        let low = kernels.hyper_low(&projected, down.rows(), rank, copies, None).unwrap();
-        let mixed = kernels.hyper_mix(&normed, &product(gpu, &up, &low), dim, copies, None).unwrap();
-        let injected = if apart { product(gpu, &own, &normed) } else { projected };
+            let normed = normed_rows(kernels, &streams, &weight, dim, false).into_floats();
+            let projected = product(gpu, &down, &normed);
+            let low = kernels.hyper_low(&projected, down.rows(), rank, copies, None).unwrap();
+            let mixed = kernels.hyper_mix(&normed, &product(gpu, &up, &low), dim, copies, None).unwrap();
+            let injected = if apart { product(gpu, &own, &normed) } else { projected };
 
-        let read = kernels
-            .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6, forms)
-            .unwrap();
-        prop_assert_eq!(floats(gpu, &together), floats(gpu, &streams));
-        let rounded = gpu.rounded_to_int8(&mixed, dim).unwrap();
-        let mixed = floats(gpu, &mixed);
-        let (f32s, f16s) = (&read.mixed.floats, &read.mixed.halves);
-        let int8 = read.mixed.int8.find(Rounding::Plain);
-        prop_assert!(f32s.is_some() || !forms.floats && forms.int8.find(Rounding::Rotated).is_none());
-        prop_assert!(f16s.is_some() || !forms.halves);
-        prop_assert!(int8.is_some() || !forms.plain());
-        if let Some(rows) = f32s {
-            prop_assert!(floats(gpu, rows) == mixed, "f32 of {forms:?}");
+            let rounded = gpu.download(&gpu.rounded_to_int8(&mixed, dim).unwrap()).unwrap();
+            let (mixed, streams) = (floats(gpu, &mixed), floats(gpu, &streams));
+            let both = Forms::FLOATS | Forms::HALVES;
+            for forms in [Forms::HALVES, both, both | Forms::int8(Rounding::Plain), drawn_forms] {
+                let mut together = gpu.upload(&start).unwrap();
+                let read = kernels
+                    .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6, forms)
+                    .unwrap();
+                prop_assert!(floats(gpu, &together) == streams, "streams of {forms:?}");
+                let (f32s, f16s) = (&read.mixed.floats, &read.mixed.halves);
+                let int8 = read.mixed.int8.find(Rounding::Plain);
+                prop_assert!(f32s.is_some() || !forms.floats && forms.int8.find(Rounding::Rotated).is_none());
+                prop_assert!(f16s.is_some() || !forms.halves);
+                prop_assert!(int8.is_some() || !forms.plain());
+                if let Some(rows) = f32s {
+                    prop_assert!(floats(gpu, rows) == mixed, "f32 of {forms:?}");
+                }
+                if let Some(rows) = f16s {
+                    prop_assert!(gpu.download(rows).unwrap() == halves(&mixed), "f16 of {forms:?}");
+                }
+                if let Some(rows) = int8 {
+                    prop_assert!(gpu.download(rows).unwrap() == rounded, "int8 of {forms:?}");
+                }
+                let injections = |rows: &[f32]| -> Vec<f32> {
+                    let rows = rows.chunks_exact(rows.len() / tokens);
+                    rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
+                };
+                prop_assert_eq!(
+                    injections(&floats(gpu, &read.projected)),
+                    injections(&floats(gpu, &injected))
+                );
+            }
         }
-        if let Some(rows) = f16s {
-            prop_assert!(gpu.download(rows).unwrap() == halves(&mixed), "f16 of {forms:?}");
-        }
-        if let Some(rows) = int8 {
-            prop_assert!(gpu.download(rows).unwrap() == gpu.download(&rounded).unwrap(), "int8 of {forms:?}");
-        }
-        let injections = |rows: &[f32]| -> Vec<f32> {
-            let rows = rows.chunks_exact(rows.len() / tokens);
-            rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
-        };
-        prop_assert_eq!(
-            injections(&floats(gpu, &read.projected)),
-            injections(&floats(gpu, &injected))
-        );
     }
 }
 
