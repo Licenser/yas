@@ -23,6 +23,17 @@ fn options(cli: Cli) -> ModelOptions {
     serving(cli).options
 }
 
+/// Without a host, only this machine reaches yas; others do once it is told to listen for them.
+#[test]
+fn only_this_machine_is_served_unless_asked() {
+    let ip = |args: &[&str]| {
+        let args = ["yas", "run"].iter().chain(args);
+        serving(Cli::try_parse_from(args).unwrap()).addr().ip()
+    };
+    assert!(ip(&[]).is_loopback());
+    assert!(ip(&["--host", "0.0.0.0"]).is_unspecified());
+}
+
 #[test]
 fn an_expert_bonus_is_a_share() {
     let high = ["yas", "run", "--expert-bonus", "1.5"];

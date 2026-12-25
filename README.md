@@ -135,9 +135,8 @@ Its README is the reference: take the download and start commands from its Insta
    The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
    slow. 160 GB of the DeepSeek model are lookup tables that may stay on disk.
 4. Download it with `target/release/yas install <name>` and start it with
-   `target/release/yas run <name>`. Add no options for speed, yas tunes itself. It listens on the
-   whole network without a password: ask me whether to keep that, add --api-key, or use
-   --host 127.0.0.1.
+   `target/release/yas run <name>`. Add no options for speed, yas tunes itself. It listens on
+   this machine only: if I want to reach it from others, add --host 0.0.0.0 and --api-key.
 5. Wait until http://localhost:4242/v1/models lists the model, then send a short question to
    http://localhost:4242/v1/chat/completions and show me the answer.
 6. Tell me the command that starts yas again, and how to stop it.

@@ -102,8 +102,8 @@ pub struct Serving {
     #[arg(env = "YAS_MODEL")]
     model: Option<PathBuf>,
 
-    /// IP address to listen on.
-    #[arg(long, env = "YAS_HOST", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    /// IP address to listen on; 0.0.0.0 lets other machines connect.
+    #[arg(long, env = "YAS_HOST", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     host: IpAddr,
 
     /// Port to listen on.
