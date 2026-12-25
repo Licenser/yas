@@ -34,9 +34,8 @@ macro_rules! decoded {
     };
 }
 
-/// Bytes of shared memory a block of the tiles of 256 tokens takes, the kernels'
-/// `INT8_WIDER_SHARED`.
-const WIDER_SHARED: u32 = 63_488;
+/// Shared memory a block of the tiles of 256 tokens takes, the kernels' `INT8_WIDER_SHARED`.
+const WIDER_SHARED: Bytes = Bytes(63_488);
 
 /// Times the blocks of the tiles of 128 tokens fill the multiprocessors from which the tiles of
 /// 256 tokens run sooner: timed on a 2080 Ti with `S8_K`, `S6_K` and `S3_K`.

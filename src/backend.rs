@@ -768,6 +768,7 @@ pub(crate) struct RowShare {
 pub(crate) enum Many<K = Entry> {
     /// From `from` tokens on, `decode` writes the matrix in f16 once and `multiply` takes that on
     /// the tensor cores, a block with `shared` bytes of shared memory.
+    // TODO: `TokenCount` for `from`, and `Bytes` for `shared` as `Wider` has, through `load`'s `sharing`.
     Decoded {
         decode: K,
         multiply: K,
@@ -776,10 +777,15 @@ pub(crate) enum Many<K = Entry> {
     },
     /// In the tiles of [`Int8`] or [`Floats`], which read the matrix for each tile of tokens.
     Tiles,
-    /// As [`Many::Tiles`], and in `kernel`'s tiles of 256 tokens, a block with `shared` bytes of
-    /// shared memory, for more than 128 tokens whose blocks of the tiles of 128 fill the GPU's
+    /// As [`Many::Tiles`], and in `kernel`'s tiles of 256 tokens, `shared` of shared memory a
+    /// block, for more than 128 tokens whose blocks of the tiles of 128 fill the GPU's
     /// multiprocessors `rounds` times or more.
-    Wider { kernel: K, shared: u32, rounds: u32 },
+    // TODO: a type for `rounds`, with the blocks and multiprocessors it is counted in.
+    Wider {
+        kernel: K,
+        shared: Bytes,
+        rounds: u32,
+    },
 }
 
 impl Many {
@@ -807,7 +813,10 @@ impl Many {
                 shared,
                 rounds,
             } => Many::Wider {
-                kernel: sharing(kernel, shared)?,
+                kernel: sharing(
+                    kernel,
+                    u32::try_from(shared.0).expect("a block's shared memory fits in u32"),
+                )?,
                 shared,
                 rounds,
             },

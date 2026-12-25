@@ -62,6 +62,7 @@ use crate::probes;
 use crate::quant::stq::Rate;
 use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
+use crate::tokens::TokenCount;
 use half::f16;
 #[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
@@ -231,13 +232,14 @@ pub(crate) fn one_row_takes(matrices: usize, tokens: usize) -> bool {
 }
 
 /// Tokens a block of the narrow int8 kernels multiplies.
+// TODO: `TokenCount` for this and `INT8_WIDE`, as `INT8_WIDER` has, and for what counts in them.
 const INT8_NARROW: u32 = 32;
 
 /// Tokens a block of the wide int8 kernels multiplies.
 const INT8_WIDE: u32 = 128;
 
 /// Tokens a block of the int8 kernels multiplies where it has a multiprocessor alone.
-const INT8_WIDER: u32 = 256;
+const INT8_WIDER: TokenCount = TokenCount(256);
 
 /// Rows of the matrix a block of the int8 kernels multiplies.
 const INT8_ROWS: u32 = 128;
@@ -1524,13 +1526,13 @@ impl TokenFloats {
 }
 
 /// A kernel of the int8 tiles of several tokens, and what a block of it takes: tokens, threads and
-/// bytes of shared memory.
+/// shared memory.
 #[derive(Clone, Copy)]
 struct Int8Tile<'a> {
     kernel: &'a Kernel,
-    tokens: u32,
+    tokens: TokenCount,
     threads: u32,
-    shared: u32,
+    shared: Bytes,
 }
 
 /// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
@@ -4701,13 +4703,18 @@ fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
     }
 }
 
-/// The blocks that `count` tokens on `row_tiles` tiles of rows take in tiles of [`INT8_WIDER`]
-/// tokens, where they fill more than one tile of [`INT8_WIDE`] and their blocks of those tiles
-/// fill a GPU's `multiprocessors` `rounds` times or more: from there the larger tiles run sooner.
-fn wider_blocks(row_tiles: u32, count: u32, rounds: u32, multiprocessors: u32) -> Option<u32> {
+/// The blocks that `tokens` on `row_tiles` tiles of rows take in tiles of [`INT8_WIDER`] tokens,
+/// where they fill more than one tile of [`INT8_WIDE`] and their blocks of those tiles fill a
+/// GPU's `multiprocessors` `rounds` times or more: from there the larger tiles run sooner.
+fn wider_blocks(
+    row_tiles: u32,
+    TokenCount(count): TokenCount,
+    rounds: u32,
+    multiprocessors: u32,
+) -> Option<u32> {
     let wide = row_tiles * count.div_ceil(INT8_WIDE);
     (count > INT8_WIDE && wide >= rounds * multiprocessors)
-        .then(|| row_tiles * count.div_ceil(INT8_WIDER))
+        .then(|| row_tiles * count.div_ceil(INT8_WIDER.0))
 }
 
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
@@ -5170,7 +5177,8 @@ impl GpuMatrix {
         let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
         // TODO: time split matrices whose parts launch apart: they fill the GPU with fewer blocks a part.
         if let Some((tile, rounds)) = gpu.wider_of(self.row_type())
-            && let Some(blocks) = wider_blocks(row_tiles, count, rounds, gpu.multiprocessors())
+            && let Some(blocks) =
+                wider_blocks(row_tiles, TokenCount(count), rounds, gpu.multiprocessors())
         {
             let parts = parts_order(self.column_parts, blocks, gpu.multiprocessors());
             let x = (rounded, tokens);
@@ -5212,9 +5220,9 @@ impl GpuMatrix {
         };
         let tile = Int8Tile {
             kernel,
-            tokens: tile,
+            tokens: TokenCount(tile),
             threads: INT8_THREADS,
-            shared: 0,
+            shared: Bytes(0),
         };
         self.tiled_with(gpu, tile, (rounded, tokens), parts, group, out)
     }
@@ -5245,11 +5253,12 @@ impl GpuMatrix {
         let config = LaunchConfig {
             grid_dim: (
                 self.rows.unsigned_abs().div_ceil(INT8_ROWS),
-                count.div_ceil(tile.tokens),
+                count.div_ceil(tile.tokens.0),
                 apart,
             ),
             block_dim: (tile.threads, 1, 1),
-            shared_mem_bytes: tile.shared,
+            shared_mem_bytes: u32::try_from(tile.shared.0)
+                .expect("a block's shared memory fits in u32"),
         };
         // SAFETY: each part's blocks write all of its products before the sum reads them.
         let mut split = (apart > 1)

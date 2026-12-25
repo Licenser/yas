@@ -16,6 +16,7 @@ use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::quant::{Rounding, WeightType, int8, rotate};
+use crate::tokens::TokenCount;
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -1070,10 +1071,11 @@ proptest! {
         rounds in 1u32..8,
         multiprocessors in 1u32..256,
     ) {
-        if let Some(blocks) = wider_blocks(row_tiles, count, rounds, multiprocessors) {
+        let wider = |tokens| wider_blocks(row_tiles, TokenCount(tokens), rounds, multiprocessors);
+        if let Some(blocks) = wider(count) {
             prop_assert_eq!(blocks % row_tiles, 0);
-            prop_assert!(blocks / row_tiles * INT8_WIDER >= count);
-            prop_assert!(wider_blocks(row_tiles, count + more, rounds, multiprocessors).is_some());
+            prop_assert!(blocks / row_tiles * INT8_WIDER.0 >= count);
+            prop_assert!(wider(count + more).is_some());
         }
     }
 }
@@ -1091,7 +1093,8 @@ fn tokens_of_one_tile_keep_the_smaller_tiles() {
         (256, Some(2048)),
         (257, Some(4096)),
     ] {
-        assert_eq!(wider_blocks(2048, tokens, 3, 68), blocks, "{tokens} tokens");
+        let wider = wider_blocks(2048, TokenCount(tokens), 3, 68);
+        assert_eq!(wider, blocks, "{tokens} tokens");
     }
 }
 
@@ -1108,7 +1111,7 @@ fn a_launch_takes_the_tiles_of_256_tokens_where_they_were_faster() {
         (24, 14_183, Some(1344)),
     ] {
         assert_eq!(
-            wider_blocks(row_tiles, tokens, 3, 68),
+            wider_blocks(row_tiles, TokenCount(tokens), 3, 68),
             blocks,
             "{row_tiles} tiles of rows, {tokens} tokens"
         );
