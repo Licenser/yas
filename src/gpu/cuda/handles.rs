@@ -511,9 +511,10 @@ pub(crate) enum Launch<'a> {
     Dependent(Dependent<'a>),
 }
 
-/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself. The
-/// launch's attribute derives from Aether's `include/aether/kernels/pdl.hpp`, under its MIT licence
-/// in `third_party/aether/LICENSE`.
+/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself.
+///
+/// The launch's attribute derives from Aether's `pdl.hpp`, which is Basalt's file, under the MIT
+/// licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 pub(crate) struct Dependent<'a> {
     queue: &'a Queue,
     function: &'a Function,

@@ -1,8 +1,9 @@
 //! Products of matrices in STQ, each with tokens of its own, in launches that take matrices of any rates
 //! together: one scales and rotates the tokens for their matrices, one or two multiply, and one rotates and
-//! scales the sums. The GPU names the matrices itself where they are picked from a table. Which launches are
-//! dependents of the one before derives from Aether's `src/kernels/cuda/stq_dense.cu`, under its MIT licence in
-//! `third_party/aether/LICENSE`.
+//! scales the sums. The GPU names the matrices itself where they are picked from a table.
+//!
+//! Which launches are dependents of the one before derives from Aether's `stq_dense.cu`, Basalt's file from its
+//! #3637 by florian862-art, under the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #[cfg(test)]
 mod tests;

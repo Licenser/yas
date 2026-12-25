@@ -1,8 +1,8 @@
 // Products of matrices in STQ with tokens, each scaled, rotated and halved for its matrix. A tile of 16 x 16 weights
 // is 128 windows of 16 bits, each two neighbouring weights: a lane's four are what it holds of a tensor-core fragment.
-// Where a kernel waits for the one queued before it, lets its dependents start and asks for its weights derives
-// from Aether's `src/kernels/cuda/exl3_kernels.cu` and `stq_dense.cu`, under its MIT licence in
-// `third_party/aether/LICENSE`.
+//
+// Its waits, starts of dependents and requests to the L2 derive from Aether's `exl3_kernels.cu` and `stq_dense.cu`,
+// Basalt's files (the second its #3637 by florian862-art), under the two projects' MIT licences in `third_party/`.
 
 #pragma once
 

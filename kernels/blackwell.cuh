@@ -1,6 +1,8 @@
 // The primitives in the instructions of compute capability 9.0 on: Ampere's, a kernel's start while the kernels queued
-// before it still run, and requests to the L2. The last two derive from Aether's `include/aether/kernels/pdl.hpp` and
-// `src/kernels/cuda/exl3_kernels.cu`, under its MIT licence in `third_party/aether/LICENSE`.
+// before it still run, and requests to the L2.
+//
+// The last two derive from Aether's `pdl.hpp` and `exl3_kernels.cu`, which are Basalt's files, under the MIT licences
+// in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #pragma once
 
