@@ -1,11 +1,15 @@
+use super::super::beside::Beside;
+use super::super::ledger::Ledger;
+use super::super::{HeatsOf, Log, Planned, Sizes};
 use super::{Layouts, PlanCount};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use serde_json::json;
-use yas_plan::executor::Holdings;
+use std::collections::VecDeque;
+use yas_plan::executor::{Executor, Holdings, Input};
 use yas_plan::heat::Heats;
 use yas_plan::live::{HOST, Setup, Told, Took, pool_of, setup_of};
-use yas_plan::plan::{Target, Transition};
+use yas_plan::plan::{Plan, Target, Transition};
 use yas_plan::planner::{Hottest, Near};
 use yas_plan::units::{Bytes, Chance, ExpertId, StepTokens};
 
@@ -155,14 +159,11 @@ proptest! {
     }
 }
 
-/// Readying two cards short of memory ends, by the planner's rest or by a plan that leads back to a layout.
-#[test]
-fn readying_two_cards_short_of_memory_comes_to_an_end() {
+/// Two cards short of memory whose coldest experts lie on the cards, so that a planner first brings the hottest there.
+fn coldest_on_the_cards() -> (Told, Setup, Holdings, Heats) {
     let told = told(&[1000], 11);
     let setup = setup(&told);
-    let (machine, model) = (&setup.machine, &setup.model);
-    // The coldest experts lie on the cards, so the planner first brings the hottest there.
-    let mut held = Holdings::cold(machine, model);
+    let mut held = Holdings::cold(&setup.machine, &setup.model);
     for flat in 0..LAYERS * EXPERTS {
         let pool = match flat {
             0..3 => pool_of(0),
@@ -172,11 +173,23 @@ fn readying_two_cards_short_of_memory_comes_to_an_end() {
         held.put(pool, expert(flat), Bytes(1000));
     }
     let rates = (0..LAYERS * EXPERTS).map(|flat| 0.05 + 0.1 * f64::from(flat));
-    let heats = Heats::at_rates(model.experts, rates);
+    let heats = Heats::at_rates(setup.model.experts, rates);
+    (told, setup, held, heats)
+}
+
+/// The planner of a readying on `setup`, made of `told`.
+fn planner<'s>(told: &Told, setup: &'s Setup) -> Hottest<'s> {
     let rows = told.experts.iter().map(|layer| layer.row);
-    let planner = Hottest::new(machine, model).unwrap();
+    let planner = Hottest::new(&setup.machine, &setup.model).unwrap();
     let planner = planner.for_steps_of(StepTokens::ONE).reading(Bytes(1000));
-    let planner = planner.near(Near::new(rows, told.near));
+    planner.near(Near::new(rows, told.near))
+}
+
+/// Readying two cards short of memory ends, by the planner's rest or by a plan that leads back to a layout.
+#[test]
+fn readying_two_cards_short_of_memory_comes_to_an_end() {
+    let (told, setup, mut held, heats) = coldest_on_the_cards();
+    let planner = planner(&told, &setup);
     let mut asked = asked_from(&setup, &held);
     let mut lain = vec![held.clone()];
     for plans in 1..=100 {
@@ -195,4 +208,70 @@ fn readying_two_cards_short_of_memory_comes_to_an_end() {
         lain.push(held.clone());
     }
     panic!("readying goes on after 100 plans");
+}
+
+/// Runs a step until the moves `ledger` began with are done.
+fn settle(ledger: &mut Ledger) {
+    while !ledger.executor().settled() {
+        let executor = ledger.executor();
+        let runs = executor.computing().map(Input::Computed);
+        let input = executor.awaits().map(Input::Token).or(runs);
+        ledger.tell(input.expect("a step that goes on"));
+    }
+}
+
+/// Readying has the planner rest once a plan leads to where it was asked from before; a plan that leads elsewhere, and
+/// any plan of steps, leaves it to plan on.
+#[test]
+fn a_plan_that_leads_back_has_the_planner_rest_while_readying() {
+    let (told, setup, held, heats) = coldest_on_the_cards();
+    let (machine, model) = (&setup.machine, &setup.model);
+    let moves = planner(&told, &setup).next(&held, &heats);
+    let (transition, plan) = moves.expect("the hottest experts move to the cards");
+    let mut there = held.clone();
+    lay(&mut there, &transition);
+    let mut been_there = asked_from(&setup, &held);
+    been_there.again(&there, count(1));
+    let cases = [
+        (HeatsOf::Steps, false),
+        (
+            HeatsOf::Reads(heats.clone(), asked_from(&setup, &held)),
+            false,
+        ),
+        (HeatsOf::Reads(heats, been_there), true),
+    ];
+    for (by, rests) in cases {
+        let still = Plan::new(model.layers, Vec::new());
+        let executor = Executor::new(
+            machine.clone(),
+            model,
+            Transition::default(),
+            still,
+            held.clone(),
+        );
+        let mut ledger = Ledger::new(vec![1, 3], executor.unwrap());
+        settle(&mut ledger);
+        let (beside, asks, _answers) = Beside::listening();
+        let mut planned = Planned {
+            range: 0..LAYERS as usize,
+            experts: model.experts,
+            sizes: Sizes::default(),
+            memory: Vec::new(),
+            cards: vec![Vec::new(); CARDS as usize],
+            ledger,
+            later: VecDeque::new(),
+            marked: (0, Vec::new()),
+            coming: Vec::new(),
+            landed: Vec::new(),
+            planner: beside,
+            by,
+            log: Log::default(),
+            changed: false,
+        };
+        assert!(planned.go_by((transition.clone(), plan.clone())));
+        assert_eq!(planned.log.plans, count(1));
+        assert_eq!(planned.planner.planning(), rests);
+        assert!(planned.planner.answer().is_none());
+        assert!(asks.try_recv().is_err(), "nothing is asked");
+    }
 }

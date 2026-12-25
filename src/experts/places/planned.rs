@@ -679,21 +679,9 @@ impl<'a> Planned<'a> {
         if self.ledger.executor().settled() {
             let planning = self.planner.planning();
             match self.planner.answer() {
-                Some((transition, plan)) => {
-                    let once = transition.clone();
-                    match self.ledger.swap(transition, plan) {
-                        Ok(()) => {
-                            tracing::debug!("a plan moves {} experts", once.moves.len());
-                            self.log.plans.0 += 1;
-                            self.log.once = once;
-                            self.end_round();
-                        }
-                        // The next would be the same as long as no step changes the heats.
-                        Err(err) => {
-                            tracing::error!("a plan is not taken: {err}");
-                            rest = true;
-                        }
-                    }
+                Some(moves) => {
+                    // The next would be the same as long as no step changes the heats.
+                    rest = !self.go_by(moves);
                     self.carry_out(state)?;
                 }
                 None => rest = planning && !self.planner.planning(),
@@ -724,9 +712,22 @@ impl<'a> Planned<'a> {
         Layouts::new(&held, Layers(layers), self.experts, self.cards.len())
     }
 
+    /// Has the executor make the moves of `transition` and go by `plan` then; gives whether it takes them.
+    fn go_by(&mut self, (transition, plan): (Transition, Plan)) -> bool {
+        let once = transition.clone();
+        if let Err(err) = self.ledger.swap(transition, plan) {
+            tracing::error!("a plan is not taken: {err}");
+            return false;
+        }
+        tracing::debug!("a plan moves {} experts", once.moves.len());
+        self.log.plans.0 += 1;
+        self.log.once = once;
+        self.end_round();
+        true
+    }
+
     /// Ends readying where the plan taken last leads to a layout the planner was asked from before.
     fn end_round(&mut self) {
-        // TODO: test this and its call in replan on the CPU.
         let HeatsOf::Reads(_, layouts) = &mut self.by else {
             return;
         };
