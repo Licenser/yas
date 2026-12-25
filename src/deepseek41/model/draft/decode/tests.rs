@@ -8,7 +8,6 @@ use crate::payoff::{Chooser, Phase, Plan};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
-use std::slice;
 
 /// Room for a test's tokens and the drafts ahead of them.
 const CONTEXT: TokenCount = TokenCount(64);
@@ -157,35 +156,44 @@ fn on_card<'a>(tiny: &Reference, draft: &'a Reference, model: &Model, gpu: &'a G
     Drafter::load(draft.gguf(), &config, model.vocab(), Some(gpu)).unwrap()
 }
 
-/// A drafter on the GPU that runs the model drafts from what the passes leave there, a prompt's in
-/// one pass or several and a step's with drafts kept and refused, as one in memory beside the model
-/// in memory.
+/// Of steps with drafts kept and refused a drafter keeps what one keeps that read each token alone,
+/// also once its windows' rings went round: their next blocks have the same bits.
 #[test]
-fn a_drafter_reads_the_passes_on_its_gpu_as_in_memory() {
+fn a_drafter_keeps_nothing_of_refused_drafts() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (in_memory, spark) = tiny(&tiny_model, &draft_model);
-    let tokens = tokens();
-    let drafts = |model: &Model, drafter: &Drafter| {
+    let (model, spark) = tiny(&tiny_model, &draft_model);
+    let vocab = u32::try_from(model.vocab()).unwrap();
+    let mut read = tokens()[..5].to_vec();
+    let started = |plan| {
         let mut sequence = model.sequence();
-        let mut drafting = Drafting::new(drafter, Chooser::Always(Plan::Count(3)), CONTEXT);
-        drafting.read(model, &mut sequence, &tokens[..6]).unwrap();
-        let steps = tokens[6..].iter().map(|token| {
-            let next = drafting.next(model, &mut sequence, *token, Phase::Answer, Needs::All);
-            next.unwrap();
-            drafting.ahead().to_vec()
-        });
-        steps.collect::<Vec<_>>()
+        let mut drafting = Drafting::new(&spark, Chooser::Always(plan), CONTEXT);
+        drafting.read(&model, &mut sequence, &read).unwrap();
+        (sequence, drafting)
     };
-    let want = drafts(&in_memory, &spark);
-    for gpu in one_card() {
-        for pass in [CONTEXT, TokenCount(4)] {
-            let gpus = slice::from_ref(&*gpu);
-            let config = tiny_model.config();
-            let model = Model::load(tiny_model.gguf(), config, gpus, pass, None).unwrap();
-            let drafter = on_card(&tiny_model, &draft_model, &model, &gpus[0]);
-            assert_eq!(drafts(&model, &drafter), want, "passes of {pass:?}");
+    let (mut sequence, mut drafting) = started(Plan::Count(5));
+    let (mut plain, mut alone) = started(Plan::Count(0));
+    let mut kept = 0;
+    for step in 0..24 {
+        // Three steps of five go on with the first draft.
+        let draft = drafting.ahead().first().filter(|_| step % 5 < 3);
+        kept += usize::from(draft.is_some());
+        let token = draft.copied().unwrap_or(TokenId((31 * step + 3) % vocab));
+        for (drafting, sequence) in [(&mut drafting, &mut sequence), (&mut alone, &mut plain)] {
+            let next = drafting.next(&model, sequence, token, Phase::Answer, Needs::All);
+            next.unwrap();
         }
+        read.push(token);
+        let mut straight = model.sequence();
+        model.forward(&read, &mut straight);
+        let block = |memory: &mut DraftMemory| {
+            let draft = spark.draft_next(&model, &straight, TokenId(step), memory, &WHOLE);
+            let draft = draft.expect("a block after a read");
+            (draft.tokens.clone(), bits(&draft.logits()))
+        };
+        let got = block(&mut drafting.memory);
+        assert_eq!(got, block(&mut alone.memory), "step {step}");
     }
+    assert!((1..24).contains(&kept), "drafts kept and refused");
 }
 
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that
