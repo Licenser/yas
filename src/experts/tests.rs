@@ -20,6 +20,7 @@ use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
 use crate::pass::length::SLACK;
 use crate::quant::WeightType;
+use crate::quant::stq::Rate;
 use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -1295,6 +1296,17 @@ thread_local! {
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };
 
+    /// As [`IN_MEMORY`], in STQ at several rates, whose sums are finished in runs of several tasks, or some of each.
+    static STQ_IN_MEMORY: Laid<'static> = {
+        let kind = |words: usize| NumberFormat::STQ(Rate::new(u8::try_from(words).unwrap()).unwrap());
+        let file = drawn_hidden(24, [256, 512], |e| {
+            let [gate, up, down] = [24 + 2 * e, 40, 64 - 2 * e].map(kind);
+            let rows = NumberFormat::IQ2_XXS;
+            [[gate, up, down], [gate, rows, down], [rows, up, rows], [rows, rows, down]][e % 4]
+        });
+        Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
+    };
+
     /// Layers in memory, their experts of floats, in int8 and some of either.
     static LAYERS: [Laid<'static>; 3] = LAYER_FILES.map(|file| drawn_on(file, [], |_| MEMORY));
 }
@@ -1311,7 +1323,7 @@ proptest! {
         weights in vec(-2.0_f32..2.0, 3 * 8),
         x in vec(-1.0_f32..1.0, 3 * 256),
         start in vec(-1.0_f32..1.0, 3 * 256),
-        layer in select(vec![&IN_MEMORY, &BLOCKS_IN_MEMORY]),
+        layer in select(vec![&IN_MEMORY, &BLOCKS_IN_MEMORY, &STQ_IN_MEMORY]),
     ) {
         layer.with(|Laid { moe, .. }| {
             let routes: Vec<Vec<Choice>> = (picked.iter().enumerate())

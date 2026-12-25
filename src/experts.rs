@@ -2275,6 +2275,7 @@ impl<'a> Moe<'a> {
         // Chunks of a block of inner rows where the down takes its input in blocks, else one chunk.
         let inner_chunks = unset::<(RowChunks, Option<Q8Blocks>)>(held.len());
         let down_tokens = unset::<Tokens>(held.len());
+        let runs = Runs::of(held);
         let mut kept = PRODUCTS.take();
         let outs = products_in(&mut kept, held);
         let job = Steps::default();
@@ -2299,34 +2300,28 @@ impl<'a> Moe<'a> {
                     }
                     Step::Inner { expert: e, rows } => {
                         let (group, matrices) = &held[e];
-                        let (inner, down) = (matrices.inner(), &matrices.down);
                         let (tokens, up_tokens) = job.wait(&prepared[e], spin_loop);
-                        let tokens = [tokens, up_tokens.as_ref().unwrap_or(tokens)];
-                        let (first, count) = (rows.start, rows.len());
-                        let activation = self.routed.activation(group[0].0);
-                        activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
+                        let inner = InnerRows {
+                            matrices,
+                            tokens: [tokens, up_tokens.as_ref().unwrap_or(tokens)],
+                            group,
+                            activation: self.routed.activation(group[0].0),
+                            outs: &outs[e],
+                        };
                         // The task that completes a chunk prepares it as the down's input.
                         let (chunks, blocks) = job.wait(&inner_chunks[e], spin_loop);
-                        chunks.written(rows, |chunk| {
-                            let picks = group.len();
-                            let by_row = outs[e][0].read(chunk.start * picks..chunk.end * picks);
-                            let h = by_token(&by_row, chunk.len(), picks);
-                            let tokens = match blocks {
-                                Some(blocks) => {
-                                    let tokens = blocks.round(chunk.start / BLOCK, &h);
-                                    tokens.map(Tokens::Quantized)
-                                }
-                                None => Some(down.prepare(hidden[e].get_or_init(|| h))),
-                            };
+                        let complete = |chunk| {
+                            let tokens = inner.tokens_of(chunk, blocks.as_ref(), &hidden[e]);
                             if let Some(tokens) = tokens {
                                 let _ = down_tokens[e].set(tokens);
                             }
-                        });
+                        };
+                        let written = |rows| chunks.written(rows, complete);
+                        inner.run(rows, runs.inner(e), written);
                     }
                     Step::Down { expert: e, rows } => {
-                        let down = held[e].1.down;
                         let tokens = job.wait(&down_tokens[e], spin_loop);
-                        multiply_rows(down, rows.start, rows.len(), tokens, &outs[e][1]);
+                        down_rows(&held[e].1.down, rows, tokens, runs.down(e), &outs[e][1]);
                         downs.one_done();
                     }
                     Step::Add(add) => {
@@ -2532,6 +2527,38 @@ fn adds_of<'o>(
     adds
 }
 
+/// The one of the inner `matrices` whose rows are cut for all: one that is finished in runs, where there is any.
+fn inner_cut<'m, 'a>(matrices: &'m Matrices<Matrix<'a>>) -> &'m Matrix<'a> {
+    let inner = matrices.inner();
+    let in_runs = inner.iter().find(|matrix| matrix.finished().is_some());
+    in_runs.unwrap_or(&inner[0])
+}
+
+/// The inner rows and the down rows of each expert that wait for the last of their run's sums.
+struct Runs(Vec<[Option<RowChunks>; 2]>);
+
+impl Runs {
+    /// Those of the experts `held`, an empty list where every matrix gives its products at once, so that a pass
+    /// pays for them only where it uses them.
+    fn of(held: &[(&[Pick], Matrices<Matrix>)]) -> Self {
+        let mut matrices = held.iter().flat_map(|(_, matrices)| matrices.iter());
+        if matrices.all(|matrix| matrix.finished().is_none()) {
+            return Self(Vec::new());
+        }
+        let runs = |matrix: &Matrix| Some(RowChunks::new(matrix.rows(), matrix.finished()?));
+        let runs = held.iter().map(|(_, m)| [inner_cut(m), &m.down].map(runs));
+        Self(runs.collect())
+    }
+
+    fn inner(&self, expert: usize) -> Option<&RowChunks> {
+        self.0.get(expert)?[0].as_ref()
+    }
+
+    fn down(&self, expert: usize) -> Option<&RowChunks> {
+        self.0.get(expert)?[1].as_ref()
+    }
+}
+
 /// The steps of the job of the experts `held` in memory, each expert's inner rows before any
 /// down rows.
 fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
@@ -2539,8 +2566,8 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
     let all = (held.iter()).flat_map(|(group, m)| m.iter().map(|m| (*m, tokens(group))));
     let split = Split::new(all);
     let mut steps: Vec<Step> = (0..held.len()).map(Step::Prepare).collect();
-    // A task's limits count the gate alone: with the up beside it, it reads about twice as much.
-    let inners: Vec<_> = (held.iter().map(|(group, m)| (m.inner()[0], tokens(group)))).collect();
+    // A task's limits count one inner matrix: with the other beside it, it reads about twice as much.
+    let inners: Vec<_> = (held.iter().map(|(group, m)| (*inner_cut(m), tokens(group)))).collect();
     let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, tokens(group)))).collect();
     let inner = |(expert, rows)| Step::Inner { expert, rows };
     let down = |(expert, rows)| Step::Down { expert, rows };
@@ -2562,49 +2589,139 @@ fn traced(held: &[(&[Pick], Matrices<Matrix>)]) -> (usize, usize, usize, usize) 
     (rows, held[0].1.down.rows(), tokens, bytes)
 }
 
-/// Writes the products of `count` rows of `matrix` from row `first` on with `tokens` into `out`.
-fn multiply_rows(matrix: Matrix, first: usize, count: usize, tokens: &Tokens, out: &Floats) {
+/// Writes the [sums](Matrix::sums) of `rows` of `matrix` with `tokens` into `out`.
+fn multiply_rows(matrix: &Matrix, rows: Range<usize>, tokens: &Tokens, out: &Floats) {
+    let (first, count) = (rows.start, rows.len());
     let per_row = out.len() / matrix.rows();
     probes::rows_start(first, count, count * matrix.size().0 / matrix.rows());
     SCRATCH.with_borrow_mut(|[products, _]| {
         products.clear();
         products.resize(count * per_row, 0.0);
-        matrix.products(first, tokens, products);
+        matrix.sums(first, tokens, products);
         out.write(first * per_row, products);
     });
     probes::rows_done(first);
 }
 
-/// Writes into `out` the products of `count` rows of each `inner` matrix from row `first` on with its
-/// `tokens`, activated and weighted by the picks of `group`, a token of it each.
-fn activate_rows(
-    inner: &[Matrix],
-    first: usize,
-    count: usize,
-    tokens: [&Tokens; 2],
-    group: &[Pick],
-    activation: Activation,
+/// Writes the products of `rows` of `down` with `tokens` into `out`, those of a run with the last of its sums where
+/// `runs` wait for them.
+fn down_rows(
+    down: &Matrix,
+    rows: Range<usize>,
+    tokens: &Tokens,
+    runs: Option<&RowChunks>,
     out: &Floats,
 ) {
-    let per_row = group.len();
-    let row_bytes = |matrix: &Matrix| matrix.size().0 / matrix.rows();
-    probes::rows_start(
-        first,
-        count,
-        count * inner.iter().map(row_bytes).sum::<usize>(),
-    );
-    SCRATCH.with_borrow_mut(|scratch| {
-        for ((matrix, tokens), products) in inner.iter().zip(tokens).zip(&mut *scratch) {
-            products.clear();
-            products.resize(count * per_row, 0.0);
-            matrix.products(first, tokens, products);
-        }
-        let [products, ups] = scratch;
-        let weights = group.iter().map(|(_, _, weight)| *weight);
-        activation.apply_by_row(products, ups, weights);
-        out.write(first * per_row, products);
+    multiply_rows(down, rows.clone(), tokens, out);
+    let Some(runs) = runs else { return };
+    let tokens = out.len() / down.rows();
+    runs.written(rows, |run| {
+        SCRATCH.with_borrow_mut(|[products, _]| {
+            out.read_into(run.start * tokens..run.end * tokens, products);
+            down.finish(run.start, tokens, products);
+            out.write(run.start * tokens, products);
+        });
     });
-    probes::rows_done(first);
+}
+
+/// What the tasks of an expert's inner rows share.
+struct InnerRows<'s> {
+    matrices: &'s Matrices<Matrix<'s>>,
+    /// Those of each inner matrix.
+    tokens: [&'s Tokens<'s>; 2],
+    /// The expert's picks, a token each.
+    group: &'s [Pick],
+    activation: Activation,
+    /// The expert's [`products`].
+    outs: &'s [Floats<'s>; 2],
+}
+
+impl InnerRows<'_> {
+    /// Writes the products of `rows`, activated and weighted by their picks, those of a run with the last of its
+    /// sums where `runs` wait for them, and calls `written` with the rows that are there.
+    fn run(
+        &self,
+        rows: Range<usize>,
+        runs: Option<&RowChunks>,
+        mut written: impl FnMut(Range<usize>),
+    ) {
+        let Some(runs) = runs else {
+            self.multiply(rows.clone());
+            return written(rows);
+        };
+        let matrices = self.matrices.inner().iter().zip(self.tokens);
+        for (at, (matrix, tokens)) in matrices.enumerate() {
+            multiply_rows(matrix, rows.clone(), tokens, &self.sums(at));
+        }
+        runs.written(rows, |run| {
+            self.finish(run.clone());
+            written(run);
+        });
+    }
+
+    fn multiply(&self, rows: Range<usize>) {
+        let (first, count) = (rows.start, rows.len());
+        let row_bytes = |matrix: &Matrix| matrix.size().0 / matrix.rows();
+        let bytes = count * self.matrices.inner().iter().map(row_bytes).sum::<usize>();
+        probes::rows_start(first, count, bytes);
+        SCRATCH.with_borrow_mut(|scratch| {
+            let matrices = self.matrices.inner().iter().zip(self.tokens);
+            for ((matrix, tokens), products) in matrices.zip(&mut *scratch) {
+                products.clear();
+                products.resize(count * self.group.len(), 0.0);
+                matrix.products(first, tokens, products);
+            }
+            self.activate(first, scratch);
+        });
+        probes::rows_done(first);
+    }
+
+    /// Makes the sums of the run `rows` their products.
+    fn finish(&self, rows: Range<usize>) {
+        let tokens = self.group.len();
+        SCRATCH.with_borrow_mut(|scratch| {
+            let matrices = self.matrices.inner().iter().zip(&mut *scratch);
+            for (at, (matrix, products)) in matrices.enumerate() {
+                let sums = self.sums(at);
+                sums.read_into(rows.start * tokens..rows.end * tokens, products);
+                matrix.finish(rows.start, tokens, products);
+            }
+            self.activate(rows.start, scratch);
+        });
+    }
+
+    /// The sums of inner matrix `at`: the activated products take the place of the first one's.
+    fn sums(&self, at: usize) -> Floats<'_> {
+        let len = self.matrices.down.cols() * self.group.len();
+        Floats(&self.outs[0].0[at * len..][..len])
+    }
+
+    /// Writes the activated `products` of each matrix's rows from `first` on.
+    fn activate(&self, first: usize, [products, ups]: &mut [Vec<f32>; 2]) {
+        let weights = self.group.iter().map(|(_, _, weight)| *weight);
+        self.activation.apply_by_row(products, ups, weights);
+        self.outs[0].write(first * self.group.len(), products);
+    }
+
+    /// The tokens that the down matrix multiplies, once the activated products of the last chunk are written, of which
+    /// `chunk` is one: rounded into `blocks` chunk by chunk, or prepared whole from `hidden`.
+    fn tokens_of<'h>(
+        &self,
+        chunk: Range<usize>,
+        blocks: Option<&Q8Blocks>,
+        hidden: &'h OnceLock<Vec<f32>>,
+    ) -> Option<Tokens<'h>> {
+        let tokens = self.group.len();
+        let by_row = self.outs[0].read(chunk.start * tokens..chunk.end * tokens);
+        let h = by_token(&by_row, chunk.len(), tokens);
+        match blocks {
+            Some(blocks) => {
+                let rounded = blocks.round(chunk.start / BLOCK, &h);
+                rounded.map(Tokens::Quantized)
+            }
+            None => Some(self.matrices.down.prepare(hidden.get_or_init(|| h))),
+        }
+    }
 }
 
 thread_local! {
@@ -2631,16 +2748,26 @@ impl Floats<'_> {
 
     /// The floats `at`.
     fn read(&self, at: Range<usize>) -> Vec<f32> {
-        (self.0[at].iter())
-            .map(|value| f32::from_bits(value.load(Ordering::Relaxed)))
-            .collect()
+        let mut values = Vec::new();
+        self.read_into(at, &mut values);
+        values
+    }
+
+    /// Has `values` hold the floats `at`.
+    fn read_into(&self, at: Range<usize>, values: &mut Vec<f32>) {
+        values.clear();
+        let floats = self.0[at].iter();
+        values.extend(floats.map(|value| f32::from_bits(value.load(Ordering::Relaxed))));
     }
 }
 
-/// How many activated products and how many down products an expert held in memory has
-/// for its tokens.
-fn products((group, Matrices { down, .. }): &(&[Pick], Matrices<Matrix>)) -> [usize; 2] {
-    [down.cols(), down.rows()].map(|rows| rows * group.len())
+/// How many activated products, with the sums of the other inner matrix behind them where the inner ones are
+/// finished in runs, and how many down products an expert held in memory has for its tokens.
+fn products((group, matrices): &(&[Pick], Matrices<Matrix>)) -> [usize; 2] {
+    let in_runs = inner_cut(matrices).finished().is_some();
+    let inner = if in_runs { matrices.inner().len() } else { 1 };
+    let down = &matrices.down;
+    [inner * down.cols(), down.rows()].map(|rows| rows * group.len())
 }
 
 /// How many products the experts `held` have in all.

@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 /// Rows of a tile, and its columns.
 const SIDE: usize = 16;
 
+/// How many rows are summed together: those of two tiles.
+pub const SUMMED: usize = 2 * SIDE;
+
 /// How many 16-bit words a tile takes, which is the bits of 16 weights: an even number from 24 to 64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
@@ -255,7 +258,7 @@ impl<'a> Stq<'a> {
         let runs = out.chunks_exact_mut(TURNED * self.cols);
         for (run, scales) in runs.zip(self.row_scales.as_chunks::<TURNED>().0) {
             for col in 0..self.cols {
-                finish(&mut run[col..], self.cols, scales);
+                turn(&mut run[col..], self.cols, scales);
             }
         }
     }
@@ -287,21 +290,46 @@ impl<'a> Stq<'a> {
     }
 
     fn products_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        self.sums_by(kernel, first, tokens, out);
+        self.finish(first, tokens.count(), out);
+    }
+
+    /// Fills `out` with the sums that [`Stq::finish`] makes the products of the rows from `first` on, a row's
+    /// for each of `tokens` together, as many rows as `out` holds.
+    ///
+    /// # Panics
+    ///
+    /// When `tokens` are not as wide as the matrix, or the rows are not whole runs of [`SUMMED`] of its rows.
+    pub fn sums(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        self.sums_by(product::kernel(), first, tokens, out);
+    }
+
+    fn sums_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
         assert_eq!(tokens.cols(), self.cols, "tokens for the matrix");
-        let count = tokens.count();
+        let summed = SUMMED * tokens.count();
+        let whole = first.is_multiple_of(SUMMED) && out.len().is_multiple_of(summed);
+        assert!(whole, "whole runs of {SUMMED} rows");
+        let bytes = SUMMED / SIDE * (self.cols / SIDE) * self.rate.tile_bytes();
+        let tiles = self.tiles.chunks_exact(bytes).skip(first / SUMMED);
+        for (tiles, out) in tiles.zip(out.chunks_exact_mut(summed)) {
+            kernel(self.rate, tiles, tokens, out);
+        }
+    }
+
+    /// Makes the [`Stq::sums`] in `out` of the rows from `first` on, `count` tokens a row, their products.
+    ///
+    /// # Panics
+    ///
+    /// When the rows are not whole runs of [`TURNED`] of the matrix's.
+    pub fn finish(&self, first: usize, count: usize, out: &mut [f32]) {
         let run = TURNED * count;
         let whole = first.is_multiple_of(TURNED) && out.len().is_multiple_of(run);
         assert!(whole, "whole runs of {TURNED} rows");
         let scales = &self.row_scales[first..][..out.len() / count];
-        let two_rows = 2 * self.cols / SIDE * self.rate.tile_bytes();
-        let tiles = self.tiles.chunks_exact(two_rows).skip(first / (2 * SIDE));
-        for (tiles, out) in tiles.zip(out.chunks_exact_mut(2 * SIDE * count)) {
-            kernel(self.rate, tiles, tokens, out);
-        }
         let runs = out.chunks_exact_mut(run);
         for (run, scales) in runs.zip(scales.as_chunks::<TURNED>().0) {
             for token in 0..count {
-                finish(&mut run[token..], count, scales);
+                turn(&mut run[token..], count, scales);
             }
         }
     }
@@ -321,7 +349,7 @@ impl<'a> Stq<'a> {
 }
 
 /// Rotates and scales a value of each row of a run, which lie `stride` apart.
-fn finish(run: &mut [f32], stride: usize, scales: &[[u8; 2]; TURNED]) {
+fn turn(run: &mut [f32], stride: usize, scales: &[[u8; 2]; TURNED]) {
     let mut values: [f32; TURNED] = std::array::from_fn(|row| run[row * stride]);
     rotate(&mut values);
     scale(&mut values, scales);

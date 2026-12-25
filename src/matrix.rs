@@ -58,6 +58,17 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
+impl Tokens<'_> {
+    /// How many tokens of `cols` values there are.
+    fn count(&self, cols: usize) -> usize {
+        match self {
+            Self::Quantized(tokens) => tokens.len(),
+            Self::Rotated(tokens) => tokens.count(),
+            Self::Floats(x) => x.len() / cols,
+        }
+    }
+}
+
 /// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks.
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
@@ -88,7 +99,7 @@ impl Split {
         Split { threads, per_task }
     }
 
-    /// Each task's matrix and rows, whole runs of those that multiply together.
+    /// Each task's matrix and rows, whole runs of those that are summed together.
     #[must_use]
     pub fn cut(self, matrices: &[(Matrix, TokenCount)]) -> Vec<(usize, Range<usize>)> {
         let work =
@@ -100,7 +111,7 @@ impl Split {
             let mut first = 0;
             while first < matrix.rows() {
                 let rows = (self.share(left) / work).max(1);
-                let rows = rows.next_multiple_of(matrix.layout.together());
+                let rows = rows.next_multiple_of(matrix.layout.summed());
                 let rows = rows.min(matrix.rows() - first);
                 tasks.push((at, first..first + rows));
                 first += rows;
@@ -192,11 +203,11 @@ impl Layout {
         self.size().0 / self.rows
     }
 
-    /// How many rows multiply together, from a multiple of as many on.
-    fn together(&self) -> usize {
+    /// How many rows are summed together, from a multiple of as many on.
+    fn summed(&self) -> usize {
         match self.form {
             Form::Rows(_) => 1,
-            Form::Stq(_) => TURNED,
+            Form::Stq(_) => stq::SUMMED,
         }
     }
 
@@ -657,21 +668,50 @@ impl<'a> Matrix<'a> {
     /// # Panics
     ///
     /// When `tokens` were prepared for a kind that multiplies otherwise, the rows run past the
-    /// matrix's, or they are not whole runs of those that multiply together.
+    /// matrix's, or they are not whole runs of those that are finished together.
     pub fn products(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        self.sums(first, tokens, out);
+        self.finish(first, tokens.count(self.layout.cols), out);
+    }
+
+    /// How many rows, from a multiple of as many on, [`Matrix::finish`] makes products of together, where
+    /// [`Matrix::sums`] gives none yet.
+    #[must_use]
+    pub fn finished(&self) -> Option<usize> {
+        match self.layout.form {
+            Form::Rows(_) => None,
+            Form::Stq(_) => Some(TURNED),
+        }
+    }
+
+    /// Makes the [`Matrix::sums`] in `out` of the rows from `first` on, `count` tokens a row, their products.
+    ///
+    /// # Panics
+    ///
+    /// When the rows run past the matrix's, or are not whole runs of those that are finished together.
+    pub fn finish(&self, first: usize, count: usize, out: &mut [f32]) {
+        if let Form::Stq(rate) = self.layout.form {
+            self.as_stq(rate).finish(first, count, out);
+        }
+    }
+
+    /// Fills `out` as [`Matrix::products`], but with sums where the rows are yet to be
+    /// [finished](Matrix::finished).
+    ///
+    /// # Panics
+    ///
+    /// When `tokens` were prepared for a kind that multiplies otherwise, the rows run past the
+    /// matrix's, or they are not whole runs of those that are summed together.
+    pub fn sums(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
         let cols = self.layout.cols;
-        let count = match tokens {
-            Tokens::Quantized(tokens) => tokens.len(),
-            Tokens::Rotated(tokens) => tokens.count(),
-            Tokens::Floats(x) => x.len() / cols,
-        };
+        let count = tokens.count(cols);
         assert!(
             first + out.len() / count <= self.layout.rows,
             "rows of the matrix"
         );
         let (product, row_bytes) = match (self.layout.form, tokens) {
             (Form::Stq(rate), Tokens::Rotated(tokens)) => {
-                return self.as_stq(rate).products(first, tokens, out);
+                return self.as_stq(rate).sums(first, tokens, out);
             }
             (Form::Rows(rows), _) => (rows.product, rows.row_bytes),
             (Form::Stq(_), _) => panic!("tokens prepared for another matrix"),
@@ -737,7 +777,7 @@ impl<'a> Matrix<'a> {
     fn spread(&self, count: usize, tokens: &Tokens, out: &mut [f32]) {
         let each = TokenCount::of(count);
         let split = Split::new([(*self, each)]);
-        let mut rest = out;
+        let mut rest = &mut *out;
         let tasks = split.cut(&[(*self, each)]).into_iter().map(|(_, rows)| {
             let (out, after) = mem::take(&mut rest).split_at_mut(rows.len() * count);
             rest = after;
@@ -745,9 +785,15 @@ impl<'a> Matrix<'a> {
         });
         crew().for_each(tasks.collect(), |(rows, out)| {
             probes::rows_start(rows.start, rows.len(), rows.len() * self.layout.row_bytes());
-            self.products(rows.start, tokens, out);
+            self.sums(rows.start, tokens, out);
             probes::rows_done(rows.start);
         });
+        if let Some(rows) = self.finished() {
+            let runs = out.chunks_mut(rows * count).enumerate();
+            crew().for_each(runs.collect(), |(run, out)| {
+                self.finish(run * rows, count, out);
+            });
+        }
     }
 }
 

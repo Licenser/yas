@@ -280,8 +280,8 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// A matrix in STQ gives the bits of its format's products, in tasks of whole runs of rows, whether its
-    /// scales lie apart from its tiles, as in a file, or right behind them, as in memory.
+    /// A matrix in STQ gives the bits of its format's products, whole or summed task by task and finished then,
+    /// whether its scales lie apart from its tiles, as in a file, or right behind them, as in memory.
     #[test]
     fn a_matrix_in_stq_multiplies_wherever_its_scales_lie(
         words in 12_u8..=32,
@@ -311,9 +311,17 @@ proptest! {
                     prop_assert_eq!(bits(got[t * rows + r]), bits(*want));
                 }
             }
-            let each = TokenCount::of(count);
-            let tasks = Split::new([(matrix, each)]).cut(&[(matrix, each)]);
-            prop_assert!(tasks.iter().all(|(_, rows)| rows.start.is_multiple_of(TURNED)));
+            let (each, tokens) = (TokenCount::of(count), matrix.prepare(&x));
+            let mut by_task = vec![f32::NAN; want.len()];
+            for (_, rows) in Split::of(0, 1).cut(&[(matrix, each)]).into_iter().rev() {
+                matrix.sums(rows.start, &tokens, &mut by_task[rows.start * count..rows.end * count]);
+            }
+            matrix.finish(0, count, &mut by_task);
+            let mut spread = vec![f32::NAN; want.len()];
+            matrix.spread(count, &tokens, &mut spread);
+            for got in [by_task, spread] {
+                prop_assert!(got.iter().zip(&want).all(|(a, b)| bits(*a) == bits(*b)));
+            }
         }
     }
 }
