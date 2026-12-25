@@ -848,6 +848,13 @@ pub(crate) enum Grouped<K = Entry> {
     Tiles,
 }
 
+/// The kernels of matrices that tokens pick from a table: for a few tokens, and for one whose picks read one row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpreadPicked<K = Entry> {
+    pub(crate) few: K,
+    pub(crate) single: K,
+}
+
 /// How a GPU multiplies a few tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
@@ -878,9 +885,10 @@ pub(crate) enum Few<K = Entry> {
         /// Eight, for the floats of [`Grouped::Whole`] or else of [`Int8`]'s tiles.
         whole: K,
         /// Four, of the matrices that tokens pick from a table on the GPU, for the floats of the
-        /// single-token kernels; and for one token whose picks read one row.
-        picked: K,
-        picked_single: K,
+        /// single-token kernels.
+        picked: SpreadPicked<K>,
+        /// As `picked` with eight rows a warp, for rows whose steps eight lanes do not divide.
+        picked_narrow: SpreadPicked<K>,
         /// A warp to one, of the picked matrices of [`Int8::picked`], each block several of that
         /// kernel's in turn.
         picked_rounds: K,
@@ -906,8 +914,14 @@ macro_rules! few_bit {
                     two: $matrix::[<INT8_SPREAD_ $kind _2>],
                     eight: $matrix::[<INT8_SPREAD_ $kind _8>],
                     whole: $matrix::[<INT8_SPREAD_ $sums _ $kind>],
-                    picked: $matrix::[<INT8_SPREAD_PICKED_ $kind>],
-                    picked_single: $matrix::[<INT8_SPREAD_PICKED_ $kind _1>],
+                    picked: crate::backend::SpreadPicked {
+                        few: $matrix::[<INT8_SPREAD_PICKED_ $kind>],
+                        single: $matrix::[<INT8_SPREAD_PICKED_ $kind _1>],
+                    },
+                    picked_narrow: crate::backend::SpreadPicked {
+                        few: $matrix::[<INT8_SPREAD_PICKED_NARROW_ $kind>],
+                        single: $matrix::[<INT8_SPREAD_PICKED_NARROW_ $kind _1>],
+                    },
                     picked_rounds: $matrix::[<INT8_PICKED_ $kind _ROUNDS>],
                     tables: crate::backend::[<$kind _TABLES>],
                 }

@@ -1,4 +1,4 @@
-use super::{Kind, Picked, PickedBy, ROWS, rounds_of};
+use super::{Kind, Picked, PickedBy, rounds_of};
 use crate::gpu::in_turn;
 use crate::gpu::tests::assert_picked_as_alone;
 use crate::model_files::NumberFormat;
@@ -106,9 +106,8 @@ fn of(tokens: usize, picked: Picked) -> Picked {
 }
 
 /// Experts' matrices go to the kernels that the models run fastest with: one token's own kernels
-/// spread Flash-Next's gates and ups and pack its downs of few bits; Nano's ups keep the few tokens' kernel, as
-/// the mixer beside them would come before the products that wait for them. Rows of 4096 columns or
-/// more take a warp each for one token, and in the types of few bits for several.
+/// spread Flash-Next's gates and ups and pack its downs of few bits, and the ups of Mistral 5 spread in the types of
+/// few bits. Rows of 4096 columns or more take a warp each for one token, and in the types of few bits for several.
 #[test]
 fn experts_take_the_kernels_that_suit_their_layer() {
     let packed = |lanes| PickedBy::Packed {
@@ -125,9 +124,8 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (FLASH_NEXT_DOWNS, Q8_0, packed(4)),
         (DEEPSEEK_DOWNS, IQ3_XXS, packed(4)),
         (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(2)),
-        (NANO_UPS, IQ2_S, packed(4)),
-        (of(2, NANO_UPS), IQ2_S, packed(4)),
-        (of(3, NANO_UPS), IQ2_S, packed(2)),
+        (NANO_UPS, Q2_K, packed(4)),
+        (of(2, NANO_UPS), Q2_K, packed(4)),
         (of(3, NANO_UPS), Q2_K, packed(2)),
         (of(8, NANO_UPS), IQ4_NL, packed(4)),
         (NANO_DOWNS, IQ2_S, PickedBy::Rows),
@@ -145,15 +143,17 @@ fn experts_take_the_kernels_that_suit_their_layer() {
     ] {
         assert_eq!(picked.by(kind, ROOM), by, "{picked:?} of {kind:?}");
     }
-    for (picked, one) in [
-        (FLASH_NEXT_GATES, true),
-        (of(2, FLASH_NEXT_GATES), false),
-        (FLASH_UPS, true),
-        (of(8, FLASH_UPS), false),
+    for (picked, one, four_lanes) in [
+        (FLASH_NEXT_GATES, true, false),
+        (of(2, FLASH_NEXT_GATES), false, false),
+        (FLASH_UPS, true, false),
+        (of(8, FLASH_UPS), false, false),
+        (NANO_UPS, true, true),
+        (of(3, NANO_UPS), false, true),
     ] {
         let by = picked.by(IQ2_S, ROOM);
         assert!(
-            matches!(by, PickedBy::Spread { single, .. } if single == one),
+            matches!(by, PickedBy::Spread { single, narrow, .. } if (single, narrow) == (one, four_lanes)),
             "{picked:?} by {by:?}"
         );
     }
@@ -198,12 +198,14 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
     let spreads = |picked: Picked, room| matches!(picked.by(IQ2_S, room), PickedBy::Spread { .. });
     assert!(spreads(FLASH_NEXT_GATES, shared));
     assert!(!spreads(FLASH_NEXT_GATES, shared - 1));
-    let rows = FLASH_NEXT_GATES.rows + ROWS / 2;
-    let uneven = Picked {
-        rows,
-        ..FLASH_NEXT_GATES
-    };
-    assert!(!spreads(uneven, ROOM));
+    // Eight lanes make four rows of a warp, four lanes eight.
+    for (picked, part) in [(FLASH_NEXT_GATES, 2), (NANO_UPS, 4)] {
+        let uneven = Picked {
+            rows: picked.rows + part,
+            ..picked
+        };
+        assert!(!spreads(uneven, ROOM), "{uneven:?}");
+    }
 }
 
 /// One token's downs of Flash-Next are the floats of their own single-token kernels, in the types its

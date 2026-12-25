@@ -352,8 +352,8 @@ proptest! {
         one_row: bool,
         awaited: bool,
         runs in 1..=2_usize,
-        rows in (1..20_usize).prop_map(|warps| warps * 4),
-        cols in select(vec![1536_usize, 2048, 2560, 3072, 3584]),
+        rows in (1..20_usize).prop_map(|warps| warps * 8),
+        cols in select(vec![768_usize, 1024, 1280, 1536, 2048, 2560, 3584]),
         seed in any::<u64>(),
     ) {
         let Some(architecture) = architecture else { return Ok(()) };

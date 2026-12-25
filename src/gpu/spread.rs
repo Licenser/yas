@@ -8,7 +8,7 @@ use super::{
     Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
     TokenPicks, int8_row_bytes,
 };
-use crate::backend::{Few, Grouped, Levels, Warps};
+use crate::backend::{Few, Grouped, Levels, SpreadPicked, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
 use crate::quant::WeightType;
@@ -96,9 +96,9 @@ struct Spreading<'a> {
 /// The kernels that spread matrices of one type that tokens pick from a table on the GPU.
 #[derive(Clone, Copy)]
 pub(super) struct SpreadsPicked<'a> {
-    pub(super) few: &'a Kernel,
-    /// For one token whose picks read one row.
-    pub(super) single: &'a Kernel,
+    pub(super) wide: &'a SpreadPicked<Kernel>,
+    /// For rows whose steps eight lanes do not divide.
+    pub(super) narrow: &'a SpreadPicked<Kernel>,
     /// Bytes of shared memory a block's tables take.
     pub(super) tables: usize,
 }
@@ -473,12 +473,12 @@ impl Gpu {
         match &self.levels_of(kind)?.few {
             Few::Rows {
                 picked,
-                picked_single,
+                picked_narrow,
                 tables,
                 ..
             } => Some(SpreadsPicked {
-                few: picked,
-                single: picked_single,
+                wide: picked,
+                narrow: picked_narrow,
                 tables: *tables,
             }),
             _ => None,

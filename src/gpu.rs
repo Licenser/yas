@@ -50,7 +50,7 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product, RowShare, Stq,
+    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product, RowShare, SpreadPicked, Stq,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -1591,15 +1591,21 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 eight,
                 whole,
                 picked,
-                picked_single,
+                picked_narrow,
                 picked_rounds,
                 tables,
             } => Few::Rows {
                 two: sharing(two, spread)?,
                 eight: sharing(eight, spread)?,
                 whole: sharing(whole, spread)?,
-                picked: sharing(picked, spread)?,
-                picked_single: sharing(picked_single, spread)?,
+                picked: SpreadPicked {
+                    few: sharing(picked.few, spread)?,
+                    single: sharing(picked.single, spread)?,
+                },
+                picked_narrow: SpreadPicked {
+                    few: sharing(picked_narrow.few, spread)?,
+                    single: sharing(picked_narrow.single, spread)?,
+                },
                 picked_rounds: load(picked_rounds)?,
                 tables,
             },
@@ -2504,9 +2510,18 @@ impl Gpu {
             };
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
             let launch = match by {
-                PickedBy::Spread { single, shared } => {
+                PickedBy::Spread {
+                    single,
+                    narrow,
+                    shared,
+                } => {
                     let spreads = spreads.expect("a type with kernels that spread");
-                    let kernel = if single { spreads.single } else { spreads.few };
+                    let kernels = if narrow { spreads.narrow } else { spreads.wide };
+                    let kernel = if single {
+                        &kernels.single
+                    } else {
+                        &kernels.few
+                    };
                     self.spread_picked((kernel, shared), (table, of), picks, rounded, runs, out)?;
                     continue;
                 }

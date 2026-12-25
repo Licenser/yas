@@ -10,9 +10,10 @@ use crate::quant::WeightType;
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
 
-/// Lanes that a row takes in the spread kernels, and rows a warp, the kernels' `PICKED_LANES`.
-const LANES: usize = 8;
-const ROWS: usize = 32 / LANES;
+/// Columns below which the spread kernels take rows whose steps eight lanes do not divide, with four lanes each;
+/// timed at 768 and 2304.
+// TODO: take 2,304 columns on Turing, where 5,120 rows of IQ2_S come 38% sooner than packed on a 2080 Ti.
+const FOUR_LANES: usize = 1536;
 
 /// Bytes of shared memory a block of the spread kernels takes past its tables and staged rows, the
 /// size of the kernels' `PickedRun`.
@@ -31,8 +32,8 @@ const BLOCKS_BESIDE: u32 = 3;
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 const WIDE: usize = 4096;
 
-/// Fewest columns that the spread kernels take, timed at 1536, 2048 and 2560.
-const NARROW: usize = 1536;
+/// Fewest columns that the spread kernels take, timed at 768, 1536, 2048 and 2560.
+const NARROW: usize = 768;
 
 /// Bytes of 256 weights, 3 bits each, from which wide rows whose last step idles are better read once for
 /// several tokens in the types with spread kernels too.
@@ -85,8 +86,13 @@ impl Kind {
 /// What multiplies [`Picked`] matrices, `single` in the kernel for one token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickedBy {
-    /// Blocks of `shared` bytes of shared memory that spread over the rows of all the matrices.
-    Spread { single: bool, shared: usize },
+    /// Blocks of `shared` bytes of shared memory that spread over the rows of all the matrices, `narrow` ones with
+    /// four lanes each.
+    Spread {
+        single: bool,
+        narrow: bool,
+        shared: usize,
+    },
     /// Blocks of one matrix's rows, `lanes` threads to each.
     Packed { single: bool, lanes: usize },
     /// Blocks of one matrix's rows, [`single_lanes`] threads to each.
@@ -170,12 +176,18 @@ impl Picked {
             RUN
         };
         let shared = tables + count / self.per_row * Sums::Single.staged_bytes(cols) + noted;
-        ((NARROW..WIDE).contains(&cols)
-            && cols.is_multiple_of(64 * LANES)
-            && rows.is_multiple_of(ROWS)
+        let narrow = !cols.is_multiple_of(64 * 8);
+        let (lanes, most) = if narrow { (4, FOUR_LANES) } else { (8, WIDE) };
+        ((NARROW..most).contains(&cols)
+            && cols.is_multiple_of(64 * lanes)
+            && rows.is_multiple_of(32 / lanes)
             && count <= MOST
             && shared <= room)
-            .then_some(PickedBy::Spread { single, shared })
+            .then_some(PickedBy::Spread {
+                single,
+                narrow,
+                shared,
+            })
     }
 }
 
