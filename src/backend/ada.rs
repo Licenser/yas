@@ -3,7 +3,7 @@
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Index, IndexWide, ManyReads, ManyRoutes, Product, Qwen4, ReadShape, Reads,
-    Rows, ScoreBlock, Stq, Warps,
+    RowShare, Rows, ScoreBlock, Stq, Warps,
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
@@ -36,6 +36,11 @@ impl Backend for Ada {
     fn joined_streams_from(&self) -> TokenCount {
         // TODO: time Ampere's count on an Ada card.
         Ampere.joined_streams_from()
+    }
+
+    fn row_share(&self) -> RowShare {
+        // TODO: Ampere's, timed on an A40; time it on an Ada card.
+        Ampere.row_share()
     }
 
     fn rows(&self) -> Rows {

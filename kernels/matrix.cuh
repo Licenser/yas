@@ -202,10 +202,17 @@ __device__ __forceinline__ void counted_float_products(int count, Value value, i
     some_float_products<N>(value, row, x, out, rows, cols);
 }
 
+// Tokens a block along the grid's second dimension takes: an even share, whole groups of `group` past one.
+__device__ __forceinline__ int token_share(int tokens, int group) {
+    const int share = (tokens + gridDim.y - 1) / gridDim.y;
+    return share > group ? (share + group - 1) / group * group : share;
+}
+
 // Tokens a warp multiplies its row of floats with at once.
 constexpr int FLOAT_TOKENS = 8;
 
-// `products<1>` for a row of floats, a warp taking `FLOAT_TOKENS` of its block's tokens at once.
+// `products<1>` for a row of floats, a warp taking `FLOAT_TOKENS` of its block's tokens at once; the blocks along
+// the grid's second dimension take a token each where they are as many, else what `token_share` gives them.
 template <typename Value>
 __device__ void float_products(Value value, int row, const float* x, float* out, int rows, int cols,
                                int tokens) {
@@ -214,8 +221,7 @@ __device__ void float_products(Value value, int row, const float* x, float* out,
         some_float_products<1>(value, row, x + t * cols, out + t * rows, rows, cols);
         return;
     }
-    const int groups = (tokens + TOKENS - 1) / TOKENS;
-    const int share = (groups + gridDim.y - 1) / gridDim.y * TOKENS;
+    const int share = token_share(tokens, FLOAT_TOKENS);
     const int begin = blockIdx.y * share, end = min(tokens, begin + share);
     for (int first = begin; first < end; first += FLOAT_TOKENS) {
         counted_float_products<FLOAT_TOKENS>(min(FLOAT_TOKENS, end - first), value, row,

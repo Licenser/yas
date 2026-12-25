@@ -51,6 +51,9 @@ pub(crate) trait Backend: Sync {
     /// it; in a shorter pass each is a launch of its own.
     fn joined_streams_from(&self) -> TokenCount;
 
+    /// How the blocks of the float row kernels share a pass's tokens.
+    fn row_share(&self) -> RowShare;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
@@ -725,6 +728,17 @@ impl Int8 {
             one_row_few: load(self.one_row_few)?,
         })
     }
+}
+
+/// How the blocks of a float row kernel share a pass's tokens, as timed with 1 to 8 tokens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowShare {
+    /// Blocks a multiprocessor takes with a token each before blocks take more tokens.
+    pub(crate) alone: u32,
+    /// Tokens a block takes before another block shares them.
+    pub(crate) tokens: u32,
+    /// Blocks a multiprocessor runs at once.
+    pub(crate) resident: u32,
 }
 
 /// How a GPU multiplies many tokens with one matrix.

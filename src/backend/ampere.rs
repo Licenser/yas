@@ -3,7 +3,7 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
-    ManyRoutes, Product, Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, few_bit,
+    ManyRoutes, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, few_bit,
     float_reads_shared, floats, head_rows, levels, reads, rotated, row_and_tiles,
 };
 use crate::gpu::Bytes;
@@ -168,6 +168,15 @@ impl Backend for Ampere {
     fn joined_streams_from(&self) -> TokenCount {
         // Timed on an A40 with Mistral 5 Nano's streams at 1 to 2,048 tokens.
         TokenCount(1)
+    }
+
+    fn row_share(&self) -> RowShare {
+        // Timed on an A40 with `matrix_bf16` of 128 to 3,072 rows.
+        RowShare {
+            alone: 2,
+            tokens: 4,
+            resident: 4,
+        }
     }
 
     fn rows(&self) -> Rows {

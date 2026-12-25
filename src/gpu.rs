@@ -49,7 +49,9 @@ pub(crate) use fixture::{
 
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
-use crate::backend::{Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product, Stq};
+use crate::backend::{
+    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product, RowShare, Stq,
+};
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
 use crate::host;
@@ -4640,6 +4642,23 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
+/// Blocks along a float row kernel's second grid dimension for `tokens` tokens on `multiprocessors`,
+/// beside `row_blocks` blocks of rows: a token each while `share.alone` blocks a multiprocessor hold
+/// them, else up to `share.tokens` tokens each within `share.resident` blocks a multiprocessor.
+fn token_blocks(row_blocks: u32, tokens: u32, multiprocessors: u32, share: RowShare) -> u32 {
+    let room = |blocks: u32| (multiprocessors * blocks / row_blocks).max(1);
+    let single = tokens.min(room(share.alone));
+    let shared = tokens.div_ceil(share.tokens).min(room(share.resident));
+    // The kernel gives each block an even share, whole warps' loads past one.
+    let each = tokens.div_ceil(single.max(shared).max(1));
+    let each = if each > TOKENS_PER_WARP {
+        each.next_multiple_of(TOKENS_PER_WARP)
+    } else {
+        each.max(1)
+    };
+    tokens.div_ceil(each).max(1)
+}
+
 /// How the parts of a matrix split by its columns add up; either way gives the same floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Parts {
@@ -4870,11 +4889,15 @@ impl GpuMatrix {
         } else {
             let kernel = gpu.matrix_kernel(kind);
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
-            // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
-            // token each where it has room for as many blocks.
             let (tokens_in, room) = (tokens.unsigned_abs(), gpu.resident_blocks / row_blocks);
             let groups = tokens_in.div_ceil(TOKENS_PER_WARP);
-            let token_blocks = if room >= tokens_in {
+            let token_blocks = if self.holds_floats(gpu) {
+                let share = gpu.backend().row_share();
+                token_blocks(row_blocks, tokens_in, gpu.multiprocessors, share)
+            } else if room >= tokens_in {
+                // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
+                // token each where it has room for as many blocks.
+                // TODO: time the level types' rows with the floats' split of the tokens.
                 tokens_in.max(1)
             } else {
                 room.clamp(1, groups.max(1))

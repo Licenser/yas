@@ -5,7 +5,8 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, Rows, ScoreBlock, Stq, Warps, floats, levels, reads, rotated,
+    Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, levels, reads,
+    rotated,
 };
 use crate::gpu::Bytes;
 use crate::quant::WeightType;
@@ -121,6 +122,15 @@ macro_rules! opencl_backend {
             fn joined_streams_from(&self) -> TokenCount {
                 // TODO: time Ampere's count on an Arc card.
                 TokenCount(1)
+            }
+
+            fn row_share(&self) -> RowShare {
+                // TODO: Ampere's, timed on an A40; time it on an OpenCL card.
+                RowShare {
+                    alone: 2,
+                    tokens: 4,
+                    resident: 4,
+                }
             }
 
             fn rows(&self) -> Rows {
