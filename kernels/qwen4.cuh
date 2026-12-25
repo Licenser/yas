@@ -119,8 +119,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     norm_stream_half(to, weight + copy * dim, squares, normed, factors, dim, eps);
 }
 
-// The 32 dims of a block's 128 tokens in shared memory where a product's tiles were, four dims of each token beside
-// those of the next.
+// The 32 dims of a block's 128 tokens in the shared memory of a product's tiles, four dims of each token together.
 struct TokenDims {
     float4* held;
 
@@ -158,9 +157,8 @@ struct TokenDims {
     }
 };
 
-// Block (128 / COPIES dims of every copy, 128 tokens): the gates `up` times `low`, and the bits hyper_mix makes with
-// them of the streams, normed again by `factors` so that their f32 rows need no buffer: in f16, with FLOATS in f32 too
-// and with ROWS in int8 rows.
+// Block (128 / COPIES dims of every copy, 128 tokens): the gates `up` times `low`, and with them hyper_mix's bits of the
+// streams, normed again by `factors` to need no buffer: in f16, with FLOATS in f32 and with ROWS in int8 rows too.
 template <Architecture Arch, int COPIES, bool FLOATS, bool ROWS>
 __device__ __forceinline__ void hyper_up_mix(const __half* up, const __half* low, const float* streams,
                                              const float* factors, const float* weight, float* floats, __half* halves,

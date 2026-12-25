@@ -1575,9 +1575,8 @@ impl<'a> Model<'a> {
         )
     }
 
-    /// The tokens' read of the streams, in `forms` in a long pass, else in f32 with the plain int8 rows
-    /// among them, and the projections that weigh the write after it; a single token's read routes it by
-    /// `router` where one launch can.
+    /// The tokens' read of the streams, in `forms` in a long pass, else in f32 and plain int8 rows, and what weighs
+    /// the write after it; a single token's read routes it by `router` where one launch can.
     fn read_on(
         &self,
         streams: &mut Streams,
