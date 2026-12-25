@@ -5,13 +5,13 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
-mod alone;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
 mod experts_few;
 mod formed;
 mod graph;
 mod handles;
+mod launches;
 #[cfg(feature = "arc")]
 pub mod opencl;
 mod pci;
@@ -24,7 +24,6 @@ mod spread;
 mod stq;
 mod values;
 
-use alone::Alone;
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
 pub use formed::Formed;
@@ -34,6 +33,7 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
+use launches::Launches;
 use picked::{Picked, PickedBy};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
@@ -426,8 +426,8 @@ pub struct Gpu {
     resident_blocks: u32,
     /// The GPU's multiprocessors.
     multiprocessors: u32,
-    /// Which way matrices alone multiply a few tokens the sooner.
-    alone: Mutex<Alone>,
+    /// What is known of the launches that several kernels can do.
+    launches: Mutex<Launches>,
     /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
     f16_products: bool,
     capture: graph::Capture,
@@ -1742,7 +1742,7 @@ impl Gpu {
             spread_shared: shared as usize,
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors,
-            alone: Mutex::default(),
+            launches: Mutex::default(),
             f16_products: false,
             capture: graph::Capture::new(allocating),
         })

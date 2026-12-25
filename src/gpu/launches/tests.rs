@@ -1,4 +1,4 @@
-use super::{Alone, Launched, SPREAD};
+use super::{Launched, Launches, SPREAD};
 use crate::gpu::fixture::some_of;
 use crate::gpu::{
     Buffer, Gpu, GpuMatrix, Slice, architecture, each_architecture, gpu_of, opened, spreads_all,
@@ -96,7 +96,7 @@ proptest! {
             } else {
                 (Launched::Alone, &all[..1])
             };
-            asked.filter(|&tokens| gpu.alone().spreads(launched, of, tokens).is_none()).collect()
+            asked.filter(|&tokens| gpu.launches().spreads(launched, of, tokens).is_none()).collect()
         };
         // Times of one count may put in doubt what is said of another, until that one comes again;
         // a count with a time of each way stays known.
@@ -123,19 +123,19 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(0);
         let on = matrices(gpu, NumberFormat::Q8_0, (1, 8, 256), &mut rng);
-        let mut alone = Alone::default();
+        let mut launches = Launches::default();
         for &tokens in &counts {
-            prop_assert_eq!(alone.spreads(Launched::Alone, &[&on[0]], tokens), None);
+            prop_assert_eq!(launches.spreads(Launched::Alone, &[&on[0]], tokens), None);
         }
         let mut timed = BTreeSet::new();
-        while let Some(trial) = alone.due() {
+        while let Some(trial) = launches.due() {
             let tokens = trial.tokens;
             for &later in counts.range(tokens + 1..) {
-                let told = alone.spreads(Launched::Alone, &[&on[0]], later);
+                let told = launches.spreads(Launched::Alone, &[&on[0]], later);
                 prop_assert_eq!(told, None, "{} tokens", later);
             }
             let both = [0, 1].iter().all(|&way| timed.contains(&(tokens, way)));
-            let told = alone.spreads(Launched::Alone, &[&on[0]], tokens);
+            let told = launches.spreads(Launched::Alone, &[&on[0]], tokens);
             if both {
                 prop_assert!(told.is_some(), "{tokens} tokens");
             } else if let Some(spreads) = told {
@@ -144,11 +144,11 @@ proptest! {
             }
             timed.insert((tokens, trial.run.way));
             let time = micros(trial.run.way, trial.tokens);
-            alone.learn(&trial, Duration::from_micros(time));
+            launches.learn(&trial, Duration::from_micros(time));
         }
         for &tokens in &counts {
             let [row, spread] = [1 - SPREAD, SPREAD].map(|way| micros(way, tokens));
-            let told = alone.spreads(Launched::Alone, &[&on[0]], tokens);
+            let told = launches.spreads(Launched::Alone, &[&on[0]], tokens);
             prop_assert!(told.is_some());
             if row.abs_diff(spread) * 4 > row.max(spread) {
                 prop_assert_eq!(told, Some(spread < row), "{} tokens", tokens);
@@ -167,8 +167,8 @@ fn freed_matrices_are_forgotten() {
         (1, 8, 256),
         &mut StdRng::seed_from_u64(0),
     );
-    let mut alone = Alone::default();
-    alone.spreads(Launched::Alone, &[&on[0]], 2);
+    let mut launches = Launches::default();
+    launches.spreads(Launched::Alone, &[&on[0]], 2);
     drop(on);
-    assert!(alone.due().is_none());
+    assert!(launches.due().is_none());
 }

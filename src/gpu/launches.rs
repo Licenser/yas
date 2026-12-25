@@ -33,10 +33,9 @@ pub(super) enum Launched {
 /// A matrix by its memory, which may be freed, and its place there.
 type Kept = (Weak<Slice<u8>>, Range<usize>);
 
-// TODO: name the module and this type for launches of both kinds.
 /// What is known of the launches that passes multiplied a few tokens with.
 #[derive(Default)]
-pub(super) struct Alone(Vec<Shape>);
+pub(super) struct Launches(Vec<Shape>);
 
 /// What is known of the launches of one kind, of matrices of one type and width, with the same rows.
 struct Shape {
@@ -64,7 +63,7 @@ struct Trial {
     run: Run,
 }
 
-impl Alone {
+impl Launches {
     /// Whether a pass had better spread a launch of `matrices` with `tokens` tokens, as far as known.
     fn spreads(
         &mut self,
@@ -166,7 +165,7 @@ impl Gpu {
         // A single token is read once either way, from caches or from shared memory.
         tokens > 1
             && self.spreads(Sums::Single, matrix, tokens)
-            && (self.alone().spreads(Launched::Alone, &[matrix], tokens))
+            && (self.launches().spreads(Launched::Alone, &[matrix], tokens))
                 .unwrap_or_else(|| tokens > self.backend().kept_tokens())
     }
 
@@ -174,8 +173,10 @@ impl Gpu {
     pub(super) fn spreads_together(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
         tokens > 1
             && self.one_row_spread(matrices, tokens).is_some()
-            && (self.alone().spreads(Launched::Together, matrices, tokens))
-                .unwrap_or_else(|| tokens > self.backend().kept_tokens())
+            && (self
+                .launches()
+                .spreads(Launched::Together, matrices, tokens))
+            .unwrap_or_else(|| tokens > self.backend().kept_tokens())
     }
 
     /// Times one way of multiplying a few tokens with the matrices of a launch that passes took, where
@@ -189,11 +190,11 @@ impl Gpu {
     ///
     /// When a [`Gpu::untracked`] guard lives.
     pub fn time_products(&self) -> Result<bool, GpuError> {
-        let Some(trial) = self.alone().due() else {
+        let Some(trial) = self.launches().due() else {
             return Ok(false);
         };
         let time = self.time_trial(&trial)?;
-        self.alone().learn(&trial, time);
+        self.launches().learn(&trial, time);
         Ok(true)
     }
 
@@ -242,7 +243,7 @@ impl Gpu {
     }
 
     /// What is known of the launches that multiplied a few tokens.
-    fn alone(&self) -> MutexGuard<'_, Alone> {
-        self.alone.lock().unwrap_or_else(PoisonError::into_inner)
+    fn launches(&self) -> MutexGuard<'_, Launches> {
+        self.launches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
