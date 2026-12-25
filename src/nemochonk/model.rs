@@ -504,11 +504,12 @@ impl<'a> Model<'a> {
         let kept = if whole { Forms::FLOATS } else { Forms::NONE };
         let forms = self.output.reads(self.gpu, rows) | kept;
         let x = self.head.of(&self.kernels.rows, &read, forms)?;
-        let normed = whole.then(|| x.floats());
-        self.keep_for_next(last, &streams, normed, sequence, &mut held, back)?;
         let logits = self.output.apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
+        // Queued behind the logits, as only later tokens wait for it.
+        let normed = whole.then(|| x.floats());
+        self.keep_for_next(last, &streams, normed, sequence, &mut held, back)?;
         held.end()?;
         let logits = logits.read()?;
         probes::head_done();

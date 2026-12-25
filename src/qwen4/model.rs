@@ -1094,16 +1094,17 @@ impl<'a> Model<'a> {
         let back = each && few && last.len() > 1;
         let reaches = self.reaches(each, last.len(), 0);
         let streams = self.pass(last, sequence, &mut held, reaches, back, few)?;
-        self.keep_for_next(last, &streams, sequence, &mut held, back)?;
         probes::head_start();
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
-        let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
+        let read = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
         let forms = self.output.reads(self.gpu, rows);
-        let Read { x, .. } = self.read_on(&mut last.into(), &self.head, forms, None)?;
+        let Read { x, .. } = self.read_on(&mut read.into(), &self.head, forms, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
+        // Queued behind the logits, as only later tokens wait for it.
+        self.keep_for_next(last, &streams, sequence, &mut held, back)?;
         held.end()?;
         let logits = logits.read()?;
         // The pass that reads a step's drafts checks the reads that made them too.
