@@ -519,13 +519,6 @@ pub(crate) enum IndexWide<K = Entry> {
 
 /// How a GPU picks the experts of many tokens by a router of floats.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    not(all(feature = "cuda", feature = "arc")),
-    expect(
-        dead_code,
-        reason = "CUDA's architectures run one form and OpenCL the other"
-    )
-)]
 pub(crate) enum ManyRoutes<K = Entry> {
     /// From logits in f16, of a router in `BF16`: `bf16` works out in f32 those that may be among the
     /// picked, which it knows by the `norms` of the router's rows.
