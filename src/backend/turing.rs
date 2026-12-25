@@ -455,6 +455,14 @@ impl Backend for Turing {
         }
     }
 
+    fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
+        match net {
+            DeltaNet::Small | DeltaNet::Once => TokenCount(7),
+            // Timed at 1, 2, 4 and 7 kept tokens: at 4 the launch ahead takes less.
+            DeltaNet::Thrice => TokenCount(2),
+        }
+    }
+
     fn deepseek(&self) -> DeepSeek {
         DeepSeek::TURING
     }

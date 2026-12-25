@@ -79,10 +79,8 @@ __device__ __forceinline__ size_t matrix_at(int row, int column) {
     return static_cast<size_t>(row) * V + column;
 }
 
-// Most tokens of the call before that a scan takes a head's matrix through again before its own, by updates a token: as
-// many as it does in less time than `delta_replay` ahead of it.
-template <int U>
-constexpr int SCANNED_BACK = U == 1 ? 6 : 0;
+// Most tokens of the call before that a scan has room to take a head's state through again before its own.
+constexpr int SCANNED_BACK = 7;
 
 // The changes of a call's first tokens as a block takes a head's matrix through them: each token's keys by row group, a
 // group's 4 floats past the one before's so that the groups' loads take other banks, the columns' gains, the decay.
@@ -153,8 +151,7 @@ __device__ __forceinline__ void delta_scan(
     // Two tokens' outputs by parity, for the warps that round them.
     __shared__ float written[2][V];
     using Back = Replay<D, V, U, GROUPS>;
-    constexpr int BACK = SCANNED_BACK<U>;
-    __shared__ __align__(16) float updates[BACK > 0 ? BACK : 1][Back::FLOATS];
+    __shared__ __align__(16) float updates[SCANNED_BACK][Back::FLOATS];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
     const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS, group = lane / COLUMNS;
 
@@ -196,7 +193,7 @@ __device__ __forceinline__ void delta_scan(
     for (int r = 0; r < ROWS; ++r) {
         m[r] = matrix[r * MATRIX_ROW<V, U>];
     }
-    if (BACK > 0 && kept > 0) {
+    if (kept > 0) {
         const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
         const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
         Back::stage(updates, change, to_next, kept);

@@ -9,6 +9,7 @@ use super::{
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use std::ops::Range;
 
 pub(crate) struct Blackwell;
@@ -102,6 +103,11 @@ impl Backend for Blackwell {
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
         // TODO: time the walk with split value heads on a Blackwell card.
         Ampere.delta_many(net)
+    }
+
+    fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
+        // TODO: time refused drafts taken back in the scan on a Blackwell card.
+        Ampere.delta_scans_back(net)
     }
 
     fn deepseek(&self) -> DeepSeek {

@@ -102,6 +102,9 @@ pub(crate) trait Backend: Sync {
     /// Many tokens of a delta net.
     fn delta_many(&self, net: DeltaNet) -> DeltaMany;
 
+    /// Most tokens kept of a call through which the next scan takes `net` in less time than a launch ahead of it.
+    fn delta_scans_back(&self, net: DeltaNet) -> TokenCount;
+
     /// The kernels only `DeepSeek` runs.
     fn deepseek(&self) -> DeepSeek;
 

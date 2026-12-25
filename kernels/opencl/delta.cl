@@ -64,10 +64,9 @@ inline void delta_round(__local const float* written, __global uchar* rows, int 
     ((U) == 3 ? (size_t)((column) / 4 * 512 + (row) % 16 * 32 + (row) / 16 * 4 + (column) % 4)                     \
               : (size_t)(row) * (V) + (column))
 
-// Most tokens whose changes `delta_replay` takes, and by updates a token most of the call before that a scan takes
-// before its own.
+// Most tokens whose changes `delta_replay` takes, and most of the call before that a scan has room to take first.
 #define REPLAYED 15
-#define SCANNED_BACK(U) ((U) == 1 ? 6 : 0)
+#define SCANNED_BACK 7
 
 // Floats of a token's changes as a block takes a head's matrix through them: the keys by row group, a group's 4 floats
 // past the one before's, the columns' gains, then the decay.
@@ -136,7 +135,7 @@ inline void delta_rerun(float* m, __local const float* updates, int group, int c
         __local float outputs[2][V * GROUPS / 32];                                                                 \
         /* Two tokens' outputs by parity, for the warps that round them. */                                        \
         __local float written[2][V];                                                                               \
-        __local float updates[(SCANNED_BACK(U) + 1) * REPLAY_FLOATS(D, V, U, GROUPS)];                           \
+        __local float updates[SCANNED_BACK * REPLAY_FLOATS(D, V, U, GROUPS)];                                    \
         const int head = blockIdx_x, key = head % key_heads, tid = threadIdx_x;                                    \
         const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS;                      \
         const int group = lane / COLUMNS;                                                                          \
@@ -179,7 +178,7 @@ inline void delta_rerun(float* m, __local const float* updates, int group, int c
         for (int r = 0; r < ROWS; ++r) {                                                                           \
             m[r] = matrix[r * MATRIX_ROW(V, U)];                                                                   \
         }                                                                                                          \
-        if (SCANNED_BACK(U) > 0 && back > 0) {                                                                     \
+        if (back > 0) {                                                                                            \
             __global const float* const change = changes + (size_t)head * CHANGE(D, V, U);                         \
             const size_t to_next = (size_t)value_heads * CHANGE(D, V, U);                                          \
             delta_stage(updates, change, to_next, back, D, V, U, GROUPS);                                          \

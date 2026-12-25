@@ -1,13 +1,13 @@
 use super::{
     Chunks, Delta, DeltaRules, DeltaSizes, DeltaState, DeltaSteps, DeltaWeights, OutputGate,
-    Projected,
+    Projected, SCANNED_BACK,
 };
 use crate::backend::{DeltaMany, DeltaNet};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
 use crate::products::{ReadAs, Written};
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{STEP, Sequence};
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenCount};
 use half::f16;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -783,11 +783,12 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
 
     /// Calls taken back to their first tokens, by the next call or before it, hold the bits of calls of
-    /// those tokens alone, whatever count of tokens the next has.
+    /// those tokens alone, wherever a GPU draws the line and whatever count of tokens the next has.
     #[test]
     fn the_next_call_takes_the_last_one_back(
         net in prop::sample::select([SMALL, MODEL, THRICE].as_slice()),
         room in prop::sample::select([8, STEP].as_slice()),
+        scans_back in 0..=SCANNED_BACK.0,
         calls in prop::collection::vec((1..=STEP, 1..=STEP, any::<bool>()), 1..4),
         last in prop_oneof![1..=STEP, 24_usize..40],
         seed: u64,
@@ -799,7 +800,8 @@ proptest! {
         // GPUs of the test's own, as their queues go unsynced while states are taken back.
         for gpu in own_with_stand_ins() {
             let gpu = &*gpu;
-            let delta = Delta::new(gpu, sizes, rules).unwrap();
+            let mut delta = Delta::new(gpu, sizes, rules).unwrap();
+            delta.scans_back = TokenCount(scans_back);
             let on_gpu = weights.on(gpu);
             let mut steps = delta.steps(room).unwrap();
             let (mut back, mut short) = (state(&delta), state(&delta));
@@ -810,7 +812,8 @@ proptest! {
                 let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
                 let held = (&mut state.parts_mut().held, steps);
                 let rows = Projected::Together(&projected);
-                let y = delta.forward(&on_gpu, rows, &gates, tokens.len(), held, ReadAs::Floats).unwrap();
+                let y = delta.forward(&on_gpu, rows, &gates, tokens.len(), held, ReadAs::Int8).unwrap();
+                assert!(tokens.len() > STEP || rounded_as_on_its_own(gpu, sizes, &y), "{sizes:?}");
                 bits(&gpu.download(&y.into_floats()).unwrap())
             };
             let held = |state: &State| {

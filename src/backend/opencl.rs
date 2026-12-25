@@ -11,6 +11,7 @@ use super::{
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use std::ops::Range;
 
 /// The backend of the OpenCL sources of the variant `$variant`, its groups `$GROUPS`.
@@ -205,6 +206,14 @@ macro_rules! opencl_backend {
             fn delta_many(&self, _: DeltaNet) -> DeltaMany {
                 // TODO: run many tokens in chunks, as CUDA's architectures do.
                 DeltaMany::Steps
+            }
+
+            fn delta_scans_back(&self, net: DeltaNet) -> TokenCount {
+                // TODO: time these on an Arc card; they are an A40's.
+                match net {
+                    DeltaNet::Small | DeltaNet::Once => TokenCount(7),
+                    DeltaNet::Thrice => TokenCount(1),
+                }
             }
 
             fn deepseek(&self) -> DeepSeek {

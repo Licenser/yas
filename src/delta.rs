@@ -12,6 +12,7 @@ use crate::gpu::{
 };
 use crate::products::{ReadAs, Written};
 use crate::sequence::{Part, Walk};
+use crate::tokens::TokenCount;
 use half::f16;
 use std::mem;
 
@@ -20,6 +21,10 @@ const TAPS: usize = 4;
 
 /// Most tokens whose changes a state is taken through again, the kernels' `REPLAYED`.
 const REPLAYED: usize = 15;
+
+/// Most tokens of the call before that a scan has room to take a state through again, the kernels'
+/// `SCANNED_BACK`.
+const SCANNED_BACK: TokenCount = TokenCount(7);
 
 /// Queries and keys of a chunk, the kernels' `CHUNK_ROWS`.
 const CHUNK_ROWS: usize = 64;
@@ -343,9 +348,8 @@ pub struct Delta<'g> {
     scan: Function,
     /// Takes layers' states through the changes of a call's first tokens, a block a value head.
     replay: Function,
-    /// Most tokens whose changes a scan takes a state through again before its own, the kernels'
-    /// `SCANNED_BACK`.
-    scans_back: usize,
+    /// Most tokens whose changes a scan takes a state through again before its own.
+    scans_back: TokenCount,
     /// How it runs many tokens, where not a token at a time.
     chunks: Option<Chunks>,
 }
@@ -447,6 +451,8 @@ impl<'g> Delta<'g> {
             heads && sizes.taps == TAPS,
             format!("a delta net of {sizes:?}"),
         )?;
+        let scans_back = gpu.backend().delta_scans_back(net);
+        debug_assert!(scans_back <= SCANNED_BACK, "room in the kernels");
         let chunks = match gpu.backend().delta_many(net) {
             DeltaMany::Chunks(form) => Some(Chunks::new(gpu, sizes, &form)?),
             DeltaMany::Steps => None,
@@ -458,7 +464,7 @@ impl<'g> Delta<'g> {
             groups,
             scan,
             replay,
-            scans_back: if updates == 1 { 6 } else { 0 },
+            scans_back,
             chunks,
         })
     }
@@ -526,7 +532,7 @@ impl<'g> Delta<'g> {
             steps.behind = kept;
             (steps, state)
         });
-        if kept > self.scans_back {
+        if TokenCount::of(kept) > self.scans_back {
             return self.settle(back);
         }
         back.for_each(drop);
