@@ -27,6 +27,7 @@ const WARPS: usize = 8;
 /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
 const BLOCKS_BESIDE: u32 = 3;
 
+// TODO: time the bounds below on an Intel card.
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 const WIDE: usize = 4096;
 

@@ -156,6 +156,7 @@ impl Backend for Ampere {
 
     fn read_once_from(&self) -> Bytes {
         // Timed on an A40 with a third of four tokens' picks repeated.
+        // TODO: give S2_E8P a bound of its own: two tokens' gates and ups come sooner read once.
         Bytes::mib(17)
     }
 

@@ -109,6 +109,7 @@ macro_rules! opencl_backend {
 
             fn read_once_from(&self) -> Bytes {
                 // Ampere's, timed on an A40.
+                // TODO: time it on an Intel card.
                 Bytes::mib(17)
             }
 

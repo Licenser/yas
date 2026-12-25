@@ -2334,6 +2334,7 @@ __device__ __forceinline__ void picked_products(const typename Levels::Block* co
     if (w == nullptr) {
         return;
     }
+    // TODO: fetch whole 128-byte lines for several tokens, up to 4% sooner in IQ3_S and Q3_K on an A40.
     int same[FEW_TOKENS];
     const int naming = same_picks(picks, count, pick, same);
     float* to = out + static_cast<size_t>(m - pick) * rows;
