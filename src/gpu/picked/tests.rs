@@ -1,31 +1,40 @@
 use super::{Kind, Picked, PickedBy, rounds_of};
+use crate::backend::PickedTokens;
+#[cfg(feature = "cuda")]
+use crate::backend::{Ampere, Backend, Turing};
 use crate::gpu::in_turn;
 use crate::gpu::tests::assert_picked_as_alone;
 use crate::model_files::NumberFormat;
+use crate::quant::WeightType;
 use proptest::prelude::*;
 
 /// Bytes of shared memory a block may take.
 const ROOM: usize = 64 << 10;
 
-/// Two types with spread kernels, and one without.
+/// Types with spread kernels and without, as an A40 runs them.
 const IQ2_S: Kind = Kind {
-    bytes: 82,
+    tokens: PickedTokens::on_a40(WeightType::IQ2_S),
     tables: Some(5120),
 };
 const IQ3_XXS: Kind = Kind {
-    bytes: 98,
+    tokens: PickedTokens::on_a40(WeightType::IQ3_XXS),
     tables: Some(2048),
 };
 const IQ4_NL: Kind = Kind {
-    bytes: 144,
+    tokens: PickedTokens::on_a40(WeightType::IQ4_NL),
     tables: None,
 };
 const Q2_K: Kind = Kind {
-    bytes: 84,
+    tokens: PickedTokens::on_a40(WeightType::Q2_K),
     tables: None,
 };
 const Q8_0: Kind = Kind {
-    bytes: 272,
+    tokens: PickedTokens::on_a40(WeightType::Q8_0),
+    tables: None,
+};
+
+const S2_E8P: Kind = Kind {
+    tokens: PickedTokens::on_a40(WeightType::S2_E8P),
     tables: None,
 };
 
@@ -112,38 +121,43 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         single: false,
         lanes,
     };
-    let alone = PickedBy::Packed {
+    let alone = |lanes| PickedBy::Packed {
         single: true,
-        lanes: 2,
+        lanes,
     };
     let awaited_downs = Picked {
         awaited: true,
         ..FLASH_NEXT_DOWNS
     };
     for (picked, kind, by) in [
-        (FLASH_NEXT_DOWNS, IQ4_NL, alone),
-        (FLASH_NEXT_DOWNS, IQ2_S, alone),
-        (FLASH_NEXT_DOWNS, Q8_0, packed(4)),
+        (FLASH_NEXT_DOWNS, IQ4_NL, alone(2)),
+        (FLASH_NEXT_DOWNS, IQ2_S, alone(2)),
+        (FLASH_NEXT_DOWNS, Q8_0, alone(4)),
         (DEEPSEEK_DOWNS, IQ3_XXS, packed(4)),
+        (DEEPSEEK_DOWNS, Q8_0, packed(8)),
+        (FLASH_UPS, IQ4_NL, packed(8)),
+        (of(8, FLASH_UPS), IQ4_NL, packed(4)),
         // Other streams' launches would come before the products that wait for these.
         (awaited_downs, IQ4_NL, packed(2)),
         (of(2, FLASH_NEXT_DOWNS), IQ4_NL, packed(2)),
         (NANO_UPS, Q2_K, packed(4)),
         (of(2, NANO_UPS), Q2_K, packed(4)),
-        (of(3, NANO_UPS), Q2_K, packed(2)),
+        (of(8, NANO_UPS), Q2_K, packed(2)),
         (of(8, NANO_UPS), IQ4_NL, packed(4)),
         (NANO_DOWNS, IQ2_S, PickedBy::Rows),
         (of(2, NANO_DOWNS), IQ2_S, PickedBy::Rows),
         (FLASH_NEXT_GATES, IQ4_NL, packed(8)),
         (NANO_DOWNS, IQ4_NL, PickedBy::Rows),
+        (NANO_DOWNS, S2_E8P, alone(16)),
         (of(2, NANO_DOWNS), IQ4_NL, packed(16)),
         (DEEPSEEK_GATES, IQ4_NL, PickedBy::Rows),
         (of(2, DEEPSEEK_GATES), IQ4_NL, packed(16)),
         (DEEPSEEK_GATES, IQ3_XXS, PickedBy::Rows),
         (of(2, DEEPSEEK_GATES), IQ3_XXS, packed(16)),
-        (of(8, DEEPSEEK_GATES), IQ2_S, PickedBy::Rows),
-        (of(8, FLASH_DOWNS), IQ2_S, PickedBy::Rows),
-        (of(8, NANO_DOWNS), IQ3_XXS, PickedBy::Rows),
+        (of(4, DEEPSEEK_GATES), IQ2_S, PickedBy::Rows),
+        (of(8, DEEPSEEK_GATES), IQ2_S, packed(16)),
+        (of(8, NANO_DOWNS), IQ2_S, PickedBy::Rows),
+        (of(8, NANO_DOWNS), IQ3_XXS, packed(16)),
     ] {
         assert_eq!(picked.by(kind, ROOM), by, "{picked:?} of {kind:?}");
     }
@@ -161,6 +175,26 @@ fn experts_take_the_kernels_that_suit_their_layer() {
             "{picked:?} by {by:?}"
         );
     }
+}
+
+/// A card takes the form that is the faster one there: lanes to a row of Flash-Next's downs, and a warp or
+/// packed rows to Mistral 5 Flash's.
+#[cfg(feature = "cuda")]
+#[test]
+fn each_card_takes_its_own_forms() {
+    let by = |backend: &dyn Backend, kind, tables, picked: Picked| {
+        let tokens = backend.picked_tokens(kind);
+        picked.by(Kind { tokens, tables }, ROOM)
+    };
+    let packed = |lanes| PickedBy::Packed {
+        single: false,
+        lanes,
+    };
+    let cards: [&dyn Backend; 2] = [&Ampere, &Turing];
+    let downs = cards.map(|card| by(card, WeightType::IQ4_NL, None, of(8, FLASH_NEXT_DOWNS)));
+    assert_eq!(downs, [packed(2), packed(4)]);
+    let downs = cards.map(|card| by(card, WeightType::IQ2_XS, Some(5120), of(4, FLASH_DOWNS)));
+    assert_eq!(downs, [PickedBy::Rows, packed(16)]);
 }
 
 /// One token's last picks take several rounds a block where longer work runs beside them: Nano's downs

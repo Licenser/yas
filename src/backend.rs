@@ -63,6 +63,9 @@ pub(crate) trait Backend: Sync {
     /// The most bytes that a write to residual streams and its reads touch in a launch of several blocks a token.
     fn joined_in_parts(&self) -> Bytes;
 
+    /// Up to how many tokens each form of the kernels for picked matrices of `kind` is the faster one.
+    fn picked_tokens(&self, kind: WeightType) -> PickedTokens;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
@@ -845,6 +848,62 @@ pub(crate) enum Grouped<K = Entry> {
     },
     /// In the tiles of [`Int8`].
     Tiles,
+}
+
+/// Tokens of a pass up to which a form of the kernels for picked matrices outruns the packed rows beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PickedTokens {
+    /// A warp to a row of 4,096 columns or more whose steps fill the warp's lanes.
+    pub(crate) whole_warps: usize,
+    /// A warp to a row of 4,096 columns or more whose last step leaves lanes idle.
+    pub(crate) idle_warps: usize,
+    /// Twice the threads to a packed row of each of [`TWICE_COLS`].
+    pub(crate) twice: [usize; TWICE_COLS.len()],
+}
+
+/// Columns of the packed rows that were timed with twice their threads.
+// TODO: time 512, 1,280 and 2,560 columns for every type.
+pub(crate) const TWICE_COLS: [usize; 5] = [640, 768, 1536, 2048, 2304];
+
+impl PickedTokens {
+    const fn of([whole_warps, idle_warps]: [usize; 2], twice: [usize; TWICE_COLS.len()]) -> Self {
+        Self {
+            whole_warps,
+            idle_warps,
+            twice,
+        }
+    }
+
+    /// As timed on an A40 at 1, 2, 4 and 8 tokens, wide rows at 4,096, 5,120 and 7,168 columns.
+    // TODO: time Q4_1, Q5_1 and Q8_F32, which take the counts of Q4_0, Q5_0 and Q8_0.
+    pub(crate) const fn on_a40(kind: WeightType) -> Self {
+        match kind {
+            WeightType::IQ1_S => Self::of([8, 8], [0, 0, 0, 1, 0]),
+            WeightType::IQ2_XS => Self::of([8, 4], [0, 4, 0, 1, 0]),
+            WeightType::IQ2_XXS | WeightType::IQ2_S => Self::of([8, 4], [0, 2, 0, 1, 0]),
+            WeightType::IQ1_M => Self::of([8, 2], [0, 1, 0, 1, 0]),
+            WeightType::IQ3_XXS => Self::of([2, 1], [2, 8, 0, 2, 0]),
+            WeightType::S8_K | WeightType::Q8_0 | WeightType::Q8_F32 => {
+                Self::of([1, 1], [8, 8, 8, 8, 8])
+            }
+            WeightType::Q5_K | WeightType::S6_K => Self::of([1, 1], [8, 8, 8, 4, 8]),
+            WeightType::Q5_0 | WeightType::Q5_1 => Self::of([1, 1], [8, 8, 2, 4, 8]),
+            WeightType::Q6_K => Self::of([1, 1], [4, 8, 8, 2, 8]),
+            WeightType::MXFP4 | WeightType::Q4_0 | WeightType::Q4_1 => {
+                Self::of([1, 1], [2, 8, 2, 2, 8])
+            }
+            WeightType::Q4_K => Self::of([1, 1], [0, 8, 2, 2, 8]),
+            WeightType::IQ4_NL => Self::of([1, 1], [0, 8, 1, 2, 8]),
+            WeightType::IQ3_S => Self::of([1, 1], [0, 8, 1, 2, 2]),
+            WeightType::IQ4_XS => Self::of([1, 1], [0, 4, 2, 2, 4]),
+            WeightType::Q2_K => Self::of([1, 1], [0, 4, 1, 1, 0]),
+            WeightType::Q3_K => Self::of([1, 0], [2, 8, 1, 2, 4]),
+            WeightType::Q2_0 => Self::of([1, 0], [0, 4, 1, 1, 1]),
+            WeightType::S3_K => Self::of([0, 0], [0, 4, 1, 1, 2]),
+            WeightType::S2_E8P => Self::of([0, 0], [0, 2, 0, 1, 0]),
+            WeightType::F32 | WeightType::F16 | WeightType::BF16 => Self::of([0; 2], [0; 5]),
+        }
+    }
 }
 
 /// The kernels of matrices that tokens pick from a table: for a few tokens, and for one whose picks read one row.

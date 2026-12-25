@@ -4,9 +4,9 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, Product,
-    Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, kib, levels, reads,
-    rotated,
+    DeltaMany, DeltaNet, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, floats, kib, levels,
+    reads, rotated,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -137,6 +137,11 @@ macro_rules! opencl_backend {
             fn joined_in_parts(&self) -> Bytes {
                 // TODO: time Ampere's size on an Arc card.
                 Bytes::mib(6)
+            }
+
+            fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
+                // TODO: time them on an Intel card.
+                PickedTokens::on_a40(kind)
             }
 
             fn rows(&self) -> Rows {

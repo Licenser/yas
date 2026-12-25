@@ -3,8 +3,9 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
-    ManyRoutes, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, few_bit,
-    float_reads_shared, floats, head_rows, kib, levels, reads, rotated, row_and_tiles,
+    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
+    Warps, few_bit, float_reads_shared, floats, head_rows, kib, levels, reads, rotated,
+    row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -183,6 +184,10 @@ impl Backend for Ampere {
     fn joined_in_parts(&self) -> Bytes {
         // Timed on an A40 with 3 streams of 5,632 floats at 20 to 40 tokens.
         Bytes::mib(6)
+    }
+
+    fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
+        PickedTokens::on_a40(kind)
     }
 
     fn rows(&self) -> Rows {

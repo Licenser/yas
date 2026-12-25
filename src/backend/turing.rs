@@ -3,8 +3,9 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, Few, Grouped, Index, IndexWide, Many, ManyReads,
-    ManyRoutes, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, few_bit,
-    float_reads_shared, floats, head_rows, kib, levels, reads, rotated, row_and_tiles,
+    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
+    Warps, few_bit, float_reads_shared, floats, head_rows, kib, levels, reads, rotated,
+    row_and_tiles,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -239,6 +240,40 @@ impl Backend for Turing {
     fn joined_in_parts(&self) -> Bytes {
         // Timed on a 2080 Ti with 3 streams of 5,632 floats at 20 to 40 tokens.
         Bytes::mib(5)
+    }
+
+    fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
+        // Timed on a 2080 Ti in the shapes and for the tokens of [`PickedTokens::on_a40`].
+        // TODO: time Q4_1, Q5_1 and Q8_F32, which take the counts of Q4_0, Q5_0 and Q8_0.
+        match kind {
+            WeightType::IQ2_XXS => PickedTokens::of([8, 8], [2, 2, 0, 8, 0]),
+            WeightType::IQ3_XXS => PickedTokens::of([4, 4], [8, 8, 0, 8, 0]),
+            WeightType::IQ2_S => PickedTokens::of([4, 4], [2, 8, 0, 8, 0]),
+            WeightType::IQ1_M => PickedTokens::of([4, 4], [1, 1, 0, 4, 0]),
+            WeightType::IQ3_S => PickedTokens::of([4, 2], [4, 8, 0, 8, 0]),
+            WeightType::IQ1_S => PickedTokens::of([4, 2], [1, 2, 0, 4, 0]),
+            WeightType::Q2_0 => PickedTokens::of([4, 0], [0, 2, 0, 0, 0]),
+            WeightType::IQ2_XS => PickedTokens::of([2, 2], [2, 4, 0, 8, 0]),
+            WeightType::S6_K | WeightType::Q8_0 | WeightType::Q8_F32 => {
+                PickedTokens::of([1, 1], [8, 8, 8, 8, 8])
+            }
+            WeightType::Q5_0 | WeightType::Q5_1 => PickedTokens::of([1, 1], [8, 8, 8, 8, 4]),
+            WeightType::S8_K => PickedTokens::of([1, 1], [8, 8, 8, 4, 8]),
+            WeightType::Q5_K => PickedTokens::of([1, 1], [8, 8, 8, 2, 8]),
+            WeightType::Q4_0 | WeightType::Q4_1 => PickedTokens::of([1, 1], [8, 8, 4, 8, 2]),
+            WeightType::IQ4_NL => PickedTokens::of([1, 1], [8, 8, 4, 2, 8]),
+            WeightType::MXFP4 => PickedTokens::of([1, 1], [4, 8, 4, 4, 4]),
+            WeightType::Q4_K => PickedTokens::of([1, 1], [2, 8, 4, 2, 8]),
+            WeightType::IQ4_XS => PickedTokens::of([1, 1], [1, 8, 2, 2, 4]),
+            WeightType::Q3_K => PickedTokens::of([1, 0], [8, 8, 0, 8, 0]),
+            WeightType::S3_K => PickedTokens::of([1, 0], [2, 8, 0, 8, 1]),
+            WeightType::Q2_K => PickedTokens::of([1, 0], [1, 4, 0, 8, 0]),
+            WeightType::S2_E8P => PickedTokens::of([1, 0], [0, 2, 0, 8, 0]),
+            WeightType::Q6_K => PickedTokens::of([0, 0], [2, 8, 4, 1, 4]),
+            WeightType::F32 | WeightType::F16 | WeightType::BF16 => {
+                PickedTokens::of([0; 2], [0; 5])
+            }
+        }
     }
 
     fn rows(&self) -> Rows {

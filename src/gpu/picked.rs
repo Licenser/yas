@@ -5,7 +5,7 @@ mod tests;
 
 use super::spread::{POSITIVE, Sums, THREADS};
 use super::{idles, packed_lanes, single_lanes};
-use crate::quant::WeightType;
+use crate::backend::{PickedTokens, TWICE_COLS};
 
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
@@ -27,24 +27,12 @@ const WARPS: usize = 8;
 /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
 const BLOCKS_BESIDE: u32 = 3;
 
-// TODO: time the bounds below on an Intel card.
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 const WIDE: usize = 4096;
 
 /// Fewest columns that the spread kernels take, timed at 768, 1536, 2048 and 2560.
+// TODO: time 1,024 and 1,280 columns.
 const NARROW: usize = 768;
-
-/// Bytes of 256 weights, 3 bits each, from which wide rows whose last step idles are better read once for
-/// several tokens in the types with spread kernels too.
-const READ_ONCE: usize = 96;
-
-/// Bytes of 256 weights above which 768 packed columns take four lanes for more than [`FOUR_LANE_TOKENS`] tokens too, and
-/// those from which 640 do, whose last turn then idles; timed on an A40 and a 2080 Ti.
-const LIGHT: usize = 102;
-const HEAVY: usize = 176;
-
-/// Tokens up to which four lanes to 768 packed columns outrun two in every type.
-const FOUR_LANE_TOKENS: usize = 2;
 
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
@@ -66,20 +54,9 @@ pub(super) struct Picked {
 /// A type of matrices, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Kind {
-    /// Bytes of 256 weights.
-    pub(super) bytes: usize,
+    pub(super) tokens: PickedTokens,
     /// Bytes of the tables of the type's spread kernels, if it has those.
     pub(super) tables: Option<usize>,
-}
-
-impl Kind {
-    pub(super) fn new(kind: WeightType, tables: Option<usize>) -> Self {
-        let layout = kind.format().layout();
-        Self {
-            bytes: 256 * layout.bytes / layout.block,
-            tables,
-        }
-    }
 }
 
 /// What multiplies [`Picked`] matrices, `single` in the kernel for one token.
@@ -124,7 +101,7 @@ impl Picked {
     // TODO: time 512 and 2,048 columns, and there against a launch for each type.
     pub(super) fn mixed_lanes(self) -> usize {
         match (self.cols, self.tokens) {
-            (768, ..=FOUR_LANE_TOKENS) => 4,
+            (768, ..=2) => 4,
             _ => packed_lanes(self.cols),
         }
     }
@@ -133,30 +110,30 @@ impl Picked {
     pub(super) fn packed(self, of: Kind) -> PickedBy {
         let lanes = self.lanes(of);
         // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
-        // launches would come before the products that wait for these. Timed faster with two lanes.
-        let single = self.tokens == 1 && !self.awaited && lanes == 2;
+        // launches would come before the products that wait for these. Timed slower at 2304 columns.
+        // TODO: take few-bit rows of 2,304 columns so on Ampere, 1 to 8% sooner on an A40.
+        let single = self.tokens == 1 && !self.awaited && !(1024..WIDE).contains(&self.cols);
         PickedBy::Packed { single, lanes }
     }
 
-    /// Threads a packed row of the type `of` takes: those of [`packed_lanes`], or four in place of two.
+    /// Threads a packed row of the type `of` takes: those of [`packed_lanes`], or twice as many.
     fn lanes(self, of: Kind) -> usize {
-        let (steps, lanes) = (self.cols / 64, packed_lanes(self.cols));
-        let four = if steps.is_multiple_of(4) {
-            self.tokens <= FOUR_LANE_TOKENS || of.bytes > LIGHT
-        } else {
-            steps > 4 && of.bytes >= HEAVY
-        };
-        if four { lanes.max(4) } else { lanes }
+        let timed = TWICE_COLS.iter().zip(of.tokens.twice);
+        let twice = timed.filter(|&(&cols, _)| cols == self.cols);
+        let doubled = twice
+            .map(|(_, tokens)| tokens)
+            .any(|tokens| self.tokens <= tokens);
+        packed_lanes(self.cols) << u32::from(doubled)
     }
 
     /// Whether a warp a row outruns packed rows, which leave no lanes idle and are read once for several tokens.
+    // TODO: pack 512 and 2,048 columns from the tokens on that each type gains from, IQ4_NL at 2 by 8% on both cards.
     fn takes_warps(self, of: Kind) -> bool {
-        let whole = !idles(self.cols);
-        if self.cols < WIDE {
-            return whole;
+        match (self.cols, idles(self.cols)) {
+            (..WIDE, idles) => !idles,
+            (_, false) => self.tokens <= of.tokens.whole_warps,
+            (_, true) => self.tokens <= of.tokens.idle_warps,
         }
-        // As timed on an A40 and a 2080 Ti; one token shares no reads.
-        self.tokens == 1 || of.tables.is_some() && (whole || of.bytes < READ_ONCE)
     }
 
     /// The rounds of a block: one, but for one token's last picks so many that longer work starts beside them.

@@ -217,7 +217,13 @@ fn each(kinds: &[NumberFormat], tokens: usize) -> impl Strategy<Value = (NumberF
 fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
     let tables = gpu.spreads_picked(kind).map(|spreads| spreads.tables);
     matches!(
-        picked.by(Kind::new(kind, tables), gpu.spread_shared),
+        picked.by(
+            Kind {
+                tokens: gpu.backend().picked_tokens(kind),
+                tables
+            },
+            gpu.spread_shared
+        ),
         PickedBy::Spread { .. }
     )
 }
