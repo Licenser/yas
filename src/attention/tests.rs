@@ -11,6 +11,17 @@ use std::sync::LazyLock;
 static KERNELS: LazyLock<Each<AttentionKernels<'static>>> =
     LazyLock::new(|| Each::new(|gpu| AttentionKernels::new(gpu).unwrap()));
 
+/// The same with the queries of every whole pass in registers, on architectures with such kernels.
+static HELD: LazyLock<Each<AttentionKernels<'static>>> = LazyLock::new(|| {
+    Each::new(|gpu| {
+        let mut kernels = AttentionKernels::new(gpu).unwrap();
+        if let Some(held) = &mut kernels.attend_held {
+            held.past = [[0; 2]; 2];
+        }
+        kernels
+    })
+});
+
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
 /// by `position` with the angles of `base`.
 fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: usize) -> Vec<f32> {
@@ -49,16 +60,18 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
 }
 
 /// Heads taken from a strided layout are normed and turned by their positions into their rows: pairs
-/// whose values two lanes write or one, and more heads than a block takes.
+/// whose values two lanes write or one, more heads than a block takes, and heads kept as they are.
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
         heads_are_prepared(kernels, 4, 64, 16);
         heads_are_prepared(kernels, 5, 128, 64);
+        heads_are_prepared(kernels, 16, 256, 0);
     }
 }
 
-/// `heads` heads a token of `dim` values, `rope_dim` of them turned, against the host's.
+/// `heads` heads a token of `dim` values, normed and `rope_dim` of them turned, or neither where that
+/// is none, against the host's.
 fn heads_are_prepared(
     kernels: &'static AttentionKernels<'static>,
     heads: usize,
@@ -73,14 +86,17 @@ fn heads_are_prepared(
     for t in 0..tokens {
         for h in 0..heads {
             let head = &from[(t * heads + h) * 2 * dim..][..dim];
-            let row = prepared(head, &weight, rope_dim, 1e4, start + t);
+            let row = match rope_dim {
+                0 => head.to_vec(),
+                _ => prepared(head, &weight, rope_dim, 1e4, start + t),
+            };
             want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
     }
     let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
     let weight_on = gpu.upload(&weight).unwrap();
     let prepare = Prepare {
-        norm: Some(&weight_on),
+        norm: (rope_dim > 0).then_some(&weight_on),
         rope_dim,
         rope_base: 1e4,
         eps: 1e-6,
@@ -656,6 +672,26 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
                 alone == attended(None)[(tokens - 1) * heads * dim..],
                 "a token alone in parts of {part:?}"
             );
+        }
+    }
+}
+
+/// A head split in more parts than a block of the merge has threads.
+#[test]
+fn more_parts_than_threads_merge_as_the_host() {
+    for kernels in KERNELS.each() {
+        attends_as_the_host(kernels, 1, 8300, Some(32), Over::All);
+    }
+}
+
+/// Queries in registers give the host's outputs where blocks are part full and a token's queries lie
+/// in two blocks or more, over every row and over a mask.
+#[test]
+fn queries_in_registers_attend_as_the_host() {
+    for kernels in HELD.each().filter(|kernels| kernels.attend_held.is_some()) {
+        for (group, tokens) in [(1, 70), (8, 9), (12, 13), (70, 2)] {
+            attends_in_groups(kernels, group, tokens, 45, None, Over::All);
+            attends_in_groups(kernels, group, tokens, 45, None, Over::Masked);
         }
     }
 }
