@@ -231,7 +231,7 @@ proptest! {
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
-        (n, tokens) in (select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..4),
+        (n, tokens) in (select(vec![4_usize, 128, 300, 3072, 5120, 5632]), 1_usize..4),
         forms in forms(),
         seed in any::<u64>(),
     ) {
@@ -273,7 +273,7 @@ proptest! {
     fn streams_are_written_and_read_in_one_launch_as_in_several(
         architecture in architecture(),
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
-        n in select(vec![4_usize, 128, 300, 3072, 5120]),
+        n in select(vec![4_usize, 128, 300, 3072, 5120, 5632]),
         tokens in prop_oneof![3 => 1_usize..9, 1 => select(vec![30_usize, 96])],
         (forms, besides) in ([forms(), forms()], any::<bool>()),
         seed in any::<u64>(),
