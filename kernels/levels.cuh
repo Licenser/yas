@@ -132,22 +132,15 @@ struct Q5KLevels {
         const uint4 lows[2] = {load_line(bytes + 48 + 32 * pair), load_line(bytes + 64 + 32 * pair)};
         const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
         const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
-        const uint32_t sw[3] = {head.y, head.z, head.w};
-        // TODO: read the scales by shifts, as Q4_K's, and time the experts of a prompt.
-        auto byte = [&](int k) { return static_cast<int>((sw[k / 4] >> (8 * (k % 4))) & 0xFF); };
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int j = 2 * pair + i;
-            int scale, min;
-            if (j < 4) {
-                scale = byte(j) & 63;
-                min = byte(j + 4) & 63;
-            } else {
-                scale = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4);
-                min = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
-            }
-            d[i] = dd * scale;
-            m[i] = dm * min;
+            // Sub-block `2 pair + i`'s bytes lie at byte `(2 pair + i) % 4` of each scale word, taken by shifts.
+            const int shift = 8 * (2 * (pair % 2) + i);
+            const uint32_t first = head.y >> shift, second = head.z >> shift, third = head.w >> shift;
+            const uint32_t scale = pair < 2 ? first & 63 : (third & 0xF) | (first >> 6 & 3) << 4;
+            const uint32_t min = pair < 2 ? second & 63 : (third >> 4 & 0xF) | (second >> 6 & 3) << 4;
+            d[i] = dd * static_cast<float>(scale);
+            m[i] = dm * static_cast<float>(min);
         }
         const uint32_t lw[8] = {lows[0].x, lows[0].y, lows[0].z, lows[0].w, lows[1].x, lows[1].y, lows[1].z, lows[1].w};
         const uint32_t fw[8] = {fifths[0].x, fifths[0].y, fifths[0].z, fifths[0].w,

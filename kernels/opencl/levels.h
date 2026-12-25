@@ -186,6 +186,7 @@ inline void decode_q5_k(__global const Block_q5_k* blocks, int col, int* q, floa
     for (int i = 0; i < 2; ++i) {
         const int j = 2 * pair + i;
         // Selects rather than an array, which a variable index would put in memory.
+        // TODO: take the bytes by shifts as `unpack_q4_k` does, timed on a card that runs OpenCL.
 #define WORD(k) ((k) / 4 == 0 ? head.y : (k) / 4 == 1 ? head.z : head.w)
 #define BYTE(k) ((int)((WORD(k) >> (8 * ((k) % 4))) & 0xFF))
         int scale, min;
