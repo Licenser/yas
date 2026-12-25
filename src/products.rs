@@ -121,13 +121,6 @@ impl ReadAs {
     }
 }
 
-/// Whether what writes `tokens` tokens for `matrices`, which all read them on `gpu`, is to write their
-/// plain int8 rows too: where one multiplies them from those, and none reads them in f16.
-pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {
-    let halves = |matrix: &&Weights| matrix.takes_halves(gpu, tokens);
-    (matrices.iter()).any(|matrix| matrix.takes_int8(gpu, tokens)) && !matrices.iter().any(halves)
-}
-
 /// The forms in which `matrices`, which all read them on `gpu`, read `tokens` tokens.
 pub(crate) fn forms(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Forms {
     let each = matrices.iter().map(|matrix| matrix.reads(gpu, tokens));
