@@ -16,7 +16,6 @@ struct ManyLevels<Blackwell, Q5KLevels> {
     using Type = Q5KPlainLevels;
 };
 
-// TODO: time `INT8_WIDER_PRODUCTS` on a Blackwell card: on an A40 its tiles took 26 to 31% longer.
 INT8_PRODUCTS(Blackwell, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Blackwell, iq2_xs, Iq2XsLevels)
 INT8_PRODUCTS(Blackwell, iq1_m, Iq1MLevels)
@@ -45,6 +44,7 @@ INT8_PRODUCTS(Blackwell, s3_k, S3KLevels)
 INT8_PRODUCTS(Blackwell, s2_e8p, S2E8PLevels)
 
 INT8_LDMATRIX_TYPES(Blackwell)
+INT8_WIDER_TYPES(Blackwell)
 
 HALF_PRODUCTS(Blackwell, iq3_xxs, Iq3XxsLevels)
 HALF_PRODUCTS(Blackwell, iq1_s, Iq1SLevels)

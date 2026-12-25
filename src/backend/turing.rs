@@ -6,7 +6,7 @@ use super::{
     IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
     RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
     float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
-    write_reads,
+    wider, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -57,21 +57,9 @@ macro_rules! decoded {
     };
 }
 
-/// Shared memory a block of the tiles of 256 tokens takes, the kernels' `INT8_WIDER_SHARED`.
-const WIDER_SHARED: Bytes = Bytes(63_488);
-
 /// Times the blocks of the tiles of 128 tokens fill the multiprocessors from which the tiles of
 /// 256 tokens run sooner: timed on a 2080 Ti with `S8_K`, `S6_K` and `S3_K`.
-// TODO: time the ten other types, and `S6_K` and `S3_K` at more than four launches.
 const WIDER_ROUNDS: u32 = 3;
-
-/// `$product` of `$kind`, with its tiles of 256 tokens for launches that fill the GPU.
-// TODO: the experts' tiles too: in 256 tokens S8_K's took 14 to 17% less on a 2080 Ti, Q4_K's in 192 8 to 9%.
-macro_rules! wider {
-    ($kind:ident, $product:expr) => {
-        pastey::paste! { with_wider($product, matrix::[<INT8_ $kind _256>]) }
-    };
-}
 
 /// Bytes of shared memory a block of the [`Grouped::Whole`] kernels takes, the kernels'
 /// `WHOLE_SHARED`.
@@ -138,19 +126,6 @@ fn packed_by(mut product: Product, kernel: Entry) -> Product {
     product
 }
 
-/// `product`, whose many tokens take the tiles of [`Int8`], with `kernel`'s tiles of 256 tokens
-/// beside them: a multiprocessor holds one block of either, and the larger one fills it.
-fn with_wider(mut product: Product, kernel: Entry) -> Product {
-    if let Product::Levels(levels) = &mut product {
-        levels.many = Many::Wider {
-            kernel,
-            shared: WIDER_SHARED,
-            rounds: WIDER_ROUNDS,
-        };
-    }
-    product
-}
-
 /// The forms that the tiles of 128 tokens of `kind` begin with, of one matrix and of many, as timed on
 /// a 2080 Ti.
 const fn first_forms(kind: WeightType) -> [TileForm; 2] {
@@ -174,13 +149,13 @@ impl Backend for Turing {
                 floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
             WeightType::IQ2_XXS => {
-                wider!(IQ2_XXS, few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE))
+                few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE)
             }
             WeightType::IQ2_XS => {
-                wider!(IQ2_XS, few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE))
+                few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE)
             }
             WeightType::IQ1_M => {
-                wider!(IQ1_M, few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE))
+                few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE)
             }
             WeightType::Q2_K => by_row!(Q2_K),
             WeightType::Q3_K => by_row!(Q3_K),
@@ -199,37 +174,31 @@ impl Backend for Turing {
                     one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
                 }
             ),
-            WeightType::MXFP4 => wider!(
+            WeightType::MXFP4 => levels!(
+                matrix,
                 MXFP4,
-                levels!(
-                    matrix,
-                    MXFP4,
-                    Many::Tiles,
-                    Grouped::Tiles,
-                    row_and_tiles!(matrix, MXFP4)
-                )
+                Many::Tiles,
+                Grouped::Tiles,
+                row_and_tiles!(matrix, MXFP4)
             )
             .in_order(in_order!(matrix, MXFP4)),
             WeightType::IQ3_XXS => {
-                wider!(IQ3_XXS, few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES))
+                few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES)
             }
             WeightType::IQ1_S => {
-                wider!(IQ1_S, few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES))
+                few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES)
             }
-            WeightType::IQ3_S => wider!(IQ3_S, few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES)),
+            WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
             WeightType::IQ2_S => {
-                wider!(IQ2_S, few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES))
+                few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES)
             }
             WeightType::IQ4_NL => packed_by(
-                wider!(
+                levels!(
+                    matrix,
                     IQ4_NL,
-                    levels!(
-                        matrix,
-                        IQ4_NL,
-                        Many::Tiles,
-                        Grouped::Tiles,
-                        row_and_tiles!(matrix, IQ4_NL)
-                    )
+                    Many::Tiles,
+                    Grouped::Tiles,
+                    row_and_tiles!(matrix, IQ4_NL)
                 ),
                 matrix::INT8_PICKED_QUADS_IQ4_NL_8,
             )
@@ -241,23 +210,22 @@ impl Backend for Turing {
             WeightType::Q5_1 => by_row!(Q5_1).in_order(in_order!(matrix, Q5_1)),
             WeightType::Q2_0 => by_row!(Q2_0).in_order(in_order!(matrix, Q2_0)),
             WeightType::S8_K => packed_by(
-                wider!(S8_K, rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K))),
+                rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
                 matrix::INT8_PICKED_QUADS_S8_K_8,
             ),
             WeightType::S6_K => {
-                wider!(S6_K, rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K)))
+                rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K))
             }
             WeightType::S3_K => {
-                wider!(S3_K, rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)))
+                rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K))
             }
             WeightType::S2_E8P => {
-                wider!(
-                    S2_E8P,
-                    rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P))
-                )
+                rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P))
             }
         };
-        product.by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+        product
+            .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+            .wider(wider!(matrix, kind), Some(WIDER_ROUNDS))
     }
 
     fn common(&self) -> Common {

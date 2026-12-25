@@ -3063,8 +3063,8 @@ impl Gpu {
     }
 
     /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one, and the times
-    /// the blocks of the wide tiles fill its multiprocessors from which a launch takes it.
-    fn wider_of(&self, kind: WeightType) -> Option<(Int8Tile<'_>, u32)> {
+    /// the blocks of the wide tiles fill its multiprocessors from which launches begin with it, if any do.
+    fn wider_of(&self, kind: WeightType) -> Option<(Int8Tile<'_>, Option<u32>)> {
         match &self.levels_of(kind)?.many {
             Many::Wider {
                 kernel,
@@ -5400,7 +5400,7 @@ impl GpuMatrix {
         }
         let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
         // TODO: time split matrices whose parts launch apart: they fill the GPU with fewer blocks a part.
-        if let Some((tile, rounds)) = gpu.wider_of(self.row_type())
+        if let Some((tile, Some(rounds))) = gpu.wider_of(self.row_type())
             && let Some(blocks) =
                 wider_blocks(row_tiles, TokenCount(count), rounds, gpu.multiprocessors())
         {

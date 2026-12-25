@@ -6,7 +6,7 @@ use super::{
     Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
     RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
     float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
-    write_reads,
+    wider, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -187,7 +187,9 @@ macro_rules! forms {
                     WeightType::S3_K => rotated!(matrix, S3_K, row_and_tiles!(matrix, S3_K)),
                     WeightType::S2_E8P => rotated!(matrix, S2_E8P, row_and_tiles!(matrix, S2_E8P)),
                 };
-                product.by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+                product
+                    .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+                    .wider(wider!(matrix, kind), None)
             }
 
             fn common(&self) -> Common {

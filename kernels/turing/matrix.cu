@@ -38,21 +38,7 @@ INT8_PRODUCTS(Turing, s3_k, S3KLevels)
 INT8_PRODUCTS(Turing, s2_e8p, S2E8PLevels)
 
 INT8_LDMATRIX_TYPES(Turing)
-
-// TODO: time the fragments by `ldmatrix` in these tiles of 256 tokens on a 2080 Ti.
-INT8_WIDER_PRODUCTS(Turing, iq2_xxs, Iq2XxsLevels)
-INT8_WIDER_PRODUCTS(Turing, iq2_xs, Iq2XsLevels)
-INT8_WIDER_PRODUCTS(Turing, iq1_m, Iq1MLevels)
-INT8_WIDER_PRODUCTS(Turing, mxfp4, Mxfp4Levels)
-INT8_WIDER_PRODUCTS(Turing, iq3_xxs, Iq3XxsLevels)
-INT8_WIDER_PRODUCTS(Turing, iq1_s, Iq1SLevels)
-INT8_WIDER_PRODUCTS(Turing, iq3_s, Iq3SLevels)
-INT8_WIDER_PRODUCTS(Turing, iq2_s, Iq2SLevels)
-INT8_WIDER_PRODUCTS(Turing, iq4_nl, Iq4NlLevels)
-INT8_WIDER_PRODUCTS(Turing, s8_k, S8KLevels)
-INT8_WIDER_PRODUCTS(Turing, s6_k, S6KLevels)
-INT8_WIDER_PRODUCTS(Turing, s3_k, S3KLevels)
-INT8_WIDER_PRODUCTS(Turing, s2_e8p, S2E8PLevels)
+INT8_WIDER_TYPES(Turing)
 
 FLOATS_TO_HALF(f32, float)
 FLOATS_TO_HALF(f16, __half)

@@ -844,6 +844,19 @@ impl Product {
         self
     }
 
+    /// The product with `kernel`'s tiles of 256 tokens, where its type has them, beside those of 128; launches
+    /// begin with them from `rounds` on, as [`Many::Wider`] says.
+    fn wider(mut self, kernel: Option<Entry>, rounds: Option<u32>) -> Self {
+        if let (Product::Levels(levels), Some(kernel)) = (&mut self, kernel) {
+            levels.many = Many::Wider {
+                kernel,
+                shared: WIDER_SHARED,
+                rounds,
+            };
+        }
+        self
+    }
+
     /// The product with `kernels` by `ldmatrix` beside its tiles of 128 tokens, of one matrix and of
     /// many, where its type has them; launches of each begin with the form of `first`.
     fn by_ldmatrix(mut self, kernels: Option<[Entry; 2]>, first: [TileForm; 2]) -> Self {
@@ -856,6 +869,31 @@ impl Product {
         self
     }
 }
+
+/// Shared memory a block of the tiles of 256 tokens takes, the kernels' `INT8_WIDER_SHARED`.
+#[cfg(feature = "cuda")]
+const WIDER_SHARED: Bytes = Bytes(63_488);
+
+/// The tiles of 256 tokens in the module `$matrix` of `$kind`, where many tokens multiply in tiles.
+#[cfg(feature = "cuda")]
+macro_rules! wider {
+    ($matrix:ident, $kind:expr) => {
+        crate::backend::wider!(
+            $matrix, $kind,
+            IQ2_XXS IQ2_XS IQ1_M MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL S8_K S6_K S3_K S2_E8P
+        )
+    };
+    ($matrix:ident, $kind:expr, $($type:ident)+) => {
+        pastey::paste! {
+            match $kind {
+                $(WeightType::$type => Some($matrix::[<INT8_ $type _256>]),)+
+                _ => None,
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use wider;
 
 /// The tiles by `ldmatrix` in the module `$matrix` of `$kind`, of one matrix and of many, where its
 /// fragments hold as many levels as share a scale.
@@ -1136,14 +1174,14 @@ pub(crate) enum Many<K = Entry> {
     },
     /// In the tiles of [`Int8`] or [`Floats`], which read the matrix for each tile of tokens.
     Tiles,
-    /// As [`Many::Tiles`], and in `kernel`'s tiles of 256 tokens, `shared` of shared memory a
-    /// block, for more than 128 tokens whose blocks of the tiles of 128 fill the GPU's
-    /// multiprocessors `rounds` times or more.
+    /// As [`Many::Tiles`], and in `kernel`'s tiles of 256 tokens, `shared` of shared memory a block:
+    /// launches of more than 128 tokens begin with these where the blocks of the tiles of 128 fill the
+    /// GPU's multiprocessors `rounds` times or more, if it is given.
     // TODO: a type for `rounds`, with the blocks and multiprocessors it is counted in.
     Wider {
         kernel: K,
         shared: Bytes,
-        rounds: u32,
+        rounds: Option<u32>,
     },
 }
 

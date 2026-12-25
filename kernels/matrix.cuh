@@ -3011,6 +3011,24 @@ constexpr int INT8_WIDER_SHARED = 63488;
                                          step, min(step + steps, cols / 128), sum ? part : -1);                  \
     }
 
+// `INT8_WIDER_PRODUCTS` for every type that launches of many tokens multiply in tiles rather than decoded to f16.
+// TODO: a form by `ldmatrix` of these tiles, for yas to time.
+// TODO: the tiles of many matrices in 256 tokens too: S8_K's took 14 to 17% less on a 2080 Ti, Q4_K's in 192 8 to 9%.
+#define INT8_WIDER_TYPES(Arch)                       \
+    INT8_WIDER_PRODUCTS(Arch, iq2_xxs, Iq2XxsLevels) \
+    INT8_WIDER_PRODUCTS(Arch, iq2_xs, Iq2XsLevels)   \
+    INT8_WIDER_PRODUCTS(Arch, iq1_m, Iq1MLevels)     \
+    INT8_WIDER_PRODUCTS(Arch, mxfp4, Mxfp4Levels)    \
+    INT8_WIDER_PRODUCTS(Arch, iq3_xxs, Iq3XxsLevels) \
+    INT8_WIDER_PRODUCTS(Arch, iq1_s, Iq1SLevels)     \
+    INT8_WIDER_PRODUCTS(Arch, iq3_s, Iq3SLevels)     \
+    INT8_WIDER_PRODUCTS(Arch, iq2_s, Iq2SLevels)     \
+    INT8_WIDER_PRODUCTS(Arch, iq4_nl, Iq4NlLevels)   \
+    INT8_WIDER_PRODUCTS(Arch, s8_k, S8KLevels)       \
+    INT8_WIDER_PRODUCTS(Arch, s6_k, S6KLevels)       \
+    INT8_WIDER_PRODUCTS(Arch, s3_k, S3KLevels)       \
+    INT8_WIDER_PRODUCTS(Arch, s2_e8p, S2E8PLevels)
+
 // Copies the `count` rows of `from` that `rows` names, `width` bytes each, into `to` in the list's order. A thread
 // a byte.
 extern "C" __global__ void gather_row_bytes(const uint8_t* from, const unsigned* rows, uint8_t* to, int count,
