@@ -301,11 +301,7 @@ impl StqKernels<'_> {
         self.prepare(inputs, cols, x, &mut tokens)?;
         for (name, function, pieces, list, busy) in multiplied {
             // TODO: time a matrix's pieces side by side, so that the blocks running at once share its tiles.
-            let config = LaunchConfig {
-                grid_dim: (fits(rows / ROWS * parts), fits(pieces.len()), 1),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            let config = by_piece(pieces.len(), rows, parts);
             let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
             let pieces = list.sent(self.gpu)?;
             let [rows, cols, parts] = [rows, cols, parts].map(signed);
@@ -344,11 +340,7 @@ impl StqKernels<'_> {
         let tokens = picks.ids.len().div_ceil(picks.per_row);
         assert!(x.len() >= tokens * cols, "a row for each pick");
         let parts = parts.unwrap_or_else(|| self.parts(count * rows / ROWS, cols));
-        let few = LaunchConfig {
-            grid_dim: (fits(rows / ROWS * parts), fits(count), 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let few = by_piece(count, rows, parts);
         let [by_input, by_output] = [cols, rows].map(|width| by_row(count, width));
         let bytes = count * listed.all_bytes(rows, cols) / table.len();
         let stride = (count * rows) as u64;
@@ -515,6 +507,15 @@ impl Piece {
 /// its input in f16 and its sums. Launches of few tokens add a few MiB in all for their columns' parts.
 pub(crate) fn stq_product_bytes(rows: usize, cols: usize) -> usize {
     cols * size_of::<f16>() + rows * size_of::<f32>()
+}
+
+/// A launch of blocks that each take [`ROWS`] of `rows` rows over a part of the columns for one of `pieces` pieces.
+fn by_piece(pieces: usize, rows: usize, parts: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (fits(rows / ROWS * parts), fits(pieces), 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 /// A launch of blocks that each take [`ROW_VALUES`] of one of `rows` rows of `width` values.
