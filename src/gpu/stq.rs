@@ -133,6 +133,29 @@ impl GpuMatrix {
     }
 }
 
+/// A list that a kernel reads: on the GPU already, or held until the launch of its kernel.
+enum List<'a, T> {
+    Sent(Buffer<T>),
+    Held(&'a [T]),
+}
+
+impl<T: DeviceRepr> List<'_, T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sent(sent) => sent.len(),
+            Self::Held(held) => held.len(),
+        }
+    }
+
+    /// The list on the GPU, sent now where it was held.
+    fn sent(self, gpu: &Gpu) -> Result<Buffer<T>, GpuError> {
+        match self {
+            Self::Sent(sent) => Ok(sent),
+            Self::Held(held) => gpu.upload(held),
+        }
+    }
+}
+
 /// A matrix in STQ, and the first of its rows of products and how many it has, one a token.
 pub(super) type Spanned<'m> = (&'m GpuMatrix, (usize, usize));
 
@@ -264,43 +287,43 @@ impl StqKernels<'_> {
         let mut tokens = unsafe { self.gpu.unwritten::<f16>(count * cols) }?;
         // SAFETY: the products write every row of each part before `stq_finish` reads them.
         let mut sums = unsafe { self.gpu.unwritten::<f32>(count * rows * parts) }?;
-        // Every upload goes first, so that the kernels follow each other on the queue.
-        let (inputs, outputs) = (self.gpu.upload(&inputs)?, self.gpu.upload(&outputs)?);
+        let (inputs, outputs) = (self.list(&inputs)?, self.list(&outputs)?);
         let kernels = [
-            (c"stq_few", &self.functions.stq_few, few, BUSY),
-            (c"stq_many", &self.functions.stq_many, many, BUSY_MANY),
+            (c"stq_few", &self.functions.stq_few, &few, BUSY),
+            (c"stq_many", &self.functions.stq_many, &many, BUSY_MANY),
         ];
         let mut multiplied = Vec::with_capacity(kernels.len());
         for (name, function, pieces, busy) in kernels {
             if !pieces.is_empty() {
-                let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
-                multiplied.push((name, function, bytes, self.gpu.upload(&pieces)?, busy));
+                multiplied.push((name, function, pieces, self.list(pieces)?, busy));
             }
         }
-        self.prepare(&inputs, cols, x, &mut tokens)?;
-        for (name, function, bytes, pieces, busy) in &multiplied {
+        self.prepare(inputs, cols, x, &mut tokens)?;
+        for (name, function, pieces, list, busy) in multiplied {
             // TODO: time a matrix's pieces side by side, so that the blocks running at once share its tiles.
             let config = LaunchConfig {
                 grid_dim: (fits(rows / ROWS * parts), fits(pieces.len()), 1),
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
+            let bytes = pieces.iter().map(|piece| piece.bytes(rows, cols)).sum();
+            let pieces = list.sent(self.gpu)?;
             let [rows, cols, parts] = [rows, cols, parts].map(signed);
             let stride = sums.len() as u64 / u64::from(parts.unsigned_abs());
-            let dependent = self.ahead(config, *busy);
+            let dependent = self.ahead(config, busy);
             let ahead = i32::from(dependent);
             let mut launch = self.sums(function, dependent);
-            launch.arg(pieces).arg(&tokens).arg(&mut sums);
+            launch.arg(&pieces).arg(&tokens).arg(&mut sums);
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
             launch.arg(&ahead);
-            self.gpu.timed(name, *bytes, || {
+            self.gpu.timed(name, bytes, || {
                 // SAFETY: the blocks wait for the kernels before them, read their piece's matrix, held by the
                 // caller, and its tokens, and write each of its tokens' sums of a part once, which `sums` holds.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })?;
         }
-        self.finish(&outputs, (rows, parts), &sums, out)
+        self.finish(outputs, (rows, parts), &sums, out)
     }
 
     /// [`Gpu::picked_stq_products`] with columns split into `parts`, or else into as many as keep the GPU busy.
@@ -404,6 +427,17 @@ impl StqKernels<'_> {
         }
     }
 
+    /// `list` for a kernel: on the GPU now where kernels start as dependents, as one starts early only right behind
+    /// a kernel, and else held until its own kernel.
+    fn list<'a, T: DeviceRepr>(&self, list: &'a [T]) -> Result<List<'a, T>, GpuError> {
+        // TODO: time every list ahead of the first kernel on the cards that send each before its own.
+        if self.gpu.starts_dependents() {
+            Ok(List::Sent(self.gpu.upload(list)?))
+        } else {
+            Ok(List::Held(list))
+        }
+    }
+
     /// The parts that `cols` columns are split into where a part each would give `blocks` blocks.
     fn parts(&self, blocks: usize, cols: usize) -> usize {
         let busy = self.gpu.multiprocessors() as usize * BUSY;
@@ -413,16 +447,17 @@ impl StqKernels<'_> {
     /// Scales and rotates the tokens of `x` that `rows` names into the rows of `tokens`, in order.
     fn prepare(
         &self,
-        rows: &Slice<Row>,
+        rows: List<Row>,
         cols: usize,
         x: &Slice<f32>,
         tokens: &mut Slice<f16>,
     ) -> Result<(), GpuError> {
         let config = by_row(rows.len(), cols);
+        let rows = rows.sent(self.gpu)?;
         let bytes = tokens.len() * size_of::<f32>();
         let cols = signed(cols);
         let mut launch = self.gpu.launcher(&self.functions.stq_prepare);
-        launch.arg(tokens).arg(x).arg(rows).arg(&cols);
+        launch.arg(tokens).arg(x).arg(&rows).arg(&cols);
         self.gpu.timed(c"stq_prepare", bytes, || {
             // SAFETY: the blocks read the tokens that `rows` names, which `x` holds, and the scales of matrices
             // held by the caller, and write a row of `tokens` each, which holds one a name.
@@ -434,16 +469,17 @@ impl StqKernels<'_> {
     /// Adds up the parts of each row of `sums`, rotates and scales it into the row of `out` that `rows` names.
     fn finish(
         &self,
-        rows: &Slice<Row>,
+        rows: List<Row>,
         (width, parts): (usize, usize),
         sums: &Slice<f32>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let config = by_row(rows.len(), width);
         let stride = (rows.len() * width) as u64;
+        let rows = rows.sent(self.gpu)?;
         let [width, parts] = [width, parts].map(signed);
         let mut launch = self.gpu.dependent_launcher(&self.functions.stq_finish);
-        launch.arg(out).arg(sums).arg(rows);
+        launch.arg(out).arg(sums).arg(&rows);
         launch.arg(&width).arg(&parts).arg(&stride);
         self.gpu.timed(c"stq_finish", sums.num_bytes(), || {
             // SAFETY: the blocks wait for the kernels before them, read every part of `sums` and the scales of
