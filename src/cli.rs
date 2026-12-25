@@ -331,7 +331,8 @@ pub struct ModelOptions {
     /// Multiplies passes of 96 to 1,023 tokens with f16 and BF16 matrices in f16 where that is faster than f32, as
     /// longer passes always do (from 512 tokens on NVIDIA's 20 series). Prompts of that length are read a few
     /// percent sooner, but these products change by up to about 0.2% of their mean size, which can change the
-    /// answer. The CPU and OpenCL's GPUs keep f32.
+    /// answer. Long prompts through an Aether file's experts add up in f16 too, on a card that yas times sooner so.
+    /// The CPU and OpenCL's GPUs keep f32.
     #[arg(
         long,
         env = "YAS_F16_PRODUCTS",

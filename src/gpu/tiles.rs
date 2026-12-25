@@ -1,17 +1,21 @@
-//! Which form of a kernel's tiles runs the soonest on a GPU. The forms give the same floats, so those of each
-//! shape of a model's matrices are timed once, between answers, and its launches take the soonest from then on.
+//! Which form of a kernel's tiles runs the soonest on a GPU. The forms give the same floats, but for sums in f16,
+//! a form only where they are allowed. So those of each shape of a model's matrices are timed once, between answers,
+//! and its launches take the soonest from then on.
 
 #[cfg(test)]
 mod tests;
 
 use super::launches::Launched;
+use super::stq;
 use super::{
-    Buffer, Bytes, Gpu, GpuError, GpuMatrix, GroupedKernels, INT8_BLOCKS, INT8_ROWS, INT8_WIDE,
-    Kind, Lane, Slice, int8_row_bytes,
+    Buffer, Bytes, DeviceRepr, Gpu, GpuError, GpuMatrix, GroupedKernels, INT8_BLOCKS, INT8_ROWS,
+    INT8_WIDE, Kernel, Kind, Lane, Slice, int8_row_bytes, stq_product_bytes,
 };
-use crate::backend::{Grouped, Many, TileForm};
-use crate::quant::WeightType;
+use crate::backend::{Grouped, Levels, Many, TileForm};
+use crate::model_files::NumberFormat;
+use crate::quant::stq::Rate;
 use crate::timings::Timings;
+use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -42,7 +46,14 @@ static SCATTERED: LazyLock<Vec<u8>> = LazyLock::new(|| {
     bytes
 });
 
-/// Tiles of 128 tokens in a launch, of all its matrices together.
+/// Random f16 below 2 that stand-ins for the tokens of matrices in STQ repeat, whose sums f16 holds as a model's.
+static SCATTERED_HALVES: LazyLock<Vec<f16>> = LazyLock::new(|| {
+    let (pairs, _) = SCATTERED.as_chunks::<2>();
+    let below_two = |&bytes| f16::from_bits(u16::from_ne_bytes(bytes) & 0xBFFF);
+    pairs.iter().map(below_two).collect()
+});
+
+/// Tiles of 128 tokens in a launch, of all its matrices together, or pieces of 32 where those are in STQ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TileCount(pub u32);
@@ -59,8 +70,9 @@ impl TileCount {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TileShape {
     pub launched: Launched,
+    /// The rate that takes the most bytes, for launches of matrices in STQ at several.
     #[serde(rename = "type")]
-    pub kind: WeightType,
+    pub kind: Kind,
     pub rows: u32,
     pub columns: u32,
     /// The parts that the columns of each matrix are split into.
@@ -72,7 +84,7 @@ impl TileShape {
     pub(super) fn of(launched: Launched, matrix: &GpuMatrix) -> Option<Self> {
         Some(Self {
             launched,
-            kind: matrix.kind()?,
+            kind: Kind::Rows(matrix.kind()?),
             rows: matrix.rows.unsigned_abs(),
             columns: matrix.cols.unsigned_abs(),
             parts: match launched {
@@ -83,14 +95,42 @@ impl TileShape {
         })
     }
 
+    /// Of launches of matrices of `rows` rows of `columns` weights in STQ, at up to `rate`.
+    pub(super) const fn in_stq(rate: Rate, [rows, columns]: [u32; 2]) -> Self {
+        Self {
+            launched: Launched::Together,
+            kind: Kind::Stq(rate),
+            rows,
+            columns,
+            // Launches split the columns by their count of blocks.
+            parts: 1,
+        }
+    }
+
     /// Blocks of a launch of `tiles` tiles.
-    const fn blocks(&self, TileCount(tiles): TileCount) -> u32 {
-        self.rows.div_ceil(INT8_ROWS) * tiles * self.parts
+    fn blocks(&self, TileCount(tiles): TileCount) -> u32 {
+        let rows = match self.kind {
+            Kind::Stq(_) => stq::fits(stq::ROWS),
+            Kind::Rows(_) => INT8_ROWS,
+        };
+        self.rows.div_ceil(rows) * tiles * self.parts
+    }
+
+    /// Blocks that a multiprocessor runs at once.
+    fn at_once(&self) -> u32 {
+        match self.kind {
+            Kind::Stq(_) => stq::fits(stq::BUSY_MANY),
+            Kind::Rows(_) => INT8_BLOCKS,
+        }
     }
 
     /// Bytes of one of the matrices.
     fn bytes(&self) -> usize {
-        let layout = self.kind.format().layout();
+        let layout = match self.kind {
+            Kind::Stq(rate) => NumberFormat::STQ(rate),
+            Kind::Rows(kind) => kind.format(),
+        }
+        .layout();
         self.rows as usize * (self.columns as usize / layout.block * layout.bytes)
     }
 }
@@ -267,6 +307,16 @@ pub(super) fn begins_wider(
     tiles > 1 && rows.div_ceil(INT8_ROWS) * tiles >= rounds * multiprocessors
 }
 
+/// The forms of launches of matrices in STQ: sums in f16 where the GPU has a kernel of them `in_half` and is `allowed`
+/// products that differ slightly.
+const fn stq_forms(in_half: bool, allowed: bool) -> &'static [TileForm] {
+    if in_half && allowed {
+        &[TileForm::Words, TileForm::Halves]
+    } else {
+        &[TileForm::Words]
+    }
+}
+
 /// Matrices of a shape and tokens for them, all of random bytes, which timed launches multiply.
 struct StandIn {
     matrices: Vec<GpuMatrix>,
@@ -290,7 +340,7 @@ impl Gpu {
 
     /// The form that a launch of `tiles` tiles of `shape` takes before any is timed.
     fn begun_form(&self, shape: &TileShape, tiles: TileCount) -> TileForm {
-        let Some(levels) = self.levels_of(shape.kind) else {
+        let Some(levels) = self.levels_for(shape) else {
             return TileForm::Words;
         };
         match (shape.launched, &levels.many) {
@@ -322,16 +372,28 @@ impl Gpu {
     /// The forms that the GPU has kernels of for launches of `shape`.
     fn forms_of(&self, shape: &TileShape) -> impl Iterator<Item = TileForm> {
         let has = |form: &TileForm| {
-            let Some(int8) = self.levels_of(shape.kind).map(|levels| &levels.int8) else {
+            let Kind::Rows(kind) = shape.kind else {
+                let in_half = self.backend().stq_many_in_half().is_some();
+                return stq_forms(in_half, self.f16_products).contains(form);
+            };
+            let Some(int8) = self.levels_of(kind).map(|levels| &levels.int8) else {
                 return false;
             };
             match shape.launched {
-                Launched::Alone if *form == TileForm::Wider => self.wider_of(shape.kind).is_some(),
+                Launched::Alone if *form == TileForm::Wider => self.wider_of(kind).is_some(),
                 Launched::Alone => int8.wide.of(*form).is_some(),
                 Launched::Together => int8.grouped_wide.of(*form).is_some(),
             }
         };
         TileForm::ALL.into_iter().filter(has)
+    }
+
+    /// What multiplies matrices of `shape` in levels, where their rows are of a type that has them.
+    fn levels_for(&self, shape: &TileShape) -> Option<&Levels<Kernel>> {
+        match shape.kind {
+            Kind::Rows(kind) => self.levels_of(kind),
+            Kind::Stq(_) => None,
+        }
     }
 
     /// Whether launches of `shape` have more forms than one.
@@ -342,9 +404,17 @@ impl Gpu {
     /// Has the forms of launches of `matrix`, or of several like it as `launched` says, timed between answers, where such
     /// launches are in tiles of several forms and these were not timed.
     pub(crate) fn expect_tiles(&self, launched: Launched, matrix: &GpuMatrix) {
+        if let Kind::Stq(rate) = matrix.kind {
+            let sides = [matrix.rows, matrix.cols].map(i32::unsigned_abs);
+            let shape = TileShape::in_stq(rate, sides);
+            if self.has_forms(&shape) {
+                self.tiles().expect(shape);
+            }
+            return;
+        }
         let in_int8 = || self.int8_of(matrix).is_some();
         let grouped = |shape: &TileShape| {
-            let levels = self.levels_of(shape.kind);
+            let levels = self.levels_for(shape);
             levels.is_some_and(|levels| matches!(levels.grouped, Grouped::Tiles))
         };
         let shape = TileShape::of(launched, matrix).filter(|shape| {
@@ -403,8 +473,8 @@ impl Gpu {
     /// The counts of tiles to time `shape` with, up to [`ROUNDS`] rounds of blocks and as many tokens as
     /// launches in tiles take, each with its forms.
     fn tile_counts(&self, shape: &TileShape) -> Vec<(TileCount, Vec<TileForm>)> {
-        let most = ROUNDS * INT8_BLOCKS * self.multiprocessors();
-        let decoded = match self.levels_of(shape.kind).map(|levels| &levels.many) {
+        let most = ROUNDS * shape.at_once() * self.multiprocessors();
+        let decoded = match self.levels_for(shape).map(|levels| &levels.many) {
             Some(Many::Decoded { from, .. }) if shape.launched == Launched::Alone => *from,
             _ => usize::MAX,
         };
@@ -426,21 +496,61 @@ impl Gpu {
         tiles: TileCount,
         form: TileForm,
     ) -> Result<Option<Duration>, GpuError> {
-        let rounds = TIMED_ROUNDS * INT8_BLOCKS * self.multiprocessors();
+        let rounds = TIMED_ROUNDS * shape.at_once() * self.multiprocessors();
         let launches = rounds.div_ceil(shape.blocks(tiles));
-        let mut stand_in = match self.stand_in(shape, tiles, launches) {
-            Ok(Some(stand_in)) => stand_in,
-            Ok(None) => return Ok(None),
-            Err(error) if error.is_full() => return Ok(None),
-            Err(error) => return Err(error),
+        let timed = match shape.kind {
+            Kind::Stq(_) => self.time_pieces(shape, tiles, form, launches),
+            Kind::Rows(_) => (self.stand_in(shape, tiles, launches)).and_then(|stand_in| {
+                let Some(mut stand_in) = stand_in else {
+                    return Ok(None);
+                };
+                self.time_launches(launches, |n| self.multiply(shape, form, &mut stand_in, n))
+            }),
         };
-        // The first keeps the GPU busy while the host queues the others.
-        self.multiply(shape, form, &mut stand_in, 0)?;
-        let ((), work) = self.time(Lane::Work, || {
-            (1..=launches as usize).try_for_each(|n| self.multiply(shape, form, &mut stand_in, n))
-        })?;
+        match timed {
+            Err(error) if error.is_full() => Ok(None),
+            timed => timed,
+        }
+    }
+
+    /// What each of `launches` launches that `launch` queues, by their numbers from 1 on, takes among the others.
+    fn time_launches(
+        &self,
+        launches: u32,
+        mut launch: impl FnMut(usize) -> Result<(), GpuError>,
+    ) -> Result<Option<Duration>, GpuError> {
+        // This one keeps the GPU busy while the host queues the others.
+        launch(0)?;
+        let ((), work) = self.time(Lane::Work, || (1..=launches as usize).try_for_each(launch))?;
         self.synchronize()?;
         Ok(work.took()?.map(|took| took / launches))
+    }
+
+    /// [`Gpu::time_tile`] for matrices in STQ, a piece of tokens to each tile.
+    fn time_pieces(
+        &self,
+        shape: &TileShape,
+        TileCount(pieces): TileCount,
+        form: TileForm,
+        launches: u32,
+    ) -> Result<Option<Duration>, GpuError> {
+        let (bytes, pieces) = (shape.bytes(), pieces as usize);
+        let [rows, cols] = [shape.rows, shape.columns].map(|side| side as usize);
+        let (count, tokens) = ((STAND_IN / bytes).clamp(1, pieces), pieces * stq::MANY);
+        let takes = count * bytes + tokens * stq_product_bytes(rows, cols);
+        // Memory in pieces may hold less than is free.
+        if self.available()? < Bytes(takes + takes / 4) {
+            return Ok(None);
+        }
+        let matrices = self.stand_in_matrices(shape, count)?;
+        // SAFETY: the copies write every value.
+        let mut x = unsafe { self.unwritten::<f16>(tokens * cols) }?;
+        self.scatter(&SCATTERED_HALVES, &mut x)?;
+        let spanned: Vec<_> = (0..pieces)
+            .map(|n| (&matrices[n % count], (n * stq::MANY, stq::MANY)))
+            .collect();
+        let sums = self.stq_sums(&spanned, &x, form)?;
+        self.time_launches(launches, |_| sums.launch())
     }
 
     /// Queues launch `n` of `stand_in`'s, of `shape` in `form`.
@@ -458,7 +568,7 @@ impl Gpu {
             out,
             spans,
         } = stand_in;
-        let kernels = (self.levels_of(shape.kind).map(|levels| &levels.int8))
+        let kernels = (self.levels_for(shape).map(|levels| &levels.int8))
             .expect("a type with forms has int8 kernels");
         match shape.launched {
             Launched::Alone => {
@@ -504,26 +614,14 @@ impl Gpu {
         if self.available()? < Bytes(takes + takes / 4) {
             return Ok(None);
         }
+        let matrices = self.stand_in_matrices(shape, count)?;
         // SAFETY: the copies write every byte.
-        let mut memory = unsafe { self.stream.alloc::<u8>(count * bytes) }?;
-        // SAFETY: as above.
         let mut rounded = unsafe { self.unwritten::<u8>(tokens * row) }?;
-        self.scatter(&mut memory)?;
-        self.scatter(&mut rounded)?;
-        let memory = Arc::new(memory);
-        let side = |n: u32| i32::try_from(n).expect("a side that a matrix on the GPU has");
-        let matrices = (0..count).map(|n| GpuMatrix {
-            kind: Kind::Rows(shape.kind),
-            rows: side(shape.rows),
-            cols: side(shape.columns),
-            memory: Arc::clone(&memory),
-            at: n * bytes..(n + 1) * bytes,
-            column_parts: shape.parts,
-        });
+        self.scatter(&SCATTERED, &mut rounded)?;
         let first = |n: usize| (n * tiles).div_ceil(count) * INT8_WIDE as usize;
         let spans = (0..count).map(|n| (first(n), first(n + 1) - first(n)));
         Ok(Some(StandIn {
-            matrices: matrices.collect(),
+            matrices,
             rounded,
             tokens: u32::try_from(tokens).expect("tiles of a few rounds"),
             // SAFETY: the launches write the products, which nothing reads but the sum of their parts.
@@ -532,9 +630,32 @@ impl Gpu {
         }))
     }
 
-    /// Queues copies of [`SCATTERED`] over all of `to`.
-    fn scatter(&self, to: &mut Slice<u8>) -> Result<(), GpuError> {
-        let (scattered, len) = (self.upload(&SCATTERED)?, to.len());
+    /// `count` matrices of `shape` of random bytes.
+    fn stand_in_matrices(
+        &self,
+        shape: &TileShape,
+        count: usize,
+    ) -> Result<Vec<GpuMatrix>, GpuError> {
+        let bytes = shape.bytes();
+        // SAFETY: the copies write every byte.
+        let mut memory = unsafe { self.stream.alloc::<u8>(count * bytes) }?;
+        self.scatter(&SCATTERED, &mut memory)?;
+        let memory = Arc::new(memory);
+        let side = |n: u32| i32::try_from(n).expect("a side that a matrix on the GPU has");
+        let matrices = (0..count).map(|n| GpuMatrix {
+            kind: shape.kind,
+            rows: side(shape.rows),
+            cols: side(shape.columns),
+            memory: Arc::clone(&memory),
+            at: n * bytes..(n + 1) * bytes,
+            column_parts: shape.parts,
+        });
+        Ok(matrices.collect())
+    }
+
+    /// Queues copies of `scattered` over all of `to`.
+    fn scatter<T: DeviceRepr>(&self, scattered: &[T], to: &mut Slice<T>) -> Result<(), GpuError> {
+        let (scattered, len) = (self.upload(scattered)?, to.len());
         for from in (0..len).step_by(scattered.len()) {
             let until = len.min(from + scattered.len());
             self.copy_into(

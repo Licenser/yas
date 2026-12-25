@@ -13,16 +13,18 @@ use super::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, MatrixTable, Slice,
     TokenPicks, View,
 };
-use crate::backend::Stq;
+use super::{TileCount, TileShape};
+use crate::backend::{Stq, TileForm};
 use crate::quant::stq::Rate;
 use half::f16;
+use std::ffi::CStr;
 
 /// Most tokens of a piece that `stq_few` takes, and that `stq_many` does.
 const FEW: usize = 8;
-const MANY: usize = 32;
+pub(super) const MANY: usize = 32;
 
 /// Rows a block of these multiplies, and the columns it takes at once, the kernels' `STQ_ROWS` and `STQ_CHUNK`.
-const ROWS: usize = 32;
+pub(super) const ROWS: usize = 32;
 const CHUNK: usize = 64;
 
 /// Threads of a block of these.
@@ -34,7 +36,7 @@ const ROW_VALUES: usize = 1024;
 
 /// The blocks of `stq_few` that keep a multiprocessor busy, its `BLOCKS`, and those of `stq_many`.
 const BUSY: usize = 16;
-const BUSY_MANY: usize = 10;
+pub(super) const BUSY_MANY: usize = 10;
 
 /// The most parts that columns are split into, as each is a row of sums more to add up.
 const MOST_PARTS: usize = 8;
@@ -76,6 +78,8 @@ struct Pieces {
     most: usize,
     /// The bytes of the tiles they multiply with.
     bytes: usize,
+    /// The highest rate of their matrices.
+    rate: Rate,
 }
 
 /// The pieces of some matrices, those of few tokens apart from those of many.
@@ -187,6 +191,30 @@ pub(crate) struct Picked<'p> {
 struct StqKernels<'g> {
     gpu: &'g Gpu,
     functions: &'g Stq<Function>,
+    /// The form to launch `stq_many` in, or else the one that the GPU knows to be the soonest.
+    form: Option<TileForm>,
+}
+
+/// Launches of the sums of some matrices with prepared tokens, one the same as another.
+pub(super) struct Sums<'m> {
+    kernels: StqKernels<'m>,
+    split: Split<'m>,
+    tokens: &'m Slice<f16>,
+    shape: [usize; 2],
+    parts: usize,
+}
+
+impl Sums<'_> {
+    /// Queues one, whose sums nothing reads.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the sums or do the work.
+    pub(super) fn launch(&self) -> Result<(), GpuError> {
+        (self.kernels)
+            .multiply(&self.split, self.tokens, self.shape, self.parts)
+            .map(drop)
+    }
 }
 
 impl Gpu {
@@ -201,6 +229,50 @@ impl Gpu {
         }
         let functions = self.backend().stq().load(|entry| self.function(entry))?;
         Ok(self.stq.get_or_init(|| functions))
+    }
+
+    /// `stq_many` with its sums in f16, where the GPU has it, loaded when first asked for.
+    fn stq_many_in_half(&self) -> Result<Option<&Function>, GpuError> {
+        if let Some(function) = self.stq_many_in_half.get() {
+            return Ok(function.as_ref());
+        }
+        let entry = self.backend().stq_many_in_half();
+        let function = entry.map(|entry| self.function(entry)).transpose()?;
+        Ok(self.stq_many_in_half.get_or_init(|| function).as_ref())
+    }
+
+    /// The launches of matrices in STQ, those of `stq_many` in `form` if one is given.
+    fn stq_launches(&self, form: Option<TileForm>) -> Result<StqKernels<'_>, GpuError> {
+        Ok(StqKernels {
+            gpu: self,
+            functions: self.stq_kernels()?,
+            form,
+        })
+    }
+
+    /// Launches of `stq_many` in `form` for `matrices`, of one shape, each with its span of the prepared `tokens`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold what they read.
+    pub(super) fn stq_sums<'m>(
+        &'m self,
+        matrices: &[Spanned<'m>],
+        tokens: &'m Slice<f16>,
+        form: TileForm,
+    ) -> Result<Sums<'m>, GpuError> {
+        let (like, _) = matrices.first().expect("matrices to multiply");
+        let shape @ [rows, cols] = [like.rows(), like.cols()];
+        let kernels = self.stq_launches(Some(form))?;
+        let split = kernels.split(matrices, shape)?;
+        let parts = kernels.parts(split.count() * rows / ROWS, cols);
+        Ok(Sums {
+            kernels,
+            split,
+            tokens,
+            shape,
+            parts,
+        })
     }
 
     /// Multiplies each of `matrices`, in STQ at any rates and of one shape, with a token for each row of its span
@@ -220,9 +292,8 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let functions = self.stq_kernels()?;
-        let gpu = self;
-        StqKernels { gpu, functions }.products(None, matrices, (x, listed), out)
+        self.stq_launches(None)?
+            .products(None, matrices, (x, listed), out)
     }
 
     /// Adds to each token's row of `out` the weighted outputs of its `picks` for its row of `x`.
@@ -240,9 +311,7 @@ impl Gpu {
         x: &Slice<f32>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let functions = self.stq_kernels()?;
-        let gpu = self;
-        StqKernels { gpu, functions }.experts(None, picks, x, out)
+        self.stq_launches(None)?.experts(None, picks, x, out)
     }
 
     /// Multiplies the matrix in STQ of `table` that each of `picks` names with the pick's row of `x` into its row
@@ -263,13 +332,12 @@ impl Gpu {
         runs: usize,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let functions = self.stq_kernels()?;
-        let gpu = self;
-        StqKernels { gpu, functions }.picked(None, table, picks, x, runs, out)
+        self.stq_launches(None)?
+            .picked(None, table, picks, x, runs, out)
     }
 }
 
-impl StqKernels<'_> {
+impl<'g> StqKernels<'g> {
     /// [`Gpu::stq_products`] with columns split into `parts`, or else into as many as keep the GPU busy.
     fn products(
         &self,
@@ -391,11 +459,10 @@ impl StqKernels<'_> {
     }
 
     /// The pieces of `matrices`, which are of one `shape`: rows, then columns.
-    fn split<'m>(
-        &'m self,
-        matrices: &[Spanned<'m>],
-        shape: [usize; 2],
-    ) -> Result<Split<'m>, GpuError> {
+    fn split<'m>(&self, matrices: &[Spanned<'m>], shape: [usize; 2]) -> Result<Split<'m>, GpuError>
+    where
+        'g: 'm,
+    {
         let mut reads = Vec::with_capacity(matrices.len());
         let (mut few, mut many, mut rows) = (Vec::new(), Vec::new(), 0);
         for &(matrix, (start, tokens)) in matrices {
@@ -419,12 +486,14 @@ impl StqKernels<'_> {
             rows = rows.max(if tokens > 0 { end } else { 0 });
         }
         let sent = |pieces: Vec<Piece>, most| {
-            let bytes = pieces.iter().map(|piece| piece.bytes(shape)).sum();
-            let on_gpu = (!pieces.is_empty()).then(|| self.gpu.upload(&pieces));
-            Ok::<_, GpuError>(on_gpu.transpose()?.map(|on_gpu| Pieces {
-                on_gpu,
+            let Some(rate) = pieces.iter().map(Piece::rate).max() else {
+                return Ok(None);
+            };
+            Ok::<_, GpuError>(Some(Pieces {
+                on_gpu: self.gpu.upload(&pieces)?,
                 most,
-                bytes,
+                bytes: pieces.iter().map(|piece| piece.bytes(shape)).sum(),
+                rate,
             }))
         };
         let (few, many) = (sent(few, FEW)?, sent(many, MANY)?);
@@ -456,11 +525,11 @@ impl StqKernels<'_> {
         let stride = split.rows * rows;
         // SAFETY: the products write every part of the rows of each piece, and no work reads another row.
         let mut sums = unsafe { self.gpu.unwritten::<f32>(stride * parts) }?;
-        let functions = self.functions;
-        for (name, function, pieces, busy) in [
-            (c"stq_few", &functions.stq_few, &split.few, BUSY),
-            (c"stq_many", &functions.stq_many, &split.many, BUSY_MANY),
-        ] {
+        let few = (c"stq_few", &self.functions.stq_few);
+        let many = self.many(split.many.as_ref(), shape)?;
+        for ((name, function), pieces, busy) in
+            [(few, &split.few, BUSY), (many, &split.many, BUSY_MANY)]
+        {
             let Some(pieces) = pieces else {
                 continue;
             };
@@ -481,6 +550,26 @@ impl StqKernels<'_> {
             })?;
         }
         Ok(sums)
+    }
+
+    /// `stq_many` and its name, in the form for `pieces` of matrices of `shape`.
+    fn many(
+        &self,
+        pieces: Option<&Pieces>,
+        shape: [usize; 2],
+    ) -> Result<(&'static CStr, &'g Function), GpuError> {
+        let soonest = |pieces: &Pieces| {
+            let shape = TileShape::in_stq(pieces.rate, shape.map(fits));
+            let count = TileCount(fits(pieces.on_gpu.len()));
+            self.gpu.tile_form(shape, count)
+        };
+        let form = self.form.or_else(|| pieces.map(soonest));
+        if form == Some(TileForm::Halves)
+            && let Some(function) = self.gpu.stq_many_in_half()?
+        {
+            return Ok((c"stq_many_in_half", function));
+        }
+        Ok((c"stq_many", &self.functions.stq_many))
     }
 
     /// [`Gpu::picked_stq_products`] with columns split into `parts`, or else into as many as keep the GPU busy.
@@ -664,6 +753,12 @@ impl Piece {
         }
     }
 
+    /// The rate of its matrix.
+    fn rate(&self) -> Rate {
+        let words = u8::try_from(2 * self.words).ok();
+        words.and_then(Rate::new).expect("the words of a rate")
+    }
+
     /// The bytes of the tiles of its matrix of `rows` rows of `cols` columns.
     fn bytes(&self, [rows, cols]: [usize; 2]) -> usize {
         rows * cols / 256 * self.words as usize * size_of::<u32>()
@@ -705,7 +800,7 @@ fn by_token((pieces, most): (usize, usize), width: usize) -> LaunchConfig {
     }
 }
 
-fn fits(count: usize) -> u32 {
+pub(super) fn fits(count: usize) -> u32 {
     u32::try_from(count).expect("rows and tokens fit in u32")
 }
 

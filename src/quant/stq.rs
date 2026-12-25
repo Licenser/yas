@@ -12,13 +12,34 @@ use super::{TURNED, rotate};
 use half::f16;
 use product::Kernel;
 pub use product::Tokens;
+use serde::{Deserialize, Serialize};
 
 /// Rows of a tile, and its columns.
 const SIDE: usize = 16;
 
 /// How many 16-bit words a tile takes, which is the bits of 16 weights: an even number from 24 to 64.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct Rate(u8);
+
+/// No rate has as many words.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("no tile in STQ takes {0} words")]
+pub struct RateError(u8);
+
+impl TryFrom<u8> for Rate {
+    type Error = RateError;
+
+    fn try_from(words: u8) -> Result<Self, RateError> {
+        Self::new(words).ok_or(RateError(words))
+    }
+}
+
+impl From<Rate> for u8 {
+    fn from(Rate(words): Rate) -> Self {
+        words
+    }
+}
 
 impl Rate {
     /// The fewest words, and the most.

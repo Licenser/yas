@@ -147,6 +147,10 @@ impl Backend for Blackwell {
         Forms.stq()
     }
 
+    fn stq_many_in_half(&self) -> Option<Entry> {
+        Forms.stq_many_in_half()
+    }
+
     fn starts_dependents(&self) -> bool {
         Forms.starts_dependents()
     }

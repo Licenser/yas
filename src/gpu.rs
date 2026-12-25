@@ -421,6 +421,8 @@ pub struct Gpu {
     experts_few: ExpertsFewKernels,
     /// What multiplies matrices in STQ, loaded with the first of them.
     stq: OnceLock<Stq<Function>>,
+    /// [`Backend::stq_many_in_half`].
+    stq_many_in_half: OnceLock<Option<Function>>,
     common: Common<Function>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
@@ -1774,6 +1776,7 @@ impl Gpu {
             products,
             experts_few,
             stq: OnceLock::new(),
+            stq_many_in_half: OnceLock::new(),
             common,
             architecture,
             kernels,
@@ -1788,7 +1791,8 @@ impl Gpu {
     }
 
     /// The GPU, whose passes may, if `allowed`, multiply f16 and BF16 matrices in f16 from the count of tokens at
-    /// which that outruns the tiles in f32: the products then differ slightly.
+    /// which that outruns the tiles in f32, and sum the products of those in STQ in f16 where that is timed sooner:
+    /// the products then differ slightly.
     #[must_use]
     pub fn with_f16_products(mut self, allowed: bool) -> Self {
         self.f16_products = allowed;
@@ -4862,12 +4866,14 @@ fn nanoseconds(ms: f32) -> u64 {
 }
 
 /// How a matrix in GPU memory holds its weights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// Row after row, each of blocks of one type.
-    Rows(WeightType),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Kind {
     /// In STQ: its tiles, then the scales of its columns and of its rows.
+    #[serde(rename = "STQ")]
     Stq(Rate),
+    /// Row after row, each of blocks of one type.
+    #[serde(untagged)]
+    Rows(WeightType),
 }
 
 /// A matrix in GPU memory.

@@ -1,6 +1,7 @@
 use super::Kept;
-use crate::gpu::{Identity, Launched, Soonest, TileShape};
+use crate::gpu::{Identity, Kind, Launched, Soonest, TileShape};
 use crate::quant::WeightType;
+use crate::quant::stq::Rate;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,20 +24,30 @@ fn card(name: &str, driver: &str, build: &str) -> Identity {
     }
 }
 
-/// The soonest forms of one matrix of each of `rows` rows.
+/// The soonest forms of one matrix of each of `rows` rows, and of as many in STQ.
 fn timed(rows: &[u32]) -> BTreeMap<TileShape, Soonest> {
-    let of = |&rows: &u32| {
+    let of = |rows: u32, launched, kind| {
         let shape = TileShape {
-            launched: Launched::Alone,
-            kind: WeightType::S8_K,
+            launched,
+            kind,
             rows,
             columns: 3072,
             parts: 1,
         };
-        let forms = toml::Value::try_from([(1, "words"), (4, "ldmatrix")]).unwrap();
+        let other = match kind {
+            Kind::Stq(_) => "halves",
+            Kind::Rows(_) => "ldmatrix",
+        };
+        let forms = toml::Value::try_from([(1, "words"), (4, other)]).unwrap();
         (shape, forms.try_into().unwrap())
     };
-    rows.iter().map(of).collect()
+    let in_stq = Kind::Stq(Rate::new(42).unwrap());
+    let kinds = [
+        (Launched::Alone, Kind::Rows(WeightType::S8_K)),
+        (Launched::Together, in_stq),
+    ];
+    let of_all = |&rows: &u32| kinds.map(|(launched, kind)| of(rows, launched, kind));
+    rows.iter().flat_map(of_all).collect()
 }
 
 /// What the settings at `path` keep of `card`.

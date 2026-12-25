@@ -1,4 +1,5 @@
-use super::{CHUNK, MOST_PARTS, Picked, StqKernels};
+use super::{CHUNK, MANY, MOST_PARTS, Picked};
+use crate::backend::TileForm;
 use crate::gpu::fixture::each_architecture;
 use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
 use crate::matrix::Matrix;
@@ -34,14 +35,15 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
     /// Matrices of any rates give the tokens listed for them, or else those at their own rows, the products of
-    /// their decoded weights, but for the rounding of tokens and weights to f16, however their columns are split,
-    /// and leave the rows of others alone.
+    /// their decoded weights, but for the rounding of tokens and weights to f16 and of sums in the form that has them
+    /// so, however their columns are split, and leave the rows of others alone.
     #[test]
     fn products_are_those_of_the_decoded_weights(
         sides in [1_usize..4, 1_usize..4],
         its in vec((rate(), 0_usize..3, 0_usize..45), 1..5),
         few in prop::option::of(1_usize..9),
         parts in 1..=MOST_PARTS,
+        (form, least) in select(vec![(TileForm::Words, 1e-3), (TileForm::Halves, 2e-3)]),
         seed: u64,
     ) {
         let [rows, cols] = sides.map(|runs| runs * TURNED);
@@ -76,7 +78,7 @@ proptest! {
             let matrices: Vec<_> = matrices.iter().zip(spans.iter().copied()).collect();
             let mut out = gpu.upload(&vec![LEFT; count * rows]).unwrap();
             let on_gpu = gpu.upload(&x).unwrap();
-            let kernels = StqKernels { gpu, functions: gpu.stq_kernels().unwrap() };
+            let kernels = gpu.stq_launches(Some(form)).unwrap();
             let parts = Some(parts.min(cols / CHUNK));
             kernels.products(parts, &matrices, (&on_gpu, listed.as_deref()), &mut out).unwrap();
             let got = gpu.download(&out).unwrap();
@@ -87,7 +89,7 @@ proptest! {
                     let [got, want] = [&got, &want].map(|all| &all[row * rows..][..rows]);
                     let off: f32 = got.iter().zip(want).map(|(got, want)| (got - want).powi(2)).sum();
                     let all: f32 = want.iter().map(|want| want.powi(2)).sum();
-                    prop_assert!(off.sqrt() < 1e-3 * all.sqrt(), "token {row}: off by {off} of {all}");
+                    prop_assert!(off.sqrt() < least * all.sqrt(), "token {row}: off by {off} of {all}");
                 }
                 end = first + tokens;
             }
@@ -141,7 +143,7 @@ proptest! {
             let experts: Vec<_> = (on_gpu.iter().zip(&spans))
                 .map(|(matrices, &span)| (matrices.each_ref(), span))
                 .collect();
-            let kernels = StqKernels { gpu, functions: gpu.stq_kernels().unwrap() };
+            let kernels = gpu.stq_launches(None).unwrap();
             let sent = gpu.upload(&x).unwrap();
             let products = |step: usize, x: &[f32], listed, width: usize| {
                 let matrices: Vec<_> = experts.iter().map(|(matrices, span)| (matrices[step], *span)).collect();
@@ -213,7 +215,7 @@ proptest! {
             let matrices: Vec<Option<GpuMatrix>> = drawn.iter().map(|drawn| drawn.as_ref().map(matrix)).collect();
             let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
             let table = gpu.matrix_table(&matrices, None).unwrap();
-            let kernels = StqKernels { gpu, functions: gpu.stq_kernels().unwrap() };
+            let kernels = gpu.stq_launches(None).unwrap();
             let (ids, x) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
             let named = TokenPicks { ids, tokens, per_row, awaited: false };
             let mut got = gpu.upload(&vec![LEFT; runs * count * rows]).unwrap();
@@ -230,10 +232,58 @@ proptest! {
     }
 }
 
+/// Sums in f16 of tokens whose sums f16 holds are near those in f32, and where it does not hold them they are those in
+/// f32, bit for bit, in narrow tiles and in wide ones.
+#[test]
+fn sums_in_f16_are_near_those_in_f32_or_the_same() {
+    let shape @ [rows, cols] = [TURNED, 2 * TURNED];
+    let rng = &mut StdRng::seed_from_u64(3);
+    let drawn = [42, 44].map(|words| {
+        let rate = Rate::new(words).unwrap();
+        (rate, drawn_stq(1.0, rate, [cols, rows], rng))
+    });
+    let signs: Vec<f32> = (0..MANY * cols)
+        .map(|_| if rng.random() { 1.0 } else { -1.0 })
+        .collect();
+    let bits = |sums: &[f32]| sums.iter().map(|sum| sum.to_bits()).collect::<Vec<_>>();
+    for gpu in each_architecture() {
+        if gpu.stq_many_in_half().unwrap().is_none() {
+            continue;
+        }
+        for (rate, [tiles, scales]) in &drawn {
+            let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
+            let matrix = gpu.matrix(&matrix).unwrap();
+            let sums = |form, size: f32| {
+                let tokens = signs.iter().map(|sign| f16::from_f32(size * sign));
+                let tokens = gpu.upload(&tokens.collect::<Vec<_>>()).unwrap();
+                let kernels = gpu.stq_launches(Some(form)).unwrap();
+                let split = kernels.split(&[(&matrix, (0, MANY))], shape).unwrap();
+                let sums = kernels.multiply(&split, &tokens, shape, 1).unwrap();
+                gpu.download(&sums).unwrap()
+            };
+            let both = |size| [TileForm::Words, TileForm::Halves].map(|form| sums(form, size));
+            let [want, got] = both(1.0);
+            let off: f32 = got
+                .iter()
+                .zip(&want)
+                .map(|(got, want)| (got - want).powi(2))
+                .sum();
+            let all: f32 = want.iter().map(|want| want.powi(2)).sum();
+            assert!(
+                off > 0.0 && off.sqrt() < 1e-3 * all.sqrt(),
+                "off by {off} of {all}"
+            );
+            let [want, got] = both(30_000.0);
+            assert!(want.iter().any(|sum| sum.abs() > f16::MAX.to_f32()));
+            assert_eq!(bits(&got), bits(&want));
+        }
+    }
+}
+
 /// The kernels launched as dependents of the kernel before them.
 #[cfg(feature = "blackwell")]
 mod dependents {
-    use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, StqKernels, by_piece};
+    use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, by_piece};
     use super::decoded;
     use crate::gpu::fixture::{Own, own_with_stand_ins};
     use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
@@ -311,10 +361,7 @@ mod dependents {
                 .collect();
             let on_gpu = gpu.upload(&x).unwrap();
             let mut out = gpu.zeros(count * rows).unwrap();
-            let kernels = StqKernels {
-                gpu,
-                functions: gpu.stq_kernels().unwrap(),
-            };
+            let kernels = gpu.stq_launches(None).unwrap();
             // SAFETY: the test's work is on the work's queue alone.
             let untracked = unsafe { gpu.untracked() };
             for (pieces, busy, _) in pieces {
@@ -377,10 +424,7 @@ mod dependents {
                 awaited: false,
             };
             let mut out = gpu.upload(&vec![super::LEFT; runs * count * rows]).unwrap();
-            let kernels = StqKernels {
-                gpu,
-                functions: gpu.stq_kernels().unwrap(),
-            };
+            let kernels = gpu.stq_launches(None).unwrap();
             // SAFETY: the test's work is on the work's queue alone.
             let untracked = unsafe { gpu.untracked() };
             assert!(kernels.ahead(by_piece(runs * count, rows, PARTS), BUSY));

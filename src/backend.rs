@@ -129,6 +129,9 @@ pub(crate) trait Backend: Sync {
     /// The products of matrices in STQ.
     fn stq(&self) -> Stq;
 
+    /// [`Stq::stq_many`] with its sums in f16, where the architecture has it: they differ slightly from those in f32.
+    fn stq_many_in_half(&self) -> Option<Entry>;
+
     /// Whether its kernels that wait for the kernels queued before them start while those run,
     /// launched as their dependents.
     fn starts_dependents(&self) -> bool;
@@ -1030,20 +1033,22 @@ pub(crate) struct Levels<K = Entry> {
     pub(crate) few: Few<K>,
 }
 
-/// How the kernels of a type's tiles multiply, with the same bits in each form.
+/// How the kernels of a type's tiles multiply, with the same bits in each form but [`TileForm::Halves`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileForm {
-    /// In tiles of 128 tokens, a lane loading the words of its fragments.
+    /// In tiles of 128 tokens, or of 32 for a matrix in STQ, a lane loading the words of its fragments.
     Words,
     /// As [`TileForm::Words`], a warp loading its fragments by `ldmatrix`.
     Ldmatrix,
     /// In tiles of 256 tokens.
     Wider,
+    /// As [`TileForm::Words`] for a matrix in STQ, with sums in f16.
+    Halves,
 }
 
 impl TileForm {
-    pub(crate) const ALL: [Self; 3] = [Self::Words, Self::Ldmatrix, Self::Wider];
+    pub(crate) const ALL: [Self; 4] = [Self::Words, Self::Ldmatrix, Self::Wider, Self::Halves];
 }
 
 /// A kernel of tiles of 128 tokens, in the forms that its type has.
@@ -1061,7 +1066,7 @@ impl<K> Wide<K> {
         match form {
             TileForm::Words => Some(&self.words),
             TileForm::Ldmatrix => self.ldmatrix.as_ref(),
-            TileForm::Wider => None,
+            TileForm::Wider | TileForm::Halves => None,
         }
     }
 

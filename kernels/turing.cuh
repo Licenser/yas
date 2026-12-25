@@ -83,6 +83,17 @@ struct Turing {
             : "r"(a[2]), "r"(a[3]), "r"(b1));
     }
 
+    // C += A B as mma_f16, C in f16: rows g and g + 8, two columns a register.
+    __device__ __forceinline__ static void mma_f16_in_half(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0,
+                                                           uint32_t b1) {
+        asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+            : "+r"(c[0]), "+r"(c[1])
+            : "r"(a[0]), "r"(a[1]), "r"(b0));
+        asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+            : "+r"(c[0]), "+r"(c[1])
+            : "r"(a[2]), "r"(a[3]), "r"(b1));
+    }
+
     // A kernel starts once the kernels queued before it are done.
     __device__ __forceinline__ static void start_dependents() {}
     __device__ __forceinline__ static void wait_for_previous() {}

@@ -473,6 +473,10 @@ macro_rules! forms {
                 Stq::$group
             }
 
+            fn stq_many_in_half(&self) -> Option<Entry> {
+                Some(crate::kernels::$kernels::stq::STQ_MANY_IN_HALF)
+            }
+
             fn starts_dependents(&self) -> bool {
                 $dependents
             }

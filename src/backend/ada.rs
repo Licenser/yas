@@ -131,6 +131,10 @@ impl Backend for Ada {
         Ampere.stq()
     }
 
+    fn stq_many_in_half(&self) -> Option<Entry> {
+        Ampere.stq_many_in_half()
+    }
+
     fn starts_dependents(&self) -> bool {
         Ampere.starts_dependents()
     }

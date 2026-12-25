@@ -330,16 +330,17 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
     }
 }
 
-/// A model with an f16 or BF16 matrix for whole passes multiplies it in f16 where asked to; one with such routers or
-/// embeddings alone is not.
+/// A model with a matrix in f16, BF16 or STQ for whole passes multiplies it in f16 where asked to; one with such
+/// routers or embeddings alone does not.
 #[test]
-fn f16_products_need_a_matrix_of_f16_or_bf16() {
+fn f16_products_need_a_matrix_of_f16_bf16_or_stq() {
     let holding = |name: &str, kind: NumberFormat, dims: &[u64]| {
         let values = usize::try_from(dims.iter().product::<u64>()).unwrap();
-        let bytes = vec![0; values * kind.layout().bytes];
+        let layout = kind.layout();
+        let bytes = vec![0; values / layout.block * layout.bytes];
         f16_products([&model(&[], &[spec(name, kind, dims, bytes)])].into_iter())
     };
-    let none = Answer::Cannot("the model has no f16 or BF16 matrices but its routers");
+    let none = Answer::Cannot("the model has no matrices in f16, BF16 or STQ but its routers");
     for kind in [NumberFormat::F16, NumberFormat::BF16] {
         assert_eq!(
             holding("blk.0.ffn_up_shexp.weight", kind, &[64, 4]),
@@ -353,6 +354,8 @@ fn f16_products_need_a_matrix_of_f16_or_bf16() {
         holding("blk.0.ffn_up_shexp.weight", NumberFormat::F32, &[64, 4]),
         none
     );
+    let in_stq = NumberFormat::STQ(Rate::new(42).unwrap());
+    assert_eq!(holding("ffn.0.weight", in_stq, &[256, 128]), Answer::Acts);
 }
 
 /// The weights fit up to the last byte that the pass on the first card and the spare memory of the others

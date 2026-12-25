@@ -9,7 +9,8 @@
 // fragments of them and multiplies those on the tensor cores, and how a kernel stands to the one queued before it.
 template <typename Arch>
 concept Architecture = requires(void* to, const void* from, int bytes, uint32_t (&fragment)[4], int (&c)[4],
-                                float (&f)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t word) {
+                                float (&f)[4], uint32_t (&halves)[2], const uint32_t (&a)[4], const uint32_t (&b)[2],
+                                uint32_t word) {
     // Rows of a matrix a block multiplies, and the tiles a block's copies run ahead of its products.
     { Arch::ROWS } -> std::convertible_to<int>;
     { Arch::STAGES } -> std::convertible_to<int>;
@@ -31,6 +32,8 @@ concept Architecture = requires(void* to, const void* from, int bytes, uint32_t 
     Arch::mma_k32(c, a, b);
     Arch::mma_k16(c, a, b);
     Arch::mma_f16(f, a, word, word);
+    // The last with C in f16: rows g and g + 8, two columns a register.
+    Arch::mma_f16_in_half(halves, a, word, word);
     // A kernel in a row of launches: letting the kernels launched as its dependents start, and waiting until what
     // the kernels queued before it wrote can be read.
     Arch::start_dependents();

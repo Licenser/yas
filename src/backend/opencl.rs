@@ -240,6 +240,11 @@ macro_rules! opencl_backend {
                 Stq::$groups
             }
 
+            fn stq_many_in_half(&self) -> Option<Entry> {
+                // TODO: sum STQ in f16, for yas to time where it is allowed, once the kernels multiply in f16.
+                None
+            }
+
             fn starts_dependents(&self) -> bool {
                 false
             }

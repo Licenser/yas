@@ -10,7 +10,7 @@ use super::{
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
-use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
+use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows, stq};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -488,6 +488,10 @@ impl Backend for Turing {
 
     fn stq(&self) -> Stq {
         Stq::TURING
+    }
+
+    fn stq_many_in_half(&self) -> Option<Entry> {
+        Some(stq::STQ_MANY_IN_HALF)
     }
 
     fn starts_dependents(&self) -> bool {

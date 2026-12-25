@@ -1,4 +1,6 @@
-use super::{Launched, Soonest, TURNS, TileCount, TileShape, Tiles, Timing, begins_wider};
+use super::{
+    Kind, Launched, Soonest, TURNS, TileCount, TileShape, Tiles, Timing, begins_wider, stq_forms,
+};
 use crate::backend::TileForm;
 use crate::quant::WeightType;
 use proptest::collection::{btree_set, vec};
@@ -10,7 +12,7 @@ use std::time::Duration;
 fn shape(rows: u32) -> TileShape {
     TileShape {
         launched: Launched::Alone,
-        kind: WeightType::S8_K,
+        kind: Kind::Rows(WeightType::S8_K),
         rows,
         columns: 3072,
         parts: 1,
@@ -40,7 +42,7 @@ proptest! {
     #[test]
     fn each_count_takes_its_soonest_form(
         counts in btree_set(1..500_u32, 1..8),
-        times in vec([1_000..2_000_u64, 1_000..2_000, 1_000..2_000], 8),
+        times in vec([1_000..2_000_u64, 1_000..2_000, 1_000..2_000, 1_000..2_000], 8),
         strays in vec(0..10_u64, 64),
         more in 0..500_u32,
     ) {
@@ -145,6 +147,16 @@ fn a_shape_is_timed_once() {
         [Some(TileForm::Words), Some(TileForm::Ldmatrix), None]
     );
     assert!(tiles.lacking.is_empty());
+}
+
+/// Launches of matrices in STQ sum in f16, which changes their products, only where that is allowed.
+#[test]
+fn stq_sums_in_f16_only_where_allowed() {
+    for (in_half, allowed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let forms = stq_forms(in_half, allowed);
+        assert_eq!(forms[0], TileForm::Words);
+        assert_eq!(forms.contains(&TileForm::Halves), in_half && allowed);
+    }
 }
 
 /// On a GPU of 68 multiprocessors, a launch begins in tiles of 256 tokens where those were timed sooner on a
