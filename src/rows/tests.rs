@@ -1,6 +1,6 @@
 use super::{
-    Activated, Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares, StreamRead,
-    StreamWrite,
+    Activated, Biased, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm, RowKernels, Score, Squares,
+    StreamRead, StreamWrite,
 };
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
@@ -193,11 +193,12 @@ proptest! {
 
     /// A read of a token's streams is the norm of their weighted sum, to the same bits among any
     /// number of tokens and in any forms; a write leaves in each stream the weighted sum of them all
-    /// and the update.
+    /// and the update: for the counts of streams that the kernels have loops for, and for more.
     #[test]
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
-        (count, n, tokens) in (1_usize..=4, select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..4),
+        count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
+        (n, tokens) in (select(vec![4_usize, 128, 300, 3072, 5120]), 1_usize..4),
         forms in forms(),
         seed in any::<u64>(),
     ) {

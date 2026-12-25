@@ -117,6 +117,7 @@ inline void write_row(float4 values, size_t row, int at, int width, __global flo
 
 // The sums of the four floats from `j` on of `count` streams of `n` floats, which lie one after another in `from`, each
 // times its float of `by`.
+// TODO: time bodies made for each count of streams on an Arc card, as the CUDA kernels have them.
 inline float4 stream_sums(__global const float* from, const float* by, int count, int n, int j) {
     float4 sums = (float4)(0.0f);
     for (int c = 0; c < count; ++c) {

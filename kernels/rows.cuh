@@ -98,30 +98,50 @@ __device__ __forceinline__ void write_row(float (&values)[NEIGHBOURS], size_t ro
 // The most residual streams a token has.
 constexpr int MOST_STREAMS = 8;
 
+// Runs `body` for a token of `count` streams with loops as long as that count, for the counts that have a body of their
+// own, else with the longest loops.
+__device__ __forceinline__ void by_streams(int count, const auto& body) {
+    switch (count) {
+    case 1:
+        return body.template operator()<1>(1);
+    case 2:
+        return body.template operator()<2>(2);
+    case 3:
+        return body.template operator()<3>(3);
+    case 4:
+        return body.template operator()<4>(4);
+    default:
+        return body.template operator()<MOST_STREAMS>(count);
+    }
+}
+
 // The `count` floats of `from`, zeros past them.
-__device__ __forceinline__ void load_weights(const float* from, int count, float (&weights)[MOST_STREAMS]) {
+template <int MOST>
+__device__ __forceinline__ void load_weights(const float* from, int count, float (&weights)[MOST]) {
 #pragma unroll
-    for (int c = 0; c < MOST_STREAMS; ++c) {
+    for (int c = 0; c < MOST; ++c) {
         weights[c] = c < count ? from[c] : 0.0f;
     }
 }
 
 // The thread's values from value `j` on of the `count` streams of `n` floats which lie one after another in `from`.
+template <int MOST>
 __device__ __forceinline__ void load_streams(const float* from, int count, int n, int j,
-                                             float (&held)[MOST_STREAMS][NEIGHBOURS]) {
+                                             float (&held)[MOST][NEIGHBOURS]) {
 #pragma unroll
-    for (int c = 0; c < MOST_STREAMS; ++c) {
+    for (int c = 0; c < MOST; ++c) {
         load_neighbours(from + static_cast<size_t>(c) * n, c < count ? n : 0, j, held[c]);
     }
 }
 
 // Adds to `sums` the values of the `count` streams in `held`, each times its float of `by`.
-__device__ __forceinline__ void add_streams(const float (&held)[MOST_STREAMS][NEIGHBOURS], const auto& by, int count,
+template <int MOST>
+__device__ __forceinline__ void add_streams(const float (&held)[MOST][NEIGHBOURS], const auto& by, int count,
                                             float (&sums)[NEIGHBOURS]) {
 #pragma unroll
     for (int k = 0; k < NEIGHBOURS; ++k) {
 #pragma unroll
-        for (int c = 0; c < MOST_STREAMS; ++c) {
+        for (int c = 0; c < MOST; ++c) {
             sums[k] = c < count ? fmaf(by[c], held[c][k], sums[k]) : sums[k];
         }
     }
@@ -130,15 +150,16 @@ __device__ __forceinline__ void add_streams(const float (&held)[MOST_STREAMS][NE
 // Steps through its token's row whose sums a thread keeps from their norm to their write.
 constexpr int KEPT_SUMS = 4;
 
-// A read of a token's `count` streams of `n` floats on a block of whole warps, a thread four neighbours a step: their
-// sums, each stream times its float of `by`, normed by the `n` floats of `norm`.
+// A read of a token's `count` streams of `n` floats, at most MOST, on a block of whole warps, a thread four neighbours a
+// step: their sums, each stream times its float of `by`, normed by the `n` floats of `norm`.
+template <int MOST>
 struct StreamRead {
-    float by[MOST_STREAMS];
+    float by[MOST];
     float kept[KEPT_SUMS][NEIGHBOURS];
     float squares;
 
     __device__ __forceinline__ StreamRead(const float* weights, int count) : squares(0.0f) {
-        load_weights(weights, count, by);
+        load_weights<MOST>(weights, count, by);
 #pragma unroll
         for (int step = 0; step < KEPT_SUMS; ++step) {
 #pragma unroll
@@ -150,9 +171,9 @@ struct StreamRead {
 
     // Takes in the thread's values of the streams, `held`, at step `STEP`, one past those kept where none is.
     template <int STEP>
-    __device__ __forceinline__ void take(const float (&held)[MOST_STREAMS][NEIGHBOURS], int count) {
+    __device__ __forceinline__ void take(const float (&held)[MOST][NEIGHBOURS], int count) {
         float sums[NEIGHBOURS] = {0.0f, 0.0f, 0.0f, 0.0f};
-        add_streams(held, by, count, sums);
+        add_streams<MOST>(held, by, count, sums);
 #pragma unroll
         for (int k = 0; k < NEIGHBOURS; ++k) {
             squares = fmaf(sums[k], sums[k], squares);
@@ -186,9 +207,9 @@ struct StreamRead {
         }
         for (int step = KEPT_SUMS; step * stretch < n; ++step) {
             if (step % parts == part) {
-                float held[MOST_STREAMS][NEIGHBOURS], sums[NEIGHBOURS] = {0.0f, 0.0f, 0.0f, 0.0f};
-                load_streams(from, count, n, first + step * stretch, held);
-                add_streams(held, by, count, sums);
+                float held[MOST][NEIGHBOURS], sums[NEIGHBOURS] = {0.0f, 0.0f, 0.0f, 0.0f};
+                load_streams<MOST>(from, count, n, first + step * stretch, held);
+                add_streams<MOST>(held, by, count, sums);
                 put(first + step * stretch, sums);
             }
         }
@@ -214,15 +235,17 @@ __device__ __forceinline__ void each_step(int n, const auto& at) {
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     read_streams(const float* streams, const float* weights, const float* norm, int count, int n, float eps,
                  float* floats, __half* halves, uint8_t* plain, uint8_t* rotated) {
-    const size_t token = blockIdx.x;
-    const float* from = streams + token * count * n;
-    StreamRead read(weights, count);
-    each_step(n, [&]<int STEP>(int j) {
-        float held[MOST_STREAMS][NEIGHBOURS];
-        load_streams(from, count, n, j, held);
-        read.take<STEP>(held, count);
+    by_streams(count, [&]<int MOST>(int count) {
+        const size_t token = blockIdx.x;
+        const float* from = streams + token * count * n;
+        StreamRead<MOST> read(weights, count);
+        each_step(n, [&]<int STEP>(int j) {
+            float held[MOST][NEIGHBOURS];
+            load_streams<MOST>(from, count, n, j, held);
+            read.template take<STEP>(held, count);
+        });
+        read.write(from, norm, token, count, n, eps, blockIdx.y, gridDim.y, floats, halves, plain, rotated);
     });
-    read.write(from, norm, token, count, n, eps, blockIdx.y, gridDim.y, floats, halves, plain, rotated);
 }
 
 // Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
@@ -234,25 +257,30 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
     if (i >= floats) {
         return;
     }
-    float2* at = reinterpret_cast<float2*>(streams + i / n * count * n + i % n);
-    const size_t apart = n / 2;
-    float2 held[MOST_STREAMS];
+    by_streams(count, [&]<int MOST>(int count) {
+        float2* at = reinterpret_cast<float2*>(streams + i / n * count * n + i % n);
+        const size_t apart = n / 2;
+        float2 held[MOST];
 #pragma unroll
-    for (int c = 0; c < MOST_STREAMS; ++c) {
-        held[c] = c < count ? at[c * apart] : float2{};
-    }
-    const float2 added = *reinterpret_cast<const float2*>(update + i);
-    for (int to = 0; to < count; ++to) {
-        const float* by = weights + to * (count + 1);
-        float2 sum = {by[count] * added.x, by[count] * added.y};
+        for (int c = 0; c < MOST; ++c) {
+            held[c] = c < count ? at[c * apart] : float2{};
+        }
+        const float2 added = *reinterpret_cast<const float2*>(update + i);
 #pragma unroll
-        for (int c = 0; c < MOST_STREAMS; ++c) {
-            if (c < count) {
-                sum = {fmaf(by[c], held[c].x, sum.x), fmaf(by[c], held[c].y, sum.y)};
+        for (int to = 0; to < MOST; ++to) {
+            if (to < count) {
+                const float* by = weights + to * (count + 1);
+                float2 sum = {by[count] * added.x, by[count] * added.y};
+#pragma unroll
+                for (int c = 0; c < MOST; ++c) {
+                    if (c < count) {
+                        sum = {fmaf(by[c], held[c].x, sum.x), fmaf(by[c], held[c].y, sum.y)};
+                    }
+                }
+                at[to * apart] = sum;
             }
         }
-        at[to * apart] = sum;
-    }
+    });
 }
 
 // Block (token), a thread four neighbours of the row: writes the token's row of `update`, that of `beside` added to it
@@ -264,44 +292,54 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                            __half* halves, uint8_t* plain, uint8_t* rotated, const float* other_weights,
                            const float* other_norm, float other_eps, float* other_floats, __half* other_halves,
                            uint8_t* other_plain, uint8_t* other_rotated) {
-    const size_t token = blockIdx.x;
-    float* at = streams + token * count * n;
-    StreamRead read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
-    each_step(n, [&]<int STEP>(int j) {
-        float held[MOST_STREAMS][NEIGHBOURS], added[NEIGHBOURS], turned[MOST_STREAMS][NEIGHBOURS];
-        load_streams(at, count, n, j, held);
-        load_neighbours(update + token * n, n, j, added);
-        if (beside != nullptr) {
-            float more[NEIGHBOURS];
-            load_neighbours(beside + token * n, n, j, more);
+    by_streams(count, [&]<int MOST>(int count) {
+        const size_t token = blockIdx.x;
+        float* at = streams + token * count * n;
+        StreamRead<MOST> read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
+        // Each stream's weights of them all and then of the update, held where no store makes a thread load them again.
+        float by[MOST][MOST + 1];
 #pragma unroll
-            for (int k = 0; k < NEIGHBOURS; ++k) {
-                added[k] = __fadd_rn(added[k], more[k]);
+        for (int c = 0; c < MOST; ++c) {
+#pragma unroll
+            for (int k = 0; k <= MOST; ++k) {
+                by[c][k] = c < count && k <= count ? turns[c * (count + 1) + k] : 0.0f;
             }
         }
+        each_step(n, [&]<int STEP>(int j) {
+            float held[MOST][NEIGHBOURS], added[NEIGHBOURS], turned[MOST][NEIGHBOURS];
+            load_streams<MOST>(at, count, n, j, held);
+            load_neighbours(update + token * n, n, j, added);
+            if (beside != nullptr) {
+                float more[NEIGHBOURS];
+                load_neighbours(beside + token * n, n, j, more);
 #pragma unroll
-        for (int c = 0; c < MOST_STREAMS; ++c) {
-            const float* by = turns + c * (count + 1);
+                for (int k = 0; k < NEIGHBOURS; ++k) {
+                    added[k] = __fadd_rn(added[k], more[k]);
+                }
+            }
 #pragma unroll
-            for (int k = 0; k < NEIGHBOURS; ++k) {
-                turned[c][k] = c < count ? __fmul_rn(by[count], added[k]) : 0.0f;
+            for (int c = 0; c < MOST; ++c) {
+#pragma unroll
+                for (int k = 0; k < NEIGHBOURS; ++k) {
+                    turned[c][k] = c < count ? __fmul_rn(by[c][count], added[k]) : 0.0f;
+                }
+                if (c < count) {
+                    add_streams<MOST>(held, by[c], count, turned[c]);
+                    *reinterpret_cast<float4*>(at + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
+                                                                                     turned[c][2], turned[c][3]};
+                }
             }
-            if (c < count) {
-                add_streams(held, by, count, turned[c]);
-                *reinterpret_cast<float4*>(at + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
-                                                                                 turned[c][2], turned[c][3]};
+            read.template take<STEP>(turned, count);
+            if (other_weights != nullptr) {
+                other.template take<STEP>(turned, count);
             }
-        }
-        read.take<STEP>(turned, count);
+        });
+        read.write(at, norm, token, count, n, eps, 0, 1, floats, halves, plain, rotated);
         if (other_weights != nullptr) {
-            other.take<STEP>(turned, count);
+            other.write(at, other_norm, token, count, n, other_eps, 0, 1, other_floats, other_halves, other_plain,
+                        other_rotated);
         }
     });
-    read.write(at, norm, token, count, n, eps, 0, 1, floats, halves, plain, rotated);
-    if (other_weights != nullptr) {
-        other.write(at, other_norm, token, count, n, other_eps, 0, 1, other_floats, other_halves, other_plain,
-                    other_rotated);
-    }
 }
 
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
