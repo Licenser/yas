@@ -72,12 +72,6 @@ struct Lists {
     counts: Buffer<i32>,
 }
 
-/// What a pass's tokens score the index keys by: their query heads, and what the scores of each weigh.
-struct Asking {
-    queries: Buffer<f32>,
-    weights: Buffer<f32>,
-}
-
 impl Rows {
     /// Those of a sequence of the model `config` describes, before the first token.
     pub fn new(config: &Config) -> Self {
@@ -99,18 +93,23 @@ impl Rows {
 }
 
 impl<'a> Attention<'a> {
-    /// The matrices that make its heads and index keys.
-    fn making(&self) -> [&Weights<'a>; 4] {
-        [&self.q, &self.k, &self.v, &self.indexer.k]
+    /// The matrices that multiply its tokens: what makes its heads and index keys and, where it `asks`
+    /// which rows to attend over, what the scores weigh.
+    fn reading(&self, asks: bool) -> Vec<&Weights<'a>> {
+        let mut reading = vec![&self.q, &self.k, &self.v, &self.indexer.k];
+        reading.extend(asks.then_some(&self.indexer.weigh));
+        reading
     }
 
     /// The forms in which it reads the `tokens` tokens from row `start` on, on `gpu`.
     pub fn reads(&self, gpu: &Gpu, config: &Config, start: usize, tokens: usize) -> Forms {
-        let making = products::forms(gpu, &self.making(), tokens);
-        if asks(config, start + tokens) {
-            making | self.indexer.reads(gpu, tokens)
+        let asks = asks(config, start + tokens);
+        let multiplied = products::forms(gpu, &self.reading(asks), tokens);
+        if asks {
+            // The norm before the indexer's queries reads f32.
+            multiplied | Forms::FLOATS
         } else {
-            making
+            multiplied
         }
     }
 
@@ -139,9 +138,17 @@ impl<'a> Attention<'a> {
         let (gpu, k, heads) = (kernels.rows.gpu, &kernels.attention, config.attention);
         let tokens = x.len() / config.dim;
         // The indexer's queries read the tokens alone, so a capture makes them beside the heads.
-        let asking = || gpu.fork(|| self.indexer.asking(kernels, x, tokens));
-        let asking = asks(config, start + tokens).then(asking).transpose()?;
-        let [q, key, value, index] = products::of_each(gpu, self.making(), x)?;
+        let asks = asks(config, start + tokens);
+        let asking = || {
+            let floats = x.floats().expect("the tokens in f32");
+            gpu.fork(|| self.indexer.asking(kernels, floats, tokens))
+        };
+        let asking = asks.then(asking).transpose()?;
+        let mut products = products::of_all(gpu, &self.reading(asks), x)?;
+        let asking =
+            asking.map(|queries| (queries, products.pop().expect("what the scores weigh")));
+        let [q, key, value, index] = <[_; 4]>::try_from(products)
+            .unwrap_or_else(|_| unreachable!("a product for each matrix"));
         let plain = Prepare {
             norm: None,
             rope_dim: 0,
@@ -183,31 +190,27 @@ fn asks(config: &Config, rows: usize) -> bool {
 }
 
 impl Indexer<'_> {
-    /// The forms in which its queries and what their scores weigh are made of `tokens` tokens on `gpu`.
-    fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
-        Forms::FLOATS | self.weigh.reads(gpu, tokens)
-    }
-
-    /// The query heads of the `tokens` tokens of `x`, and what the scores of each weigh.
-    fn asking(&self, kernels: &Kernels, x: Tokens, tokens: usize) -> Result<Asking, GpuError> {
+    /// The query heads of the `tokens` tokens of `x`.
+    fn asking(
+        &self,
+        kernels: &Kernels,
+        x: &Slice<f32>,
+        tokens: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows) = (kernels.rows.gpu, &kernels.rows);
-        let floats = x.floats().expect("the tokens in f32");
         let int8 = self.q.takes_int8(gpu, tokens);
-        let queries = || {
-            let normed = rows.layer_normed_rows(floats, &self.q_norm.norm(), int8)?;
-            self.q.apply_on_gpu(gpu, normed.tokens())
-        };
-        let (queries, weights) = gpu.beside(queries, || self.weigh.apply_on_gpu(gpu, x))?;
-        Ok(Asking { queries, weights })
+        let normed = rows.layer_normed_rows(x, &self.q_norm.norm(), int8)?;
+        self.q.apply_on_gpu(gpu, normed.tokens())
     }
 
     /// Takes the index keys of tokens from row `start` on, made of their products `new`, into `keys`;
-    /// where they are `asking`, as the last sees more rows than the budget, the rows each attends over.
+    /// where the last sees more rows than the budget, the rows each attends over by its query heads
+    /// `asking` and what the scores of each weigh.
     fn lists(
         &self,
         kernels: &Kernels,
         config: &Config,
-        asking: Option<Beside<'_, Asking>>,
+        asking: Option<(Beside<'_, Buffer<f32>>, Buffer<f32>)>,
         new: &Slice<f32>,
         keys: &mut Part<f32>,
         start: usize,
@@ -218,10 +221,10 @@ impl Indexer<'_> {
         let seen = start + tokens;
         let to = &mut keys.slice_mut(start * dim..seen * dim);
         rows.layer_norm(new, &self.k_norm.norm(), to, None)?;
-        let Some(asking) = asking else {
+        let Some((asking, weights)) = asking else {
             return Ok(None);
         };
-        let Asking { queries, weights } = asking.join()?;
+        let queries = asking.join()?;
         // SAFETY: the picks write each token's count and as many of its slots, all that is read.
         let mut lists = unsafe {
             Lists {

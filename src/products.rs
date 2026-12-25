@@ -5,8 +5,8 @@
 mod tests;
 
 use crate::gpu::{
-    Access, Beside, Buffer, DeviceRepr, Forms, Gpu, GpuError, GpuMatrix, Queue, Roundings, Slice,
-    Tokens, int8_row_bytes, one_row_takes,
+    Access, Beside, Buffer, DeviceRepr, Forms, Gpu, GpuError, GpuMatrix, HALF_MATRICES, Queue,
+    Roundings, Slice, Tokens, int8_row_bytes, one_row_takes,
 };
 use crate::quant::{Rounding, WeightType};
 use crate::weights::{LowRank, Weights};
@@ -112,34 +112,50 @@ pub(crate) fn forms(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> Forms {
     each.fold(Forms::NONE, |all, own| all | own)
 }
 
-/// A launch that multiplies tokens with one matrix, or in int8 with several.
+/// The form of the tokens' rows that a matrix multiplies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    /// In int8, as its type rounds them.
+    Int8(WeightType),
+    Halves,
+    Floats,
+}
+
+/// A launch that multiplies tokens with one matrix, or in int8 or f16 with several.
 struct Launch {
     /// The matrices' places among those that read the tokens.
     places: Vec<usize>,
-    /// The matrices' type, where they are multiplied in int8.
-    int8: Option<WeightType>,
+    reads: Reads,
 }
 
 impl Launch {
     /// The rounding of the int8 rows it reads, if any.
     fn rounding(&self) -> Option<Rounding> {
-        self.int8.map(WeightType::rounding)
+        match self.reads {
+            Reads::Int8(kind) => Some(kind.rounding()),
+            Reads::Halves | Reads::Floats => None,
+        }
     }
 }
 
-/// The launches that multiply `tokens` tokens with matrices, of each of which `int8` gives the type
-/// where it is multiplied in int8.
-fn launches(int8: &[Option<WeightType>], tokens: usize) -> Vec<Launch> {
-    let mut launches: Vec<Launch> = Vec::with_capacity(int8.len());
-    for (place, &int8) in int8.iter().enumerate() {
+/// The launches that multiply `tokens` tokens with matrices, each of which `reads` them in its form.
+fn launches(reads: &[Reads], tokens: usize) -> Vec<Launch> {
+    let mut launches: Vec<Launch> = Vec::with_capacity(reads.len());
+    for (place, &reads) in reads.iter().enumerate() {
         let takes = |launch: &&mut Launch| {
-            launch.int8 == int8 && one_row_takes(launch.places.len() + 1, tokens)
+            let matrices = launch.places.len() + 1;
+            launch.reads == reads
+                && match reads {
+                    Reads::Int8(_) => one_row_takes(matrices, tokens),
+                    Reads::Halves => matrices <= HALF_MATRICES,
+                    Reads::Floats => false,
+                }
         };
-        match int8.and_then(|_| launches.iter_mut().find(takes)) {
+        match launches.iter_mut().find(takes) {
             Some(launch) => launch.places.push(place),
             None => launches.push(Launch {
                 places: vec![place],
-                int8,
+                reads,
             }),
         }
     }
@@ -177,8 +193,9 @@ pub(crate) unsafe fn int8_room(
 }
 
 /// The products on `gpu` of the tokens of `x` with each of `matrices`, which all read them: the
-/// bits each gives alone, from one rounding of each kind and, for a few tokens, in one launch for
-/// those of a type that the GPU multiplies in int8. A capture runs the launches beside each other.
+/// bits each gives alone, from one rounding of each kind, in one launch for those that multiply them
+/// in f16 and, for a few tokens, for those of a type that the GPU multiplies in int8. A capture runs
+/// the launches beside each other.
 ///
 /// # Errors
 ///
@@ -214,14 +231,28 @@ pub(crate) fn of_all(
     let tokens = x.len() / cols;
     let (matrices, changes): (Vec<&Weights>, Vec<Option<&LowRank>>) =
         matrices.iter().map(|w| w.change_on(gpu)).unzip();
-    let int8 = |matrix: &&Weights| {
-        let on = matrix.matrix_on(gpu)?;
-        let kind = on.kind()?;
-        gpu.rounding_of(kind, on.cols(), tokens).map(|_| kind)
+    let in_full = matches!(x, Tokens::Full(_));
+    let reads = |matrix: &&Weights| {
+        let Some(on) = matrix.matrix_on(gpu) else {
+            return Reads::Floats;
+        };
+        let int8 = |kind| gpu.rounding_of(kind, on.cols(), tokens).map(|_| kind);
+        if on.takes_halves(gpu, tokens) && !(in_full && on.holds_floats(gpu)) {
+            Reads::Halves
+        } else {
+            on.kind().and_then(int8).map_or(Reads::Floats, Reads::Int8)
+        }
     };
-    let launches = launches(&matrices.iter().map(int8).collect::<Vec<_>>(), tokens);
+    let launches = launches(&matrices.iter().map(reads).collect::<Vec<_>>(), tokens);
     let rounded = shared(&launches).each(|rounding| x.int8_rows(gpu, cols, rounding))?;
+    let in_halves = launches.iter().any(|launch| launch.reads == Reads::Halves);
+    let converted = (x.floats().filter(|_| in_halves && x.halves().is_none()))
+        .map(|floats| gpu.halved(&floats.slice(..), floats.len()))
+        .transpose()?;
     let read = |launch: &Launch| {
+        if let (Reads::Halves, Some(halves)) = (launch.reads, &converted) {
+            return Tokens::Halves(halves);
+        }
         let rows = (launch.rounding()).and_then(|by| Some((by, rounded.find(by)?)));
         match (rows, x.floats()) {
             (Some((by, rows)), Some(floats)) => Tokens::with_rows(floats, rows, by),
@@ -270,11 +301,10 @@ fn together(
     x: Tokens,
     tokens: usize,
 ) -> Result<Vec<Buffer<f32>>, GpuError> {
-    let (first, rounding) = (matrices[0], matrices[0].rounding_on(gpu, tokens));
-    let Some(rounding) = rounding.filter(|_| matrices.len() > 1) else {
+    let first = matrices[0];
+    if matrices.len() == 1 {
         return Ok(vec![first.apply_on_gpu(gpu, x)?]);
-    };
-    let rounded = x.int8_rows(gpu, first.cols(), rounding)?;
+    }
     let on = matrices.iter().map(|matrix| matrix.matrix_on(gpu));
     let on: Vec<&GpuMatrix> = on.collect::<Option<_>>().expect("matrices of one launch");
     let mut outs = Vec::with_capacity(on.len());
@@ -283,6 +313,13 @@ fn together(
         outs.push(unsafe { gpu.unwritten(tokens * matrix.rows()) }?);
     }
     let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
-    gpu.one_row_int8_products(&on, &rounded, tokens, &mut each)?;
+    match (first.rounding_on(gpu, tokens), x.halves()) {
+        (Some(rounding), _) => {
+            let rounded = x.int8_rows(gpu, first.cols(), rounding)?;
+            gpu.one_row_int8_products(&on, &rounded, tokens, &mut each)?;
+        }
+        (None, Some(halves)) => GpuMatrix::products_in_half(gpu, &on, halves, &mut each)?,
+        (None, None) => unreachable!("a launch of several matrices reads int8 or f16 rows"),
+    }
     Ok(outs)
 }

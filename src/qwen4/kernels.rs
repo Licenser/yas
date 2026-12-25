@@ -609,7 +609,7 @@ impl<'g> Kernels<'g> {
         drop(normed);
         let low = self.hyper_low(&projected, projected.len() / tokens, rank, copies, None)?;
         let low = gpu.halved(&low.slice(..), low.len())?;
-        let up = GpuMatrix::decoded(gpu, &[by.up], tokens)?;
+        let up = GpuMatrix::decoded(gpu, &[by.up], tokens, 1)?;
         // SAFETY: the kernel writes every value of both.
         let (mut mixed, mut halves) =
             unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens * dim)?) };

@@ -1,6 +1,6 @@
-use super::{forms, launches, of_each, shared};
+use super::{Reads, forms, launches, of_each, shared};
 use crate::gpu::each_architecture;
-use crate::gpu::{Formed, Roundings, Slice, Tokens};
+use crate::gpu::{Formed, HALF_MATRICES, Roundings, Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
@@ -14,28 +14,87 @@ use rand::{RngExt, SeedableRng};
 /// Values a row of the matrices reads: a whole number of every type's blocks.
 const COLS: usize = 512;
 
-/// Int8 matrices of a type share a launch for a few tokens, and launches the rows of a rounding that
-/// several of them read.
+/// Int8 matrices of a type share a launch for a few tokens, those that multiply in f16 share theirs, and
+/// launches the rows of a rounding that several of them read.
 #[test]
-fn int8_matrices_share_launches_and_rounded_rows() {
-    let [q8, q6, rotated] = [WeightType::Q8_0, WeightType::Q6_K, WeightType::S8_K].map(Some);
+fn matrices_share_launches_and_rounded_rows() {
+    let [q8, q6, rotated] = [WeightType::Q8_0, WeightType::Q6_K, WeightType::S8_K].map(Reads::Int8);
+    let (halves, floats) = (Reads::Halves, Reads::Floats);
     let plain = Some(Rounding::Plain);
-    for (int8, tokens, places, rounding) in [
-        (vec![q8, None, q8], 1, vec![vec![0, 2], vec![1]], None),
+    for (reads, tokens, places, rounding) in [
+        (vec![q8, floats, q8], 1, vec![vec![0, 2], vec![1]], None),
         (
-            vec![q8, None, q6],
+            vec![q8, floats, q6],
             1,
             vec![vec![0], vec![1], vec![2]],
             plain,
         ),
         (vec![q8, rotated], 1, vec![vec![0], vec![1]], None),
         (vec![q8, q8], 100, vec![vec![0], vec![1]], plain),
-        (vec![None, None], 1, vec![vec![0], vec![1]], None),
+        (vec![floats, floats], 1, vec![vec![0], vec![1]], None),
+        (
+            vec![rotated, halves, halves, floats, halves],
+            5000,
+            vec![vec![0], vec![1, 2, 4], vec![3]],
+            None,
+        ),
+        (
+            vec![halves; HALF_MATRICES + 1],
+            5000,
+            vec![(0..HALF_MATRICES).collect(), vec![HALF_MATRICES]],
+            None,
+        ),
     ] {
-        let launches = launches(&int8, tokens);
-        assert_eq!(shared(&launches), Roundings::among(rounding), "{int8:?}");
+        let launches = launches(&reads, tokens);
+        assert_eq!(shared(&launches), Roundings::among(rounding), "{reads:?}");
         let got: Vec<_> = launches.into_iter().map(|launch| launch.places).collect();
-        assert_eq!(got, places, "{int8:?}");
+        assert_eq!(got, places, "{reads:?}");
+    }
+}
+
+/// Matrices that multiply many tokens in f16 in one launch give the bits each gives alone, whatever
+/// their types and with tiles of rows cut short, from tokens in f32, with f16 and in the forms they read.
+#[test]
+fn matrices_in_one_f16_launch_give_what_each_gives_alone() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let kinds = [
+        NumberFormat::BF16,
+        NumberFormat::Q8_0,
+        NumberFormat::F16,
+        NumberFormat::BF16,
+    ];
+    let rows = [130, 4, 256, 1];
+    let tokens = 1030;
+    let bytes = [0, 1, 2, 3].map(|i| drawn(kinds[i], rows[i], COLS, &mut rng));
+    let x: Vec<f32> = (0..tokens * COLS)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    for gpu in each_architecture() {
+        let matrices = [0, 1, 2, 3].map(|i| {
+            let dims = [COLS, rows[i]].map(|n| u64::try_from(n).unwrap());
+            Weights::Gpu(
+                gpu,
+                gpu.matrix(&Matrix::new(kinds[i], &dims, &bytes[i]).unwrap())
+                    .unwrap(),
+            )
+        });
+        let x = gpu.upload(&x).unwrap();
+        let halves = gpu.halved(&x.slice(..), x.len()).unwrap();
+        let alone = matrices.each_ref().map(|matrix| {
+            gpu.download(&matrix.apply_on_gpu(gpu, &x).unwrap())
+                .unwrap()
+        });
+        let formed = Formed::of(gpu, &x, COLS, forms(gpu, &matrices.each_ref(), tokens));
+        for tokens in [
+            Tokens::Floats(&x),
+            Tokens::Both(&x, &halves),
+            formed.tokens(),
+        ] {
+            let got = of_each(gpu, matrices.each_ref(), tokens).unwrap();
+            for (i, (got, alone)) in got.iter().zip(&alone).enumerate() {
+                assert!(gpu.download(got).unwrap() == *alone, "matrix {i}");
+            }
+        }
     }
 }
 

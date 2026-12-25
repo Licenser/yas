@@ -112,15 +112,41 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
     put(acc, first_row, first_token, count);
 }
 
-// half_gemm_sums of the rows in order, written to `out`, a token's `rows` products after another's.
+// The most matrices a launch of half_gemm multiplies.
+constexpr int HALF_MATRICES = 4;
+
+// The matrices of a launch, whose rows lie one after another, each one's from a whole tile on: where the products of each
+// go, its first row and its rows; one that is none starts past them all.
+struct HalfOuts {
+    float* out[HALF_MATRICES];
+    int first[HALF_MATRICES];
+    int rows[HALF_MATRICES];
+};
+
+// The place in `of` of the matrix that holds row `row`.
+__device__ __forceinline__ int matrix_of(const HalfOuts& of, int row) {
+    int m = 0;
+#pragma unroll
+    for (int i = 1; i < HALF_MATRICES; ++i) {
+        m += row >= of.first[i];
+    }
+    return m;
+}
+
+// half_gemm_sums of the matrices `of` with `all` rows, each one's written to its output, a token's products after
+// another's.
 template <Architecture Arch>
-__device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
+__device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, const HalfOuts& of, int all, int cols,
                                                 int tokens) {
-    // Past the last row a block loads rows from the first on, as blocks that all load one row wait for each other.
-    const auto row_at = [&](int first_row, int r) { return first_row + r < rows ? first_row + r : r % rows; };
+    // Past its matrix's last row a block loads rows from the first on, as blocks that all load one row wait for each other.
+    const auto row_at = [&](int first_row, int r) {
+        const int m = matrix_of(of, first_row), first = of.first[m], rows = of.rows[m];
+        return first_row + r < first + rows ? first_row + r : first + r % rows;
+    };
     const auto put = [&](const float (&acc)[4][8][4], int first_row, int first_token, int count) {
+        const int m = matrix_of(of, first_row), rows = of.rows[m];
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-        const int wm = (warp / 2) * 64, wn = (warp % 2) * 64;
+        const int wm = (warp / 2) * 64, wn = first_row - of.first[m] + (warp % 2) * 64;
         // A lane's two neighbouring outputs of a token as one 8-byte store where the rows keep them aligned.
         const int g = lane / 4, t = lane % 4;
         const bool pairs = rows % 2 == 0;
@@ -130,9 +156,9 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const int r = wm + mt * 16 + g + 8 * h, n = first_row + wn + nt * 8 + 2 * t;
+                    const int r = wm + mt * 16 + g + 8 * h, n = wn + nt * 8 + 2 * t;
                     const float first = acc[mt][nt][2 * h], second = acc[mt][nt][2 * h + 1];
-                    float* to = out + static_cast<size_t>(first_token + r) * rows + n;
+                    float* to = of.out[m] + static_cast<size_t>(first_token + r) * rows + n;
                     if (r >= count || n >= rows) {
                         continue;
                     }
@@ -148,5 +174,5 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             }
         }
     };
-    half_gemm_sums<Arch>(w, x, rows, cols, tokens, row_at, put);
+    half_gemm_sums<Arch>(w, x, all, cols, tokens, row_at, put);
 }

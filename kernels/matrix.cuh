@@ -2771,8 +2771,8 @@ __device__ __forceinline__ void floats_to_half(const Value* w, __half* out, int 
 
 #define HALF_GEMM(Arch)                                                                                          \
     extern "C" __global__ void __launch_bounds__(128, 2)                                                         \
-        half_gemm(const __half* w, const __half* x, float* out, int rows, int cols, int tokens) {                \
-        half_gemm_block<Arch>(w, x, out, rows, cols, tokens);                                                    \
+        half_gemm(const __half* w, const __half* x, HalfOuts of, int all, int cols, int tokens) {                \
+        half_gemm_block<Arch>(w, x, of, all, cols, tokens);                                                      \
     }
 
 // Int8 products of whole IQ blocks on the tensor cores. A row's sums of 32 columns stay in int32 with the sub-blocks'

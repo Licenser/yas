@@ -149,6 +149,9 @@ const WHOLE_TOKENS: usize = 64;
 /// Rows, and tokens, in a block of `half_gemm`.
 const HALF_GEMM_TILE: u32 = 128;
 
+/// Most matrices a launch of `half_gemm` multiplies, the kernel's `HALF_MATRICES`.
+pub(crate) const HALF_MATRICES: usize = 4;
+
 /// Threads in a block of `half_gemm`, two blocks to a multiprocessor.
 const HALF_GEMM_THREADS: u32 = 128;
 
@@ -1285,6 +1288,19 @@ struct OneRow {
 
 // SAFETY: addresses and counts, which the kernel takes by value.
 unsafe impl DeviceRepr for OneRow {}
+
+/// Where a launch of `half_gemm` writes the products of each of its matrices, as the kernel's
+/// `HalfOuts`: its output, its first row among those of them all, and its rows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct HalfOuts {
+    out: [u64; HALF_MATRICES],
+    first: [i32; HALF_MATRICES],
+    rows: [i32; HALF_MATRICES],
+}
+
+// SAFETY: addresses and counts, which the kernel takes by value.
+unsafe impl DeviceRepr for HalfOuts {}
 
 /// The form of the tokens' rows that matrices multiplied together read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2640,43 +2656,62 @@ impl Gpu {
         Ok(())
     }
 
-    /// Queues the products of the f16 rows `weights` with the tokens' f16 rows `x` on the tensor
-    /// cores into `out`, a token's after another's, by `multiply` with its shared memory.
+    /// Queues the products of the `tokens` f16 rows of `x` with matrices of `cols` columns on the
+    /// tensor cores by `multiply` with its shared memory, into each matrix's of `outs` a token's after
+    /// another's. The matrices' f16 rows lie in `weights`, each one's from a whole tile of rows on.
     fn half_products(
         &self,
         (multiply, shared): (&Kernel, u32),
         weights: &Slice<f16>,
         x: &Slice<f16>,
-        out: &mut Slice<f32>,
-        [rows, cols, tokens]: [usize; 3],
+        outs: &mut [&mut Slice<f32>],
+        [cols, tokens]: [usize; 2],
     ) -> Result<(), GpuError> {
-        assert_eq!(weights.len(), rows * cols, "an f16 a weight");
+        assert!(outs.len() <= HALF_MATRICES, "matrices the kernel takes");
         assert_eq!(x.len(), tokens * cols, "an f16 a token's value");
-        assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
-        let too_large = |_| GpuError::TooLarge { rows, cols };
-        let tiles = |n: usize| n.div_ceil(HALF_GEMM_TILE as usize);
+        let tile = HALF_GEMM_TILE as usize;
+        let mut of = HalfOuts {
+            out: [0; HALF_MATRICES],
+            first: [i32::MAX; HALF_MATRICES],
+            rows: [0; HALF_MATRICES],
+        };
+        let mut held = Vec::with_capacity(outs.len());
+        let mut all: usize = 0;
+        for (m, out) in outs.iter_mut().enumerate() {
+            let (first, rows) = (all.next_multiple_of(tile), out.len() / tokens);
+            assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
+            all = first + rows;
+            let too_large = |_| GpuError::TooLarge { rows: all, cols };
+            let (at, written) = out.device_ptr_mut(&self.stream);
+            of.out[m] = at;
+            of.first[m] = i32::try_from(first).map_err(too_large)?;
+            of.rows[m] = i32::try_from(rows).map_err(too_large)?;
+            held.push(written);
+        }
+        assert_eq!(weights.len(), all * cols, "an f16 a weight");
+        let too_large = |_| GpuError::TooLarge { rows: all, cols };
+        let blocks = all.div_ceil(tile) * tokens.div_ceil(tile);
         let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(tiles(rows) * tiles(tokens)).map_err(too_large)?,
-                1,
-                1,
-            ),
+            grid_dim: (u32::try_from(blocks).map_err(too_large)?, 1, 1),
             block_dim: (HALF_GEMM_THREADS, 1, 1),
             shared_mem_bytes: shared,
         };
         let n = |n: usize| i32::try_from(n).map_err(too_large);
-        let sizes = [n(rows)?, n(cols)?, n(tokens)?];
+        let sizes = [n(all)?, n(cols)?, n(tokens)?];
         let mut launch = self.launcher(&multiply.function);
-        launch.arg(weights).arg(x).arg(out);
+        launch.arg(weights).arg(x).arg(&of);
         for size in &sizes {
             launch.arg(size);
         }
-        self.timed(multiply.name, rows * cols * size_of::<f16>(), || {
-            // SAFETY: the kernel reads `rows` rows of `cols` f16 from `weights`, `tokens` rows of
-            // `cols` f16 from `x`, and writes `tokens` × `rows` floats to `out`.
+        self.timed(multiply.name, all * cols * size_of::<f16>(), || {
+            // SAFETY: the kernel reads the matrices' rows of `cols` f16 from `weights`, `tokens` rows
+            // of `cols` f16 from `x`, and writes each matrix's products of the tokens to its output,
+            // which holds them.
             unsafe { launch.launch(config) }?;
             Ok(())
-        })
+        })?;
+        drop(held);
+        Ok(())
     }
 
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
@@ -4615,8 +4650,8 @@ impl GpuMatrix {
         };
         let in_full = matches!(x, Tokens::Full(_)) && self.holds_floats(gpu);
         let decode = (!in_full).then(|| gpu.decode_half_for(kind, tokens, cols));
-        if let Some(decode) = decode.flatten() {
-            return self.apply_in_half(gpu, decode, x, out, tokens);
+        if decode.flatten().is_some() {
+            return self.apply_in_half(gpu, x, out);
         }
         if let Some(kernels) = gpu.int8_for(kind, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
@@ -4674,18 +4709,9 @@ impl GpuMatrix {
         })
     }
 
-    /// Queues on `gpu` the decoding of the matrix to f16 rows with `decode`, and their products
-    /// on the tensor cores with `x`'s tokens in f16, converted first where given in f32 alone,
-    /// into `out` a token's outputs after another's.
-    fn apply_in_half(
-        &self,
-        gpu: &Gpu,
-        (decode, multiply, shared): (&Kernel, &Kernel, u32),
-        x: Tokens,
-        out: &mut Slice<f32>,
-        tokens: usize,
-    ) -> Result<(), GpuError> {
-        let (rows, cols) = (self.rows(), self.cols());
+    /// Queues on `gpu` the products of the matrix in f16 on the tensor cores with `x`'s tokens in f16,
+    /// converted first where given in f32 alone, into `out` a token's outputs after another's.
+    fn apply_in_half(&self, gpu: &Gpu, x: Tokens, out: &mut Slice<f32>) -> Result<(), GpuError> {
         let converted;
         let half = if let Some(halves) = x.halves() {
             halves
@@ -4694,19 +4720,39 @@ impl GpuMatrix {
             converted = gpu.halved(&floats.slice(..), floats.len())?;
             &converted
         };
-        // SAFETY: the decoding writes every value before the product reads them.
-        let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
-        self.decode_in_half(gpu, decode, &mut weights.slice_mut(..))?;
-        gpu.half_products(
-            (multiply, shared),
-            &weights,
-            half,
-            out,
-            [rows, cols, tokens],
-        )
+        Self::products_in_half(gpu, &[self], half, &mut [out])
     }
 
-    /// The rows of `matrices` in f16, one matrix after another, as `tokens` tokens multiply them.
+    /// The products of the f16 tokens `x` with each of `matrices` into its own of `outs`, a token's
+    /// after another's: one launch, so that `x` is read once.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work, [`GpuError::TooLarge`] when the tokens
+    /// exceed the kernels' integers.
+    ///
+    /// # Panics
+    ///
+    /// When there is no matrix or more than [`HALF_MATRICES`], or one multiplies as many tokens in
+    /// another type or is of another width.
+    pub(crate) fn products_in_half(
+        gpu: &Gpu,
+        matrices: &[&Self],
+        x: &Slice<f16>,
+        outs: &mut [&mut Slice<f32>],
+    ) -> Result<(), GpuError> {
+        assert_eq!(matrices.len(), outs.len(), "an output for each matrix");
+        let (kind, cols) = (matrices[0].row_type(), matrices[0].cols());
+        assert!(matrices.iter().all(|m| m.cols() == cols), "one width");
+        let tokens = x.len() / cols;
+        let weights = Self::decoded(gpu, matrices, tokens, HALF_GEMM_TILE as usize)?;
+        let (_, multiply, shared) =
+            (gpu.decode_half_for(kind, tokens, cols)).expect("a matrix that multiplies in f16");
+        gpu.half_products((multiply, shared), &weights, x, outs, [cols, tokens])
+    }
+
+    /// The rows of `matrices` in f16, as `tokens` tokens multiply them: each matrix's from a multiple
+    /// of `tile` rows on, after those of the one before.
     ///
     /// # Errors
     ///
@@ -4719,23 +4765,26 @@ impl GpuMatrix {
         gpu: &Gpu,
         matrices: &[&Self],
         tokens: usize,
+        tile: usize,
     ) -> Result<Buffer<f16>, GpuError> {
-        let len = |matrix: &Self| matrix.rows() * matrix.cols();
-        // SAFETY: the decodings write every value before they are read.
-        let mut weights =
-            unsafe { gpu.unwritten::<f16>(matrices.iter().map(|matrix| len(matrix)).sum()) }?;
-        let mut from = 0;
+        let end = |from: usize, matrix: &&Self| from.next_multiple_of(tile) + matrix.rows();
+        let rows = matrices.iter().fold(0, end);
+        let cols = matrices.first().map_or(0, |matrix| matrix.cols());
+        // SAFETY: the decodings write every value that a product reads.
+        let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
+        let mut done = 0;
         for matrix in matrices {
             let (decode, ..) = (gpu.decode_half_for(matrix.row_type(), tokens, matrix.cols()))
                 .expect("a matrix that multiplies in f16");
-            let to = from + len(matrix);
-            matrix.decode_in_half(gpu, decode, &mut weights.slice_mut(from..to))?;
-            from = to;
+            let to = end(done, matrix);
+            let at = (to - matrix.rows()) * cols..to * cols;
+            matrix.decode_in_half(gpu, decode, &mut weights.slice_mut(at))?;
+            done = to;
         }
         Ok(weights)
     }
 
-    /// The products of the f16 tokens `x` with `matrices` in one launch, so that `x` is read once.
+    /// The products of the f16 tokens `x` with `matrices` as those of one matrix of all their rows.
     ///
     /// # Errors
     ///
@@ -4751,8 +4800,11 @@ impl GpuMatrix {
         x: &Slice<f16>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (kind, cols) = (matrices[0].row_type(), matrices[0].cols());
-        let (rows, tokens) = (matrices.iter().map(|m| m.rows()).sum(), x.len() / cols);
-        let weights = Self::decoded(gpu, matrices, tokens)?;
+        let (rows, tokens) = (
+            matrices.iter().map(|m| m.rows()).sum::<usize>(),
+            x.len() / cols,
+        );
+        let weights = Self::decoded(gpu, matrices, tokens, 1)?;
         let (_, multiply, shared) =
             (gpu.decode_half_for(kind, tokens, cols)).expect("a matrix that multiplies in f16");
         // SAFETY: the products below write every value.
@@ -4761,8 +4813,8 @@ impl GpuMatrix {
             (multiply, shared),
             &weights,
             x,
-            &mut out,
-            [rows, cols, tokens],
+            &mut [&mut out],
+            [cols, tokens],
         )?;
         Ok(out)
     }
