@@ -9,6 +9,8 @@ mod ampere;
 mod blackwell;
 #[cfg(feature = "arc")]
 mod opencl;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "cuda")]
 mod turing;
 
@@ -168,8 +170,17 @@ pub(crate) struct AttendHeld<K = Entry> {
     pub(crate) kernels: [K; 2],
     /// Bytes of shared memory a block takes.
     pub(crate) shared: u32,
-    /// The whole blocks a multiprocessor from which on a pass is faster with them.
-    pub(crate) from: usize,
+    /// For each of `kernels` the whole blocks a multiprocessor past which it is the faster one, over
+    /// one key head and over more.
+    pub(crate) past: [[usize; 2]; 2],
+}
+
+impl<K> AttendHeld<K> {
+    /// Whether each of `kernels` is the faster one for `whole` blocks over `key_heads` key heads on a
+    /// card of `processors` multiprocessors.
+    pub(crate) fn outrun(&self, whole: usize, key_heads: usize, processors: usize) -> [bool; 2] {
+        (self.past).map(|past| whole > past[usize::from(key_heads > 1)] * processors)
+    }
 }
 
 /// Bytes of `rows` rows of a head 256 wide in f16, as the kernels of [`AttentionShared`] tile them.

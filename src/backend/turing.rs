@@ -281,7 +281,7 @@ impl Backend for Turing {
             ],
             // A tile of keys and one of values.
             shared: head_rows(2 * 32),
-            from: 1,
+            past: [[2, 1], [3, 2]],
         })
     }
 

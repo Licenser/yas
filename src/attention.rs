@@ -343,7 +343,7 @@ impl<'g> AttentionKernels<'g> {
                 Some(AttendHeld {
                     kernels: [halves?, bytes?],
                     shared: held.shared,
-                    from: held.from,
+                    past: held.past,
                 })
             }
             None => None,
@@ -840,20 +840,26 @@ impl<'g> AttentionKernels<'g> {
         }
     }
 
-    /// The kernel for `group` query heads to a key head over the rows `found` in `stored` with `whole`
-    /// blocks, none where the rows are split, and the shared memory a block of it takes.
+    /// The kernel for `heads` over the rows `found` in `stored`, in `splits` parts of `blocks` blocks a
+    /// key head, and the shared memory a block of it takes.
     fn attention(
         &self,
         stored: Stored,
-        group: usize,
+        heads: Heads,
         found: &Found,
-        whole: usize,
+        [blocks, splits]: [usize; 2],
     ) -> (&Function, u32) {
         let any = &self.functions;
         let processors = self.gpu.multiprocessors() as usize;
-        let held = (self.attend_held.as_ref()).filter(|held| whole >= held.from * processors);
-        let eight = (self.attend_eight.as_ref()).filter(|_| group == 8);
-        let ([halves, bytes], shared) = match (found, held) {
+        let kind = match stored {
+            Stored::Halves(_) => 0,
+            Stored::Bytes(_) => 1,
+        };
+        let held = (self.attend_held.as_ref()).filter(|held| {
+            splits == 1 && held.outrun(blocks * heads.keys, heads.keys, processors)[kind]
+        });
+        let eight = (self.attend_eight.as_ref()).filter(|_| heads.queries == 8 * heads.keys);
+        let (kernels, shared) = match (found, held) {
             (Found::Lists { .. }, _) => (
                 [&any.attend_lists, &any.attend_lists_bytes],
                 self.shared.lists,
@@ -866,10 +872,7 @@ impl<'g> AttentionKernels<'g> {
                 self.shared.groups,
             ),
         };
-        match stored {
-            Stored::Halves(_) => (halves, shared),
-            Stored::Bytes(_) => (bytes, shared),
-        }
+        (kernels[kind], shared)
     }
 
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
@@ -937,8 +940,8 @@ impl<'g> AttentionKernels<'g> {
         let queue = out.queue();
         let (out_at, written) = out.argument(&queue);
         let blocks = grouped.blocks(tokens, picked);
-        let whole = if splits == 1 { blocks * kv_heads } else { 0 };
-        let (function, shared_mem_bytes) = self.attention(stored, heads / kv_heads, &found, whole);
+        let (function, shared_mem_bytes) =
+            self.attention(stored, grouped, &found, [blocks, splits]);
         let mut launch = self.gpu.launcher(function);
         launch.arg(queries);
         stored.add_to(&mut launch);

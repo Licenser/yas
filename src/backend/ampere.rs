@@ -224,7 +224,7 @@ impl Backend for Ampere {
             ],
             // A tile of keys and one of values.
             shared: head_rows(2 * 32),
-            from: 3,
+            past: [[4, 1], [5, 2]],
         })
     }
 

@@ -660,6 +660,14 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
     }
 }
 
+/// Whether `tokens` tokens attend over every row of `stored` with their queries in registers.
+fn in_registers(kernels: &AttentionKernels, stored: Stored, heads: Heads, tokens: usize) -> bool {
+    let every = Picks::found(None, tokens, heads.queries / heads.keys, tokens);
+    let (chosen, _) = kernels.attention(stored, heads, &every, [heads.blocks(tokens, None), 1]);
+    let held = kernels.attend_held.as_ref();
+    held.is_some_and(|held| held.kernels.iter().any(|held| std::ptr::eq(held, chosen)))
+}
+
 /// A pass of blocks enough for the queries in registers gives the bits of the same tokens eight at a
 /// time, whose queries lie in shared memory: the kernel is chosen by its speed alone.
 #[test]
@@ -671,10 +679,10 @@ fn long_passes_give_the_bits_of_short_ones() {
             keys: 2,
             dim: 256,
         };
-        let from = kernels.attend_held.as_ref().map_or(1, |held| held.from);
+        let past = (kernels.attend_held.as_ref()).map_or(1, |held| held.past[1][1]);
         let width = grouped.queries * grouped.dim;
         // Eight tokens' queries fill a block of each key head.
-        let tokens = 8 * (from * gpu.multiprocessors() as usize).div_ceil(grouped.keys);
+        let tokens = 8 * (past * gpu.multiprocessors() as usize / grouped.keys + 1);
         let queries = gpu
             .upload(&halves(&values(8, tokens * width, 3.0)))
             .unwrap();
@@ -687,6 +695,9 @@ fn long_passes_give_the_bits_of_short_ones() {
             Stored::Halves([&keys, &cache]),
             Stored::Bytes([&packed[0], &packed[1]]),
         ] {
+            let has = kernels.attend_held.is_some();
+            assert_eq!(in_registers(kernels, stored, grouped, tokens), has);
+            assert!(!in_registers(kernels, stored, grouped, 8));
             let attended = |first: usize, count: usize| {
                 let own = queries.slice(first * width..(first + count) * width);
                 let out =
