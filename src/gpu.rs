@@ -226,6 +226,18 @@ const INT8_THREADS: u32 = 256;
 /// Values of a token that a thread of the rounding kernels takes.
 const ROUNDED_AT_ONCE: usize = 4;
 
+/// Blocks of the int8 kernels of several tokens that a multiprocessor runs at once, their launch
+/// bounds'.
+const INT8_BLOCKS: u32 = 2;
+
+/// The most parts of a split matrix that take launches in turn: each launch after the first reads
+/// its outputs back, which with more parts costs more than the kernel that adds them.
+const IN_TURN_PARTS: u32 = 4;
+
+/// Launches in turn may run one more round of blocks for each this many of a launch of all parts:
+/// what sparing the sum of the parts is worth.
+const IN_TURN_ROUNDS: u32 = 6;
+
 /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
 /// enough to keep each multiprocessor busy.
 const SPLIT_BLOCKS: u32 = 48;
@@ -4373,6 +4385,29 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
+/// How the parts of a matrix split by its columns add up; either way gives the same floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parts {
+    /// All in one launch, each in blocks of its own, and a kernel adds them after.
+    Apart,
+    /// Each in a launch of its own, whose blocks add it to the parts before it.
+    InTurn,
+}
+
+/// How the `parts` of a split matrix add up fastest, `blocks` blocks each on a GPU that runs
+/// `at_once` of them: in turn where a part fills the GPU and its launches' last rounds leave
+/// little of it idle, as that spares the kernel that adds them.
+fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
+    let apart = (parts * blocks).div_ceil(at_once);
+    let in_turn = parts * blocks.div_ceil(at_once);
+    let pays = (in_turn - apart) * IN_TURN_ROUNDS <= apart;
+    if parts <= IN_TURN_PARTS && blocks >= at_once && pays {
+        Parts::InTurn
+    } else {
+        Parts::Apart
+    }
+}
+
 /// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
 /// on the shape alone, so a token's products are the same in any batch.
 fn column_parts(rows: u32, cols: u32) -> u32 {
@@ -4785,51 +4820,92 @@ impl GpuMatrix {
             let spreads = gpu.spreads_alone(self, tokens);
             return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
         }
+        let blocks =
+            self.rows.unsigned_abs().div_ceil(INT8_ROWS) * count.div_ceil(int8_tile(count));
+        let at_once = INT8_BLOCKS * gpu.multiprocessors();
+        let parts = parts_order(self.column_parts, blocks, at_once);
+        self.tiled_in_int8(gpu, kernels, (rounded, tokens), parts, out)
+    }
+
+    /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens
+    /// as given beside them, in tiles on the tensor cores, into `out` a token's outputs after
+    /// another's. The parts of a matrix split by its columns add up as `parts` says.
+    fn tiled_in_int8(
+        &self,
+        gpu: &Gpu,
+        kernels: &Int8<Kernel>,
+        (rounded, tokens): (&Slice<u8>, usize),
+        parts: Parts,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let too_large = || GpuError::TooLarge { rows, cols };
+        let count = u32::try_from(tokens).map_err(|_| too_large())?;
         let bytes = self.bytes();
-        let (tile, Kernel { name, function, .. }) = if count <= INT8_NARROW {
-            (INT8_NARROW, &kernels.narrow)
+        let tile = int8_tile(count);
+        let Kernel { name, function, .. } = if tile == INT8_NARROW {
+            &kernels.narrow
         } else {
-            (INT8_WIDE, &kernels.wide)
+            &kernels.wide
         };
         let all_steps = self.cols.unsigned_abs() / 128;
         let steps = all_steps.div_ceil(self.column_parts);
-        let parts = all_steps.div_ceil(steps);
+        let all_parts = all_steps.div_ceil(steps);
+        // The launches, and the parts that take blocks of their own in each.
+        let (launches, apart) = match parts {
+            Parts::InTurn => (all_parts, 1),
+            Parts::Apart => (1, all_parts),
+        };
         let config = LaunchConfig {
             grid_dim: (
                 self.rows.unsigned_abs().div_ceil(INT8_ROWS),
                 count.div_ceil(tile),
-                parts,
+                apart,
             ),
             block_dim: (INT8_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: each part's blocks write all of its products before the sum reads them.
-        let mut split = (parts > 1)
-            .then(|| unsafe { gpu.unwritten::<f32>(parts as usize * out.len()) })
+        let mut split = (apart > 1)
+            .then(|| unsafe { gpu.unwritten::<f32>(apart as usize * out.len()) })
             .transpose()?;
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
-        let steps = steps.cast_signed();
-        let mut launch = gpu.launcher(function);
-        launch.arg(&bytes).arg(rounded);
-        match split.as_mut() {
-            Some(split) => launch.arg(&mut **split),
-            None => launch.arg(&mut *out),
-        };
-        launch
-            .arg(&self.rows)
-            .arg(&self.cols)
-            .arg(&tokens)
-            .arg(&steps);
-        gpu.timed(name, self.at.len(), || {
-            // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
-            // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
-            // `out` or to each part of `split`, which are the sizes of the buffers given.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
+        let (steps, sum) = (steps.cast_signed(), i32::from(launches > 1));
+        for part in 0..launches.cast_signed() {
+            let mut launch = gpu.launcher(function);
+            launch.arg(&bytes).arg(rounded);
+            match split.as_mut() {
+                Some(split) => launch.arg(&mut **split),
+                None => launch.arg(&mut *out),
+            };
+            launch
+                .arg(&self.rows)
+                .arg(&self.cols)
+                .arg(&tokens)
+                .arg(&steps)
+                .arg(&part)
+                .arg(&sum);
+            gpu.timed(name, self.at.len(), || {
+                // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+                // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats
+                // to `out` or to each part of `split`, which are the sizes of the buffers given; a
+                // launch in turn reads the floats that the launches before it wrote to `out`.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+        }
         match split {
-            Some(split) => gpu.sum_parts(&split, out, parts),
+            Some(split) => gpu.sum_parts(&split, out, apart),
             None => Ok(()),
         }
+    }
+}
+
+/// Tokens a block of the int8 kernels multiplies where a launch takes `tokens` of them.
+const fn int8_tile(tokens: u32) -> u32 {
+    if tokens <= INT8_NARROW {
+        INT8_NARROW
+    } else {
+        INT8_WIDE
     }
 }

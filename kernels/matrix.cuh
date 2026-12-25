@@ -1974,11 +1974,13 @@ __device__ __forceinline__ void few_products(const typename Levels::Block* w, co
 // int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step` to
 // `last_step`, into `out`, a token's outputs after another's. Each pair of
 // threads decodes a row's 128 levels of the step; the warps then multiply the levels on the tensor
-// cores, a scale's worth at a time, and add each product times its scales.
+// cores, a scale's worth at a time, and add each product times its scales. With `summed` parts in `out`, 0 or
+// more, the block adds its sums to theirs as `sum_parts` does.
 template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
-                                              int first_token, int count, int first_step, int last_step) {
+                                              int first_token, int count, int first_step, int last_step,
+                                              int summed = -1) {
     constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
@@ -2105,7 +2107,8 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
             for (int i = 0; i < 4; ++i) {
                 const int r = wm + mt * 16 + g + 8 * (i / 2), n = first_row + wn + nt * 8 + 2 * t + i % 2;
                 if (r < count && n < rows) {
-                    out[static_cast<size_t>(first_token + r) * rows + n] = acc[mt][nt][i];
+                    float* to = out + static_cast<size_t>(first_token + r) * rows + n;
+                    *to = summed < 0 ? acc[mt][nt][i] : (summed == 0 ? 0.0f : *to) + acc[mt][nt][i];
                 }
             }
         }
@@ -2501,24 +2504,24 @@ PICKED_ROUNDS(iq2_s, Iq2SLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
-// without a list. The others take `steps` steps of 128 columns a block from `blockIdx.z * steps` on, into their
-// part of `out`, `tokens` outputs of the rows each.
+// without a list. The others take a part of `steps` steps of 128 columns a block, part `blockIdx.z + part`, into
+// their part of `out`, `tokens` outputs of the rows each; with `sum`, added to the parts before it there.
 #define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,        \
-                    int steps) {                                                                                 \
-        const int first = blockIdx.y * 128, step = blockIdx.z * steps;                                           \
+                    int steps, int part, int sum) {                                                              \
+        const int first = blockIdx.y * 128, step = (blockIdx.z + part) * steps;                                  \
         int8_products<Arch, Levels, 128>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,   \
                                          rows, cols, first, min(128, tokens - first), step,                      \
-                                         min(step + steps, cols / 128));                                         \
+                                         min(step + steps, cols / 128), sum ? part : -1);                        \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,   \
-                         int steps) {                                                                            \
-        const int first = blockIdx.y * 32, step = blockIdx.z * steps;                                            \
+                         int steps, int part, int sum) {                                                         \
+        const int first = blockIdx.y * 32, step = (blockIdx.z + part) * steps;                                   \
         int8_products<Arch, Levels, 32>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,    \
                                         rows, cols, first, min(32, tokens - first), step,                        \
-                                        min(step + steps, cols / 128));                                          \
+                                        min(step + steps, cols / 128), sum ? part : -1);                         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,            \

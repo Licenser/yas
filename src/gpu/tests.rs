@@ -1,10 +1,10 @@
 use super::picked::Picked;
 use super::{
     Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix,
-    INLINE_FILLED, INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES, OfKind,
-    Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, Timing, TokenPicks, TokenRows, Tokens,
-    architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, reads_once,
+    IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, LANDING, MATRIX_ALIGN, MOST_MATRICES,
+    OfKind, Parts, Roundings, SPAN_ALIGN, STAGE, Slice, TILED_FROM, Timing, TokenPicks, TokenRows,
+    Tokens, architecture, each_architecture, gpu_of, idles, in_turn, int8_row_bytes, monotonic_ns,
+    own_with_stand_ins, packed_lanes, parts_order, reads_once,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -909,7 +909,8 @@ proptest! {
 
     /// A matrix whose columns split into parts gives each token the products the whole matrix
     /// gives, up to the order of the sums, and gives it bit for bit in any batch the same kernels
-    /// take: its parts hang on its shape alone.
+    /// take: its parts hang on its shape alone. Parts launched in turn give the bits of parts
+    /// that a kernel adds after them.
     #[test]
     fn a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch(
         architecture in architecture(),
@@ -943,6 +944,57 @@ proptest! {
         let pair = products(&split, &x[..cols].repeat(copies));
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         prop_assert_eq!(bits(&got[..rows]), bits(&pair[..rows]));
+        if let Some(kernels) = gpu.int8_of(&split).filter(|_| tokens > FEW_TOKENS) {
+            let rounding = split.row_type().rounding();
+            let rounded = gpu.rounded(rounding, &gpu.upload(&x).unwrap(), cols).unwrap();
+            let tiled = |parts: Parts| {
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                let x = (&*rounded, tokens);
+                split.tiled_in_int8(gpu, kernels, x, parts, &mut out).unwrap();
+                bits(&gpu.download(&out).unwrap())
+            };
+            prop_assert_eq!(tiled(Parts::InTurn), tiled(Parts::Apart));
+        }
+    }
+
+    /// Parts whose blocks fill the GPU a whole number of times take launches in turn: those leave
+    /// no multiprocessor idle that a launch of all parts would use.
+    #[test]
+    fn parts_that_fill_the_gpu_in_whole_rounds_go_in_turn(
+        parts in 2..=IN_TURN_PARTS,
+        rounds in 1u32..64,
+        at_once in 1u32..512,
+    ) {
+        prop_assert_eq!(parts_order(parts, rounds * at_once, at_once), Parts::InTurn);
+    }
+
+    /// Parts that leave the GPU unfilled keep blocks of their own, which fill more of it.
+    #[test]
+    fn parts_that_leave_the_gpu_unfilled_stay_apart(
+        parts in 2u32..48,
+        (at_once, blocks) in (2u32..512).prop_flat_map(|at_once| (Just(at_once), 1..at_once)),
+    ) {
+        prop_assert_eq!(parts_order(parts, blocks, at_once), Parts::Apart);
+    }
+}
+
+/// On a GPU of 168 blocks at once, parts take launches in turn where those were timed faster on
+/// an A40, and blocks of their own where its launches' last rounds or the rereads cost more.
+#[test]
+fn parts_go_in_turn_where_that_was_faster() {
+    for (parts, blocks, order) in [
+        (2, 768, Parts::InTurn),
+        (2, 3552, Parts::InTurn),
+        (2, 252, Parts::Apart),
+        (4, 336, Parts::InTurn),
+        (4, 384, Parts::Apart),
+        (6, 336, Parts::Apart),
+    ] {
+        assert_eq!(
+            parts_order(parts, blocks, 168),
+            order,
+            "{parts} parts of {blocks} blocks"
+        );
     }
 }
 
