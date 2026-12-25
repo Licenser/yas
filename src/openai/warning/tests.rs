@@ -158,7 +158,7 @@ fn a_field_without_an_effect_is_told_with_the_reason() {
     ] {
         let mut request = asked.clone();
         request["messages"] = json!([]);
-        let warnings = read(request).warnings(&told_apart, start);
+        let warnings = read(request).warnings(&told_apart, true, start);
         let Some((param, why)) = expected else {
             assert_eq!(warnings, [], "{asked}");
             continue;
@@ -174,7 +174,7 @@ fn a_field_without_an_effect_is_told_with_the_reason() {
         );
     }
     let asked = read(json!({"messages": [], "reasoning_effort": "low"}));
-    let [warning] = &asked.warnings(&[], Stage::Reasoning)[..] else {
+    let [warning] = &asked.warnings(&[], true, Stage::Reasoning)[..] else {
         panic!("one warning");
     };
     assert!(
@@ -182,4 +182,31 @@ fn a_field_without_an_effect_is_told_with_the_reason() {
         "{}",
         warning.message
     );
+}
+
+/// A request for no thinking is told that it has no effect where the model cannot be kept from it
+/// and is free to begin with it, as Mistral 5 does; one for thinking gets what it asks for.
+#[test]
+fn no_thinking_is_told_to_have_no_effect_on_a_model_that_always_thinks() {
+    let switch = "chat_template_kwargs.enable_thinking";
+    let kwargs = |enable: bool| json!({"chat_template_kwargs": {"enable_thinking": enable}});
+    for (asked, param) in [
+        (
+            json!({"reasoning_effort": "none"}),
+            Some("reasoning_effort"),
+        ),
+        (kwargs(false), Some(switch)),
+        (kwargs(true), None),
+        (json!({}), None),
+    ] {
+        let mut request = asked.clone();
+        request["messages"] = json!([]);
+        let request = read(request);
+        let told = |turns_off, start| -> Vec<String> {
+            let warnings = request.warnings(&[], turns_off, start).into_iter();
+            warnings.map(|warning| warning.param).collect()
+        };
+        assert_eq!(told(false, Stage::Begun), Vec::from_iter(param), "{asked}");
+        assert_eq!(told(true, Stage::Begun), Vec::<String>::new(), "{asked}");
+    }
 }

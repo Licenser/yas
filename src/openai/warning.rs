@@ -105,9 +105,9 @@ fn missing(sent: &Value, given: &Value, place: &str, unread: &mut BTreeSet<Strin
 
 impl ChatCompletionRequest {
     /// What of the request has no effect on an answer that begins at `start`, by a model that tells
-    /// `levels` of reasoning apart.
+    /// `levels` of reasoning apart and can be kept from it where it `turns_off`.
     #[must_use]
-    pub fn warnings(&self, levels: &[Level], start: Stage) -> Vec<Warning> {
+    pub fn warnings(&self, levels: &[Level], turns_off: bool, start: Stage) -> Vec<Warning> {
         let warning = |param: &str, message: String| Warning {
             param: param.to_owned(),
             message,
@@ -127,7 +127,7 @@ impl ChatCompletionRequest {
                     "the answer has no reasoning".into(),
                 )
             });
-        let switch = self.switch(start);
+        let switch = self.switch(turns_off, start);
         let reasoning = match switch {
             Some((param, why)) => Some(warning(param, why.into())),
             None => (self.degree(levels)).map(|why| warning("reasoning_effort", why)),
@@ -135,9 +135,9 @@ impl ChatCompletionRequest {
         (unread.chain(scored).chain(budget).chain(reasoning)).collect()
     }
 
-    /// The field that asks for reasoning or none where the answer begins at `start` otherwise, and
-    /// why.
-    fn switch(&self, start: Stage) -> Option<(&'static str, &'static str)> {
+    /// The field that asks for reasoning or none in vain, and why: the answer begins at `start`
+    /// otherwise, or is free to reason as the model never `turns_off`.
+    fn switch(&self, turns_off: bool, start: Stage) -> Option<(&'static str, &'static str)> {
         let switch = (self.chat_template_kwargs.as_ref()).and_then(|kwargs| kwargs.enable_thinking);
         let param = match (switch, self.reasoning_effort) {
             (Some(_), _) => "chat_template_kwargs.enable_thinking",
@@ -151,6 +151,10 @@ impl ChatCompletionRequest {
             (Some(Thinking::Off), Stage::Reasoning) => Some((
                 param,
                 "the model's chat template opens its reasoning all the same",
+            )),
+            (Some(Thinking::Off), Stage::Begun) if !turns_off => Some((
+                param,
+                "the model's chat template cannot turn its thinking off",
             )),
             _ => None,
         }

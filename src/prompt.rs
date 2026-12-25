@@ -194,6 +194,12 @@ impl Prompter {
         &self.levels
     }
 
+    /// Whether a request can turn the model's thinking off.
+    #[must_use]
+    pub fn turns_off(&self) -> bool {
+        self.turns_off
+    }
+
     /// What a page offers of the model's thinking.
     #[must_use]
     pub fn menu(&self) -> ThinkingMenu {

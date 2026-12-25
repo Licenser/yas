@@ -273,7 +273,8 @@ impl Engine {
             self.prompter
                 .prompt(&request.messages, request.tools(), request.reasoning())?;
         let form = self.prompter.form();
-        let warnings = request.warnings(self.prompter.levels(), form.start(&prompt.tokens));
+        let (levels, turns_off) = (self.prompter.levels(), self.prompter.turns_off());
+        let warnings = request.warnings(levels, turns_off, form.start(&prompt.tokens));
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
