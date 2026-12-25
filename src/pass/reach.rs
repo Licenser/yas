@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-/// The tokens of a forward whose logits it gives.
+/// The tokens of a forward whose output is read after the last layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rows {
     Last,
@@ -12,6 +12,17 @@ pub enum Rows {
 }
 
 impl Rows {
+    /// Those whose output is read after the last layer: `each` where the caller reads each one's logits, and where a
+    /// next-token layer `drafts` from the rows of all.
+    #[must_use]
+    pub const fn read_after(each: bool, drafts: bool) -> Self {
+        if each || drafts {
+            Self::Each
+        } else {
+            Self::Last
+        }
+    }
+
     /// The first of these among `tokens` tokens.
     #[must_use]
     pub const fn first(self, tokens: usize) -> usize {
@@ -41,7 +52,7 @@ pub struct Reach {
 }
 
 /// How a pass of `tokens` tokens, `ahead` more of the prompt after them, runs through layers that
-/// keep `keeps`, to give the logits of the `rows` tokens of the prompt.
+/// keep `keeps`, to give the output after the last layer of the `rows` tokens of the prompt.
 pub fn reaches(keeps: &[Keeps], rows: Rows, tokens: usize, ahead: usize) -> Vec<Reach> {
     let in_pass = |last: usize| last.saturating_sub(ahead).min(tokens);
     // Counted from the prompt's end: the tokens whose output is read, and how far before the end they

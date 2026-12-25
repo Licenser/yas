@@ -38,6 +38,19 @@ fn layers_run_the_tokens_that_are_read() {
 }
 
 proptest! {
+    /// Where a next-token layer drafts, every pass of a prompt runs all its tokens through every layer and its experts.
+    #[test]
+    fn a_next_token_layer_reads_every_token_whole(
+        keeps in vec(prop_oneof![Just(Keeps::All), (1..9_usize).prop_map(Keeps::Window)], 1..6),
+        each in any::<bool>(),
+        tokens in 1..12_usize,
+        ahead in 0..12_usize,
+    ) {
+        let whole = Reach { tokens, experts: tokens };
+        let pass = reaches(&keeps, Rows::read_after(each, true), tokens, ahead);
+        prop_assert_eq!(pass, vec![whole; keeps.len()]);
+    }
+
     /// A layer runs at least the tokens the next one runs, its experts for at least those, and at
     /// most those of the pass; and passes that cut a prompt run through a layer just the tokens one
     /// pass over all of it runs there.

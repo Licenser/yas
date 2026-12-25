@@ -1,6 +1,6 @@
 //! A sequence for the tests of one part of a model's memory.
 
-use super::{Parts, STEP, Sequence, Walk};
+use super::{Parts, STEP, Saved, Sequence, Walk};
 use crate::gpu::GpuError;
 use crate::tokens::TokenCount;
 
@@ -25,6 +25,11 @@ pub(crate) fn only<M>(held: M, show: Show<M>) -> Sequence<Only<M>> {
         notes: (),
     };
     Sequence::new(only, MOST)
+}
+
+/// The bytes of each part that `saved` holds, in the order a walk shows them.
+pub(crate) fn parts<N>(saved: &Saved<N>) -> &[Vec<u8>] {
+    &saved.parts
 }
 
 impl<M> Parts for Only<M> {

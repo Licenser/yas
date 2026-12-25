@@ -16,7 +16,9 @@ use crate::pass::family::{Family, Runs};
 use crate::pass::length::SLACK;
 use crate::payoff::Plan;
 use crate::rows::Likeliest;
+use crate::sequence::fixture::parts;
 use crate::tokens::{Position, TokenCount, TokenId};
+use half::f16;
 use std::slice;
 use std::time::Instant;
 use yas_plan::model::LayerType;
@@ -66,6 +68,11 @@ fn drafts_after(model: &Model, sequence: &mut Sequence, token: TokenId) -> Vec<L
     let (drafts, _) = model.draft(sequence, token, FEW - 1, &whole).unwrap();
     assert_eq!(drafts.len(), FEW - 1);
     drafts
+}
+
+/// The first card, as how layers run, what they keep and how steps go by a plan is the same on any card.
+fn one_card() -> impl Iterator<Item = Own> {
+    own_of_each_architecture().take(1)
 }
 
 fn bits(logits: &[f32]) -> Vec<u32> {
@@ -257,23 +264,98 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
     }
 }
 
-/// A prompt longer than a pass takes is read in even passes, those before the last without the work
-/// whose outputs nothing reads, and gives the logits of passes that do all of it.
+/// What the next-token layer of `model` keeps of the tokens `sequence` read, as numbers: its keys, its values, its index
+/// keys and the trunk's rows it has yet to read.
+fn kept_for_drafts(model: &Model, sequence: &mut Sequence) -> [Vec<f32>; 4] {
+    let saved = sequence.save(Some(model.gpu())).unwrap();
+    let halves = |bytes: &Vec<u8>| -> Vec<f32> {
+        let values = bytes.as_chunks().0.iter();
+        values
+            .map(|&half| f16::from_le_bytes(half).to_f32())
+            .collect()
+    };
+    let floats = |bytes: &Vec<u8>| -> Vec<f32> {
+        let values = bytes.as_chunks().0.iter();
+        values.map(|&float| f32::from_le_bytes(float)).collect()
+    };
+    let [.., keys, values, index, rows] = parts(&saved) else {
+        panic!("the parts of a next-token layer")
+    };
+    [halves(keys), halves(values), floats(index), floats(rows)]
+}
+
+/// A prompt longer than a pass takes is read in even passes, those before the last without the work whose outputs nothing
+/// reads, and gives the logits, the rows kept for drafts and the drafts of passes that do all of it.
 #[test]
 fn a_long_prompt_is_read_in_even_passes() {
-    for gpu in own_of_each_architecture() {
-        let mut model = among(&LEVELLED_LOGIT, slice::from_ref(&gpu), true, EVERY, 0);
-        model.pass = 256;
-        let most = model.lengths().longest(0, model.config.context);
-        for more in [40, 3] {
-            let tokens = text(most + more);
-            let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
+    for gpu in one_card() {
+        for drafts in [false, true] {
+            let mut model = among(&LEVELLED_LOGIT, slice::from_ref(&gpu), drafts, EVERY, 0);
+            model.pass = 256;
+            let most = model.lengths().longest(0, model.config.context);
+            for more in [40, 3] {
+                let tokens = text(most + more + 1);
+                let (&next, prompt) = tokens.split_last().unwrap();
+                let (mut even, mut each) = (model.sequence(), model.sequence());
+                let whole = model.forward(prompt, &mut even).unwrap();
+                let (first, last) = prompt.split_at(prompt.len().div_ceil(2));
+                (model.forward_each(first, &mut each, Needs::All)).unwrap();
+                let cut = model.forward(last, &mut each).unwrap();
+                assert!(bits(&whole) == bits(&cut), "{more} tokens more");
+                assert_eq!(each.next().0 as usize, prompt.len());
+                if drafts {
+                    let kept = [&mut even, &mut each]
+                        .map(|read| kept_for_drafts(&model, read).map(|part| bits(&part)));
+                    let same: Vec<bool> = (kept[0].iter().zip(&kept[1]))
+                        .map(|(a, b)| a == b)
+                        .collect();
+                    assert_eq!(same, [true; 4], "{more} tokens more: what the drafts read");
+                    let drafts =
+                        [&mut even, &mut each].map(|read| drafts_after(&model, read, next));
+                    assert_eq!(drafts[0], drafts[1], "{more} tokens more: the drafts");
+                }
+            }
+        }
+    }
+}
+
+/// A prompt read in several passes gives the logits, the rows kept for drafts and the drafts of one read in a single pass,
+/// within the rounding of the sums.
+#[test]
+fn a_prompt_in_several_passes_is_drafted_after_as_one_in_a_single_pass() {
+    for gpu in one_card() {
+        let mut config = Config::from_metadata(FLOATING.metadata()).unwrap();
+        config.context = 1024;
+        // All of them, as rounding decides which of nearly equal ones are picked.
+        (config.moe.used, config.indexer.top_k) = (EXPERTS, config.context);
+        let mut model = configured(&FLOATING, config, slice::from_ref(&gpu), true, EVERY, 0);
+        let single = model.pass;
+        let mut longest = |pass| {
+            model.pass = pass;
+            model.lengths().longest(0, model.config.context)
+        };
+        let (short, long) = (longest(128), longest(single));
+        let tokens = text(2 * short + 41);
+        let (&next, prompt) = tokens.split_last().unwrap();
+        assert!(prompt.len() <= long, "{} tokens in {long}", prompt.len());
+        let [one, several] = [single, 128].map(|pass| {
+            model.pass = pass;
             let mut sequence = model.sequence();
-            let (first, last) = tokens.split_at(tokens.len().div_ceil(2));
-            (model.forward_each(first, &mut sequence, Needs::All)).unwrap();
-            let cut = model.forward(last, &mut sequence).unwrap();
-            assert!(bits(&whole) == bits(&cut), "{more} tokens more");
-            assert_eq!(sequence.next().0 as usize, tokens.len());
+            let logits = model.forward(prompt, &mut sequence).unwrap();
+            let kept = kept_for_drafts(&model, &mut sequence);
+            (logits, kept, drafts_after(&model, &mut sequence, next))
+        });
+        assert_close(&several.0, &one.0, SUMS, "the logits");
+        let parts = ["keys", "values", "index keys", "rows yet to read"];
+        for ((part, several), one) in parts.iter().zip(&several.1).zip(&one.1) {
+            assert_close(several, one, SUMS, part);
+        }
+        for (several, one) in several.2.iter().zip(&one.2) {
+            assert_eq!(several.token, one.token, "{several:?} for {one:?}");
+            assert!(
+                (several.chance / one.chance - 1.0).abs() < SUMS,
+                "{several:?} for {one:?}"
+            );
         }
     }
 }
@@ -293,11 +375,6 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
         assert_close(&got, &want, SUMS, &format!("{:?}", gpu.architecture()));
         assert!(model.context().0 as usize >= TOKENS);
     }
-}
-
-/// The first card, as how layers run and steps go by a plan is the same on any card.
-fn one_card() -> impl Iterator<Item = Own> {
-    own_of_each_architecture().take(1)
 }
 
 /// A step runs the experts of the trunk's layers once and those of the next-token layer for each draft, and a

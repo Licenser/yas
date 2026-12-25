@@ -1122,24 +1122,15 @@ impl<'a> Model<'a> {
     }
 
     /// By layer, how many of a pass of `tokens` tokens, `ahead` more of the forward after them, run
-    /// through it to give the logits after the last token, or after `each` one.
+    /// through it to give what is read after the last layer, `each` one's logits asked for or not.
     fn reaches(&self, each: bool, tokens: usize, ahead: usize) -> Vec<Reach> {
-        reach::reaches(&self.keeps(), self.read_after(each), tokens, ahead)
+        let rows = reach::Rows::read_after(each, self.drafts());
+        reach::reaches(&self.keeps(), rows, tokens, ahead)
     }
 
     /// What each layer leaves for later tokens, which read every token's state or rows.
     fn keeps(&self) -> Vec<Keeps> {
         vec![Keeps::All; self.layers.len()]
-    }
-
-    /// The tokens whose streams are read after the last layer, `each` one's logits asked for or not: the next-token
-    /// layer reads every one's.
-    fn read_after(&self, each: bool) -> reach::Rows {
-        if each || self.next.is_some() {
-            reach::Rows::Each
-        } else {
-            reach::Rows::Last
-        }
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
@@ -2140,7 +2131,8 @@ impl Family for Model<'_> {
                 reads: TokenCount(0),
             };
         }
-        Runs::of(&self.keeps(), self.read_after(false), layer)
+        let rows = reach::Rows::read_after(false, self.drafts());
+        Runs::of(&self.keeps(), rows, layer)
     }
 }
 
