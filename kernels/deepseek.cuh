@@ -212,6 +212,7 @@ __device__ __forceinline__ float parts_sum(const float* parts, int count, int st
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its collapse in `out`
 // and scales it by `weight`, from the first of each of the `count` parts of `stride` sums `hyper_post_parts` wrote;
 // its int8 row goes to `rows` unless null, `n` a multiple of 32.
+// TODO: load what add_gated in qwen4.cuh scales before its block's sum too, as here.
 extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
                                         float eps, int n, uint8_t* rows) {
     __shared__ float squares;
@@ -456,6 +457,7 @@ __device__ __forceinline__ size_t part_floats(int head_dim) { return static_cast
 // a token and `part` rows a part, each key also its value. It leaves its running maximum, total
 // weight and weighted sum in `parts`, `most_parts` slots a token's head. A lane holds the dims 32
 // apart from its own.
+// TODO: turn the queries while they load, as attend_tiles does, in place of a launch of rope_rows before it.
 extern "C" __global__ void __launch_bounds__(256)
     attend_part(float* parts, const float* queries, const float* ring, const float* chunk, const uint8_t* compressed,
                 int window, int tokens, const unsigned* lists, const int* counts, int stride, int part,
@@ -565,10 +567,9 @@ struct HeadGroups {
     }
 };
 
-// Block (token, eight heads, 32 dims), a warp a head: folds the parts `attend_part` or a split `attend_tiles` left
-// for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
-// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`, or, given `rows`, into the token's
-// plain int8 rows, `cols` values of neighbouring heads each.
+// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, turned
+// back and, when `round`, rounded to e4m3, into `out` or, given `rows`, into plain int8 rows of `cols` values.
+// TODO: let merge_groups in attention.cuh write int8 rows too, in place of a launch that rounds after it.
 extern "C" __global__ void __launch_bounds__(256)
     attend_merge(const __grid_constant__ HeadGroups out, const float* parts, const int* counts, int part,
                  int most_parts, const float* sinks, const float* rotations, int heads, int head_dim, int rope,
@@ -1452,7 +1453,8 @@ struct TileSums {
                 const float* r = red + 64 * j + h;
                 const float top = fmaxf(fmaxf(mx[i], fmaxf(r[0], r[16])), fmaxf(r[32], r[48]));
                 const float a = __expf(mx[i] - top);
-                const float p0 = __expf((i == 0 ? s[j].x : s[j].z) - top), p1 = __expf((i == 0 ? s[j].y : s[j].w) - top);
+                const float p0 = __expf((i == 0 ? s[j].x : s[j].z) - top);
+                const float p1 = __expf((i == 0 ? s[j].y : s[j].w) - top);
                 mx[i] = top;
                 sum[i] = sum[i] * a + (p0 + p1);
                 *reinterpret_cast<uint32_t*>(ps + j * 16 * T + A::at_p(h, warp) + 2 * tq) = pack_halves(p0, p1);
@@ -1507,9 +1509,8 @@ struct TileSums {
     }
 };
 
-// Block (token's 16 heads, SUM_DIMS dims): those dims of the outputs attend_tiles_block gives, from the `scores`
-// attend_scores left, with its bits: the same tiles in the same order. Into the heads' group's rows of `out`, or,
-// given `rows`, into the token's plain int8 rows, `cols` values of neighbouring heads each.
+// Block (token's 16 heads, SUM_DIMS dims): those dims of attend_tiles_block's outputs, bit for bit, from the `scores`
+// of attend_scores, into `out` or, given `rows`, into the token's plain int8 rows of `cols` values.
 template <Architecture Arch>
 __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t* rows, int cols,
                                                   const float4* scores, const uint16_t* keys,
@@ -1517,6 +1518,7 @@ __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t
                                                   const int* counts, int stride, const float* sinks,
                                                   const float* rotations, int rope, int heads, int round) {
     using S = TileSums<Arch>;
+    static_assert(S::BYTES == 45824, "SUMS_SHARED of src/deepseek41/kernels.rs");
     constexpr int T = S::T, D = S::D;
     extern __shared__ __align__(16) float sm[];
     const S a(sm);
@@ -1584,7 +1586,8 @@ __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t
                 __syncthreads();
                 a.store(j + HELD, next[i]);
                 a.copy(j + HELD, keys, next[i], in(j + HELD), from);
-                next[i] = a.codes(compressed, own, later < LIST_TILES ? a.listed[later * T + a.row] : 0u, in(later), from);
+                const unsigned row = later < LIST_TILES ? a.listed[later * T + a.row] : 0u;
+                next[i] = a.codes(compressed, own, row, in(later), from);
                 Arch::copies_grouped();
                 Arch::template copies_pending<HELD - 1>();
                 __syncthreads();

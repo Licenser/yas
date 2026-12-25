@@ -41,6 +41,7 @@ const TILE_DIMS: usize = 512;
 
 /// The longest lists of keys that `attend_scores` and `attend_sums` take, the keys a block of the
 /// one scores and the dims of 16 heads a block of the other sums.
+// TODO: take longer lists, which attend in one launch now; those of DeepSeek 1214 have 640 keys.
 const APART_KEYS: usize = 640;
 const SCORED_KEYS: usize = 128;
 const SUMMED_DIMS: usize = 128;
@@ -1052,8 +1053,8 @@ impl<'g> Kernels<'g> {
         }
     }
 
-    /// The `attend_tiles` to run for `heads` heads of tokens' parts, how many of them a block of
-    /// it takes and the shared memory it asks for.
+    /// The `attend_tiles` for `heads` heads of tokens' parts, the heads a block of it takes and its
+    /// shared memory.
     fn tiles(&self, heads: usize) -> (&Function, usize, u32) {
         let AttendWide::Tiles {
             all, few, shared, ..
@@ -1070,8 +1071,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// [`Kernels::attend_in_tiles`] without a split, bit for bit, in two launches: the scores, a
-    /// block [`SCORED_KEYS`] of a token's keys for 32 heads, then the softmax and the sums, a block
-    /// [`SUMMED_DIMS`] of a token's 16 heads.
+    /// block [`SCORED_KEYS`] keys, then the sums, a block [`SUMMED_DIMS`] dims.
+    // TODO: time two launches for `attend_groups` and `attend_lists` of the other families too.
     #[expect(
         clippy::too_many_arguments,
         reason = "attend's arguments and where the heads go"

@@ -610,9 +610,8 @@ impl Attention<'_> {
         (gpu.multiplies_few(&matrices, tokens)).then_some(matrices)
     }
 
-    /// How the groups' products on `gpu` read the heads of `tokens` tokens: as int8 rows, or in one
-    /// part, where one launch multiplies the groups, else a part a group, in f16 where each reads
-    /// its own so.
+    /// How the groups' products on `gpu` read the heads of `tokens` tokens: as int8 rows or in one
+    /// part where one launch multiplies all groups, else a part a group.
     fn heads_to(&self, gpu: &Gpu, tokens: usize) -> HeadsTo {
         let Some(matrices) = self.groups_together(gpu, tokens) else {
             let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));

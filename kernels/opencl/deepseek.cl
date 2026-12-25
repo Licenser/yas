@@ -526,10 +526,9 @@ typedef struct {
     int is_half;
 } HeadGroups;
 
-// Block (token, eight heads, 32 dims), a warp a head: folds the parts `attend_part` or a split `attend_tiles` left
-// for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
-// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`, or, given `rows`, into the token's
-// plain int8 rows, `cols` values of neighbouring heads each.
+// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, turned
+// back and, when `round`, rounded to e4m3, into `out` or, given `rows`, into plain int8 rows of `cols` values.
+// TODO: load several parts at once, as CUDA's kernel does, and time it on an Arc card.
 KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global const int* counts, int part,
                          int most_parts, __global const float* sinks, __global const float* rotations, int heads,
                          int head_dim, int rope, int round_, __global uchar* rows, int cols) {
