@@ -564,8 +564,7 @@ fn memory_freed_beside_work_waits_for_the_join() {
     }
 }
 
-/// A marker, copies that wait for the work, and the work after a stretch that is left all come after the stretch of work
-/// beside the queue's own.
+/// A marker, copies that wait for the work, and the work after a stretch that is left come after the stretch aside.
 #[test]
 fn what_waits_for_the_work_waits_for_that_aside() {
     const BYTES: usize = 1 << 26;
@@ -621,8 +620,7 @@ fn work_aside_that_fails_ends_there() {
     }
 }
 
-/// A GPU too full for an allocation hands the memory kept from earlier work back before it gives up, also where work
-/// beside other work asks.
+/// A GPU too full for an allocation hands back the memory kept from earlier work before it gives up, also for work aside.
 #[test]
 fn work_aside_hands_memory_back_on_a_full_gpu() {
     let gpu = own_of_each_cuda_architecture().next().expect("a GPU");

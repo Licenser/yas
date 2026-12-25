@@ -107,8 +107,7 @@ proptest! {
 }
 
 proptest! {
-    /// The experts of a layer that a read runs none of stay as hot, all together, as those of one whose tokens pick as
-    /// many, and in their order; where none was picked before, all are alike.
+    /// The experts that a read leaves out stay as hot together as those of a layer whose tokens pick as many, in their order.
     #[test]
     fn a_layer_that_a_read_leaves_out_stays_as_hot_as_the_others(
         before in vec((0_usize..4, 1_usize..200), 0..6),

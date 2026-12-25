@@ -343,9 +343,8 @@ impl Gpu {
         Ok(beside)
     }
 
-    /// Runs `work` for each number below `count` and gives their values, as [`Gpu::fork`] does: in a
-    /// capture, the work each queues runs beside that of the others, all after the work queued before, and
-    /// the work queued after waits for all.
+    /// Runs `work` for each number below `count` and gives their values, the work of each beside the others' as
+    /// [`Gpu::fork`] runs it.
     ///
     /// # Errors
     ///

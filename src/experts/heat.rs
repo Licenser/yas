@@ -139,8 +139,7 @@ impl Heats {
         );
     }
 
-    /// Notes that the running pass of `tokens` tokens leaves out the experts of the layer of row `row`: as many picks as
-    /// if each token picked `used` of them, shared out by how hot they are.
+    /// Notes the picks of `used` experts of row `row` by each of `tokens` tokens that leave them out, shared by their heats.
     pub(super) fn left_out(&mut self, row: usize, tokens: TokenCount, used: ExpertCount) {
         let experts = &self.experts[row];
         let hottest = experts.iter().max().map_or(Heat::NONE.0, |heat| heat.0);

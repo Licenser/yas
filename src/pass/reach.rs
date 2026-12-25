@@ -12,8 +12,7 @@ pub enum Rows {
 }
 
 impl Rows {
-    /// Those whose output is read after the last layer: `each` where the caller reads each one's logits, and where a
-    /// next-token layer `drafts` from the rows of all.
+    /// Those read after the last layer: `each` one's by the caller, or by a next-token layer that `drafts` from them.
     #[must_use]
     pub const fn read_after(each: bool, drafts: bool) -> Self {
         if each || drafts {

@@ -3643,8 +3643,7 @@ impl Gpu {
         Ok(self.buffer(slice))
     }
 
-    /// Memory for `len` values, there for work of any of this GPU's streams once given; a full GPU waits as in
-    /// [`Gpu::alloc_or`].
+    /// Memory for `len` values that work of any stream may use at once; outside a capture a full GPU waits and retries.
     fn memory_apart<T: DeviceRepr>(&self, len: usize) -> Result<u64, GpuError> {
         let allocating = &self.capture.allocating;
         // SAFETY: the memory is given as an address, whose values its taker writes before reading them.
