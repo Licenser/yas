@@ -366,7 +366,8 @@ __device__ __forceinline__ void stq_piece(StqPiece piece, const __half* x, float
         stq_piece<Arch, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride, ahead != 0, chunk);       \
     }
 
-// The sums of the picks that have a matrix.
+// The sums of the picks that have a matrix. A block without one waits too, so that the kernel ends after those
+// queued before it.
 #define STQ_PICKED_SUMS(Arch, name, BLOCKS)                                                                         \
     extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                        \
         name(const StqPiece* table, const uint32_t* ids, const __half* x, float* out, int rows, int cols, int parts, \
@@ -375,6 +376,9 @@ __device__ __forceinline__ void stq_piece(StqPiece piece, const __half* x, float
         const StqPiece piece = stq_picked(table, ids, blockIdx.y, count, span);                                     \
         if (piece.count > 0) {                                                                                      \
             stq_piece<Arch, 1>(piece, x, out, rows, cols, parts, stride, ahead != 0, chunk);                        \
+        } else {                                                                                                    \
+            Arch::start_dependents();                                                                               \
+            Arch::wait_for_previous();                                                                              \
         }                                                                                                           \
     }
 
