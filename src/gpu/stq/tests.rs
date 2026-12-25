@@ -143,109 +143,166 @@ proptest! {
 /// The kernels launched as dependents of the kernel before them.
 #[cfg(feature = "blackwell")]
 mod dependents {
-    use super::super::{BUSY, BUSY_MANY, CHUNK, MANY, ROWS, Spanned, StqKernels};
-    use crate::gpu::fixture::own_with_stand_ins;
-    use crate::gpu::{Buffer, Graph, Slice};
+    use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, StqKernels, by_piece};
+    use super::decoded;
+    use crate::gpu::fixture::{Own, own_with_stand_ins};
+    use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
     use crate::matrix::Matrix;
     use crate::quant::TURNED;
     use crate::quant::fixture::drawn_stq;
     use crate::quant::stq::Rate;
-    use cudarc::driver::sys;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
-    use std::{iter, ptr};
 
-    /// How many edges of `graph` let a kernel start as a dependent of the kernel before it.
-    fn dependents(graph: sys::CUgraph) -> usize {
-        let mut count = 0;
-        // SAFETY: without places for the edges of the live graph the driver writes their number alone.
-        let counted = unsafe {
-            let (nodes, edges) = (ptr::null_mut(), ptr::null_mut());
-            sys::cuGraphGetEdges_v2(graph, nodes, nodes, edges, &raw mut count)
-        };
-        counted.result().unwrap();
-        let (mut from, mut to) = (vec![ptr::null_mut(); count], vec![ptr::null_mut(); count]);
-        let plain = sys::CUgraphEdgeData {
-            from_port: 0,
-            to_port: 0,
-            type_: 0,
-            reserved: [0; 5],
-        };
-        let mut edges = vec![plain; count];
-        // SAFETY: the driver writes `count` edges of the live graph.
-        let written = unsafe {
-            let (from, to, edges) = (from.as_mut_ptr(), to.as_mut_ptr(), edges.as_mut_ptr());
-            sys::cuGraphGetEdges_v2(graph, from, to, edges, &raw mut count)
-        };
-        written.result().unwrap();
-        let dependent = sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u32;
-        let dependents = edges
-            .iter()
-            .filter(|edge| u32::from(edge.type_) == dependent);
-        dependents.count()
+    /// The rows and columns of each matrix.
+    const SIDES: [usize; 2] = [TURNED, 4 * TURNED];
+    /// The parts of the columns, as many as they have chunks, so that few pieces fill a GPU with blocks.
+    const PARTS: usize = SIDES[1] / CHUNK;
+
+    /// The GPUs whose kernels start early as dependents.
+    fn early() -> impl Iterator<Item = Own> {
+        own_with_stand_ins().filter(|gpu| gpu.backend().starts_dependents())
     }
 
-    /// Where a GPU's kernels start early as dependents, products queued so give the bits of plain launches, from
-    /// the queue and from a graph, whatever the kinds of the launches captured before, and a capture makes a
-    /// dependent of each kernel that sums with blocks to fill the GPU and of the kernel after the sums.
+    /// Tiles of 21 words of 32 bits, the most that the sums take in their form for narrow tiles, and of 22.
+    fn rates() -> [Rate; 2] {
+        [42, 44].map(|words| Rate::new(words).unwrap())
+    }
+
+    /// The pieces that fill `multiprocessors` with blocks of a kernel of which `busy` keep one busy.
+    fn filling(multiprocessors: u32, busy: usize) -> usize {
+        let [rows, _] = SIDES;
+        (multiprocessors as usize * busy).div_ceil(rows / ROWS * PARTS)
+    }
+
+    /// The products with `token` of `weights`, a matrix with a column for each of its values.
+    fn products(weights: &[f32], token: &[f32]) -> Vec<f32> {
+        let rows = weights.chunks_exact(token.len());
+        rows.map(|row| row.iter().zip(token).map(|(w, x)| w * x).sum())
+            .collect()
+    }
+
+    /// Whether `got` is `want` but for the rounding of tokens and weights to f16.
+    fn near(got: &[f32], want: &[f32]) -> bool {
+        let squares = got.iter().zip(want).map(|(got, want)| (got - want).powi(2));
+        let off: f32 = squares.sum();
+        let all: f32 = want.iter().map(|want| want.powi(2)).sum();
+        off.sqrt() < 1e-3 * all.sqrt()
+    }
+
+    /// `stq_few` and `stq_many` launched as dependents, with narrow tiles and wide ones, give the products of the
+    /// decoded weights.
     #[test]
-    fn products_are_those_of_plain_launches() {
-        for gpu in own_with_stand_ins().filter(|gpu| gpu.backend().starts_dependents()) {
-            let (gpu, [rows, cols]) = (&*gpu, [3 * TURNED; 2]);
+    fn products_of_dependents_are_those_of_the_decoded_weights() {
+        for gpu in early() {
+            let (gpu, [rows, cols]) = (&*gpu, SIDES);
             let rng = &mut StdRng::seed_from_u64(1);
-            let rate = Rate::new(48).unwrap();
-            let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], rng);
-            let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
-            let matrix = &gpu.matrix(&matrix).unwrap();
-            let parts = cols / CHUNK;
-            // The pieces of a kernel whose blocks fill the GPU when each part of the columns has its own.
-            let filling =
-                |busy: usize| (gpu.multiprocessors() as usize * busy).div_ceil(rows / ROWS * parts);
-            let (few, many) = (filling(BUSY), filling(BUSY_MANY) * MANY);
-            let count = many + few;
-            // A span of tokens in pieces of `MANY`, then a token a piece.
-            let spans = iter::once((0, many)).chain((many..count).map(|row| (row, 1)));
-            let matrices: Vec<Spanned> = spans.map(|span| (matrix, span)).collect();
+            let drawn = rates().map(|rate| (rate, drawn_stq(1.0, rate, [cols, rows], rng)));
+            let weights = (drawn.each_ref()).map(|(rate, parts)| decoded(*rate, SIDES, parts));
+            let matrices = drawn.each_ref().map(|(rate, [tiles, scales])| {
+                let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
+                gpu.matrix(&matrix).unwrap()
+            });
+            // A token a piece for `stq_few`, then `FEW + 1` a piece for `stq_many`, the matrices in turn.
+            let pieces = [(BUSY, 1), (BUSY_MANY, FEW + 1)]
+                .map(|(busy, tokens)| (filling(gpu.multiprocessors(), busy), busy, tokens));
+            let (mut spans, mut count) = (Vec::new(), 0);
+            for (pieces, _, tokens) in pieces {
+                for piece in 0..pieces {
+                    spans.push((piece % 2, (count, tokens)));
+                    count += tokens;
+                }
+            }
+            let spanned: Vec<Spanned> = (spans.iter())
+                .map(|&(matrix, span)| (&matrices[matrix], span))
+                .collect();
             let x: Vec<f32> = (0..count * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
-            let x = &gpu.upload(&x).unwrap();
+            let on_gpu = gpu.upload(&x).unwrap();
+            let mut out = gpu.zeros(count * rows).unwrap();
             let kernels = StqKernels {
                 gpu,
                 functions: gpu.stq_kernels().unwrap(),
             };
-            let products = |parts: usize, out: &mut Slice<f32>| {
-                kernels.products(Some(parts), &matrices, (x, None), out)
-            };
-            let bits = |out: &Buffer<f32>| {
-                let out = gpu.download(out).unwrap();
-                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-            };
-            // With one part for all columns neither kernel that sums has blocks to fill the GPU.
-            let plain = [parts, 1].map(|parts| {
-                let mut out = gpu.zeros(count * rows).unwrap();
-                products(parts, &mut out).unwrap();
-                bits(&out)
-            });
             // SAFETY: the test's work is on the work's queue alone.
-            let _untracked = unsafe { gpu.untracked() };
-            let mut queued = gpu.zeros(count * rows).unwrap();
-            for (parts, plain) in [(parts, &plain[0]), (1, &plain[1])] {
-                products(parts, &mut queued).unwrap();
-                assert_eq!(&bits(&queued), plain, "from the queue, {parts} parts");
+            let untracked = unsafe { gpu.untracked() };
+            for (pieces, busy, _) in pieces {
+                assert!(kernels.ahead(by_piece(pieces, rows, PARTS), busy));
             }
-            let mut graph = Graph::default();
-            for (parts, plain) in [(parts, &plain[0]), (1, &plain[1]), (parts, &plain[0])] {
-                let mut launched = gpu.zeros(count * rows).unwrap();
-                gpu.capture(&mut graph, || products(parts, &mut launched))
-                    .unwrap();
-                gpu.launch(&mut graph).unwrap();
-                assert_eq!(&bits(&launched), plain, "from a graph, {parts} parts");
+            (kernels.products(Some(PARTS), &spanned, (&on_gpu, None), &mut out)).unwrap();
+            drop(untracked);
+            let got = gpu.download(&out).unwrap();
+            for &(matrix, (first, tokens)) in &spans {
+                for token in first..first + tokens {
+                    let want = products(&weights[matrix], &x[token * cols..][..cols]);
+                    assert!(near(&got[token * rows..][..rows], &want), "token {token}");
+                }
             }
-            for (parts, dependent) in [(parts, 3), (1, 1)] {
-                let captured = (gpu.stream.cuda()).captured(|| products(parts, &mut queued));
-                let ((), captured) = captured.unwrap();
-                assert_eq!(dependents(captured.0), dependent, "{parts} parts");
+        }
+    }
+
+    /// `stq_few_picked` launched as a dependent gives each pick the products of the decoded weights of its matrix,
+    /// narrow tiles or wide ones, and zeros where it names a gap.
+    #[test]
+    fn picked_products_of_dependents_are_those_of_the_decoded_weights() {
+        for gpu in early() {
+            let (gpu, [rows, cols]) = (&*gpu, SIDES);
+            let rng = &mut StdRng::seed_from_u64(2);
+            // Each token picks every place of a run, the second of which is a gap.
+            let [narrow, wide] = rates().map(Some);
+            let places = [narrow, None, wide, narrow];
+            let (span, tokens) = (places.len(), FEW_TOKENS);
+            let count = tokens * span;
+            let runs = filling(gpu.multiprocessors(), BUSY).div_ceil(count);
+            let drawn: Vec<_> = (0..runs * span)
+                .map(|place| {
+                    places[place % span].map(|rate| (rate, drawn_stq(1.0, rate, [cols, rows], rng)))
+                })
+                .collect();
+            let weights: Vec<_> = (drawn.iter())
+                .map(|drawn| (drawn.as_ref()).map(|(rate, parts)| decoded(*rate, SIDES, parts)))
+                .collect();
+            let matrix = |(rate, [tiles, scales]): &(Rate, [Vec<u8>; 2])| {
+                gpu.matrix(&Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap())
+                    .unwrap()
+            };
+            let matrices: Vec<Option<GpuMatrix>> = (drawn.iter())
+                .map(|drawn| drawn.as_ref().map(matrix))
+                .collect();
+            let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
+            let table = gpu.matrix_table(&matrices, None).unwrap();
+            let picks: Vec<usize> = (0..count).map(|at| (at / span + at) % span).collect();
+            let ids: Vec<u32> = (picks.iter())
+                .map(|&pick| u32::try_from(pick).unwrap())
+                .collect();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let (ids, on_gpu) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
+            let named = TokenPicks {
+                ids,
+                tokens,
+                per_row: span,
+                awaited: false,
+            };
+            let mut out = gpu.upload(&vec![super::LEFT; runs * count * rows]).unwrap();
+            let kernels = StqKernels {
+                gpu,
+                functions: gpu.stq_kernels().unwrap(),
+            };
+            // SAFETY: the test's work is on the work's queue alone.
+            let untracked = unsafe { gpu.untracked() };
+            assert!(kernels.ahead(by_piece(runs * count, rows, PARTS), BUSY));
+            (kernels.picked(Some(PARTS), &table, named, on_gpu, runs, &mut out)).unwrap();
+            drop(untracked);
+            let got = gpu.download(&out).unwrap();
+            for (at, got) in got.chunks_exact(rows).enumerate() {
+                let token = &x[at % count / span * cols..][..cols];
+                match &weights[at / count * span + picks[at % count]] {
+                    Some(weights) => assert!(near(got, &products(weights, token)), "pick {at}"),
+                    None => assert!(got.iter().all(|&x| x == 0.0), "pick {at} of a gap"),
+                }
             }
         }
     }
