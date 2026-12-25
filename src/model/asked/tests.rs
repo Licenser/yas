@@ -23,6 +23,7 @@ pub fn nothing() -> Asked {
         cache_ram: None,
         cache_precision: None,
         f16_products: false,
+        rounded_connections: false,
         #[cfg(feature = "share-weights")]
         shared_weights: None,
     }

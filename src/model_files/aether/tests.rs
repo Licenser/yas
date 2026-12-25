@@ -5,6 +5,7 @@ use crate::model_files::fixture::{Spec, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
 use crate::quant::stq::Rate;
+use half::f16;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -202,6 +203,87 @@ fn headed(head: &Json, levels: &[u8], apart: usize, scales: &[f32]) -> Vec<u8> {
     sections.push(("head".to_owned(), section));
     let line = "\noutput.weight 0 0 0 0 64 0 512 5 8 0 32 0 0 0 0 0 0 0\n";
     file(&edited(&sections, "dense.index", "\n", line))
+}
+
+/// A section of 8-bit copies in a table of `version`: each a name, its rows and columns, the f16 a row and its bytes.
+fn copied(version: u32, copies: &[(&str, [u32; 3], &[u8])]) -> Vec<u8> {
+    let count = u32::try_from(copies.len()).unwrap();
+    let mut table = [
+        &b"AETHERH8"[..],
+        &version.to_le_bytes(),
+        &count.to_le_bytes(),
+    ]
+    .concat();
+    let mut data = Vec::new();
+    for (name, [rows, cols, scales], bytes) in copies {
+        let start = (16 + 160 * copies.len() + data.len()) as u64;
+        let mut name = name.as_bytes().to_vec();
+        name.resize(128, 0);
+        table.extend(name);
+        table.extend([*rows, *cols, *scales, 0].map(u32::to_le_bytes).concat());
+        table.extend([start, bytes.len() as u64].map(u64::to_le_bytes).concat());
+        data.extend(*bytes);
+    }
+    [table, data].concat()
+}
+
+/// The copies in 8 bits stand for the model's own tensors once asked for, each level times the scale of its 32,
+/// but not the drafter's; a table of another version is left alone, and one that is cut or states other scales refused.
+#[test]
+fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
+    const NAME: &str = "blk.0.ffn_gate_inp.weight";
+    let (rows, cols) = (3, 256);
+    let mut rng = StdRng::seed_from_u64(45);
+    let levels: Vec<u8> = (0..rows * cols).map(|_| rng.random()).collect();
+    let scales: Vec<f16> = (0..rows * cols / 32)
+        .map(|_| f16::from_f32(rng.random_range(0.001..0.1)))
+        .collect();
+    let held = scales.iter().flat_map(|scale| scale.to_le_bytes());
+    let bytes: Vec<u8> = levels.iter().copied().chain(held).collect();
+    let holding = |section: Vec<u8>| {
+        let (mut sections, _) = model();
+        sections.push(("hc8".to_owned(), section));
+        file(&sections)
+    };
+    let both = [
+        (NAME, [3, 256, 8], &bytes[..]),
+        ("mtp.down", [3, 256, 8], &bytes[..]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copied.aether");
+    fs::write(&path, holding(copied(1, &both))).unwrap();
+    let mut model = ModelFiles::open(&path).unwrap();
+    assert!(model.holds_rounded());
+    assert_eq!(model.tensor(NAME).unwrap().kind, NumberFormat::BF16);
+    assert_eq!(model.take_rounded(), 1);
+    let got = model.tensor(NAME).unwrap();
+    assert_eq!(
+        (got.kind, got.shape.dims()),
+        (NumberFormat::Q8_0, &[256, 3][..])
+    );
+    let mut values = vec![0.0; rows * cols];
+    dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+    for (at, (value, level)) in values.iter().zip(&levels).enumerate() {
+        assert_eq!(
+            *value,
+            f32::from(level.cast_signed()) * scales[at / 32].to_f32()
+        );
+    }
+    let read = |section| parse(&holding(section));
+    assert!(read(copied(2, &both)).unwrap().rounded.is_empty());
+    let padded = [(NAME, [3, 256, 16], &bytes[..])];
+    assert_eq!(
+        read(copied(1, &padded)).err(),
+        Some(AetherProblem::Shape(NAME.to_owned()))
+    );
+    let whole = copied(1, &both[..1]);
+    for len in [17, whole.len() - 1] {
+        let cut = read(whole[..len].to_vec()).err();
+        assert!(
+            matches!(cut, Some(AetherProblem::Truncated(_))),
+            "{len} bytes: {cut:?}"
+        );
+    }
 }
 
 /// A head of 8-bit rows holds each level times the scale of its row, and is refused where its scales are of

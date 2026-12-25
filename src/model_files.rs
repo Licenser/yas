@@ -30,10 +30,12 @@ use crate::progress::LoadProgress;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
 use memmap2::{Advice, Mmap};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
+use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +51,8 @@ const READ_AHEAD: usize = 4 << 20;
 pub struct ModelFiles {
     metadata: Metadata,
     tensors: Listing,
+    /// Copies of some of its tensors, rounded to 8 bits, by their names.
+    rounded: HashMap<String, Placed>,
     files: Vec<Mapped>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
@@ -109,6 +113,8 @@ impl ModelFiles {
         let header = first.parse()?;
         let Some(Part { of: count, .. }) = header.part.filter(|part| part.of > 1) else {
             let mut model = Self::empty(header.metadata);
+            let copies = header.rounded.into_iter();
+            model.rounded = copies.map(|tensor| tensor.placed(0)).collect();
             model.place(first, header.tensors)?;
             return Ok(model);
         };
@@ -336,10 +342,30 @@ impl ModelFiles {
             .map(|(name, placed)| (name.as_str(), self.view(placed)))
     }
 
+    /// Whether it holds copies of some of its tensors, rounded to 8 bits.
+    #[must_use]
+    pub fn holds_rounded(&self) -> bool {
+        !self.rounded.is_empty()
+    }
+
+    /// Has the copies rounded to 8 bits stand for their tensors, and gives how many do.
+    pub fn take_rounded(&mut self) -> usize {
+        let mut taken = 0;
+        for (name, copy) in mem::take(&mut self.rounded) {
+            let its = self.tensors.0.get_mut(&name);
+            if let Some(tensor) = its.filter(|its| its.shape.dims() == copy.shape.dims()) {
+                *tensor = copy;
+                taken += 1;
+            }
+        }
+        taken
+    }
+
     fn empty(metadata: Metadata) -> Self {
         Self {
             metadata,
             tensors: Listing::default(),
+            rounded: HashMap::new(),
             files: Vec::new(),
             absent: None,
             copied: AtomicUsize::new(0),
@@ -371,7 +397,8 @@ impl ModelFiles {
     fn place(&mut self, mapped: Mapped, tensors: Vec<Parsed>) -> Result<(), FileError> {
         let file = self.files.len();
         for tensor in tensors {
-            match self.tensors.0.entry(tensor.name) {
+            let (name, placed) = tensor.placed(file);
+            match self.tensors.0.entry(name) {
                 Entry::Occupied(taken) => {
                     return Err(FileError::Duplicate {
                         name: taken.key().clone(),
@@ -380,20 +407,7 @@ impl ModelFiles {
                     });
                 }
                 Entry::Vacant(slot) => {
-                    let span = |bytes| Span { file, bytes };
-                    let bytes = span(tensor.bytes);
-                    let from = match tensor.scales.map(span) {
-                        Some(scales) => {
-                            let levels = bytes;
-                            Origin::Made(Recipe::Scaled { levels, scales })
-                        }
-                        None => Origin::file(bytes, tensor.order),
-                    };
-                    slot.insert(Placed {
-                        kind: tensor.kind,
-                        shape: tensor.shape,
-                        from,
-                    });
+                    slot.insert(placed);
                 }
             }
         }
@@ -629,6 +643,8 @@ impl From<Vec<u64>> for Shape {
 struct Header {
     metadata: Metadata,
     tensors: Vec<Parsed>,
+    /// Copies of some of the tensors, rounded to 8 bits.
+    rounded: Vec<Parsed>,
     /// Which shard of a split it is, where it is one.
     part: Option<Part>,
 }
@@ -651,6 +667,25 @@ struct Parsed {
     shape: Shape,
     bytes: Range<usize>,
     order: Order,
-    /// The f32 that scale each row, where `bytes` hold rows of 8-bit levels alone.
+    /// What scales runs of as many of its levels each, where `bytes` hold rows of 8-bit levels alone.
     scales: Option<Range<usize>>,
+}
+
+impl Parsed {
+    /// Its name, and where its bytes come from when it lies in the model's file `file`.
+    fn placed(self, file: usize) -> (String, Placed) {
+        let kind = self.kind;
+        let span = |bytes| Span { file, bytes };
+        let bytes = span(self.bytes);
+        let from = match self.scales.map(span) {
+            Some(scales) => Origin::Made(Recipe::Scaled {
+                kind,
+                levels: bytes,
+                scales,
+            }),
+            None => Origin::file(bytes, self.order),
+        };
+        let shape = self.shape;
+        (self.name, Placed { kind, shape, from })
+    }
 }

@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, Note};
 use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
@@ -412,6 +412,19 @@ fn drafting_itself(has: bool, f16_products: Answer) -> Answers {
     }
 }
 
+/// Says in the log what `--rounded-connections` did, which found `taken` matrices.
+fn tell_taken(taken: usize) {
+    if taken == 0 {
+        let note = Note {
+            option: "--rounded-connections",
+            why: "the file holds no copies of its hyper-connections in 8 bits",
+        };
+        tracing::warn!("{note}");
+    } else {
+        tracing::info!("running {taken} matrices of the hyper-connections rounded to 8 bits");
+    }
+}
+
 /// The settings of the drafter in `files` for the model `config` describes.
 fn drafter_settings(
     files: &ModelFiles,
@@ -467,6 +480,14 @@ impl Opened {
         }
         for tables in &asked.tables {
             files.add(tables)?;
+        }
+        if asked.rounded_connections {
+            tell_taken(files.take_rounded());
+        } else if files.holds_rounded() {
+            tracing::info!(
+                "the file also holds its hyper-connections rounded to 8 bits; \
+                 --rounded-connections runs those, which answers faster"
+            );
         }
         let mut architecture = Architecture::of(files.metadata())?;
         let lack = architecture.lack(&files);

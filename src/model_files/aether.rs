@@ -40,6 +40,15 @@ const TEMPLATE: &str = "tokenizer.chat_template";
 /// The sections read under their own names, besides those that the list of tensors names.
 const READ: [&str; 5] = ["meta", "dense", "dense.index", "experts", "experts.layout"];
 
+/// The section of the hyper-connections' copies in 8 bits: what it starts with, the version of its table that yas
+/// reads, the bytes of the table's header and of an entry, and those of an entry's name.
+const COPIES: &str = "hc8";
+const COPIES_MAGIC: &[u8] = b"AETHERH8";
+const COPIES_VERSION: u32 = 1;
+const COPIES_HEADER: usize = 16;
+const COPY: usize = 160;
+const COPY_NAME: usize = 128;
+
 /// What is wrong with a file of Aether's.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AetherProblem {
@@ -133,6 +142,10 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if sections.find("experts.layout").is_some() {
         experts(&sections, &meta.gguf_kv, &mut tensors)?;
     }
+    let rounded = copies(&sections)?;
+    if rounded.is_some() {
+        read.push(COPIES.to_owned());
+    }
     let template = template(&sections, &meta.gguf_kv)?;
     let mut settings = Vec::with_capacity(meta.gguf_kv.len() + 1);
     for (key, json) in meta.gguf_kv {
@@ -144,6 +157,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     Ok(Header {
         metadata: settings.into_iter().collect(),
         tensors,
+        rounded: rounded.unwrap_or_default(),
         part: None,
     })
 }
@@ -177,7 +191,7 @@ fn tell_unread(sections: &Sections, read: &[String]) {
     if !unread.is_empty() {
         // A load opens the file once for its settings and once for its tensors.
         static TOLD: Once = Once::new();
-        // TODO: read those for drafts, vision, the cache's scales and 8-bit hyper-connections.
+        // TODO: read those for drafts, vision and the cache's scales.
         TOLD.call_once(|| tracing::warn!("sections yas does not read: {}", unread.join(", ")));
     }
 }
@@ -396,6 +410,56 @@ fn floats(sections: &Sections, tensors: &mut Vec<Parsed>) -> Result<(), AetherPr
         tensors.push(tensor(name, kind, &dims, (&within, start))?);
     }
     Ok(())
+}
+
+/// The model's hyper-connections in 8 bits, whose section holds each one's rows of levels and then their f16 scales,
+/// one for each 32 levels, if it has a table that yas reads.
+fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
+    let Some(within) = sections.find(COPIES) else {
+        return Ok(None);
+    };
+    let section = &sections.file[within.clone()];
+    let cut = || AetherProblem::Truncated(format!("the table of `{COPIES}`"));
+    let header = section.get(..COPIES_HEADER).ok_or_else(cut)?;
+    if !header.starts_with(COPIES_MAGIC) || u32_at(header, 8) != COPIES_VERSION {
+        return Ok(None);
+    }
+    let count = u32_at(header, 12) as usize;
+    let table = section[COPIES_HEADER..].get(..count.saturating_mul(COPY));
+    let (entries, _) = table.ok_or_else(cut)?.as_chunks::<COPY>();
+    let mut copies = Vec::with_capacity(count);
+    for entry in entries {
+        let name = entry[..COPY_NAME].split(|byte| *byte == 0).next();
+        let name = name.and_then(|name| str::from_utf8(name).ok());
+        let name = name.ok_or_else(cut)?.to_owned();
+        // The drafter's stand under names of its own.
+        if name.starts_with("mtp.") {
+            continue;
+        }
+        let [rows, cols, scales] = [0, 4, 8].map(|at| u64::from(u32_at(entry, COPY_NAME + at)));
+        let (kind, dims) = (NumberFormat::Q8_0, [cols, rows]);
+        if size(kind, &dims).is_none() || scales * kind.layout().block as u64 != cols {
+            return Err(AetherProblem::Shape(name));
+        }
+        let start = usize::try_from(u64_at(entry, COPY_NAME + 16)).ok();
+        let levels = start.and_then(|start| part(&within, start, size(NumberFormat::I8, &dims)?));
+        let of_scales = levels.as_ref().and_then(|levels| {
+            let len = size(NumberFormat::F16, &[scales, rows])?;
+            part(&within, levels.end - within.start, len)
+        });
+        let Some((bytes, of_scales)) = levels.zip(of_scales) else {
+            return Err(AetherProblem::Truncated(format!("the copy of `{name}`")));
+        };
+        copies.push(Parsed {
+            name,
+            kind,
+            shape: Shape::from(dims.to_vec()),
+            bytes,
+            order: Order::Blocks,
+            scales: Some(of_scales),
+        });
+    }
+    Ok(Some(copies))
 }
 
 /// The numbers that `words` spell, if all do.

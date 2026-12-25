@@ -344,6 +344,20 @@ pub struct ModelOptions {
     )]
     f16_products: bool,
 
+    /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its
+    /// own BF16: that answers faster and changes the answers slightly.
+    #[arg(
+        long,
+        env = "YAS_ROUNDED_CONNECTIONS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    rounded_connections: bool,
+
     /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
     /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
@@ -484,6 +498,7 @@ impl Parts {
             cache_ram: None,
             cache_precision: None,
             f16_products: false,
+            rounded_connections: false,
             #[cfg(feature = "share-weights")]
             shared_weights: None,
         }
@@ -647,6 +662,7 @@ impl ModelOptions {
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
             f16_products: self.f16_products,
+            rounded_connections: self.rounded_connections,
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),
         }

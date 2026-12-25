@@ -141,6 +141,7 @@ pub(super) fn parse(path: &Path, file: &[u8]) -> Result<Header, StrataProblem> {
     Ok(Header {
         metadata,
         tensors,
+        rounded: Vec::new(),
         part: None,
     })
 }

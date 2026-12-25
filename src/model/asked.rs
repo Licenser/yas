@@ -90,6 +90,8 @@ pub struct Asked {
     pub cache_precision: Option<Precision>,
     /// Whether the cards may multiply f16 and BF16 matrices in f16 for fewer tokens than they do by default.
     pub f16_products: bool,
+    /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.
+    pub rounded_connections: bool,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,

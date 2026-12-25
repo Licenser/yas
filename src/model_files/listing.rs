@@ -45,8 +45,12 @@ pub(super) enum Recipe {
         of: Vec<(NumberFormat, Span)>,
         make: Make,
     },
-    /// Blocks of [`NumberFormat::Q8_F32`] of rows of 8-bit levels, each row under its own of the f32 `scales`.
-    Scaled { levels: Span, scales: Span },
+    /// Blocks of `kind`, 8-bit levels under a scale, of rows of `levels` in turn and the scales of runs of them.
+    Scaled {
+        kind: NumberFormat,
+        levels: Span,
+        scales: Span,
+    },
 }
 
 impl fmt::Debug for Recipe {
@@ -54,7 +58,7 @@ impl fmt::Debug for Recipe {
         match self {
             Self::Joined(spans) => f.debug_tuple("Joined").field(spans).finish(),
             Self::Values { of, .. } => f.debug_tuple("Values").field(of).finish(),
-            Self::Scaled { levels, scales } => {
+            Self::Scaled { levels, scales, .. } => {
                 f.debug_tuple("Scaled").field(levels).field(scales).finish()
             }
         }
@@ -150,18 +154,23 @@ impl Unmade<'_> {
                     .flat_map(f32::to_le_bytes)
                     .collect()
             }
-            Recipe::Scaled { levels, scales } => scaled(at(levels), at(scales)),
+            Recipe::Scaled {
+                kind,
+                levels,
+                scales,
+            } => scaled(*kind, at(levels), at(scales)),
         }
     }
 }
 
-/// The blocks of [`NumberFormat::Q8_F32`] of rows of 8-bit `levels`, each row under its own of the f32 `scales`.
-fn scaled(levels: &[u8], scales: &[u8]) -> Vec<u8> {
-    let layout = NumberFormat::Q8_F32.layout();
-    let (scales, _) = scales.as_chunks::<{ size_of::<f32>() }>();
+/// The blocks of `kind`, each a scale and then 8-bit levels, of `levels`, as many of them in turn under each of
+/// `scales`.
+fn scaled(kind: NumberFormat, levels: &[u8], scales: &[u8]) -> Vec<u8> {
+    let layout = kind.layout();
+    let scales = scales.chunks_exact(layout.bytes - layout.block);
     let mut blocks = Vec::with_capacity(levels.len() / layout.block * layout.bytes);
-    for (row, scale) in levels.chunks_exact(levels.len() / scales.len()).zip(scales) {
-        for levels in row.chunks_exact(layout.block) {
+    for (run, scale) in levels.chunks_exact(levels.len() / scales.len()).zip(scales) {
+        for levels in run.chunks_exact(layout.block) {
             blocks.extend_from_slice(scale);
             blocks.extend_from_slice(levels);
         }
@@ -192,7 +201,7 @@ impl From {
                     span.file += files;
                 }
             }
-            Self::Made(Recipe::Scaled { levels, scales }) => {
+            Self::Made(Recipe::Scaled { levels, scales, .. }) => {
                 levels.file += files;
                 scales.file += files;
             }
@@ -205,7 +214,7 @@ impl From {
             Self::File(span) | Self::Planar(span) => vec![span],
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
-            Self::Made(Recipe::Scaled { levels, scales }) => vec![levels, scales],
+            Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],
         }
     }
 }

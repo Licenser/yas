@@ -160,6 +160,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
     Ok(Header {
         metadata,
         tensors,
+        rounded: Vec::new(),
         part,
     })
 }
