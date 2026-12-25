@@ -13,6 +13,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
+use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -31,9 +32,15 @@ fn only_pieces_of_one_run_read_the_same_tokens() {
     };
     let run = [piece(&[3, 4, 5]), piece(&[3, 4, 5])];
     let many: Vec<Piece> = (0..=MOST_MATRICES).map(|_| piece(&[1])).collect();
-    assert_eq!(same_tokens(Sums::Single, &run, 1), Some(3));
-    assert_eq!(same_tokens(Sums::Single, &[piece(&[7])], 3), Some(1));
-    assert_eq!(same_tokens(Sums::Single, &many[1..], 1), Some(1));
+    assert_eq!(same_tokens(Sums::Single, &run, 1), Some(TokenCount(3)));
+    assert_eq!(
+        same_tokens(Sums::Single, &[piece(&[7])], 3),
+        Some(TokenCount(1))
+    );
+    assert_eq!(
+        same_tokens(Sums::Single, &many[1..], 1),
+        Some(TokenCount(1))
+    );
     assert_eq!(same_tokens(Sums::Single, &many, 1), None);
     assert_eq!(same_tokens(Sums::Single, &run, 2), None);
     assert_eq!(same_tokens(Sums::Grouped, &run, 1), None);

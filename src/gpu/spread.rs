@@ -5,13 +5,14 @@
 mod tests;
 
 use super::{
-    Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads, TokenPicks,
-    int8_row_bytes,
+    Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
+    TokenPicks, int8_row_bytes,
 };
 use crate::backend::{Few, Grouped, Levels, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use half::f16;
 
 /// Most matrices a launch takes, the kernels' `SPREAD_MATRICES`.
@@ -189,13 +190,13 @@ struct Piece {
 /// The tokens that every one of `pieces` reads, where the kernel of matrices that read the same
 /// tokens gives their products: single sums of up to [`MOST_MATRICES`] pieces that read one run of
 /// rows, a token's products in the row after the last one's.
-fn same_tokens(sums: Sums, pieces: &[Piece], step: usize) -> Option<usize> {
+fn same_tokens(sums: Sums, pieces: &[Piece], step: usize) -> Option<TokenCount> {
     let rows = &pieces.first()?.rows;
     let run = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
     let same = pieces.iter().all(|piece| piece.rows == *rows);
     let takes =
         sums == Sums::Single && pieces.len() <= MOST_MATRICES && (step == 1 || rows.len() == 1);
-    (takes && run && same).then_some(rows.len())
+    (takes && run && same).then(|| TokenCount::of(rows.len()))
 }
 
 /// A launch's matrices, in groups of as many matrices and staged rows each, which share out the
@@ -341,18 +342,18 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         tokens: usize,
-    ) -> Option<(&Kernel, usize)> {
+    ) -> Option<(&Kernel, Bytes)> {
         let first = matrices.first()?;
         let kernel = match &self.levels_of(first.kind()?)?.few {
             Few::Row { one_row, .. } | Few::RowAndTiles { one_row, .. } => one_row,
             Few::Rows { .. } | Few::Apart => return None,
         };
-        let shared = tokens * Sums::Single.staged_bytes(first.cols());
+        let shared = Bytes(tokens * Sums::Single.staged_bytes(first.cols()));
         // The kernel counts a row's place in its matrix in a u32 of bytes.
         let near = |matrix: &&GpuMatrix| u32::try_from(matrix.at.len()).is_ok();
         let takes = tokens <= MOST
             && first.cols().is_multiple_of(CHUNK)
-            && shared <= self.spread_shared
+            && shared.0 <= self.spread_shared
             && matrices.iter().all(near);
         takes.then_some((kernel, shared))
     }
@@ -447,7 +448,7 @@ impl Gpu {
                 }));
             }
             let together = same_tokens(sums, &pieces, step)
-                .and_then(|tokens| self.one_row_spread(&its, tokens));
+                .and_then(|TokenCount(tokens)| self.one_row_spread(&its, tokens as usize));
             if let Some(spread) = together {
                 // The rows of matrices that read the same tokens come sooner from their own kernel.
                 self.launch_together(spread, (&pieces, like), x, out)?;
@@ -535,12 +536,12 @@ impl Gpu {
 
     /// The blocks of a launch of [`Gpu::one_row_spread`]'s kernel that deals `rows` rows, each with
     /// `shared` bytes of shared memory.
-    pub(super) fn one_row_blocks(&self, rows: usize, shared: usize) -> LaunchConfig {
+    pub(super) fn one_row_blocks(&self, rows: usize, shared: Bytes) -> LaunchConfig {
         let warps = even_warps(rows, self.multiprocessors, self.backend().spread_warps());
         LaunchConfig {
             grid_dim: (self.multiprocessors, 1, 1),
             block_dim: (warps.threads(), 1, 1),
-            shared_mem_bytes: u32::try_from(shared).expect("a block's shared memory fits in u32"),
+            shared_mem_bytes: u32::try_from(shared.0).expect("a block's shared memory fits in u32"),
         }
     }
 
@@ -548,7 +549,7 @@ impl Gpu {
     /// `pieces` of matrices of the shape of `like`, which all read the same run of rows of `x`.
     fn launch_together<T: DeviceRepr>(
         &self,
-        (kernel, shared): (&Kernel, usize),
+        (kernel, shared): (&Kernel, Bytes),
         (pieces, like): (&[Piece], &GpuMatrix),
         x: &Slice<T>,
         out: &mut ViewMut<f32>,
