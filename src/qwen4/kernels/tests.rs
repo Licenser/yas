@@ -767,26 +767,39 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     }
 }
 
+/// The down and up projections of a read of `shape`, in `Q8_0`, a token's streams and the norm's
+/// weights.
+#[cfg(feature = "arc")]
+fn read_of(gpu: &'static Gpu, shape: ReadShape) -> ([GpuMatrix; 2], [Buffer<f32>; 2]) {
+    let ReadShape {
+        copies, dim, rank, ..
+    } = shape;
+    let width = copies * dim;
+    let matrices = [(rank + copies, width), (width, rank)]
+        .map(|(rows, cols)| drawn(gpu, NumberFormat::Q8_0, rows, cols, 1));
+    let floats = [2, 3].map(|seed| gpu.upload(&values(seed, width, 1.5)).unwrap());
+    (matrices, floats)
+}
+
 /// A persistent read whose blocks all run passes the check. One whose blocks do not ends and fails
-/// the check, once, and reads are no longer persistent.
+/// the check, once, and reads are no longer persistent. A read of the card's other queue starts once
+/// its blocks have ended, as blocks of both at once would hold each other back.
 #[cfg(feature = "arc")]
 #[test]
 fn a_read_short_of_a_block_gives_up_waiting() {
-    for kernels in KERNELS.each() {
-        let gpu = kernels.gpu;
-        if !matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2) {
-            continue;
-        }
+    let on_opencl = |kernels: &&Kernels| {
+        let architecture = kernels.gpu.architecture();
+        matches!(architecture, Architecture::OpenCl | Architecture::Xe2)
+    };
+    for gpu in (KERNELS.each().filter(on_opencl)).map(|kernels| kernels.gpu) {
         let kernels = Kernels::new(gpu).unwrap();
         let shape = ROUTE_SHAPE.read;
         let ReadShape {
             copies, dim, rank, ..
         } = shape;
         let (width, rows) = (copies * dim, rank + copies);
-        let matrices = [(rows, width), (width, rank)]
-            .map(|(rows, cols)| drawn(gpu, NumberFormat::Q8_0, rows, cols, 1));
+        let (matrices, [streams, norm]) = read_of(gpu, shape);
         let weights = matrices.each_ref().map(GpuMatrix::bytes);
-        let [streams, norm] = [2, 3].map(|seed| gpu.upload(&values(seed, width, 1.5)).unwrap());
         let [down, up] = &matrices;
         let persistent = || kernels.reads_persistent(through(down, up), dim, copies, 1);
         let fits = runs_at_once(&kernels, shape, rows);
@@ -797,6 +810,10 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         }
         kernels.check_reads().unwrap();
         assert_eq!(persistent(), fits);
+        let beside = (KERNELS.each().filter(on_opencl))
+            .find(|other| !std::ptr::eq(other.gpu, gpu))
+            .filter(|other| runs_at_once(other, shape, rows))
+            .map(|other| (Kernels::new(other.gpu).unwrap(), read_of(other.gpu, shape)));
         let [mut projected, mut mixed, mut sums] =
             [rows, dim, copies * NORM_WARPS].map(|len| gpu.zeros(len).unwrap());
         let mut x_row = int8_rows(gpu, width, width);
@@ -826,7 +843,14 @@ fn a_read_short_of_a_block_gives_up_waiting() {
             shared_mem_bytes: 0,
         };
         // SAFETY: the arguments are those of the read for a token, its outputs the test's own.
-        unsafe { launch.launch(config) }.unwrap();
+        unsafe { launch.launch_cooperative(config) }.unwrap();
+        let ended = gpu.mark().unwrap();
+        if let Some((other, ([down, up], [streams, norm]))) = &beside {
+            let by = through(down, up);
+            (other.hyper_read_persistent(streams, norm, by, dim, copies, 1e-6, None)).unwrap();
+            other.check_reads().unwrap();
+            assert!(ended.reached().unwrap(), "a read ran beside a waiting one");
+        }
         kernels.unchecked.store(true, Ordering::Relaxed);
         assert!(matches!(kernels.check_reads(), Err(GpuError::GaveUp)));
         assert!(!persistent());
