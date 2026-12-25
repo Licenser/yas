@@ -21,8 +21,7 @@ use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 
-/// Pieces read the same tokens where all name one run of rows, for single sums of as many pieces as a
-/// launch takes, with products row after row.
+/// Pieces read the same tokens where they name one run of rows that a launch for single sums takes.
 #[test]
 fn only_pieces_of_one_run_read_the_same_tokens() {
     let piece = |rows: &[u32]| Piece {
@@ -83,9 +82,7 @@ proptest! {
         prop_assert_eq!(given, pieces);
     }
 
-    /// A launch's blocks take no more warps than the most and no fewer than stage the tokens, deal
-    /// its rows in as few rounds as the most would, and with a warp less would take a round more or
-    /// stage with too few.
+    /// Even warps lie between those that stage and the most, and are the fewest for the most's rounds.
     #[test]
     fn even_warps_fill_the_fewest_rounds(
         rows in 1..40_000_usize,
@@ -272,8 +269,7 @@ proptest! {
         }
     }
 
-    /// Matrices that all read the same run of tokens give each token the floats their own
-    /// single-token kernels give it, whichever row the run starts at.
+    /// Matrices reading one run of tokens, from any row, give the floats of their single-token kernels.
     #[test]
     fn one_run_of_tokens_gives_the_single_token_kernels(
         architecture in spreading(&DENSE),
@@ -308,9 +304,7 @@ proptest! {
         }
     }
 
-    /// A matrix whose rows are whole chunks of 64 columns spreads, its tokens in order through the
-    /// kernel of matrices that read the same tokens and in any other through the one of tokens of
-    /// their own, and gives each token the floats its single-token kernel gives it.
+    /// Rows of whole chunks of 64 columns spread to the single-token kernels' floats, in any order.
     #[test]
     fn rows_of_whole_chunks_spread(
         architecture in spreading(&SMALL_BLOCKS),
@@ -481,17 +475,14 @@ proptest! {
     }
 }
 
-/// On each architecture, a warp to each row and the rows spread give every dense type's matrices the
-/// same floats at every count of tokens, alone and together: those each token gives alone, so that
-/// the timing may take either way for any launch.
+/// A warp to each row and the rows spread give dense matrices each token's own floats at every count.
 #[test]
 fn both_ways_of_a_launch_give_each_tokens_products_alone() {
     let mut rng = StdRng::seed_from_u64(12);
     let spreading = |gpu: &&Gpu| spreads_all(gpu, &DENSE);
     for gpu in each_architecture().iter().filter(spreading) {
         for kind in DENSE {
-            // Rows that end within 256 columns where the type's blocks do, and rows of which a block's
-            // shared memory holds 6 tokens' on Turing.
+            // 640 columns end within 256, and of 8,448 a block of Turing stages 6 tokens.
             let narrow = if SMALL_BLOCKS.contains(&kind) {
                 640
             } else {

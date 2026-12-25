@@ -2158,8 +2158,8 @@ struct Matrices {
     }
 };
 
-// The matrices of a launch of the single-token kernels that read one int8 row, each into its own floats, taken by
-// value: matrix `m` takes the blocks from `first[m]` on, an unused one none.
+// The matrices of a launch that read the same int8 rows, each into its own floats, taken by value: matrix `m` takes
+// the blocks from `first[m]` on, or the rows from it on where they spread; an unused one none.
 struct OneRow {
     const void* at[MOST_MATRICES];
     float* out[MOST_MATRICES];

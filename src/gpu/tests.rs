@@ -642,9 +642,7 @@ proptest! {
     }
 }
 
-/// Matrices whose rows outnumber the warps of all a GPU's blocks, multiplied with a few rounded rows
-/// in one launch, each give each token the floats they give it alone: where the rows spread, a warp
-/// takes one row of each round, of whichever matrix that row is.
+/// Rows past a round of all blocks' warps give each of a few tokens the floats they give it alone.
 #[test]
 fn rows_of_more_than_a_round_of_warps_give_their_own_products() {
     let (cols, tokens) = (2304, 5);

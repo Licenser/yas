@@ -670,8 +670,7 @@ struct SpreadTiles : NothingAhead {
     }
 };
 
-// A warp's one row, its sums the floats of the single-token kernels, with the levels and scales of `Levels`. Types
-// without minimums are the quicker for decoding their first chunks before the tokens are staged.
+// A warp's one row, its sums the floats of the single-token kernels, with the levels and scales of `Levels`.
 template <typename Levels>
 struct SpreadRow {
     using Tokens = Int8Tokens;
@@ -687,6 +686,7 @@ struct SpreadRow {
         const auto* blocks = reinterpret_cast<const typename Levels::Block*>(from.weights() + from.at);
         Levels::decode(blocks, 64 * chunk, reinterpret_cast<int(&)[16]>(into.q), into.d, into.m);
     }
+    // Decodes the lane's first chunk of a type without minimums, for a kernel to run before it stages the tokens.
     template <typename From>
     __device__ __forceinline__ static void begin(const From& from, const SpreadShape& shape, Ahead& ahead) {
         const uint32_t lane = threadIdx.x % 32;
@@ -763,8 +763,7 @@ struct NoTables {
     __device__ __forceinline__ static void fill_signs() {}
 };
 
-// Runs `Rows` on `to` for the `tokens` tokens, up to TOKENS, whose places among the staged rows from `staged` on `row`
-// gives.
+// Runs `Rows` on `to` for up to TOKENS `tokens`, whose places among the rows staged from `staged` on `row` gives.
 template <typename Rows, int TOKENS, typename To, typename Places>
 __device__ __forceinline__ void spread_tokens(const To& to, const SpreadShape& shape, uint32_t staged,
                                               uint32_t staged_bytes, Places row, int tokens,
@@ -861,6 +860,7 @@ __device__ __forceinline__ void spread_products(const Spread& spread, int count,
     const uint32_t from = blockIdx.y * count, all = shape.rows / Rows::ROWS * count;
     uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32);
     typename Rows::Ahead ahead;
+    // A first chunk decoded before the tokens are staged gives this kernel's products sooner on the GPUs timed.
     if (i < all) {
         Rows::begin(rows_at<Rows>(spread, from, i, shape, out), shape, ahead);
     }
@@ -903,8 +903,7 @@ SPREAD_SINGLE(iq3_s, Iq3SSpread)
 SPREAD_SINGLE(iq2_s, Iq2SSpread)
 SPREAD_SINGLE(iq1_s, Iq1SSpread)
 
-// A warp's row of a launch whose matrices all read the same tokens: row `row` of the matrix of `rows` rows at `w`,
-// `at` bytes into it.
+// A warp's row where all matrices read the same tokens: row `row`, `at` bytes into the matrix of `rows` rows at `w`.
 struct OneRowOf {
     const uint8_t* w;
     float* out;
@@ -937,8 +936,7 @@ __device__ __forceinline__ OneRowOf one_row_at(const OneRow& matrices, uint32_t 
     return {static_cast<const uint8_t*>(w), out, static_cast<uint32_t>(rows), row, row * row_bytes};
 }
 
-// A block of a launch that spreads the `all_rows` rows of `matrices`, which all read the `tokens` int8 rows from `x`
-// on: each warp of the blocks takes the same share of the rows, a row with every token at a time.
+// Spreads the `all_rows` rows of `matrices` over the blocks' warps, each row with the `tokens` int8 rows from `x` on.
 template <typename Levels>
 __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uint8_t* x, int cols, int tokens,
                                                int all_rows) {
@@ -955,8 +953,7 @@ __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uin
     }
 }
 
-// The products a single token's kernels give, for up to SPREAD_MOST tokens: of matrices of one shape with tokens of
-// their own, and of matrices of any rows that read the same tokens.
+// A single token's floats for up to SPREAD_MOST tokens: of matrices with tokens of their own, or that read the same.
 #define SPREAD_ROW(name, Levels)                                                                                 \
     SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)                        \
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \

@@ -162,6 +162,7 @@ impl Backend for Ampere {
     }
 
     fn spread_warps(&self) -> Warps {
+        // Timed on an A40 against blocks of 12, 8 and 4 warps.
         Warps(24)
     }
 

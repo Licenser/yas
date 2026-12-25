@@ -187,9 +187,7 @@ struct Piece {
     rows: Vec<u32>,
 }
 
-/// The tokens that every one of `pieces` reads, where the kernel of matrices that read the same
-/// tokens gives their products: single sums of up to [`MOST_MATRICES`] pieces that read one run of
-/// rows, a token's products in the row after the last one's.
+/// The tokens all `pieces` read as one run of rows, where [`Gpu::one_row_spread`]'s kernel takes them.
 fn same_tokens(sums: Sums, pieces: &[Piece], step: usize) -> Option<TokenCount> {
     let rows = &pieces.first()?.rows;
     let run = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
@@ -279,8 +277,7 @@ impl Launch {
 /// The fewest warps of a block where the most allow them: fewer stage 8 tokens later on the GPUs timed.
 const STAGING_WARPS: u32 = 8;
 
-/// The warps of each block of a launch that deals `rows` rows to the warps of `blocks` blocks of up
-/// to `most`: as many as fill the fewest rounds of them evenly, and enough to stage the tokens.
+/// A block's warps for `rows` rows over `blocks` blocks: the fewest in `most`'s rounds that stage the tokens.
 fn even_warps(rows: usize, blocks: u32, most: Warps) -> Warps {
     let each = rows.div_ceil(blocks as usize).max(1);
     let rounds = each.div_ceil(most.0 as usize);
@@ -329,15 +326,13 @@ impl Gpu {
         self.spreading_of(sums, matrix).is_some()
     }
 
-    /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix` with `tokens` tokens
-    /// in all, and sooner than the kernels that give each matrix blocks of its own.
+    /// Whether [`Gpu::spread_products`] is to give `sums` of matrices like `matrix` with `tokens`
+    /// tokens in all: from two on, and one where two rows fill a warp's lanes.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
-    /// The kernel that spreads the rows of `matrices`, of one type and width, which all read the same
-    /// `tokens` tokens, with the bytes of shared memory a block of it takes; none where the type
-    /// has none, or it does not take the width or so many tokens.
+    /// The kernel that spreads `matrices` reading the same `tokens` tokens, and a block's shared memory.
     pub(super) fn one_row_spread(
         &self,
         matrices: &[&GpuMatrix],
@@ -450,7 +445,7 @@ impl Gpu {
             let together = same_tokens(sums, &pieces, step)
                 .and_then(|TokenCount(tokens)| self.one_row_spread(&its, tokens as usize));
             if let Some(spread) = together {
-                // The rows of matrices that read the same tokens come sooner from their own kernel.
+                // A run of tokens takes the kernel that reads them in order, sooner on the GPUs timed.
                 self.launch_together(spread, (&pieces, like), x, out)?;
                 continue;
             }
@@ -534,8 +529,7 @@ impl Gpu {
         })
     }
 
-    /// The blocks of a launch of [`Gpu::one_row_spread`]'s kernel that deals `rows` rows, each with
-    /// `shared` bytes of shared memory.
+    /// The blocks that deal `rows` rows for [`Gpu::one_row_spread`]'s kernel, each with `shared` memory.
     pub(super) fn one_row_blocks(&self, rows: usize, shared: Bytes) -> LaunchConfig {
         let warps = even_warps(rows, self.multiprocessors, self.backend().spread_warps());
         LaunchConfig {
@@ -545,8 +539,7 @@ impl Gpu {
         }
     }
 
-    /// Runs `kernel`, of [`Gpu::one_row_spread`] with `shared` bytes of shared memory a block, for
-    /// `pieces` of matrices of the shape of `like`, which all read the same run of rows of `x`.
+    /// Runs [`Gpu::one_row_spread`]'s `kernel` for `pieces` like `like` that read one run of rows of `x`.
     fn launch_together<T: DeviceRepr>(
         &self,
         (kernel, shared): (&Kernel, Bytes),
@@ -589,9 +582,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Runs `launch` of matrices of the shape of `like` with `shared` bytes of shared memory a
-    /// block, a matrix's tokens' products `step` rows apart: in blocks of [`THREADS`] threads, or
-    /// of the warps up to `most` that fill its rounds evenly.
+    /// Runs `launch` of matrices like `like`, a matrix's products `step` rows apart, in blocks with
+    /// `shared` bytes of shared memory and [`THREADS`] threads, or the even warps up to `most`.
     fn launch_spread<T: DeviceRepr>(
         &self,
         Kernel { name, function, .. }: &Kernel,

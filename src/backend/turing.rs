@@ -159,6 +159,7 @@ impl Backend for Turing {
     }
 
     fn spread_warps(&self) -> Warps {
+        // Timed on a 2080 Ti against blocks of 24, 8 and 4 warps.
         Warps(12)
     }
 

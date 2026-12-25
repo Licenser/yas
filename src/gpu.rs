@@ -1312,8 +1312,8 @@ struct MixedPicks {
 // SAFETY: addresses, which the kernel takes by value.
 unsafe impl DeviceRepr for MixedPicks {}
 
-/// The matrices of a launch of the single-token int8 kernels that read one token row, as the
-/// kernels' `OneRow`: each one's address, output, rows and first block.
+/// The matrices of a launch that read the same token rows, as the kernels' `OneRow`: each one's
+/// address, output, rows and first block, or first row where the rows spread.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct OneRow {
@@ -2111,8 +2111,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Whether `matrices` spread over the GPU for `tokens` tokens: each sooner so than with a warp to
-    /// each row, or of types that alternate, which take fewer launches so.
+    /// Whether `matrices` spread over the GPU for `tokens` tokens: each by [`Gpu::spreads`], or of
+    /// types that alternate, which take fewer launches so.
     fn few_spread(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
         let of = |kind| matrices.iter().any(|m| m.kind == Kind::Rows(kind));
         let kinds = WeightType::ALL.iter().filter(|&&kind| of(kind)).count();
@@ -2192,8 +2192,7 @@ impl Gpu {
     }
 
     /// Multiplies each of `matrices` with the `tokens` int8 rows of `rounded`, up to
-    /// [`FEW_TOKENS`], into its own of `outs`, a token's products after another's: one launch, of a
-    /// warp to each row or of the rows spread over the GPU, which gives the same floats.
+    /// [`FEW_TOKENS`], into its own of `outs`, a token's products after another's: one launch.
     ///
     /// # Errors
     ///
@@ -2214,8 +2213,7 @@ impl Gpu {
         self.one_row_products_by(spreads, matrices, rounded, tokens, outs)
     }
 
-    /// [`Gpu::one_row_int8_products`] with the rows spread over the GPU where it `spreads` and a
-    /// kernel does so, else with a warp to each row.
+    /// [`Gpu::one_row_int8_products`] with the rows spread where it `spreads` and a kernel does so.
     fn one_row_products_by(
         &self,
         spreads: bool,

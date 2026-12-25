@@ -40,8 +40,7 @@ pub(crate) trait Backend: Sync {
     /// matrix or of several in a launch: the choice until a GPU has timed its own launches.
     fn kept_tokens(&self) -> usize;
 
-    /// The most warps a block of the kernels of [`Few`] takes where they decode without tables: with
-    /// more, a row's products come later on the GPUs timed.
+    /// The most warps a block of [`Few`]'s kernels that decode without tables takes.
     fn spread_warps(&self) -> Warps;
 
     /// The bytes of experts that a pass's tokens past the first pick on the GPU from which on reading an
@@ -790,10 +789,13 @@ pub(crate) enum Grouped<K = Entry> {
     )
 )]
 pub(crate) enum Few<K = Entry> {
-    /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens:
-    /// `row` of matrices of one shape with tokens of their own, `one_row` of matrices of any rows
-    /// that read the same tokens.
-    Row { row: K, one_row: K },
+    /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
+    Row {
+        /// Of matrices of one shape, each with tokens of its own.
+        row: K,
+        /// Of matrices of any rows that read one run of tokens.
+        one_row: K,
+    },
     /// As [`Few::Row`], and for the floats of [`Int8`]'s tiles a warp to eight rows, with up to 4
     /// tokens.
     RowAndTiles { row: K, one_row: K, tiles: K },

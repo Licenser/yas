@@ -1,6 +1,5 @@
-//! How a launch multiplies a few tokens the sooner, of a matrix alone or of several that read the same
-//! tokens: spread over the GPU, or with a warp to each row. Both give the same floats, so they are
-//! timed between passes, on the matrices passes took.
+//! How a launch multiplies a few tokens the sooner, of one matrix or of several reading the same: spread
+//! over the GPU, or a warp to each row. Both give the same floats, so they are timed between passes.
 
 #[cfg(test)]
 mod tests;
@@ -64,8 +63,7 @@ struct Trial {
 }
 
 impl Alone {
-    /// Whether a pass had better spread the products with `tokens` tokens of a launch of `matrices`,
-    /// of one type and width, as far as known.
+    /// Whether a pass had better spread a launch of `matrices` with `tokens` tokens, as far as known.
     fn spreads(
         &mut self,
         launched: Launched,
@@ -170,9 +168,7 @@ impl Gpu {
                 .unwrap_or_else(|| tokens > self.backend().kept_tokens())
     }
 
-    /// Whether a launch that spreads the rows of `matrices`, which all read the same `tokens` tokens,
-    /// gives their products sooner than a warp to each row does: as timed, and until then as on the
-    /// GPUs the architecture's count is from.
+    /// [`Gpu::spreads_alone`] for a launch of `matrices` that all read the same `tokens` tokens.
     pub(super) fn spreads_together(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
         tokens > 1
             && self.one_row_spread(matrices, tokens).is_some()
