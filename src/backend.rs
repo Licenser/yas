@@ -816,6 +816,16 @@ pub(crate) enum Product<K = Entry> {
     Levels(Box<Levels<K>>),
 }
 
+impl<K> Product<K> {
+    /// How it multiplies many tokens.
+    pub(crate) fn many(&self) -> &Many<K> {
+        match self {
+            Product::Floats(floats) => &floats.many,
+            Product::Levels(levels) => &levels.many,
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl Product {
     /// The product, of int8 levels, with `kernels` for many tokens in f32.
@@ -1067,6 +1077,33 @@ impl Many {
                 rounds,
             },
         })
+    }
+}
+
+impl<K> Many<K> {
+    /// The kernels that decode a matrix of `kind` with `cols` columns to f16 for `tokens` tokens and then multiply
+    /// them, and the second's shared memory, where a launch takes them.
+    pub(crate) fn in_half(
+        &self,
+        kind: WeightType,
+        tokens: usize,
+        cols: usize,
+    ) -> Option<(&K, &K, u32)> {
+        // TODO: decode Q2_0 rows of an odd count of blocks, which end within the words that its decoding reads.
+        let layout = kind.format().layout();
+        let on_words = cols.is_multiple_of(128)
+            || (cols / layout.block * layout.bytes).is_multiple_of(size_of::<u32>());
+        match self {
+            Many::Decoded {
+                decode,
+                multiply,
+                from,
+                shared,
+            } if tokens >= *from && cols.is_multiple_of(64) && on_words => {
+                Some((decode, multiply, *shared))
+            }
+            Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
+        }
     }
 }
 

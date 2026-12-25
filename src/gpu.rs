@@ -3015,25 +3015,9 @@ impl Gpu {
         cols: usize,
     ) -> Option<(&Kernel, &Kernel, u32)> {
         // TODO: f16 from 96 tokens where a float launch would take tiles: 6 to 70% faster (A40), 5 to 66% (2080 Ti).
-        let many = match &self.products[kind as usize] {
-            Product::Floats(floats) => &floats.many,
-            Product::Levels(levels) => &levels.many,
-        };
-        // TODO: decode Q2_0 rows of an odd count of blocks, which end within the words that its decoding reads.
-        let layout = kind.format().layout();
-        let on_words = cols.is_multiple_of(128)
-            || (cols / layout.block * layout.bytes).is_multiple_of(size_of::<u32>());
-        match many {
-            Many::Decoded {
-                decode,
-                multiply,
-                from,
-                shared,
-            } if tokens >= *from && cols.is_multiple_of(64) && on_words => {
-                Some((decode, multiply, *shared))
-            }
-            Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
-        }
+        self.products[kind as usize]
+            .many()
+            .in_half(kind, tokens, cols)
     }
 
     /// The kernel of `kind` in tiles of [`INT8_WIDER`] tokens, where the GPU has one, and the times

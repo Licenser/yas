@@ -1,12 +1,54 @@
-use super::AttendHeld;
 #[cfg(feature = "cuda")]
-use super::{Ada, Ampere, Backend, Blackwell, ExpertsFew, FewBlocks, Turing, Warps, kib};
+use super::{Ada, Ampere, Blackwell, ExpertsFew, FewBlocks, Turing, Warps, kib};
+use super::{AttendHeld, Backend, Many};
+#[cfg(feature = "arc")]
+use super::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
 use crate::kernels::ampere::matrix::INT8_EXPERTS_FEW_128;
-#[cfg(feature = "cuda")]
 use crate::quant::WeightType;
 #[cfg(feature = "cuda")]
 use crate::tokens::TokenCount;
+
+/// Every architecture, with the tokens from which a launch multiplies decoded matrices in f16, where it can.
+const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
+    #[cfg(feature = "cuda")]
+    (&Turing, Some(512)),
+    #[cfg(feature = "cuda")]
+    (&Ampere, Some(1024)),
+    #[cfg(feature = "cuda")]
+    (&Ada, Some(1024)),
+    #[cfg(feature = "cuda")]
+    (&Blackwell, Some(1024)),
+    #[cfg(feature = "arc")]
+    (&OpenCl, None),
+    #[cfg(feature = "arc")]
+    (&Xe2, None),
+];
+
+/// The types of floats.
+const FLOATS: [WeightType; 3] = [WeightType::F32, WeightType::F16, WeightType::BF16];
+
+/// A launch of decoded matrices multiplies in f16 from its architecture's count of tokens on, in rows of whole tiles.
+#[test]
+fn launches_multiply_in_f16_from_their_architectures_count() {
+    for (at, &(backend, from)) in ARCHITECTURES.iter().enumerate() {
+        for &kind in WeightType::ALL {
+            let product = backend.product(kind);
+            let decoded = matches!(product.many(), Many::Decoded { .. });
+            if FLOATS.contains(&kind) {
+                assert_eq!(decoded, from.is_some(), "{kind:?} on {at}");
+            }
+            for tokens in 1..1100 {
+                for (cols, whole) in [(512, true), (3072, true), (100, false)] {
+                    let many = from.is_some_and(|from| tokens >= from);
+                    let takes = product.many().in_half(kind, tokens, cols).is_some();
+                    let want = decoded && many && whole;
+                    assert_eq!(takes, want, "{tokens} tokens of {cols}, {kind:?} on {at}");
+                }
+            }
+        }
+    }
+}
 
 /// A pass runs with its queries in registers past the whole blocks a multiprocessor that its backend
 /// states for the precision of the rows and for one key head or more.
