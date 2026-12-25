@@ -1,9 +1,41 @@
 //! Copies the conversations on the GPU to host memory ahead of the prompt that has them leave it.
 
+#[cfg(test)]
+mod tests;
+
 use super::between::Work;
 use super::{Conversation, Desk};
 use crate::gpu::Bytes;
 use crate::model::Model;
+use std::time::{Duration, Instant};
+
+/// How long a piece of a copy may take, which a request that comes meanwhile waits for.
+const WAIT: Duration = Duration::from_millis(2);
+
+/// The bytes of the first piece, which take less than [`WAIT`] at a gigabyte a second.
+const FIRST: Bytes = Bytes::mib(1);
+
+/// The fewest bytes of a piece: of fewer, most of the time is the call's.
+const LEAST: Bytes = Bytes(1 << 16);
+
+/// How many bytes of a copy go between two looks for a job, by the time the pieces before took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pace {
+    piece: Bytes,
+}
+
+impl Pace {
+    /// Learns from a piece of `copied` bytes that took `time`: the next has as many as take [`WAIT`] at that rate, at
+    /// most twice as many as this one. A quick piece that a part's end cut short tells nothing.
+    fn took(&mut self, copied: Bytes, time: Duration) {
+        if copied < self.piece && time <= WAIT {
+            return;
+        }
+        let fit = copied.0 as u128 * WAIT.as_nanos() / time.as_nanos().max(1);
+        let most = copied.0.saturating_mul(2).max(LEAST.0);
+        self.piece = Bytes(usize::try_from(fit).map_or(most, |fit| fit.clamp(LEAST.0, most)));
+    }
+}
 
 /// A conversation on the GPU that waits for its next prompt.
 pub(super) struct Resting<'d, 'a> {
@@ -25,41 +57,64 @@ impl<'d, 'a> Resting<'d, 'a> {
         }
     }
 
-    /// Copies the next part of its sequence in `model`, beginning a copy where `free` host
-    /// memory has room for what that takes more than the one it has, and gives whether there was one
-    /// to copy.
-    fn copy_part(&mut self, model: &Model, free: Bytes) -> bool {
+    /// Whether a copy of its sequence is yet to begin.
+    fn begins(&self) -> bool {
+        self.copies && !self.conversation.sequence.saving()
+    }
+
+    /// Copies at most `most` bytes more of its sequence in `model`, beginning a copy where `free` host memory has
+    /// room for what that takes more than the one it has, and gives how many; `None` where there were none.
+    fn copy_piece(&mut self, model: &Model, free: Bytes, most: Bytes) -> Option<Bytes> {
         if !self.copies {
-            return false;
+            return None;
         }
         let sequence = &mut self.conversation.sequence;
         if !sequence.saving() {
             let whole = sequence.copy_bytes();
             if whole.0.saturating_sub(sequence.copied().0) > free.0 {
-                return false;
+                return None;
             }
         }
-        let copied = model.save_piece(sequence, Bytes(usize::MAX));
-        let copied = copied.unwrap_or_else(|err| {
+        model.save_piece(sequence, most).unwrap_or_else(|err| {
             tracing::warn!("cannot copy a conversation ahead of time: {err}");
             sequence.drop_copy();
             self.copies = false;
             None
-        });
-        copied.is_some()
+        })
     }
 }
 
 /// Copies the conversations that rest on the GPU, the first to leave it first, where the host
 /// memory for saved ones has room beside those it holds.
-pub(super) struct Copying;
+pub(super) struct Copying {
+    pub(super) pace: Pace,
+}
+
+impl Copying {
+    /// Copies whose pace is yet to be learned.
+    pub(super) const fn new() -> Self {
+        Self {
+            pace: Pace { piece: FIRST },
+        }
+    }
+}
 
 impl Work<Desk<'_, '_, '_, '_>> for Copying {
     fn slice(&mut self, desk: &mut Desk) -> bool {
         let idle = &mut desk.idle;
-        let free = Bytes(idle.room().0.saturating_sub(idle.taken().0));
+        // The system is asked for its memory once a copy, as that takes longer than a small piece.
+        let free = if idle.gpu.iter().any(Resting::begins) {
+            Bytes(idle.room().0.saturating_sub(idle.taken().0))
+        } else {
+            Bytes(0)
+        };
+        let (began, most) = (Instant::now(), self.pace.piece);
         let mut resting = idle.gpu.iter_mut();
-        resting.any(|resting| resting.copy_part(desk.model, free))
+        let copied = resting.find_map(|resting| resting.copy_piece(desk.model, free, most));
+        if let Some(copied) = copied {
+            self.pace.took(copied, began.elapsed());
+        }
+        copied.is_some()
     }
 
     /// Drops nothing: the copy of a conversation goes on after the answer from what it has, or on

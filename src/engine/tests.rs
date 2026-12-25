@@ -1,7 +1,7 @@
 use super::ahead::Copying;
-use super::between::Work;
+use super::between::{Work, next};
 use super::learned::START;
-use super::queue::queue;
+use super::queue::{Entry, queue};
 use super::unused::Unused;
 use super::{
     Conversation, Counted, Desk, ENDS, Event, Holding, Idle, Job, Learned, Offer, Queue, Reply,
@@ -35,7 +35,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
-use std::{fs, slice};
+use std::{fs, iter, slice};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Every event sent so far, the finish without its timings, which differ from run to run.
@@ -687,7 +687,8 @@ fn a_conversation_copied_in_part_leaves_whole() {
             idle.put(having_read(model, &read, &[6]), model);
             let model = &mut *model;
             let mut desk = Desk { model, idle };
-            let copied = (0..slices).all(|_| Copying.slice(&mut desk));
+            let mut copying = Copying::new();
+            let copied = (0..slices).all(|_| copying.slice(&mut desk));
             let Desk { model, mut idle } = desk;
             idle.leave(model, 1);
             let (saved, _) = idle.host.pop().expect("one conversation saved");
@@ -699,6 +700,65 @@ fn a_conversation_copied_in_part_leaves_whole() {
                 break;
             }
         }
+    });
+}
+
+/// Copies made ahead while clients send a job in every other piece, and go once all are made.
+struct Interrupted {
+    copying: Copying,
+    jobs: Option<Entry<usize>>,
+    pieces: usize,
+}
+
+impl Work<Desk<'_, '_, '_, '_>> for Interrupted {
+    fn slice(&mut self, desk: &mut Desk) -> bool {
+        if !self.copying.slice(desk) {
+            self.jobs = None;
+            return false;
+        }
+        self.pieces += 1;
+        if let Some(jobs) = self.jobs.as_ref().filter(|_| self.pieces.is_multiple_of(2)) {
+            jobs.offer(self.pieces).unwrap();
+        }
+        true
+    }
+
+    fn give_way(&mut self) {
+        self.copying.give_way();
+    }
+}
+
+/// A job that comes while a piece of a copy is made is taken right after that piece; the copy goes on after the job
+/// from where it stood, so that it takes no more pieces than one made without a break.
+#[test]
+fn a_job_waits_for_one_piece_of_a_copy() {
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+        idle.put(having_read(model, &read, &[6]), model);
+        let mut desk = Desk { model, idle };
+        let mut copying = Copying::new();
+        let whole = iter::from_fn(|| copying.slice(&mut desk).then_some(())).count();
+        let copied = desk.idle.taken();
+        desk.idle.gpu[0].conversation.sequence.drop_copy();
+
+        let (entry, queue) = queue(1);
+        let mut interrupted = Interrupted {
+            copying: Copying::new(),
+            jobs: Some(entry),
+            pieces: 0,
+        };
+        let mut jobs = 0;
+        while let Some(sent) = next(&queue, &mut [&mut interrupted], &mut desk) {
+            assert_eq!(
+                interrupted.pieces, sent,
+                "no piece between a job and its answer"
+            );
+            jobs += 1;
+        }
+        assert_eq!((interrupted.pieces, jobs), (whole, whole / 2));
+        assert_eq!(desk.idle.taken(), copied);
     });
 }
 
@@ -747,7 +807,8 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
         let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
         idle.put(having_read(model, &read, &[6]), model);
         let mut desk = Desk { model, idle };
-        while Copying.slice(&mut desk) {}
+        let mut copying = Copying::new();
+        while copying.slice(&mut desk) {}
         let copied = desk.idle.taken();
         assert!(copied > Bytes(0));
 
@@ -757,7 +818,7 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
         let mut conversation = taken.unwrap();
         assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
         assert_eq!(desk.idle.taken(), copied, "counted while it answers");
-        assert!(!Copying.slice(&mut desk), "no conversation rests");
+        assert!(!copying.slice(&mut desk), "no conversation rests");
 
         let Conversation { sequence, .. } = &mut conversation;
         desk.model
@@ -767,7 +828,7 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
         let whole = sequence.copy_bytes();
         desk.idle.put(conversation, desk.model);
         assert_eq!(desk.idle.taken(), copied);
-        while Copying.slice(&mut desk) {}
+        while copying.slice(&mut desk) {}
         assert_eq!(desk.idle.taken(), whole);
     });
 }
@@ -794,12 +855,13 @@ fn copies_made_ahead_take_no_saved_conversations_room() {
         let each = desk.idle.taken().0;
         desk.idle.most = Some(Bytes(2 * each + each / 2));
 
+        let mut copying = Copying::new();
         desk.idle.put(two, desk.model);
-        while Copying.slice(&mut desk) {}
+        while copying.slice(&mut desk) {}
         let both = desk.idle.taken();
         assert!(both > Bytes(each), "the second is copied");
         desk.idle.put(three, desk.model);
-        while Copying.slice(&mut desk) {}
+        while copying.slice(&mut desk) {}
         assert_eq!(desk.idle.taken(), both, "no room for the third");
 
         let mut three = desk.idle.gpu.pop().unwrap();

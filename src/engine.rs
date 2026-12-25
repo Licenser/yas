@@ -1067,13 +1067,14 @@ pub fn serve(
     let long_reads = TokenCount::of(PREFETCH_TOKENS);
     let mut following = Following::new(Instant::now(), long_reads);
     let mut readying = Readying::new(long_reads);
+    let mut copying = Copying::new();
     loop {
         let works: &mut [&mut dyn Work<Desk>] = &mut [
             &mut Scores,
             &mut readying,
             &mut learned,
             &mut teller,
-            &mut Copying,
+            &mut copying,
             &mut products,
             &mut unused,
         ];
