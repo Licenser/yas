@@ -408,25 +408,26 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
     }
 }
 
-/// A model with a matrix in f16, BF16 or STQ for whole passes multiplies it in f16 where asked to; one with such
+/// A model with a matrix in f16, BF16, MXFP8 or STQ for whole passes multiplies it in f16 where asked to; one with such
 /// routers or embeddings alone does not.
 #[test]
-fn f16_products_need_a_matrix_of_f16_bf16_or_stq() {
+fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
     let holding = |name: &str, kind: NumberFormat, dims: &[u64]| {
         let values = usize::try_from(dims.iter().product::<u64>()).unwrap();
         let layout = kind.layout();
         let bytes = vec![0; values / layout.block * layout.bytes];
         f16_products([&model(&[], &[spec(name, kind, dims, bytes)])].into_iter())
     };
-    let none = Answer::Cannot("the model has no matrices in f16, BF16 or STQ but its routers");
-    for kind in [NumberFormat::F16, NumberFormat::BF16] {
+    let none =
+        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8 or STQ but its routers");
+    for kind in [NumberFormat::F16, NumberFormat::BF16, NumberFormat::MXFP8] {
         assert_eq!(
-            holding("blk.0.ffn_up_shexp.weight", kind, &[64, 4]),
+            holding("blk.0.ffn_up_shexp.weight", kind, &[128, 4]),
             Answer::Acts
         );
-        assert_eq!(holding("blk.0.ffn_gate_inp.weight", kind, &[64, 4]), none);
-        assert_eq!(holding("token_embd.weight", kind, &[64, 4]), none);
-        assert_eq!(holding("blk.0.attn_norm.weight", kind, &[64]), none);
+        assert_eq!(holding("blk.0.ffn_gate_inp.weight", kind, &[128, 4]), none);
+        assert_eq!(holding("token_embd.weight", kind, &[128, 4]), none);
+        assert_eq!(holding("blk.0.attn_norm.weight", kind, &[128]), none);
     }
     assert_eq!(
         holding("blk.0.ffn_up_shexp.weight", NumberFormat::F32, &[64, 4]),

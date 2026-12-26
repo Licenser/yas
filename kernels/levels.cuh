@@ -14,6 +14,13 @@ __device__ __forceinline__ float from_bf16(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+// 128 values: a power of two for each 32, 127 above its own, then each value's E4M3 code.
+struct BlockMxfp8 {
+    uint8_t scales[4];
+    uint8_t codes[128];
+};
+static_assert(sizeof(BlockMxfp8) == 132, "an MXFP8 block is 132 bytes");
+
 // 32 values: a scale, then each value's level.
 struct BlockQ8_0 {
     __half d;

@@ -30,8 +30,11 @@ const INDEX: &str = "# dense index v3";
 const LAST_SHARED: usize = 42;
 const STQ: usize = 192;
 
+/// The ids of the formats that a layout has beside GGUF's and STQ.
+const OWN: [(usize, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
+
 /// The names of formats of experts that yas does not know, by their ids.
-const UNKNOWN: [(usize, &str); 2] = [(40, "NVFP4"), (46, "MXFP8")];
+const UNKNOWN: [(usize, &str); 1] = [(40, "NVFP4")];
 
 /// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
 const HEAD: &str = "output.weight";
@@ -366,7 +369,8 @@ impl Head {
 impl Listed {
     /// The tensor under its `name`.
     fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
-        let mut known = IDS.iter().map(|(_, kind)| *kind);
+        let own = OWN.iter().map(|(_, kind)| *kind);
+        let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own);
         let Some(kind) = known.find(|kind| kind.name() == self.format) else {
             let format = self.format.clone();
             return Err(AetherProblem::Format { name, format });
@@ -612,6 +616,9 @@ fn format_of(id: usize) -> Option<NumberFormat> {
         return shared
             .find(|(known, _)| *known as usize == id)
             .map(|(_, kind)| *kind);
+    }
+    if let Some((_, kind)) = OWN.iter().find(|(known, _)| *known == id) {
+        return Some(*kind);
     }
     let step = u8::try_from(id.checked_sub(STQ)?).ok()?;
     let words = step.checked_mul(2)?.checked_add(24)?;

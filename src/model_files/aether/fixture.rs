@@ -1,6 +1,6 @@
 //! Makes files of Aether's for the tests.
 
-use super::{ENTRY, HEADER, MAGIC, NAME, VERSION};
+use super::{ENTRY, HEADER, MAGIC, NAME, OWN, VERSION};
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::Spec;
 use crate::model_files::gguf::IDS;
@@ -16,10 +16,12 @@ pub type Expert = [(Spec, Option<Spec>); 3];
 
 /// The id that a layout gives `kind`.
 fn id(kind: NumberFormat) -> usize {
-    match kind {
-        NumberFormat::STQ(rate) => 192 + (rate.tile_bytes() / 2 - 24) / 2,
-        _ => IDS.iter().find(|(_, known)| *known == kind).unwrap().0 as usize,
+    if let NumberFormat::STQ(rate) = kind {
+        return 192 + (rate.tile_bytes() / 2 - 24) / 2;
     }
+    let shared = IDS.iter().map(|&(id, known)| (id as usize, known));
+    let mut known = shared.chain(OWN);
+    known.find(|(_, known)| *known == kind).unwrap().0
 }
 
 /// `bytes` at the end of `section`, and where they start.

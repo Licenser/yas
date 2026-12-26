@@ -1435,7 +1435,9 @@ impl PickedTokens {
             WeightType::Q2_0 => Self::of([1, 0], [0, 4, 1, 1, 1]),
             WeightType::S3_K => Self::of([0, 0], [0, 4, 1, 1, 2]),
             WeightType::S2_E8P => Self::of([0, 0], [0, 2, 0, 1, 0]),
-            WeightType::F32 | WeightType::F16 | WeightType::BF16 => Self::of([0; 2], [0; 5]),
+            WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
+                Self::of([0; 2], [0; 5])
+            }
         }
     }
 }

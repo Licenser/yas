@@ -91,9 +91,32 @@ inline void run_f32(__global const float* values, int col, float* run) { run[0] 
 inline void run_f16(__global const ushort* values, int col, float* run) { run[0] = from_f16(values[col]); }
 inline void run_bf16(__global const ushort* values, int col, float* run) { run[0] = from_bf16(values[col]); }
 
+// The value of an E4M3 code: its bits as an f16 are 2^-8 times it, as an f16's exponent is 15 above its own, a code's 7.
+// This follows Aether's `ggml_cpu_dots.c`, Basalt's file, under the MIT licences in `third_party/`.
+inline float e4m3(uint code) { return from_f16((ushort)((code & 0x80) << 8 | (code & 0x7F) << 7)) * 256.0f; }
+
+// Whether one of four E4M3 codes stands for no number.
+inline bool e4m3_none(uint codes) { return (((codes & 0x7F7F7F7F) + 0x01010101) & 0x80808080) != 0; }
+
+// The power of two of an MXFP8 scale, 127 above its own; no number where `none`, as a row's products are with one
+// such value.
+inline float mxfp8_scale(uint scale, bool none) {
+    return as_float(none ? 0x7FC00000u : max(scale << 23, 0x00400000u));
+}
+
+inline void run_mxfp8(__global const Block_mxfp8* blocks, int col, float* run) {
+    __global const Block_mxfp8* block = blocks + col / 128;
+    const uint codes = *(__global const uint*)(block->codes + col % 128);
+    const float scale = mxfp8_scale(block->scales[col % 128 / 32], e4m3_none(codes));
+    for (int k = 0; k < 4; ++k) {
+        run[k] = e4m3(codes >> (8 * k)) * scale;
+    }
+}
+
 MATRIX_KERNEL(f32, float, 1, 1)
 MATRIX_KERNEL(f16, ushort, 1, 1)
 MATRIX_KERNEL(bf16, ushort, 1, 1)
+MATRIX_KERNEL(mxfp8, Block_mxfp8, 128, 4)
 
 // Tokens each block along the grid's second dimension takes: an even share, a multiple of `group` where it exceeds it.
 inline int token_share(int tokens, int group) {
@@ -103,14 +126,14 @@ inline int token_share(int tokens, int group) {
 
 // TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
 // Defines `matrix_name_few`: `matrix_name` for up to `TOKENS` tokens, each block taking `token_share` of them.
-#define FEW_KERNEL(name, T)                                                                                        \
+#define FEW_KERNEL(name, T, PER_BLOCK, RUN)                                                                        \
     KERNEL void matrix_##name##_few(__global const T* w, __global const float* x, __global float* out, int rows,   \
                                     int cols, int tokens) {                                                        \
         const int row = warp_row(), lane = LANE;                                                                   \
         if (row >= rows) {                                                                                         \
             return;                                                                                                \
         }                                                                                                          \
-        __global const T* values = w + (size_t)row * cols;                                                         \
+        __global const T* values = w + (size_t)row * (cols / PER_BLOCK);                                           \
         int begin = blockIdx_y, end = begin + 1;                                                                   \
         if (gridDim_y != tokens) {                                                                                 \
             const int share = token_share(tokens, TOKENS);                                                         \
@@ -124,12 +147,12 @@ inline int token_share(int tokens, int group) {
             for (int t = 0; t < TOKENS; ++t) {                                                                     \
                 sums[t] = 0.0f;                                                                                    \
             }                                                                                                      \
-            for (int col = lane; col < cols; col += 32) {                                                          \
-                float run[1];                                                                                      \
+            for (int col = RUN * lane; col < cols; col += 32 * RUN) {                                              \
+                float run[RUN];                                                                                    \
                 run_##name(values, col, run);                                                                      \
                 for (int t = 0; t < TOKENS; ++t) {                                                                 \
                     if (t < count) {                                                                               \
-                        sums[t] = accumulate(sums[t], run, 1, inputs + (size_t)t * cols + col);                    \
+                        sums[t] = accumulate(sums[t], run, RUN, inputs + (size_t)t * cols + col);                  \
                     }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
@@ -144,9 +167,10 @@ inline int token_share(int tokens, int group) {
         }                                                                                                          \
     }
 
-FEW_KERNEL(f32, float)
-FEW_KERNEL(f16, ushort)
-FEW_KERNEL(bf16, ushort)
+FEW_KERNEL(f32, float, 1, 1)
+FEW_KERNEL(f16, ushort, 1, 1)
+FEW_KERNEL(bf16, ushort, 1, 1)
+FEW_KERNEL(mxfp8, Block_mxfp8, 128, 4)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 #define TILE_ROWS 64
@@ -270,9 +294,21 @@ inline void load_bf16(__global const ushort* w, int row, int col, int cols, floa
     }
 }
 
+inline void load_mxfp8(__global const Block_mxfp8* w, int row, int col, int cols, float* v) {
+    __global const Block_mxfp8* block = w + (size_t)row * (cols / 128) + col / 128;
+    __global const uint* codes = (__global const uint*)(block->codes + col % 128);
+    const uint low = codes[0], high = codes[1];
+    const float scale = mxfp8_scale(block->scales[col % 128 / 32], e4m3_none(low) || e4m3_none(high));
+    for (int i = 0; i < 4; ++i) {
+        v[i] = e4m3(low >> (8 * i)) * scale;
+        v[i + 4] = e4m3(high >> (8 * i)) * scale;
+    }
+}
+
 TILED_KERNELS(f32, float)
 TILED_KERNELS(f16, ushort)
 TILED_KERNELS(bf16, ushort)
+TILED_KERNELS(mxfp8, Block_mxfp8)
 
 inline void run_q8_0(__global const Block_q8_0* blocks, int col, float* run) {
     __global const Block_q8_0* block = blocks + col / 32;

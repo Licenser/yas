@@ -135,6 +135,8 @@ macro_rules! forms {
                     WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
                     WeightType::F16 => floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
+                    // TODO: time MXFP8's own counts: 4 tokens of 3,072 rows are sooner by `4x2`.
+                    WeightType::MXFP8 => floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
                     WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
                     WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
@@ -308,6 +310,7 @@ macro_rules! forms {
                     WeightType::F32
                     | WeightType::F16
                     | WeightType::BF16
+                    | WeightType::MXFP8
                     | WeightType::IQ2_XXS
                     | WeightType::IQ2_XS
                     | WeightType::IQ1_M

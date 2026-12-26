@@ -76,6 +76,8 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (NumberFormat::IQ4_XS, 256, 2 + 2 + 4 + 128),
         // e, qs[16]
         (NumberFormat::MXFP4, 32, 1 + 16),
+        // e[4], qs[128]
+        (NumberFormat::MXFP8, 128, 4 + 128),
     ];
     for (kind, block, bytes) in expected {
         let layout = kind.layout();

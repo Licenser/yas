@@ -176,6 +176,11 @@ fn products_on(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
     gpu.download(&out).unwrap()
 }
 
+/// `cols`, or the next number of columns that whole blocks of `kind` fill.
+fn whole(kind: NumberFormat, cols: usize) -> usize {
+    cols.next_multiple_of(kind.layout().block)
+}
+
 fn kind() -> impl Strategy<Value = NumberFormat> {
     prop_oneof![select(&KINDS[0][..]), int8_kind()]
 }
@@ -1806,6 +1811,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             NumberFormat::F32,
             NumberFormat::F16,
             NumberFormat::BF16,
+            NumberFormat::MXFP8,
         ];
         let off_the_tiles = [
             NumberFormat::Q8_0,
@@ -1891,6 +1897,7 @@ fn tokens_for_products_in_f32_multiply_as_a_few_at_a_time() {
             (NumberFormat::F32, true),
             (NumberFormat::F16, true),
             (NumberFormat::BF16, true),
+            (NumberFormat::MXFP8, true),
             (NumberFormat::Q8_0, false),
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
@@ -1963,15 +1970,16 @@ fn tokens_halve_to_the_nearest_f16() {
     }
 }
 
-/// On each architecture, matrices of floats give the decoded rows' dot products for enough
+/// On each architecture, matrices of floats give the decoded rows' dot products in f32 for enough
 /// tokens to multiply in tiles, their rows and tokens past a tile's.
 #[test]
 fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
-    let (rows, cols) = (130, 96);
+    let rows = 130;
     for gpu in each_architecture() {
         let tokens = (TILED_FROM * gpu.multiprocessors as usize).div_ceil(rows) | 1;
         for &kind in &KINDS[0] {
+            let cols = whole(kind, 96);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let tiled = gpu.tiled_kernel(type_of(&matrix), rows, cols, tokens, 0);
@@ -1979,7 +1987,12 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
-            let off = off_from_decoded(gpu, &matrix, &x, &products_on(gpu, &matrix, &x));
+            let input = gpu.upload(&x).unwrap();
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            (gpu.matrix(&matrix).unwrap())
+                .apply(gpu, Tokens::Full(&input), &mut out)
+                .unwrap();
+            let off = off_from_decoded(gpu, &matrix, &x, &gpu.download(&out).unwrap());
             assert!(
                 off.is_none(),
                 "{kind:?} on {gpu:?}: {}",
@@ -2007,7 +2020,7 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// A float row product is 32 lanes' fused sums of every 32nd column, added pairwise from 16 apart to 1.
+    /// A float row product is 32 lanes' fused sums of every 32nd step, added pairwise from 16 apart to 1.
     #[test]
     fn float_products_sum_as_a_warp(
         architecture in architecture(),
@@ -2022,6 +2035,7 @@ proptest! {
     ) {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
+        let cols = whole(kind, cols);
         let bytes = drawn(kind, rows, cols, &mut rng);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
@@ -2031,9 +2045,15 @@ proptest! {
     }
 }
 
-/// The bits of `matrix`'s products with `x`'s tokens as a warp a row adds them.
+/// The bits of `matrix`'s products with `x`'s tokens as a warp a row adds them, a lane taking a value at a time, or
+/// four of `MXFP8`.
 fn warp_sums(matrix: &Matrix, x: &[f32]) -> Vec<u32> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
+    let run = if matrix.kind() == NumberFormat::MXFP8 {
+        4
+    } else {
+        1
+    };
     let mut row = vec![0.0; cols];
     let mut sums = vec![0; x.len() / cols * rows];
     for r in 0..rows {
@@ -2041,7 +2061,8 @@ fn warp_sums(matrix: &Matrix, x: &[f32]) -> Vec<u32> {
         for (t, token) in x.chunks_exact(cols).enumerate() {
             let mut lanes = [0.0_f32; 32];
             for (col, (w, x)) in row.iter().zip(token).enumerate() {
-                lanes[col % 32] = w.mul_add(*x, lanes[col % 32]);
+                let lane = col / run % 32;
+                lanes[lane] = w.mul_add(*x, lanes[lane]);
             }
             for offset in [16, 8, 4, 2, 1] {
                 lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
@@ -2057,9 +2078,10 @@ fn warp_sums(matrix: &Matrix, x: &[f32]) -> Vec<u32> {
 fn warps_of_several_rows_sum_each_row_as_a_warp() {
     let mut rng = StdRng::seed_from_u64(17);
     // Most lanes take 6 steps of 32 columns, the first 8 a step more.
-    let (rows, cols, tokens) = (69, 200, 21);
+    let (rows, tokens) = (69, 21);
     for gpu in each_architecture() {
         for &kind in &KINDS[0] {
+            let cols = whole(kind, 200);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
             let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
@@ -2067,32 +2089,101 @@ fn warps_of_several_rows_sum_each_row_as_a_warp() {
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
             let want = warp_sums(&matrix, &x);
-            let weights = gpu.matrix(&matrix).unwrap();
-            let input = gpu.upload(&x).unwrap();
-            let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
-            let Some(warp_rows) = &floats.warp_rows else {
-                continue;
-            };
-            for (kernel, form) in warp_rows.kernels.iter().zip(ROW_FORMS) {
-                let count = u32::try_from(tokens).unwrap();
-                let row_blocks = weights
-                    .rows
-                    .unsigned_abs()
-                    .div_ceil(ROWS_PER_BLOCK * form.rows);
-                for token_blocks in [1, 2, count.div_ceil(form.tokens)] {
-                    let mut out = gpu.zeros(tokens * rows).unwrap();
-                    let blocks = (kernel, (row_blocks, token_blocks), ROWS_PER_BLOCK * 32);
-                    let count = i32::try_from(tokens).unwrap();
-                    products_by(gpu, blocks, &weights, &input, &mut out, count);
-                    let got: Vec<u32> = (gpu.download(&out).unwrap().iter())
-                        .map(|v| v.to_bits())
-                        .collect();
-                    let architecture = gpu.architecture();
-                    assert_eq!(
-                        got, want,
-                        "{form:?} of {kind:?} in {token_blocks} blocks on {architecture:?}"
-                    );
-                }
+            for (form, got) in by_warps_of_several_rows(gpu, &matrix, &x) {
+                let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, want, "{form} of {kind:?} on {:?}", gpu.architecture());
+            }
+        }
+    }
+}
+
+/// The products of a matrix of floats with `x`'s tokens by each of `gpu`'s kernels of several rows a warp, the tokens
+/// in one block, in two and in as many as their groups.
+fn by_warps_of_several_rows(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<(String, Vec<f32>)> {
+    let tokens = x.len() / matrix.cols();
+    let weights = gpu.matrix(matrix).unwrap();
+    let input = gpu.upload(x).unwrap();
+    let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
+    let Some(warp_rows) = &floats.warp_rows else {
+        return Vec::new();
+    };
+    let count = u32::try_from(tokens).unwrap();
+    (warp_rows.kernels.iter().zip(ROW_FORMS))
+        .flat_map(|(kernel, form)| {
+            [1, 2, count.div_ceil(form.tokens)].map(|token_blocks| (kernel, form, token_blocks))
+        })
+        .map(|(kernel, form, token_blocks)| {
+            let rows = weights.rows.unsigned_abs();
+            let row_blocks = rows.div_ceil(ROWS_PER_BLOCK * form.rows);
+            let mut out = gpu.zeros(tokens * matrix.rows()).unwrap();
+            let blocks = (kernel, (row_blocks, token_blocks), ROWS_PER_BLOCK * 32);
+            products_by(gpu, blocks, &weights, &input, &mut out, count.cast_signed());
+            let name = format!("{form:?} in {token_blocks} blocks");
+            (name, gpu.download(&out).unwrap())
+        })
+        .collect()
+}
+
+/// The products of a matrix of floats with `x`'s tokens by each of `gpu`'s kernels of tiles.
+fn by_tiles(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<(String, Vec<f32>)> {
+    let (rows, tokens) = (matrix.rows(), x.len() / matrix.cols());
+    let weights = gpu.matrix(matrix).unwrap();
+    let input = gpu.upload(x).unwrap();
+    let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
+    let count = u32::try_from(tokens).unwrap();
+    (floats.tiled.iter().zip(TILE_TOKENS))
+        .map(|(kernel, each)| {
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            let grid = (
+                u32::try_from(rows.div_ceil(TILE_ROWS)).unwrap(),
+                count.div_ceil(each),
+            );
+            let blocks = (kernel, grid, TILE_THREADS);
+            products_by(gpu, blocks, &weights, &input, &mut out, count.cast_signed());
+            let name = format!("{each} tokens a tile");
+            (name, gpu.download(&out).unwrap())
+        })
+        .collect()
+}
+
+/// Each architecture's kernels read every pair of a scale and a code of `MXFP8` as the CPU does: rows of zeros but for
+/// one code sum to its value in any order.
+#[test]
+fn every_scale_and_code_of_mxfp8_multiplies_as_decoded() {
+    let (rows, cols) = (1 << 16, 128);
+    let bytes: Vec<u8> = (0..=u8::MAX)
+        .flat_map(|scale| (0..=u8::MAX).map(move |code| (scale, code)))
+        .flat_map(|(scale, code)| {
+            let mut block = [0; 132];
+            block[..4].fill(scale);
+            block[4 + usize::from(scale ^ code) % cols] = code;
+            block
+        })
+        .collect();
+    let matrix = Matrix::new(NumberFormat::MXFP8, &[cols as u64, rows as u64], &bytes).unwrap();
+    let mut row = vec![0.0; cols];
+    let values: Vec<f32> = (0..rows)
+        .map(|r| {
+            matrix.row(r, &mut row);
+            row.iter().sum()
+        })
+        .collect();
+    for gpu in each_architecture() {
+        let ones = |tokens: usize| vec![1.0; tokens * cols];
+        let mut all: Vec<_> = [1, 3]
+            .map(|n| (format!("{n} tokens"), products_on(gpu, &matrix, &ones(n))))
+            .into();
+        all.extend(by_warps_of_several_rows(gpu, &matrix, &ones(3)));
+        all.extend(by_tiles(gpu, &matrix, &ones(3)));
+        for (kernel, got) in all {
+            for (at, got) in got.iter().enumerate() {
+                let want = values[at % rows];
+                let (scale, code) = ((at % rows) >> 8, at & 0xFF);
+                assert!(
+                    got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(),
+                    "scale {scale}, code {code} by {kernel} on {:?}: {got}, not {want}",
+                    gpu.architecture()
+                );
             }
         }
     }
@@ -2181,9 +2272,10 @@ fn rows_in_one_block(
 #[test]
 fn float_tiles_sum_a_step_at_a_time() {
     let mut rng = StdRng::seed_from_u64(13);
-    let (rows, cols, tokens) = (70, 96, 70);
+    let (rows, tokens) = (70, 70);
     for gpu in each_architecture() {
         for &kind in &KINDS[0] {
+            let cols = whole(kind, 96);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
             let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
@@ -2203,26 +2295,9 @@ fn float_tiles_sum_a_step_at_a_time() {
                     want[t * rows + r] = sum.to_bits();
                 }
             }
-            let weights = gpu.matrix(&matrix).unwrap();
-            let input = gpu.upload(&x).unwrap();
-            let floats = gpu.floats_of(weights.kind().unwrap()).unwrap();
-            for (kernel, each) in floats.tiled.iter().zip(TILE_TOKENS) {
-                let mut out = gpu.zeros(tokens * rows).unwrap();
-                let grid = (
-                    u32::try_from(rows.div_ceil(TILE_ROWS)).unwrap(),
-                    u32::try_from(tokens).unwrap().div_ceil(each),
-                );
-                let blocks = (kernel, grid, TILE_THREADS);
-                let count = i32::try_from(tokens).unwrap();
-                products_by(gpu, blocks, &weights, &input, &mut out, count);
-                let got: Vec<u32> = (gpu.download(&out).unwrap().iter())
-                    .map(|v| v.to_bits())
-                    .collect();
-                let architecture = gpu.architecture();
-                assert_eq!(
-                    got, want,
-                    "{each} tokens a tile of {kind:?} on {architecture:?}"
-                );
+            for (tile, got) in by_tiles(gpu, &matrix, &x) {
+                let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, want, "{tile} of {kind:?} on {:?}", gpu.architecture());
             }
         }
     }
@@ -2233,7 +2308,6 @@ fn float_tiles_sum_a_step_at_a_time() {
 #[test]
 fn float_tiles_give_way_to_f16_from_the_backends_count_where_allowed() {
     let mut rng = StdRng::seed_from_u64(29);
-    let cols = 64;
     let bits = |values: Vec<f32>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     for mut own in own_with_stand_ins() {
         for (&kind, allowed) in KINDS[0]
@@ -2242,6 +2316,7 @@ fn float_tiles_give_way_to_f16_from_the_backends_count_where_allowed() {
         {
             own = own.with_f16_products(allowed);
             let gpu: &Gpu = &own;
+            let cols = whole(kind, 64);
             let floats = gpu.floats_of(WeightType::of(kind).unwrap()).unwrap();
             let Many::Decoded {
                 tiled_from: Some(from),
@@ -2314,6 +2389,7 @@ fn float_rows_give_a_token_its_sums_among_others() {
     for gpu in each_architecture() {
         // Most lanes take 47 and 19 steps of 32 columns, the first ones a step more.
         for (&kind, cols) in KINDS[0].iter().flat_map(|kind| [(kind, 1511), (kind, 621)]) {
+            let cols = whole(kind, cols);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
             let weights = gpu

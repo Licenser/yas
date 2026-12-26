@@ -369,6 +369,21 @@ proptest! {
         prop_assert_eq!(decode(NumberFormat::Q8_F32, &block), values);
     }
 
+    /// Each 32 values of an `MXFP8` block are its E4M3 codes times two to the power of their scale less 127.
+    #[test]
+    fn mxfp8_values_are_their_codes_times_the_scale_of_32(scales in vec(0_u8..255, 4), codes in vec(any::<u8>(), 128)) {
+        let block = [&scales[..], &codes[..]].concat();
+        let values = decode(NumberFormat::MXFP8, &block);
+        let unscaled = decode(NumberFormat::F8_E4M3, &codes);
+        for (at, (value, code)) in values.iter().zip(unscaled).enumerate() {
+            let scale = 2.0_f64.powi(i32::from(scales[at / 32]) - 127);
+            // The product is a value of f32, infinite past its range.
+            #[expect(clippy::cast_possible_truncation, reason = "the product is a value of f32")]
+            let want = (f64::from(code) * scale) as f32;
+            prop_assert!(value.to_bits() == want.to_bits() || value.is_nan() && want.is_nan());
+        }
+    }
+
     /// Blocks decode on their own: a run of blocks decodes as each block does alone.
     #[test]
     fn blocks_decode_independently(blocks in vec(vec(any::<u8>(), 56), 1..4)) {

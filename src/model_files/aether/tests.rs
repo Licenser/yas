@@ -64,6 +64,12 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
         ("gguf", "token_embd.weight", NumberFormat::Q8_0, [WIDTH, 7]),
         ("gguf", "output.weight", NumberFormat::BF16, [WIDTH, 7]),
         (
+            "gguf",
+            "blk.0.ffn_up_shexp.weight",
+            NumberFormat::MXFP8,
+            [WIDTH, 5],
+        ),
+        (
             "engram",
             "per_layer_token_embd.weight",
             NumberFormat::MXFP4,
@@ -79,7 +85,11 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
     ];
     let floats = floats.map(|(name, kind, dims)| made(name, kind, dims, &mut rng));
     let rates = [[24, 24, 26], [48, 48, 46], [64, 64, 64]];
-    let blocks = [NumberFormat::IQ4_NL; 3];
+    let blocks = [
+        NumberFormat::IQ4_NL,
+        NumberFormat::IQ4_NL,
+        NumberFormat::MXFP8,
+    ];
     let layers = [
         (0..3)
             .map(|n| expert(0, n, rates[n].map(stq), &mut rng))
@@ -352,12 +362,8 @@ fn what_yas_does_not_know_is_named() {
     };
     let layout = |from: &str, to: &str| why(&edited(&sections, "experts.layout", from, to));
     assert_eq!(
-        layout("\n1 20 20 ", "\n1 40 40 "),
+        layout("\n1 20 46 ", "\n1 40 46 "),
         format("an expert of layer 1", "NVFP4")
-    );
-    assert_eq!(
-        layout("\n1 20 20 ", "\n1 20 46 "),
-        format("an expert of layer 1", "MXFP8")
     );
     assert_eq!(
         layout("\ne 0 1 204 ", "\ne 0 1 213 "),

@@ -26,7 +26,12 @@ const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
 ];
 
 /// The types of floats.
-const FLOATS: [WeightType; 3] = [WeightType::F32, WeightType::F16, WeightType::BF16];
+const FLOATS: [WeightType; 4] = [
+    WeightType::F32,
+    WeightType::F16,
+    WeightType::BF16,
+    WeightType::MXFP8,
+];
 
 /// A launch of decoded matrices multiplies in f16 from its architecture's count of tokens on, in rows of whole tiles.
 #[test]
@@ -67,15 +72,15 @@ fn queries_go_to_registers_past_the_stated_blocks() {
     }
 }
 
-/// Launches of f16 and BF16 matrices that would take tiles multiply in f16 from 96 tokens where that is allowed, on the
-/// architectures that have the kernels; else, and for every other type, each launch multiplies as any does.
+/// Launches of f16, BF16 and MXFP8 matrices that would take tiles multiply in f16 from 96 tokens where that is allowed,
+/// on the architectures that have the kernels; else, and for every other type, each launch multiplies as any does.
 #[test]
 fn launches_leave_tiles_for_f16_only_where_allowed() {
     for (at, &(backend, from)) in ARCHITECTURES.iter().enumerate() {
         assert_eq!(backend.leaves_tiles(), from.is_some(), "on {at}");
         for &kind in WeightType::ALL {
             let product = backend.product(kind);
-            let leaves = from.is_some() && [WeightType::F16, WeightType::BF16].contains(&kind);
+            let leaves = from.is_some() && kind != WeightType::F32 && FLOATS.contains(&kind);
             for tokens in 1..1100 {
                 for (cols, whole) in [(512, true), (3072, true), (100, false)] {
                     let any = product.many().in_half(kind, tokens, cols).is_some();

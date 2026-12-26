@@ -50,20 +50,22 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
             &[0, 2]
         }
         NumberFormat::Q6_K => &[208],
-        NumberFormat::IQ1_M | NumberFormat::MXFP4 | NumberFormat::Q8_F32 | NumberFormat::STQ(_) => {
-            &[]
-        }
+        NumberFormat::IQ1_M
+        | NumberFormat::MXFP4
+        | NumberFormat::MXFP8
+        | NumberFormat::Q8_F32
+        | NumberFormat::STQ(_) => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
-/// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1.
+/// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1 and `MXFP8`'s from 2^-15 to 2^-7.
 pub fn drawn(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
     drawn_within(1.0, kind, rows, cols, rng)
 }
 
-/// [`drawn`] with its floats and scales times `bound`, a power of two below it for `MXFP4`.
+/// [`drawn`] with its floats and scales times `bound`, a power of two below it for `MXFP4` and `MXFP8`.
 pub fn drawn_within(
     bound: f32,
     kind: NumberFormat,
@@ -111,6 +113,16 @@ pub fn drawn_within(
         if kind == NumberFormat::MXFP4 {
             // The block's scale is two to the power of its first byte less 128.
             block[0] = (120 + block[0] % 9).saturating_add_signed(exponent);
+        }
+        if kind == NumberFormat::MXFP8 {
+            let (scales, codes) = block.split_at_mut(4);
+            for scale in scales {
+                *scale = (112 + *scale % 9).saturating_add_signed(exponent);
+            }
+            // The codes that stand for no number become the largest ones.
+            for code in codes.iter_mut().filter(|code| **code & 0x7F == 0x7F) {
+                *code -= 1;
+            }
         }
     }
     bytes

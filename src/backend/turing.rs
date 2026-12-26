@@ -149,6 +149,10 @@ impl Backend for Turing {
             WeightType::BF16 => {
                 floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
+            // TODO: time MXFP8's own counts: 4 tokens of 3,072 rows are sooner by `4x2`.
+            WeightType::MXFP8 => {
+                floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+            }
             WeightType::IQ2_XXS => {
                 few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE)
             }
@@ -303,7 +307,7 @@ impl Backend for Turing {
             WeightType::Q2_K => PickedTokens::of([1, 0], [1, 4, 0, 8, 0]),
             WeightType::S2_E8P => PickedTokens::of([1, 0], [0, 2, 0, 8, 0]),
             WeightType::Q6_K => PickedTokens::of([0, 0], [2, 8, 4, 1, 4]),
-            WeightType::F32 | WeightType::F16 | WeightType::BF16 => {
+            WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
                 PickedTokens::of([0; 2], [0; 5])
             }
         }
@@ -352,6 +356,7 @@ impl Backend for Turing {
             WeightType::F32
             | WeightType::F16
             | WeightType::BF16
+            | WeightType::MXFP8
             | WeightType::IQ2_XXS
             | WeightType::IQ2_XS
             | WeightType::IQ1_M

@@ -12,6 +12,11 @@
 #include "common.h"
 
 typedef struct {
+    uchar scales[4];
+    uchar codes[128];
+} Block_mxfp8;
+
+typedef struct {
     ushort d;
     char qs[32];
 } Block_q8_0;

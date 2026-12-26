@@ -18,7 +18,7 @@ const MXFP4_LEVELS: [f32; 16] = [
 ];
 
 /// Encodes `values` as `kind`; `Q8_0` blocks take the scale that fits their largest value,
-/// `MXFP4` values the nearest level at a scale of 1.
+/// `MXFP4` values the nearest level at a scale of 1, `MXFP8` values the code under them at a scale of 1.
 fn encode(kind: NumberFormat, values: &[f32]) -> Vec<u8> {
     match kind {
         NumberFormat::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -56,7 +56,23 @@ fn encode(kind: NumberFormat, values: &[f32]) -> Vec<u8> {
                 std::iter::once(128).chain(qs).collect::<Vec<u8>>()
             })
             .collect(),
-        _ => unreachable!("tests encode F32, BF16, Q8_0 and MXFP4"),
+        NumberFormat::MXFP8 => values
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let code = |v: &f32| {
+                    let eighths = v.abs().max(2.0_f32.powi(-6)).to_bits() >> 20;
+                    let sign = if v.is_sign_negative() { 0x80 } else { 0 };
+                    u8::try_from(eighths - (120 << 3)).unwrap() | sign
+                };
+                [127; 4]
+                    .into_iter()
+                    .chain(block.iter().map(code))
+                    .collect::<Vec<u8>>()
+            })
+            .collect(),
+        _ => unreachable!("tests encode F32, BF16, Q8_0, MXFP4 and MXFP8"),
     }
 }
 
@@ -73,6 +89,7 @@ fn kind_and_cols() -> impl Strategy<Value = (NumberFormat, usize)> {
         (1_usize..40).prop_map(|cols| (NumberFormat::BF16, cols)),
         (1_usize..4).prop_map(|blocks| (NumberFormat::Q8_0, 32 * blocks)),
         (1_usize..4).prop_map(|blocks| (NumberFormat::MXFP4, 32 * blocks)),
+        (1_usize..3).prop_map(|blocks| (NumberFormat::MXFP8, 128 * blocks)),
     ]
 }
 
@@ -333,7 +350,7 @@ proptest! {
     /// A product in several tasks over the crew gives the bits of one on the calling thread alone.
     #[test]
     fn the_crew_gives_the_bits_of_one_thread(
-        kind in prop_oneof![select(vec![NumberFormat::F32, NumberFormat::BF16]), integer_kind()],
+        kind in prop_oneof![select(vec![NumberFormat::F32, NumberFormat::BF16, NumberFormat::MXFP8]), integer_kind()],
         (blocks, count, more) in (1_usize..3, 1_usize..6, 1_usize..40),
         seed in any::<u64>(),
     ) {

@@ -61,6 +61,7 @@ INT8_WHOLE(Blackwell, iq1_m, Iq1MWhole)
 FLOATS_TO_HALF(f32, float)
 FLOATS_TO_HALF(f16, __half)
 FLOATS_TO_HALF(bf16, uint16_t)
+MXFP8_TO_HALF
 DECODE_TO_HALF(q2_k, Q2KLevels)
 DECODE_TO_HALF(q3_k, Q3KLevels)
 DECODE_TO_HALF(q4_k, Q4KLevels)
