@@ -38,12 +38,14 @@ use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
 use crate::quant::Rounding;
+use crate::quickest::Compared;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
-    BlockOutput, Kernels, MoeParts, Projections, Route, RoutedRead, Source, Write,
+    BlockOutput, Kernels, MoeParts, Projections, Route, RoutedRead, Source, StreamRead, Way, Write,
 };
 use crate::qwen4::memory;
-use crate::qwen4::moe::{self, FEW, Gates, Moe, Output, order};
+use crate::qwen4::moe::order::{self, ExpertsOf, Order};
+use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
@@ -52,6 +54,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
 use half::f16;
+use serde::Serialize;
 use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
@@ -209,6 +212,15 @@ struct Ple<'a> {
     value: Weights<'a>,
     norms: [Buffer<f32>; 3],
     conv: Buffer<f16>,
+}
+
+/// What the ways of a model's parts took that were timed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Ways {
+    /// The orders that a few tokens' experts are queued in.
+    pub expert_orders: Vec<Compared<ExpertsOf, Order>>,
+    /// The ways that a few tokens' streams are read.
+    pub stream_reads: Vec<Compared<StreamRead, Way>>,
 }
 
 /// A Qwen4 model, its weights on one GPU, its routed experts where its places put them.
@@ -797,6 +809,15 @@ impl<'a> Model<'a> {
         let reads = heads.chain(layers.flat_map(|layer| [&layer.before_mix, &layer.before_moe]));
         (self.kernels)
             .time_reads(reads.filter_map(|read| Some((&*read.norm, read.matrices_on(self.gpu)?))))
+    }
+
+    /// What the ways took that were timed of its parts.
+    #[must_use]
+    pub fn compared(&self) -> Ways {
+        Ways {
+            expert_orders: self.kernels.orders.compared(),
+            stream_reads: self.kernels.compared_reads(),
+        }
     }
 
     /// Where its routed experts lie, and those of the networks beside it.

@@ -420,6 +420,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// What the ways took that were timed of the model's own parts, where it has several.
+    #[must_use]
+    pub fn compared(&self) -> Option<qwen4::model::Ways> {
+        match self {
+            Self::Qwen4(model) => Some(model.compared()),
+            Self::DeepSeek(_) | Self::NemoChonk(_) => None,
+        }
+    }
+
     /// Times one more order in which a few tokens' experts are queued, where the model has several, and gives
     /// whether one was left to time.
     ///

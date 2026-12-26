@@ -1,10 +1,11 @@
 use super::{Quickest, Run, class};
+use crate::stats::Milliseconds;
 use crate::timings::count;
 use proptest::array::uniform3;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 /// The ways of a made-up machine, each what it takes to start and for each unit of work, in
@@ -149,6 +150,35 @@ proptest! {
             prop_assert!(more == 0 || 4 * more < larger, "{size} and {larger}");
         }
         prop_assert!(class(size + 1) <= class(size) + 1);
+    }
+}
+
+proptest! {
+    /// Every way that was timed is told with its latest times in the order they were taken, beside the first size
+    /// of those alike, and nothing else is.
+    #[test]
+    fn the_latest_times_of_each_way_are_told(
+        sizes in prop::collection::vec(1_usize..64, 1..200),
+        times in prop::collection::vec(1_u32..1_000, 200),
+    ) {
+        let mut quickest = Quickest::<2>::default();
+        let mut first = BTreeMap::new();
+        let mut taken: BTreeMap<_, Vec<Milliseconds>> = BTreeMap::new();
+        for (size, micros) in sizes.into_iter().zip(times) {
+            let first = *first.entry(class(size)).or_insert(size);
+            let run = quickest.pick(size);
+            if run.timed {
+                let time = Duration::from_micros(micros.into());
+                quickest.learn(run, time);
+                let of = taken.entry((first, run.way)).or_default();
+                of.push(Milliseconds(time.as_secs_f64() * 1e3));
+                of.drain(..of.len().saturating_sub(5));
+            }
+        }
+        let told: BTreeMap<_, _> = (quickest.compared([0, 1], |size| size))
+            .flat_map(|told| told.ways.into_iter().map(move |way| ((told.of, way.way), way.milliseconds)))
+            .collect();
+        prop_assert_eq!(told, taken);
     }
 }
 

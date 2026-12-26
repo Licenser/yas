@@ -1,6 +1,9 @@
 //! Products of two rows of tiles with tokens rounded to 13 bits, summed in integers.
 
 use super::{Rate, SIDE, TURNED, UNITS, tile, units};
+use crate::quickest::Compared;
+use crate::tokens::TokenCount;
+use serde::Serialize;
 
 /// What the largest value of a run of a token rounds to: a lane's sum over the run stays below 2^31.
 pub(super) const LARGEST: f32 = 4095.0;
@@ -99,6 +102,30 @@ pub(super) fn inverse(largest: f32) -> f32 {
 
 /// Fills the last with the products of two rows of tiles at a rate with tokens, a row's products together.
 pub(super) type Kernel = fn(Rate, &[u8], &Tokens, &mut [f32]);
+
+/// The windows of a tile that a kernel for a CPU's vectors takes in one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Windows {
+    Eight,
+    Sixteen,
+}
+
+/// A row of tiles at a rate that a kernel multiplies with `tokens` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TilesTimed {
+    pub rate: Rate,
+    pub tokens: TokenCount,
+}
+
+/// The latest times of the kernels on this CPU, for every rate and count of tokens that was timed.
+#[must_use]
+pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
+    #[cfg(target_arch = "x86_64")]
+    return super::avx2::compared();
+    #[cfg(not(target_arch = "x86_64"))]
+    Vec::new()
+}
 
 /// The quickest kernel on this CPU for tiles at `rate` with `count` tokens.
 pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {

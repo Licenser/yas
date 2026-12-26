@@ -623,8 +623,8 @@ impl<K> RoutedReads<K> {
 /// A shape of streams that `Qwen4`'s reads in one launch have kernels for: `copies` streams of `dim`
 /// values, projected through a bottleneck of `rank` by a matrix of the type `down`, the injections by a
 /// matrix of their own where `apart`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReadShape {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ReadShape {
     pub(crate) down: WeightType,
     pub(crate) copies: usize,
     pub(crate) dim: usize,

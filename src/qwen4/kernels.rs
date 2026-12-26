@@ -17,9 +17,11 @@ use crate::qwen4::config::Config;
 use crate::qwen4::moe::order::Orders;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
+use serde::Serialize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use ways::{Reading, Way, Ways, Written};
+use ways::{Reading, Ways, Written};
+pub use ways::{StreamRead, Way};
 
 /// The most rows `ple_history` keeps.
 const MOST_HELD: usize = 16;
@@ -160,8 +162,9 @@ impl ReadShape {
 }
 
 /// How the blocks of a persistent read share out its down projection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sharing {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sharing {
     /// A block multiplies all columns of its rows.
     Rows,
     /// A block multiplies its columns of half the rows, which it rounds itself.

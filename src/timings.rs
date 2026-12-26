@@ -53,6 +53,11 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
         self.0.len()
     }
 
+    /// Each of them, the oldest first.
+    pub fn each(&self) -> impl Iterator<Item = Milliseconds> {
+        self.0.iter().map(|seconds| Milliseconds(seconds * 1e3))
+    }
+
     /// The least of them.
     #[must_use]
     pub fn least(&self) -> Option<f64> {

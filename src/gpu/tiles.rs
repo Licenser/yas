@@ -14,6 +14,7 @@ use super::{
 use crate::backend::{Grouped, Levels, Many, TileForm};
 use crate::model_files::NumberFormat;
 use crate::quant::stq::Rate;
+use crate::quickest::{Compared, WayTimes};
 use crate::timings::Timings;
 use half::f16;
 use rand::rngs::StdRng;
@@ -135,6 +136,14 @@ impl TileShape {
     }
 }
 
+/// Launches of `tiles` tiles of a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Tiled {
+    #[serde(flatten)]
+    pub shape: TileShape,
+    pub tiles: TileCount,
+}
+
 /// The form that launches of a shape take from each count of tiles on, the fewest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -170,6 +179,8 @@ pub(super) struct Tiles {
     timing: Option<Timing>,
     /// The shapes that the GPU had no room to time.
     passed: BTreeSet<TileShape>,
+    /// What was timed here of the forms.
+    compared: Vec<Compared<Tiled, TileForm>>,
 }
 
 impl Tiles {
@@ -198,6 +209,7 @@ impl Tiles {
 
     /// Ends `timing`, which the GPU had no room for where it timed nothing.
     fn end(&mut self, timing: Timing) {
+        self.compared.extend(timing.compared);
         if timing.soonest.0.is_empty() {
             self.passed.insert(timing.shape);
         } else {
@@ -227,6 +239,8 @@ struct Timing {
     timed: Vec<Timed>,
     runs: usize,
     soonest: Soonest,
+    /// What was timed of the counts before.
+    compared: Vec<Compared<Tiled, TileForm>>,
 }
 
 impl Timing {
@@ -239,6 +253,7 @@ impl Timing {
             timed: Vec::new(),
             runs: 0,
             soonest: Soonest::default(),
+            compared: Vec::new(),
         };
         timing.settle();
         timing
@@ -281,6 +296,15 @@ impl Timing {
             && let Some((tiles, forms)) = self.left.pop()
         {
             self.soonest.push(tiles, forms[quickest(&self.timed)]);
+            let told = |(way, of): (TileForm, &Timed)| WayTimes {
+                way,
+                milliseconds: of.times.each().collect(),
+            };
+            let shape = self.shape;
+            self.compared.push(Compared {
+                of: Tiled { shape, tiles },
+                ways: forms.into_iter().zip(&self.timed).map(told).collect(),
+            });
             self.settle();
         }
     }
@@ -439,6 +463,12 @@ impl Gpu {
     #[must_use]
     pub fn known_tiles(&self) -> BTreeMap<TileShape, Soonest> {
         self.tiles().soonest.clone()
+    }
+
+    /// What each form took that was timed since the GPU was opened, for every shape and count of tiles with a choice.
+    #[must_use]
+    pub fn compared_tiles(&self) -> Vec<Compared<Tiled, TileForm>> {
+        self.tiles().compared.clone()
     }
 
     /// How many shapes the GPU had no room to time.

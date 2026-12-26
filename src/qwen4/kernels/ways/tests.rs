@@ -2,6 +2,8 @@ use super::{Reading, Way, Ways, Written};
 use crate::backend::ReadShape;
 use crate::quant::WeightType;
 use crate::qwen4::kernels::PERSIST_TOKENS;
+use crate::stats::Milliseconds;
+use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use proptest::sample::subsequence;
 use std::time::Duration;
@@ -21,7 +23,7 @@ const READING: Reading = Reading {
 
 proptest! {
     /// Passes learn no way until all are timed, and from then on take the soonest of those that there are kernels
-    /// for, which alone are timed; with one way they take it at once.
+    /// for, which alone are timed and told; with one way they take it at once.
     #[test]
     fn reads_go_the_soonest_way_there_is_a_kernel_for(
         ways in subsequence(Way::ALL.to_vec(), 1..=Way::ALL.len()),
@@ -40,5 +42,15 @@ proptest! {
         let least = ways.iter().map(|&way| took(way)).min();
         let soonest = known.soonest(READING, tokens, || unreachable!("known by now"));
         prop_assert_eq!(soonest.map(took), least);
+        let compared = known.compared();
+        prop_assert_eq!(compared.len(), usize::from(ways.len() > 1));
+        for told in compared {
+            prop_assert_eq!(told.of.tokens, TokenCount::of(tokens));
+            prop_assert_eq!(told.ways.iter().map(|times| times.way).collect::<Vec<_>>(), &ways[..]);
+            for times in told.ways {
+                let one = Duration::from_micros(took(times.way)).as_secs_f64() * 1e3;
+                prop_assert!(times.milliseconds.iter().all(|time| *time == Milliseconds(one)));
+            }
+        }
     }
 }

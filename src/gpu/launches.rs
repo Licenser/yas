@@ -5,7 +5,8 @@
 mod tests;
 
 use super::{Buffer, Gpu, GpuError, GpuMatrix, Kind, Slice, Sums, int8_row_bytes};
-use crate::quickest::{Quickest, Run};
+use crate::quickest::{Compared, Quickest, Run};
+use crate::tokens::TokenCount;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -14,6 +15,33 @@ use std::time::{Duration, Instant};
 
 /// The way that spreads a product over the GPU, as [`Quickest`] numbers the two.
 const SPREAD: usize = 1;
+
+/// A way that a launch multiplies a few tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FewWay {
+    /// A warp to each row.
+    WarpARow,
+    /// Spread over the GPU.
+    Spread,
+}
+
+impl FewWay {
+    /// Both, as [`Quickest`] numbers them.
+    const ALL: [Self; 2] = [Self::WarpARow, Self::Spread];
+}
+
+/// A launch that multiplies `tokens` tokens with matrices of one type and width.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FewTokens {
+    pub launched: Launched,
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    /// The rows of each matrix.
+    pub rows: Vec<i32>,
+    pub columns: i32,
+    pub tokens: TokenCount,
+}
 
 /// The fewest launches a time is taken over.
 const LAUNCHES: usize = 8;
@@ -130,6 +158,20 @@ impl Launches {
     fn learn(&mut self, trial: &Trial, time: Duration) {
         self.0[trial.shape].ways.learn(trial.run, time);
     }
+
+    /// The latest times of both ways, of every launch that was timed.
+    fn compared(&self) -> Vec<Compared<FewTokens, FewWay>> {
+        let of = |shape: &Shape, tokens| FewTokens {
+            launched: shape.launched,
+            kind: shape.kind,
+            rows: shape.rows.clone(),
+            columns: shape.cols,
+            tokens: TokenCount::of(tokens),
+        };
+        (self.0.iter())
+            .flat_map(|shape| (shape.ways).compared(FewWay::ALL, move |tokens| of(shape, tokens)))
+            .collect()
+    }
 }
 
 impl Shape {
@@ -203,6 +245,12 @@ impl Gpu {
         let time = self.time_trial(&trial)?;
         self.launches().learn(&trial, time);
         Ok(true)
+    }
+
+    /// The latest times of the ways of multiplying a few tokens, of every launch that was timed.
+    #[must_use]
+    pub fn compared_products(&self) -> Vec<Compared<FewTokens, FewWay>> {
+        self.launches().compared()
     }
 
     /// The time a launch of `trial` takes among others.

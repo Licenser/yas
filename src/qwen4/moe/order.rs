@@ -7,10 +7,12 @@ mod tests;
 use super::Moe;
 use crate::experts::places::Places;
 use crate::gpu::{Formed, GpuError, Graph, TokenFloats};
-use crate::quickest::{Quickest, Run};
+use crate::quickest::{Compared, Quickest, Run};
 use crate::qwen4::kernels::Kernels;
+use crate::tokens::TokenCount;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,7 +24,8 @@ const LAYERS: usize = 16;
 const LAUNCHES: u32 = 3;
 
 /// When the shared expert starts, as [`Quickest`] numbers the two.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Order {
     /// With the router.
     WithRouter = 0,
@@ -39,6 +42,12 @@ impl Order {
             Self::WithRouter
         }
     }
+}
+
+/// The experts of `tokens` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ExpertsOf {
+    pub tokens: TokenCount,
 }
 
 /// Which order is the sooner for each count of tokens, as far as timed.
@@ -94,6 +103,15 @@ impl Orders {
             Some(time) => known.ways.learn(trial.run, time),
             None => known.asked.clear(),
         }
+    }
+
+    /// The latest times of both orders, for every count of tokens that was timed.
+    pub fn compared(&self) -> Vec<Compared<ExpertsOf, Order>> {
+        let of = |tokens| ExpertsOf {
+            tokens: TokenCount::of(tokens),
+        };
+        let orders = [Order::WithRouter, Order::WithRoute];
+        self.known().ways.compared(orders, of).collect()
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {

@@ -1,6 +1,7 @@
 //! The number formats that files hold tensors in.
 
 use crate::quant::stq::Rate;
+use serde::{Serialize, Serializer};
 use std::fmt;
 
 /// How a format packs its elements: `block` elements in `bytes` bytes.
@@ -92,6 +93,13 @@ number_formats! {
     S6_K 256 198,
     S3_K 256 102,
     S2_E8P 256 70,
+}
+
+/// By its name.
+impl Serialize for NumberFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 impl fmt::Display for NumberFormat {

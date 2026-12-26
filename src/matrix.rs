@@ -14,10 +14,11 @@ use crate::probes;
 use crate::quant::int8::{self, Product, Q8Blocks, Q8Token};
 use crate::quant::stq::{self, Rate, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of, weave};
-use crate::quickest::Quickest;
+use crate::quickest::{Compared, Quickest};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use half::f16;
+use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
@@ -43,6 +44,41 @@ static SPREAD: Mutex<Vec<(NumberFormat, Quickest<2>)>> = Mutex::new(Vec::new());
 
 /// The way of [`SPREAD`] that takes the calling thread alone.
 const ALONE: usize = 1;
+
+/// The threads that multiply a matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Threads {
+    Crew,
+    /// The calling thread alone.
+    Alone,
+}
+
+/// A product on the host with a matrix of a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HostProduct {
+    #[serde(rename = "type")]
+    pub kind: NumberFormat,
+    /// The matrix's bytes for each token, and once more.
+    pub bytes: Bytes,
+}
+
+/// The latest times of the products on the host, of every type and size that was timed.
+#[must_use]
+pub fn compared() -> Vec<Compared<HostProduct, Threads>> {
+    let types = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let of = |kind, bytes| HostProduct {
+        kind,
+        bytes: Bytes(bytes),
+    };
+    (types.iter())
+        .flat_map(|&(kind, ref ways)| {
+            ways.compared([Threads::Crew, Threads::Alone], move |bytes| {
+                of(kind, bytes)
+            })
+        })
+        .collect()
+}
 
 thread_local! {
     /// A decoded row, reused across products on this thread.

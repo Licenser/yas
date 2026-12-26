@@ -10,8 +10,10 @@ use super::{
 };
 use crate::gpu::{GpuError, Slice, int8_row_bytes};
 use crate::quant::WeightType;
-use crate::quickest::{Quickest, Run};
+use crate::quickest::{Compared, Quickest, Run};
+use crate::stats::Milliseconds;
 use crate::tokens::TokenCount;
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,8 +25,9 @@ const READS: usize = 8;
 const NEVER: Duration = Duration::from_secs(1);
 
 /// A way to read streams, after the write that waits for the read where one does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Way {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
     /// The write in a launch before the read's.
     Apart,
     /// All in one launch.
@@ -41,8 +44,9 @@ impl Way {
 }
 
 /// Reads that are timed together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Reading {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Reading {
+    #[serde(flatten)]
     pub(super) shape: ReadShape,
     /// The type of the up projection.
     pub(super) up: WeightType,
@@ -50,8 +54,9 @@ pub(super) struct Reading {
 }
 
 /// The output of a block that a read waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Written {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Written {
     Summed,
     /// In parts, with so many picked experts a token.
     Parts(usize),
@@ -71,6 +76,14 @@ impl Reading {
             write,
         })
     }
+}
+
+/// Reads of `tokens` tokens' streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct StreamRead {
+    #[serde(flatten)]
+    pub reading: Reading,
+    pub tokens: TokenCount,
 }
 
 /// What is known of the ways of the reads that passes took.
@@ -153,6 +166,25 @@ impl Ways {
     /// Learns that a read of `trial` took `time`.
     fn learn(&mut self, trial: &Trial, time: Duration) {
         self.0[trial.known].quickest.learn(trial.run, time);
+    }
+
+    /// The latest times of the ways that there are kernels for, of every read that was timed.
+    fn compared(&self) -> Vec<Compared<StreamRead, Way>> {
+        let read = |known: &Known, tokens| StreamRead {
+            reading: known.reading,
+            tokens: TokenCount::of(tokens),
+        };
+        let never = Milliseconds(NEVER.as_secs_f64() * 1e3);
+        let mut compared: Vec<_> = (self.0.iter())
+            .flat_map(|known| {
+                (known.quickest).compared(Way::ALL, move |tokens| read(known, tokens))
+            })
+            .collect();
+        for Compared { ways, .. } in &mut compared {
+            ways.retain(|way| !way.milliseconds.contains(&never));
+        }
+        compared.retain(|compared| !compared.ways.is_empty());
+        compared
     }
 }
 
@@ -370,6 +402,11 @@ impl Kernels<'_> {
         self.gpu.synchronize()?;
         let count = u32::try_from(count).expect("a few reads");
         Ok(began.elapsed() / count)
+    }
+
+    /// The latest times of the ways to read a few tokens' streams, of every read that was timed.
+    pub(crate) fn compared_reads(&self) -> Vec<Compared<StreamRead, Way>> {
+        self.ways().compared()
     }
 
     /// What is known of the ways of the reads.

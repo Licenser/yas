@@ -35,14 +35,14 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
-pub use launches::Launched;
 use launches::Launches;
+pub use launches::{FewTokens, FewWay, Launched};
 use picked::{Picked, PickedBy};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
 pub(crate) use stq::{Picked as PickedInStq, stq_product_bytes};
-pub use tiles::{Soonest, TileCount, TileShape};
+pub use tiles::{Soonest, TileCount, TileShape, Tiled};
 pub use values::{DeviceRepr, ValidAsZeroBits};
 
 #[cfg(test)]

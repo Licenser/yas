@@ -3,9 +3,10 @@
 mod eight;
 mod sixteen;
 
-use super::product::{ACROSS, Kernel, LARGEST, Rounding, Tokens, inverse};
+use super::product::{ACROSS, Kernel, LARGEST, Rounding, TilesTimed, Tokens, Windows, inverse};
 use super::{CODEBOOKS, Rate, SIDE, SUMMED, TURNED};
-use crate::quickest::Quickest;
+use crate::quickest::{Compared, Quickest};
+use crate::tokens::TokenCount;
 use std::arch::is_x86_feature_detected;
 use std::arch::x86_64::{
     __m256, __m256i, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadu_si128, _mm_setr_epi8, _mm256_andnot_ps,
@@ -31,21 +32,44 @@ pub(super) fn kernels() -> Option<[Kernel; 2]> {
     ])
 }
 
+/// Counts of tokens less than twice apart are timed as one, and all from the last on.
+const COUNTS: usize = 4;
+
+/// Which of the [`kernels`] is the quickest here, by the tiles' rate and the count of tokens, and what they took.
+static QUICKEST: [[OnceLock<(usize, Quickest<2>)>; COUNTS]; CODEBOOKS.len()] =
+    [const { [const { OnceLock::new() }; COUNTS] }; CODEBOOKS.len()];
+
 /// The quickest of the [`kernels`] here for tiles at `rate` with `count` tokens.
 pub(super) fn kernel(rate: Rate, count: usize) -> Option<Kernel> {
-    // Counts of tokens less than twice apart are timed as one, and all from the last on.
-    const COUNTS: usize = 4;
-    static QUICKEST: [[OnceLock<usize>; COUNTS]; CODEBOOKS.len()] =
-        [const { [const { OnceLock::new() }; COUNTS] }; CODEBOOKS.len()];
     let kernels = kernels()?;
     let power = count.checked_ilog2().unwrap_or(0) as usize;
     let power = power.min(COUNTS - 1);
     let known = &QUICKEST[rate.index()][power];
-    Some(kernels[*known.get_or_init(|| quickest(&kernels, rate, 1 << power))])
+    let (quickest, _) = known.get_or_init(|| quickest(&kernels, rate, 1 << power));
+    Some(kernels[*quickest])
 }
 
-/// Which of `kernels` is the quickest for tiles at `rate` with `count` tokens, by the times of a row of them.
-fn quickest(kernels: &[Kernel; 2], rate: Rate, count: usize) -> usize {
+/// The latest times of the [`kernels`], for every rate and count of tokens that was timed.
+pub(super) fn compared() -> Vec<Compared<TilesTimed, Windows>> {
+    let rates = Rate::all().zip(&QUICKEST);
+    let known = rates.flat_map(|(rate, counts)| {
+        let known = counts.iter().filter_map(OnceLock::get);
+        known.map(move |(_, ways)| (rate, ways))
+    });
+    known
+        .flat_map(|(rate, ways)| {
+            let of = move |tokens| TilesTimed {
+                rate,
+                tokens: TokenCount::of(tokens),
+            };
+            ways.compared([Windows::Eight, Windows::Sixteen], of)
+        })
+        .collect()
+}
+
+/// Which of `kernels` is the quickest for tiles at `rate` with `count` tokens, by the times of a row of them, which
+/// come with it.
+fn quickest(kernels: &[Kernel; 2], rate: Rate, count: usize) -> (usize, Quickest<2>) {
     // Runs in the row: enough that what a call costs beside its tiles counts for little.
     const RUNS: usize = 8;
     // How often each goes before it is timed, which has its code and its memory in the cache.
@@ -65,7 +89,7 @@ fn quickest(kernels: &[Kernel; 2], rate: Rate, count: usize) -> usize {
                 "STQ at {rate:?} with {count} tokens: kernel {} is the quickest",
                 run.way
             );
-            return run.way;
+            return (run.way, ways);
         }
         let started = Instant::now();
         multiply(run.way);

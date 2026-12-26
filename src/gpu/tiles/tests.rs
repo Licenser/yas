@@ -3,6 +3,7 @@ use super::{
 };
 use crate::backend::TileForm;
 use crate::quant::WeightType;
+use crate::stats::Milliseconds;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -97,7 +98,8 @@ fn a_gain_within_the_scatter_changes_nothing() {
     assert_eq!(ahead.at(TileCount(4)), Some(TileForm::Ldmatrix));
 }
 
-/// Counts whose launches have one form take no launches, and every other form is timed as often as the first.
+/// Counts whose launches have one form take no launches, and every other form is timed as often as the first and told
+/// with its times.
 #[test]
 fn only_counts_with_a_choice_are_timed() {
     let counts = vec![
@@ -113,6 +115,16 @@ fn only_counts_with_a_choice_are_timed() {
         timing.learn(place, Duration::from_micros(10));
     }
     assert_eq!(launched, [TURNS; 2]);
+    let [compared] = &timing.compared[..] else {
+        panic!("one count had a choice");
+    };
+    assert_eq!(compared.of.tiles, TileCount(2));
+    let told = (compared.ways.iter()).map(|times| (times.way, times.milliseconds.clone()));
+    let taken = |form| (form, vec![Milliseconds(0.01); TURNS]);
+    assert_eq!(
+        told.collect::<Vec<_>>(),
+        [TileForm::Words, TileForm::Wider].map(taken)
+    );
     let form = |tiles| timing.soonest.at(TileCount(tiles)).unwrap();
     assert_eq!(
         [1, 2, 4].map(form),

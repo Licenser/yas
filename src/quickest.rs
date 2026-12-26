@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod tests;
 
+use crate::stats::Milliseconds;
 use crate::timings::{SPENT, Timings, count};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -43,6 +45,21 @@ pub struct Run {
     /// Whether [`Quickest::learn`] wants to know the time it took.
     pub timed: bool,
     class: usize,
+}
+
+/// What the ways of doing the work `of` took, of which yas picks the quickest.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Compared<O, W> {
+    #[serde(flatten)]
+    pub of: O,
+    pub ways: Vec<WayTimes<W>>,
+}
+
+/// What a way took each time it was timed, the oldest first.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WayTimes<W> {
+    pub way: W,
+    pub milliseconds: Vec<Milliseconds>,
 }
 
 /// What is known of sizes alike.
@@ -132,6 +149,26 @@ impl<const WAYS: usize> Quickest<WAYS> {
                 class.doubt(quickest);
             }
         }
+    }
+
+    /// The latest times of the ways, which `names` names, for each size that was timed: the first that came of
+    /// those alike, which `of` says what it is of.
+    pub fn compared<O, W: Copy>(
+        &self,
+        names: [W; WAYS],
+        of: impl Fn(usize) -> O,
+    ) -> impl Iterator<Item = Compared<O, W>> {
+        let compared = move |class: &Class<WAYS>| Compared {
+            of: of(class.size),
+            ways: (names.into_iter().zip(&class.ways))
+                .map(|(way, known)| WayTimes {
+                    way,
+                    milliseconds: known.times.each().collect(),
+                })
+                .filter(|times| !times.milliseconds.is_empty())
+                .collect(),
+        };
+        (self.classes.values().map(compared)).filter(|compared| !compared.ways.is_empty())
     }
 
     /// The least and the most time that `way` may take for work of `size`, of class `index`, by what it

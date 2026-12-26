@@ -12,7 +12,7 @@ use super::{TURNED, rotate};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use product::Kernel;
-pub use product::Tokens;
+pub use product::{TilesTimed, Tokens, Windows, compared};
 use serde::{Deserialize, Serialize};
 
 /// Rows of a tile, and its columns.
@@ -67,6 +67,11 @@ impl Rate {
     pub(crate) const fn matrix_bytes(self, [rows, cols]: [usize; 2]) -> [usize; 2] {
         let tiles = rows / SIDE * (cols / SIDE);
         [tiles * self.tile_bytes(), (rows + cols) * size_of::<f16>()]
+    }
+
+    /// Every rate, each at its place.
+    fn all() -> impl Iterator<Item = Self> {
+        (Self::FEWEST..=Self::MOST).step_by(2).map(Self)
     }
 
     /// The rate's place among all.
