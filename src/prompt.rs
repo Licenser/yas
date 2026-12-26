@@ -25,7 +25,7 @@ pub enum PromptError {
     #[error("cannot tokenize the conversation: {0}")]
     Tokens(#[from] TokenizerError),
     #[error(
-        "the prompt is {} tokens, which leaves no room for an answer in the model's {} tokens",
+        "the prompt is {} tokens, which leaves no room for an answer: a conversation holds up to {} tokens",
         tokens.0,
         context.0
     )]
