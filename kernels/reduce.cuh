@@ -48,6 +48,11 @@ __device__ T block_sum(T value) {
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// What weighs a block's output in the write into one of `copies` streams, by the stream's `injection`.
+__device__ __forceinline__ float write_weight(float injection, int copies) {
+    return 2.0f * sigmoid(injection / copies);
+}
+
 // The sum of the squares of the `n` floats that `value` gives by their place, each once, the block's threads each summing
 // their own in order as T.
 template <typename T>

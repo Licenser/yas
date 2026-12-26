@@ -695,9 +695,13 @@ struct SpreadRow {
             ahead.ready = true;
         }
     }
-    template <int TOKENS, typename To>
-    __device__ __forceinline__ static void run(const To& to, const SpreadShape& shape, const uint32_t (&x)[TOKENS],
-                                               Ahead& now) {
+    // The lanes that get each token's product from `summed`.
+    template <int TOKENS>
+    static constexpr uint32_t LANES = 32 / POWER_OF_TWO<TOKENS>;
+    // The row's product with token `lane / LANES<TOKENS>`, in every lane of those tokens.
+    template <int TOKENS, typename From>
+    __device__ __forceinline__ static float summed(const From& from, const SpreadShape& shape,
+                                                   const uint32_t (&x)[TOKENS], Ahead& now) {
         const uint32_t lane = threadIdx.x % 32;
         float sums[TOKENS];
 #pragma unroll
@@ -707,7 +711,7 @@ struct SpreadRow {
 #pragma unroll 1
         for (uint32_t chunk = lane; chunk < shape.cols / 64; chunk += 32) {
             if (!now.ready) {
-                decode(to, chunk, now);
+                decode(from, chunk, now);
             }
             now.ready = false;
 #pragma unroll
@@ -737,9 +741,14 @@ struct SpreadRow {
         for (int t = 0; t < ALL; ++t) {
             each[t] = t < TOKENS ? sums[t] : 0.0f;
         }
-        const float sum = folded(each, lane);
-        const uint32_t t = lane / (32 / ALL);
-        if (lane % (32 / ALL) == 0 && t < TOKENS) {
+        return folded(each, lane);
+    }
+    template <int TOKENS, typename To>
+    __device__ __forceinline__ static void run(const To& to, const SpreadShape& shape, const uint32_t (&x)[TOKENS],
+                                               Ahead& now) {
+        const float sum = summed(to, shape, x, now);
+        const uint32_t lane = threadIdx.x % 32, t = lane / LANES<TOKENS>;
+        if (lane % LANES<TOKENS> == 0 && t < TOKENS) {
             to.product(shape, t, 0) = sum;
         }
     }
@@ -936,11 +945,10 @@ __device__ __forceinline__ OneRowOf one_row_at(const OneRow& matrices, uint32_t 
     return {static_cast<const uint8_t*>(w), out, static_cast<uint32_t>(rows), row, row * row_bytes};
 }
 
-// Spreads the `all_rows` rows of `matrices` over the blocks' warps, each row with the `tokens` int8 rows from `x` on.
-template <typename Levels>
-__device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uint8_t* x, int cols, int tokens,
-                                               int all_rows) {
-    using Rows = SpreadRow<Levels>;
+// Spreads `all_rows` rows over the blocks' warps, `row_at(i, bytes)` the `i`th of `bytes` each, and runs `Rows` on each
+// with the `tokens` int8 rows from `x` on.
+template <typename Levels, typename Rows, typename RowAt>
+__device__ __forceinline__ void spread_same_tokens(RowAt row_at, const uint8_t* x, int cols, int tokens, int all_rows) {
     const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) * NoTables<Levels>::BYTES / 256,
                             0, 1};
     const uint32_t all = all_rows, staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
@@ -948,8 +956,7 @@ __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uin
     __syncthreads();
     typename Rows::Ahead ahead;
     for (uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < all; i += gridDim.x * (blockDim.x / 32)) {
-        spread_tokens<Rows, SPREAD_MOST>(one_row_at(matrices, i, shape.row_bytes), shape, 0, staged_bytes, InOrder{},
-                                         tokens, ahead);
+        spread_tokens<Rows, SPREAD_MOST>(row_at(i, shape.row_bytes), shape, 0, staged_bytes, InOrder{}, tokens, ahead);
     }
 }
 
@@ -959,7 +966,8 @@ __device__ __forceinline__ void spread_one_row(const OneRow& matrices, const uin
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
         int8_spread_one_row_##name(const __grid_constant__ OneRow matrices, const uint8_t* x, int cols,          \
                                    int tokens, int all_rows) {                                                   \
-        spread_one_row<Levels>(matrices, x, cols, tokens, all_rows);                                             \
+        const auto row_at = [&](uint32_t i, uint32_t bytes) { return one_row_at(matrices, i, bytes); };          \
+        spread_same_tokens<Levels, SpreadRow<Levels>>(row_at, x, cols, tokens, all_rows);                        \
     }
 
 SPREAD_ROW(q2_k, Q2KLevels)

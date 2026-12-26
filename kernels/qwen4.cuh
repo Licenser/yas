@@ -69,11 +69,6 @@ __device__ __forceinline__ float renormed(float value, float factor, float scale
     return __fmul_rn(scale, __fmul_rn(value, factor));
 }
 
-// What weighs a block's output in the write into one of `copies` streams, by the stream's `injection`.
-__device__ __forceinline__ float write_weight(float injection, int copies) {
-    return 2.0f * sigmoid(injection / copies);
-}
-
 // The block's stream `from`, whose values' `squares` sum to its norm, in f16 as norm_rows leaves it by its weights `by`,
 // into `normed`, and the factor of its norm.
 __device__ __forceinline__ void norm_stream_half(const float* from, const float* by, float squares, __half* normed,
