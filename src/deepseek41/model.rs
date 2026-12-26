@@ -364,13 +364,14 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
 /// Tokens whose keys the first GPU keeps room for at the least, also beside short passes.
 const LEAST_KEPT: usize = 4096;
 
-/// How long passes of at most `most` tokens are on the GPU that runs the blocks.
+/// How long passes of at most `most` tokens, and of no more than the context, are on the GPU that runs the blocks.
 fn lengths(
     config: &Config,
     most: usize,
 ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
     let pass = |tokens| pass_bytes(config, tokens);
-    Lengths::new(most, LEAST_KEPT, pass, |held| key_bytes(config, held))
+    let [most, least] = [most, LEAST_KEPT].map(|tokens| tokens.min(config.context));
+    Lengths::new(most, least, pass, |held| key_bytes(config, held))
 }
 
 /// The GPU memory that a pass of `most` tokens of the model `config` describes and its sequence take.
@@ -539,7 +540,7 @@ impl<'a> Model<'a> {
         }
         let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));
         let dense = plan_weights(&mut plan, gpu, dense, Cut::Rows)?;
-        let pass = (pass.0 as usize).max(1);
+        let pass = (pass.0 as usize).min(config.context).max(1);
         let runs = gpu.map(|gpu| {
             let lengths = lengths(&config, pass);
             Blocks {

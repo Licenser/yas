@@ -1,4 +1,8 @@
-use super::{Hidden, Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
+use super::{
+    Hidden, Keeps, LEAST_KEPT, MARKS, Model, PASS, Rows, Sequence, Taps, keeps, lengths,
+    pass_bytes, room,
+};
+use crate::deepseek41::attention::key_bytes;
 use crate::deepseek41::config::{ARCHITECTURE, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -797,12 +801,21 @@ fn room_for(config: &Config, experts: usize) -> Bytes {
     Bytes(expert_bytes(config) * experts + expert_bytes(config) / 2)
 }
 
+/// The settings of the `tiny` model with a context that holds the longest pass of a test.
+fn with_long_context(tiny: &Reference) -> Config {
+    Config {
+        context: LEAST_KEPT,
+        ..tiny.config()
+    }
+}
+
 /// The tiny model among `gpus` from `settings`, its passes of up to `pass` tokens in the room that
 /// they ask for, as on a GPU whose other memory the experts take.
 fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settings) -> Model<'a> {
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
     let pass = TokenCount(u32::try_from(pass).unwrap());
-    let mut model = Model::load_among(tiny.gguf(), None, tiny.config(), pass, places).unwrap();
+    let mut model =
+        Model::load_among(tiny.gguf(), None, with_long_context(tiny), pass, places).unwrap();
     let room = lengths(&model.config, model.pass).room();
     model.on_gpu.as_mut().unwrap().room = room;
     model
@@ -868,14 +881,32 @@ fn a_model_tells_where_its_experts_lie() {
     }
 }
 
+/// The tiny model's settings.
+static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
+
+proptest! {
+    /// The longest pass and its sequence have room for the tokens of a context that one pass reads, and no more.
+    #[test]
+    fn a_pass_has_no_more_room_than_the_context_fills(context in 1..=PASS.0) {
+        let tokens = context as usize;
+        let config = Config {
+            context: tokens,
+            ..TINY.clone()
+        };
+        let fills = pass_bytes(&config, tokens).0 + key_bytes(&config, tokens).0;
+        prop_assert_eq!(room(&config, PASS), Bytes(fills + SLACK.0));
+        prop_assert_eq!(lengths(&config, PASS.0 as usize).longest(0, usize::MAX), tokens);
+    }
+}
+
 /// A pass holds no more memory than is counted for its tokens, and not much less.
 #[test]
 fn a_pass_holds_what_is_counted_for_its_tokens() {
     let tiny = Reference::open("tiny.gguf");
     for gpu in own_of_each_architecture() {
         let gpus = slice::from_ref(&*gpu);
-        let pass = TokenCount(256);
-        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let (config, pass) = (with_long_context(&tiny), TokenCount(256));
+        let model = Model::load(tiny.gguf(), config, gpus, pass, None).unwrap();
         let mut sequence = model.sequence();
         (sequence.make_room(Some(&gpu), Position(512))).unwrap();
         model.forward(&[TokenId(7); 40], &mut sequence);
