@@ -1,6 +1,7 @@
 //! A fixed answer fed through a model one token at a time, as the server decodes it, and timed, so
 //! that setups compared on it decode the same tokens.
 
+pub mod ready;
 #[cfg(test)]
 mod tests;
 

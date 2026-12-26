@@ -7,25 +7,21 @@ mod tests;
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
 use yas::cli::{self, ChosenError, ModelOptions};
-use yas::engine::trial;
 use yas::gpu::{Gpu, GpuError};
 use yas::logits::Needs;
-use yas::model::load::{LoadError, Loaded, Opened};
+use yas::model::load::LoadError;
 use yas::model::{Drafting, Model};
 use yas::openai::{Content, Message, Thinking};
 use yas::payoff::{Chooser, Phase, Plan};
-use yas::progress::LoadProgress;
-use yas::prompt::{Prompt, PromptError, Prompter, PrompterError};
+use yas::prompt::{Prompt, PromptError, Prompter};
+use yas::replay::ready::{Opening, OpeningError, Ready};
 use yas::replay::{
     Hash, Logits, Replay, Step, draft_everywhere, from_bytes, greedy, replay, to_bytes,
 };
-use yas::threads::{self, ThreadsError};
-use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::{TokenCount, TokenId};
 use yas::variant::{self, Variant};
 
@@ -73,16 +69,12 @@ struct Cli {
 /// Why the benchmark did not run.
 #[derive(Debug, thiserror::Error)]
 enum BenchError {
-    #[error("cannot start the engine's threads: {0}")]
-    Threads(#[from] ThreadsError),
+    #[error(transparent)]
+    Opening(#[from] OpeningError),
     #[error(transparent)]
     Chosen(#[from] ChosenError),
     #[error(transparent)]
     Model(#[from] LoadError),
-    #[error("cannot read the model's tokenizer: {0}")]
-    Tokenizer(#[from] TokenizerError),
-    #[error("cannot read the model's chat template: {0}")]
-    Prompter(#[from] PrompterError),
     #[error("cannot give the prompt to the model: {0}")]
     Prompt(#[from] PromptError),
     #[error("the GPU cannot finish its work: {0}")]
@@ -127,42 +119,38 @@ struct Bench<'m, 'a> {
 
 /// Loads and readies the model as the server does, then replays the answer and prints its speeds.
 fn run(cli: &Cli) -> Result<(), BenchError> {
-    threads::start()?;
-    let progress = Arc::new(LoadProgress::default());
     let chosen = (cli.options).choose(&cli.model, cli::installed().as_ref())?;
-    let (mut opened, _) = Opened::open(&chosen.path, chosen.options.asked(), &progress)?;
-    let metadata = opened.metadata();
-    let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
-    let first = tokenizer.bos().unwrap_or(tokenizer.eos());
-    let template = chosen.options.chat_template();
-    let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
+    let (asked, template) = (chosen.options.asked(), chosen.options.chat_template());
+    let opening = Opening::open(&chosen.path, asked, template)?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
     let asking = Message::User {
         name: None,
         content: Content::Text(text),
     };
-    let prompt = prompter.prompt(&[asking], &[], Thinking::from(cli.thinking))?;
-    let cards = opened.cards()?;
-    let Loaded {
-        model,
-        drafter,
-        holding,
-        ..
-    } = opened.load(&cards)?;
-    threads::keep_engine_core();
+    let thinking = Thinking::from(cli.thinking);
+    let prompt = opening.prompter().prompt(&[asking], &[], thinking)?;
     let chooser = if cli.record {
         Chooser::Always(Plan::Count(usize::MAX))
     } else {
         Chooser::default()
     };
-    let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
-    trial::after_load(&model, drafting.is_some(), first, &progress);
-    let answer = answer(cli, &model, &prompt.tokens)?;
+    opening.with(chooser, |ready| bench(cli, ready, &prompt))?
+}
+
+/// Replays the answer to `prompt` with the model that is `ready`, and prints its speeds.
+fn bench(cli: &Cli, ready: Ready, prompt: &Prompt) -> Result<(), BenchError> {
+    let Ready {
+        model,
+        gpus,
+        prompter,
+        drafting,
+    } = ready;
+    let answer = answer(cli, model, &prompt.tokens)?;
     let bench = Bench {
-        model: &model,
-        gpus: &cards.0,
-        prompter: &prompter,
-        prompt: &prompt,
+        model,
+        gpus,
+        prompter,
+        prompt,
         answer: &answer,
         needs: match cli.top_k {
             None => Needs::Greedy,
@@ -176,7 +164,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     }
     if cli.record {
         let form = prompter.form();
-        let drafts = draft_everywhere(&model, drafting.as_ref(), &prompt, form, &answer)?;
+        let drafts = draft_everywhere(model, drafting, prompt, form, &answer)?;
         println!(
             "recorded {} tokens and {} drafts",
             answer.len(),
@@ -186,7 +174,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     }
     bench.time("", None, cli.hash)?;
     if drafting.is_some() {
-        bench.time(" with drafts", drafting.as_ref(), cli.hash)?;
+        bench.time(" with drafts", drafting, cli.hash)?;
     }
     Ok(())
 }
