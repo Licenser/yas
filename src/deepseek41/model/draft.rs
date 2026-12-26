@@ -17,22 +17,24 @@ use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, Ring};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
+use crate::drafting::rough_head::{self, Lowered, Named, ROUGH_IDS, RoughHead, Scored};
 use crate::experts::placement::{Cut, place_routers, plan_weights};
 #[cfg(test)]
 use crate::experts::places;
 use crate::experts::places::{Held, Places};
-use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Slice, Tokens};
 use crate::model_files::{Metadata, ModelFiles};
 use crate::ops::{dot, rms_norm};
 use crate::pass::family::{Family, Runs};
 use crate::payoff;
-use crate::rows::Norm;
+use crate::rows::{Norm, RowKernels, candidates};
 use crate::sequence::{self, Parts, Walk};
 use crate::settings::Settings;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
 use std::ops::Range;
+use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 use yas_plan::model::LayerType;
@@ -130,21 +132,46 @@ struct OnCard<'a> {
     stages: OnGpu<'a>,
     /// The norm after the projection to the stages' main input.
     main_norm: Buffer<f32>,
+    /// By which it finds the few ids whose logits it computes in full.
+    rough: Option<Rough>,
+}
+
+/// The matrices whose products sum to a draft's logits, in two bits: the backbone's head and the
+/// Markov head, over the whole vocabulary.
+#[derive(Debug)]
+struct Rough {
+    head: RoughHead,
+    markov: RoughHead,
+}
+
+impl Rough {
+    /// Those of `head` and `markov`, neither placed yet, on `gpu`; none where the vocabulary is smaller
+    /// than a rough head pays for, or either takes no less memory in two bits.
+    fn of(gpu: &Gpu, head: &Weights, markov: &Weights) -> Result<Option<Self>, GpuError> {
+        let ids = head.rows().max(ROUGH_IDS);
+        let Some(head) = RoughHead::of(gpu, head, ids)? else {
+            return Ok(None);
+        };
+        let markov = RoughHead::of(gpu, markov, ids)?;
+        Ok(markov.map(|markov| Self { head, markov }))
+    }
 }
 
 impl<'a> OnCard<'a> {
     /// What `stages`, which `config` describes, and the `weights` around them run with on `gpu`,
-    /// which holds them.
+    /// which holds them and `rough`.
     fn new(
         gpu: &'a Gpu,
         stages: &[Block],
         weights: &DraftWeights,
+        rough: Option<Rough>,
         config: &Config,
     ) -> Result<Self, GpuError> {
         let kernels = Kernels::for_model(gpu, config)?;
         Ok(Self {
             stages: OnGpu::new(kernels, stages, &weights.norm, config.norm_eps)?,
             main_norm: gpu.upload(&weights.main_norm)?,
+            rough,
         })
     }
 }
@@ -494,7 +521,7 @@ impl<'a> Drafter<'a> {
         card: Option<&'a Gpu>,
     ) -> Result<Self, DraftError> {
         let places = Places::new(card, places::Settings::default())?;
-        let drafter = Self::load_among(files, backbone, vocab, card, Arc::clone(&places))?;
+        let drafter = Self::load_among(files, backbone, vocab, None, card, Arc::clone(&places))?;
         let mut plan = Plan::new(files);
         let placing = places.place(files, &mut plan, None)?;
         places.settle(placing, &mut plan.read()?)?;
@@ -503,7 +530,8 @@ impl<'a> Drafter<'a> {
 
     /// The drafter in `files` for the backbone `config`, whose vocabulary holds `vocab` tokens: its
     /// dense weights on `card`, or else on the first GPU of `places`, or in memory without one. Its
-    /// experts join `places`, and the drafter drafts once they are placed.
+    /// experts join `places`, and the drafter drafts once they are placed. On the first GPU of `places`
+    /// it finds each draft by a rough copy of `head`, the backbone's, where given and not placed yet.
     ///
     /// # Errors
     ///
@@ -513,6 +541,7 @@ impl<'a> Drafter<'a> {
         files: &'a ModelFiles,
         backbone: &Config,
         vocab: usize,
+        head: Option<&Weights>,
         card: Option<&'a Gpu>,
         places: Arc<Places<'a>>,
     ) -> Result<Self, DraftError> {
@@ -539,6 +568,13 @@ impl<'a> Drafter<'a> {
                 stage.mixers_on(card)?;
             }
         }
+        let beside_head = card.filter(|&card| places.first().is_some_and(|gpu| ptr::eq(gpu, card)));
+        let rough = match (&around, beside_head, head) {
+            (Around::DSpark(weights), Some(card), Some(head)) => {
+                Rough::of(card, head, &weights.markov_head)?
+            }
+            _ => None,
+        };
         let mut plan = Plan::new(files);
         let (dense, rows) = around.weights_mut();
         let dense = (dense.into_iter()).chain(stages.iter_mut().flat_map(Block::weights_mut));
@@ -548,9 +584,13 @@ impl<'a> Drafter<'a> {
         dense.settle(&mut read);
         rows.settle(&mut read);
         let on_card = match (&around, card) {
-            (Around::DSpark(weights), Some(card)) => {
-                Some(OnCard::new(card, &stages, weights, &settings.stages)?)
-            }
+            (Around::DSpark(weights), Some(card)) => Some(OnCard::new(
+                card,
+                &stages,
+                weights,
+                rough,
+                &settings.stages,
+            )?),
             _ => None,
         };
         Ok(Self {
@@ -801,8 +841,7 @@ impl<'a> Drafter<'a> {
         let windows = memory.parts().windows.as_ref();
         let windows = windows.expect("a DSpark drafter's memory");
         if let Some(card) = &self.on_card {
-            let drafted =
-                self.draft_on_card(&card.stages, model, weights, anchor, last, windows, plan);
+            let drafted = self.draft_on_card(card, model, weights, anchor, last, windows, plan);
             return drafted.expect("the card drafts");
         }
         let mut stream = self.anchored(model, anchor);
@@ -815,7 +854,7 @@ impl<'a> Drafter<'a> {
         markov(weights, anchor, &x, logits, plan)
     }
 
-    /// [`Drafter::draft`] over `windows` on the card of `on_gpu`: the stages run there in one queue,
+    /// [`Drafter::draft`] over `windows` on `card`: the stages run there in one queue,
     /// which the host waits on for each stage's routes alone, and where the backbone's head is there
     /// too, the picks.
     #[expect(
@@ -824,7 +863,7 @@ impl<'a> Drafter<'a> {
     )]
     fn draft_on_card(
         &self,
-        on_gpu: &OnGpu<'a>,
+        card: &OnCard<'a>,
         model: &Model,
         weights: &DraftWeights,
         anchor: TokenId,
@@ -832,6 +871,7 @@ impl<'a> Drafter<'a> {
         windows: &Memory,
         plan: &payoff::Plan,
     ) -> Result<Draft, GpuError> {
+        let on_gpu = &card.stages;
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let mut held = (self.places).pass(Some(gpu), self.rows(), self.settings.block, None)?;
         // SAFETY: a draft reads copies of experts once their markers are reached, and copies only
@@ -844,7 +884,13 @@ impl<'a> Drafter<'a> {
         let normed = expand_and_collapse(kernels, output, &mut streams, c, norm, eps)?;
         // The head runs while the streams come back.
         let (streams, coefficients) = (gpu.queue_download(&streams)?, gpu.queue_download(c)?);
-        let logits = (model.head.is_on(gpu)).then(|| model.head.apply_on_gpu(gpu, &normed));
+        let scores = Scores::of(
+            &kernels.rows,
+            card.rough.as_ref(),
+            &weights.markov_head,
+            &model.head,
+            &normed,
+        )?;
         held.end()?;
         let (streams, coefficients) = (streams.values()?, coefficients.values()?);
         let dim = self.settings.stages.dim;
@@ -854,8 +900,8 @@ impl<'a> Drafter<'a> {
         for ((token, coefficients), x) in tokens.zip(x.chunks_exact_mut(dim)) {
             collapse(token, &coefficients[..COPIES], x);
         }
-        if let Some(logits) = logits {
-            return markov_on_gpu(weights, kernels, anchor, &x, logits?, plan);
+        if let Some(scores) = scores {
+            return markov_on_gpu(weights, &kernels.rows, anchor, &x, scores, plan);
         }
         let mut logits = vec![0.0; self.settings.block * model.vocab()];
         model.head.apply(&gpu.download(&normed)?, &mut logits);
@@ -993,9 +1039,127 @@ fn reads_last(plan: &payoff::Plan, confidence: &[f32]) -> bool {
     plan.reads(&decode::chances(confidence)) == confidence.len()
 }
 
+/// The logits of a block on the card that drafts it, a row a token, before their Markov biases.
+struct Scores<'m> {
+    logits: Buffer<f32>,
+    /// What tells the likeliest of a row, where the logits are rough.
+    exact: Option<Exact<'m>>,
+}
+
+/// The matrices whose products sum to the logits of a block's tokens, for those of a token's
+/// candidates.
+struct Exact<'m> {
+    /// The Markov head in two bits.
+    rough_markov: &'m RoughHead,
+    markov: Summand<'m>,
+    output: Summand<'m>,
+    /// What the backbone's head reads, a row a token.
+    normed: &'m Buffer<f32>,
+    /// A change to the head, with room for its rows of the candidates.
+    change: Option<(Lowered, GpuMatrix)>,
+}
+
+/// A matrix, with room for its rows of a token's candidates.
+struct Summand<'m> {
+    all: &'m GpuMatrix,
+    rows: GpuMatrix,
+}
+
+impl<'m> Scores<'m> {
+    /// Those of the backbone's `head` for the rows `normed`: rough where `rough` is given and the GPU
+    /// holds the matrices; none where it does not hold the head.
+    fn of(
+        kernels: &RowKernels,
+        rough: Option<&'m Rough>,
+        markov: &'m Weights,
+        head: &'m Weights,
+        normed: &'m Buffer<f32>,
+    ) -> Result<Option<Self>, GpuError> {
+        let gpu = kernels.gpu;
+        let (weights, change) = head.change_on(gpu);
+        let on_gpu = rough.zip(weights.matrix_on(gpu)).zip(markov.matrix_on(gpu));
+        let Some(((rough, output), markov)) = on_gpu else {
+            let logits = (head.is_on(gpu)).then(|| head.apply_on_gpu(gpu, normed));
+            return Ok(logits.transpose()?.map(|logits| Self {
+                logits,
+                exact: None,
+            }));
+        };
+        let Scored { logits, change } = rough.head.score(kernels, change, normed.into())?;
+        let named = candidates(rough.head.ids());
+        let room = |matrix: &GpuMatrix| gpu.gathered_rows(matrix, &[], named);
+        let summand = |all| {
+            Ok::<_, GpuError>(Summand {
+                all,
+                rows: room(all)?,
+            })
+        };
+        let change = change.map(|change| {
+            let rows = room(&change.first)?;
+            Ok::<_, GpuError>((change, rows))
+        });
+        Ok(Some(Self {
+            logits,
+            exact: Some(Exact {
+                rough_markov: &rough.markov,
+                markov: summand(markov)?,
+                output: summand(output)?,
+                normed,
+                change: change.transpose()?,
+            }),
+        }))
+    }
+}
+
+impl Exact<'_> {
+    /// The likeliest token of row `at` of the block's rough `logits`, with the bias that `previous`, the
+    /// Markov row of the token before, gives it.
+    fn likeliest(
+        &mut self,
+        kernels: &RowKernels,
+        logits: &Slice<f32>,
+        at: usize,
+        previous: &Buffer<f32>,
+    ) -> Result<TokenId, GpuError> {
+        let gpu = kernels.gpu;
+        let row = |rows: &Slice<f32>, width: usize| {
+            // SAFETY: the copy writes every value.
+            let mut row = unsafe { gpu.unwritten::<f32>(width) }?;
+            let from = rows.slice(at * width..(at + 1) * width);
+            gpu.copy_into(&from, &mut row.slice_mut(..))?;
+            Ok::<_, GpuError>(row)
+        };
+        let mut summed = row(logits, self.output.all.rows())?;
+        let bias = self.rough_markov.apply(gpu, previous.into())?;
+        kernels.add(&mut summed, &bias)?;
+        let normed = row(self.normed, self.output.all.cols())?;
+        let output = Named {
+            first: self.output.all,
+            rows: &mut self.output.rows,
+            x: Tokens::Floats(&normed),
+        };
+        let markov = Named {
+            first: self.markov.all,
+            rows: &mut self.markov.rows,
+            x: previous.into(),
+        };
+        let low = (self.change.as_ref()).map(|(change, _)| row(&change.x, change.first.cols()));
+        let low = low.transpose()?;
+        let change = self.change.as_mut().zip(low.as_ref());
+        let change = change.map(|((change, rows), low)| Named {
+            first: &change.first,
+            rows,
+            x: Tokens::Floats(low),
+        });
+        let parts = [output, markov].into_iter().chain(change);
+        Ok(rough_head::likeliest(kernels, &summed, parts)?.token)
+    }
+}
+
 /// Scores each token of a block in turn from the stages' output `x` and the token before, the
 /// first's `anchor`, and picks it from its `logits` with that token's Markov bias, up to the first
 /// that a step of `plan` does not read.
+// TODO: find each token by a rough head here too, once a drafter runs without a card or beside another.
 fn markov(
     weights: &DraftWeights,
     anchor: TokenId,
@@ -1038,16 +1202,20 @@ fn markov(
     }
 }
 
-/// As [`markov`], on the GPU of `kernels`, which holds the `logits` and the Markov head: each
+/// As [`markov`], on the GPU of `kernels`, which holds the `scores` and the Markov head: each
 /// token's pick alone comes back.
 fn markov_on_gpu(
     weights: &DraftWeights,
-    kernels: &Kernels,
+    kernels: &RowKernels,
     anchor: TokenId,
     x: &[f32],
-    mut logits: Buffer<f32>,
+    scores: Scores<'_>,
     plan: &payoff::Plan,
 ) -> Result<Draft, GpuError> {
+    let Scores {
+        mut logits,
+        mut exact,
+    } = scores;
     let DraftWeights {
         markov_embed,
         markov_head,
@@ -1068,9 +1236,14 @@ fn markov_on_gpu(
         if !reads_last(plan, &confidence) {
             break;
         }
-        let bias = markov_head.apply_on_gpu(gpu, &gpu.upload(&joined[dim..])?)?;
-        let mut row = logits.slice_mut(i * vocab..(i + 1) * vocab);
-        previous = (kernels.rows).likeliest(&mut row, 1, Some(&bias))?[0];
+        let embedded = gpu.upload(&joined[dim..])?;
+        previous = if let Some(exact) = &mut exact {
+            exact.likeliest(kernels, &logits, i, &embedded)?
+        } else {
+            let mut row = logits.slice_mut(i * vocab..(i + 1) * vocab);
+            let bias = markov_head.apply_on_gpu(gpu, &embedded)?;
+            kernels.likeliest(&mut row, 1, Some(&bias))?[0]
+        };
         tokens.push(previous);
     }
     Ok(Draft {

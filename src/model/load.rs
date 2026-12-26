@@ -353,7 +353,11 @@ impl Architecture {
                 // leaves.
                 let draft = |(file, card)| {
                     let (vocab, places) = (vocabulary(files), Arc::clone(&places));
-                    Drafter::load_among(file, config, vocab, Some(card), places)
+                    let head = deepseek41::load::Loader::new(files, config.clone())
+                        .with_loras(loras)
+                        .head()
+                        .map_err(|err| LoadError::weights("model", files, err))?;
+                    Drafter::load_among(file, config, vocab, Some(&head.1), Some(card), places)
                         .map_err(|err| LoadError::weights("drafter", file, err))
                 };
                 let drafter = drafting.drafter.map(draft).transpose()?;

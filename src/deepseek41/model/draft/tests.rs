@@ -193,6 +193,7 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
                 &config,
                 alone.vocab(),
                 None,
+                None,
                 Arc::clone(&places),
             );
             let beside = beside.unwrap();
@@ -232,7 +233,8 @@ fn a_prompt_keeps_a_drafters_experts_hot() {
     let config = tiny_model.config();
     let places = Places::new([], Settings::default()).unwrap();
     let (files, vocab) = (draft_model.gguf(), alone.vocab());
-    let drafter = Drafter::load_among(files, &config, vocab, None, Arc::clone(&places)).unwrap();
+    let drafter =
+        Drafter::load_among(files, &config, vocab, None, None, Arc::clone(&places)).unwrap();
     let model = Model::load_among(tiny_model.gguf(), None, config, TokenCount(64), places).unwrap();
     let count = |count: usize| f64::from(u32::try_from(count).unwrap());
     let (rows, used) = (drafter.rows(), count(drafter.settings.stages.moe.used));

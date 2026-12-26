@@ -144,6 +144,7 @@ impl Correction<'_> {
         for (k, row) in rows.chunks_exact(dim).enumerate().skip(1) {
             let position = Position(start.0 + u32::try_from(k).expect("blocks fit in u32"));
             let y = correcting.row(row, previous, k, position, context);
+            // TODO: find the token by a rough head, once a draft's chance does without every logit.
             let mut row_logits = vec![0.0; vocab];
             model.head.apply(&y, &mut row_logits);
             let best = likeliest(&row_logits);
