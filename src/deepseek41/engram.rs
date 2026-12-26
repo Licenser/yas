@@ -84,6 +84,12 @@ impl<'a> Engram<'a> {
         &mut self.table
     }
 
+    /// The table it looks its rows up in, for whoever only reads it.
+    #[must_use]
+    pub fn table(&self) -> &LookupTable<'a> {
+        &self.table
+    }
+
     /// Whether its table's rows are read from disk.
     #[must_use]
     pub fn on_disk(&self) -> bool {

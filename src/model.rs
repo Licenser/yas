@@ -13,6 +13,7 @@ use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
 use crate::logits::{Logits, Needs};
+use crate::lookup::remembered::Lookups;
 use crate::nemochonk;
 use crate::qwen4;
 use crate::stats::ExpertCount;
@@ -406,6 +407,16 @@ impl<'a> Model<'a> {
             Self::DeepSeek(model) => model.places(),
             Self::Qwen4(model) => model.places(),
             Self::NemoChonk(model) => model.places(),
+        }
+    }
+
+    /// The tables it looks its n-grams' rows up in, where it has some.
+    #[must_use]
+    pub fn lookups(&self) -> Option<Lookups<'_>> {
+        match self {
+            Self::DeepSeek(model) => model.lookups(),
+            Self::Qwen4(model) => Some(model.lookups()),
+            Self::NemoChonk(_) => None,
         }
     }
 

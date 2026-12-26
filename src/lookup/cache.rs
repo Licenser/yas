@@ -115,6 +115,24 @@ impl Cache {
         lacks
     }
 
+    /// Makes room for the n-gram of `key`, which text read again `reads` times before this start, unless it
+    /// holds it or has no room left; whether its rows are to be read from the table, for [`Cache::fill`].
+    pub(super) fn recall(&self, key: NgramKey, reads: u32) -> bool {
+        self.shard(key).recall(key, self.rows, reads)
+    }
+
+    /// The n-grams it holds that text read again, and how often.
+    pub(super) fn read_again(&self) -> Vec<(NgramKey, u32)> {
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let shard = locked(shard);
+            let reads = |&slot: &Slot| (shard.held[slot].key, shard.held[slot].reads);
+            let held = shard.slots.values().map(reads);
+            all.extend(held.filter(|&(_, reads)| reads > 0));
+        }
+        all
+    }
+
     /// Takes in `bytes`, row `at` of the n-gram of `key`, if it still has room for that.
     pub(super) fn fill(&self, key: NgramKey, at: usize, bytes: &[u8]) {
         let mut shard = self.shard(key);
@@ -211,6 +229,8 @@ struct Held {
     key: NgramKey,
     /// Its reads since it came or was last passed over, up to [`MOST_USES`].
     uses: u8,
+    /// How often text read it again.
+    reads: u32,
     /// A bit for each row that is yet to be read from the table.
     lacks: u64,
 }
@@ -241,8 +261,9 @@ impl Shard {
     /// [`Cache::claim`] for n-grams of `rows` rows.
     fn claim(&mut self, key: NgramKey, rows: usize) -> bool {
         if let Some(&slot) = self.slots.get(&key) {
-            let uses = &mut self.held[slot].uses;
-            *uses = (*uses + 1).min(MOST_USES);
+            let held = &mut self.held[slot];
+            held.uses = (held.uses + 1).min(MOST_USES);
+            held.reads = held.reads.saturating_add(1);
             return false;
         }
         if self.most == 0 {
@@ -251,9 +272,34 @@ impl Shard {
         while self.slots.len() >= self.most {
             self.pass_over();
         }
+        if let Some(slot) = self.take_in(key, rows, 0) {
+            if self.left.take(key) {
+                self.kept.push_back(slot);
+            } else {
+                self.new.push_back(slot);
+            }
+        }
+        true
+    }
+
+    /// [`Cache::recall`] for n-grams of `rows` rows. Each goes before those recalled earlier.
+    fn recall(&mut self, key: NgramKey, rows: usize, reads: u32) -> bool {
+        if self.slots.contains_key(&key) || self.slots.len() >= self.most {
+            return false;
+        }
+        let slot = self.take_in(key, rows, reads);
+        if let Some(slot) = slot {
+            self.kept.push_front(slot);
+        }
+        slot.is_some()
+    }
+
+    /// The slot that the n-gram of `key` now has, for `rows` rows yet to be read, if there is memory for it.
+    fn take_in(&mut self, key: NgramKey, rows: usize, reads: u32) -> Option<Slot> {
         let held = Held {
             key,
             uses: 0,
+            reads,
             lacks: u64::MAX >> (MOST_ROWS - rows),
         };
         let slot = if let Some(slot) = self.free.pop() {
@@ -262,21 +308,14 @@ impl Shard {
         } else {
             let slot = self.held.len();
             if slot / BLOCK == self.blocks.len() {
-                let Ok(block) = MmapMut::map_anon(BLOCK * self.entry) else {
-                    return true;
-                };
-                self.blocks.push(block);
+                self.blocks
+                    .push(MmapMut::map_anon(BLOCK * self.entry).ok()?);
             }
             self.held.push(held);
             slot
         };
         self.slots.insert(key, slot);
-        if self.left.take(key) {
-            self.kept.push_back(slot);
-        } else {
-            self.new.push_back(slot);
-        }
-        true
+        Some(slot)
     }
 
     /// Lets it hold `most` n-grams; those beyond leave, and their blocks go back to the system.

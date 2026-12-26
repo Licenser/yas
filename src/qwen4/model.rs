@@ -24,6 +24,7 @@ use crate::gpu::{
 };
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::logits::{Logits, Needs};
+use crate::lookup::remembered::Lookups;
 use crate::lookup::{self, LookedUp, Lookup, LookupTable};
 use crate::lora::Loras;
 use crate::matrix::Matrix;
@@ -798,6 +799,15 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn places(&self) -> &Places<'a> {
         &self.places
+    }
+
+    /// The table its n-grams' rows are looked up in.
+    #[must_use]
+    pub fn lookups(&self) -> Lookups<'_> {
+        Lookups {
+            hash: &self.ngrams,
+            tables: vec![&self.table],
+        }
     }
 
     /// Times one more order in which a few tokens' experts are queued, and gives whether one was left to time.

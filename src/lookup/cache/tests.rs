@@ -164,3 +164,27 @@ fn only_whole_ngrams_are_given() {
     cache.fill(key(1), 1, &row(1, 1));
     assert_eq!((held(&cache, 1), held(&cache, 2)), (None, None));
 }
+
+/// N-grams remembered from an earlier start take only room that is free, stay however much text is read
+/// once after them, and count their reads on; of those that text does not read, the least read go first.
+#[test]
+fn remembered_ngrams_stay_beside_text_read_once() {
+    let cache = Cache::of(1, ROW, ROWS, 40);
+    for id in 100..110 {
+        read(&cache, id);
+    }
+    let recalled = |id: i64| cache.recall(key(id), 100 - u32::try_from(id).unwrap());
+    let took: Vec<i64> = (0..40).filter(|&id| recalled(id)).collect();
+    assert_eq!(took, (0..30).collect::<Vec<_>>());
+    for id in 0..30 {
+        (0..ROWS).for_each(|at| cache.fill(key(id), at, &row(id, at)));
+    }
+    for id in 200..400 {
+        read(&cache, id);
+    }
+    assert!(!read(&cache, 0));
+    assert!(cache.read_again().contains(&(key(0), 101)));
+    cache.resize(Bytes(10 * cache.each()));
+    let left: Vec<i64> = (0..30).filter(|&id| held(&cache, id).is_some()).collect();
+    assert_eq!(left, (0..9).collect::<Vec<_>>());
+}

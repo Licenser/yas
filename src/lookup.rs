@@ -2,6 +2,7 @@
 //! from disk ahead, decoded by the crew, and brought to a GPU and into a model's streams there.
 
 mod cache;
+pub mod remembered;
 #[cfg(test)]
 mod tests;
 
@@ -167,6 +168,14 @@ impl<'a> LookupTable<'a> {
         self.on_disk
     }
 
+    /// Reads `row` of the table, row `at` of the n-gram of `key`, into memory.
+    fn bring(&self, key: NgramKey, at: usize, row: usize) {
+        self.table.touch_row(row);
+        if let Some(cache) = &self.cache {
+            cache.fill(key, at, self.table.row_bytes(row));
+        }
+    }
+
     /// Decodes into `out` the `rows` that the n-gram of `key` reads, one after another.
     fn decode(&self, key: NgramKey, rows: &[usize], out: &mut [f32]) {
         let (table, width) = (&self.table, self.table.cols());
@@ -310,12 +319,8 @@ impl Lookup<'_> {
             scope.spawn_fifo(move |_| {
                 probes::read_ahead_start(index, places.len());
                 for at in places {
-                    let row = self.rows[at];
-                    table.table.touch_row(row);
-                    if let Some(cache) = &table.cache {
-                        let key = self.keys[at / table.heads];
-                        cache.fill(key, at % table.heads, table.table.row_bytes(row));
-                    }
+                    let key = self.keys[at / table.heads];
+                    table.bring(key, at % table.heads, self.rows[at]);
                 }
                 probes::read_ahead_done(index);
             });

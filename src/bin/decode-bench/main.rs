@@ -147,6 +147,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         model,
         drafter,
         holding,
+        ..
     } = opened.load(&cards)?;
     threads::keep_engine_core();
     let chooser = if cli.record {

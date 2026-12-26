@@ -20,6 +20,7 @@ use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::host;
+use crate::lookup::remembered::Remembered;
 use crate::lora::{LoraError, Loras};
 use crate::model_files::{
     Absent, FileError, Metadata, MetadataError, ModelFiles, NumberFormat, Saved, TensorRef,
@@ -466,6 +467,8 @@ pub struct Loaded<'a> {
     pub model: Model<'a>,
     pub drafter: Option<Drafter<'a>>,
     pub holding: Holding,
+    /// The n-grams that text read most, where the model reads their rows from disk.
+    pub remembered: Option<Remembered>,
 }
 
 impl Opened {
@@ -695,6 +698,12 @@ impl Opened {
         let (model, drafter) =
             (self.architecture).load(&self.files, self.loras.as_ref(), drafting, places)?;
         self.tell_unused();
+        let remembered = (self.asked.profiles.as_ref())
+            .zip(self.files.paths().next())
+            .and_then(|(folder, path)| {
+                let file = folder.join(format!("{}-ngrams.json", name(path)));
+                Remembered::open(file, &model.lookups()?)
+            });
         let files = iter::once(&self.files).chain(&self.drafter);
         let holding = Holding {
             context: model.context(),
@@ -706,6 +715,7 @@ impl Opened {
             model,
             drafter,
             holding,
+            remembered,
         })
     }
 

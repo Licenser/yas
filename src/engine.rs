@@ -8,6 +8,7 @@ mod orders;
 mod products;
 mod queue;
 mod readying;
+mod remembered;
 mod scores;
 mod teller;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::logits::{Logits, Needs};
+use crate::lookup::remembered::Remembered;
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
@@ -1064,8 +1066,9 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// `teller` the board that counts what each answer came to, and `cards` are all GPUs that work on
 /// the answers. While no job waits it does the work between answers, in the order of its list: it
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
-/// host memory, and times the forms of the GPUs' tiles, the products that the answers made, the orders
-/// their experts were queued in and the ways experts go that the last one left unused. What it timed of the tiles goes to `kept`.
+/// host memory, reads the rows of the n-grams `remembered`, and times the forms of the GPUs' tiles,
+/// the products that the answers made, the orders their experts were queued in and the ways experts
+/// go that the last one left unused. What it timed of the tiles goes to `kept`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1076,6 +1079,7 @@ pub fn serve(
     tokenizer: &Tokenizer,
     holding: Holding,
     mut learned: Option<Learned>,
+    mut remembered: Option<Remembered>,
     log: Option<CallLog>,
     drafts: Option<&Drafting>,
     mut teller: Teller,
@@ -1099,6 +1103,7 @@ pub fn serve(
             &mut learned,
             &mut teller,
             &mut copying,
+            &mut remembered,
             &mut tiles,
             &mut products,
             &mut orders,
@@ -1129,6 +1134,9 @@ pub fn serve(
         );
         if let Some(learned) = &mut learned {
             learned.answered();
+        }
+        if let Some(remembered) = &remembered {
+            remembered.answered();
         }
         model.places().end_read();
         let read = TokenCount(answered.prompt.0.saturating_sub(answered.pace.kept.0));

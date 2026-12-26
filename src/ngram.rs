@@ -249,7 +249,7 @@ impl NgramHash {
     }
 
     /// The rows that hashed layer `layer` reads for the n-gram of `key`, a row per head.
-    fn rows_of(&self, layer: usize, key: NgramKey, out: &mut [usize]) {
+    pub(crate) fn rows_of(&self, layer: usize, key: NgramKey, out: &mut [usize]) {
         let first = (layer * (self.max_ngram - 1) + usize::from(key.length)) * self.heads;
         let primes = &self.tables.primes[first..][..self.heads];
         let offsets = &self.tables.offsets[first..][..self.heads];

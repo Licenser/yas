@@ -956,6 +956,7 @@ impl Loading {
             mut model,
             drafter,
             holding,
+            remembered,
         } = match self.opened.load(&cards) {
             Ok(ready) => ready,
             Err(err) => {
@@ -980,6 +981,7 @@ impl Loading {
             &self.tokenizer,
             holding,
             self.learned,
+            remembered,
             self.log,
             drafts.as_ref(),
             teller,

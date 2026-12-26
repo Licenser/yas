@@ -20,6 +20,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::logits::{Logits, Needs};
+use crate::lookup::remembered::Lookups;
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
 use crate::matrix::Resident;
@@ -577,6 +578,16 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn places(&self) -> &Places<'a> {
         &self.places
+    }
+
+    /// The tables its engrams look rows up in, where it has some.
+    #[must_use]
+    pub fn lookups(&self) -> Option<Lookups<'_>> {
+        let engrams = self.blocks.iter().filter_map(|block| block.engram.as_ref());
+        Some(Lookups {
+            hash: self.ngrams.as_ref()?,
+            tables: engrams.map(Engram::table).collect(),
+        })
     }
 
     /// The rows of its layers in a profile.
