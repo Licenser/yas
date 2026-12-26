@@ -61,7 +61,7 @@ impl<'a> Made<'a> {
     }
 
     /// What `read` makes of the matrix, put together for it.
-    fn read<T>(&self, read: impl FnOnce(Matrix) -> T) -> T {
+    pub(crate) fn read<T>(&self, read: impl FnOnce(Matrix) -> T) -> T {
         let bytes = self.from.bytes();
         let dims = [self.cols as u64, self.rows as u64];
         read(Matrix::new(self.kind, &dims, &bytes).expect("bytes made of its shape"))
@@ -155,6 +155,14 @@ impl<'a> Weights<'a> {
         match self {
             Self::Changed(changed) if self.is_on(gpu) => (&changed.weights, Some(&changed.change)),
             weights => (weights, None),
+        }
+    }
+
+    /// The weights below any change to them.
+    pub(crate) fn unchanged(&self) -> &Weights<'a> {
+        match self {
+            Self::Changed(changed) => changed.weights.unchanged(),
+            weights => weights,
         }
     }
 

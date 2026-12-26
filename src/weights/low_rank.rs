@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Function, Gpu, GpuError, Slice, TILE_COLS, Tokens};
+use crate::gpu::{Buffer, Function, Gpu, GpuError, GpuMatrix, Slice, TILE_COLS, Tokens};
 use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::rows;
@@ -106,9 +106,22 @@ impl<'a> LowRank<'a> {
     ///
     /// When it is not on `gpu`, or `x` is in f16 alone.
     pub(crate) fn products_on_gpu(&self, gpu: &Gpu, x: Tokens) -> Result<Buffer<f32>, GpuError> {
+        self.up.apply_on_gpu(gpu, &self.lowered_on_gpu(gpu, x)?)
+    }
+
+    /// What its rows on `gpu`, one for each of the matrix's, multiply for the tokens of `x`.
+    ///
+    /// # Panics
+    ///
+    /// As [`LowRank::products_on_gpu`].
+    pub(crate) fn lowered_on_gpu(&self, gpu: &Gpu, x: Tokens) -> Result<Buffer<f32>, GpuError> {
         let x = x.floats().expect("tokens in f32 for a change");
-        let low = self.down.apply_on_gpu(gpu, x)?;
-        self.up.apply_on_gpu(gpu, &low)
+        self.down.apply_on_gpu(gpu, x)
+    }
+
+    /// Its rows, one for each of the matrix's, where they are on `gpu`.
+    pub(crate) fn rows_on(&self, gpu: &Gpu) -> Option<&GpuMatrix> {
+        self.up.matrix_on(gpu)
     }
 
     /// Adds `products`, of [`LowRank::products_on_gpu`], to the matrix's own in `out`.
