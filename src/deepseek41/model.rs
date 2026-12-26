@@ -556,6 +556,10 @@ impl<'a> Model<'a> {
         let on_gpu = kernels
             .map(|kernels| OnGpu::new(kernels, &blocks, &norm, config.norm_eps))
             .transpose()?;
+        if !files.stays_unread() {
+            let engrams = blocks.iter_mut().filter_map(|block| block.engram.as_mut());
+            lookup::settle(files, engrams.map(Engram::table_mut));
+        }
         Ok(Self {
             config,
             embedding,
@@ -1012,7 +1016,7 @@ impl<'a> Model<'a> {
             .filter_map(|b| b.engram.as_ref())
             .collect();
         let (Read { normed, logits }, picks) = match &self.ngrams {
-            Some(ngrams) if !engrams.is_empty() => {
+            Some(ngrams) if engrams.iter().any(|engram| engram.on_disk()) => {
                 let hashes = ngrams.hash(tokens, &mut sequence.parts().lookback.clone());
                 let lookups: Vec<_> = engrams.iter().map(|e| e.lookup(&hashes)).collect();
                 lookup::reading_ahead(&lookups, || passes(sequence))

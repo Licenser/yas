@@ -229,22 +229,13 @@ impl ModelFiles {
         Ok(())
     }
 
-    /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
-    /// back where it runs short; `None` without such a tensor in a file, or where it takes more than half of
-    /// the memory `available`.
+    /// Has a thread read `part`, bytes of one of the model's tensors, from disk into memory, which the
+    /// kernel takes back where it runs short; `None` where it lies outside the model's files.
     #[must_use]
-    pub fn read_ahead(&self, name: &str, available: Bytes) -> Option<JoinHandle<io::Result<()>>> {
-        let Origin::File(Span { file, bytes }) = &self.tensors.0.get(name)?.from else {
-            return None;
-        };
-        if bytes.len() > available.0 / 2 {
-            return None;
-        }
-        let (map, bytes, name) = (
-            Arc::clone(&self.files[*file].map),
-            bytes.clone(),
-            name.to_owned(),
-        );
+    pub fn read_ahead(&self, part: &[u8]) -> Option<JoinHandle<io::Result<()>>> {
+        let Location { file, at } = self.locate(part)?;
+        let start = usize::try_from(at).ok()?;
+        let (map, bytes) = (Arc::clone(&self.files[file].map), start..start + part.len());
         let read = move || {
             // SAFETY: setpriority only lowers the calling thread's own priority.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
@@ -255,8 +246,8 @@ impl ModelFiles {
             });
             let (mib, seconds) = (bytes.len() >> 20, started.elapsed().as_secs_f64());
             match &result {
-                Ok(()) => tracing::info!("read {name}, {mib} MiB, into memory in {seconds:.1} s"),
-                Err(err) => tracing::warn!("cannot read {name} into memory ahead: {err}"),
+                Ok(()) => tracing::info!("read a table, {mib} MiB, into memory in {seconds:.1} s"),
+                Err(err) => tracing::warn!("cannot read a table into memory ahead: {err}"),
             }
             result
         };

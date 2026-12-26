@@ -22,12 +22,11 @@ use crate::experts::{self, Expert, Picking, Router};
 use crate::gpu::{
     self, Buffer, Bytes, Formed, Forms, Gpu, GpuError, Slice, TokenFloats, Tokens, View,
 };
-use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::logits::{Logits, Needs};
-use crate::lookup::{self, LookedUp, Lookup};
+use crate::lookup::{self, LookedUp, Lookup, LookupTable};
 use crate::lora::Loras;
-use crate::matrix::{Matrix, Table};
+use crate::matrix::Matrix;
 use crate::model_files::ModelFiles;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::family::{Family, Runs};
@@ -222,9 +221,7 @@ pub struct Model<'a> {
     kernels: Kernels<'a>,
     delta: Delta<'a>,
     embedding: Matrix<'a>,
-    table: Table<'a>,
-    /// Whether the table stays on disk, so that passes read their rows of it ahead.
-    table_on_disk: bool,
+    table: LookupTable<'a>,
     ngrams: NgramHash,
     ple: Ple<'a>,
     layers: Vec<Layer<'a>>,
@@ -435,8 +432,7 @@ impl<'a> Model<'a> {
             kernels,
             delta,
             embedding,
-            table,
-            table_on_disk: false,
+            table: LookupTable::new(table),
             layers,
             next,
             gpu,
@@ -457,12 +453,7 @@ impl<'a> Model<'a> {
         if files.stays_unread() {
             return Ok(model);
         }
-        // Every token looks up rows all over the table, each a read from disk until it is in memory.
-        if host::available().is_none_or(|free| files.read_ahead(TABLE, free).is_none()) {
-            tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");
-            lookup::start_readers();
-            model.table_on_disk = true;
-        }
+        lookup::settle(files, [&mut model.table]);
         Ok(model)
     }
 
@@ -1091,7 +1082,7 @@ impl<'a> Model<'a> {
         each: bool,
         needs: Needs,
     ) -> Result<Vec<Logits>, GpuError> {
-        if !self.table_on_disk {
+        if !self.table.on_disk() {
             return self.run_passes(tokens, sequence, each, needs);
         }
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts().notes.lookback.clone());

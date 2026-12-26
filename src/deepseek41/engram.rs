@@ -7,7 +7,7 @@ mod tests;
 use crate::deepseek41::config::Config;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Slice};
-use crate::lookup::{self, Lookup};
+use crate::lookup::{Lookup, LookupTable};
 use crate::matrix::Table;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
@@ -31,7 +31,7 @@ pub struct EngramWeights<'a> {
 /// One layer's engram.
 #[derive(Debug)]
 pub struct Engram<'a> {
-    table: Table<'a>,
+    table: LookupTable<'a>,
     kv: Weights<'a>,
     /// How much each copy's match with its key counts, per copy and value.
     weight: Vec<f32>,
@@ -45,8 +45,7 @@ pub struct Engram<'a> {
 }
 
 impl<'a> Engram<'a> {
-    /// Layer `layer`'s engram. Starts the threads that read its rows ahead, so a caller that later
-    /// keeps to one CPU leaves them the others.
+    /// Layer `layer`'s engram.
     ///
     /// # Panics
     ///
@@ -68,9 +67,8 @@ impl<'a> Engram<'a> {
             reason = "the reference scales in f32"
         )]
         let scale = (config.dim as f64).powf(-0.5) as f32;
-        lookup::start_readers();
         Self {
-            table,
+            table: LookupTable::new(table),
             kv,
             weight: gate,
             weight_on_gpu: PerGpu::default(),
@@ -81,7 +79,18 @@ impl<'a> Engram<'a> {
         }
     }
 
-    /// The matrix the engram multiplies its rows with; the table stays in the model's file.
+    /// The table it looks its rows up in.
+    pub fn table_mut(&mut self) -> &mut LookupTable<'a> {
+        &mut self.table
+    }
+
+    /// Whether its table's rows are read from disk.
+    #[must_use]
+    pub fn on_disk(&self) -> bool {
+        self.table.on_disk()
+    }
+
+    /// The matrix the engram multiplies its rows with.
     pub fn weights_mut(&mut self) -> &mut Weights<'a> {
         &mut self.kv
     }

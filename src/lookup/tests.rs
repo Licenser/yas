@@ -1,8 +1,11 @@
-use super::{Lookup, embeddings, embeddings_on_gpu, reading_ahead, streams_on_gpu};
-use crate::gpu::Lane;
+use super::{
+    Lookup, LookupTable, embeddings, embeddings_on_gpu, reading_ahead, settle_in, streams_on_gpu,
+};
 use crate::gpu::each_architecture;
+use crate::gpu::{Bytes, Lane};
 use crate::matrix::{Matrix, Table};
 use crate::model_files::NumberFormat;
+use crate::model_files::fixture::{model, spec};
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
 use half::f16;
@@ -17,6 +20,28 @@ static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
         .map(|gpu| RowKernels::new(gpu).unwrap()))
     .collect()
 });
+
+/// A model's tables are all read into memory where half of what is free holds them together, else none
+/// is.
+#[test]
+fn tables_are_in_memory_where_half_of_it_holds_them_all() {
+    let table = |name| spec(name, NumberFormat::F32, &[4, 2], vec![0; 32]);
+    let files = model(&[], &["a", "b"].map(table));
+    let both = 2 * 32;
+    for (free, on_disk) in [
+        (Some(2 * both), false),
+        (Some(2 * both - 1), true),
+        (None, true),
+    ] {
+        let mut tables = ["a", "b"].map(|name| {
+            let bytes = files.tensor(name).unwrap().mapped().unwrap();
+            LookupTable::new(Table::new(NumberFormat::F32, &[4, 2], bytes).unwrap())
+        });
+        settle_in(free.map(Bytes), &files, &mut tables);
+        let left = tables.each_ref().map(LookupTable::on_disk);
+        assert_eq!(left, [on_disk; 2], "{free:?} free");
+    }
+}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
@@ -34,7 +59,7 @@ proptest! {
         let halves: Vec<f16> = table.iter().copied().map(f16::from_f32).collect();
         let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
         let dims = [width, table.len() / width].map(|n| n as u64);
-        let table = Table::new(NumberFormat::F16, &dims, &bytes).unwrap();
+        let table = LookupTable::new(Table::new(NumberFormat::F16, &dims, &bytes).unwrap());
         let lookup = Lookup { index: 0, table: &table, rows: &rows };
         let want: Vec<f32> = rows
             .iter()

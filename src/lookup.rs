@@ -4,9 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Lane};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Lane};
 use crate::host;
 use crate::matrix::{Matrix, Split, Table};
+use crate::model_files::ModelFiles;
 use crate::probes;
 use crate::rows::RowKernels;
 use crate::threads::crew;
@@ -35,12 +36,6 @@ static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
         .build()
         .expect("the read-ahead threads start")
 });
-
-/// Starts the threads of [`reading_ahead`], so that a caller that later keeps to one CPU leaves
-/// them the others.
-pub fn start_readers() {
-    LazyLock::force(&READ_AHEAD);
-}
 
 /// Writes into `out` the row of `table` that `row` gives for each of `names`, one after another.
 fn decode<N: Copy + Sync>(
@@ -122,12 +117,78 @@ pub fn streams_on_gpu(
     kernels.repeat_rows(&embedded, embedding.cols(), copies)
 }
 
+/// A table whose rows a model looks up by number, such as those of its n-grams.
+#[derive(Debug)]
+pub struct LookupTable<'a> {
+    table: Table<'a>,
+    /// Whether passes read their rows of it from disk.
+    on_disk: bool,
+}
+
+impl<'a> LookupTable<'a> {
+    /// The rows of `table`, on disk until [`settle`] finds memory for them.
+    #[must_use]
+    pub fn new(table: Table<'a>) -> Self {
+        Self {
+            table,
+            on_disk: true,
+        }
+    }
+
+    /// How many values a row holds.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.table.cols()
+    }
+
+    /// Whether passes read their rows of it from disk, best ahead of the layer that needs them.
+    #[must_use]
+    pub fn on_disk(&self) -> bool {
+        self.on_disk
+    }
+}
+
+/// Reads `tables`, all that a model in `files` looks rows up in, into memory beside its work, where they
+/// take at most half of what is free. Elsewhere they stay on disk, and the threads of [`reading_ahead`]
+/// start, so that a caller that later keeps to one CPU leaves them the others.
+pub fn settle<'t, 'a: 't>(
+    files: &ModelFiles,
+    tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
+) {
+    settle_in(host::available(), files, tables);
+}
+
+/// [`settle`] with `free` bytes of memory.
+fn settle_in<'t, 'a: 't>(
+    free: Option<Bytes>,
+    files: &ModelFiles,
+    tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
+) {
+    let mut tables: Vec<_> = tables.into_iter().collect();
+    let bytes: usize = tables.iter().map(|its| its.table.bytes().len()).sum();
+    if bytes == 0 {
+        return;
+    }
+    if free.is_some_and(|free| bytes <= free.0 / 2) {
+        for its in &mut tables {
+            its.on_disk = files.read_ahead(its.table.bytes()).is_none();
+        }
+    }
+    if tables.iter().any(|its| its.on_disk) {
+        let gib = bytes >> 30;
+        tracing::info!(
+            "tables of {gib} GiB stay on disk, as memory is short: new text decodes slower"
+        );
+        LazyLock::force(&READ_AHEAD);
+    }
+}
+
 /// The rows tokens look up in one of a model's tables, a row for each look-up.
 #[derive(Clone, Copy, Debug)]
 pub struct Lookup<'m> {
     /// Which of the model's tables it is, as traces number them.
     pub index: usize,
-    pub table: &'m Table<'m>,
+    pub table: &'m LookupTable<'m>,
     pub rows: &'m [usize],
 }
 
@@ -146,7 +207,7 @@ impl Lookup<'_> {
     pub fn decode(&self, out: &mut [f32]) {
         let Self { index, table, rows } = *self;
         probes::look_up_start(index, rows.len());
-        decode(table, rows, |row| row, out);
+        decode(&table.table, rows, |row| row, out);
         probes::look_up_done(index);
     }
 
@@ -173,6 +234,7 @@ impl Lookup<'_> {
         Self: 's,
     {
         let Self { index, table, rows } = self;
+        let table = &table.table;
         let pages = (table.bytes().len() / table.rows().max(1)).div_ceil(host::page());
         let most = (PAGES_A_READ / pages.max(1)).max(1);
         // A short pass soon reaches the layer that reads them, so its few are read side by side.

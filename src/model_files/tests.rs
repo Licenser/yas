@@ -224,27 +224,19 @@ proptest! {
     }
 }
 
-/// A tensor is read ahead where half of the memory available holds it, from wherever it lies in
-/// its shard; a name the model lacks reads nothing.
+/// A tensor's bytes are read ahead from wherever they lie in its shard, those outside the model's files
+/// never.
 #[test]
-fn a_tensor_is_read_ahead_where_half_the_memory_holds_it() {
+fn a_tensors_bytes_are_read_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let long = vec![1.0; READ_AHEAD / size_of::<f32>() + 1];
     let tensors = [f32_tensor("short", &[2.0]), f32_tensor("long", &long)];
     let model = ModelFiles::open(&write(dir.path(), "model.gguf", &gguf(&[], &tensors))).unwrap();
-    let bytes = long.len() * size_of::<f32>();
-    for (name, available, read) in [
-        ("long", 2 * bytes, true),
-        ("long", 2 * bytes - 1, false),
-        ("short", 2 * bytes, true),
-        ("absent", 2 * bytes, false),
-    ] {
-        let reading = model.read_ahead(name, Bytes(available));
-        assert_eq!(reading.is_some(), read, "{name} in {available}");
-        if let Some(reading) = reading {
-            reading.join().unwrap().unwrap();
-        }
+    for name in ["short", "long"] {
+        let bytes = model.tensor(name).unwrap().mapped().unwrap();
+        model.read_ahead(bytes).unwrap().join().unwrap().unwrap();
     }
+    assert!(model.read_ahead(&[0; 4]).is_none());
 }
 
 /// Another file's layer takes the place of the model's, also where they name other tensors, and
