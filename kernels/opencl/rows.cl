@@ -426,8 +426,9 @@ KERNEL void likeliest(__global float* restrict logits, __global const float* res
     }
 }
 
-// The logits a thread of part_likeliest holds at most, and the most tokens the kernel picks of a part.
+// The logits a thread of find_likeliest holds at most, the warps that call it, and the most tokens they pick of a part.
 #define LIKELIEST_HELD 16
+#define LIKELIEST_WARPS 8
 #define MOST_LIKELIEST 128
 
 // The highest key of the logits `order` of a thread, the j-th at `first + step * j` of its row, and in `at` which.
@@ -441,17 +442,12 @@ inline ulong own_highest(const uint* order, int first, int step, int* at) {
     return own == 0u ? 0ul : (ulong)own << 32 | ~(uint)(first + step * *at);
 }
 
-// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a
-// row, highest first and zeros past the last, into its place in `keys`; as likeliest_key makes them.
-// A round finds one key. Blocks of 256 threads.
-KERNEL void part_likeliest(__global const float* restrict logits, int n, int most,
-                           __global ulong* restrict keys) {
-    // The warps' highest in this round, beside those of the round before, which slower threads may
-    // still read.
-    __local ulong highest_of[2][8];
-    __local ulong found[MOST_LIKELIEST];
+// Has a block of LIKELIEST_WARPS warps write the keys of the `most` likeliest of the logits its part of
+// `row` holds, `n` in all, to `found`, highest first and zeros past the last; as likeliest_key makes
+// them. A round finds one key. `highest_of` holds two rounds' keys of the warps.
+inline void find_likeliest(__global const float* row, int n, int most, __local ulong* highest_of,
+                           __local ulong* found) {
     const int thread = threadIdx_x;
-    __global const float* row = logits + (size_t)blockIdx_y * n;
     const int first = blockIdx_x * blockDim_x + thread, step = gridDim_x * blockDim_x;
     uint order[LIKELIEST_HELD];
     for (int j = 0; j < LIKELIEST_HELD; ++j) {
@@ -462,13 +458,15 @@ KERNEL void part_likeliest(__global const float* restrict logits, int n, int mos
     ulong own = own_highest(order, first, step, &own_at);
     for (int round = 0; round < most; ++round) {
         const ulong highest = warp_max_ul(own);
+        // This round's lie beside those of the round before, which slower threads may still read.
+        __local ulong* round_of = highest_of + round % 2 * LIKELIEST_WARPS;
         if (LANE == 0) {
-            highest_of[round % 2][WARP] = highest;
+            round_of[WARP] = highest;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         ulong top = 0ul;
-        for (int w = 0; w < 8; ++w) {
-            top = max(top, highest_of[round % 2][w]);
+        for (int w = 0; w < LIKELIEST_WARPS; ++w) {
+            top = max(top, round_of[w]);
         }
         if (thread == 0) {
             found[round] = top;
@@ -481,8 +479,17 @@ KERNEL void part_likeliest(__global const float* restrict logits, int n, int mos
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (thread < most) {
-        keys[((size_t)blockIdx_y * gridDim_x + blockIdx_x) * most + thread] = found[thread];
+}
+
+// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a
+// row, as find_likeliest gives them, into its place in `keys`. Blocks of 256 threads.
+KERNEL void part_likeliest(__global const float* restrict logits, int n, int most,
+                           __global ulong* restrict keys) {
+    __local ulong highest_of[2 * LIKELIEST_WARPS];
+    __local ulong found[MOST_LIKELIEST];
+    find_likeliest(logits + (size_t)blockIdx_y * n, n, most, highest_of, found);
+    if (threadIdx_x < most) {
+        keys[((size_t)blockIdx_y * gridDim_x + blockIdx_x) * most + threadIdx_x] = found[threadIdx_x];
     }
 }
 

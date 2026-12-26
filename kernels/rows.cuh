@@ -502,19 +502,15 @@ extern "C" __global__ void __launch_bounds__(256) likeliest(float* __restrict__ 
     }
 }
 
-// The logits a thread of part_likeliest holds at most, and the most tokens the kernel picks of a part.
-constexpr int LIKELIEST_HELD = 16, MOST_LIKELIEST = 128;
+// The logits a thread of find_likeliest holds at most, the warps that call it, and the most tokens they pick of a part.
+constexpr int LIKELIEST_HELD = 16, LIKELIEST_WARPS = 8, MOST_LIKELIEST = 128;
 
-// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a row, highest first
-// and zeros past the last, into its place in `keys`; as likeliest_key makes them. A round finds one key. Blocks of 256
-// threads.
-extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __restrict__ logits, int n, int most,
-                                                                 unsigned long long* __restrict__ keys) {
-    constexpr int WARPS = 8;
-    // The warps' highest in this round, beside those of the round before, which slower threads may still read.
-    __shared__ unsigned long long highest_of[2][WARPS], found[MOST_LIKELIEST];
+// Has a block of LIKELIEST_WARPS warps write the keys of the `most` likeliest of the logits its part of `row` holds, `n` in
+// all, to `found`, highest first and zeros past the last; as likeliest_key makes them. A round finds one key.
+__device__ __forceinline__ void find_likeliest(const float* row, int n, int most,
+                                               unsigned long long (&highest_of)[2][LIKELIEST_WARPS],
+                                               unsigned long long* found) {
     const int thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
-    const float* row = logits + static_cast<size_t>(blockIdx.y) * n;
     const int first = blockIdx.x * blockDim.x + thread, step = gridDim.x * blockDim.x;
     unsigned order[LIKELIEST_HELD];
     float value[LIKELIEST_HELD];
@@ -542,13 +538,14 @@ extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __
     unsigned long long own = own_highest();
     for (int round = 0; round < most; ++round) {
         const unsigned long long highest = warp_max(own);
+        // The warps' highest in this round lie beside those of the round before, which slower threads may still read.
         if (lane == 0) {
             highest_of[round % 2][warp] = highest;
         }
         __syncthreads();
         unsigned long long top = 0ull;
 #pragma unroll
-        for (int w = 0; w < WARPS; ++w) {
+        for (int w = 0; w < LIKELIEST_WARPS; ++w) {
             top = max(top, highest_of[round % 2][w]);
         }
         if (thread == 0) {
@@ -563,8 +560,16 @@ extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __
         }
     }
     __syncthreads();
-    if (thread < most) {
-        keys[(static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * most + thread] = found[thread];
+}
+
+// Block (part, row): the keys of the `most` likeliest of the logits its part of the row holds, `n` a row, as
+// find_likeliest gives them, into its place in `keys`. Blocks of 256 threads.
+extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __restrict__ logits, int n, int most,
+                                                                 unsigned long long* __restrict__ keys) {
+    __shared__ unsigned long long highest_of[2][LIKELIEST_WARPS], found[MOST_LIKELIEST];
+    find_likeliest(logits + static_cast<size_t>(blockIdx.y) * n, n, most, highest_of, found);
+    if (threadIdx.x < most) {
+        keys[(static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * most + threadIdx.x] = found[threadIdx.x];
     }
 }
 
