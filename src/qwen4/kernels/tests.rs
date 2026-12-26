@@ -1,8 +1,8 @@
 #[cfg(feature = "arc")]
 use super::NORM_WARPS;
 use super::{
-    BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Projections, ROUTE_SHAPE, ReadShape, Route,
-    RouteShape, SharedGates, Source, Write,
+    BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Persistent, Projections, ROUTE_SHAPE,
+    ReadShape, Route, RouteShape, SharedGates, Source, Write,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -610,8 +610,8 @@ proptest! {
         let pairs = SHAPES.into_iter().flat_map(|shape| UPS.map(|kind| (shape, kind)));
         let reads = pairs
             .filter_map(|(shape, kind)| {
-                let (function, reads) = kernels.write_read(WeightType::of(kind), shape, tokens)?;
-                let fits = shape.blocks(down_rows(shape)) <= kernels.resident(function, shape);
+                let (read, reads) = kernels.write_read(WeightType::of(kind), shape, tokens)?;
+                let fits = shape.blocks(down_rows(shape)) <= kernels.resident(read);
                 fits.then_some((shape, kind, reads.picks))
             })
             .collect::<Vec<_>>();
@@ -921,7 +921,8 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         let mut launch = gpu.launcher(
             kernels
                 .persistent_read(matrices[1].kind(), shape, 1)
-                .unwrap(),
+                .unwrap()
+                .function,
         );
         launch
             .arg(&*streams)
@@ -963,7 +964,8 @@ fn runs_at_once(kernels: &Kernels, shape: ReadShape, down_rows: usize) -> bool {
                 .chain(routed)
         })
         .flatten()
-        .all(|function| shape.blocks(down_rows) <= kernels.resident(function, shape))
+        .map(|function| Persistent { function, shape })
+        .all(|read| shape.blocks(down_rows) <= kernels.resident(read))
 }
 
 /// The types of router the routed read has kernels for.

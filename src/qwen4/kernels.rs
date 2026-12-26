@@ -134,6 +134,13 @@ impl ReadShape {
     }
 }
 
+/// A kernel that reads streams of `shape` in one launch.
+#[derive(Clone, Copy, Debug)]
+struct Persistent<'k> {
+    function: &'k Function,
+    shape: ReadShape,
+}
+
 /// The projections of a hyper-connection's read in a GPU's memory: that to the streams' injections
 /// in `inject`, or else in the rows of `down` after the bottleneck's.
 #[derive(Clone, Copy, Debug)]
@@ -623,14 +630,13 @@ impl<'g> Kernels<'g> {
     ) -> bool {
         ReadShape::through(by, dim, copies).is_some_and(|shape| {
             (self.persistent_read(by.up.kind(), shape, tokens))
-                .is_some_and(|read| self.persists(by, shape, read))
+                .is_some_and(|read| self.persists(by, read))
         })
     }
 
-    /// Whether the persistent kernel `function` for `shape` reads streams through `by`, all its blocks at
-    /// once.
-    fn persists(&self, by: Projections, shape: ReadShape, function: &Function) -> bool {
-        let Projections { down, up, inject } = by;
+    /// Whether the persistent kernel `read` reads streams through `by`, all its blocks at once.
+    fn persists(&self, by: Projections, read: Persistent) -> bool {
+        let (Projections { down, up, inject }, shape) = (by, read.shape);
         let (width, copies) = (shape.copies * shape.dim, shape.copies);
         let injects = |m: &GpuMatrix| {
             m.kind() == Some(WeightType::BF16) && (m.cols(), m.rows()) == (width, copies)
@@ -640,7 +646,7 @@ impl<'g> Kernels<'g> {
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= shape.rank
             && inject.is_none_or(injects)
-            && shape.blocks(down.rows()) <= self.resident(function, shape)
+            && shape.blocks(down.rows()) <= self.resident(read)
     }
 
     /// Names the reads of `copies` streams of `dim` values through `by` where
@@ -860,13 +866,14 @@ impl<'g> Kernels<'g> {
         up: Option<WeightType>,
         shape: ReadShape,
         tokens: usize,
-    ) -> Option<&Function> {
+    ) -> Option<Persistent<'_>> {
         let reads = self.reads_through(up, shape)?;
-        match tokens {
-            1 => reads.one.as_ref(),
-            2..=PERSIST_TOKENS => Some(&reads.few),
-            _ => None,
-        }
+        let function = match tokens {
+            1 => reads.one.as_ref()?,
+            2..=PERSIST_TOKENS => &reads.few,
+            _ => return None,
+        };
+        Some(Persistent { function, shape })
     }
 
     /// The kernel that adds a write to the streams of `shape` for `tokens` tokens and reads them through an
@@ -876,14 +883,15 @@ impl<'g> Kernels<'g> {
         up: Option<WeightType>,
         shape: ReadShape,
         tokens: usize,
-    ) -> Option<(&Function, &WriteReads<Function>)> {
+    ) -> Option<(Persistent<'_>, &WriteReads<Function>)> {
         let (up, mut reads) = (up?, self.write_reads.iter());
         let (.., reads) = reads.find(|(read, kind, _)| (*read, *kind) == (shape, up))?;
-        match tokens {
-            1 => Some((&reads.one, reads)),
-            2..=PERSIST_TOKENS => Some((&reads.few, reads)),
-            _ => None,
-        }
+        let function = match tokens {
+            1 => &reads.one,
+            2..=PERSIST_TOKENS => &reads.few,
+            _ => return None,
+        };
+        Some((Persistent { function, shape }, reads))
     }
 
     /// Whether [`Kernels::hyper_read_persistent`] adds the write of a block's output to the streams of
@@ -902,15 +910,14 @@ impl<'g> Kernels<'g> {
         let Some(shape) = ReadShape::through(by, dim, copies) else {
             return false;
         };
-        let Some((function, reads)) = self.write_read(by.up.kind(), shape, tokens) else {
+        let Some((read, reads)) = self.write_read(by.up.kind(), shape, tokens) else {
             return false;
         };
         let from = match picks {
             None => reads.summed,
             Some(picks) => reads.parts.filter(|_| picks == reads.picks),
         };
-        from.is_some_and(|from| TokenCount::of(tokens) >= from)
-            && self.persists(by, shape, function)
+        from.is_some_and(|from| TokenCount::of(tokens) >= from) && self.persists(by, read)
     }
 
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels
@@ -938,11 +945,37 @@ impl<'g> Kernels<'g> {
         dim: usize,
         copies: usize,
         eps: f32,
+        rows: Option<&mut Slice<u8>>,
+    ) -> Result<HyperRead, GpuError> {
+        let shape = ReadShape::through(by, dim, copies).expect("a down projection in rows");
+        let (up, tokens) = (by.up.kind(), streams.len() / (copies * dim));
+        let read = match &streams {
+            Source::Settled(_) => self.persistent_read(up, shape, tokens),
+            Source::Writing(_, write) => (self.write_read(up, shape, tokens))
+                .filter(|(_, reads)| match write.out {
+                    BlockOutput::Summed(_) => true,
+                    BlockOutput::Parts(parts) => parts.picked.len() == tokens * reads.picks * dim,
+                })
+                .map(|(read, _)| read),
+        };
+        let read = read.expect("a kernel for the shape, types and tokens");
+        self.read_by(read, streams, norm, by, eps, rows)
+    }
+
+    /// [`Kernels::hyper_read_persistent`] by the kernel `read`.
+    fn read_by(
+        &self,
+        read: Persistent,
+        streams: Source,
+        norm: &Slice<f32>,
+        by: Projections,
+        eps: f32,
         mut rows: Option<&mut Slice<u8>>,
     ) -> Result<HyperRead, GpuError> {
-        let Projections { down, up, inject } = by;
+        assert!(self.persists(by, read), "blocks that all run at once");
+        let (Projections { down, up, inject }, shape) = (by, read.shape);
+        let ReadShape { copies, dim, .. } = shape;
         let (width, down_rows) = (copies * dim, down.rows());
-        let shape = ReadShape::through(by, dim, copies).expect("a down projection in rows");
         assert_eq!(norm.len(), width, "a weight a value");
         assert!(streams.len().is_multiple_of(width), "whole tokens");
         let tokens = streams.len() / width;
@@ -950,17 +983,6 @@ impl<'g> Kernels<'g> {
             Source::Settled(_) => None,
             Source::Writing(_, write) => Some(*write),
         };
-        let function = match &write {
-            None => self.persistent_read(up.kind(), shape, tokens),
-            Some(write) => (self.write_read(up.kind(), shape, tokens))
-                .filter(|(_, reads)| match write.out {
-                    BlockOutput::Summed(_) => true,
-                    BlockOutput::Parts(parts) => parts.picked.len() == tokens * reads.picks * dim,
-                })
-                .map(|(function, _)| function),
-        };
-        let function = (function.filter(|function| self.persists(by, shape, function)))
-            .expect("a kernel for the shape, types and tokens, whose blocks all run at once");
         let write = write.map(|write| WriteArgs::of(&write, tokens, dim, copies));
         if let Some(rows) = rows.as_deref_mut() {
             int8_rows(rows, tokens * dim, dim);
@@ -984,9 +1006,9 @@ impl<'g> Kernels<'g> {
         let sizes = [down_rows, blocks].map(int);
         let count = int(tokens);
         let shared = (self.reads_through(up.kind(), shape)).and_then(|reads| reads.shared);
-        let config = self.cooperative(function, shape, shared.map_or(0, |shared| shared(tokens)));
+        let config = self.cooperative(read, shared.map_or(0, |shared| shared(tokens)));
         let bytes = weights.iter().chain(&inject).map(View::len).sum();
-        let mut launch = self.gpu.launcher(function);
+        let mut launch = self.gpu.launcher(read.function);
         match streams {
             Source::Settled(streams) => launch.arg(streams),
             Source::Writing(streams, _) => launch.arg(streams),
@@ -1063,22 +1085,21 @@ impl<'g> Kernels<'g> {
         };
         self.reads_persistent(by, dim, copies, 1)
             && router.cols() == dim
-            && (self.routed_read(by.up.kind(), router.kind(), shape)).is_some_and(|function| {
-                read.blocks(by.down.rows()) <= self.resident(function, read)
-            })
+            && (self.routed_read(by.up.kind(), router.kind(), shape))
+                .is_some_and(|routed| read.blocks(by.down.rows()) <= self.resident(routed))
     }
 
-    /// Blocks of a persistent kernel `function` for `shape` the GPU runs at once.
-    fn resident(&self, function: &Function, shape: ReadShape) -> usize {
-        self.gpu.blocks_at_once(function, shape.threads()) as usize
+    /// Blocks of the persistent kernel `read` the GPU runs at once.
+    fn resident(&self, read: Persistent) -> usize {
+        self.gpu.blocks_at_once(read.function, read.shape.threads()) as usize
     }
 
-    /// The launch of a persistent kernel `function` for `shape` in as many blocks as the GPU runs at
-    /// once, each with `shared` bytes of shared memory beside what the kernel declares.
-    fn cooperative(&self, function: &Function, shape: ReadShape, shared: u32) -> LaunchConfig {
-        let threads = shape.threads();
+    /// The launch of the persistent kernel `read` in as many blocks as the GPU runs at once, each with
+    /// `shared` bytes of shared memory beside what the kernel declares.
+    fn cooperative(&self, read: Persistent, shared: u32) -> LaunchConfig {
+        let threads = read.shape.threads();
         LaunchConfig {
-            grid_dim: (self.gpu.blocks_at_once(function, threads), 1, 1),
+            grid_dim: (self.gpu.blocks_at_once(read.function, threads), 1, 1),
             block_dim: (threads, 1, 1),
             shared_mem_bytes: shared,
         }
@@ -1106,9 +1127,13 @@ impl<'g> Kernels<'g> {
         up: Option<WeightType>,
         router: Option<WeightType>,
         shape: RouteShape,
-    ) -> Option<&Function> {
+    ) -> Option<Persistent<'_>> {
         let reads = self.reads_through(up, shape.read)?;
-        (reads.routed.as_ref()?.by(router?)).filter(|_| shape == ROUTE_SHAPE)
+        let function = (reads.routed.as_ref()?.by(router?)).filter(|_| shape == ROUTE_SHAPE)?;
+        Some(Persistent {
+            function,
+            shape: shape.read,
+        })
     }
 
     /// A token's persistent read, then the bits of its mix's product with `router` and its route.
@@ -1151,7 +1176,7 @@ impl<'g> Kernels<'g> {
             experts: router.rows(),
             used,
         };
-        let function = (self.routed_read(up.kind(), router.kind(), shape))
+        let read = (self.routed_read(up.kind(), router.kind(), shape))
             .expect("a kernel for the shape routes_in_read takes");
         let blocks = shape.read.blocks(down_rows);
         let row_bytes = shape.read.rows(1).expect("ROUTE_SHAPE reads in int8");
@@ -1169,7 +1194,7 @@ impl<'g> Kernels<'g> {
         };
         let matrices = [down.bytes(), up.bytes(), router.bytes()];
         let sizes = [down_rows, blocks].map(int);
-        let mut launch = self.gpu.launcher(function);
+        let mut launch = self.gpu.launcher(read.function);
         launch
             .arg(streams)
             .arg(norm)
@@ -1193,7 +1218,7 @@ impl<'g> Kernels<'g> {
             launch.arg(size);
         }
         launch.arg(&eps);
-        let config = self.cooperative(function, shape.read, 0);
+        let config = self.cooperative(read, 0);
         let bytes = matrices.iter().map(View::len).sum();
         self.gpu.timed(c"hyper_read_routed", bytes, || {
             // SAFETY: the blocks read what the blocks wrote before the barrier or ticket they
