@@ -351,6 +351,31 @@ constexpr int DOWN_STEP = 2048;
 // Most tokens a launch of the persistent read's few-token kernels takes.
 constexpr int PERSIST_TOKENS = 8;
 
+// How a read hands values from one step to the next.
+struct Handing {
+    // Copies that the blocks write of the projections and of the streams' int8 rows and share out: a load that all
+    // blocks make at once takes an A40 over 2000 cycles.
+    int projected, rows;
+    // Whether the weights of the up projection load before the blocks wait for the projections.
+    bool early;
+};
+
+// The host makes room for these copies in every int8 read.
+constexpr int PROJECTED_COPIES = 8, ROW_COPIES = 2;
+
+// The handing of a read of streams of `dim` for at most `most` tokens through `Up`, `joined` to the write before it, by
+// an A40's timings and a 2080 Ti's for a few tokens of 2048. A few tokens' rows of 2560 leave no registers for copies.
+// TODO: build both forms and let `yas tune` time them a token count, as `src/gpu/tiles.rs` does the int8 tiles' forms:
+// on a 2080 Ti the write and read through Q8_0 take 4 tokens 24.7 us with copies and 23.4 without, 2 18.4 and 21.0.
+template <typename Up>
+__host__ __device__ constexpr Handing handing(int dim, bool apart, bool joined, int most) {
+    const bool bytes = std::is_same_v<Up, Q8_0Levels>;
+    if (most > 1 && (dim > 2048 || (joined && bytes))) {
+        return {1, 1, false};
+    }
+    return {PROJECTED_COPIES, ROW_COPIES, most > 1 || !bytes || (dim > 2048 && !apart)};
+}
+
 // Warp t of block 8c + w, for each stream c of each token t: the sum of squares warp w of `norm_rows` adds, into
 // `sums[8 (copies t + c) + w]`; every thread runs `meanwhile` once its loads are out.
 template <int DIM>
@@ -384,10 +409,11 @@ __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ stre
 }
 
 // The block's rows of the down projection, a warp's step of DOWN_STEP columns each, as `single_product` sums them: the
-// int8 row `x_row` staged in shared memory, the rows' weights loading behind it, and each row's steps summed in order.
-template <int WARPS, int WIDTH>
+// int8 row `x_row` staged in shared memory, the rows' weights loading behind it, and each row's steps summed in order,
+// into `projected` and, where the read has more than one, the `PROJECTED` `copies` of it.
+template <int WARPS, int WIDTH, int PROJECTED>
 __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down, const uint8_t* x_row, float* projected,
-                                             int down_rows) {
+                                             float* copies, int down_rows) {
     __shared__ int4 staged[WIDTH / 16];
     __shared__ __align__(16) float x_scales[WIDTH / 32];
     __shared__ float4 steps_of[WARPS][32];
@@ -448,6 +474,9 @@ __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down,
         if (lane == 0) {
             projected[row] = sum;
         }
+        if (PROJECTED > 1 && lane < PROJECTED) {
+            copies[lane * down_rows + row] = sum;
+        }
     }
 }
 
@@ -507,18 +536,21 @@ __device__ __forceinline__ void load_up(const typename Up::Block* __restrict__ u
 }
 
 // The mix of columns 32 * blockIdx.x on, as `hyper_read_up` gives it: hyper_low's int8 row of `projected`, each copy's
-// gates of the columns through `up`, and the mean of the gated `normed` streams.
-template <typename Up, int COPIES, int DIM, int RANK>
+// gates of the columns through `up`, whose words `early` holds with EARLY, and the mean of the gated `normed` streams.
+template <bool EARLY, typename Up, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void persist_mix(const float* projected, const typename Up::Block* __restrict__ up,
-                                            const float (&normed)[COPIES][32], float* __restrict__ mixed,
-                                            uint8_t* __restrict__ rows) {
+                                            typename Up::Words& early, const float (&normed)[COPIES][32],
+                                            float* __restrict__ mixed, uint8_t* __restrict__ rows) {
     using Rows = UpRows<COPIES, RANK>;
     __shared__ __align__(16) uint8_t low[int8_row_bytes(RANK)];
     __shared__ float sums[Rows::SUMS][32];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first = 32 * blockIdx.x, col = Rows::col(warp, lane);
     const bool works = warp < Rows::WARPS;
-    typename Up::Words w;
-    load_up<Up, COPIES, DIM, RANK>(up, w);
+    typename Up::Words own;
+    typename Up::Words& w = EARLY ? early : own;
+    if constexpr (!EARLY) {
+        load_up<Up, COPIES, DIM, RANK>(up, own);
+    }
     if (warp < RANK / 32) {
         round_group(silu(__ldcg(projected + 32 * warp + lane) / COPIES), low, RANK, warp, lane);
     }
@@ -574,10 +606,11 @@ struct FewShared {
 };
 
 // The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of `x_row`,
-// ROUND at a time, into its row of `projected`: the rows' weights load once and stay in registers.
-template <int ROUND, int WARPS, int WIDTH, typename Shared>
+// ROUND at a time, into its row of `projected` and of each copy: the rows' weights load once and stay in registers.
+template <int ROUND, int WARPS, int WIDTH, int PROJECTED, typename Shared>
 __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ down, const uint8_t* x_row,
-                                                 float* projected, int down_rows, int tokens, Shared& shared) {
+                                                 float* projected, float* copies, int down_rows, int tokens,
+                                                 Shared& shared) {
     constexpr int STEPS = WIDTH / DOWN_STEP, LEVELS = Shared::LEVELS, CHUNKS = Shared::CHUNKS, THREADS = 32 * WARPS;
     constexpr int LOADS = (ROUND * CHUNKS + THREADS - 1) / THREADS;
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -666,23 +699,30 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
             if (lane == 0) {
                 projected[static_cast<size_t>(first + p) * down_rows + row] = sum;
             }
+            if (PROJECTED > 1 && lane < PROJECTED) {
+                copies[static_cast<size_t>(lane * tokens + first + p) * down_rows + row] = sum;
+            }
         }
     }
 }
 
 // The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, ROUND at a time; `held` puts
 // their normed streams in shared memory, a token's row of `projected` is `stride` floats, and `up` loads once.
-template <int ROUND, typename Up, int COPIES, int DIM, int RANK, typename Shared>
+template <int ROUND, bool EARLY, typename Up, int COPIES, int DIM, int RANK, typename Shared>
 __device__ __forceinline__ void persist_mix_few(const float* projected, const typename Up::Block* __restrict__ up,
-                                                const auto& held, float* __restrict__ mixed,
-                                                uint8_t* __restrict__ rows, int stride, int tokens, Shared& shared) {
+                                                typename Up::Words& early, const auto& held,
+                                                float* __restrict__ mixed, uint8_t* __restrict__ rows, int stride,
+                                                int tokens, Shared& shared) {
     using Rows = UpRows<COPIES, RANK>;
     constexpr int GROUPS = RANK / 32, TURNS = (ROUND * GROUPS + Rows::WARPS - 1) / Rows::WARPS;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first_col = 32 * blockIdx.x;
     const int col = Rows::col(warp, lane);
     const bool works = warp < Rows::WARPS;
-    typename Up::Words w;
-    load_up<Up, COPIES, DIM, RANK>(up, w);
+    typename Up::Words own;
+    typename Up::Words& w = EARLY ? early : own;
+    if constexpr (!EARLY) {
+        load_up<Up, COPIES, DIM, RANK>(up, own);
+    }
     held(shared.mixing);
     for (int first = 0; first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first);
@@ -831,7 +871,8 @@ __device__ __forceinline__ void persist_write_sums(const auto& write, float* sum
 }
 
 // `tokens` tokens' hyper reads after the `write` that waits, the bits of norm_rows, single_product and hyper_read_up;
-// with APART their products with `inject` go to `injected`, summed behind the norms' `sums`. Returns the sense.
+// with APART their products with `inject` go to `injected`, summed behind the norms' `sums`, and the copies of the
+// projections lie last there. Returns the sense.
 template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           const float* __restrict__ weight,
@@ -843,6 +884,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           unsigned* arrived, int down_rows, int blocks, float eps,
                                                           int tokens, const Write& write = {}) {
     constexpr int WIDTH = COPIES * DIM, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS, PARTS = DIM / 32;
+    constexpr Handing HANDING = handing<Up>(DIM, APART, Write::ADDS, MOST);
     static_assert(WIDTH % DOWN_STEP == 0 && WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
     static_assert(WIDTH / 16 + WIDTH / 128 <= 2 * WAITER, "a token's int8 row staged in two loads a thread");
@@ -903,6 +945,8 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
         persist_norm_sums<DIM>(streams, sums, COPIES, tokens, [] {});
     }
     float* parts = sums + NORM_WARPS * COPIES * tokens;
+    float* copies = parts + (APART ? COPIES * PARTS * tokens : 0);
+    const size_t row_bytes = int8_row_bytes(WIDTH);
     grid_barrier(arrived, sense, blocks, WAITER);
     if (holds) {
         float part[HELD];
@@ -919,7 +963,8 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             const int t = token_of(k), c = copy_of(k);
             if (t < tokens) {
                 values[k] = values[k] * rsqrtf(warp_sum(part[k]) / DIM + eps) * scales[k];
-                round_group(values[k], x_row + t * int8_row_bytes(WIDTH), WIDTH, c * PARTS + b, lane);
+                round_group<HANDING.rows>(values[k], x_row + t * row_bytes, WIDTH, c * PARTS + b, lane,
+                                          tokens * row_bytes);
             }
         }
     }
@@ -954,13 +999,16 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
         }
     }
     grid_barrier(arrived, sense, blocks, WAITER);
+    constexpr int PROJECTED = HANDING.projected;
+    const uint8_t* own_rows = x_row + b % HANDING.rows * tokens * row_bytes;
     if constexpr (MOST == 1) {
-        persist_down<WARPS, WIDTH>(down, x_row, projected, down_rows);
+        persist_down<WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows);
     } else {
         if (tokens <= 2) {
-            persist_down_few<2, WARPS, WIDTH>(down, x_row, projected, down_rows, tokens, shared);
+            persist_down_few<2, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows, tokens, shared);
         } else {
-            persist_down_few<PERSIST_ROUND, WARPS, WIDTH>(down, x_row, projected, down_rows, tokens, shared);
+            persist_down_few<PERSIST_ROUND, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows,
+                                                                     tokens, shared);
         }
     }
     // The waiting warp of a block an injection joins its parts.
@@ -975,16 +1023,26 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             injected[b] = sum;
         }
     }
+    constexpr bool EARLY = HANDING.early;
+    typename Up::Words early;
+    if (EARLY && b < PARTS) {
+        load_up<Up, COPIES, DIM, RANK>(up, early);
+    }
     grid_barrier(arrived, sense, blocks, WAITER);
     if (b < PARTS) {
+        const float* own = projected;
+        if constexpr (PROJECTED > 1) {
+            own = copies + static_cast<size_t>(b % PROJECTED * tokens) * down_rows;
+        }
         if constexpr (MOST == 1) {
-            persist_mix<Up, COPIES, DIM, RANK>(projected, up, shared.normed[0], mixed, rows);
+            persist_mix<EARLY, Up, COPIES, DIM, RANK>(own, up, early, shared.normed[0], mixed, rows);
         } else {
             if (tokens <= 2) {
-                persist_mix_few<2, Up, COPIES, DIM, RANK>(projected, up, held, mixed, rows, down_rows, tokens, shared);
+                persist_mix_few<2, EARLY, Up, COPIES, DIM, RANK>(own, up, early, held, mixed, rows, down_rows, tokens,
+                                                                 shared);
             } else {
-                persist_mix_few<PERSIST_ROUND, Up, COPIES, DIM, RANK>(projected, up, held, mixed, rows, down_rows,
-                                                                      tokens, shared);
+                persist_mix_few<PERSIST_ROUND, EARLY, Up, COPIES, DIM, RANK>(own, up, early, held, mixed, rows,
+                                                                             down_rows, tokens, shared);
             }
         }
     }
@@ -1175,6 +1233,7 @@ struct FloatRead {
 
 // A token's read through bf16 `down` and `up`, the bits of norm_rows, matrix_bf16, hyper_low and hyper_mix; each block
 // norms the streams itself; spare blocks warm the L2.
+// TODO: hand on copies of the projections, as `Handing` does for the int8 reads, and time it for one token and a few.
 template <typename Arch, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ streams, const float* __restrict__ weight,
                                                   const uint16_t* __restrict__ down, const uint16_t* __restrict__ up,

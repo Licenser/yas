@@ -65,6 +65,10 @@ const UP_MIX_THREADS: u32 = 128;
 
 /// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
 pub const PERSIST_TOKENS: usize = 8;
+/// Copies that an int8 read keeps of its projections and of the streams' int8 rows: the kernels'
+/// `PROJECTED_COPIES` and `ROW_COPIES`.
+const PROJECTED_COPIES: usize = 8;
+const ROW_COPIES: usize = 2;
 /// The warps of the blocks `norm_rows` sums a stream in: the kernels' `NORM_WARPS`.
 const NORM_WARPS: usize = THREADS as usize / 32;
 
@@ -113,17 +117,20 @@ impl ReadShape {
             .max(self.copies * NORM_WARPS)
     }
 
-    /// Floats that a read of `tokens` tokens hands on between its steps: the norms' sums, and behind them the
-    /// parts of injections of their own, one for each block's 32 columns.
-    const fn sums(self, tokens: usize) -> usize {
+    /// Floats that a read of `tokens` tokens through `down_rows` rows of the down projection hands on between
+    /// its steps: the norms' sums, behind them the parts of injections of their own, one for each block's 32
+    /// columns, and last an int8 read's copies of the projections.
+    const fn sums(self, tokens: usize, down_rows: usize) -> usize {
         let parts = if self.apart { self.dim / 32 } else { 0 };
-        tokens * self.copies * (NORM_WARPS + parts)
+        let copies = if self.floats() { 0 } else { PROJECTED_COPIES };
+        tokens * (self.copies * (NORM_WARPS + parts) + copies * down_rows)
     }
 
-    /// Bytes of the streams' int8 rows of `tokens` tokens, `None` where the blocks multiply floats.
+    /// Bytes of the streams' int8 rows of `tokens` tokens with their copies, `None` where the blocks
+    /// multiply floats.
     fn rows(self, tokens: usize) -> Option<usize> {
         let row = int8_row_bytes(self.copies * self.dim);
-        (!self.floats()).then_some(tokens * row)
+        (!self.floats()).then_some(ROW_COPIES * tokens * row)
     }
 }
 
@@ -968,7 +975,7 @@ impl<'g> Kernels<'g> {
                     .rows(tokens)
                     .map(|bytes| self.gpu.unwritten::<u8>(bytes)))
                 .transpose()?,
-                self.gpu.unwritten::<f32>(shape.sums(tokens))?,
+                self.gpu.unwritten::<f32>(shape.sums(tokens, down_rows))?,
                 (inject.map(|_| self.gpu.unwritten::<f32>(tokens * copies))).transpose()?,
             )
         };
@@ -1154,7 +1161,7 @@ impl<'g> Kernels<'g> {
                 self.gpu.unwritten::<f32>(dim)?,
                 self.gpu.unwritten::<f32>(down_rows)?,
                 self.gpu.unwritten::<u8>(row_bytes)?,
-                self.gpu.unwritten::<f32>(shape.read.sums(1))?,
+                self.gpu.unwritten::<f32>(shape.read.sums(1, down_rows))?,
                 self.gpu.unwritten::<f32>(router.rows())?,
                 self.gpu.unwritten::<u32>(used)?,
                 self.gpu.unwritten::<f32>(used)?,

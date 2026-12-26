@@ -806,6 +806,7 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
              blocks, eps, tokens, &write, &shared);                                                                \
     }
 
+// TODO: hand on copies of the projections and of the int8 rows, as CUDA's `Handing` does, once timed on an Arc card.
 // The reads of `COPIES` streams of `DIM` through a bottleneck of `RANK`, for a single token and for a few, and those
 // that add a write first, of `picks` picked experts a token, with the suffix `apart` where the injections lie so.
 #define PERSISTENT_READS(name, NAME, COPIES, DIM, RANK, APART, picks, apart)                                       \

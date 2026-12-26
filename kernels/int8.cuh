@@ -13,8 +13,11 @@ __host__ __device__ constexpr size_t int8_row_bytes(int cols) {
 }
 
 // A warp, lane `lane` holding `value`: rounds group `group` of the token's `row` of `cols` values to int8 levels,
-// scaled so its largest magnitude is 127, with the group's scale and the sum of the values its levels stand for.
-__device__ __forceinline__ void round_group(float value, uint8_t* row, int cols, int group, int lane) {
+// scaled so its largest magnitude is 127, with the group's scale and the sum of the values its levels stand for, into
+// COPIES of the row that lie `apart` bytes from each other.
+template <int COPIES = 1>
+__device__ __forceinline__ void round_group(float value, uint8_t* row, int cols, int group, int lane,
+                                            size_t apart = 0) {
     float amax = fabsf(value);
     for (int offset = 16; offset > 0; offset /= 2) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
@@ -23,10 +26,17 @@ __device__ __forceinline__ void round_group(float value, uint8_t* row, int cols,
     const int level = amax == 0.0f ? 0 : __float2int_rn(value / scale);
     row[group * 32 + lane] = static_cast<uint8_t>(static_cast<int8_t>(level));
     const float sum = warp_sum(static_cast<float>(level)) * scale;
-    if (lane == 0) {
-        float* scales = reinterpret_cast<float*>(row + cols);
-        scales[group] = scale;
-        scales[cols / 32 + group] = sum;
+#pragma unroll
+    for (int r = 0; r < COPIES; ++r) {
+        uint8_t* copy = row + r * apart;
+        if (r > 0) {
+            copy[group * 32 + lane] = static_cast<uint8_t>(static_cast<int8_t>(level));
+        }
+        if (lane == 0) {
+            float* scales = reinterpret_cast<float*>(copy + cols);
+            scales[group] = scale;
+            scales[cols / 32 + group] = sum;
+        }
     }
 }
 
