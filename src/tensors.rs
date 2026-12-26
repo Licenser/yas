@@ -11,6 +11,13 @@ use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
 use crate::weights::{Made, Weights};
 use std::ops::Range;
 
+/// Whether the tensor `name` holds matrices of routed experts, stacked or one expert's own, as [`Tensors::stack`] finds
+/// them.
+pub(crate) fn of_experts(name: &str) -> bool {
+    let number = || name.split_once(".ffn_")?.1.split('.').nth(1);
+    name.contains("_exps.") || number().is_some_and(|number| number.parse::<usize>().is_ok())
+}
+
 /// Why a tensor is not what a model's settings say.
 #[derive(Debug, thiserror::Error)]
 pub enum TensorError {

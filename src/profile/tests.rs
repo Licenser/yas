@@ -9,8 +9,8 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::lora::Source;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model_files;
-use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::stats::Board;
 use crate::tokens::TokenCount;
 use proptest::collection::{btree_map, vec};
@@ -200,10 +200,11 @@ fn weights_are_told_by_part_and_type() {
         let tensors = [
             tensor("token_embd.weight", NumberFormat::F32, &[4, rows]),
             tensor("blk.0.ffn_up_exps.weight", NumberFormat::F32, &[4, 4, 2]),
-            tensor("blk.1.ffn_up_exps.weight", NumberFormat::F32, &[4, 4, 2]),
+            tensor("blk.1.ffn_up.0.weight", NumberFormat::F32, &[4, 4]),
+            tensor("blk.1.ffn_up.1.weight", NumberFormat::F32, &[4, 4]),
             tensor("blk.0.attn_q.weight", NumberFormat::F16, &[4, 4]),
         ];
-        Weights::of(&model(&[metadata], &tensors)).unwrap()
+        Weights::of(&model(&[metadata], &tensors), |_| true).unwrap()
     };
     let told = files(1, 8);
     let alike: Vec<_> = (told.tensors.iter())
@@ -212,7 +213,7 @@ fn weights_are_told_by_part_and_type() {
     assert_eq!(
         alike,
         [
-            (Part::Experts, NumberFormat::F32, 2, Bytes(256)),
+            (Part::Experts, NumberFormat::F32, 3, Bytes(256)),
             (Part::Tables, NumberFormat::F32, 1, Bytes(128)),
             (Part::Dense, NumberFormat::F16, 1, Bytes(32)),
         ]
@@ -220,6 +221,42 @@ fn weights_are_told_by_part_and_type() {
     assert_eq!(told.layout.len(), 16);
     assert_eq!(told.layout, files(2, 8).layout);
     assert_ne!(told.layout, files(1, 9).layout);
+}
+
+/// The network that drafts is told apart from the model, whether it is a layer in the model's files or a file beside
+/// them, and the model is told the same with and without it.
+#[test]
+fn a_drafter_is_told_apart_from_the_model() {
+    let files = |names: &[&str]| {
+        let metadata = (
+            "general.architecture".to_owned(),
+            model_files::Value::String("nemochonk".to_owned()),
+        );
+        let tensors: Vec<_> = (names.iter())
+            .map(|name| spec(name, NumberFormat::F32, &[4], vec![0; 16]))
+            .collect();
+        model(&[metadata], &tensors)
+    };
+    let apart = |files: &ModelFiles, beside: Option<&ModelFiles>, next| {
+        let (model, drafter) = Weights::apart((files, beside), next).unwrap();
+        let count = |of: &Weights| of.tensors.iter().map(|alike| alike.count).sum::<usize>();
+        let drafter = drafter.map(|of| (count(&of), of.layout));
+        (count(&model), model.layout, drafter)
+    };
+    let trunk = [
+        "token_embd.weight",
+        "blk.0.attn_q.weight",
+        "blk.1.attn_q.weight",
+    ];
+    let layer = ["blk.2.attn_q.weight", "blk.2.ffn_up.0.weight"];
+    let (alone, beside) = (files(&trunk), files(&layer));
+    let whole = files(&[&trunk[..], &layer[..]].concat());
+    let (count, layout, none) = apart(&alone, None, Some("blk.2."));
+    assert_eq!((count, none), (3, None));
+    let within = apart(&whole, None, Some("blk.2."));
+    assert_eq!((within.0, &within.1), (3, &layout));
+    assert_eq!(within.2.as_ref().map(|of| of.0), Some(2));
+    assert_eq!(within, apart(&alone, Some(&beside), None));
 }
 
 /// The passes of an answer of any length fall into the prompt's read, the first step and the rest, none left over.

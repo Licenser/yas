@@ -606,6 +606,13 @@ impl Opened {
         (&self.files, self.drafter.as_ref())
     }
 
+    /// How the names of the tensors of its next-token layer start, where it can have one: its own, or a drafter's that
+    /// joined its files.
+    pub(crate) fn next_layer(&self) -> Option<String> {
+        let layer = self.architecture.next_layer()?;
+        Some(format!("blk.{layer}."))
+    }
+
     /// The files the model is read from, its own first.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.paths()

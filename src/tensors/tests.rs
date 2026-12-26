@@ -1,4 +1,4 @@
-use super::{TensorError, Tensors};
+use super::{TensorError, Tensors, of_experts};
 use crate::gpu::Bytes;
 use crate::lora::Loras;
 use crate::lora::fixture::{Pair, settings, source, stored};
@@ -13,6 +13,26 @@ use proptest::prelude::*;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::iter;
+
+/// Experts' matrices are known in either layout, and no other of a layer's networks is taken for one.
+#[test]
+fn experts_are_known_stacked_and_apart() {
+    let experts = [
+        "blk.3.ffn_up_exps.weight",
+        "blk.3.ffn_up.0.weight",
+        "blk.40.ffn_down.255.weight",
+    ];
+    assert!(experts.into_iter().all(of_experts));
+    let others = [
+        "token_embd.weight",
+        "blk.3.attn_q.weight",
+        "blk.3.ffn_up.weight",
+        "blk.3.ffn_up_shexp.weight",
+        "blk.3.ffn_gate_inp.weight",
+        "blk.3.exp_probs_b.bias",
+    ];
+    assert!(!others.into_iter().any(of_experts));
+}
 
 /// The tensors that are all the f32 tensor `bytes` of `shape`.
 fn one<'a>(shape: &'a Shape, bytes: &'a [u8]) -> Tensors<'a> {

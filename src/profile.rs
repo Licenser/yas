@@ -27,6 +27,7 @@ use crate::quickest::Compared;
 use crate::qwen4::model::Ways;
 use crate::replay::ready::{Opening, OpeningError};
 use crate::stats::Milliseconds;
+use crate::tensors::of_experts;
 use crate::tokenizer::TokenizerError;
 use crate::tokens::TokenCount;
 use decoding::Decoding;
@@ -82,6 +83,7 @@ pub struct Profile {
     machine: Machine,
     options: Options,
     model: Weights,
+    /// The network that can draft: a drafter, or the next-token layer in the model's file.
     drafter: Option<Weights>,
     load: Load,
     gpus: Vec<Card>,
@@ -131,8 +133,7 @@ impl Profile {
         let prompt = decoding::question(opening.prompter())?;
         let text = reading::text(opening.tokenizer())?;
         let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
-        let (model, drafter) = opened.files();
-        let (model, drafter) = (Weights::of(model)?, drafter.map(Weights::of).transpose()?);
+        let (model, drafter) = Weights::apart(opened.files(), opened.next_layer().as_deref())?;
         let cards = opened.cards()?;
         let free = cards
             .0
@@ -323,7 +324,7 @@ enum Part {
 
 impl Part {
     fn of(tensor: &str) -> Self {
-        if tensor.contains("_exps.") {
+        if of_experts(tensor) {
             Self::Experts
         } else if tensor.ends_with("embd.weight") {
             Self::Tables
@@ -334,8 +335,24 @@ impl Part {
 }
 
 impl Weights {
-    fn of(files: &ModelFiles) -> Result<Self, MetadataError> {
-        let mut tensors: Vec<_> = files.tensors().collect();
+    /// Those of the model in `files`, and of the network that drafts: a drafter `beside` it, or the layer in its files
+    /// whose tensors' names start with `next`.
+    fn apart(
+        (files, beside): (&ModelFiles, Option<&ModelFiles>),
+        next: Option<&str>,
+    ) -> Result<(Self, Option<Self>), MetadataError> {
+        let drafts = |name: &str| next.is_some_and(|next| name.starts_with(next));
+        let model = Self::of(files, |name| !drafts(name))?;
+        let drafter = match beside {
+            Some(drafter) => Self::of(drafter, |_| true)?,
+            None => Self::of(files, drafts)?,
+        };
+        Ok((model, Some(drafter).filter(|of| !of.tensors.is_empty())))
+    }
+
+    /// Those of the tensors in `files` whose names are `among` them.
+    fn of(files: &ModelFiles, among: impl Fn(&str) -> bool) -> Result<Self, MetadataError> {
+        let mut tensors: Vec<_> = files.tensors().filter(|(name, _)| among(name)).collect();
         tensors.sort_unstable_by_key(|(name, _)| *name);
         let mut hash = Sha256::new();
         let mut alike: BTreeMap<(Part, String), Alike> = BTreeMap::new();
