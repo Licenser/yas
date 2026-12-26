@@ -52,7 +52,11 @@ struct Shape {
     /// The counts of tokens passes multiplied since they were last looked at.
     asked: BTreeSet<usize>,
     /// Which way is the sooner, by the count of tokens.
-    // TODO: time further ways: blocks of other sizes, and `int8_spread_<type>` with its first chunk ahead.
+    // TODO: time blocks of other sizes.
+    // TODO: time rows whose first chunk loads while the tokens are staged: up to 1.5 us a launch less or 4.7 more, by
+    // weight type and card.
+    // TODO: time Q6_K rows whose neighbouring lanes each load half of their bytes: a 2080 Ti's product of 417 MB takes
+    // 64 us less of 936 at 4 tokens, one of 512 columns 1.7 more.
     ways: Quickest<2>,
 }
 
