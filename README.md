@@ -42,21 +42,28 @@ Strata and Maya on my machine (obviously YMMV).
 | tok/s on an A40                                                           | read 4K | read 16K | generate | 4 at once |
 | ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
 | **DeepSeek** ¹                                                            |         |          |          |           |
-| [yas 0.3.4](https://www.myaibenchmark.com/runs/cg68ff93e8q4)              |   2,149 |    3,062 |       70 |        59 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/dk8i0ap95t1z)              |   2,166 |    3,056 |       72 |        61 |
 | [Maya 1.2.39](https://www.myaibenchmark.com/runs/3p7c5xhgt7ef)            |     512 |    1,706 |       38 |        35 |
 | **Qwen4** ²                                                               |         |          |          |           |
-| [yas 0.3.4](https://www.myaibenchmark.com/runs/rvjhxxtuc44s)              |   7,289 |    8,135 |      205 |       204 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/nhuk00hag7sg)              |   7,321 |    8,188 |      207 |       208 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/bi1dzis8rsx9), .aether ⁶   |   6,663 |    7,118 |      187 |       182 |
 | [Strata 0.2.40](https://www.myaibenchmark.com/runs/y3nxhq7u5n6w)          |   5,079 |    5,815 |      169 |       164 |
 | [Maya 1.2.39](https://www.myaibenchmark.com/runs/nngrn5zeu6mb) ⁴          |   3,901 |    4,257 |      127 |       114 |
 | **Flash-Next** ³                                                          |         |          |          |           |
-| [yas 0.3.4](https://www.myaibenchmark.com/runs/gf39b0jegnpq)              |   3,707 |    4,082 |      146 |       141 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/he2bu4a9dbww)              |   3,682 |    4,066 |      158 |       147 |
 | [Strata 0.2.40](https://www.myaibenchmark.com/runs/ukpsz5hwwd9s)          |   2,736 |    3,314 |      116 |       106 |
 | [Maya 1.2.39](https://www.myaibenchmark.com/runs/u4spwtrhj2pp)            |   2,169 |    2,644 |       72 |        75 |
 | **Mistral 5 Nano** ⁵                                                      |         |          |          |           |
-| [yas 0.3.4](https://www.myaibenchmark.com/runs/9vbzt2fedz6t), Maya-S      |   4,879 |    5,427 |      155 |       147 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/psy5wjuuci5i), Maya-S      |   4,885 |    5,425 |      157 |       152 |
 | [Maya 1.2.39](https://www.myaibenchmark.com/runs/3gqkzc1hc1f2), Maya-S ⁴  |   2,995 |    2,934 |       91 |        87 |
-| [yas 0.3.4](https://www.myaibenchmark.com/runs/z28xswek43e2), Compact     |   4,709 |    5,230 |      148 |       142 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/h0xvvr1vu1ee), Compact     |   4,716 |    5,223 |      153 |       149 |
 | [Strata 0.2.40](https://www.myaibenchmark.com/runs/rpvqpgibytz8), Compact |   4,196 |    4,126 |      147 |       144 |
+
+| tok/s on an RTX 2080 Ti                                                   | read 4K | read 16K | generate | 4 at once |
+| ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
+| **Qwen4**                                                                 |         |          |          |           |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/yrseu5jvd9gf) ²            |   4,335 |    4,657 |      144 |       113 |
+| [yas 0.3.6](https://www.myaibenchmark.com/runs/36n5scvyetun), .aether ⁶   |   4,665 |    4,666 |      141 |       118 |
 
 ¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
 [tables](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS),
@@ -68,13 +75,16 @@ Strata and Maya on my machine (obviously YMMV).
 ⁴ Maya's setup measures drafting on the machine and keeps it off where it changes an answer, as here<br>
 ⁵ Two files, each run by yas and by the engine it was made for:
 [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF/tree/main/Maya-S) with its built-in drafter, and
-[Compact](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) with its DMTP5 drafter
+[Compact](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) with its DMTP5 drafter<br>
+⁶ [Qwen4-35B-A3B-Single-GPU](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether), made for cards with
+little memory, with the drafter of ²
 
-Every row is a run of [myaibench](https://www.myaibenchmark.com) 0.5.0 and links to it: the model thinks and the engine
+Every row is a run of [myaibench](https://www.myaibenchmark.com) and links to it: the model thinks and the engine
 keeps its own settings, Strata with a context of 32K tokens in place of its 4K. `generate` is 512 tokens,
 `4 at once` the sum over four requests.
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
+or an RTX 2080 Ti (Turing, 11 GB @ 616 GB/s), one card at a time
 
 ## GLADOS
 
