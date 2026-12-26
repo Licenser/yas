@@ -11,6 +11,7 @@ use crate::openai::{
     ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Lora, Model, ModelId,
     ModelList, Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
 };
+use crate::prompt::PromptError;
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
@@ -707,6 +708,10 @@ impl ApiError {
 
     fn body(&self) -> ErrorResponse {
         let (kind, code) = match self {
+            Self::Submit(SubmitError::Prompt(PromptError::TooLong { .. })) => (
+                ErrorKind::InvalidRequestError,
+                Some("context_length_exceeded"),
+            ),
             Self::BadRequest(_)
             | Self::Unknown(_)
             | Self::UnknownLora(_)

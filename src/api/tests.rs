@@ -1162,8 +1162,11 @@ async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = json_of(&error);
     assert_eq!(error["error"]["type"], "invalid_request_error");
+    // Clients shorten the conversation and ask again where they find this code or this wording.
+    assert_eq!(error["error"]["code"], "context_length_exceeded");
     let message = error["error"]["message"].as_str().unwrap();
-    assert!(message.contains("no room for an answer"), "{message}");
+    let wording = "maximum context length is 2 tokens";
+    assert!(message.contains(wording), "{message}");
 }
 
 /// A bias may name any token of the fixture's vocabulary, which ends at 742, and no other.
