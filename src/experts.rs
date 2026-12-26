@@ -406,7 +406,11 @@ impl<'a> Router<'a> {
 
     /// The score of every expert for each token of `x`, on `gpu`. Float matrices score in f32 in
     /// passes of any length, as rounding to f16 changes which experts are picked.
-    fn scores_on_gpu(&self, gpu: &Gpu, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn scores_on_gpu(&self, gpu: &Gpu, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
         let in_floats = self.project.holds_floats(gpu);
         let full = x.floats().filter(|_| in_floats).map(GpuTokens::Full);
         self.project.apply_on_gpu(gpu, full.unwrap_or(x))
@@ -423,15 +427,28 @@ impl<'a> Router<'a> {
         kernels: &RowKernels,
         x: GpuTokens,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
-        let gpu = kernels.gpu;
-        let logits = self.scores_on_gpu(gpu, x)?;
+        let scores = self.scores_on_gpu(kernels.gpu, x)?;
+        self.pick_by(kernels, &scores)
+    }
+
+    /// [`Router::pick_on_gpu`] from the tokens' `scores` by [`Router::scores_on_gpu`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn pick_by(
+        &self,
+        kernels: &RowKernels,
+        scores: &Slice<f32>,
+    ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let Picking {
             score,
             used,
             scale,
             normalize,
         } = self.picking;
-        kernels.route(&logits, self.bias_on(gpu)?, used, normalize, scale, score)
+        let bias = self.bias_on(kernels.gpu)?;
+        kernels.route(scores, bias, used, normalize, scale, score)
     }
 
     /// The experts each token goes to, from its row of the router's `logits`.
