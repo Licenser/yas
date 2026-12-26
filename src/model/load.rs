@@ -467,6 +467,8 @@ pub struct Opened {
     /// The model's GPUs, the first running the blocks.
     cards: Vec<Ordinal>,
     lack: Option<Lack>,
+    /// Whether the cap on its context lowers the GPU memory kept for a conversation.
+    cap_frees_memory: bool,
 }
 
 /// The GPUs a model loads onto: its own, the first running the blocks, then the drafter's, where it
@@ -543,9 +545,11 @@ impl Opened {
         if let Some(precision) = asked.cache_precision {
             architecture = architecture.keeping(precision);
         }
+        let uncapped = architecture.room();
         if let Some(most) = asked.max_context {
             architecture = architecture.capped(most);
         }
+        let cap_frees_memory = architecture.room() < uncapped;
         let drafter = match (&asked.drafts, drafter) {
             (
                 Some(Drafts {
@@ -579,6 +583,7 @@ impl Opened {
             asked,
             cards,
             lack,
+            cap_frees_memory,
         };
         progress.onto(opened.ordinals().collect());
         Ok((opened, learned))
@@ -611,6 +616,12 @@ impl Opened {
     #[must_use]
     pub fn context(&self) -> TokenCount {
         self.architecture.context()
+    }
+
+    /// Whether `--max-context` leaves the experts GPU memory for good that conversations would take back.
+    #[must_use]
+    pub fn cap_frees_memory(&self) -> bool {
+        self.cap_frees_memory
     }
 
     /// The GPUs the model goes to, as [`Cards`] has them.

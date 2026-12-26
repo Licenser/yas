@@ -1,6 +1,6 @@
 #![deny(clippy::pedantic)]
 
-use indicatif::DecimalBytes;
+use indicatif::{DecimalBytes, HumanCount};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -804,6 +804,7 @@ impl Host {
             progress,
             took,
         } = fit;
+        let capped = loading.opened.cap_frees_memory();
         let (loaded, outcome) = sync::mpsc::sync_channel(1);
         let (alive, gone) = oneshot::channel::<()>();
         let thread = thread::Builder::new()
@@ -820,10 +821,14 @@ impl Host {
         engine.limit(context);
         engine.board().disk_reads(progress.reads());
         let seconds = (took + started.elapsed()).as_secs_f64();
-        let (model, context) = (&engine.model().0, context.0);
+        let model = &engine.model().0;
         tracing::info!(
-            "loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation"
+            "loaded {model} in {seconds:.1} s, for up to {} tokens a conversation",
+            context.0
         );
+        if !capped {
+            self.console.frame(&no_cap_needed(context));
+        }
         self.load.ready(engine);
         let running = Running {
             chosen,
@@ -831,6 +836,18 @@ impl Host {
         };
         Ok((running, gone))
     }
+}
+
+/// What the start says of the context where no cap on the server frees GPU memory.
+fn no_cap_needed(context: TokenCount) -> [String; 3] {
+    [
+        "NO NEED TO CAP THE CONTEXT HERE".into(),
+        format!(
+            "A conversation holds up to {} tokens and takes GPU",
+            HumanCount(context.0.into())
+        ),
+        "memory only as it grows. Want less? Set it in your harness.".into(),
+    ]
 }
 
 /// Waits until `model`, which gets no more requests, has answered those it has and its memory is free.

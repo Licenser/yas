@@ -88,7 +88,7 @@ fn experts_in_stq_widen_the_room_of_a_pass() {
 }
 
 /// A capped model of any family reads as many tokens and takes as much room as one whose files state that context, and
-/// a cap as long as its own context changes neither.
+/// a cap as long as its own context changes neither. Only caps below what a family keeps room for lower its room.
 #[test]
 fn a_cap_is_the_context_of_every_family() {
     let tiny = Reference::open("tiny.gguf");
@@ -97,18 +97,22 @@ fn a_cap_is_the_context_of_every_family() {
         (
             tiny.gguf().metadata().with(deepseek, Value::U32(8192)),
             deepseek,
+            // A pass of 8192 tokens, whose keys get room for a quarter more.
+            10_240,
         ),
         (
             Metadata::from_iter(qwen4::fixture::metadata()),
             "qwen4exp.context_length",
+            32_768,
         ),
         (
             Metadata::from_iter(nemochonk::fixture::metadata("score")),
             "nemochonk.context_length",
+            32_768,
         ),
     ];
     let told = |it: &Architecture| (it.context(), it.room());
-    for (settings, key) in families {
+    for (settings, key, kept) in families {
         let with = |context| Architecture::of(&settings.with(key, Value::U32(context))).unwrap();
         let own = told(&with(8192));
         for most in [1, 100, 4096, 8191, 8192] {
@@ -116,6 +120,12 @@ fn a_cap_is_the_context_of_every_family() {
             assert_eq!(told(&capped), told(&with(most)), "{key} {most}");
             assert_eq!(capped.context(), TokenCount(most), "{key}");
             assert_eq!(capped.room() < own.1, most < 8192, "{key} {most}");
+        }
+        let long = 1 << 20;
+        for most in [kept - 1, kept, long / 2] {
+            let capped = with(long).capped(MaxContext(NonZeroU32::new(most).unwrap()));
+            let lower = capped.room() < with(long).room();
+            assert_eq!(lower, most < kept, "{key} {most}");
         }
     }
 }
@@ -134,6 +144,23 @@ fn a_model_opens_with_the_cap_as_its_context() {
     // The tiny model reads up to 64 tokens.
     for (most, want) in [(0, 64), (40, 40), (64, 64), (100, 64)] {
         assert_eq!(context(most), TokenCount(want), "{most}");
+    }
+}
+
+/// A cap frees GPU memory where it is shorter than the context that the model keeps room for.
+#[test]
+fn a_cap_frees_memory_below_the_context_kept_room_for() {
+    let frees = |most| {
+        let max_context = NonZeroU32::new(most).map(MaxContext);
+        let asked = Asked {
+            max_context,
+            ..nothing()
+        };
+        open(asked).unwrap().cap_frees_memory()
+    };
+    // The tiny model keeps room for all of its 64 tokens.
+    for (most, want) in [(0, false), (40, true), (64, false), (100, false)] {
+        assert_eq!(frees(most), want, "{most}");
     }
 }
 

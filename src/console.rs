@@ -4,6 +4,7 @@ use crate::gpu::Bytes;
 use crate::progress::{Snapshot, Tally};
 use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
 use std::io::{self, Write};
+use std::iter;
 use tracing_subscriber::fmt::MakeWriter;
 
 /// The look of the top line, which names the load's step.
@@ -30,6 +31,12 @@ impl Console {
     pub fn download(&self) -> ProgressBar {
         let bar = ProgressBar::new(0).with_style(style(DOWNLOAD));
         self.0.add(bar.with_finish(ProgressFinish::AndClear))
+    }
+
+    /// Writes `lines` in a frame, whichever levels the log shows.
+    pub fn frame<T: AsRef<str>>(&self, lines: &[T]) {
+        // A write that fails finds standard error closed, with no one left to tell.
+        let _ = { self }.write_all(framed(lines).as_bytes());
     }
 
     /// The bars of a model's load, which are taken down when dropped.
@@ -113,6 +120,20 @@ impl Side {
         bar.set_length(count(tally.total));
         bar.set_position(count(tally.done));
     }
+}
+
+/// `lines` in a frame as wide as the longest.
+fn framed<T: AsRef<str>>(lines: &[T]) -> String {
+    let widths = lines.iter().map(|line| line.as_ref().chars().count());
+    let width = widths.max().unwrap_or(0);
+    let edge = "─".repeat(width + 4);
+    let rows = lines
+        .iter()
+        .map(|line| format!("│  {:width$}  │\n", line.as_ref()));
+    iter::once(format!("┌{edge}┐\n"))
+        .chain(rows)
+        .chain([format!("└{edge}┘\n")])
+        .collect()
 }
 
 /// The style a template draws.
