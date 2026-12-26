@@ -281,6 +281,7 @@ macro_rules! opencl_backend {
                 const {
                     &[
                         // TODO: time these on an Arc card.
+                        // TODO: port the reads by columns of `kernels/columns.cuh`, which multiply on Xe2's matrix engine.
                         reads!(qwen4, Q4_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q6_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0, 4 2048 256, one few routed),

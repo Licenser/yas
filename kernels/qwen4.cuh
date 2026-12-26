@@ -365,8 +365,6 @@ constexpr int PROJECTED_COPIES = 8, ROW_COPIES = 2;
 
 // The handing of a read of streams of `dim` for at most `most` tokens through `Up`, `joined` to the write before it, by
 // an A40's timings and a 2080 Ti's for a few tokens of 2048. A few tokens' rows of 2560 leave no registers for copies.
-// TODO: build both forms and let `yas tune` time them a token count, as `src/gpu/tiles.rs` does the int8 tiles' forms:
-// on a 2080 Ti the write and read through Q8_0 take 4 tokens 24.7 us with copies and 23.4 without, 2 18.4 and 21.0.
 template <typename Up>
 __host__ __device__ constexpr Handing handing(int dim, bool apart, bool joined, int most) {
     const bool bytes = std::is_same_v<Up, Q8_0Levels>;

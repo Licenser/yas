@@ -504,6 +504,8 @@ pub(crate) struct Reads<K = Entry> {
     pub(crate) one: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,
+    /// The same by columns.
+    pub(crate) columns: Option<ByColumns<K>>,
     /// A single token and its route.
     pub(crate) routed: Option<RoutedReads<K>>,
     /// The bytes of shared memory a launch of `one` or `few` for so many tokens gives a block, where the
@@ -521,8 +523,28 @@ impl Reads {
         Ok(Reads {
             one: self.one.map(&one).transpose()?,
             few: few(self.few)?,
+            columns: self.columns.map(|columns| columns.load(&few)).transpose()?,
             routed: self.routed.map(|routed| routed.load(&one)).transpose()?,
             shared: self.shared,
+        })
+    }
+}
+
+/// A kernel of [`Reads`] or [`WriteReads`] for up to 8 tokens whose blocks share out the columns of
+/// the down projection, where the others share out its rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ByColumns<K = Entry> {
+    pub(crate) kernel: K,
+    /// The fewest tokens for which it outruns the kernel by rows.
+    pub(crate) from: TokenCount,
+}
+
+impl ByColumns {
+    /// The kernel with what `load` makes of it.
+    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<ByColumns<L>, E> {
+        Ok(ByColumns {
+            kernel: load(self.kernel)?,
+            from: self.from,
         })
     }
 }
@@ -535,6 +557,8 @@ pub(crate) struct WriteReads<K = Entry> {
     pub(crate) one: K,
     /// Up to 8 tokens.
     pub(crate) few: K,
+    /// The same by columns.
+    pub(crate) columns: Option<ByColumns<K>>,
     /// The picked experts a token of an output that comes in parts.
     pub(crate) picks: usize,
     /// The fewest tokens for which the launch outruns a summed output's write and the read, where
@@ -553,6 +577,10 @@ impl WriteReads {
         Ok(WriteReads {
             one: load(self.one)?,
             few: load(self.few)?,
+            columns: self
+                .columns
+                .map(|columns| columns.load(&load))
+                .transpose()?,
             picks: self.picks,
             summed: self.summed,
             parts: self.parts,
@@ -600,10 +628,26 @@ pub(crate) struct ReadShape {
     pub(crate) apart: bool,
 }
 
+/// The kernel by columns of a row of [`write_reads`] or [`reads`] from `$from` tokens on, where it names any.
+macro_rules! by_columns {
+    ($qwen4:ident $kernel:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?;) => {
+        None
+    };
+    ($qwen4:ident $kernel:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?; $from:literal) => {
+        pastey::paste! {
+            Some(crate::backend::ByColumns {
+                kernel: $qwen4::[<$kernel _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>],
+                from: crate::tokens::TokenCount($from),
+            })
+        }
+    };
+}
+
 /// A row of [`Backend::write_reads`]: the up projection's type, the shape, the picked experts a
-/// token, and the fewest tokens of a summed output and of one in parts that the launch is for.
+/// token, the fewest tokens of a summed output and of one in parts that the launch is for, and those
+/// that its kernel by columns takes, where there is one.
 macro_rules! write_reads {
-    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $picks:literal, $summed:expr, $parts:expr) => {
+    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $picks:literal, $summed:expr, $parts:expr $(; columns from $from:literal)?) => {
         pastey::paste! {
             (
                 crate::backend::ReadShape {
@@ -617,6 +661,7 @@ macro_rules! write_reads {
                 crate::backend::WriteReads {
                     one: $qwen4::[<HYPER_WRITE_READ_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>],
                     few: $qwen4::[<HYPER_WRITE_READ_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
+                    columns: crate::backend::by_columns!($qwen4 HYPER_WRITE_READ_COLUMNS, $up, $copies $dim $rank $($apart)?; $($from)?),
                     picks: $picks,
                     summed: $summed,
                     parts: $parts,
@@ -628,9 +673,10 @@ macro_rules! write_reads {
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
 /// by an up projection of `$up` and the down projection its kernels take in the module `$qwen4`, with
-/// the forms named and, for `BF16`, the `shared` given, beside that shape and the type of up.
+/// the forms named and, for `BF16`, the `shared` given, beside that shape and the type of up; the
+/// kernel by columns takes the tokens that it is said to, where there is one.
 macro_rules! reads {
-    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)?) => {
+    ($qwen4:ident, $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)? $(; columns from $from:literal)?) => {
         (
             crate::backend::ReadShape {
                 down: crate::backend::reads!(@ down $up),
@@ -641,6 +687,7 @@ macro_rules! reads {
             },
             crate::quant::WeightType::$up,
             crate::backend::Reads {
+                columns: crate::backend::by_columns!($qwen4 HYPER_READ_COLUMNS, $up, $copies $dim $rank $($apart)?; $($from)?),
                 shared: crate::backend::reads!(@ shared $up $(, $shared)?),
                 ..crate::backend::reads!(@ $qwen4, $up, $copies $dim $rank $($apart)?, $($form)+)
             },
@@ -672,6 +719,7 @@ macro_rules! reads {
             crate::backend::Reads {
                 one: None,
                 few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
+                columns: None,
                 routed: None,
                 shared: None,
             }
@@ -697,7 +745,7 @@ macro_rules! reads {
         }
     };
 }
-use {reads, write_reads};
+use {by_columns, reads, write_reads};
 
 /// The shared memory of CUDA's reads of `tokens` tokens through `BF16` matrices: the kernels'
 /// `FLOAT_SHARED`, or `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each of a few.

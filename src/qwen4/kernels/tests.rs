@@ -2,7 +2,7 @@
 use super::NORM_WARPS;
 use super::{
     BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Persistent, Projections, ROUTE_SHAPE,
-    ReadShape, Route, RouteShape, SharedGates, Source, Write,
+    ReadShape, Reading, Route, RouteShape, SharedGates, Sharing, Source, Write, Written,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -430,6 +430,20 @@ const FLOATS: [ReadShape; 2] = [
 /// The shapes of streams that a launch reads a few tokens of on every architecture.
 const SHAPES: [ReadShape; 3] = [ROUTE_SHAPE.read, FLASH_NEXT, FLASH_NEXT_APART];
 
+/// Every kernel that reads streams of `shape` through an up projection of `kind`, after `write` where one waits, of
+/// `tokens` tokens at once.
+fn at_once<'k>(
+    kernels: &'k Kernels,
+    shape: ReadShape,
+    kind: NumberFormat,
+    write: Option<Written>,
+    tokens: usize,
+) -> impl Iterator<Item = Persistent<'k>> {
+    let reading = WeightType::of(kind).map(|up| Reading { shape, up, write });
+    ([Sharing::Rows, Sharing::Columns].into_iter())
+        .filter_map(move |sharing| kernels.at_once(reading?, tokens, sharing))
+}
+
 /// Whether a row of `cols` values of `kind`, one of [`UPS`], is whole blocks.
 fn whole_blocks(kind: NumberFormat, cols: usize) -> bool {
     kind == NumberFormat::Q8_0 || cols.is_multiple_of(256)
@@ -473,7 +487,7 @@ fn mixed_through(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
 
-    /// Each count of tokens that a persistent launch reads gives each token the bits of the norm and the down
+    /// Each kernel of a persistent launch gives each token of each count it reads the bits of the norm and the down
     /// projection's product, its injections and its mix through the bottleneck's int8 row, for each shape and
     /// type of up it has a kernel for; the bits and int8 row of its read alone or through up alone, where a
     /// launch does either.
@@ -489,7 +503,7 @@ proptest! {
         let ups = |shape: ReadShape| {
             let whole = UPS.into_iter().filter(move |&kind| whole_blocks(kind, shape.rank));
             whole.filter(move |&kind| {
-                kernels.persistent_read(WeightType::of(kind), shape, PERSIST_TOKENS).is_some()
+                at_once(kernels, shape, kind, None, PERSIST_TOKENS).next().is_some()
             })
         };
         let down_rows = |shape: ReadShape| {
@@ -527,13 +541,14 @@ proptest! {
         for kind in ups(shape) {
             let up = drawn_to_size(gpu, kind, width, rank, seed ^ 1);
             let by = Projections { down: &down, up: &up, inject: apart.as_ref() };
-            // The projections, the mixes, their int8 rows and the injections of the streams `of` tokens.
-            let read = |of: &[f32]| {
+            // The projections, the mixes, their int8 rows and the injections that `kernel` gives of the streams `of`
+            // tokens.
+            let read = |kernel: Persistent, of: &[f32]| {
                 let (streams, tokens) = (gpu.upload(of).unwrap(), of.len() / width);
                 let mut rows = int8_rows(gpu, tokens * dim, dim);
                 let source = Source::Settled(&streams);
                 let read = kernels
-                    .hyper_read_persistent(source, &weight, by, dim, copies, 1e-6, Some(&mut *rows))
+                    .read_by(kernel, source, &weight, by, 1e-6, Some(&mut *rows))
                     .unwrap();
                 let injected = read.injected.as_ref().map(|injected| floats(gpu, injected));
                 let rows = gpu.download(&rows).unwrap();
@@ -555,19 +570,22 @@ proptest! {
                             .unwrap();
                         return Some((bits_of(gpu, &mixed), gpu.download(&row).unwrap()));
                     }
-                    kernels.reads_persistent(by, dim, copies, 1).then(|| {
-                        let (_, mixed, row, _) = read(stream);
+                    at_once(kernels, shape, kind, None, 1).next().map(|one| {
+                        let (_, mixed, row, _) = read(one, stream);
                         (bits(&mixed), row)
                     })
                 })
                 .collect::<Vec<_>>();
-            let counts = (1..=PERSIST_TOKENS).filter(|&n| kernels.reads_persistent(by, dim, copies, n));
-            let mut read_counts = 0;
-            for tokens in counts {
-                read_counts += 1;
-                let (projected, mixed, got_rows, injected) = read(&all[..tokens * width]);
+            for tokens in 2..=PERSIST_TOKENS {
+                prop_assert!(kernels.reads_persistent(by, dim, copies, tokens), "{tokens} tokens");
+            }
+            let reads = (1..=PERSIST_TOKENS)
+                .flat_map(|tokens| at_once(kernels, shape, kind, None, tokens).map(move |read| (tokens, read)));
+            for (tokens, kernel) in reads {
+                let sharing = kernel.sharing;
+                let (projected, mixed, got_rows, injected) = read(kernel, &all[..tokens * width]);
                 for (t, (_, its, its_injected)) in parts[..tokens].iter().enumerate() {
-                    let what = format!("token {t} of {tokens} through {kind:?}");
+                    let what = format!("token {t} of {tokens} through {kind:?} by {sharing:?}");
                     prop_assert_eq!(&projected[t * rows..][..rows], bits_of(gpu, its), "projected, {}", what);
                     let (mix, row) = (&mixed[t * dim..][..dim], &got_rows[t * row_bytes..][..row_bytes]);
                     let (want, want_row) = &through[t];
@@ -585,7 +603,6 @@ proptest! {
                     }
                 }
             }
-            prop_assert!(read_counts >= PERSIST_TOKENS - 1, "each count of tokens from 2");
         }
     }
 }
@@ -593,7 +610,7 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
 
-    /// A read that adds the write that waits for it leaves the streams, and gives the projections, the
+    /// Every read that adds the write that waits for it leaves the streams, and gives the projections, the
     /// injections, the mix and its int8 rows, with the bits of the write and then the read.
     #[test]
     fn a_read_adds_the_write_before_it_as_the_write_by_itself(
@@ -607,18 +624,20 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let down_rows = |shape: ReadShape| shape.rank + if shape.apart { 0 } else { shape.copies };
-        let pairs = SHAPES.into_iter().flat_map(|shape| UPS.map(|kind| (shape, kind)));
-        let reads = pairs
-            .filter_map(|(shape, kind)| {
-                let (read, reads) = kernels.write_read(WeightType::of(kind), shape, tokens)?;
-                let fits = shape.blocks(down_rows(shape)) <= kernels.resident(read);
-                fits.then_some((shape, kind, reads.picks))
+        let reads = (SHAPES.into_iter())
+            .flat_map(|shape| UPS.map(|kind| (shape, kind)))
+            .flat_map(|(shape, kind)| {
+                at_once(kernels, shape, kind, Some(Written::Summed), tokens).map(move |read| (read, kind))
             })
+            .filter(|(read, _)| fits(kernels, *read, down_rows(read.shape)))
             .collect::<Vec<_>>();
         if reads.is_empty() {
             return Ok(());
         }
-        let (shape, kind, picks) = *read.get(&reads);
+        let (joined, kind) = *read.get(&reads);
+        let shape = joined.shape;
+        let up = WeightType::of(kind).unwrap();
+        let picks = kernels.write_reads_through(up, shape).unwrap().picks;
         let ReadShape { copies, dim, apart, .. } = shape;
         let (width, rows) = (copies * dim, down_rows(shape));
         let picks = in_parts.then_some(picks);
@@ -632,11 +651,11 @@ proptest! {
         let gates = sent(6, tokens, 1.0);
         let picked = picks.map(|picks| sent(7, tokens * picks * dim, 1.0));
         let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: SharedGates::Made(&gates), picked });
-        // What the read of `count` tokens' streams gives of the first `tokens`.
-        let read = |streams: Source, count: usize| {
+        // What the read of `count` tokens' streams by `kernel` gives of the first `tokens`.
+        let read = |kernel: Persistent, streams: Source, count: usize| {
             let mut rows = int8_rows(gpu, count * dim, dim);
             let read = kernels
-                .hyper_read_persistent(streams, &weight, by, dim, copies, 1e-6, Some(&mut *rows))
+                .read_by(kernel, streams, &weight, by, 1e-6, Some(&mut *rows))
                 .unwrap();
             let floats = [Some(read.projected), Some(read.mixed), read.injected];
             let bits = floats.map(|part| {
@@ -658,11 +677,13 @@ proptest! {
         let count = if kernels.reads_persistent(by, dim, copies, tokens) { tokens } else { tokens + 1 };
         let mut settled = floats(gpu, &apart);
         settled.resize(count * width, 1.0);
-        let want = read(Source::Settled(&gpu.upload(&settled).unwrap()), count);
+        let settling = at_once(kernels, shape, kind, None, count).next().unwrap();
+        let want = read(settling, Source::Settled(&gpu.upload(&settled).unwrap()), count);
 
         let mut together = sent(8, tokens * width, 3.0);
         let out = parts.map_or(BlockOutput::Summed(&out), BlockOutput::Parts);
-        let got = read(Source::Writing(&mut together, Write { out, projected: &projected, rank }), tokens);
+        let waiting = Source::Writing(&mut together, Write { out, projected: &projected, rank });
+        let got = read(joined, waiting, tokens);
         prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
         prop_assert!(got == want, "a read of {tokens}");
     }
@@ -698,9 +719,8 @@ proptest! {
         let weight = gpu.upload(&values(seed ^ 4, width, 1.5)).unwrap();
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         for tokens in 1..=PERSIST_TOKENS {
-            if kernels.persistent_read(up.kind(), shape, tokens).is_none()
-                || !runs_at_once(kernels, shape, down.rows())
-            {
+            let read = at_once(kernels, shape, NumberFormat::BF16, None, tokens).next();
+            if !read.is_some_and(|read| fits(kernels, read, down.rows())) {
                 continue;
             }
             prop_assert!(kernels.reads_persistent(by, dim, copies, tokens));
@@ -835,7 +855,10 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         let gpu = kernels.gpu;
         let q8 = |rows, cols, seed| drawn(gpu, NumberFormat::Q8_0, rows, cols, seed);
         let down = q8(260, 8192, 1);
-        let fits = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows());
+        let fits = |shape, kind, rows| {
+            at_once(kernels, shape, kind, None, PERSIST_TOKENS)
+                .any(|read| fits(kernels, read, rows))
+        };
         let reads = |down: &GpuMatrix, up: &GpuMatrix, dim, copies| {
             kernels.reads_persistent(through(down, up), dim, copies, PERSIST_TOKENS)
         };
@@ -843,6 +866,7 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
             |down: &GpuMatrix, up: &GpuMatrix| kernels.general_read(through(down, up), 2048, 4);
         for kind in UPS {
             let up = drawn(gpu, kind, 8192, 256, 2);
+            let fits = fits(ROUTE_SHAPE.read, kind, down.rows());
             assert_eq!(reads(&down, &up, 2048, 4), fits, "{kind:?}");
             assert_eq!(named(&down, &up).is_none(), fits, "{kind:?}");
             assert!(!kernels.reads_persistent(through(&down, &up), 2048, 4, PERSIST_TOKENS + 1));
@@ -858,7 +882,7 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         assert!(!reads(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
         assert!(!reads(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
         let (down, up) = (q8(320, 10_240, 8), q8(10_240, 320, 9));
-        let fits = runs_at_once(kernels, FLASH_NEXT_APART, down.rows());
+        let fits = fits(FLASH_NEXT_APART, NumberFormat::Q8_0, down.rows());
         assert_eq!(reads(&down, &up, 2560, 4), fits);
         for (kind, rows, takes) in [
             (NumberFormat::BF16, 4, fits),
@@ -919,8 +943,8 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         let blocks = shape.blocks(rows);
         let (sizes, eps, count, null) = ([rows, blocks].map(int), 1e-6_f32, int(1), 0_u64);
         let mut launch = gpu.launcher(
-            kernels
-                .persistent_read(matrices[1].kind(), shape, 1)
+            at_once(&kernels, shape, NumberFormat::Q8_0, None, 1)
+                .next()
                 .unwrap()
                 .function,
         );
@@ -952,20 +976,24 @@ fn a_read_short_of_a_block_gives_up_waiting() {
     }
 }
 
-/// Whether `kernels`' GPU runs at once every block that the persistent and routed reads of `shape`
-/// through `down_rows` rows wait for at their barriers.
+/// Whether `kernels`' GPU runs at once every block that `read` through `down_rows` rows waits for at its barriers.
+fn fits(kernels: &Kernels, read: Persistent, down_rows: usize) -> bool {
+    read.blocks(down_rows) <= kernels.resident(read)
+}
+
+/// Whether every persistent and routed read of `shape` through `down_rows` rows [`fits`].
 fn runs_at_once(kernels: &Kernels, shape: ReadShape, down_rows: usize) -> bool {
     let reads = kernels.reads.iter().filter(|(read, ..)| *read == shape);
     reads
-        .flat_map(|(.., reads)| {
+        .flat_map(|(_, up, reads)| {
             let routed = ROUTERS.map(|kind| reads.routed.as_ref()?.by(kind));
-            [reads.one.as_ref(), Some(&reads.few)]
-                .into_iter()
-                .chain(routed)
+            let routed = routed.map(|function| Some(Persistent::by_rows(function?, shape)));
+            let up = up.format();
+            (1..=PERSIST_TOKENS)
+                .flat_map(move |tokens| at_once(kernels, shape, up, None, tokens))
+                .chain(routed.into_iter().flatten())
         })
-        .flatten()
-        .map(|function| Persistent { function, shape })
-        .all(|read| shape.blocks(down_rows) <= kernels.resident(read))
+        .all(|read| fits(kernels, read, down_rows))
 }
 
 /// The types of router the routed read has kernels for.

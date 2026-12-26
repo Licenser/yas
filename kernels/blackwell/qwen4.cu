@@ -1,7 +1,7 @@
 // Qwen4's kernels for Blackwell: those of every architecture, and reads of its own.
 
 #include "../blackwell.cuh"
-#include "../qwen4.cuh"
+#include "../columns.cuh"
 
 HYPER_READ_MANY(Blackwell, 4)
 // Outruns rounding the int8 rows in a launch of its own on Ampere.
@@ -23,6 +23,15 @@ HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, false, 1, 10, )
 HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, 10, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, true, 1, 10, _apart)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, 10, _apart_few)
+
+// Reads of a few tokens of both models' streams by columns, and those of Flash-Next's that add a write first.
+HYPER_READ_COLUMNS(Blackwell, q4_k, Q4KLevels, 4, 2048, 256, false, )
+HYPER_READ_COLUMNS(Blackwell, q6_k, Q6KLevels, 4, 2048, 256, false, )
+HYPER_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, 4, 2048, 256, false, )
+HYPER_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, 4, 2560, 320, false, )
+HYPER_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, 4, 2560, 320, true, _apart)
+HYPER_WRITE_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, 4, 2560, 320, false, 10, )
+HYPER_WRITE_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, 4, 2560, 320, true, 10, _apart)
 
 // Reads of both models' streams through bf16 matrices, of a single token and of a few.
 HYPER_READ_FLOATS(Blackwell, 4, 2048, 256)
