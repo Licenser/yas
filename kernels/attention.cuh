@@ -139,6 +139,7 @@ extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, i
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
 // its `ratio` rows of `head_dim` f16 in `raw`, which starts with block `first`, prepared as prepare_head says for the
 // block's first position.
+// TODO: load a value's rows at once, here and in prepare_head: 3.7 us less a layer at 4 tokens on an A40.
 extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const float* __restrict__ weight,
                                        float* __restrict__ out, int head_dim, int ratio, int first, int rope_dim,
                                        float base, float eps) {

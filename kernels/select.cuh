@@ -43,6 +43,7 @@ __device__ __forceinline__ void ordered_ahead(const float* values, Place place, 
 // The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
 // first equals of the k-th highest before later ones; a block of 256 threads finds the k-th a byte at a time from the
 // highest, until every value left in its bucket is taken.
+// TODO: for few blocks, find it 12 bits at a time: 4 us less for 6,656 values on an A40, but 1 us more for 1,793.
 template <typename Place>
 __device__ void highest(const float* __restrict__ values, int n, Place place, unsigned* __restrict__ out, int k) {
     // WORDS: the runs of 32 values whose places the block writes at a time.

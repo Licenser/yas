@@ -247,6 +247,7 @@ __device__ __forceinline__ void delta_scan(
             written[(t - 1) & 1][column] = value;
         }
     };
+    // TODO: round the outputs of several tokens at once by all warps: about 0.02 to 0.04 ms of a 4-token pass on an A40.
     // Rounds the head's outputs of token `t`, a barrier after they were written.
     const auto round_outputs = [&](int t) {
         if (warp < V / 32) {
