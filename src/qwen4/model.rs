@@ -432,7 +432,7 @@ impl<'a> Model<'a> {
             kernels,
             delta,
             embedding,
-            table: LookupTable::new(table),
+            table: LookupTable::new(table, config.ple.heads),
             layers,
             next,
             gpu,
@@ -1097,6 +1097,7 @@ impl<'a> Model<'a> {
             index: 0,
             table: &self.table,
             rows: hashes.layer(0),
+            keys: hashes.keys(0),
         }
     }
 

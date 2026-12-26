@@ -1,16 +1,19 @@
 use super::{
-    Lookup, LookupTable, embeddings, embeddings_on_gpu, reading_ahead, settle_in, streams_on_gpu,
+    Cache, Lookup, LookupTable, embeddings, embeddings_on_gpu, reading_ahead, settle_in,
+    streams_on_gpu,
 };
 use crate::gpu::each_architecture;
 use crate::gpu::{Bytes, Lane};
 use crate::matrix::{Matrix, Table};
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
+use crate::ngram::NgramKey;
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::Index;
 use std::sync::LazyLock;
 
 /// The kernels on each of [`each_architecture`].
@@ -35,7 +38,7 @@ fn tables_are_in_memory_where_half_of_it_holds_them_all() {
     ] {
         let mut tables = ["a", "b"].map(|name| {
             let bytes = files.tensor(name).unwrap().mapped().unwrap();
-            LookupTable::new(Table::new(NumberFormat::F32, &[4, 2], bytes).unwrap())
+            LookupTable::new(Table::new(NumberFormat::F32, &[4, 2], bytes).unwrap(), 1)
         });
         settle_in(free.map(Bytes), &files, &mut tables);
         let left = tables.each_ref().map(LookupTable::on_disk);
@@ -46,29 +49,42 @@ fn tables_are_in_memory_where_half_of_it_holds_them_all() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Looked-up rows are the table's own in the order named, a row named twice there twice, in
-    /// memory and on a GPU by either lane, also where they are read ahead.
+    /// Looked-up rows are the table's own in the order named, those of an n-gram named twice there twice,
+    /// in memory and on a GPU by either lane, also where they are read ahead and where a cache of any room
+    /// holds them from an earlier pass.
     #[test]
     fn looked_up_rows_are_the_tables_in_the_order_named(
-        (width, table, rows) in (1_usize..70, 1_usize..40).prop_flat_map(|(width, rows)| (
-            Just(width),
-            vec(-100.0_f32..100.0, rows * width),
-            vec(0..rows, 0..600),
-        )),
+        (width, table, heads, ngrams) in (1_usize..70, 1_usize..40, 1_usize..9).prop_flat_map(
+            |(width, rows, heads)| (
+                Just(width),
+                vec(-100.0_f32..100.0, rows * width),
+                Just(heads),
+                vec(vec(0..rows, heads), 1..30),
+            )
+        ),
+        named in vec(any::<Index>(), 0..200),
+        room in prop_oneof![Just(None), Just(Some(0)), Just(Some(1 << 20))],
     ) {
         let halves: Vec<f16> = table.iter().copied().map(f16::from_f32).collect();
         let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
         let dims = [width, table.len() / width].map(|n| n as u64);
-        let table = LookupTable::new(Table::new(NumberFormat::F16, &dims, &bytes).unwrap());
-        let lookup = Lookup { index: 0, table: &table, rows: &rows };
+        let mut table = LookupTable::new(Table::new(NumberFormat::F16, &dims, &bytes).unwrap(), heads);
+        table.cache = room.map(|room| Cache::new(width * size_of::<f16>(), heads, Bytes(room)));
+        let named: Vec<usize> = named.iter().map(|at| at.index(ngrams.len())).collect();
+        let rows: Vec<usize> = named.iter().flat_map(|&at| ngrams[at].clone()).collect();
+        let key = |&at: &usize| NgramKey { hash: i64::try_from(at).unwrap(), length: 0 };
+        let keys: Vec<NgramKey> = named.iter().map(key).collect();
+        let lookup = Lookup { index: 0, table: &table, rows: &rows, keys: &keys };
         let want: Vec<f32> = rows
             .iter()
             .flat_map(|&row| &halves[row * width..][..width])
             .map(|half| half.to_f32())
             .collect();
-        let mut got = vec![0.0; lookup.values()];
-        reading_ahead(&[lookup], || lookup.decode(&mut got));
-        prop_assert_eq!(&got, &want);
+        for pass in 0..2 {
+            let mut got = vec![0.0; lookup.values()];
+            reading_ahead(&[lookup], || lookup.decode(&mut got));
+            prop_assert_eq!(&got, &want, "pass {}", pass);
+        }
         for (gpu, lane) in each_architecture().iter().flat_map(|gpu| [(gpu, Lane::Work), (gpu, Lane::Copies)]) {
             let on_gpu = lookup.on_gpu(gpu, lane).unwrap();
             prop_assert_eq!(&gpu.download(&on_gpu).unwrap(), &want);

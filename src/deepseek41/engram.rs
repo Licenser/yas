@@ -68,7 +68,7 @@ impl<'a> Engram<'a> {
         )]
         let scale = (config.dim as f64).powf(-0.5) as f32;
         Self {
-            table: LookupTable::new(table),
+            table: LookupTable::new(table, sizes.heads),
             kv,
             weight: gate,
             weight_on_gpu: PerGpu::default(),
@@ -144,6 +144,7 @@ impl<'a> Engram<'a> {
             index: self.index,
             table: &self.table,
             rows: hashes.layer(self.index),
+            keys: hashes.keys(self.index),
         }
     }
 

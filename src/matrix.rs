@@ -343,8 +343,22 @@ impl<'a> Table<'a> {
     /// When `row` is out of range or `out` does not hold `cols` values.
     pub fn row(&self, row: usize, out: &mut [f32]) {
         assert!(row < self.rows, "row {row} of {}", self.rows);
+        self.decode_row(self.row_bytes(row), out);
+    }
+
+    /// Decodes `bytes`, a row as the table stores it, into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `out` does not hold `cols` values.
+    pub(crate) fn decode_row(&self, bytes: &[u8], out: &mut [f32]) {
         assert_eq!(out.len(), self.cols, "a row holds {} values", self.cols);
-        (self.decode)(self.row_bytes(row), out);
+        (self.decode)(bytes, out);
+    }
+
+    /// How many bytes a row takes.
+    pub(crate) fn row_len(&self) -> usize {
+        self.row_bytes
     }
 
     /// Reads row `row`'s bytes into memory, a byte of each page it spans.
@@ -354,7 +368,8 @@ impl<'a> Table<'a> {
         std::hint::black_box(pages.fold(0_u8, |sum, byte| sum ^ byte));
     }
 
-    fn row_bytes(&self, row: usize) -> &'a [u8] {
+    /// Row `row` as it is stored.
+    pub(crate) fn row_bytes(&self, row: usize) -> &'a [u8] {
         &self.bytes[row * self.row_bytes..][..self.row_bytes]
     }
 }

@@ -1,6 +1,7 @@
 //! The rows of a matrix in memory that tokens name, as of embeddings and tables of n-grams: read
 //! from disk ahead, decoded by the crew, and brought to a GPU and into a model's streams there.
 
+mod cache;
 #[cfg(test)]
 mod tests;
 
@@ -8,10 +9,12 @@ use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Lane};
 use crate::host;
 use crate::matrix::{Matrix, Split, Table};
 use crate::model_files::ModelFiles;
+use crate::ngram::NgramKey;
 use crate::probes;
 use crate::rows::RowKernels;
 use crate::threads::crew;
 use crate::tokens::TokenId;
+use cache::Cache;
 use rayon::{ScopeFifo, ThreadPool, ThreadPoolBuilder};
 use std::sync::LazyLock;
 
@@ -21,6 +24,12 @@ const READERS: usize = 64;
 /// The most pages one read-ahead job reads in turn, beside which handing a thread the job takes
 /// little even where memory holds them.
 const PAGES_A_READ: usize = 64;
+
+/// The share of the free memory for the rows of tables on disk that text often reads, as a divisor.
+const CACHED: usize = 8;
+
+/// The n-grams looked up at once that are looked for in memory sooner than another thread wakes.
+const FEW: usize = 256;
 
 /// The threads that read rows ahead of the layers, on the CPUs of the thread that first asks for
 /// them.
@@ -37,22 +46,27 @@ static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
         .expect("the read-ahead threads start")
 });
 
-/// Writes into `out` the row of `table` that `row` gives for each of `names`, one after another.
+/// Has `decode` write into `out`, one after another, what each of `names` stands for: `rows` rows of
+/// `table`.
 fn decode<N: Copy + Sync>(
     table: &Table,
     names: &[N],
-    row: impl Fn(N) -> usize + Sync,
+    rows: usize,
+    decode: impl Fn(N, &mut [f32]) + Sync,
     out: &mut [f32],
 ) {
-    let width = table.cols();
-    assert_eq!(out.len(), names.len() * width, "a row for each name");
+    let width = rows * table.cols();
+    assert_eq!(out.len(), names.len() * width, "the rows of each name");
+    if names.is_empty() {
+        return;
+    }
     let decode = |(names, out): (&[N], &mut [f32])| {
         for (&name, out) in names.iter().zip(out.chunks_exact_mut(width)) {
-            table.row(row(name), out);
+            decode(name, out);
         }
     };
     // TODO: time look-ups cut by `Split::cut`, as products are.
-    let each = Split::decoding(table, names.len());
+    let each = Split::decoding(table, names.len() * rows).div_ceil(rows);
     // A single task is done sooner than the crew wakes.
     if names.len() <= each {
         return decode((names, out));
@@ -61,9 +75,12 @@ fn decode<N: Copy + Sync>(
     crew().for_each(tasks.collect(), decode);
 }
 
-/// The row of `token` in a matrix with a row for each token of the vocabulary.
-fn row_of(token: TokenId) -> usize {
-    token.0 as usize
+/// Writes into `out` the row of each of `tokens` in `embedding`, which has one for each token of the
+/// vocabulary.
+fn embed(embedding: &Matrix, tokens: &[TokenId], out: &mut [f32]) {
+    let table = embedding.table();
+    let row = |token: TokenId, out: &mut [f32]| table.row(token.0 as usize, out);
+    decode(&table, tokens, 1, row, out);
 }
 
 /// The rows of `embedding` that embed `tokens`, one after another.
@@ -74,7 +91,7 @@ fn row_of(token: TokenId) -> usize {
 #[must_use]
 pub fn embeddings(embedding: &Matrix, tokens: &[TokenId]) -> Vec<f32> {
     let mut rows = vec![0.0; tokens.len() * embedding.cols()];
-    decode(&embedding.table(), tokens, row_of, &mut rows);
+    embed(embedding, tokens, &mut rows);
     rows
 }
 
@@ -93,7 +110,7 @@ pub fn embeddings_on_gpu(
     tokens: &[TokenId],
 ) -> Result<Buffer<f32>, GpuError> {
     gpu.upload_filled(tokens.len() * embedding.cols(), |out| {
-        decode(&embedding.table(), tokens, row_of, out);
+        embed(embedding, tokens, out);
     })
 }
 
@@ -121,17 +138,23 @@ pub fn streams_on_gpu(
 #[derive(Debug)]
 pub struct LookupTable<'a> {
     table: Table<'a>,
+    /// How many rows an n-gram reads.
+    heads: usize,
     /// Whether passes read their rows of it from disk.
     on_disk: bool,
+    /// The rows of the n-grams that text often has, where the table is on disk.
+    cache: Option<Cache>,
 }
 
 impl<'a> LookupTable<'a> {
-    /// The rows of `table`, on disk until [`settle`] finds memory for them.
+    /// The rows of `table`, `heads` for each n-gram, on disk until [`settle`] finds memory for them.
     #[must_use]
-    pub fn new(table: Table<'a>) -> Self {
+    pub fn new(table: Table<'a>, heads: usize) -> Self {
         Self {
             table,
+            heads,
             on_disk: true,
+            cache: None,
         }
     }
 
@@ -146,11 +169,29 @@ impl<'a> LookupTable<'a> {
     pub fn on_disk(&self) -> bool {
         self.on_disk
     }
+
+    /// Decodes into `out` the `rows` that the n-gram of `key` reads, one after another.
+    fn decode(&self, key: NgramKey, rows: &[usize], out: &mut [f32]) {
+        let (table, width) = (&self.table, self.table.cols());
+        let held = |bytes: &[u8]| {
+            let bytes = bytes.chunks_exact(table.row_len());
+            for (bytes, out) in bytes.zip(out.chunks_exact_mut(width)) {
+                table.decode_row(bytes, out);
+            }
+        };
+        if (self.cache.as_ref()).is_some_and(|cache| cache.read(key, held)) {
+            return;
+        }
+        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(width)) {
+            table.row(row, out);
+        }
+    }
 }
 
 /// Reads `tables`, all that a model in `files` looks rows up in, into memory beside its work, where they
-/// take at most half of what is free. Elsewhere they stay on disk, and the threads of [`reading_ahead`]
-/// start, so that a caller that later keeps to one CPU leaves them the others.
+/// take at most half of what is free. Elsewhere they stay on disk but for the rows that text often reads,
+/// and the threads of [`reading_ahead`] start, so that a caller that later keeps to one CPU leaves them
+/// the others.
 pub fn settle<'t, 'a: 't>(
     files: &ModelFiles,
     tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
@@ -176,9 +217,15 @@ fn settle_in<'t, 'a: 't>(
     }
     if tables.iter().any(|its| its.on_disk) {
         let gib = bytes >> 30;
-        tracing::info!(
-            "tables of {gib} GiB stay on disk, as memory is short: new text decodes slower"
-        );
+        tracing::info!("tables of {gib} GiB stay on disk but for the rows that text often reads");
+        let room = free.map_or(0, |free| free.0 / CACHED);
+        for its in tables
+            .iter_mut()
+            .filter(|its| its.on_disk && its.heads <= cache::MOST_ROWS)
+        {
+            let part = Bytes(room / bytes.div_ceil(its.table.bytes().len()));
+            its.cache = Some(Cache::new(its.table.row_len(), its.heads, part));
+        }
         LazyLock::force(&READ_AHEAD);
     }
 }
@@ -190,6 +237,8 @@ pub struct Lookup<'m> {
     pub index: usize,
     pub table: &'m LookupTable<'m>,
     pub rows: &'m [usize],
+    /// The n-grams that read the rows, each an equal share of them in turn.
+    pub keys: &'m [NgramKey],
 }
 
 impl Lookup<'_> {
@@ -205,9 +254,12 @@ impl Lookup<'_> {
     ///
     /// When `out` does not hold a row for each look-up, or the table lacks a row.
     pub fn decode(&self, out: &mut [f32]) {
-        let Self { index, table, rows } = *self;
-        probes::look_up_start(index, rows.len());
-        decode(&table.table, rows, |row| row, out);
+        let Self { index, table, .. } = *self;
+        probes::look_up_start(index, self.rows.len());
+        let ngrams: Vec<_> = self.ngrams().collect();
+        let rows =
+            |(key, rows): (NgramKey, &[usize]), out: &mut [f32]| table.decode(key, rows, out);
+        decode(&table.table, &ngrams, table.heads, rows, out);
         probes::look_up_done(index);
     }
 
@@ -228,22 +280,45 @@ impl Lookup<'_> {
         }
     }
 
-    /// Reads the rows' bytes into memory in jobs on `scope`.
-    fn read<'s>(self, scope: &ScopeFifo<'s>)
+    /// Each n-gram's key and rows.
+    fn ngrams(&self) -> impl Iterator<Item = (NgramKey, &[usize])> {
+        let rows = self.rows.chunks_exact(self.table.heads);
+        self.keys.iter().copied().zip(rows)
+    }
+
+    /// The rows to read from disk, by their places among [`Lookup::rows`]: those of the n-grams that are
+    /// not in memory. Counts a read of each n-gram.
+    fn missing(&self) -> Vec<usize> {
+        let heads = self.table.heads;
+        let lacks =
+            |key: NgramKey| (self.table.cache.as_ref()).is_none_or(|cache| cache.claim(key));
+        let ngrams = (self.keys.iter().enumerate()).filter(|&(_, &key)| lacks(key));
+        ngrams
+            .flat_map(|(at, _)| at * heads..(at + 1) * heads)
+            .collect()
+    }
+
+    /// Reads the rows at `places` among its own into memory in jobs on `scope`.
+    fn read<'s>(self, places: &[usize], scope: &ScopeFifo<'s>)
     where
         Self: 's,
     {
-        let Self { index, table, rows } = self;
-        let table = &table.table;
-        let pages = (table.bytes().len() / table.rows().max(1)).div_ceil(host::page());
+        let Self { index, table, .. } = self;
+        let pages = table.table.row_len().div_ceil(host::page());
         let most = (PAGES_A_READ / pages.max(1)).max(1);
         // A short pass soon reaches the layer that reads them, so its few are read side by side.
-        let each = rows.len().div_ceil(READERS).clamp(1, most);
-        for rows in rows.chunks(each) {
+        let each = places.len().div_ceil(READERS).clamp(1, most);
+        for places in places.chunks(each) {
+            let places = places.to_vec();
             scope.spawn_fifo(move |_| {
-                probes::read_ahead_start(index, rows.len());
-                for &row in rows {
-                    table.touch_row(row);
+                probes::read_ahead_start(index, places.len());
+                for at in places {
+                    let row = self.rows[at];
+                    table.table.touch_row(row);
+                    if let Some(cache) = &table.cache {
+                        let key = self.keys[at / table.heads];
+                        cache.fill(key, at % table.heads, table.table.row_bytes(row));
+                    }
                 }
                 probes::read_ahead_done(index);
             });
@@ -296,14 +371,30 @@ impl<'m> LookedUp<'m> {
     }
 }
 
-/// Runs `work` while the rows of `lookups` are read into memory on threads of their own, those of
-/// the first first.
+/// Runs `work` while the rows of `lookups` that are not in memory are read into it on threads of their
+/// own, those of the first first.
 pub fn reading_ahead<R>(lookups: &[Lookup], work: impl FnOnce() -> R) -> R {
+    let ngrams: usize = lookups.iter().map(|lookup| lookup.keys.len()).sum();
+    let known: Option<Vec<_>> =
+        (ngrams <= FEW).then(|| lookups.iter().map(Lookup::missing).collect());
+    if known
+        .as_ref()
+        .is_some_and(|known| known.iter().all(Vec::is_empty))
+    {
+        return work();
+    }
     READ_AHEAD.in_place_scope_fifo(|scope| {
         // One job queues the reads, as waking the threads takes longer than a layer waits.
-        scope.spawn_fifo(|scope| {
-            for lookup in lookups {
-                lookup.read(scope);
+        scope.spawn_fifo(move |scope| match known {
+            Some(known) => {
+                for (lookup, missing) in lookups.iter().zip(known) {
+                    lookup.read(&missing, scope);
+                }
+            }
+            None => {
+                for lookup in lookups {
+                    lookup.read(&lookup.missing(), scope);
+                }
             }
         });
         work()
