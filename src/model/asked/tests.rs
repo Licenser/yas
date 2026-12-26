@@ -1,11 +1,14 @@
-use super::{Answer, Answers, Asked, DraftSource, Drafts, Named, NoGpuName, Note, ordinals};
+use super::{
+    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, ordinals,
+};
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::gpu::Ordinal;
+use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 /// What a command line without options asks of a model on the GPU CUDA numbers 0.
 pub fn nothing() -> Asked {
@@ -20,6 +23,7 @@ pub fn nothing() -> Asked {
         expert_bonus: None,
         drafts: None,
         slots: Slots(NonZeroUsize::MIN),
+        max_context: None,
         cache_ram: None,
         cache_precision: None,
         f16_products: false,
@@ -28,6 +32,9 @@ pub fn nothing() -> Asked {
         shared_weights: None,
     }
 }
+
+/// The most tokens of a conversation that a model reads.
+const CONTEXT: TokenCount = TokenCount(100);
 
 /// The drafts of `from`, with every option beside them.
 fn drafts(from: DraftSource) -> Drafts {
@@ -82,7 +89,7 @@ proptest! {
         let given = acts.map(|acts| if acts { Answer::Acts } else { Answer::Cannot("why") });
         let [drafter, draft_card, own_drafts, cache_precision, f16_products] = given;
         let answers = Answers { drafter, draft_card, own_drafts, cache_precision, f16_products };
-        let (kept, notes) = asked.clone().within(answers);
+        let (kept, notes) = asked.clone().within(answers, CONTEXT);
         let [file, card, itself, precision, products] = acts;
         let drafting = if own { itself } else { file };
         let drafts = asked.drafts.filter(|_| drafting).map(|drafts| Drafts {
@@ -102,7 +109,30 @@ proptest! {
         let named: Vec<_> = notes.iter().map(|note| note.option).collect();
         let missed: Vec<_> = options.iter().filter(|(acts, _)| !acts).map(|(_, o)| *o).collect();
         prop_assert_eq!(named, missed);
-        prop_assert_eq!(nothing().within(answers).1, []);
+        prop_assert_eq!(nothing().within(answers, CONTEXT).1, []);
+    }
+}
+
+/// A cap on the context is kept where the model reads more tokens than that, and else told to do nothing.
+#[test]
+fn a_cap_that_the_model_never_reaches_is_told() {
+    let answers = Answers {
+        drafter: Answer::Acts,
+        draft_card: Answer::Acts,
+        own_drafts: Answer::Acts,
+        cache_precision: Answer::Acts,
+        f16_products: Answer::Acts,
+    };
+    for (most, acts) in [(1, true), (99, true), (100, false), (101, false)] {
+        let max_context = NonZeroU32::new(most).map(MaxContext);
+        let asked = Asked {
+            max_context,
+            ..nothing()
+        };
+        let (kept, notes) = asked.within(answers, CONTEXT);
+        assert_eq!(kept.max_context, max_context.filter(|_| acts), "{most}");
+        let told = notes.iter().any(|note| note.option == "--max-context");
+        assert_eq!(told, !acts, "{most}");
     }
 }
 

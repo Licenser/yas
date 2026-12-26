@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, Note};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note};
 use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
@@ -201,6 +201,17 @@ impl Architecture {
             }
             Self::DeepSeek(_) => self,
         }
+    }
+
+    /// The architecture, reading no more than `most` tokens of a conversation.
+    fn capped(mut self, most: MaxContext) -> Self {
+        let context = match &mut self {
+            Self::DeepSeek(config) => &mut config.context,
+            Self::Qwen4(config) => &mut config.context,
+            Self::NemoChonk(config) => &mut config.context,
+        };
+        *context = (*context).min(TokenCount::from(most).0 as usize);
+        self
     }
 
     /// The architecture, its experts stored as `files` hold them.
@@ -525,12 +536,15 @@ impl Opened {
         let all = iter::once(&files).chain(&drafter);
         let products = f16_products(all.chain(loras.iter().flat_map(Loras::files)));
         let answers = architecture.answers(drafter.as_ref(), products)?;
-        let (asked, notes) = asked.within(answers);
+        let (asked, notes) = asked.within(answers, architecture.context());
         for note in notes {
             tracing::warn!("{note}");
         }
         if let Some(precision) = asked.cache_precision {
             architecture = architecture.keeping(precision);
+        }
+        if let Some(most) = asked.max_context {
+            architecture = architecture.capped(most);
         }
         let drafter = match (&asked.drafts, drafter) {
             (
@@ -704,9 +718,17 @@ impl Opened {
                 let file = folder.join(format!("{}-ngrams.json", name(path)));
                 Remembered::open(file, &model.lookups()?)
             });
+        let context = model.context();
+        if self.asked.max_context.is_some() && context < self.context() {
+            tracing::warn!(
+                "--max-context is {} tokens, not {}, all that the GPU has room for",
+                context.0,
+                self.context().0
+            );
+        }
         let files = iter::once(&self.files).chain(&self.drafter);
         let holding = Holding {
-            context: model.context(),
+            context,
             slots: self.asked.slots,
             saved: self.asked.cache_ram,
             files: Bytes(files.map(|file| file.read_in_place().0).sum()),

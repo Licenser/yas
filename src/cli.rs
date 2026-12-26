@@ -13,13 +13,13 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{About, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts, Named};
+use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroUsize, ParseIntError};
+use std::num::{NonZeroU32, NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -334,6 +334,12 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_SLOTS", default_value_t = SLOTS)]
     slots: NonZeroUsize,
 
+    /// The most tokens a conversation holds, prompt and answer together, where that is fewer than the model reads and
+    /// the GPU has room for. Below 32768 (DeepSeek: 8192) experts also keep the GPU memory for good that a longer
+    /// conversation would take back from them, but long prompts take more passes to read.
+    #[arg(long, env = "YAS_MAX_CONTEXT", value_name = "TOKENS")]
+    max_context: Option<NonZeroU32>,
+
     /// The most host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for
     /// none. They take no more than they leave free, and unless this is set, no more than 8 GiB where
     /// the files that the model reads from would not fit in memory beside them.
@@ -513,6 +519,7 @@ impl Parts {
             expert_bonus: None,
             drafts: self.drafts(false, None),
             slots: Slots(SLOTS),
+            max_context: None,
             cache_ram: None,
             cache_precision: None,
             f16_products: false,
@@ -698,6 +705,7 @@ impl ModelOptions {
             expert_bonus: self.expert_bonus,
             drafts: (self.parts).drafts(self.full_drafter_precision, self.draft_card),
             slots: Slots(self.slots),
+            max_context: self.max_context.map(MaxContext),
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
             f16_products: self.f16_products,

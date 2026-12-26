@@ -7,17 +7,18 @@ use crate::deepseek41::fixture::Reference;
 use crate::experts::places::{Places, Settings};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::logits::Needs;
-use crate::model::asked::Named;
 use crate::model::asked::tests::nothing;
+use crate::model::asked::{MaxContext, Named};
 use crate::model::{self, Model, Sequence};
 use crate::model_files::fixture::{model, parts, spec};
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
 use crate::quant::stq::Rate;
-use crate::tokens::TokenId;
+use crate::tokens::{TokenCount, TokenId};
 use crate::{nemochonk, qwen4};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -83,6 +84,56 @@ fn experts_in_stq_widen_the_room_of_a_pass() {
         let room = |files| Architecture::of(&settings).unwrap().stored_as(files).room();
         assert_eq!(room(&in_rows), Architecture::of(&settings).unwrap().room());
         assert!(room(&in_stq) > room(&in_rows));
+    }
+}
+
+/// A capped model of any family reads as many tokens and takes as much room as one whose files state that context, and
+/// a cap as long as its own context changes neither.
+#[test]
+fn a_cap_is_the_context_of_every_family() {
+    let tiny = Reference::open("tiny.gguf");
+    let deepseek = "deepseek41.context_length";
+    let families = [
+        (
+            tiny.gguf().metadata().with(deepseek, Value::U32(8192)),
+            deepseek,
+        ),
+        (
+            Metadata::from_iter(qwen4::fixture::metadata()),
+            "qwen4exp.context_length",
+        ),
+        (
+            Metadata::from_iter(nemochonk::fixture::metadata("score")),
+            "nemochonk.context_length",
+        ),
+    ];
+    let told = |it: &Architecture| (it.context(), it.room());
+    for (settings, key) in families {
+        let with = |context| Architecture::of(&settings.with(key, Value::U32(context))).unwrap();
+        let own = told(&with(8192));
+        for most in [1, 100, 4096, 8191, 8192] {
+            let capped = with(8192).capped(MaxContext(NonZeroU32::new(most).unwrap()));
+            assert_eq!(told(&capped), told(&with(most)), "{key} {most}");
+            assert_eq!(capped.context(), TokenCount(most), "{key}");
+            assert_eq!(capped.room() < own.1, most < 8192, "{key} {most}");
+        }
+    }
+}
+
+/// An opened model has the cap it is asked for as its context.
+#[test]
+fn a_model_opens_with_the_cap_as_its_context() {
+    let context = |most| {
+        let max_context = NonZeroU32::new(most).map(MaxContext);
+        let asked = Asked {
+            max_context,
+            ..nothing()
+        };
+        open(asked).unwrap().context()
+    };
+    // The tiny model reads up to 64 tokens.
+    for (most, want) in [(0, 64), (40, 40), (64, 64), (100, 64)] {
+        assert_eq!(context(most), TokenCount(want), "{most}");
     }
 }
 

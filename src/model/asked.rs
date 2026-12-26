@@ -8,7 +8,9 @@ use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
+use crate::tokens::TokenCount;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -59,6 +61,16 @@ pub(super) fn ordinals<E>(
     Ok(ordinals)
 }
 
+/// The most tokens that a conversation may hold, prompt and answer together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxContext(pub NonZeroU32);
+
+impl From<MaxContext> for TokenCount {
+    fn from(MaxContext(most): MaxContext) -> Self {
+        Self(most.get())
+    }
+}
+
 /// Everything the command line asks of a model.
 #[derive(Clone, Debug)]
 pub struct Asked {
@@ -84,6 +96,8 @@ pub struct Asked {
     pub drafts: Option<Drafts>,
     /// How many conversations the cards keep at once.
     pub slots: Slots,
+    /// The most tokens of a conversation, as many as the model reads and the cards have room for if none.
+    pub max_context: Option<MaxContext>,
     /// The most host memory for conversations that left the cards, as much as they leave free if none.
     pub cache_ram: Option<Bytes>,
     /// How keys and values are kept, as the model does by default if none.
@@ -164,8 +178,8 @@ impl Answer {
 }
 
 impl Asked {
-    /// What a model that gives `answers` acts on, and what the start says of the rest.
-    pub(super) fn within(self, answers: Answers) -> (Self, Vec<Note>) {
+    /// What a model that gives `answers` and reads up to `context` tokens acts on, and what the start says of the rest.
+    pub(super) fn within(self, answers: Answers, context: TokenCount) -> (Self, Vec<Note>) {
         let mut notes = Vec::new();
         let drafts = self.drafts.and_then(|drafts| {
             let (answer, option) = match &drafts.from {
@@ -182,8 +196,17 @@ impl Asked {
             self.f16_products.then_some(()),
             &mut notes,
         );
+        let max_context = self.max_context.and_then(|most| {
+            let answer = if TokenCount::from(most) < context {
+                Answer::Acts
+            } else {
+                Answer::Cannot("the model's own context is no longer than that")
+            };
+            answer.keep("--max-context", Some(most), &mut notes)
+        });
         let asked = Self {
             drafts,
+            max_context,
             f16_products: products.is_some(),
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
             ..self
