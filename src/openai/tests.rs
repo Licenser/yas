@@ -808,17 +808,18 @@ proptest! {
 
     #[test]
     fn model_lists_are_written_the_way_openai_writes_them(
-        models in vec((any::<String>(), any::<u64>(), any::<String>()), 0..4),
+        models in vec((any::<String>(), any::<u64>(), any::<String>(), any::<u32>()), 0..4),
     ) {
         let list = ModelList {
             data: models
                 .iter()
-                .map(|(id, created, owned_by)| Model {
+                .map(|(id, created, owned_by, context)| Model {
                     id: ModelId(id.clone()),
                     created: UnixSeconds(*created),
                     owned_by: owned_by.clone(),
                     reasoning_efforts: Vec::new(),
                     loaded: true,
+                    max_model_len: Some(TokenCount(*context)),
                     thinking: Some(ThinkingMenu::new(&[], true, None, TokenCount(0))),
                     loras: Vec::new(),
                     family: None,
@@ -828,10 +829,10 @@ proptest! {
         };
         let data: Vec<Value> = models
             .iter()
-            .map(|(id, created, owned_by)| {
+            .map(|(id, created, owned_by, context)| {
                 let thinking = written(&ThinkingMenu::new(&[], true, None, TokenCount(0)));
                 json!({"id": id, "object": "model", "created": created, "owned_by": owned_by,
-                    "loaded": true,
+                    "loaded": true, "max_model_len": context,
                     "thinking": thinking})
             })
             .collect();

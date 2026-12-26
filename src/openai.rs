@@ -1024,6 +1024,9 @@ pub struct Model {
     pub owned_by: String,
     /// Whether it is the one that answers.
     pub loaded: bool,
+    /// The most tokens a conversation with the loaded model holds, prompt and answer together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_model_len: Option<TokenCount>,
     /// The reasoning efforts the loaded model tells apart, from the least up.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffort>,

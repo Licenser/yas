@@ -218,6 +218,12 @@ impl Prompter {
         self.tokenizer.holds(token)
     }
 
+    /// The most tokens a prompt and its answer hold together.
+    #[must_use]
+    pub fn context(&self) -> TokenCount {
+        self.context
+    }
+
     /// Bounds a prompt and its answer together to `context` tokens, where that is fewer.
     pub fn limit(&mut self, context: TokenCount) {
         self.context = self.context.min(context);

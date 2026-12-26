@@ -239,6 +239,7 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
             created: api.started,
             owned_by: OWNER.into(),
             loaded: false,
+            max_model_len: None,
             reasoning_efforts: Vec::new(),
             thinking: None,
             loras: fitting(family.as_ref(), &loras, given),
@@ -248,6 +249,7 @@ async fn list(State(api): State<Arc<Api>>) -> Json<ModelList> {
     };
     let loaded = api.engine().ok().map(|engine| Model {
         loaded: true,
+        max_model_len: Some(engine.prompter().context()),
         reasoning_efforts: (engine.prompter().levels().iter())
             .map(|level| level.effort)
             .collect(),

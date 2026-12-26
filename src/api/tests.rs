@@ -207,7 +207,8 @@ fn json_of(text: &str) -> Value {
 
 #[tokio::test]
 async fn models_lists_the_loaded_model() {
-    let (engine, _jobs) = handle(1000, 1);
+    let (mut engine, _jobs) = handle(1000, 1);
+    engine.limit(TokenCount(600));
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
     let (status, body) = call(app(loaded(engine)), models).await;
     assert_eq!(status, StatusCode::OK);
@@ -215,6 +216,7 @@ async fn models_lists_the_loaded_model() {
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
     assert_eq!(list["data"][0]["id"], MODEL);
     assert_eq!(list["data"][0]["owned_by"], "yas");
+    assert_eq!(list["data"][0]["max_model_len"], 600);
     let efforts = json!(["minimal", "low", "medium", "high", "xhigh", "max"]);
     assert_eq!(list["data"][0]["reasoning_efforts"], efforts);
     let thinking = &list["data"][0]["thinking"];
