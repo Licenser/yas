@@ -237,8 +237,8 @@ struct Shared {
     count: AtomicUsize,
     /// The open job's next task to claim.
     next: Line<AtomicUsize>,
-    /// Workers inside a job, claiming or running its tasks.
-    active: Line<AtomicUsize>,
+    /// For each worker, whether it is inside a job, claiming or running its tasks.
+    inside: Vec<Line<AtomicBool>>,
     /// Whether a task of the job panicked.
     panicked: AtomicBool,
     /// The guards keeping the crew awake.
@@ -297,16 +297,18 @@ impl Crew {
     /// When the system cannot start a thread.
     #[must_use]
     pub fn new(cpus: &[Cpu]) -> Self {
-        let shared = Arc::new(Shared::default());
-        let workers = cpus
-            .iter()
-            .map(|&cpu| {
+        let shared = Arc::new(Shared {
+            inside: cpus.iter().map(|_| Line::default()).collect(),
+            ..Shared::default()
+        });
+        let workers = (cpus.iter().enumerate())
+            .map(|(worker, &cpu)| {
                 let shared = Arc::clone(&shared);
                 thread::Builder::new()
                     .name(format!("crew-{}", cpu.0))
                     .spawn(move || {
                         pin(cpu);
-                        shared.work();
+                        shared.work(&shared.inside[worker].0);
                     })
                     .expect("the crew's threads start")
             })
@@ -472,8 +474,10 @@ impl Drop for Open<'_> {
     fn drop(&mut self) {
         // Closed, the job turns away workers yet to enter it and waits for those inside.
         self.0.generation.0.fetch_add(1, Ordering::SeqCst);
-        while self.0.active.0.load(Ordering::SeqCst) > 0 {
-            spin_loop();
+        for inside in &self.0.inside {
+            while inside.0.load(Ordering::SeqCst) {
+                spin_loop();
+            }
         }
     }
 }
@@ -485,9 +489,10 @@ impl Drop for Awake<'_> {
 }
 
 impl Shared {
-    /// A worker's life: the tasks of each job it finds open, until the crew ends. Out of work, it
-    /// looks on for as long as waking it takes, so it never loses more than twice what it must.
-    fn work(&self) {
+    /// A worker's life: the tasks of each job it finds open, until the crew ends, while it is in one
+    /// telling so in `inside`. Out of work, it looks on for as long as waking it takes, so it never
+    /// loses more than twice what it must.
+    fn work(&self, inside: &AtomicBool) {
         let mut seen = self.generation.0.load(Ordering::Acquire);
         let mut wakes = Timings::<1, 31>::default();
         let mut look_on = Duration::ZERO;
@@ -498,11 +503,11 @@ impl Shared {
                 seen = latest;
                 idle = None;
                 if latest % 2 == 1 {
-                    self.active.0.fetch_add(1, Ordering::SeqCst);
+                    inside.store(true, Ordering::SeqCst);
                     if self.generation.0.load(Ordering::SeqCst) == latest {
                         self.claim();
                     }
-                    self.active.0.fetch_sub(1, Ordering::Release);
+                    inside.store(false, Ordering::Release);
                 }
             } else if self.stop.load(Ordering::Acquire) {
                 return;
