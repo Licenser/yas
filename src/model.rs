@@ -408,4 +408,17 @@ impl<'a> Model<'a> {
             Self::NemoChonk(model) => model.places(),
         }
     }
+
+    /// Times one more order in which a few tokens' experts are queued, where the model has several, and gives
+    /// whether one was left to time.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn time_order(&self) -> Result<bool, GpuError> {
+        match self {
+            Self::Qwen4(model) => model.time_order(),
+            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(false),
+        }
+    }
 }

@@ -14,6 +14,7 @@ use crate::gpu::{
 use crate::index::IndexKernels;
 use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
+use crate::qwen4::moe::order::Orders;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
 use std::sync::Mutex;
@@ -48,6 +49,8 @@ pub struct Kernels<'g> {
     unchecked: AtomicBool,
     /// Whether blocks gave up, so that no read is persistent any more.
     gave_up: AtomicBool,
+    /// In which order a few tokens' experts are queued.
+    pub(crate) orders: Orders,
 }
 
 /// The word of [`Kernels::arrived`] that is set once a block gave up waiting: the kernel's
@@ -452,6 +455,7 @@ impl<'g> Kernels<'g> {
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
+            orders: Orders::default(),
             gave_up: AtomicBool::new(false),
         })
     }

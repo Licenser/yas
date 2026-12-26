@@ -4,6 +4,7 @@ mod ahead;
 mod between;
 mod following;
 pub(crate) mod learned;
+mod orders;
 mod products;
 mod queue;
 mod readying;
@@ -44,6 +45,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use ahead::{Copying, Resting};
 use between::{Work, next};
 use following::{After, Following};
+use orders::Orders;
 use products::Products;
 use queue::{Entry, queue};
 use readying::Readying;
@@ -1062,8 +1064,8 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// `teller` the board that counts what each answer came to, and `cards` are all GPUs that work on
 /// the answers. While no job waits it does the work between answers, in the order of its list: it
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
-/// host memory, and times the forms of the GPUs' tiles, the products that the answers made and the ways
-/// experts go that the last one left unused. What it timed of the tiles goes to `kept`.
+/// host memory, and times the forms of the GPUs' tiles, the products that the answers made, the orders
+/// their experts were queued in and the ways experts go that the last one left unused. What it timed of the tiles goes to `kept`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1082,6 +1084,7 @@ pub fn serve(
 ) {
     let mut tiles = Tiles::new(cards, kept);
     let mut products = Products::new(cards);
+    let mut orders = Orders::new();
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
@@ -1098,6 +1101,7 @@ pub fn serve(
             &mut copying,
             &mut tiles,
             &mut products,
+            &mut orders,
             &mut unused,
         ];
         let Some(mut job) = next(&queue, works, &mut desk) else {

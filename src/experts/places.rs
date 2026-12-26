@@ -473,6 +473,18 @@ impl<'a> Places<'a> {
         self.state().ready_slice()
     }
 
+    /// Holds every place for layers to run on `gpu` for their time alone.
+    ///
+    /// # Panics
+    ///
+    /// When `gpu` is none of the places.
+    #[must_use]
+    pub fn timing(&self, gpu: &Gpu) -> Timing<'_, 'a> {
+        let state = self.state();
+        let here = state.card_of(gpu);
+        Timing { state, here }
+    }
+
     fn state(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2192,6 +2204,41 @@ pub struct Held<'p, 'a> {
     /// The layer under way in a long pass.
     long: Option<UnderWay>,
     _awake: Option<Awake<'static>>,
+}
+
+/// A hold on every expert's place in which layers of a card run for their time alone: none moves, and nothing is
+/// learned.
+pub struct Timing<'p, 'a> {
+    state: MutexGuard<'p, State<'a>>,
+    here: usize,
+}
+
+impl<'a> Timing<'_, 'a> {
+    /// Whether the card picks among the experts of `moe` by itself and runs them all.
+    #[must_use]
+    pub fn holds(&self, moe: &Moe) -> bool {
+        let card = &self.state.cards[self.here];
+        card.table(moe.row).is_some() && card.copies(moe.row).count() == moe.routed.count()
+    }
+
+    /// [`Held::start_picks`] of a layer that it [`holds`](Timing::holds).
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// Unless it holds the layer.
+    pub fn start_picks(
+        &self,
+        moe: &Moe<'a>,
+        x: Tokens,
+        chosen: (&Slice<u32>, &Slice<f32>),
+    ) -> Result<Picking<'a>, GpuError> {
+        assert!(self.holds(moe), "a layer the card runs whole");
+        moe.start_picks(&self.state.cards[self.here], x, chosen, false, true)
+    }
 }
 
 impl<'a> Held<'_, 'a> {

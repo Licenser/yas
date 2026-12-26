@@ -42,7 +42,7 @@ use crate::qwen4::kernels::{
     BlockOutput, Kernels, MoeParts, Projections, Route, RoutedRead, Source, Write,
 };
 use crate::qwen4::memory;
-use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
+use crate::qwen4::moe::{self, FEW, Gates, Moe, Output, order};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
@@ -800,6 +800,16 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn places(&self) -> &Places<'a> {
         &self.places
+    }
+
+    /// Times one more order in which a few tokens' experts are queued, and gives whether one was left to time.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn time_order(&self) -> Result<bool, GpuError> {
+        let moes = self.layers.iter().map(|layer| &layer.moe);
+        order::time_next(&self.kernels, &self.places, moes)
     }
 
     /// The rows of its layers in a profile, the next-token layer's the last.

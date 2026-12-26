@@ -1,12 +1,15 @@
 //! Qwen4's feed-forward layer: its routed experts, where they lie, and beside them its shared expert
 //! on the GPU that runs the layer.
 
-use crate::experts::places::Held;
+pub mod order;
+
+use crate::experts::places::{Held, Timing};
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
-use crate::gpu::{Buffer, Formed, Forms, GpuError, Tokens};
+use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice, Tokens};
 use crate::quant::Rounding;
 use crate::qwen4::kernels::{Kernels, Route, SharedGates};
+use crate::qwen4::moe::order::Order;
 use crate::weights::Weights;
 use std::sync::Arc;
 
@@ -19,6 +22,9 @@ pub struct Moe<'a> {
     /// A one for each of up to [`FEW`] tokens: the weights of their shared expert.
     pub(crate) ones: Arc<Buffer<f32>>,
 }
+
+/// A few tokens' picked experts' ids and their outputs' weights.
+type Chosen<'c> = (&'c Slice<u32>, &'c Slice<f32>);
 
 /// Most tokens of a pass whose experts the GPU picks and multiplies without the host.
 pub const FEW: usize = experts::STEP_TOKENS;
@@ -115,7 +121,13 @@ impl<'a> Moe<'a> {
     ) -> Result<Started<'a>, GpuError> {
         let tokens = x.tokens().len() / self.routed.width();
         if held.picks_here(&self.routed, tokens) {
-            return self.start_few(kernels, held, x, route);
+            let order = if route.is_none() && kernels.gpu.is_capturing() {
+                kernels.orders.of(tokens)
+            } else {
+                Order::WithRouter
+            };
+            let picks = |x: Tokens, chosen: Chosen| held.start_picks(&self.routed, x, chosen);
+            return self.start_few(kernels, x, route, order, picks);
         }
         let mut early = held.start(&self.routed, x.tokens(), x.tokens())?;
         // The shared expert runs while the host waits for the routes.
@@ -123,38 +135,69 @@ impl<'a> Moe<'a> {
         Ok(Started::Routed(early))
     }
 
-    /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself.
+    /// Queues what [`Moe::start`] does for a few tokens in `order`, for its time alone, the experts where
+    /// `timing` has them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn start_timed(
+        &self,
+        kernels: &Kernels,
+        timing: &Timing<'_, 'a>,
+        x: &Formed,
+        order: Order,
+    ) -> Result<Started<'a>, GpuError> {
+        let picks = |x: Tokens, chosen: Chosen| timing.start_picks(&self.routed, x, chosen);
+        self.start_few(kernels, x, None, order, picks)
+    }
+
+    /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself, as `start_picks` starts them, the
+    /// shared expert in `order` where the tokens are still to be routed.
     fn start_few(
         &self,
         kernels: &Kernels,
-        held: &Held<'_, 'a>,
         x: &Formed,
         route: Option<Route>,
+        order: Order,
+        start_picks: impl FnOnce(Tokens, Chosen) -> Result<Picking<'a>, GpuError>,
     ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
         let tokens = x.tokens().len() / dim;
         let rounded = &*x.tokens().int8_rows(gpu, dim, Rounding::Plain)?;
         let read = || Tokens::Rounded(x.floats(), rounded);
         let ones = self.ones.slice(..tokens);
-        // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
-        // TODO: time the gates in a branch of their own, as they wait for none of the shared expert's products.
-        let ((shared, gates), picking) = gpu.beside(
-            || {
-                let shared = self.shared.weighed_on_gpu(rows, read(), &ones)?;
-                // Queued, not beside the experts, the launch takes an A40 longer than the write takes to make them.
-                // TODO: queue it from 4 tokens on, for the read to add the write: 0.9 to 1.5 us a layer less by an A40's sums.
-                let ahead = gpu.is_capturing();
-                let gates = ahead.then(|| kernels.shared_gates(x.floats(), &self.shared_gate));
-                Ok((shared, gates.transpose()?))
-            },
-            || {
-                let (ids, weights) = match route {
-                    Some(Route { ids, weights }) => (ids, weights),
-                    None => self.routed.router().pick_on_gpu(rows, x.floats().into())?,
-                };
-                held.start_picks(&self.routed, read(), (&ids, &weights))
-            },
-        )?;
+        let shared = || self.shared.weighed_on_gpu(rows, read(), &ones);
+        let gates = || kernels.shared_gates(x.floats(), &self.shared_gate);
+        let router = self.routed.router();
+        let (shared, gates, picking) = if order == Order::WithRoute && route.is_none() {
+            let gates = gpu.fork(gates)?;
+            let scores = router.scores_on_gpu(gpu, x.floats().into())?;
+            let routing = gpu.fork_point()?;
+            let (ids, weights) = router.pick_by(rows, &scores)?;
+            let shared = gpu.fork_from(routing, shared)?;
+            let picking = start_picks(read(), (&ids, &weights))?;
+            (shared.join()?, Some(gates.join()?), picking)
+        } else {
+            // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
+            let ((shared, gates), picking) = gpu.beside(
+                || {
+                    let shared = shared()?;
+                    // Queued, not beside the experts, the launch takes an A40 longer than the write takes to make them.
+                    // TODO: queue it from 4 tokens on, for the read to add the write: 0.9 to 1.5 us a layer less by an A40's sums.
+                    let gates = gpu.is_capturing().then(gates);
+                    Ok((shared, gates.transpose()?))
+                },
+                || {
+                    let (ids, weights) = match route {
+                        Some(Route { ids, weights }) => (ids, weights),
+                        None => router.pick_on_gpu(rows, x.floats().into())?,
+                    };
+                    start_picks(read(), (&ids, &weights))
+                },
+            )?;
+            (shared, gates, picking)
+        };
         Ok(Started::Picked {
             shared,
             gates,
