@@ -116,7 +116,8 @@ yas shows it at work in the browser, here writing an answer with DS4.1-Flash on 
 
 ## Installation
 
-You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit and Rust.
+You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit and Rust from [rustup](https://rustup.rs), as the
+one your distribution packages may be too old (Debian 13's is).
 
 ```sh
 git clone https://github.com/Licenser/yas
@@ -135,7 +136,7 @@ Its README is the reference: take the download and start commands from its Insta
 1. Check the machine, and tell me what is missing before you install anything:
    - Linux and an NVIDIA card, RTX 20 or newer (nvidia-smi)
    - the CUDA toolkit: nvcc in /usr/local/cuda/bin, or CUDA_PATH set to where the toolkit is
-   - a current stable Rust (rustup)
+   - a current stable Rust from rustup (https://rustup.rs), not the distribution's package
 2. Clone the repository and run: cargo build --release
 3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
    - qwen4-35b.ud-q4-k-xl, a 38 GB download
