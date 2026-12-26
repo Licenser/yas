@@ -7,6 +7,7 @@ mod tests;
 use crate::program;
 use crate::stats::glados::Watch;
 use crate::threads;
+use std::fmt::Display;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -74,12 +75,13 @@ impl Beside {
         thread::Builder::new().name("plan".into()).spawn(move || {
             threads::leave_engine_core();
             let mut shown = false;
+            let mut unplanned = Unplanned::default();
             for ask in asked {
                 let machine = machine_of(&ask.told, ask.sampling);
                 let planned = match &machine {
-                    Ok(machine) => planned(&model, (twice, reads), &ask, machine),
+                    Ok(machine) => planned(&model, (twice, reads), &ask, machine, &mut unplanned),
                     Err(err) => {
-                        tracing::warn!("no plan: {err}");
+                        unplanned.tell(err);
                         Answer::default()
                     }
                 };
@@ -176,12 +178,39 @@ impl Beside {
     }
 }
 
+/// Why the last ask got no plan, so that the log names each reason once while it lasts.
+#[derive(Default)]
+struct Unplanned(Option<String>);
+
+impl Unplanned {
+    /// Whether `why` differs from the reason of the ask before, which it replaces.
+    fn changed(&mut self, why: &dyn Display) -> bool {
+        let why = why.to_string();
+        let changed = self.0.as_ref() != Some(&why);
+        self.0 = Some(why);
+        changed
+    }
+
+    /// Logs `why` an ask got no plan, unless the ask before got none for the same reason.
+    fn tell(&mut self, why: &dyn Display) {
+        if self.changed(why) {
+            tracing::warn!("no plan: {why}");
+        }
+    }
+
+    /// An ask got a plan.
+    fn ended(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// The next moves for `model` on `machine` by `ask`, and what steps take once those before are done.
 fn planned(
     model: &Model,
     (twice, reads): (Option<Bytes>, Bytes),
     ask: &Ask,
     machine: &Machine,
+    unplanned: &mut Unplanned,
 ) -> Answer {
     let holds = |pool, expert| ask.held.holds(pool, expert);
     let costs = StepCosts::expected(machine, model, &ask.heats, ask.most, holds);
@@ -205,10 +234,11 @@ fn planned(
             } else {
                 planner
             };
+            unplanned.ended();
             planner.next(&ask.held, &ask.heats)
         }
         Err(err) => {
-            tracing::warn!("no plan: {err}");
+            unplanned.tell(&err);
             None
         }
     };
