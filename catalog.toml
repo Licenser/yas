@@ -168,6 +168,17 @@ files = [
   { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
+[qwen4-35b.model.single-gpu-aether]
+name = "Single-GPU Aether"
+made-by = "Hadrian Labs"
+yas = { min = "0.3.2", tested = "0.3.6" }
+drafter = "mtp-q8"
+repo = "HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether"
+commit = "2f2cf1c8ee983a5758819681f7535e86f810be49"
+files = [
+  { path = "Qwen4-35B-A3B-Single-GPU.aether", bytes = 29398923520, sha256 = "eac2cb93bab69dbebc3949c554ea5d3c85db39366be6e1996a3faed9a0cab304" },
+]
+
 [qwen4-35b.lora.pi]
 name = "Pi"
 does = "works in the Pi coding agent with fewer tokens"
