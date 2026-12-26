@@ -43,21 +43,21 @@ Strata and Maya on my machine (obviously YMMV).
 | ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
 | **DeepSeek** ¹                                                            |         |          |          |           |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/dk8i0ap95t1z)              |   2,166 |    3,056 |       72 |        61 |
-| [Maya 1.2.39](https://www.myaibenchmark.com/runs/3p7c5xhgt7ef)            |     512 |    1,706 |       38 |        35 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/3i687npng5xd)            |     517 |    1,675 |       38 |        35 |
 | **Qwen4** ²                                                               |         |          |          |           |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/nhuk00hag7sg)              |   7,321 |    8,188 |      207 |       208 |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/bi1dzis8rsx9), .aether ⁶   |   6,663 |    7,118 |      187 |       182 |
-| [Strata 0.2.40](https://www.myaibenchmark.com/runs/y3nxhq7u5n6w)          |   5,079 |    5,815 |      169 |       164 |
-| [Maya 1.2.39](https://www.myaibenchmark.com/runs/nngrn5zeu6mb) ⁴          |   3,901 |    4,257 |      127 |       114 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/p9eucq92mbq7)          |   4,919 |    5,548 |      163 |       157 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/5c0y8cpzz61p) ⁴          |   3,927 |    4,295 |      128 |       114 |
 | **Flash-Next** ³                                                          |         |          |          |           |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/he2bu4a9dbww)              |   3,682 |    4,066 |      158 |       147 |
-| [Strata 0.2.40](https://www.myaibenchmark.com/runs/ukpsz5hwwd9s)          |   2,736 |    3,314 |      116 |       106 |
-| [Maya 1.2.39](https://www.myaibenchmark.com/runs/u4spwtrhj2pp)            |   2,169 |    2,644 |       72 |        75 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/pzfn0g89z2xu)          |   2,639 |    3,284 |      104 |       103 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/nmcahapiteh6)            |   2,168 |    2,643 |       74 |        76 |
 | **Mistral 5 Nano** ⁵                                                      |         |          |          |           |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/psy5wjuuci5i), Maya-S      |   4,885 |    5,425 |      157 |       152 |
-| [Maya 1.2.39](https://www.myaibenchmark.com/runs/3gqkzc1hc1f2), Maya-S ⁴  |   2,995 |    2,934 |       91 |        87 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/wz15pg1b8uer), Maya-S ⁴  |   2,992 |    2,934 |       91 |        87 |
 | [yas 0.3.6](https://www.myaibenchmark.com/runs/h0xvvr1vu1ee), Compact     |   4,716 |    5,223 |      153 |       149 |
-| [Strata 0.2.40](https://www.myaibenchmark.com/runs/rpvqpgibytz8), Compact |   4,196 |    4,126 |      147 |       144 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/jsn5f69ftimw), Compact |   3,972 |    4,022 |      153 |       143 |
 
 | tok/s on an RTX 2080 Ti                                                   | read 4K | read 16K | generate | 4 at once |
 | ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
@@ -80,8 +80,8 @@ Strata and Maya on my machine (obviously YMMV).
 little memory, with the drafter of ²
 
 Every row is a run of [myaibench](https://www.myaibenchmark.com) and links to it: the model thinks and the engine
-keeps its own settings, Strata with a context of 32K tokens in place of its 4K. `generate` is 512 tokens,
-`4 at once` the sum over four requests.
+keeps its own settings, Strata with the context of 128K tokens that its setup installs and Maya on Maya-S with 128K
+in place of its 32K. `generate` is 512 tokens, `4 at once` the sum over four requests.
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 or an RTX 2080 Ti (Turing, 11 GB @ 616 GB/s), one card at a time
