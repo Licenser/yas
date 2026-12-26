@@ -335,7 +335,7 @@ pub struct ModelOptions {
     slots: NonZeroUsize,
 
     /// The most tokens a conversation holds, prompt and answer together, where that is fewer than the model reads and
-    /// the GPU has room for. Below 32768 (DeepSeek: 8192) experts also keep the GPU memory for good that a longer
+    /// the GPU has room for. Below 32768 (DeepSeek: 10240) experts also keep the GPU memory for good that a longer
     /// conversation would take back from them, but long prompts take more passes to read.
     #[arg(long, env = "YAS_MAX_CONTEXT", value_name = "TOKENS")]
     max_context: Option<NonZeroU32>,
