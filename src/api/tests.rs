@@ -1123,6 +1123,8 @@ async fn loading_tells_the_step_and_the_bytes_placed() {
     progress.expect(Bytes(4 << 30), Bytes(4 << 30), []);
     progress.enter(Phase::Reading);
     progress.in_memory(Bytes(1 << 30));
+    progress.expect_table(Bytes(8 << 30));
+    progress.table_in_memory(Bytes(6 << 30));
     let (status, body) = call(app(load), loading()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -1131,7 +1133,8 @@ async fn loading_tells_the_step_and_the_bytes_placed() {
             "phase": "reading",
             "step": "reading the weights",
             "memory": {"fraction": 0.25, "text": "1.00 GiB of 4.00 GiB"},
-            "gpus": null
+            "gpus": null,
+            "tables": {"fraction": 0.75, "text": "6.00 GiB of 8.00 GiB"}
         })
     );
 }

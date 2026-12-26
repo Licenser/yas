@@ -26,6 +26,7 @@ fn load(memory: usize, gpus: usize, steps: &[(u16, u16)]) -> Vec<Snapshot> {
         read: Tally::default(),
         memory: at(memory, m),
         gpus: [(Ordinal(0), at(gpus, g))].into(),
+        tables: Tally::default(),
     });
     let opening = Snapshot {
         phase: Phase::Opening,
@@ -33,6 +34,7 @@ fn load(memory: usize, gpus: usize, steps: &[(u16, u16)]) -> Vec<Snapshot> {
         read: Tally::default(),
         memory: at(0, 0),
         gpus: BTreeMap::new(),
+        tables: Tally::default(),
     };
     let locking = Snapshot {
         phase: Phase::Locking,
@@ -40,6 +42,7 @@ fn load(memory: usize, gpus: usize, steps: &[(u16, u16)]) -> Vec<Snapshot> {
         read: Tally::default(),
         memory: at(memory, 1000),
         gpus: [(Ordinal(0), at(gpus, 1000))].into(),
+        tables: Tally::default(),
     };
     [opening]
         .into_iter()

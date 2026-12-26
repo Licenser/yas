@@ -138,6 +138,8 @@ pub(super) struct Shown {
     memory: Option<Placed>,
     /// The weights copied onto the GPUs; none when the load places none there.
     gpus: Option<Placed>,
+    /// The lookup tables read into memory, during which answers are slower; none when all stay on disk.
+    tables: Option<Placed>,
     /// Why the model last asked for is not the one loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
@@ -158,6 +160,7 @@ impl From<Snapshot> for Shown {
             step: snapshot.phase.words(),
             memory: placed(snapshot.memory),
             gpus: placed(snapshot.on_gpus()),
+            tables: placed(snapshot.tables),
             failure: None,
         }
     }

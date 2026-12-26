@@ -328,6 +328,8 @@ impl ModelFiles {
         let Location { file, at } = self.locate(part)?;
         let start = usize::try_from(at).ok()?;
         let (map, bytes) = (Arc::clone(&self.files[file].map), start..start + part.len());
+        let progress = Arc::clone(&self.progress);
+        progress.expect_table(Bytes(part.len()));
         let read = move || {
             let started = Instant::now();
             let (mut pace, mut left) = (Pace::new(), bytes.clone());
@@ -338,6 +340,9 @@ impl ModelFiles {
                 left.start = round.end;
                 let began = Instant::now();
                 result = read_round(&map, round.clone(), pace.readers);
+                if result.is_ok() {
+                    progress.table_in_memory(Bytes(round.len()));
+                }
                 pace.after(Rate {
                     bytes: round.len(),
                     took: began.elapsed(),

@@ -77,6 +77,8 @@ pub struct Snapshot {
     pub memory: Tally,
     /// The weights copied onto each GPU that the load places some on.
     pub gpus: BTreeMap<Ordinal, Tally>,
+    /// The lookup tables read into memory, which may go on once the model is ready.
+    pub tables: Tally,
 }
 
 impl Snapshot {
@@ -121,6 +123,7 @@ struct Placed {
     read: Tally,
     memory: Tally,
     gpus: BTreeMap<Ordinal, Tally>,
+    tables: Tally,
 }
 
 impl LoadProgress {
@@ -158,6 +161,16 @@ impl LoadProgress {
     /// Counts `bytes` more read into memory.
     pub fn in_memory(&self, bytes: Bytes) {
         self.placed().memory.done.0 += bytes.0;
+    }
+
+    /// Counts the `bytes` of one more lookup table to read into memory.
+    pub fn expect_table(&self, bytes: Bytes) {
+        self.placed().tables.total.0 += bytes.0;
+    }
+
+    /// Counts `bytes` more of the lookup tables read into memory.
+    pub fn table_in_memory(&self, bytes: Bytes) {
+        self.placed().tables.done.0 += bytes.0;
     }
 
     /// Counts what more was copied onto `gpus`, each named as often as suits.
@@ -203,6 +216,7 @@ impl LoadProgress {
             read: placed.read,
             memory: placed.memory,
             gpus: placed.gpus.clone(),
+            tables: placed.tables,
         }
     }
 }

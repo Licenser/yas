@@ -18,16 +18,17 @@ proptest! {
     /// A side shows once the load has bytes to place there; its bar is empty before the first
     /// byte, full only once every byte is placed, and never past either end.
     #[test]
-    fn a_side_shows_the_share_placed(memory in tally(), gpus in tally()) {
+    fn a_side_shows_the_share_placed(memory in tally(), gpus in tally(), tables in tally()) {
         let snapshot = Snapshot {
             phase: Phase::Reading,
             cards: Vec::new(),
             read: Tally::default(),
             memory,
             gpus: [(Ordinal(0), gpus)].into(),
+            tables,
         };
         let shown = serde_json::to_value(Shown::from(snapshot)).unwrap();
-        for (side, tally) in [("memory", memory), ("gpus", gpus)] {
+        for (side, tally) in [("memory", memory), ("gpus", gpus), ("tables", tables)] {
             if tally.total.0 == 0 {
                 prop_assert_eq!(&shown[side], &Value::Null);
                 continue;

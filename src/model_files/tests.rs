@@ -260,19 +260,23 @@ proptest! {
     }
 }
 
-/// A tensor's bytes are read ahead from wherever they lie in its shard, those outside the model's files
-/// never.
+/// A tensor's bytes are read ahead from wherever they lie in its shard and counted, those outside the
+/// model's files never.
 #[test]
 fn a_tensors_bytes_are_read_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let long = vec![1.0; READ_AHEAD / size_of::<f32>() + 1];
     let tensors = [f32_tensor("short", &[2.0]), f32_tensor("long", &long)];
     let model = ModelFiles::open(&write(dir.path(), "model.gguf", &gguf(&[], &tensors))).unwrap();
+    let mut all = 0;
     for name in ["short", "long"] {
         let bytes = model.tensor(name).unwrap().mapped().unwrap();
         model.read_ahead(bytes).unwrap().join().unwrap().unwrap();
+        all += bytes.len();
     }
     assert!(model.read_ahead(&[0; 4]).is_none());
+    let tables = model.progress().snapshot().tables;
+    assert_eq!((tables.done, tables.total), (Bytes(all), Bytes(all)));
 }
 
 /// Another file's layer takes the place of the model's, also where they name other tensors, and
