@@ -6,7 +6,6 @@ mod tests;
 
 use crate::gpu::handles::{Captured, Exec};
 use crate::gpu::{Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare};
-use crate::probes;
 use std::ffi::c_void;
 use std::ops::Range;
 #[cfg(test)]
@@ -224,14 +223,14 @@ impl Drop for ForkPoint<'_> {
 }
 
 impl Gpu {
-    /// Whether work may be captured: on CUDA's GPUs, while no tracer times the work on the GPU.
+    /// Whether work may be captured: on CUDA's GPUs, while the work on the GPU is not timed.
     #[must_use]
     pub fn captures(&self) -> bool {
         #[cfg(test)]
         if !self.capture.on.load(Ordering::Relaxed) {
             return false;
         }
-        self.stream.captures() && !probes::gpu_timing()
+        self.stream.captures() && !self.times_work()
     }
 
     /// Lets work be captured or not.

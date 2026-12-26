@@ -39,7 +39,7 @@ const STEPS: usize = 4;
 /// The reads of prompts of one length, each in a new conversation.
 #[derive(Debug, Serialize)]
 pub(super) struct Reads {
-    tokens: TokenCount,
+    pub(super) tokens: TokenCount,
     /// Whether the network that drafts read the prompts too.
     drafts: bool,
     milliseconds: Vec<Milliseconds>,
@@ -59,8 +59,19 @@ pub(super) fn next(tokens: TokenCount, took: Duration, most: TokenCount) -> Opti
     (next <= most && took * 2 <= LONGEST).then_some(next)
 }
 
+/// The prompt of the first `tokens` of `text`, which starts anew at its end, and the tokens of the steps after it.
+pub(super) fn prompt(text: &[TokenId], tokens: TokenCount) -> (Prompt, Vec<TokenId>) {
+    let mut text = text.iter().copied().cycle();
+    let prompt = Prompt {
+        text: String::new(),
+        tokens: text.by_ref().take(tokens.0 as usize).collect(),
+        users: Vec::new(),
+    };
+    (prompt, text.take(STEPS).collect())
+}
+
 impl Reads {
-    /// The model that is `ready` reading more and more of `text`, which starts anew at its end.
+    /// The model that is `ready` reading more and more of `text`.
     pub(super) fn of(ready: Ready, text: &[TokenId]) -> Result<Vec<Self>, GpuError> {
         let steps = u32::try_from(STEPS).expect("a few steps");
         let most = TokenCount(ready.model.context().0.saturating_sub(steps));
@@ -85,13 +96,10 @@ impl Reads {
         tokens: TokenCount,
         drafts: bool,
     ) -> Result<(Self, Duration), GpuError> {
-        let mut text = text.iter().copied().cycle();
-        let prompt = Prompt {
-            text: String::new(),
-            tokens: text.by_ref().take(tokens.0 as usize).collect(),
-            users: Vec::new(),
-        };
-        let after: Vec<TokenId> = text.take(if drafts { 0 } else { STEPS }).collect();
+        let (prompt, mut after) = prompt(text, tokens);
+        if drafts {
+            after.clear();
+        }
         let mut longest = Duration::ZERO;
         let mut timed = Self {
             tokens,

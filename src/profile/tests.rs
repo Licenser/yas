@@ -1,4 +1,5 @@
 use super::glados::setup;
+use super::kernels::Part as PassPart;
 use super::machine::{Machine, Words};
 use super::reading::next;
 use super::{Options, Part, Weights, text};
@@ -219,4 +220,19 @@ fn weights_are_told_by_part_and_type() {
     assert_eq!(told.layout.len(), 16);
     assert_eq!(told.layout, files(2, 8).layout);
     assert_ne!(told.layout, files(1, 9).layout);
+}
+
+/// The passes of an answer of any length fall into the prompt's read, the first step and the rest, none left over.
+#[test]
+fn every_pass_is_of_a_part() {
+    let ended = |answer| -> Vec<_> {
+        (0..=answer)
+            .filter_map(|fed| PassPart::ended(fed, answer))
+            .collect()
+    };
+    let parts = [PassPart::Read, PassPart::FirstStep, PassPart::Steps];
+    assert_eq!(ended(0), parts[..1]);
+    assert_eq!(ended(1), parts[..2]);
+    assert_eq!(ended(2), parts);
+    assert_eq!(ended(128), parts);
 }

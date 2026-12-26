@@ -28,7 +28,7 @@ pub(super) const REPLAYS: usize = 2;
 pub(super) struct Decoding {
     prompt_tokens: TokenCount,
     /// The model's greedy answer, which every replay goes on with, to have the same picks elsewhere.
-    answer: Vec<TokenId>,
+    pub(super) answer: Vec<TokenId>,
     runs: Vec<Run>,
 }
 

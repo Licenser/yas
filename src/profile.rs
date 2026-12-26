@@ -4,6 +4,7 @@
 
 mod decoding;
 mod glados;
+mod kernels;
 mod machine;
 mod reading;
 #[cfg(test)]
@@ -30,6 +31,7 @@ use crate::tokenizer::TokenizerError;
 use crate::tokens::TokenCount;
 use decoding::Decoding;
 use glados::Glados;
+use kernels::Passes;
 use machine::{Machine, Words};
 use reading::Reads;
 use serde::Serialize;
@@ -48,10 +50,11 @@ const FORMAT: u32 = 1;
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
                      processor and the GPUs are, the sizes and types of the model's weights, the options given that \
-                     change its speed, how long work took, and how the model answered a question that yas asked it: \
-                     the tokens, and how often it picked each expert. The texts it read to be timed come with yas. It \
-                     holds no prompts or answers of yours, and no paths, file names or names of users. With an expert \
-                     profile, where the experts lie follows it. yas sends the file nowhere.";
+                     change its speed, how long work took and each kernel of it, and how the model answered a \
+                     question that yas asked it: the tokens, and how often it picked each expert. The texts it read \
+                     to be timed come with yas. It holds no prompts or answers of yours, and no paths, file names or \
+                     names of users. With an expert profile, where the experts lie follows it. yas sends the file \
+                     nowhere.";
 
 /// Why there is no profile.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +91,8 @@ pub struct Profile {
     decoding: Decoding,
     /// The reads of prompts, the shortest first.
     reading: Vec<Reads>,
+    /// What each kernel took of passes, which this holds up.
+    kernels: Vec<Passes>,
     glados: Glados,
 }
 
@@ -152,9 +157,14 @@ impl Profile {
             let reading = Reads::of(ready, &text)?;
             glados.lanes = ready.model.places().lanes();
             let ways = ready.model.compared();
-            Ok::<_, GpuError>((load, told.decoding, reading, glados, ways))
+            let decoding = told.decoding;
+            let mut lengths: Vec<TokenCount> = reading.iter().map(|reads| reads.tokens).collect();
+            lengths.dedup();
+            // Last, as timing kernels holds passes up, which the other times would show.
+            let kernels = kernels::passes(ready, (&prompt, &decoding.answer), &text, &lengths)?;
+            Ok::<_, GpuError>((load, decoding, reading, kernels, glados, ways))
         })?;
-        let (load, decoding, reading, glados, model_ways) = measured?;
+        let (load, decoding, reading, kernels, glados, model_ways) = measured?;
         let gpus = cards.0.iter().zip(free);
         Ok(Self {
             about: ABOUT,
@@ -175,6 +185,7 @@ impl Profile {
             model_ways,
             decoding,
             reading,
+            kernels,
             glados,
         })
     }
@@ -366,7 +377,6 @@ struct Card {
     /// What was free of it before the model's weights.
     free_bytes: Bytes,
     /// What each form of the tiles took that many tokens are multiplied in, by the shape of the launch.
-    // TODO: tell the times of the kernels with a single form too, which only a build with probes takes today.
     tiles: Vec<Compared<Tiled, TileForm>>,
     /// The shapes of matrices that it had no room to time.
     shapes_without_room: usize,

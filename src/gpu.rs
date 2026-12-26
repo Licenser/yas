@@ -25,6 +25,7 @@ mod spread;
 mod stq;
 mod tiles;
 mod values;
+mod worked;
 
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
@@ -44,6 +45,7 @@ pub use slots::Slot;
 pub(crate) use stq::{Picked as PickedInStq, stq_product_bytes};
 pub use tiles::{Soonest, TileCount, TileShape, Tiled};
 pub use values::{DeviceRepr, ValidAsZeroBits};
+pub use worked::{Streams, Worked};
 
 #[cfg(test)]
 pub(crate) use fixture::{
@@ -88,6 +90,7 @@ use experts_few::ExpertsFewKernels;
 use spare::{Freed, Kept};
 use spread::Sums;
 use tiles::Tiles;
+use worked::Timings;
 
 /// The architectures the kernels are chosen for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,10 +404,10 @@ impl fmt::Display for Ordinal {
 pub struct Gpu {
     ordinal: Ordinal,
     stream: Queue,
-    timing: Mutex<Timing>,
+    timing: Timings,
     /// A stream that copies host matrices while `stream` works; work that reads a copy waits for it.
     copies: Queue,
-    copy_timing: Mutex<Timing>,
+    copy_timing: Timings,
     staging: Mutex<Staging>,
     filled: Mutex<Filled>,
     /// The page-locked memory of the uploads on `copies`, and of [`Gpu::filling`].
@@ -1774,9 +1777,9 @@ impl Gpu {
             ordinal,
             spare: Arc::new(Mutex::new(Spare::new(stream.clone()))),
             stream,
-            timing: Mutex::default(),
+            timing: Timings::default(),
             copies,
-            copy_timing: Mutex::default(),
+            copy_timing: Timings::default(),
             staging: Mutex::default(),
             filled: Mutex::default(),
             copies_filled: Mutex::default(),
@@ -3665,7 +3668,7 @@ impl Gpu {
     fn filled_on(
         &self,
         stream: &Queue,
-        timing: &Mutex<Timing>,
+        timing: &Timings,
         filled: &Mutex<Filled>,
         len: usize,
         fill: impl FnOnce(&mut [f32]),
@@ -3683,7 +3686,7 @@ impl Gpu {
     fn copied_on(
         &self,
         stream: &Queue,
-        timing: &Mutex<Timing>,
+        timing: &Timings,
         values: &[f32],
     ) -> Result<(Buffer<f32>, Event), GpuError> {
         // SAFETY: the copy below writes every value before any work can read one.
@@ -4591,9 +4594,9 @@ impl Gpu {
     }
 
     /// Whether a kernel that waits itself for those queued before it starts while they run: where
-    /// its kernels let it, the caller alone orders the queues' memory and no tracer times kernels.
+    /// its kernels let it, the caller alone orders the queues' memory and no kernels are timed.
     pub(crate) fn starts_dependents(&self) -> bool {
-        self.backend().starts_dependents() && !self.tracks() && !probes::gpu_timing()
+        self.backend().starts_dependents() && !self.tracks() && !self.times_work()
     }
 
     /// As [`Gpu::launcher`], of a kernel that waits itself for the kernels queued before it, as a
@@ -4680,7 +4683,7 @@ impl Gpu {
         Ok(copy)
     }
 
-    /// Queues `work`, which moves `bytes` bytes, timed on the GPU while a tracer wants it.
+    /// Queues `work`, which moves `bytes` bytes, timed on the GPU while that is wanted.
     pub(crate) fn timed<R>(
         &self,
         name: &'static CStr,
@@ -4690,13 +4693,44 @@ impl Gpu {
         timed_on(&self.timing, &self.stream, name, bytes, work)
     }
 
-    /// Reports to the tracer the timed work the streams have done.
+    /// Whether the work queued now is timed piece by piece, one after the other.
+    pub(crate) fn times_work(&self) -> bool {
+        self.timing.on()
+    }
+
+    /// Has the work queued from now on timed for [`Gpu::take_worked`], or no more. Meanwhile kernels start one after
+    /// the other, and none out of a captured graph.
+    pub fn time_work(&self, wanted: bool) {
+        for timings in [&self.timing, &self.copy_timing] {
+            timings.want(wanted);
+        }
+    }
+
+    /// Waits for the work queued, and gives what was timed of it since the last call.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the work fails.
+    pub fn take_worked(&self) -> Result<Streams, GpuError> {
+        self.synchronize()?;
+        self.report()?;
+        let take = |timings: &Timings| {
+            let mut sums = (timings.sums.lock()).unwrap_or_else(PoisonError::into_inner);
+            sums.take()
+        };
+        Ok(Streams {
+            work: take(&self.timing),
+            copies: take(&self.copy_timing),
+        })
+    }
+
+    /// Reports the timed work the streams have done, to the tracer and to who takes it.
     pub(crate) fn report(&self) -> Result<(), GpuError> {
-        for (stream, timing) in [&self.timing, &self.copy_timing].into_iter().enumerate() {
-            let spans = timing
-                .lock()
+        for (stream, timings) in [&self.timing, &self.copy_timing].into_iter().enumerate() {
+            let spans = (timings.timing.lock())
                 .unwrap_or_else(PoisonError::into_inner)
                 .spans()?;
+            let wanted = timings.wanted();
             for span in spans {
                 let Span {
                     name,
@@ -4705,6 +4739,10 @@ impl Gpu {
                     end,
                 } = span;
                 probes::gpu_span(self.ordinal.0, stream, name, start, end, bytes);
+                if wanted {
+                    let mut sums = (timings.sums.lock()).unwrap_or_else(PoisonError::into_inner);
+                    sums.add(name, bytes, Duration::from_nanos(end - start));
+                }
             }
         }
         Ok(())
@@ -4732,18 +4770,18 @@ fn retrying<T>(
     got
 }
 
-/// Queues `work` on `stream`, which moves `bytes` bytes, timed in `timing` while a tracer wants it.
+/// Queues `work` on `stream`, which moves `bytes` bytes, timed in `timings` while that is wanted.
 fn timed_on<R>(
-    timing: &Mutex<Timing>,
+    timings: &Timings,
     stream: &Queue,
     name: &'static CStr,
     bytes: usize,
     work: impl FnOnce() -> Result<R, GpuError>,
 ) -> Result<R, GpuError> {
-    if !probes::gpu_timing() {
+    if !timings.on() {
         return work();
     }
-    let mut timing = timing.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut timing = (timings.timing.lock()).unwrap_or_else(PoisonError::into_inner);
     timing.time(stream, name, bytes, work)
 }
 
