@@ -134,7 +134,7 @@ enum StartError {
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error(transparent)]
-    Profile(#[from] ProfileError),
+    Profile(#[from] Box<ProfileError>),
     #[error("cannot write {}: {source}", path.display())]
     Output { path: PathBuf, source: io::Error },
     #[error("the settings do not hold what was timed")]
@@ -203,7 +203,9 @@ fn profile(profiling: &Profiling) -> Result<(), StartError> {
         return Err(unwritten(ErrorKind::AlreadyExists.into()));
     }
     let chosen = profiling.chosen(cli::installed().as_ref())?;
-    let profile = Profile::take(&chosen.path, chosen.options.asked())?;
+    let options = &chosen.options;
+    let profile = Profile::take(&chosen.path, options.asked(), options.chat_template());
+    let profile = profile.map_err(Box::new)?;
     profile.write(path).map_err(unwritten)?;
     println!("wrote {}", path.display());
     println!("  yas sent it nowhere: look through it before you share it");

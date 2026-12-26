@@ -1,12 +1,15 @@
+use super::glados::setup;
 use super::machine::{Machine, Words};
 use super::{Options, Part, Weights, text};
 use crate::engine::Slots;
+use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora::Source;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model_files;
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
+use crate::stats::Board;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -46,6 +49,25 @@ proptest! {
         let words = words.as_str().unwrap();
         prop_assert!(words.len() <= 64 && !words.contains(['/', '\\', '"', '~', ':']), "{words}");
     }
+}
+
+/// A long list of numbers takes as few lines as fit them, not one for each.
+#[test]
+fn a_list_of_numbers_fills_its_lines() {
+    let numbers: Vec<u32> = (1000..2000).collect();
+    let text = text::of(json!({"numbers": numbers}));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.iter().all(|line| line.len() <= 160), "{text}");
+    // Of 1000 numbers, each five characters with its comma, 31 fit beside the four of the indent.
+    assert_eq!(lines.len(), 1000_usize.div_ceil(31) + 4);
+}
+
+/// Of a model whose steps were not timed the profile says what a setup lacks.
+#[test]
+fn a_setup_says_what_it_lacks() {
+    let experts = Board::new().experts(None);
+    let lack = setup(&Lanes::default(), None, None, &experts).unwrap_err();
+    assert!(lack.to_string().contains("has not measured"), "{lack}");
 }
 
 /// Every option that names a file is told without its name.

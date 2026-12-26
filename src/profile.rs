@@ -2,6 +2,8 @@
 //! machines like it. It holds numbers, names that yas knows, and what [`Words`] lets through of those that the system
 //! tells: no paths, prompts or answers.
 
+mod decoding;
+mod glados;
 mod machine;
 #[cfg(test)]
 mod tests;
@@ -10,12 +12,22 @@ mod text;
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Gpu, GpuError, Ordinal, Tiled};
+use crate::gpu::{Bytes, FewTokens, FewWay, Gpu, GpuError, Ordinal, Tiled};
+use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model::load::{LoadError, Opened};
 use crate::model_files::{MetadataError, ModelFiles, NumberFormat};
+use crate::payoff::Chooser;
+use crate::progress::ReadSpeed;
+use crate::prompt::PromptError;
+use crate::quant::stq::{self, TilesTimed, Windows};
 use crate::quickest::Compared;
+use crate::qwen4::model::Ways;
+use crate::replay::ready::{Opening, OpeningError};
+use crate::stats::Milliseconds;
 use crate::tokens::TokenCount;
+use decoding::Decoding;
+use glados::Glados;
 use machine::{Machine, Words};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +37,7 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The version of the file's format, which goes up once a name in it changes its meaning.
 const FORMAT: u32 = 1;
@@ -32,16 +45,22 @@ const FORMAT: u32 = 1;
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
                      processor and the GPUs are, the sizes and types of the model's weights, the options given that \
-                     change its speed, and how long work took. It holds no prompts, answers, paths, file names or \
-                     names of users. yas sends it nowhere.";
+                     change its speed, how long work took, and how the model answered a question that yas asked it: \
+                     the tokens, and how often it picked each expert. It holds no prompts or answers of yours, and no \
+                     paths, file names or names of users. With an expert profile, where the experts lie follows it. \
+                     yas sends the file nowhere.";
 
 /// Why there is no profile.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
     #[error(transparent)]
+    Opening(#[from] OpeningError),
+    #[error(transparent)]
     Model(#[from] LoadError),
     #[error("cannot read the model's metadata: {0}")]
     Metadata(#[from] MetadataError),
+    #[error("cannot ask the model a question: {0}")]
+    Prompt(#[from] PromptError),
     #[error("the GPU cannot finish its work: {0}")]
     Gpu(#[from] GpuError),
 }
@@ -56,18 +75,48 @@ pub struct Profile {
     options: Options,
     model: Weights,
     drafter: Option<Weights>,
+    load: Load,
     gpus: Vec<Card>,
+    host_kernels: HostKernels,
+    /// The ways of the model's own parts, where it has several.
+    model_ways: Option<Ways>,
+    decoding: Decoding,
+    glados: Glados,
+}
+
+/// What it took until the model could answer.
+#[derive(Debug, Serialize)]
+struct Load {
+    /// From the start of the load to the end of the steps timed after it.
+    milliseconds: Milliseconds,
+    /// How fast the files were read, with each number of reads at once that was tried.
+    reads: Vec<ReadSpeed>,
+}
+
+/// What the ways took that the CPU's work can go.
+#[derive(Debug, Serialize)]
+struct HostKernels {
+    products: Vec<Compared<HostProduct, Threads>>,
+    stq: Vec<Compared<TilesTimed, Windows>>,
 }
 
 impl Profile {
-    /// Measures this machine with the model at `path` and everything `asked` of it: the forms of the kernels that it runs
-    /// on its GPUs, all timed anew.
+    /// Measures this machine with the model at `path` and everything `asked` of it, whose prompts the chat template at
+    /// `template` writes, or else its own: the ways that its kernels can go, all timed anew, and then the steps of an
+    /// answer.
     ///
     /// # Errors
     ///
     /// [`ProfileError`] when the model cannot be opened or placed, or a GPU cannot do the work.
-    pub fn take(path: &Path, asked: Asked) -> Result<Self, ProfileError> {
-        let (machine, options) = (Machine::here(), Options::of(&asked));
+    ///
+    /// # Panics
+    ///
+    /// When a GPU cannot run a pass of the answer.
+    pub fn take(path: &Path, asked: Asked, template: Option<&Path>) -> Result<Self, ProfileError> {
+        let options = Options::of(&asked);
+        let opening = Opening::open(path, asked.clone(), template)?;
+        let machine = Machine::here();
+        let prompt = decoding::question(opening.prompter())?;
         let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
         let (model, drafter) = opened.files();
         let (model, drafter) = (Weights::of(model)?, drafter.map(Weights::of).transpose()?);
@@ -77,7 +126,23 @@ impl Profile {
             .iter()
             .map(Gpu::free)
             .collect::<Result<Vec<_>, _>>()?;
+        // Timed before the weights take the room that the largest launches need.
         opened.expect(&cards)?;
+        for gpu in &cards.0 {
+            while gpu.time_tiles()? {}
+        }
+        drop(opened);
+        let (progress, began) = (opening.progress(), Instant::now());
+        let measured = opening.on(&cards, Chooser::default(), |ready| {
+            let load = Load {
+                milliseconds: began.elapsed().into(),
+                reads: progress.reads(),
+            };
+            let told = Decoding::of(ready, &prompt)?;
+            let glados = Glados::of(ready.model.places(), told.sampling, told.drafting);
+            Ok::<_, GpuError>((load, told.decoding, glados, ready.model.compared()))
+        })?;
+        let (load, decoding, glados, model_ways) = measured?;
         let gpus = cards.0.iter().zip(free);
         Ok(Self {
             about: ABOUT,
@@ -87,9 +152,17 @@ impl Profile {
             options,
             model,
             drafter,
+            load,
             gpus: gpus
-                .map(|(gpu, free)| Card::timed(gpu, free))
+                .map(|(gpu, free)| Card::of(gpu, free))
                 .collect::<Result<_, _>>()?,
+            host_kernels: HostKernels {
+                products: matrix::compared(),
+                stq: stq::compared(),
+            },
+            model_ways,
+            decoding,
+            glados,
         })
     }
 
@@ -284,12 +357,13 @@ struct Card {
     tiles: Vec<Compared<Tiled, TileForm>>,
     /// The shapes of matrices that it had no room to time.
     shapes_without_room: usize,
+    /// What the ways took to multiply a few tokens.
+    few_tokens: Vec<Compared<FewTokens, FewWay>>,
 }
 
 impl Card {
-    /// `gpu`, of whose memory so much was `free`, with every form timed that it expects launches of.
-    fn timed(gpu: &Gpu, free: Bytes) -> Result<Self, GpuError> {
-        while gpu.time_tiles()? {}
+    /// `gpu`, of whose memory so much was `free`, with all that it timed since it was opened.
+    fn of(gpu: &Gpu, free: Bytes) -> Result<Self, GpuError> {
         let identity = gpu.identity()?;
         Ok(Self {
             gpu: gpu.ordinal(),
@@ -302,6 +376,7 @@ impl Card {
             free_bytes: free,
             tiles: gpu.compared_tiles(),
             shapes_without_room: gpu.roomless_tiles(),
+            few_tokens: gpu.compared_products(),
         })
     }
 }

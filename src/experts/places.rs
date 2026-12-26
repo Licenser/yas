@@ -58,7 +58,7 @@ use crate::pass::family::Runs;
 use crate::probes::{self, Refusal};
 #[cfg(feature = "glados-program")]
 use crate::program;
-use crate::stats::ExpertCount;
+use crate::stats::{ExpertCount, Took};
 use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
@@ -865,6 +865,12 @@ impl<'a> Places<'a> {
             && state.sampling.typical().is_some()
             && state.steps.any()
             && state.cards.iter().all(Card::times_steps)
+    }
+
+    /// What followed the logits of steps of late until the next step began.
+    #[must_use]
+    pub fn sampling(&self) -> Option<Took> {
+        self.state().sampling.took()
     }
 
     /// Whether the first card runs every expert there is, or none is there, so that no expert ever moves.

@@ -23,7 +23,7 @@ pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
 use crate::config::Kept;
-use crate::drafting::DraftCounts;
+use crate::drafting::{DraftCounts, DraftTook};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
@@ -673,6 +673,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
         })
     }
 
+    /// What making its drafts took of late, where there were a few.
+    pub(crate) fn drafting(&self) -> Option<DraftTook> {
+        self.drafts.as_ref().and_then(Drafting::took)
+    }
+
     /// The drafts read and kept so far.
     fn counts(&self) -> DraftCounts {
         (self.drafts.as_ref()).map_or_else(DraftCounts::default, Drafting::counts)
@@ -1224,6 +1229,6 @@ fn answer<'d, 'a>(
         .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
-    answered.drafting = conversation.drafts.as_ref().and_then(Drafting::took);
+    answered.drafting = conversation.drafting();
     answered
 }

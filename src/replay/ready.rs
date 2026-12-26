@@ -3,7 +3,7 @@
 use crate::engine::trial;
 use crate::gpu::Gpu;
 use crate::model::asked::Asked;
-use crate::model::load::{LoadError, Loaded, Opened};
+use crate::model::load::{Cards, LoadError, Loaded, Opened};
 use crate::model::{Drafting, Model};
 use crate::payoff::Chooser;
 use crate::progress::LoadProgress;
@@ -74,23 +74,43 @@ impl Opening {
         &self.prompter
     }
 
+    /// How far the load has come, and how fast it read the files.
+    #[must_use]
+    pub fn progress(&self) -> Arc<LoadProgress> {
+        Arc::clone(&self.progress)
+    }
+
     /// Loads the model, readies it for answers whose drafts `chooser` picks, and gives what `work` makes of it.
     ///
     /// # Errors
     ///
     /// [`LoadError`] when a GPU cannot be opened, or the weights cannot be read or placed.
     pub fn with<R>(
-        mut self,
+        self,
         chooser: Chooser,
         work: impl FnOnce(Ready<'_, '_>) -> R,
     ) -> Result<R, LoadError> {
         let cards = self.opened.cards()?;
+        self.on(&cards, chooser, work)
+    }
+
+    /// As [`Opening::with`], on `cards` that are open already, which keep to what they know of their kernels.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] when the weights cannot be read or placed.
+    pub fn on<R>(
+        mut self,
+        cards: &Cards,
+        chooser: Chooser,
+        work: impl FnOnce(Ready<'_, '_>) -> R,
+    ) -> Result<R, LoadError> {
         let Loaded {
             model,
             drafter,
             holding,
             ..
-        } = self.opened.load(&cards)?;
+        } = self.opened.load(cards)?;
         threads::keep_engine_core();
         let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
         trial::after_load(&model, drafting.is_some(), self.first, &self.progress);

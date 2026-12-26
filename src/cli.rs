@@ -160,9 +160,9 @@ pub enum Command {
     /// `yas run` that change which kernels run. Best with nothing else on the GPUs.
     Tune(Box<Tuning>),
     /// Measures this machine with a model on it and writes what it finds to a file, which helps to make yas faster on
-    /// machines like it: hardware, sizes, options and times, but no prompts, answers, paths or names of users. yas
-    /// sends the file nowhere and leaves the settings as they are. Takes the options of `yas run` that change its
-    /// speed. Best with nothing else running.
+    /// machines like it: hardware, sizes, options, times and the answer to a question of yas's own, but none of your
+    /// prompts or answers, and no paths or names of users. yas sends the file nowhere and leaves the settings as they
+    /// are. Takes the options of `yas run` that change its speed. Best with nothing else running.
     Profile(Box<Profiling>),
     #[command(flatten)]
     Manage(Manage),

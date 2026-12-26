@@ -5,7 +5,7 @@ pub mod ready;
 #[cfg(test)]
 mod tests;
 
-use crate::drafting::DraftCounts;
+use crate::drafting::{DraftCounts, DraftTook};
 use crate::engine::Conversation;
 use crate::gpu::{Gpu, GpuError};
 use crate::logits::{self, Needs};
@@ -41,6 +41,8 @@ pub struct Replay {
     pub greedy: TokenCount,
     /// The drafts read and kept.
     pub drafts: DraftCounts,
+    /// What making the drafts took, where there were a few.
+    pub drafting: Option<DraftTook>,
     /// When the replay hashed them, a hash of the logits after the prompt, then after each step.
     pub hashes: Vec<Hash>,
 }
@@ -179,6 +181,7 @@ pub fn replay(
         agreed: TokenCount(agreed),
         greedy: TokenCount(greedy),
         drafts,
+        drafting: conversation.drafting(),
         hashes,
     })
 }

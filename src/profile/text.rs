@@ -1,9 +1,9 @@
-//! The text of a profile: JSON whose lines a person can read, a measurement to each.
+//! The text of a profile: JSON whose lines a person can read, a measurement to each, or as many plain values as fit.
 
 use serde_json::{Number, Value};
 use std::iter;
 
-/// The longest line, past which a list or section has a line for each of its values.
+/// The longest line, past which a list of plain values goes on below, and any other list or section has a line for each of its values.
 const WIDEST: usize = 160;
 
 /// The digits that a number with a fraction keeps, more than any time is measured to.
@@ -60,9 +60,25 @@ fn lay_out(value: &Value, deep: usize, text: &mut String) {
         text.extend(iter::repeat_n("  ", deep));
     };
     text.push(ends[0]);
+    let plain = value.is_array()
+        && !values
+            .iter()
+            .any(|(_, value)| value.is_array() || value.is_object());
+    // How wide the line is that plain values go on with, once there is one.
+    let mut wide = WIDEST;
     for (at, (name, value)) in values.into_iter().enumerate() {
         if at > 0 {
             text.push(',');
+        }
+        if plain {
+            let own = value.to_string();
+            wide += own.len() + 1;
+            if wide > WIDEST {
+                line(text, deep + 1);
+                wide = 2 * (deep + 1) + own.len() + 1;
+            }
+            text.push_str(&own);
+            continue;
         }
         line(text, deep + 1);
         text.push_str(&name);

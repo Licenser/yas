@@ -85,6 +85,12 @@ pub(crate) fn age<S: Serializer>(timed: &Instant, serializer: S) -> Result<S::Ok
 #[serde(transparent)]
 pub struct Milliseconds(pub f64);
 
+impl From<Duration> for Milliseconds {
+    fn from(time: Duration) -> Self {
+        Self(time.as_secs_f64() * 1e3)
+    }
+}
+
 /// What work took of late, and when it was last timed.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Took {
@@ -699,7 +705,7 @@ impl Board {
         state.recent.push_back(sample);
         if let Some(took) = answer.sampling {
             state.sampling = Some(Took {
-                milliseconds: Milliseconds(took.as_secs_f64() * 1e3),
+                milliseconds: took.into(),
                 timed: Instant::now(),
             });
         }
