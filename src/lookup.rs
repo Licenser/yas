@@ -16,7 +16,7 @@ use crate::threads::crew;
 use crate::tokens::TokenId;
 use cache::Cache;
 use rayon::{ScopeFifo, ThreadPool, ThreadPoolBuilder};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Threads that read rows ahead, as many as a disk answers at once: they wait for it, mostly.
 const READERS: usize = 64;
@@ -24,9 +24,6 @@ const READERS: usize = 64;
 /// The most pages one read-ahead job reads in turn, beside which handing a thread the job takes
 /// little even where memory holds them.
 const PAGES_A_READ: usize = 64;
-
-/// The share of the free memory for the rows of tables on disk that text often reads, as a divisor.
-const CACHED: usize = 8;
 
 /// The n-grams looked up at once that are looked for in memory sooner than another thread wakes.
 const FEW: usize = 256;
@@ -143,7 +140,7 @@ pub struct LookupTable<'a> {
     /// Whether passes read their rows of it from disk.
     on_disk: bool,
     /// The rows of the n-grams that text often has, where the table is on disk.
-    cache: Option<Cache>,
+    cache: Option<Arc<Cache>>,
 }
 
 impl<'a> LookupTable<'a> {
@@ -218,14 +215,14 @@ fn settle_in<'t, 'a: 't>(
     if tables.iter().any(|its| its.on_disk) {
         let gib = bytes >> 30;
         tracing::info!("tables of {gib} GiB stay on disk but for the rows that text often reads");
-        let room = free.map_or(0, |free| free.0 / CACHED);
-        for its in tables
-            .iter_mut()
-            .filter(|its| its.on_disk && its.heads <= cache::MOST_ROWS)
-        {
-            let part = Bytes(room / bytes.div_ceil(its.table.bytes().len()));
-            its.cache = Some(Cache::new(its.table.row_len(), its.heads, part));
-        }
+        let left = (tables.iter_mut()).filter(|its| its.on_disk && its.heads <= cache::MOST_ROWS);
+        let caches: Vec<_> = left
+            .map(|its| {
+                let cache = Arc::new(Cache::new(its.table.row_len(), its.heads));
+                Arc::clone(its.cache.insert(cache))
+            })
+            .collect();
+        cache::follow_memory(&caches, free);
         LazyLock::force(&READ_AHEAD);
     }
 }

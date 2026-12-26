@@ -14,7 +14,7 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The kernels on each of [`each_architecture`].
 static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
@@ -69,7 +69,11 @@ proptest! {
         let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
         let dims = [width, table.len() / width].map(|n| n as u64);
         let mut table = LookupTable::new(Table::new(NumberFormat::F16, &dims, &bytes).unwrap(), heads);
-        table.cache = room.map(|room| Cache::new(width * size_of::<f16>(), heads, Bytes(room)));
+        table.cache = room.map(|room| {
+            let cache = Cache::new(width * size_of::<f16>(), heads);
+            cache.resize(Bytes(room));
+            Arc::new(cache)
+        });
         let named: Vec<usize> = named.iter().map(|at| at.index(ngrams.len())).collect();
         let rows: Vec<usize> = named.iter().flat_map(|&at| ngrams[at].clone()).collect();
         let key = |&at: &usize| NgramKey { hash: i64::try_from(at).unwrap(), length: 0 };

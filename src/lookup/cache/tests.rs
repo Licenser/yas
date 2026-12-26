@@ -1,7 +1,9 @@
-use super::{Cache, MOST_USES};
+use super::{BLOCK, Cache, MOST_USES, SLACK, fit};
+use crate::gpu::Bytes;
 use crate::ngram::NgramKey;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::sync::Arc;
 
 const ROW: usize = 3;
 const ROWS: usize = 2;
@@ -69,6 +71,59 @@ proptest! {
             prop_assert!(!read(&cache, id), "{id} left");
         }
     }
+}
+
+/// A cache whose room shrinks keeps the n-grams read often, each with its own rows, and gives back the
+/// blocks it needs no more; it grows again.
+#[test]
+fn a_smaller_room_keeps_what_is_read_often() {
+    let cache = Cache::of(1, ROW, ROWS, 4 * BLOCK);
+    let all = 0..i64::try_from(4 * BLOCK).unwrap();
+    let often = || all.clone().step_by(16);
+    for id in all.clone().chain(often()) {
+        read(&cache, id);
+    }
+    let blocks = || cache.shards[0].lock().unwrap().blocks.len();
+    assert_eq!(blocks(), 4);
+    cache.resize(Bytes(BLOCK / 2 * cache.each()));
+    assert_eq!(blocks(), 1);
+    assert_eq!(cache.taken(), Bytes(BLOCK / 2 * cache.each()));
+    for id in often() {
+        let own = (0..ROWS).flat_map(|at| row(id, at)).collect::<Vec<_>>();
+        assert_eq!(held(&cache, id), Some(own), "{id}");
+    }
+    cache.resize(Bytes(4 * BLOCK * cache.each()));
+    for id in all {
+        read(&cache, id);
+    }
+    assert_eq!(cache.taken(), Bytes(4 * BLOCK * cache.each()));
+}
+
+/// Caches take as much as they leave free, in even parts, and stay as they are while that is about what
+/// they have.
+#[test]
+fn caches_take_as_much_as_they_leave_free() {
+    let caches = [(); 2].map(|()| Arc::new(Cache::of(1, ROW, ROWS, 0)));
+    let each = caches[0].each();
+    let rooms = || {
+        caches
+            .each_ref()
+            .map(|cache| cache.shards[0].lock().unwrap().most)
+    };
+    fit(&caches, Some(Bytes(400 * each)));
+    assert_eq!(rooms(), [100, 100]);
+    for cache in &caches {
+        for id in 0..100 {
+            read(cache, id);
+        }
+    }
+    let about = 200 * each - 200 * each / SLACK;
+    fit(&caches, Some(Bytes(about)));
+    assert_eq!(rooms(), [100, 100]);
+    fit(&caches, Some(Bytes(0)));
+    assert_eq!(rooms(), [50, 50]);
+    fit(&caches, None);
+    assert_eq!(rooms(), [0, 0]);
 }
 
 /// An n-gram that left before its second read stays once it is read again.
