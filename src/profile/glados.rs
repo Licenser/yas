@@ -14,7 +14,8 @@ use yas_plan::live::{self, LiveError, Setup};
 pub(super) struct Glados {
     /// Whether one place runs all experts, so that none ever moves.
     settled: bool,
-    lanes: Lanes,
+    /// As of the end of the profile, with what the reads of long prompts timed.
+    pub(super) lanes: Lanes,
     /// The machine and the model as `plan-view --setup` takes them, their picks those of the question's answer.
     setup: Option<Setup>,
     /// Why there is no setup.

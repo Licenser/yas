@@ -1,5 +1,6 @@
 use super::glados::setup;
 use super::machine::{Machine, Words};
+use super::reading::next;
 use super::{Options, Part, Weights, text};
 use crate::engine::Slots;
 use crate::experts::Lanes;
@@ -10,12 +11,14 @@ use crate::model_files;
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
 use crate::stats::Board;
+use crate::tokens::TokenCount;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::time::Duration;
 
 /// JSON of any shape, its numbers with few digits.
 fn values() -> impl Strategy<Value = Value> {
@@ -60,6 +63,22 @@ fn a_list_of_numbers_fills_its_lines() {
     assert!(lines.iter().all(|line| line.len() <= 160), "{text}");
     // Of 1000 numbers, each five characters with its comma, 31 fit beside the four of the indent.
     assert_eq!(lines.len(), 1000_usize.div_ceil(31) + 4);
+}
+
+proptest! {
+    /// Prompts grow while there is room and while the next read is to end in time, so that where reads take as long as
+    /// their tokens, all of them together take at most twice as long as the last may.
+    #[test]
+    fn reads_grow_within_room_and_time(each in 1_u32..2_000_000, most in 16_u32..1 << 20) {
+        let took = |tokens: TokenCount| Duration::from_nanos(u64::from(each)) * tokens.0;
+        let (mut length, mut all) = (Some(TokenCount(16)), Duration::ZERO);
+        while let Some(tokens) = length {
+            prop_assert!(tokens.0 <= most);
+            all += took(tokens);
+            length = next(tokens, took(tokens), TokenCount(most));
+        }
+        prop_assert!(all <= Duration::from_secs(6), "{all:?}");
+    }
 }
 
 /// Of a model whose steps were not timed the profile says what a setup lacks.

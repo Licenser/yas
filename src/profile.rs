@@ -5,6 +5,7 @@
 mod decoding;
 mod glados;
 mod machine;
+mod reading;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -25,10 +26,12 @@ use crate::quickest::Compared;
 use crate::qwen4::model::Ways;
 use crate::replay::ready::{Opening, OpeningError};
 use crate::stats::Milliseconds;
+use crate::tokenizer::TokenizerError;
 use crate::tokens::TokenCount;
 use decoding::Decoding;
 use glados::Glados;
 use machine::{Machine, Words};
+use reading::Reads;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -46,9 +49,9 @@ const FORMAT: u32 = 1;
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
                      processor and the GPUs are, the sizes and types of the model's weights, the options given that \
                      change its speed, how long work took, and how the model answered a question that yas asked it: \
-                     the tokens, and how often it picked each expert. It holds no prompts or answers of yours, and no \
-                     paths, file names or names of users. With an expert profile, where the experts lie follows it. \
-                     yas sends the file nowhere.";
+                     the tokens, and how often it picked each expert. The texts it read to be timed come with yas. It \
+                     holds no prompts or answers of yours, and no paths, file names or names of users. With an expert \
+                     profile, where the experts lie follows it. yas sends the file nowhere.";
 
 /// Why there is no profile.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +64,8 @@ pub enum ProfileError {
     Metadata(#[from] MetadataError),
     #[error("cannot ask the model a question: {0}")]
     Prompt(#[from] PromptError),
+    #[error("cannot make tokens of a text to read: {0}")]
+    Text(#[from] TokenizerError),
     #[error("the GPU cannot finish its work: {0}")]
     Gpu(#[from] GpuError),
 }
@@ -81,6 +86,8 @@ pub struct Profile {
     /// The ways of the model's own parts, where it has several.
     model_ways: Option<Ways>,
     decoding: Decoding,
+    /// The reads of prompts, the shortest first.
+    reading: Vec<Reads>,
     glados: Glados,
 }
 
@@ -117,6 +124,7 @@ impl Profile {
         let opening = Opening::open(path, asked.clone(), template)?;
         let machine = Machine::here();
         let prompt = decoding::question(opening.prompter())?;
+        let text = reading::text(opening.tokenizer())?;
         let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
         let (model, drafter) = opened.files();
         let (model, drafter) = (Weights::of(model)?, drafter.map(Weights::of).transpose()?);
@@ -139,10 +147,14 @@ impl Profile {
                 reads: progress.reads(),
             };
             let told = Decoding::of(ready, &prompt)?;
-            let glados = Glados::of(ready.model.places(), told.sampling, told.drafting);
-            Ok::<_, GpuError>((load, told.decoding, glados, ready.model.compared()))
+            // The setup is of the answer alone, before the reads pick other experts.
+            let mut glados = Glados::of(ready.model.places(), told.sampling, told.drafting);
+            let reading = Reads::of(ready, &text)?;
+            glados.lanes = ready.model.places().lanes();
+            let ways = ready.model.compared();
+            Ok::<_, GpuError>((load, told.decoding, reading, glados, ways))
         })?;
-        let (load, decoding, glados, model_ways) = measured?;
+        let (load, decoding, reading, glados, model_ways) = measured?;
         let gpus = cards.0.iter().zip(free);
         Ok(Self {
             about: ABOUT,
@@ -162,6 +174,7 @@ impl Profile {
             },
             model_ways,
             decoding,
+            reading,
             glados,
         })
     }

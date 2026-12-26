@@ -3,7 +3,7 @@
 use serde_json::{Number, Value};
 use std::iter;
 
-/// The longest line, past which a list of plain values goes on below, and any other list or section has a line for each of its values.
+/// The longest line: a longer list of plain values goes on below, and others get a line for each of their values.
 const WIDEST: usize = 160;
 
 /// The digits that a number with a fraction keeps, more than any time is measured to.

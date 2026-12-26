@@ -1,7 +1,7 @@
 //! A model loaded and readied as the server does, for replays outside of one.
 
 use crate::engine::trial;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GpuError};
 use crate::model::asked::Asked;
 use crate::model::load::{Cards, LoadError, Loaded, Opened};
 use crate::model::{Drafting, Model};
@@ -17,6 +17,7 @@ use std::sync::Arc;
 /// A model opened for replays, whose weights are yet to be read.
 pub struct Opening {
     opened: Opened,
+    tokenizer: Arc<Tokenizer>,
     prompter: Prompter,
     /// The token that the steps timed after the load go on from.
     first: TokenId,
@@ -45,6 +46,21 @@ pub struct Ready<'m, 'a> {
     pub drafting: Option<&'m Drafting<'m, 'a>>,
 }
 
+impl Ready<'_, '_> {
+    /// Times all ways that passes had to choose from and that are yet to be timed, as a server does between answers.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn time_ways(&self) -> Result<(), GpuError> {
+        for gpu in self.gpus {
+            while gpu.time_tiles()? || gpu.time_products()? {}
+        }
+        while self.model.time_order()? || self.model.time_reads()? {}
+        Ok(())
+    }
+}
+
 impl Opening {
     /// Starts the engine's threads and opens the model at `path` with everything `asked` of it, whose prompts the
     /// chat template at `template` writes, or else its own.
@@ -59,13 +75,21 @@ impl Opening {
         let metadata = opened.metadata();
         let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
         let first = tokenizer.bos().unwrap_or(tokenizer.eos());
-        let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
+        let prompter =
+            Prompter::open(template, metadata, Arc::clone(&tokenizer), opened.context())?;
         Ok(Self {
             opened,
+            tokenizer,
             prompter,
             first,
             progress,
         })
+    }
+
+    /// The model's tokenizer.
+    #[must_use]
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
     }
 
     /// What writes the model's prompts.

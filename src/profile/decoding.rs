@@ -20,8 +20,8 @@ const QUESTION: &str = "Explain in detail how the memory of a computer is organi
 /// The tokens of the answer, enough for experts to settle where an answer's steps have them.
 const ANSWER: TokenCount = TokenCount(128);
 
-/// How often the answer is replayed with drafts and without, to tell the times' spread.
-const REPLAYS: usize = 2;
+/// How often an answer or a prompt is replayed with drafts and without, to tell the times' spread.
+pub(super) const REPLAYS: usize = 2;
 
 /// The answer and the times of its replays.
 #[derive(Debug, Serialize)]
@@ -86,15 +86,6 @@ pub(super) fn question(prompter: &Prompter) -> Result<Prompt, PromptError> {
     prompter.prompt(&[asking], &[], Thinking::Off)
 }
 
-/// Times all ways that passes had to choose from and that are yet to be timed, as a server does between answers.
-fn time_ways(ready: Ready) -> Result<(), GpuError> {
-    for gpu in ready.gpus {
-        while gpu.time_tiles()? || gpu.time_products()? {}
-    }
-    while ready.model.time_order()? || ready.model.time_reads()? {}
-    Ok(())
-}
-
 impl Decoding {
     /// The model that is `ready` answering `prompt`, [`REPLAYS`] times without drafts and then as often with its own.
     pub(super) fn of(ready: Ready, prompt: &Prompt) -> Result<Told, GpuError> {
@@ -104,7 +95,7 @@ impl Decoding {
         let run = |drafting: Option<&Drafting>| {
             let (mut replays, mut took) = (Vec::new(), None);
             for _ in 0..REPLAYS {
-                time_ways(ready)?;
+                ready.time_ways()?;
                 let form = ready.prompter.form();
                 let needs = Logits::Read(Needs::Greedy);
                 let replayed = replay(model, drafting, prompt, form, &answer, needs)?;
@@ -122,7 +113,7 @@ impl Decoding {
         let sampling = places.sampling();
         let drafted = ready.drafting.map(|drafting| run(Some(drafting)));
         let (drafted, drafting) = drafted.transpose()?.unzip();
-        time_ways(ready)?;
+        ready.time_ways()?;
         Ok(Told {
             decoding: Self {
                 prompt_tokens: TokenCount::of(prompt.tokens.len()),
