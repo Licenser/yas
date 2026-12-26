@@ -1,7 +1,7 @@
 use super::fixture::{Spec, gguf, spec};
 use super::{
     FileError, GgufProblem, Listing, Location, MakeError, Metadata, MetadataError, ModelFiles,
-    NumberFormat, Problem, READ_AHEAD, Shape, Value,
+    NumberFormat, Pace, Problem, READ_AHEAD, Rate, Shape, Value, shares,
 };
 use crate::gpu::Bytes;
 use proptest::collection::{hash_map, hash_set, vec};
@@ -12,6 +12,7 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
@@ -221,6 +222,41 @@ proptest! {
         }
         let dir = tempfile::tempdir().unwrap();
         let _ = ModelFiles::open(&write(dir.path(), "m.gguf", &bytes));
+    }
+}
+
+proptest! {
+    /// Where the rate rises with the readers up to `side` of them, they settle where doubling them would
+    /// gain less than a quarter, and at fewer than twice `side`, also after rounds that memory held.
+    #[test]
+    fn readers_settle_where_more_gain_little(side in 1..200_usize, held in 0..20_usize) {
+        let rate = |readers: usize, times: usize| Rate {
+            bytes: (times * readers.min(side)) << 20,
+            took: Duration::from_secs(1),
+        };
+        let mut pace = Pace::new();
+        for round in 0..held + 30 {
+            let times = if round < held { 20 } else { 1 };
+            pace.after(rate(pace.readers, times));
+        }
+        prop_assert!(pace.settled);
+        prop_assert!(4 * side < 5 * pace.readers && pace.readers < 2 * side);
+    }
+
+    /// The shares of a run of bytes follow one another from its start to its end, at most as many as
+    /// asked for, each of whole pieces but the last: so every byte is read once, by one thread.
+    #[test]
+    fn shares_cover_a_run_of_bytes_once(start in 0..1_usize << 40, len in 0..64 * READ_AHEAD, most in 1..32_usize) {
+        let shares: Vec<_> = shares(start..start + len, most).collect();
+        prop_assert!(shares.len() <= most);
+        prop_assert!(shares.iter().all(|share| !share.is_empty()));
+        let mut at = start;
+        for (i, share) in shares.iter().enumerate() {
+            prop_assert_eq!(share.start, at);
+            prop_assert!(i + 1 == shares.len() || share.len() % READ_AHEAD == 0);
+            at = share.end;
+        }
+        prop_assert_eq!(at, start + len);
     }
 }
 

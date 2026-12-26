@@ -41,10 +41,102 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The bytes read ahead at a time, between which other threads may change the process's maps.
 const READ_AHEAD: usize = 4 << 20;
+
+/// The pieces of [`READ_AHEAD`] each reader reads in a round, enough to tell its rate by.
+const ROUND: usize = 16;
+
+/// Bytes read in a round and the time they took.
+#[derive(Clone, Copy, Debug)]
+struct Rate {
+    bytes: usize,
+    took: Duration,
+}
+
+impl Rate {
+    /// Whether it is at least a quarter faster than `other`.
+    fn gains_on(self, other: Self) -> bool {
+        let scaled = |rate: Self, to: Self| rate.bytes as u128 * to.took.as_nanos();
+        4 * scaled(self, other) >= 5 * scaled(other, self)
+    }
+}
+
+/// The threads that read a table ahead at once: twice as many after each round that read faster for
+/// it, and measured anew where the rate changes, as where the part that memory held ends.
+#[derive(Debug)]
+struct Pace {
+    readers: usize,
+    /// The rate of the last round that gained.
+    gained: Option<Rate>,
+    settled: bool,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            readers: 1,
+            gained: None,
+            settled: false,
+        }
+    }
+
+    /// Takes in the rate of a round read with its readers.
+    fn after(&mut self, rate: Rate) {
+        if self.settled {
+            let moved = |before: Rate| rate.gains_on(before) || before.gains_on(rate);
+            if self.gained.is_some_and(moved) {
+                *self = Self::new();
+            }
+            return;
+        }
+        if self.gained.is_none_or(|before| rate.gains_on(before)) {
+            self.gained = Some(rate);
+            self.readers *= 2;
+        } else {
+            self.readers /= 2;
+            self.settled = true;
+        }
+    }
+}
+
+/// `bytes` in at most `most` shares that follow one another, each of whole pieces of [`READ_AHEAD`]
+/// but the last.
+fn shares(bytes: Range<usize>, most: usize) -> impl Iterator<Item = Range<usize>> {
+    let pieces = bytes.len().div_ceil(READ_AHEAD);
+    let each = pieces.div_ceil(most).max(1) * READ_AHEAD;
+    let end = bytes.end;
+    bytes.step_by(each).map(move |at| at..end.min(at + each))
+}
+
+/// Has the kernel read `share` of `map` from disk into memory, a piece at a time.
+fn populate(map: &Mmap, share: Range<usize>) -> io::Result<()> {
+    // SAFETY: setpriority only lowers the calling thread's own priority.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    let end = share.end;
+    let mut pieces = share.step_by(READ_AHEAD);
+    pieces.try_for_each(|at| map.advise_range(Advice::PopulateRead, at, READ_AHEAD.min(end - at)))
+}
+
+/// Has `readers` threads read `round` of `map` into memory, a share each.
+fn read_round(map: &Mmap, round: Range<usize>, readers: usize) -> io::Result<()> {
+    thread::scope(|scope| {
+        let readers: Vec<_> = shares(round, readers)
+            .map(|share| scope.spawn(|| populate(map, share)))
+            .collect();
+        let lost = |_| {
+            Err(io::Error::other(
+                "a thread that read a table ahead panicked",
+            ))
+        };
+        let results = readers
+            .into_iter()
+            .map(|reader| reader.join().unwrap_or_else(lost));
+        results.collect()
+    })
+}
 
 /// A model held in one or more files.
 #[derive(Debug)]
@@ -229,7 +321,7 @@ impl ModelFiles {
         Ok(())
     }
 
-    /// Has a thread read `part`, bytes of one of the model's tensors, from disk into memory, which the
+    /// Has threads read `part`, bytes of one of the model's tensors, from disk into memory, which the
     /// kernel takes back where it runs short; `None` where it lies outside the model's files.
     #[must_use]
     pub fn read_ahead(&self, part: &[u8]) -> Option<JoinHandle<io::Result<()>>> {
@@ -237,16 +329,26 @@ impl ModelFiles {
         let start = usize::try_from(at).ok()?;
         let (map, bytes) = (Arc::clone(&self.files[file].map), start..start + part.len());
         let read = move || {
-            // SAFETY: setpriority only lowers the calling thread's own priority.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
             let started = Instant::now();
-            let mut pieces = bytes.clone().step_by(READ_AHEAD);
-            let result = pieces.try_for_each(|at| {
-                map.advise_range(Advice::PopulateRead, at, READ_AHEAD.min(bytes.end - at))
-            });
+            let (mut pace, mut left) = (Pace::new(), bytes.clone());
+            let mut result = Ok(());
+            while result.is_ok() && !left.is_empty() {
+                let most = pace.readers * ROUND * READ_AHEAD;
+                let round = left.start..left.end.min(left.start.saturating_add(most));
+                left.start = round.end;
+                let began = Instant::now();
+                result = read_round(&map, round.clone(), pace.readers);
+                pace.after(Rate {
+                    bytes: round.len(),
+                    took: began.elapsed(),
+                });
+            }
+            let readers = pace.readers;
             let (mib, seconds) = (bytes.len() >> 20, started.elapsed().as_secs_f64());
             match &result {
-                Ok(()) => tracing::info!("read a table, {mib} MiB, into memory in {seconds:.1} s"),
+                Ok(()) => tracing::info!(
+                    "read a table, {mib} MiB, into memory in {seconds:.1} s, at last with {readers} threads"
+                ),
                 Err(err) => tracing::warn!("cannot read a table into memory ahead: {err}"),
             }
             result
