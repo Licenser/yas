@@ -223,7 +223,7 @@ impl Bench<'_, '_> {
     /// The answer decoded with the drafts of `drafting`, if any, its logits hashed or not, after what the engine
     /// times of the model between answers.
     fn replay(&self, drafting: Option<&Drafting>, logits: Logits) -> Result<Replay, BenchError> {
-        while self.model.time_reads()? {}
+        while self.model.time_order()? || self.model.time_reads()? {}
         let form = self.prompter.form();
         Ok(replay(
             self.model,
@@ -236,17 +236,9 @@ impl Bench<'_, '_> {
     }
 
     /// Times the answer decoded with the drafts of `drafting`, if any, and prints its speeds, the
-    /// drafts read and where the greedy answer parts from it, for the decoding that `with` names.
+    /// drafts read, where the greedy answer parts from it, and then where asked a hash of the logits, for the
+    /// decoding that `with` names.
     fn time(&self, with: &str, drafting: Option<&Drafting>, hash: bool) -> Result<(), BenchError> {
-        if hash {
-            let hashes = self.replay(drafting, Logits::Hash(self.gpus))?.hashes;
-            println!(
-                "logits{with}: {} after the prompt, {} after it and {} steps",
-                hashes[0],
-                Hash::all(&hashes),
-                hashes.len() - 1,
-            );
-        }
         let mut replays = Vec::new();
         for repeat in 1..=self.repeats {
             let replayed = self.replay(drafting, Logits::Read(self.needs))?;
@@ -274,6 +266,15 @@ impl Bench<'_, '_> {
                 }
                 at => println!("greedy{with}: parts from the answer at token {at}"),
             }
+        }
+        if hash {
+            let hashes = self.replay(drafting, Logits::Hash(self.gpus))?.hashes;
+            println!(
+                "logits{with}: {} after the prompt, {} after it and {} steps",
+                hashes[0],
+                Hash::all(&hashes),
+                hashes.len() - 1,
+            );
         }
         Ok(())
     }
