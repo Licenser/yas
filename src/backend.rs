@@ -387,6 +387,8 @@ group! {
         likeliest,
         likeliest_shares,
         part_likeliest,
+        candidate_rows,
+        likeliest_candidate,
         ngram_gate,
         next_rows,
     }

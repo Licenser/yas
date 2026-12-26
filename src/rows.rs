@@ -211,6 +211,14 @@ const LIKELIEST_PART: usize = 16 * THREADS as usize;
 /// The most tokens `part_likeliest` picks of a row, as it finds them one after another.
 const MOST_LIKELIEST: usize = 128;
 
+/// The ids a block of `candidate_rows` picks: its `CANDIDATES`.
+const CANDIDATES: usize = 8;
+
+/// How many ids [`RowKernels::candidate_rows`] picks by a row of `n` logits.
+pub(crate) const fn candidates(n: usize) -> usize {
+    n.div_ceil(LIKELIEST_PART) * CANDIDATES
+}
+
 /// The logits after some tokens, on their way to the host.
 pub struct QueuedLogits<'g> {
     queued: Queued<'g>,
@@ -1302,6 +1310,93 @@ impl<'g> RowKernels<'g> {
         };
         let rows = keys.into_iter().zip(shares.chunks_exact(parts));
         Ok(rows.map(likeliest).collect())
+    }
+
+    /// The keys of the ids that lead each part of a row of rough `logits`, [`candidates`] in all,
+    /// whose rows of `from` go to the last ones of `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` has not a row for each logit, or `to` fewer than the ids or of another width.
+    pub(crate) fn candidate_rows(
+        &self,
+        logits: &Slice<f32>,
+        from: &GpuMatrix,
+        to: &mut GpuMatrix,
+    ) -> Result<Buffer<u64>, GpuError> {
+        let n = logits.len();
+        assert_eq!(from.rows(), n, "a row for each logit");
+        let width = from.bytes().len() / n;
+        assert_eq!(to.bytes().len() / to.rows(), width, "rows as wide");
+        assert!(width.is_multiple_of(2), "whole 16-bit words");
+        // SAFETY: each block writes its part's keys.
+        let mut keys = unsafe { self.gpu.unwritten::<u64>(candidates(n)) }?;
+        let (count, bytes) = (int(n), int(width));
+        let (from, mut to) = (from.bytes(), to.last_rows_mut(candidates(n)));
+        let mut launch = self.gpu.launcher(&self.functions.candidate_rows);
+        launch.arg(logits).arg(&count).arg(&from).arg(&mut to);
+        launch.arg(&bytes).arg(&mut keys);
+        self.gpu.timed(c"candidate_rows", 0, || {
+            // SAFETY: a block reads its part of the logits and the rows of `from` it picks, one for each
+            // logit, and writes its keys and as many rows of `to`, which has one for each key.
+            unsafe { launch.launch(parts_of_rows(n.div_ceil(LIKELIEST_PART), 1)) }?;
+            Ok(())
+        })?;
+        Ok(keys)
+    }
+
+    /// The likeliest of the ids that `keys` names of a row of rough `logits`, as
+    /// [`RowKernels::candidate_rows`] gives them, and of those after the row's: by their logits in
+    /// `exact`, which holds the later ids' before the named ones'. Its chance is over all the ids,
+    /// those not named by their rough logits.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `keys` are not those of a row as long, or `exact` holds fewer logits.
+    pub(crate) fn likeliest_candidate(
+        &self,
+        logits: &Slice<f32>,
+        keys: &Slice<u64>,
+        exact: &Slice<f32>,
+    ) -> Result<Likeliest, GpuError> {
+        let n = logits.len();
+        assert_eq!(keys.len(), candidates(n), "the keys of the row");
+        let later = (exact.len().checked_sub(keys.len())).expect("a logit for each id named");
+        let parts = n.div_ceil(LIKELIEST_PART);
+        let picked = self.gpu.queue_written::<u32>(1 + parts, |pick| {
+            let [n, later] = [n, later].map(int);
+            let mut launch = self.gpu.launcher(&self.functions.likeliest_candidate);
+            launch.arg(logits).arg(&n).arg(keys).arg(exact);
+            launch.arg(&later).arg(&pick);
+            self.gpu.timed(c"likeliest_candidate", 0, || {
+                // SAFETY: the blocks read the logits, the keys and `exact`, and write the id and a share each
+                // at `pick`, for which `queue_written` holds room.
+                unsafe { launch.launch(parts_of_rows(parts, 1)) }?;
+                Ok(())
+            })
+        })?;
+        let picked = picked.read()?;
+        let (&id, shares) = picked.split_first().expect("the id");
+        let sum: f32 = shares.iter().copied().map(f32::from_bits).sum();
+        Ok(if id == u32::MAX || sum <= 0.0 {
+            Likeliest {
+                token: TokenId(0),
+                chance: 0.0,
+            }
+        } else {
+            Likeliest {
+                token: TokenId(id),
+                chance: 1.0 / sum,
+            }
+        })
     }
 
     /// Queues to the host what `needs` names of each of the `rows` rows of `logits`, or all where the

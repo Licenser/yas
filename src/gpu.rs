@@ -5054,6 +5054,19 @@ impl GpuMatrix {
         }
     }
 
+    /// The bytes of its last `rows` rows on the GPU, to fill in.
+    ///
+    /// # Panics
+    ///
+    /// When it has fewer, or shares its memory with other matrices.
+    pub(crate) fn last_rows_mut(&mut self, rows: usize) -> ViewMut<'_, u8> {
+        assert!(rows <= self.rows(), "rows it has");
+        let last = self.at.end - self.at.len() / self.rows() * rows..self.at.end;
+        Arc::get_mut(&mut self.memory)
+            .expect("a matrix filled in holds its memory alone")
+            .slice_mut(last)
+    }
+
     /// Its bytes on the GPU.
     pub(crate) fn bytes(&self) -> View<'_, u8> {
         self.memory.slice(self.at.clone())

@@ -1,6 +1,6 @@
 use super::{
-    Activated, Biased, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm, RowKernels, Score, Squares,
-    StreamRead, StreamWrite, fewest_parts,
+    Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm,
+    RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS, candidates, fewest_parts, token,
 };
 #[cfg(feature = "cuda")]
 use super::{joined_parts, touched};
@@ -13,6 +13,8 @@ use crate::gpu::{
     int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
+use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::ops::{rms_norm, sigmoid};
 use crate::quant::Rounding;
 use crate::sampler::greedy;
@@ -829,6 +831,80 @@ proptest! {
             let off = (got.chance - chance).abs();
             prop_assert!(off <= 1e-4 * chance.max(1e-3), "{} against {chance}", got.chance);
         }
+    }
+
+    /// The ids that lead a part of the rough logits bring their rows along; the likeliest is the host's
+    /// greedy pick by the exact logits of those and of the later ids, its chance over all the ids.
+    #[test]
+    fn candidates_bring_their_rows_and_the_likeliest_wins_by_its_exact_logit(
+        architecture in architecture(),
+        n in select(vec![1_usize, 200, 4096, 4099, 32_768]),
+        (later, room) in (0_usize..300, 0_usize..3),
+        half in any::<bool>(),
+        values in select(vec![
+            vec![f32::NEG_INFINITY, f32::NAN],
+            vec![0.0, f32::NEG_INFINITY],
+            vec![-30.0, -1.5, 0.25, f32::NAN],
+            (0..2000_u16).map(|v| f32::from(v) / 100.0 - 25.0).collect(),
+        ]),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let mut random = StdRng::seed_from_u64(seed);
+        let mut drawn = |n| -> Vec<f32> {
+            (0..n).map(|_| values[random.random_range(0..values.len())]).collect()
+        };
+        let (rough, exact, after) = (drawn(n), drawn(n), drawn(later));
+        // A row's bytes tell whose it is; one of three f16 is no whole count of 32-bit words.
+        let (kind, cols) = if half { (NumberFormat::F16, 3) } else { (NumberFormat::F32, 9) };
+        let width = cols * if half { 2 } else { 4 };
+        let of_row = |row: usize| u32::try_from(row).unwrap().to_le_bytes();
+        let bytes: Vec<u8> = (0..n * width).map(|at| of_row(at / width)[at % width % 4]).collect();
+        let dims = [cols as u64, n as u64];
+        let from = gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
+        let mut to = gpu.gathered_rows(&from, &vec![0; room], candidates(n)).unwrap();
+        let on_gpu = gpu.upload(&rough).unwrap();
+        let keys = kernels.candidate_rows(&on_gpu, &from, &mut to).unwrap();
+
+        let blocks = n.div_ceil(LIKELIEST_PART);
+        let mut named = Vec::new();
+        for block in 0..blocks {
+            let own = |id: &usize| id / THREADS as usize % blocks == block;
+            let mut ids: Vec<usize> = (0..n).filter(own).filter(|&id| rough[id] > f32::NEG_INFINITY).collect();
+            ids.sort_by(|&a, &b| rough[b].partial_cmp(&rough[a]).unwrap().then(a.cmp(&b)));
+            named.extend((0..CANDIDATES).map(|at| ids.get(at).copied()));
+        }
+        let got: Vec<Option<usize>> = (gpu.download(&keys).unwrap().into_iter())
+            .map(|key| (key != 0).then(|| token(key).0 as usize))
+            .collect();
+        prop_assert_eq!(&got, &named);
+        let rows = gpu.download_view(&to.bytes()).unwrap();
+        for (row, id) in rows[room * width..].chunks_exact(width).zip(&named) {
+            let id = id.unwrap_or(0);
+            prop_assert_eq!(row, &bytes[id * width..][..width]);
+        }
+
+        let mut all = [&rough[..], &after[..]].concat();
+        let mut leading = vec![f32::NEG_INFINITY; n];
+        for &id in named.iter().flatten() {
+            all[id] = exact[id];
+            leading[id] = exact[id];
+        }
+        leading.extend(&after);
+        let of_named = named.iter().map(|id| id.map_or(50.0, |id| exact[id]));
+        let exact: Vec<f32> = after.iter().copied().chain(of_named).collect();
+        let exact = gpu.upload(&exact).unwrap();
+        let got = kernels.likeliest_candidate(&on_gpu, &keys, &exact).unwrap();
+        prop_assert_eq!(got.token, greedy(&leading));
+        let top = leading[got.token.0 as usize];
+        let total: f64 = (all.iter().filter(|logit| **logit > f32::NEG_INFINITY))
+            .map(|logit| f64::from(logit - top).exp())
+            .sum();
+        #[expect(clippy::cast_possible_truncation, reason = "a chance fits in f32")]
+        let chance = if top > f32::NEG_INFINITY { (1.0 / total) as f32 } else { 0.0 };
+        let off = (got.chance - chance).abs();
+        prop_assert!(off <= 1e-4 * chance.max(1e-3), "{} against {chance}", got.chance);
     }
 
     /// Each row comes to the host as far as it is needed: the logits that the host's scans find, however

@@ -573,6 +573,97 @@ extern "C" __global__ void __launch_bounds__(256) part_likeliest(const float* __
     }
 }
 
+// The ids that a block of candidate_rows picks.
+constexpr int CANDIDATES = 8;
+
+// Copies the rows of `from` that `keys` name to those of `to`, `width` values each, a zero key's from the first row.
+template <typename T>
+__device__ __forceinline__ void copy_candidates(const T* __restrict__ from, T* __restrict__ to, int width,
+                                                const unsigned long long* keys) {
+    for (int c = 0; c < CANDIDATES; ++c) {
+        const T* row = from + (keys[c] == 0ull ? 0u : ~static_cast<unsigned>(keys[c])) * static_cast<size_t>(width);
+        for (int i = threadIdx.x; i < width; i += blockDim.x) {
+            to[c * width + i] = row[i];
+        }
+    }
+}
+
+// Block of 256 threads: the keys of the CANDIDATES likeliest of the `n` logits its part holds, as find_likeliest gives
+// them, into its place in `keys`, and their rows of `from`, `width` bytes each, an even count, into its place in `to`.
+extern "C" __global__ void __launch_bounds__(256)
+    candidate_rows(const float* __restrict__ logits, int n, const uint8_t* __restrict__ from, uint8_t* __restrict__ to,
+                   int width, unsigned long long* __restrict__ keys) {
+    __shared__ unsigned long long highest_of[2][LIKELIEST_WARPS], found[CANDIDATES];
+    find_likeliest(logits, n, CANDIDATES, highest_of, found);
+    const size_t place = static_cast<size_t>(blockIdx.x) * CANDIDATES;
+    if (threadIdx.x < CANDIDATES) {
+        keys[place + threadIdx.x] = found[threadIdx.x];
+    }
+    to += place * width;
+    if (width % 4 == 0) {
+        copy_candidates(reinterpret_cast<const unsigned*>(from), reinterpret_cast<unsigned*>(to), width / 4, found);
+    } else {
+        copy_candidates(reinterpret_cast<const uint16_t*>(from), reinterpret_cast<uint16_t*>(to), width / 2, found);
+    }
+}
+
+// The logit of a key that likeliest_key made, but for zero.
+__device__ __forceinline__ float likeliest_value(unsigned long long key) {
+    const unsigned order = static_cast<unsigned>(key >> 32);
+    return __uint_as_float((order & 0x80000000u) != 0u ? order ^ 0x80000000u : ~order);
+}
+
+// Blocks of 256 threads: the first writes to `pick` which is the likeliest of the `later` ids after the first `n` and of the
+// candidates that candidate_rows named in `keys`, by their logits in `exact` in that order, all ones where none is finite;
+// each writes behind it its part of sum exp(logit - that one's) over all the ids, the others' logits in `logits`.
+extern "C" __global__ void __launch_bounds__(256)
+    likeliest_candidate(const float* __restrict__ logits, int n, const unsigned long long* __restrict__ keys,
+                        const float* __restrict__ exact, int later, unsigned* __restrict__ pick) {
+    __shared__ unsigned long long highest_of[LIKELIEST_WARPS];
+    const int thread = threadIdx.x, named = later + gridDim.x * CANDIDATES;
+    unsigned long long top = 0ull;
+    for (int i = thread; i < named; i += blockDim.x) {
+        const unsigned long long key = i < later ? ~0ull - (n + i) : keys[i - later];
+        top = key == 0ull ? top : max(top, likeliest_key(exact[i], ~static_cast<unsigned>(key)));
+    }
+    top = warp_max(top);
+    if (thread % 32 == 0) {
+        highest_of[thread / 32] = top;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < LIKELIEST_WARPS; ++w) {
+        top = max(top, highest_of[w]);
+    }
+    const float highest = top == 0ull ? 0.0f : likeliest_value(top);
+    const int place = blockIdx.x * CANDIDATES;
+    unsigned id[CANDIDATES];
+    float own[CANDIDATES];
+#pragma unroll
+    for (int c = 0; c < CANDIDATES; ++c) {
+        id[c] = ~static_cast<unsigned>(keys[place + c]);
+        own[c] = exact[later + place + c];
+    }
+    float sum = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + thread; i < n + later; i += gridDim.x * blockDim.x) {
+        float value = i < n ? logits[i] : exact[i - n];
+#pragma unroll
+        for (int c = 0; c < CANDIDATES; ++c) {
+            value = id[c] == static_cast<unsigned>(i) ? own[c] : value;
+        }
+        if (value > -INFINITY) {
+            sum += expf(value - highest);
+        }
+    }
+    sum = block_sum(sum);
+    if (thread == 0) {
+        pick[1 + blockIdx.x] = __float_as_uint(sum);
+        if (blockIdx.x == 0) {
+            pick[0] = top == 0ull ? ~0u : ~static_cast<unsigned>(top);
+        }
+    }
+}
+
 // Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in order on the host.
 extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* __restrict__ logits, int n,
                                                                    const unsigned long long* __restrict__ best,

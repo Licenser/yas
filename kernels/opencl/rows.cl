@@ -493,6 +493,79 @@ KERNEL void part_likeliest(__global const float* restrict logits, int n, int mos
     }
 }
 
+// The ids that a block of candidate_rows picks.
+#define CANDIDATES 8
+
+// Block of 256 threads: the keys of the CANDIDATES likeliest of the `n` logits its part holds, as
+// find_likeliest gives them, into its place in `keys`, and their rows of `from`, `width` bytes each, an
+// even count, into its place in `to`, a zero key's from the first row.
+KERNEL void candidate_rows(__global const float* restrict logits, int n, __global const ushort* restrict from,
+                           __global ushort* restrict to, int width, __global ulong* restrict keys) {
+    __local ulong highest_of[2 * LIKELIEST_WARPS];
+    __local ulong found[CANDIDATES];
+    find_likeliest(logits, n, CANDIDATES, highest_of, found);
+    const size_t place = (size_t)blockIdx_x * CANDIDATES;
+    if (threadIdx_x < CANDIDATES) {
+        keys[place + threadIdx_x] = found[threadIdx_x];
+    }
+    width /= 2;
+    for (int c = 0; c < CANDIDATES; ++c) {
+        __global const ushort* row = from + (found[c] == 0ul ? 0u : ~(uint)found[c]) * (size_t)width;
+        for (int i = threadIdx_x; i < width; i += blockDim_x) {
+            to[(place + c) * width + i] = row[i];
+        }
+    }
+}
+
+// The logit of a key that likeliest_key made, but for zero.
+inline float likeliest_value(ulong key) {
+    const uint order = (uint)(key >> 32);
+    return as_float((order & 0x80000000u) != 0u ? order ^ 0x80000000u : ~order);
+}
+
+// Blocks of 256 threads: the first writes to `pick` which is the likeliest of the `later` ids after the
+// first `n` and of the candidates that candidate_rows named in `keys`, by their logits in `exact` in that
+// order, all ones where none is finite; each writes behind it its part of sum exp(logit - that one's) over
+// all the ids, the others' logits in `logits`.
+KERNEL void likeliest_candidate(__global const float* restrict logits, int n, __global const ulong* restrict keys,
+                                __global const float* restrict exact, int later, __global uint* restrict pick) {
+    __local ulong highest_of[LIKELIEST_WARPS];
+    __local float partial[32];
+    const int thread = threadIdx_x, named = later + gridDim_x * CANDIDATES;
+    ulong top = 0ul;
+    for (int i = thread; i < named; i += blockDim_x) {
+        const ulong key = i < later ? ~0ul - (ulong)(n + i) : keys[i - later];
+        top = key == 0ul ? top : max(top, likeliest_key(exact[i], ~(uint)key));
+    }
+    top = warp_max_ul(top);
+    if (LANE == 0) {
+        highest_of[WARP] = top;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int w = 0; w < LIKELIEST_WARPS; ++w) {
+        top = max(top, highest_of[w]);
+    }
+    const float highest = top == 0ul ? 0.0f : likeliest_value(top);
+    const int place = blockIdx_x * CANDIDATES;
+    float sum = 0.0f;
+    for (int i = blockIdx_x * blockDim_x + thread; i < n + later; i += gridDim_x * blockDim_x) {
+        float value = i < n ? logits[i] : exact[i - n];
+        for (int c = 0; c < CANDIDATES; ++c) {
+            value = ~(uint)keys[place + c] == (uint)i ? exact[later + place + c] : value;
+        }
+        if (value > -INFINITY) {
+            sum += exp(value - highest);
+        }
+    }
+    sum = block_sum(sum, partial);
+    if (thread == 0) {
+        pick[1 + blockIdx_x] = as_uint(sum);
+        if (blockIdx_x == 0) {
+            pick[0] = top == 0ul ? ~0u : ~(uint)top;
+        }
+    }
+}
+
 // Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in
 // order on the host.
 KERNEL void likeliest_shares(__global const float* restrict logits, int n, __global const ulong* restrict best,
