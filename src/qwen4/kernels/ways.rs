@@ -1,9 +1,26 @@
-//! Which way a few tokens' streams are read, after the write that waits for the read where one does. All ways give the
-//! same floats.
+//! Which way a few tokens' streams are read the soonest, after the write that waits for the read where one does. All
+//! ways give the same floats, so they are timed between answers.
 
-use super::{Kernels, PERSIST_TOKENS, Persistent, Projections, ReadShape, Sharing};
+#[cfg(test)]
+mod tests;
+
+use super::{
+    BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Persistent, Projections, ReadShape,
+    SharedGates, Sharing, Source, Write,
+};
+use crate::gpu::{GpuError, Slice, int8_row_bytes};
 use crate::quant::WeightType;
+use crate::quickest::{Quickest, Run};
 use crate::tokens::TokenCount;
+use std::collections::BTreeSet;
+use std::sync::{MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The fewest reads a time is taken over.
+const READS: usize = 8;
+
+/// What a way takes that there is no kernel for: longer than any read.
+const NEVER: Duration = Duration::from_secs(1);
 
 /// A way to read streams, after the write that waits for the read where one does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +32,7 @@ pub(super) enum Way {
 }
 
 impl Way {
-    /// All of them.
+    /// All of them, as [`Quickest`] numbers them.
     const ALL: [Self; 3] = [
         Self::AtOnce(Sharing::Rows),
         Self::AtOnce(Sharing::Columns),
@@ -23,7 +40,7 @@ impl Way {
     ];
 }
 
-/// Reads that the same kernels do.
+/// Reads that are timed together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Reading {
     pub(super) shape: ReadShape,
@@ -53,6 +70,89 @@ impl Reading {
             up: by.up.kind()?,
             write,
         })
+    }
+}
+
+/// What is known of the ways of the reads that passes took.
+// TODO: keep it in the settings for the next start, as `config::kept` does the forms of tiles.
+#[derive(Debug, Default)]
+pub(super) struct Ways(Vec<Known>);
+
+#[derive(Debug)]
+struct Known {
+    reading: Reading,
+    /// The ways that the GPU has kernels for.
+    ways: Vec<Way>,
+    /// The counts of tokens that passes read since they were last looked at.
+    asked: BTreeSet<usize>,
+    quickest: Quickest<{ Way::ALL.len() }>,
+}
+
+/// A way of reading `tokens` tokens' streams that is to be timed.
+#[derive(Clone, Copy, Debug)]
+struct Trial {
+    /// The place of its reading among those known.
+    known: usize,
+    reading: Reading,
+    tokens: usize,
+    way: Way,
+    run: Run,
+}
+
+impl Ways {
+    /// The soonest of the `ways` of `reading` for `tokens` tokens, once it is known, which it is to be.
+    fn soonest(
+        &mut self,
+        reading: Reading,
+        tokens: usize,
+        ways: impl FnOnce() -> Vec<Way>,
+    ) -> Option<Way> {
+        let at = self.0.iter().position(|known| known.reading == reading);
+        let at = at.unwrap_or_else(|| {
+            self.0.push(Known {
+                reading,
+                ways: ways(),
+                asked: BTreeSet::new(),
+                quickest: Quickest::default(),
+            });
+            self.0.len() - 1
+        });
+        let known = &mut self.0[at];
+        if known.ways.len() < 2 {
+            return known.ways.first().copied();
+        }
+        known.asked.insert(tokens);
+        let way = known.quickest.quickest(tokens)?;
+        Some(Way::ALL[way])
+    }
+
+    /// The next way to time of the reads that passes took since the last look.
+    fn due(&mut self) -> Option<Trial> {
+        for (at, known) in self.0.iter_mut().enumerate() {
+            while let Some(&tokens) = known.asked.first() {
+                let run = known.quickest.pick(tokens);
+                let way = Way::ALL[run.way];
+                if !run.timed {
+                    known.asked.remove(&tokens);
+                } else if known.ways.contains(&way) {
+                    return Some(Trial {
+                        known: at,
+                        reading: known.reading,
+                        tokens,
+                        way,
+                        run,
+                    });
+                } else {
+                    known.quickest.learn(run, NEVER);
+                }
+            }
+        }
+        None
+    }
+
+    /// Learns that a read of `trial` took `time`.
+    fn learn(&mut self, trial: &Trial, time: Duration) {
+        self.0[trial.known].quickest.learn(trial.run, time);
     }
 }
 
@@ -92,8 +192,8 @@ impl Kernels<'_> {
         })
     }
 
-    /// The way that `tokens` tokens' streams are read through `by` as `reading` says: the backend's, or another
-    /// where the GPU cannot run that; `None` where no kernel reads them at once.
+    /// The way that `tokens` tokens' streams are read through `by` as `reading` says: the soonest as timed, and until
+    /// then the backend's; `None` where no kernel reads them at once.
     pub(super) fn way(&self, by: Projections, reading: Reading, tokens: usize) -> Option<Way> {
         let runs = |way: &Way| match *way {
             Way::Apart => reading.write.is_some(),
@@ -101,10 +201,18 @@ impl Kernels<'_> {
                 (self.at_once(reading, tokens, sharing)).is_some_and(|read| self.persists(by, read))
             }
         };
-        ([self.begun_way(reading, tokens)]
-            .into_iter()
-            .chain(Way::ALL))
-        .find(runs)
+        let begun = self.begun_way(reading, tokens);
+        let summed = reading.write == Some(Written::Summed);
+        // A token's write, and a summed output's, may go with the products that make it, which no time here has.
+        // TODO: time the write in those products against the one in the read.
+        let timed = if tokens > PERSIST_TOKENS || (begun == Way::Apart && (tokens == 1 || summed)) {
+            None
+        } else {
+            let times = |way: &Way| runs(way) && !(summed && *way == Way::Apart);
+            let ways = || Way::ALL.into_iter().filter(times).collect();
+            self.ways().soonest(reading, tokens, ways)
+        };
+        (timed.into_iter().chain([begun]).chain(Way::ALL)).find(runs)
     }
 
     /// The way that the backend names for `tokens` tokens' reads as `reading` says.
@@ -136,5 +244,136 @@ impl Kernels<'_> {
         } else {
             Way::Apart
         }
+    }
+
+    /// Times one way of the few tokens' reads that passes took through some of `reads`, each by its norm's weight and
+    /// its projections, where the times known do not tell the soonest; gives whether there was one to time.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the streams or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When a [`crate::gpu::Gpu::untracked`] guard lives.
+    pub(crate) fn time_reads<'m>(
+        &self,
+        reads: impl Iterator<Item = (&'m Slice<f32>, Projections<'m>)>,
+    ) -> Result<bool, GpuError> {
+        let Some(trial) = self.ways().due() else {
+            return Ok(false);
+        };
+        let ReadShape { dim, copies, .. } = trial.reading.shape;
+        let reads: Vec<_> = reads
+            .filter(|(_, by)| {
+                let settled = Reading {
+                    write: None,
+                    ..trial.reading
+                };
+                Reading::of(*by, dim, copies, None) == Some(settled)
+            })
+            .collect();
+        let time = if reads.is_empty() {
+            NEVER
+        } else {
+            self.time_trial(&trial, &reads)?
+        };
+        let Trial {
+            reading,
+            tokens,
+            way,
+            ..
+        } = trial;
+        tracing::debug!(?reading, tokens, ?way, ?time, "timed a read of streams");
+        self.ways().learn(&trial, time);
+        Ok(true)
+    }
+
+    /// The time that a read of `trial` through one of `reads` takes among others.
+    fn time_trial(
+        &self,
+        trial: &Trial,
+        reads: &[(&Slice<f32>, Projections)],
+    ) -> Result<Duration, GpuError> {
+        let &Trial {
+            reading,
+            tokens,
+            way,
+            ..
+        } = trial;
+        let ReadShape { dim, copies, .. } = reading.shape;
+        self.gpu.synchronize()?;
+        // SAFETY: nothing else is queued, and the guard drops after the last use of what the reads give.
+        let _untracked = unsafe { self.gpu.untracked() };
+        let zeros = |len| self.gpu.zeroed::<f32>(len);
+        let picks = match reading.write {
+            Some(Written::Parts(picks)) => picks,
+            _ => 0,
+        };
+        let (mut streams, out) = (zeros(tokens * copies * dim)?, zeros(tokens * dim)?);
+        let (gates, picked) = (zeros(tokens)?, zeros(tokens * picks.max(1) * dim)?);
+        let injections = zeros(tokens * copies)?;
+        let mut rows = self.gpu.zeroed::<u8>(tokens * int8_row_bytes(dim))?;
+        let parts = MoeParts {
+            shared: &out,
+            gates: SharedGates::Made(&gates),
+            picked: &picked,
+        };
+        let write = |out| Write {
+            out,
+            projected: &injections,
+            rank: 0,
+        };
+        self.gpu.synchronize()?;
+        let count = reads.len().max(READS);
+        let began = Instant::now();
+        for (norm, by) in reads.iter().cycle().take(count) {
+            let output = match reading.write {
+                None => None,
+                Some(Written::Summed) => Some(BlockOutput::Summed(&out)),
+                Some(Written::Parts(_)) => Some(BlockOutput::Parts(parts)),
+            };
+            let (read, source) = match (way, output) {
+                (Way::AtOnce(sharing), output) => {
+                    let source = match output {
+                        Some(output) => Source::Writing(&mut streams, write(output)),
+                        None => Source::Settled(&streams),
+                    };
+                    (self.at_once(reading, tokens, sharing), source)
+                }
+                (Way::Apart, output) => {
+                    match output {
+                        Some(BlockOutput::Summed(out)) => {
+                            self.hyper_write(&mut streams, out, &injections, 0, copies)?;
+                        }
+                        Some(BlockOutput::Parts(parts)) => {
+                            self.hyper_write_parts(&mut streams, &parts, &injections, 0, copies)?;
+                        }
+                        None => {}
+                    }
+                    let settled = Reading {
+                        write: None,
+                        ..reading
+                    };
+                    let read = match self.way(*by, settled, tokens) {
+                        Some(Way::AtOnce(sharing)) => self.at_once(settled, tokens, sharing),
+                        _ => None,
+                    };
+                    (read, Source::Settled(&streams))
+                }
+            };
+            let Some(read) = read else {
+                return Ok(NEVER);
+            };
+            self.read_by(read, source, norm, *by, 1e-6, Some(&mut *rows))?;
+        }
+        self.gpu.synchronize()?;
+        let count = u32::try_from(count).expect("a few reads");
+        Ok(began.elapsed() / count)
+    }
+
+    /// What is known of the ways of the reads.
+    fn ways(&self) -> MutexGuard<'_, Ways> {
+        self.ways.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

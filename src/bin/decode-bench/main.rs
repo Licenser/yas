@@ -220,8 +220,10 @@ fn answer(cli: &Cli, model: &Model, prompt: &[TokenId]) -> Result<Vec<TokenId>, 
 }
 
 impl Bench<'_, '_> {
-    /// The answer decoded with the drafts of `drafting`, if any, its logits hashed or not.
+    /// The answer decoded with the drafts of `drafting`, if any, its logits hashed or not, after what the engine
+    /// times of the model between answers.
     fn replay(&self, drafting: Option<&Drafting>, logits: Logits) -> Result<Replay, BenchError> {
+        while self.model.time_reads()? {}
         let form = self.prompter.form();
         Ok(replay(
             self.model,

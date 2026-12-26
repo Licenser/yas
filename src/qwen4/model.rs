@@ -779,6 +779,23 @@ impl<'a> Model<'a> {
         parts.into_iter().flatten().collect()
     }
 
+    /// Times one way to read a few tokens' streams of those that passes took, where the times known do not tell
+    /// the soonest; gives whether there was one to time.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn time_reads(&self) -> Result<bool, GpuError> {
+        let next = self.next.iter();
+        let heads = [&self.head]
+            .into_iter()
+            .chain(next.clone().map(|next| &next.head));
+        let layers = self.layers.iter().chain(next.map(|next| &next.layer));
+        let reads = heads.chain(layers.flat_map(|layer| [&layer.before_mix, &layer.before_moe]));
+        (self.kernels)
+            .time_reads(reads.filter_map(|read| Some((&*read.norm, read.matrices_on(self.gpu)?))))
+    }
+
     /// Where its routed experts lie, and those of the networks beside it.
     #[must_use]
     pub fn places(&self) -> &Places<'a> {

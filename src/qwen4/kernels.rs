@@ -16,8 +16,9 @@ use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use ways::{Reading, Way, Written};
+use ways::{Reading, Way, Ways, Written};
 
 /// The most rows `ple_history` keeps.
 const MOST_HELD: usize = 16;
@@ -35,6 +36,8 @@ pub struct Kernels<'g> {
     reads: Vec<(ReadShape, WeightType, Reads<Function>)>,
     /// The same that add a write to the streams first.
     write_reads: Vec<(ReadShape, WeightType, WriteReads<Function>)>,
+    /// Which of those is the soonest, as timed between answers.
+    ways: Mutex<Ways>,
     /// The reads of many tokens in f16, by how many streams a token has.
     many: Vec<ManyReads<Function>>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
@@ -445,6 +448,7 @@ impl<'g> Kernels<'g> {
             attention: AttentionKernels::new(gpu)?,
             reads,
             write_reads,
+            ways: Mutex::default(),
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
@@ -938,8 +942,9 @@ impl<'g> Kernels<'g> {
     }
 
     /// Whether [`Kernels::hyper_read_persistent`] adds the write of a block's output to the streams of
-    /// `tokens` tokens before it reads them through `by`, in less time than the two take by the backend's
-    /// timings: a summed output's, or one's in parts with `picks` picked experts a token.
+    /// `tokens` tokens before it reads them through `by`, in less time than the two take as timed between
+    /// answers, or until then by the backend's timings: a summed output's, or one's in parts with `picks`
+    /// picked experts a token.
     #[must_use]
     pub fn adds_write(
         &self,

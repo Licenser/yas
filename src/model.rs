@@ -149,6 +149,20 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Times one way to read the streams of a few tokens that passes took, where the model has streams and the times
+    /// known do not tell the soonest; gives whether there was one to time.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn time_reads(&self) -> Result<bool, GpuError> {
+        match self {
+            Self::Qwen4(model) => model.time_reads(),
+            // TODO: time the forms of their streams' kernels, once there is more than one.
+            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(false),
+        }
+    }
+
     /// Feeds `tokens` to `sequence` and gives the logits after the last of them.
     ///
     /// # Errors
