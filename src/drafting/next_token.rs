@@ -245,7 +245,7 @@ impl NextRows {
         };
         if !(self.head.as_ref()).is_some_and(|(held, _)| held.shares(ids)) {
             let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
-            let rows = || gpu.gathered_rows(on_gpu, &later);
+            let rows = || gpu.gathered_rows(on_gpu, &later, 0);
             let rows = (!later.is_empty()).then(rows).transpose()?;
             self.head = rows.map(|rows| (ids.clone(), rows));
         }

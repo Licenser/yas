@@ -1012,7 +1012,8 @@ proptest! {
         rows in 1..40_usize,
         cols in (1..4_usize).prop_map(|steps| steps * 256),
         first in 1..40_usize,
-        listed in prop::collection::vec(any::<u32>(), 1..60),
+        listed in prop::collection::vec(any::<u32>(), 0..60),
+        room in 1..3_usize,
         seed in any::<u64>(),
     ) {
         let gpu = gpu_of(architecture);
@@ -1034,8 +1035,9 @@ proptest! {
         };
         let whole = products(&matrix);
         prop_assert_eq!(products(&matrix.first_rows(first)), &whole[..first]);
-        let gathered = gpu.gathered_rows(&matrix, &listed).unwrap();
-        let want: Vec<u32> = listed.iter().map(|&row| whole[row as usize]).collect();
+        let gathered = gpu.gathered_rows(&matrix, &listed, room).unwrap();
+        let mut want: Vec<u32> = listed.iter().map(|&row| whole[row as usize]).collect();
+        want.resize(listed.len() + room, 0.0_f32.to_bits());
         prop_assert_eq!(products(&gathered), want);
     }
 

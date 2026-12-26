@@ -3215,8 +3215,8 @@ impl Gpu {
         })
     }
 
-    /// A matrix of the rows of `matrix` that `rows` names, in the list's order, in memory of its
-    /// own.
+    /// A matrix of the rows of `matrix` that `rows` names, in the list's order, and of `room` rows
+    /// of zeros after them, in memory of its own.
     ///
     /// # Errors
     ///
@@ -3224,19 +3224,27 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When the list is empty or names a row `matrix` does not have.
-    pub fn gathered_rows(&self, matrix: &GpuMatrix, rows: &[u32]) -> Result<GpuMatrix, GpuError> {
+    /// When it would have no row, or the list names one `matrix` does not have.
+    pub fn gathered_rows(
+        &self,
+        matrix: &GpuMatrix,
+        rows: &[u32],
+        room: usize,
+    ) -> Result<GpuMatrix, GpuError> {
         let held = matrix.rows();
-        assert!(!rows.is_empty(), "a row");
+        let count = rows.len() + room;
+        assert!(count > 0, "a row");
         assert!(rows.iter().all(|&row| (row as usize) < held), "rows it has");
         let (kind, width) = (matrix.row_type(), matrix.at.len() / held);
-        let listed = self.upload(rows)?;
-        let len = rows.len() * width;
+        let len = count * width;
         let mut to = self.stream.alloc_zeros::<u8>(len)?;
-        let into = &mut to.slice_mut(..);
-        self.gather(&matrix.bytes(), &listed.slice(..), width, into)?;
-        let rows = i32::try_from(rows.len()).map_err(|_| GpuError::TooLarge {
-            rows: rows.len(),
+        if !rows.is_empty() {
+            let listed = self.upload(rows)?;
+            let into = &mut to.slice_mut(..rows.len() * width);
+            self.gather(&matrix.bytes(), &listed.slice(..), width, into)?;
+        }
+        let rows = i32::try_from(count).map_err(|_| GpuError::TooLarge {
+            rows: count,
             cols: matrix.cols(),
         })?;
         Ok(GpuMatrix {
