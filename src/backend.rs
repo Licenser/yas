@@ -705,7 +705,7 @@ use {reads, write_reads};
 fn float_reads_shared(tokens: usize) -> u32 {
     match u32::try_from(tokens).expect("tokens fit in u32") {
         1 => 73_856,
-        tokens => 16_512 + 4096 * tokens,
+        tokens => 12_416 + 4096 * tokens,
     }
 }
 

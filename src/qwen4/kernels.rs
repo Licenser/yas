@@ -65,7 +65,7 @@ const UP_MIX_THREADS: u32 = 128;
 
 /// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
 pub const PERSIST_TOKENS: usize = 8;
-/// Copies that an int8 read keeps of its projections and of the streams' int8 rows: the kernels'
+/// Copies that a read keeps of its projections, and an int8 one of the streams' int8 rows: the kernels'
 /// `PROJECTED_COPIES` and `ROW_COPIES`.
 const PROJECTED_COPIES: usize = 8;
 const ROW_COPIES: usize = 2;
@@ -119,18 +119,20 @@ impl ReadShape {
 
     /// Floats that a read of `tokens` tokens through `down_rows` rows of the down projection hands on between
     /// its steps: the norms' sums, behind them the parts of injections of their own, one for each block's 32
-    /// columns, and last an int8 read's copies of the projections.
+    /// columns, and last the copies of the projections.
     const fn sums(self, tokens: usize, down_rows: usize) -> usize {
         let parts = if self.apart { self.dim / 32 } else { 0 };
-        let copies = if self.floats() { 0 } else { PROJECTED_COPIES };
-        tokens * (self.copies * (NORM_WARPS + parts) + copies * down_rows)
+        tokens * (self.copies * (NORM_WARPS + parts) + PROJECTED_COPIES * down_rows)
     }
 
-    /// Bytes of the streams' int8 rows of `tokens` tokens with their copies, `None` where the blocks
-    /// multiply floats.
-    fn rows(self, tokens: usize) -> Option<usize> {
-        let row = int8_row_bytes(self.copies * self.dim);
-        (!self.floats()).then_some(ROW_COPIES * tokens * row)
+    /// Bytes of the streams of `tokens` tokens that a read hands on normed: their int8 rows with copies, or floats.
+    const fn rows(self, tokens: usize) -> usize {
+        let width = self.copies * self.dim;
+        if self.floats() {
+            tokens * width * size_of::<f32>()
+        } else {
+            ROW_COPIES * tokens * int8_row_bytes(width)
+        }
     }
 }
 
@@ -993,10 +995,7 @@ impl<'g> Kernels<'g> {
             (
                 self.gpu.unwritten::<f32>(tokens * dim)?,
                 self.gpu.unwritten::<f32>(tokens * down_rows)?,
-                (shape
-                    .rows(tokens)
-                    .map(|bytes| self.gpu.unwritten::<u8>(bytes)))
-                .transpose()?,
+                self.gpu.unwritten::<u8>(shape.rows(tokens))?,
                 self.gpu.unwritten::<f32>(shape.sums(tokens, down_rows))?,
                 (inject.map(|_| self.gpu.unwritten::<f32>(tokens * copies))).transpose()?,
             )
@@ -1029,11 +1028,7 @@ impl<'g> Kernels<'g> {
             None => launch.arg(&null),
         };
         // Each launch leaves the barrier's count ready for the next, so all launches share it.
-        match &mut x_row {
-            Some(x_row) => launch.arg(x_row),
-            None => launch.arg(&null),
-        };
-        launch.arg(&mut sums).arg(&*self.arrived);
+        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
         for size in &sizes {
             launch.arg(size);
         }
@@ -1179,7 +1174,7 @@ impl<'g> Kernels<'g> {
         let read = (self.routed_read(up.kind(), router.kind(), shape))
             .expect("a kernel for the shape routes_in_read takes");
         let blocks = shape.read.blocks(down_rows);
-        let row_bytes = shape.read.rows(1).expect("ROUTE_SHAPE reads in int8");
+        let row_bytes = shape.read.rows(1);
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums, mut logits, mut ids, mut weights) = unsafe {
             (
