@@ -3,13 +3,15 @@
 
 use super::behind::{Behind, Read};
 use super::head_ids::HeadIds;
+use super::rough_head::{self, Named, RoughHead, Scored};
 use crate::experts::STEP_TOKENS;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, View};
 use crate::payoff::Plan;
-use crate::rows::{Likeliest, RowKernels};
+use crate::rows::{Likeliest, RowKernels, candidates};
 use crate::sequence::{Part, Walk};
 use crate::tokens::TokenId;
 use crate::weights::Weights;
+use std::iter;
 use std::time::{Duration, Instant};
 
 /// The trunk's rows a sequence keeps for the next-token layer at most: fewer than a few tokens'
@@ -28,16 +30,17 @@ pub struct NextNotes {
     ids: HeadIds,
 }
 
-impl Default for NextNotes {
-    fn default() -> Self {
+impl NextNotes {
+    /// Those of a sequence that holds nothing yet, whose drafts' heads read the first ids that `rough`
+    /// holds, or [`FIRST_IDS`] without one.
+    #[must_use]
+    pub fn new(rough: Option<&RoughHead>) -> Self {
         Self {
             behind: Behind::default(),
-            ids: HeadIds::new(FIRST_IDS),
+            ids: HeadIds::new(rough.map_or(FIRST_IDS, RoughHead::ids)),
         }
     }
-}
 
-impl NextNotes {
     /// How many tokens the layer has read.
     #[must_use]
     pub const fn read(&self) -> usize {
@@ -85,9 +88,41 @@ pub struct NextRows {
     kept: Part<f32>,
     /// The floats of a row.
     width: usize,
-    /// The ids a draft's head reads past the first, and the output's rows of them, gathered when a
-    /// draft asks after a change.
-    head: Option<(HeadIds, GpuMatrix)>,
+    /// The output's rows of the ids past the first, gathered when a draft asks after those change.
+    head: Option<LaterRows>,
+}
+
+/// The rows that a draft's head reads of the ids past the first; beside a [`RoughHead`] with room for
+/// those of its candidates.
+struct LaterRows {
+    ids: HeadIds,
+    /// The output's.
+    output: GpuMatrix,
+    /// Those of a change to the output.
+    change: Option<GpuMatrix>,
+}
+
+impl LaterRows {
+    /// Those of `ids` past the first, `room` more after them, of `output` and the rows of a `change`;
+    /// none where there would be no row.
+    fn gathered(
+        gpu: &Gpu,
+        ids: &HeadIds,
+        room: usize,
+        output: &GpuMatrix,
+        change: Option<&GpuMatrix>,
+    ) -> Result<Option<Self>, GpuError> {
+        let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
+        if later.len() + room == 0 {
+            return Ok(None);
+        }
+        let of = |matrix| gpu.gathered_rows(matrix, &later, room);
+        Ok(Some(Self {
+            ids: ids.clone(),
+            output: of(output)?,
+            change: change.map(of).transpose()?,
+        }))
+    }
 }
 
 impl NextRows {
@@ -113,7 +148,11 @@ impl NextRows {
     /// The bytes of the head's rows, which no mark and no copy keeps.
     #[must_use]
     pub fn beside(&self) -> Bytes {
-        Bytes((self.head.as_ref()).map_or(0, |(_, rows)| rows.bytes().len()))
+        let rows = self
+            .head
+            .iter()
+            .flat_map(|head| iter::once(&head.output).chain(&head.change));
+        Bytes(rows.map(|rows| rows.bytes().len()).sum())
     }
 
     /// Has the layer read what it has yet to of the rows kept, where that is a few tokens or more;
@@ -180,7 +219,8 @@ impl NextRows {
 
     /// The layer's drafts after `token`, the trunk's next, with their chances among the ids its head
     /// reads: up to `most`, as far as a step of `plan` goes by the chances' product; and the time
-    /// the drafts after the first took. `head` gives what `output` reads of a row of the layer's.
+    /// the drafts after the first took. `head` gives what `output` reads of a row of the layer's;
+    /// where there is a `rough` head, it names the ids whose rows of `output` tell the likeliest.
     ///
     /// # Errors
     ///
@@ -194,6 +234,7 @@ impl NextRows {
         most: usize,
         plan: &Plan,
         output: &Weights,
+        rough: Option<&RoughHead>,
         mut block: impl FnMut(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
         head: impl Fn(&Slice<f32>) -> Result<TokenFloats, GpuError>,
     ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
@@ -207,7 +248,8 @@ impl NextRows {
         let mut first = None;
         loop {
             let x = head(&latest)?;
-            let Some(drafted) = self.drafted(kernels, output, x.tokens(), &notes.ids)? else {
+            let Some(drafted) = self.drafted(kernels, (output, rough), x.tokens(), &notes.ids)?
+            else {
                 break;
             };
             chance *= drafted.chance;
@@ -228,32 +270,51 @@ impl NextRows {
     }
 
     /// The likeliest id after the head's row `x`, and its chance, over the rows of `ids` where
-    /// `output` is on the GPU, else over every id.
+    /// `output` is on the GPU, else over every id, as where it is changed without a `rough` head.
     fn drafted(
         &mut self,
         kernels: &RowKernels,
-        output: &Weights,
+        (output, rough): (&Weights, Option<&RoughHead>),
         x: Tokens<'_>,
         ids: &HeadIds,
     ) -> Result<Option<Likeliest>, GpuError> {
         let gpu = kernels.gpu;
-        let on_gpu = (output.matrix_on(gpu)).filter(|output| output.rows() > FIRST_IDS);
-        let Some(on_gpu) = on_gpu else {
+        let (weights, change) = output.change_on(gpu);
+        let on_gpu = (weights.matrix_on(gpu)).filter(|output| output.rows() >= ids.first());
+        let Some(on_gpu) = on_gpu.filter(|_| change.is_none() || rough.is_some()) else {
             let mut logits = output.apply_on_gpu(gpu, x)?;
             let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
             return Ok(likeliest.first().copied());
         };
-        if !(self.head.as_ref()).is_some_and(|(held, _)| held.shares(ids)) {
-            let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
-            let rows = || gpu.gathered_rows(on_gpu, &later, 0);
-            let rows = (!later.is_empty()).then(rows).transpose()?;
-            self.head = rows.map(|rows| (ids.clone(), rows));
+        if !(self.head.as_ref()).is_some_and(|held| held.ids.shares(ids)) {
+            let room = rough.map_or(0, |rough| candidates(rough.ids()));
+            let changed = change.and_then(|change| change.rows_on(gpu));
+            self.head = LaterRows::gathered(gpu, ids, room, on_gpu, changed)?;
         }
-        let first = on_gpu.first_rows(FIRST_IDS);
+        let first = on_gpu.first_rows(ids.first());
+        if let (Some(rough), Some(later)) = (rough, &mut self.head) {
+            let Scored { logits, change } = rough.score(kernels, change, x)?;
+            let output = Named {
+                first: &first,
+                rows: &mut later.output,
+                x,
+            };
+            let change = change.as_ref().map(|change| Named {
+                first: &change.first,
+                rows: later.change.as_mut().expect("rows of the change"),
+                x: Tokens::Floats(&change.x),
+            });
+            let parts = iter::once(output).chain(change);
+            let likeliest = rough_head::likeliest(kernels, &logits, parts)?;
+            return Ok(Some(Likeliest {
+                token: ids.id(likeliest.token.0 as usize),
+                ..likeliest
+            }));
+        }
         // SAFETY: the products and copies write every logit.
         let mut logits = unsafe { gpu.unwritten::<f32>(ids.rows()) }?;
         let mut at = 0;
-        let later = self.head.as_ref().map(|(_, rows)| rows);
+        let later = self.head.as_ref().map(|later| &later.output);
         for part in [Some(&first), later].into_iter().flatten() {
             // SAFETY: `apply` writes every product.
             let mut products = unsafe { gpu.unwritten::<f32>(part.rows()) }?;

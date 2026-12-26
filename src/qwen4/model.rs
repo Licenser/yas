@@ -11,6 +11,7 @@ use crate::delta::{
 };
 use crate::drafting::behind;
 use crate::drafting::next_token::{self, NextNotes, NextRows};
+use crate::drafting::rough_head::{ROUGH_IDS, RoughHead};
 use crate::experts::activation::Activation;
 use crate::experts::limits::LENT_AHEAD;
 use crate::experts::matrices::Matrices;
@@ -232,6 +233,8 @@ pub struct Model<'a> {
     places: Arc<Places<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
+    /// The output's first rows for the head of its next-token layer's drafts.
+    rough: Option<RoughHead>,
     /// Each layer's work up to its routes, captured.
     graphs: Graphs,
 }
@@ -427,6 +430,7 @@ impl<'a> Model<'a> {
             ngrams,
             ple: Self::ple(&tensors, &config, gpu)?,
             head: Self::hyper(&tensors, &config, "output_hc", false, gpu)?,
+            rough: None,
             output: tensors.weights("output.weight", config.dim, vocab)?,
             kernels,
             delta,
@@ -725,6 +729,9 @@ impl<'a> Model<'a> {
         let routers =
             (self.layers.iter_mut().chain(next)).map(|layer| layer.moe.routed.router_mut());
         place_routers(files, gpu, routers, Cut::Columns)?;
+        if self.next.is_some() {
+            self.rough = RoughHead::of(gpu, &self.output, ROUGH_IDS)?;
+        }
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafts, pass).room();
         let pass = places.longest_pass(gpu, passes(config.context), room, plan.in_memory())?;
@@ -937,7 +944,7 @@ impl<'a> Model<'a> {
             }),
             notes: Notes {
                 lookback: Lookback::default(),
-                next: NextNotes::default(),
+                next: NextNotes::new(self.rough.as_ref()),
             },
         };
         Sequence::new(held, self.context())
@@ -1206,6 +1213,7 @@ impl<'a> Model<'a> {
             most,
             plan,
             &self.output,
+            self.rough.as_ref(),
             |read, kept| self.next_row(next, layer, read, kept, &mut held),
             |streams| {
                 let int8 = self.output.takes_int8(self.gpu, 1);
@@ -1327,6 +1335,7 @@ impl<'a> Model<'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         let streams = self.next_streams(next, read, kept)?;
         let width = self.config.hyper.copies * self.config.dim;
+        // TODO: read the tokens before the last in the last one's launches, about 80 us a pass (A40).
         let (before, last) = next_token::split_last(self.gpu, streams, width)?;
         if let Some(before) = before {
             let state = (&mut *state, None);

@@ -32,6 +32,12 @@ impl HeadIds {
         }
     }
 
+    /// How many of the vocabulary's first ids it has.
+    #[must_use]
+    pub const fn first(&self) -> usize {
+        self.first
+    }
+
     /// Notes `tokens` read.
     pub fn read(&mut self, tokens: &[TokenId]) {
         for &token in tokens {

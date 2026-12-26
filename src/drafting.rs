@@ -5,6 +5,7 @@ pub mod copied;
 mod decode;
 pub mod head_ids;
 pub mod next_token;
+pub mod rough_head;
 #[cfg(test)]
 mod tests;
 
