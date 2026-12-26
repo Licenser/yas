@@ -179,6 +179,12 @@ target/release/yas run
 Downloads go to Hugging Face's cache, so what is already there is not downloaded again, and one that was
 interrupted goes on where it stopped.
 
+### Context length
+
+You don't need to cap the context on the server: a conversation takes GPU memory only as it grows, and until then
+experts use it. If you want shorter conversations, set the limit in your harness. `--max-context` is for clients that
+can't do that, or for less than 32K tokens (DeepSeek: 10K).
+
 ### Add a LoRA
 
 A LoRA adapts a model to one kind of work. The catalog has Hugging Face's adapters of Qwen4-35B for the agents Pi,
