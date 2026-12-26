@@ -428,6 +428,7 @@ inline void decode_q3_k(__global const Block_q3_k* blocks, int col, int* q, floa
 #define Q6_K_MINIMUMS 0
 #define Q6_K_ROWS 1
 #define Q6_K_DOTS 0
+// TODO: in the persistent reads swap halves between lanes, as CUDA's Q6KPairedLevels does, once timed on an Arc card.
 // The scales' halfwords, then 17 aligned words around the low bits and 9 around the high bits, each with the bits to
 // shift them by behind.
 typedef uint Words_q6_k[31];

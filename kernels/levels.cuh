@@ -386,7 +386,7 @@ struct Q6KLevels {
         join(lows, highs, nibble, q);
     }
 
-  private:
+  protected:
     // The scales of four groups of 16 values, a byte each in `scales`.
     __device__ static void group_scales(float scale, uint32_t scales, float (&d)[4]) {
 #pragma unroll
@@ -394,6 +394,8 @@ struct Q6KLevels {
             d[g] = scale * static_cast<int8_t>(scales >> (8 * g));
         }
     }
+
+  private:
     // The levels of 64 values from the low or high nibbles of `lows`, as `nibble` tells, and their bits of `highs`.
     __device__ static void join(const uint32_t (&lows)[16], const uint32_t (&highs)[8], int nibble, int (&q)[16]) {
 #pragma unroll
@@ -405,6 +407,54 @@ struct Q6KLevels {
                 q[8 * i + k] = static_cast<int>(__vsub4(low | high << 4, 0x20202020u));
             }
         }
+    }
+};
+
+// Q6_K for steps whose 64 columns lie in a warp's neighbouring lanes, an even step first: of the bytes that hold both
+// steps' levels, each lane loads one half and gives its neighbour the levels it needs.
+// TODO: pair the lanes of Q6_K's one-token products too, and those of Q5_K, Q3_K and Q2_K, whose steps share bytes.
+struct Q6KPairedLevels : Q6KLevels {
+    // The scales' halfwords, then what `load_around` gives of two runs of low bits and one of high bits.
+    using Words = uint32_t[21];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
+        const Block& block = blocks[col / 256];
+        const int part = (col % 256) / 64, half = part / 2, side = part % 2;
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * side);
+        w[0] = __half_as_ushort(block.d);
+        w[1] = scales[0];
+        w[2] = scales[1];
+        // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
+        load_around<4>(block.ql + 64 * half + 16 * side, w + 3);
+        load_around<4>(block.ql + 64 * half + 32 + 16 * side, w + 9);
+        load_around<4>(block.qh + 32 * half + 16 * side, w + 15);
+    }
+    // Four times the levels and a quarter of their scales, whose products have the bits of `decode`'s. The whole warp
+    // calls it.
+    __device__ static void unpack(const Words& w, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        group_scales(0.25f * __half2float(__ushort_as_half(static_cast<uint16_t>(w[0]))), w[1] | w[2] << 16, d);
+        const int side = (col % 256) / 64 % 2;
+        uint32_t lows[2][4], highs[4];
+        shift_words(w + 3, lows[0]);
+        shift_words(w + 9, lows[1]);
+        shift_words(w + 15, highs);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int even = four_fold(lows[i][k] << 2, highs[k] << (6 - 2 * i));
+                const int odd = four_fold(lows[i][k] >> 2, highs[k] << (2 - 2 * i));
+                const int own = side == 0 ? even : odd;
+                const int other = __shfl_xor_sync(0xffffffffu, side == 0 ? odd : even, 1);
+                q[8 * i + k] = side == 0 ? own : other;
+                q[8 * i + 4 + k] = side == 0 ? other : own;
+            }
+        }
+    }
+
+  private:
+    // Four times four levels less 32: bits 2 to 5 of each byte of `low`, and of `high` its bits 6 and 7.
+    __device__ static int four_fold(uint32_t low, uint32_t high) {
+        return static_cast<int>(((low & 0x3C3C3C3Cu) | (high & 0xC0C0C0C0u)) ^ 0x80808080u);
     }
 };
 

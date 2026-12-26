@@ -848,6 +848,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     static_assert(WIDTH / 16 + WIDTH / 128 <= 2 * WAITER, "a token's int8 row staged in two loads a thread");
     static_assert(DIM % 32 == 0 && COPIES <= MOST_COPIES && COPIES <= WARPS, "a warp a copy's 32 columns");
     static_assert(RANK % 64 == 0 && RANK / 32 <= WARPS, "a warp a group of the bottleneck, 64 of it a lane");
+    static_assert(!std::is_same_v<Up, Q6KPairedLevels> || UpRows<COPIES, RANK>::WHOLE, "a row's steps in a warp");
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
@@ -1021,7 +1022,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
@@ -1031,8 +1032,8 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apa
 // TODO: build them in kernels/turing/qwen4.cu alone, as Ampere's backend never picks them.
 HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
 HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
-HYPER_WRITE_READ(q6_k, Q6KLevels, 4, 2048, 256, false, 1, 8, )
-HYPER_WRITE_READ(q6_k, Q6KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
 HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
