@@ -417,6 +417,8 @@ pub struct Gpu {
     api: Api,
     /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
     products: Vec<Product<Kernel>>,
+    /// What adds a few tokens' products with a matrix of each type to their streams, loaded with its first launch.
+    streams: Vec<OnceLock<Kernel>>,
     /// What multiplies a prompt's experts with a few tokens each.
     experts_few: ExpertsFewKernels,
     /// What multiplies matrices in STQ, loaded with the first of them.
@@ -1672,17 +1674,24 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 picked_rounds: load(picked_rounds)?,
                 tables,
             },
-            Few::Row { row, one_row } => Few::Row {
+            Few::Row {
+                row,
+                one_row,
+                streams,
+            } => Few::Row {
                 row: sharing(row, spread)?,
                 one_row: sharing(one_row, spread)?,
+                streams,
             },
             Few::RowAndTiles {
                 row,
                 one_row,
+                streams,
                 tiles,
             } => Few::RowAndTiles {
                 row: sharing(row, spread)?,
                 one_row: sharing(one_row, spread)?,
+                streams,
                 tiles: sharing(tiles, spread)?,
             },
             Few::Apart => Few::Apart,
@@ -1774,6 +1783,7 @@ impl Gpu {
             landings: Mutex::default(),
             api,
             products,
+            streams: WeightType::ALL.iter().map(|_| OnceLock::new()).collect(),
             experts_few,
             stq: OnceLock::new(),
             stq_many_in_half: OnceLock::new(),

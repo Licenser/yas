@@ -100,6 +100,7 @@ macro_rules! by_row {
                 Few::Row {
                     row: matrix::[<INT8_SPREAD_ $kind>],
                     one_row: matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
+                    streams: matrix::[<INT8_SPREAD_STREAMS_ $kind>],
                 }
             )
         }
@@ -152,6 +153,7 @@ macro_rules! forms {
                         Few::Row {
                             row: matrix::INT8_SPREAD_Q8_F32,
                             one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
+                            streams: matrix::INT8_SPREAD_STREAMS_Q8_F32,
                         }
                     ),
                     WeightType::MXFP4 => levels!(

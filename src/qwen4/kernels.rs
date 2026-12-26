@@ -1373,6 +1373,66 @@ impl<'g> Kernels<'g> {
         })
     }
 
+    /// Whether [`Kernels::hyper_write_few_out`] adds the products of `tokens` tokens with `out` to their
+    /// `copies` streams: a few that the GPU spreads the rows of `out` for.
+    // TODO: a kernel for OpenCL, which spreads no rows, and one for the types with tables.
+    #[must_use]
+    pub fn writes_few_out(&self, out: &GpuMatrix, tokens: usize, copies: usize) -> bool {
+        tokens > 1
+            && copies <= MOST_COPIES
+            && self.gpu.takes_int8(out, tokens)
+            && self.gpu.spreads_to_streams(out, tokens).is_some()
+    }
+
+    /// [`Kernels::hyper_write_out`] for the few tokens of the int8 rows `x`, rounded as `out` takes them,
+    /// with a row of `projected` each: the bits of their products and [`Kernels::hyper_write`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::writes_few_out`] refuses `out`, or `x` and `streams` are not of the tokens of
+    /// `projected`.
+    pub fn hyper_write_few_out(
+        &self,
+        streams: &mut Slice<f32>,
+        out: &GpuMatrix,
+        x: &Slice<u8>,
+        projected: &Slice<f32>,
+        rank: usize,
+        copies: usize,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (out.rows(), out.cols());
+        let tokens = projected.len() / (rank + copies);
+        assert!(
+            self.writes_few_out(out, tokens, copies),
+            "a type, tokens and copies a launch writes"
+        );
+        assert_eq!(
+            x.len(),
+            tokens * int8_row_bytes(cols),
+            "an int8 row a token"
+        );
+        assert_eq!(streams.len(), tokens * copies * rows, "a stream a copy");
+        let spread = (self.gpu.spreads_to_streams(out, tokens)).expect("checked above");
+        let (kernel, config) = self.gpu.streams_spread(out, spread)?;
+        let weights = out.bytes();
+        let sizes = [rows, cols, copies, rank, tokens].map(int);
+        let mut launch = self.gpu.launcher(&kernel.function);
+        launch.arg(streams).arg(&weights).arg(x).arg(projected);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(kernel.name, weights.len(), || {
+            // SAFETY: a warp reads its row of `out`, the tokens' int8 rows and injections, and adds to
+            // its row of each token's streams.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// Adds a block's output `out` to each of a token's `copies` streams, weighted by 2 sigmoid of
     /// the stream's injection over `copies`: the values from `rank` on of the token's row of
     /// `projected`, `rank + copies` wide.

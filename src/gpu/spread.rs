@@ -10,7 +10,7 @@ use super::{
 };
 use crate::backend::{Few, Grouped, Levels, SpreadPicked, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
-use crate::kernels::Kernel;
+use crate::kernels::{Entry, Kernel};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use half::f16;
@@ -536,6 +536,43 @@ impl Gpu {
     fn block_warps(&self, like: &GpuMatrix, rows: usize, blocks: u32) -> Warps {
         let most = (self.backend()).spread_warps(like.row_type(), like.cols());
         even_warps(rows, blocks, most)
+    }
+
+    /// How [`Gpu::streams_spread`] adds `matrix`'s products with `tokens` tokens to their streams: its kernel and
+    /// a block's shared memory, where the GPU has one.
+    pub(crate) fn spreads_to_streams(
+        &self,
+        matrix: &GpuMatrix,
+        tokens: usize,
+    ) -> Option<(Entry, Bytes)> {
+        let (_, shared) = self.one_row_spread(&[matrix], tokens)?;
+        match self.levels_of(matrix.kind()?)?.few {
+            Few::Row { streams, .. } | Few::RowAndTiles { streams, .. } => Some((streams, shared)),
+            Few::Rows { .. } | Few::Apart => None,
+        }
+    }
+
+    /// The kernel that adds `matrix`'s products to their tokens' streams as [`Gpu::spreads_to_streams`] gave it,
+    /// loaded when first asked for, and its blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot load it.
+    pub(crate) fn streams_spread(
+        &self,
+        matrix: &GpuMatrix,
+        (entry, shared): (Entry, Bytes),
+    ) -> Result<(&Kernel, LaunchConfig), GpuError> {
+        let slot = &self.streams[matrix.row_type() as usize];
+        let kernel = if let Some(kernel) = slot.get() {
+            kernel
+        } else {
+            let most =
+                u32::try_from(self.spread_shared).expect("a block's shared memory fits in u32");
+            let kernel = self.kernels.kernel_sharing(entry, most)?;
+            slot.get_or_init(|| kernel)
+        };
+        Ok((kernel, self.one_row_blocks(matrix, matrix.rows(), shared)))
     }
 
     /// [`Gpu::one_row_spread`]'s blocks for `rows` rows like `like`'s, each with `shared` memory.

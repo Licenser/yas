@@ -1459,10 +1459,17 @@ pub(crate) enum Few<K = Entry> {
         row: K,
         /// Of matrices of any rows that read one run of tokens.
         one_row: K,
+        /// Of one matrix, each product added to its token's streams: loaded with its first launch.
+        streams: Entry,
     },
     /// As [`Few::Row`], and for the floats of [`Int8`]'s tiles a warp to eight rows, with up to 4
     /// tokens.
-    RowAndTiles { row: K, one_row: K, tiles: K },
+    RowAndTiles {
+        row: K,
+        one_row: K,
+        streams: Entry,
+        tiles: K,
+    },
     /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
     /// tokens.
     Rows {
@@ -1529,6 +1536,7 @@ macro_rules! row_and_tiles {
             crate::backend::Few::RowAndTiles {
                 row: $matrix::[<INT8_SPREAD_ $kind>],
                 one_row: $matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
+                streams: $matrix::[<INT8_SPREAD_STREAMS_ $kind>],
                 tiles: $matrix::[<INT8_SPREAD_TILES_ $kind>],
             }
         }

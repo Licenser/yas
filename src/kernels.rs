@@ -6,6 +6,7 @@ use crate::gpu::{Function, GpuError, on_api};
 #[cfg(feature = "cuda")]
 use crate::gpu::{Queue, cuda};
 use std::ffi::CStr;
+use std::fmt;
 
 /// A kernel source made for an architecture: a fat binary of its CUDA targets, or OpenCL C that
 /// the device builds.
@@ -34,6 +35,12 @@ impl Module {
 pub struct Entry {
     pub(crate) module: &'static Module,
     pub(crate) name: &'static CStr,
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("Entry").field(&self.name).finish()
+    }
 }
 
 /// A kernel loaded onto a GPU, with its name for traces.

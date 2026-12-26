@@ -4,6 +4,7 @@
 #pragma once
 
 #include "matrix.cuh"
+#include "reduce.cuh"
 
 // Most threads of a block: with up to as many warps the registers hold four tokens' sums, with more they spill.
 constexpr int SPREAD_THREADS = 24 * 32;
@@ -960,7 +961,52 @@ __device__ __forceinline__ void spread_same_tokens(RowAt row_at, const uint8_t* 
     }
 }
 
-// A single token's floats for up to SPREAD_MOST tokens: of matrices with tokens of their own, or that read the same.
+// A warp's row `row` of `rows`, `at` bytes into the matrix at `w`, whose product with each token goes to the token's
+// `copies` streams by the injections from `rank` on in the token's row of `projected`.
+struct RowToStreams {
+    const uint8_t* w;
+    float* __restrict__ streams;
+    const float* __restrict__ projected;
+    uint32_t rows, row, at;
+    int copies, rank;
+    __device__ __forceinline__ const uint8_t* weights() const {
+        __builtin_assume(__isGlobal(w));
+        return w;
+    }
+    __device__ __forceinline__ float& value(uint32_t t, int copy) const {
+        return streams[(static_cast<size_t>(t) * copies + copy) * rows + row];
+    }
+    __device__ __forceinline__ float injection(uint32_t t, int copy) const {
+        return projected[static_cast<size_t>(t) * (rank + copies) + rank + copy];
+    }
+};
+
+// As `SpreadRow`, each product added to its token's streams as hyper_write adds a block's output.
+template <typename Levels>
+struct SpreadRowToStreams : SpreadRow<Levels> {
+    using Row = SpreadRow<Levels>;
+    template <int TOKENS>
+    __device__ __forceinline__ static void run(const RowToStreams& to, const SpreadShape& shape,
+                                               const uint32_t (&x)[TOKENS], typename Row::Ahead& now) {
+        constexpr int LANES = Row::template LANES<TOKENS>;
+        const uint32_t lane = threadIdx.x % 32, t = lane / LANES;
+        const int first = lane % LANES;
+        const bool writes = t < TOKENS && first < to.copies;
+        // A lane's first stream loads while the product sums.
+        float before = writes ? to.value(t, first) : 0.0f, injection = writes ? to.injection(t, first) : 0.0f;
+        const float sum = Row::summed(to, shape, x, now);
+        for (int copy = first; writes && copy < to.copies; copy += LANES) {
+            if (copy != first) {
+                before = to.value(t, copy);
+                injection = to.injection(t, copy);
+            }
+            to.value(t, copy) = before + sum * write_weight(injection, to.copies);
+        }
+    }
+};
+
+// A single token's floats for up to SPREAD_MOST tokens: of matrices with tokens of their own, or that read the same; or
+// of one matrix, added to the tokens' streams as hyper_write adds a block's output.
 #define SPREAD_ROW(name, Levels)                                                                                 \
     SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)                        \
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
@@ -968,6 +1014,14 @@ __device__ __forceinline__ void spread_same_tokens(RowAt row_at, const uint8_t* 
                                    int tokens, int all_rows) {                                                   \
         const auto row_at = [&](uint32_t i, uint32_t bytes) { return one_row_at(matrices, i, bytes); };          \
         spread_same_tokens<Levels, SpreadRow<Levels>>(row_at, x, cols, tokens, all_rows);                        \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
+        int8_spread_streams_##name(float* streams, const uint8_t* w, const uint8_t* x, const float* projected,   \
+                                   int rows, int cols, int copies, int rank, int tokens) {                       \
+        const auto row_at = [&](uint32_t i, uint32_t bytes) {                                                    \
+            return RowToStreams{w, streams, projected, static_cast<uint32_t>(rows), i, i * bytes, copies, rank}; \
+        };                                                                                                       \
+        spread_same_tokens<Levels, SpreadRowToStreams<Levels>>(row_at, x, cols, tokens, rows);                   \
     }
 
 SPREAD_ROW(q2_k, Q2KLevels)

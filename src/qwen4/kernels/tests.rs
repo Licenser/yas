@@ -9,6 +9,7 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
+    spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -18,7 +19,7 @@ use crate::rows::int;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use half::{bf16, f16};
 use proptest::prelude::*;
-use proptest::sample::subsequence;
+use proptest::sample::{select, subsequence};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::sync::LazyLock;
@@ -378,6 +379,57 @@ proptest! {
         kernels.hyper_write(&mut want, &products, &projected, rank, copies).unwrap();
         let mut got = gpu.upload(&streams).unwrap();
         kernels.hyper_write_out(&mut got, &out, &rows, &projected, rank, copies).unwrap();
+        prop_assert_eq!(bits(&got), bits(&want));
+    }
+}
+
+/// The types of matrices whose rows CUDA's architectures spread for a few tokens.
+const SPREAD: [NumberFormat; 8] = [
+    NumberFormat::Q8_0,
+    NumberFormat::Q6_K,
+    NumberFormat::Q5_K,
+    NumberFormat::Q4_K,
+    NumberFormat::Q3_K,
+    NumberFormat::Q2_K,
+    NumberFormat::IQ4_XS,
+    NumberFormat::IQ4_NL,
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// A few tokens' products with an out projection, added to their streams in one launch, give the bits
+    /// of the products and then `hyper_write`, whatever share of a warp a token's streams take.
+    #[test]
+    fn a_few_tokens_out_products_write_the_streams_as_hyper_write(
+        architecture in architecture(),
+        kind in select(SPREAD.to_vec()),
+        tokens in 2_usize..9,
+        dim in 1_usize..300,
+        cols in (1_usize..17).prop_map(|n| 256 * n),
+        copies in 1_usize..9,
+        rank in 1_usize..40,
+        seed in any::<u64>(),
+    ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let out = drawn(gpu, kind, dim, cols, seed);
+        if !kernels.writes_few_out(&out, tokens, copies) {
+            prop_assert!(!spreads_all(gpu, &[kind]));
+            return Ok(());
+        }
+        let y = gpu.upload(&values(seed ^ 1, tokens * cols, 1.0)).unwrap();
+        let rows = gpu.rounded(out.rounding().unwrap(), &y, cols).unwrap();
+        let projected = gpu.upload(&values(seed ^ 2, tokens * (rank + copies), 3.0)).unwrap();
+        let streams = values(seed ^ 3, tokens * copies * dim, 4.0);
+
+        let mut products = gpu.zeros(tokens * dim).unwrap();
+        out.apply(gpu, &y, &mut products).unwrap();
+        let mut want = gpu.upload(&streams).unwrap();
+        kernels.hyper_write(&mut want, &products, &projected, rank, copies).unwrap();
+        let mut got = gpu.upload(&streams).unwrap();
+        kernels.hyper_write_few_out(&mut got, &out, &rows, &projected, rank, copies).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
     }
 }

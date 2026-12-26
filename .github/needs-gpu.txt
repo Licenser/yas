@@ -49,6 +49,7 @@ index::tests::tokens_pick_their_best_keys_earliest_first
 index::tests::tokens_score_the_keys_they_see_as_on_the_host
 products::tests::a_change_adds_to_the_products_of_its_matrix
 products::tests::matrices_reading_the_same_tokens_give_what_each_gives_alone
+qwen4::kernels::tests::a_few_tokens_out_products_write_the_streams_as_hyper_write
 qwen4::kernels::tests::a_few_tokens_read_in_one_persistent_launch_as_in_three
 qwen4::kernels::tests::a_few_tokens_read_through_floats_in_one_launch_as_in_five
 qwen4::kernels::tests::a_read_adds_the_write_before_it_as_the_write_by_itself

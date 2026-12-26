@@ -1444,17 +1444,25 @@ impl<'a> Model<'a> {
         let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
         let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
-        // A single token's write goes with its products, unless the experts' read adds it.
+        // A few tokens' write goes with their products, unless the experts' read adds it.
+        // TODO: time the write in the products against the one in the read, where a GPU has both.
         let added = (layer.before_moe.matrices_on(gpu))
             .is_some_and(|by| k.adds_write(by, self.config.dim, copies, count, None));
-        let merges = count == 1 && !added;
-        if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| merges && k.writes_out(m, copies)) {
-            let y = y.tokens().int8_rows(gpu, out.cols(), Rounding::Plain)?;
-            let Injections { rows, from } = &injections;
-            k.hyper_write_out(&mut streams.rows, matrix, &y, rows, *from, copies)?;
-        } else {
-            let out = Output::Summed(out.apply_on_gpu(gpu, y.tokens())?);
-            streams.write = Some(Waiting { out, injections });
+        let Injections { rows, from } = &injections;
+        match out.matrix_on(gpu).filter(|_| !added) {
+            Some(matrix) if count == 1 && k.writes_out(matrix, copies) => {
+                let y = y.tokens().int8_rows(gpu, out.cols(), Rounding::Plain)?;
+                k.hyper_write_out(&mut streams.rows, matrix, &y, rows, *from, copies)?;
+            }
+            Some(matrix) if k.writes_few_out(matrix, count, copies) => {
+                let rounding = matrix.rounding().expect("a matrix multiplied in int8");
+                let y = y.tokens().int8_rows(gpu, out.cols(), rounding)?;
+                k.hyper_write_few_out(&mut streams.rows, matrix, &y, rows, *from, copies)?;
+            }
+            _ => {
+                let out = Output::Summed(out.apply_on_gpu(gpu, y.tokens())?);
+                streams.write = Some(Waiting { out, injections });
+            }
         }
         probes::mixer_done(layer.number);
         Ok(())
