@@ -138,6 +138,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
     let asking = Message::User {
+        name: None,
         content: Content::Text(text),
     };
     let prompt = prompter.prompt(&[asking], &[], Thinking::from(cli.thinking))?;

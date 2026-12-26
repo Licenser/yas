@@ -253,6 +253,7 @@ const PROBES: [&str; 3] = [
 /// A user's message that says `text`.
 fn asks(text: &str) -> Message {
     Message::User {
+        name: None,
         content: Content::Text(text.into()),
     }
 }
@@ -260,6 +261,7 @@ fn asks(text: &str) -> Message {
 /// An answer that says `text`.
 fn answers(text: &str) -> Message {
     Message::Assistant {
+        name: None,
         content: Some(Content::Text(text.into())),
         reasoning_content: None,
         tool_calls: None,

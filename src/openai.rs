@@ -707,6 +707,11 @@ pub enum Stop {
     Many(Vec<String>),
 }
 
+/// The name a request gives a message's author.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Author(pub String);
+
 /// One message of the conversation, told apart by `role`.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
@@ -715,9 +720,15 @@ pub enum Message {
     #[serde(alias = "developer")]
     System {
         content: Content,
+        /// Who wrote it, for a chat template that tells them apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Author>,
     },
     User {
         content: Content,
+        /// Who wrote it, for a chat template that tells them apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Author>,
     },
     Assistant {
         #[serde(default)]
@@ -727,11 +738,17 @@ pub enum Message {
         reasoning_content: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<ToolCall>>,
+        /// Who wrote it, for a chat template that tells them apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Author>,
     },
     /// What a tool call gave.
     Tool {
         content: Content,
         tool_call_id: ToolCallId,
+        /// The tool's name, for a chat template that writes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Author>,
     },
 }
 

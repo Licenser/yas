@@ -401,7 +401,7 @@ proptest! {
             id: ToolCallId("a".into()),
             function: function.clone(),
         };
-        let messages = [Message::Assistant {
+        let messages = [Message::Assistant { name: None,
             content: Some(Content::Text("Looking.".into())),
             reasoning_content: None,
             tool_calls: Some(calls.iter().map(made).collect()),

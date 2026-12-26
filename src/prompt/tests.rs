@@ -21,6 +21,7 @@ fn prompter(context: u32) -> Prompter {
 
 fn user(text: &str) -> Vec<Message> {
     vec![Message::User {
+        name: None,
         content: Content::Text(text.into()),
     }]
 }
@@ -207,9 +208,16 @@ fn qwen() -> (ChatTemplate, Prompter) {
 fn said(role: u8, text: &str) -> Message {
     let content = Content::Text(text.into());
     match role {
-        0 => Message::System { content },
-        1 => Message::User { content },
+        0 => Message::System {
+            name: None,
+            content,
+        },
+        1 => Message::User {
+            name: None,
+            content,
+        },
         _ => Message::Assistant {
+            name: None,
             content: Some(content),
             reasoning_content: None,
             tool_calls: None,

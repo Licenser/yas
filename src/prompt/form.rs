@@ -281,6 +281,7 @@ fn reads(syntax: Syntax, written: &str) -> bool {
 /// The probe's answer after its reasoning.
 fn reasons() -> Message {
     Message::Assistant {
+        name: None,
         content: Some(Content::Text(PROBES[1].into())),
         reasoning_content: Some(REASONED.into()),
         tool_calls: None,
@@ -290,6 +291,7 @@ fn reasons() -> Message {
 /// An answer that says `content` and calls the probe's tool.
 fn calls(content: Option<&str>) -> Message {
     Message::Assistant {
+        name: None,
         content: content.map(|text| Content::Text(text.into())),
         reasoning_content: None,
         tool_calls: Some(vec![ToolCall {

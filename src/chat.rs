@@ -161,6 +161,7 @@ impl ChatTemplate {
 /// A conversation's first message, to see how a template words a prompt.
 fn greeting() -> Message {
     Message::User {
+        name: None,
         content: Content::Text("Hi".into()),
     }
 }

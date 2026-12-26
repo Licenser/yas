@@ -1,5 +1,5 @@
 use super::{ChatTemplate, QWEN4, tojson};
-use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
+use crate::openai::{Author, Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
 use proptest::option;
@@ -88,10 +88,26 @@ fn a_generation_block_renders_its_body() {
     );
 }
 
+/// A template sees the name a request gives a message's author, and none where the request gives none.
+#[test]
+fn templates_see_the_name_of_a_messages_author() {
+    let user = |name: Option<&str>| Message::User {
+        name: name.map(|name| Author(name.to_owned())),
+        content: Content::Text("hi".into()),
+    };
+    let source =
+        "{% for m in messages %}{{ m.name if m.name is defined else 'nobody' }} {% endfor %}";
+    let shown = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+    let messages = [user(Some("ada")), user(None)];
+    let prompt = shown.render(&messages, &[], false, Thinking::Off);
+    assert_eq!(prompt.unwrap(), "ada nobody ");
+}
+
 /// A template can tell an effort from none asked for, where `DeepSeek`'s takes its own default.
 #[test]
 fn templates_see_the_effort_that_is_asked_for() {
     let messages = [Message::User {
+        name: None,
         content: Content::Text("hi".into()),
     }];
     let source = "{{ reasoning_effort if reasoning_effort is defined else 'default' }}";
@@ -118,6 +134,7 @@ fn templates_see_the_effort_that_is_asked_for() {
 #[test]
 fn a_template_gets_an_effort_it_takes() {
     let messages = [Message::User {
+        name: None,
         content: Content::Text("hi".into()),
     }];
     let taking = |levels: &str| {
@@ -184,6 +201,7 @@ fn levels_are_the_efforts_the_template_tells_apart() {
 #[test]
 fn a_template_tells_what_it_does_by_itself() {
     let messages = [Message::User {
+        name: None,
         content: Content::Text("hi".into()),
     }];
     let switched = |default: &str| {
@@ -232,6 +250,7 @@ fn a_template_that_ignores_the_switch_cannot_turn_thinking_off() {
 #[test]
 fn each_effort_is_read_as_the_level_that_its_prompt_is_of() {
     let messages = [Message::User {
+        name: None,
         content: Content::Text("Hi".into()),
     }];
     let prompt = |effort| {
@@ -292,7 +311,7 @@ proptest! {
     /// The text of a message reaches the prompt as written, never escaped.
     #[test]
     fn message_text_reaches_the_prompt_verbatim(text in any::<String>(), thinking in thinking()) {
-        let messages = [Message::User { content: Content::Text(text.clone()) }];
+        let messages = [Message::User { name: None, content: Content::Text(text.clone()) }];
         let prompt = DEEPSEEK_TEMPLATE.render(&messages, &[], true, thinking).unwrap();
         prop_assert!(prompt.contains(&text), "{:?}", prompt);
     }
@@ -305,14 +324,14 @@ proptest! {
     ) {
         let mut messages = Vec::new();
         for (asked, answered) in turns {
-            messages.push(Message::User { content: Content::Text(asked) });
-            messages.push(Message::Assistant {
+            messages.push(Message::User { name: None, content: Content::Text(asked) });
+            messages.push(Message::Assistant { name: None,
                 content: Some(Content::Text(answered)),
                 reasoning_content: None,
                 tool_calls: None,
             });
         }
-        messages.push(Message::User { content: Content::Text(last) });
+        messages.push(Message::User { name: None, content: Content::Text(last) });
         let on = DEEPSEEK_TEMPLATE.render(&messages, &[], true, Thinking::On).unwrap();
         let off = DEEPSEEK_TEMPLATE.render(&messages, &[], true, Thinking::Off).unwrap();
         prop_assert!(on.ends_with("<｜Assistant｜><think>"), "{:?}", on);

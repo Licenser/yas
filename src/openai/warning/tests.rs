@@ -12,13 +12,13 @@ fn full() -> Value {
     json!({
         "model": "any",
         "messages": [
-            {"role": "developer", "content": [{"type": "text", "text": "Be brief."}]},
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": null, "reasoning_content": "So.", "tool_calls": [
+            {"role": "developer", "name": "ops", "content": [{"type": "text", "text": "Be brief."}]},
+            {"role": "user", "name": "ada", "content": "Hi"},
+            {"role": "assistant", "name": "yas", "content": null, "reasoning_content": "So.", "tool_calls": [
                 {"id": "one", "type": "function",
                  "function": {"name": "ls", "arguments": "{\"path\": \"/\"}"}},
             ]},
-            {"role": "tool", "tool_call_id": "one", "content": "bin"},
+            {"role": "tool", "name": "ls", "tool_call_id": "one", "content": "bin"},
         ],
         "stream": true,
         "stream_options": {"include_usage": true},

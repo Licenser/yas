@@ -553,6 +553,7 @@ async fn completion_joins_the_engines_text() {
     assert_eq!(
         *request.messages,
         [Message::User {
+            name: None,
             content: Content::Text("Hi".into())
         }]
     );

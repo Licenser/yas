@@ -183,6 +183,7 @@ fn assistant() -> impl Strategy<Value = (Value, Message)> {
                 json["tool_calls"] = Value::Array(calls);
             }
             let message = Message::Assistant {
+                name: None,
                 content,
                 reasoning_content: reasoning,
                 tool_calls: calls,
@@ -197,17 +198,24 @@ fn message() -> impl Strategy<Value = (Value, Message)> {
         (prop_oneof![Just("system"), Just("developer")], content()).prop_map(
             |(role, (json, content))| (
                 json!({"role": role, "content": json}),
-                Message::System { content }
+                Message::System {
+                    name: None,
+                    content
+                }
             )
         ),
         content().prop_map(|(json, content)| (
             json!({"role": "user", "content": json}),
-            Message::User { content }
+            Message::User {
+                name: None,
+                content
+            }
         )),
         assistant(),
         (any::<String>(), content()).prop_map(|(id, (json, content))| (
             json!({"role": "tool", "tool_call_id": id, "content": json}),
             Message::Tool {
+                name: None,
                 content,
                 tool_call_id: ToolCallId(id)
             }
