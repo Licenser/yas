@@ -2571,6 +2571,7 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> Vec<Step<'o>> {
     let downs: Vec<_> = (held.iter().map(|(group, m)| (m.down, tokens(group)))).collect();
     let inner = |(expert, rows)| Step::Inner { expert, rows };
     let down = |(expert, rows)| Step::Down { expert, rows };
+    // TODO: gate and up in STQ as steps of their own, each with its tokens: a lone expert waits less.
     steps.extend(split.cut(&inners).into_iter().map(inner));
     steps.extend(split.cut(&downs).into_iter().map(down));
     steps
