@@ -430,6 +430,78 @@ fn forks_join_one_at_a_time() {
     }
 }
 
+/// Work forked off from a point waits for what was queued before the point alone, the work queued next for
+/// all before it but the work forked off, and the work after the join for both.
+#[test]
+fn work_forked_from_a_point_starts_there() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut buffers = [16, 24, 32, 40, 48].map(|floats| gpu.zeros(floats).unwrap());
+        let [before, between, forked, main, after] = &mut buffers;
+        let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
+            gpu.stream.zero(&mut buffer.slice_mut(..))
+        };
+        let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
+        let ((), captured) = gpu
+            .stream
+            .cuda()
+            .captured(|| {
+                zero(before)?;
+                let point = gpu.fork_point()?;
+                zero(between)?;
+                let forked = gpu.fork_from(point, || zero(forked))?;
+                zero(main)?;
+                forked.join()?;
+                zero(after)
+            })
+            .unwrap();
+        let expected = BTreeMap::from([
+            (64, set(&[])),
+            (96, set(&[64])),
+            (128, set(&[64])),
+            (160, set(&[96])),
+            (192, set(&[128, 160])),
+        ]);
+        assert_eq!(memsets(captured.0), expected);
+    }
+}
+
+/// Memory freed since a point goes to no work before that forked off from it is joined, or the point dropped.
+#[test]
+fn memory_freed_since_a_point_waits_for_the_join() {
+    for gpu in own_of_each_cuda_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        for forks in [true, false] {
+            gpu.capture(&mut Graph::default(), || {
+                let read = gpu.zeroed::<u32>(256)?;
+                let point = gpu.fork_point()?;
+                let freed = at(&read);
+                drop(read);
+                let taken = if forks {
+                    let own = gpu.fork_from(point, || gpu.zeroed::<u32>(256))?;
+                    let main = gpu.zeroed::<u32>(256)?;
+                    let own = own.join()?;
+                    vec![own, main]
+                } else {
+                    let main = gpu.zeroed::<u32>(256)?;
+                    drop(point);
+                    vec![main]
+                };
+                assert!(
+                    taken.iter().all(|taken| at(taken) != freed),
+                    "forks: {forks}"
+                );
+                assert_eq!(at(&gpu.zeroed::<u32>(256)?), freed, "forks: {forks}");
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
 /// Memory freed while work runs beside other work goes to neither, which may still read it, but to
 /// the work queued after both; each gives its values at the launch.
 #[test]

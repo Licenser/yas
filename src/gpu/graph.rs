@@ -207,6 +207,22 @@ impl<T> Drop for Beside<'_, T> {
     }
 }
 
+/// A point in the work captured, for [`Gpu::fork_from`] to have later work start at.
+#[must_use = "memory freed since is kept from all work while it lives"]
+pub struct ForkPoint<'g> {
+    /// The GPU and the last nodes at the point, in a capture.
+    at: Option<(&'g Gpu, Vec<Node>)>,
+}
+
+impl Drop for ForkPoint<'_> {
+    /// Gives the memory freed since to the work queued from now on.
+    fn drop(&mut self) {
+        if let Some((gpu, _)) = &self.at {
+            gpu.spare().kept.rejoin();
+        }
+    }
+}
+
 impl Gpu {
     /// Whether work may be captured: on CUDA's GPUs, while no tracer times the work on the GPU.
     #[must_use]
@@ -348,6 +364,57 @@ impl Gpu {
             beside.end = self.stream.dependencies()?;
             self.stream.depend_on(&start, After::These)?;
         }
+        Ok(beside)
+    }
+
+    /// The point after the work captured so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell what the next work waits for.
+    pub fn fork_point(&self) -> Result<ForkPoint<'_>, GpuError> {
+        let nodes = self.stream.dependencies()?;
+        if nodes.is_some() {
+            // The work to start here may run while work queued since reads memory it frees.
+            self.spare().kept.set_aside();
+        }
+        Ok(ForkPoint {
+            at: nodes.map(|nodes| (self, nodes)),
+        })
+    }
+
+    /// Runs `work`; in a capture, the work it queues starts after the work before `point`, beside all queued
+    /// since and from now on, until [`Beside::join`]. Outside a capture it runs in turn.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and `work`'s own errors.
+    pub fn fork_from<'g, T>(
+        &'g self,
+        mut point: ForkPoint<'g>,
+        work: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<Beside<'g, T>, GpuError> {
+        let Some((_, nodes)) = point.at.take() else {
+            return Ok(Beside {
+                gpu: None,
+                end: None,
+                value: Some(work()?),
+            });
+        };
+        // From here on its drop gives the memory freed since the point.
+        let mut beside = Beside {
+            gpu: Some(self),
+            end: Some(Vec::new()),
+            value: None,
+        };
+        let since = self.stream.dependencies()?.unwrap_or_default();
+        self.stream.depend_on(&nodes, After::These)?;
+        let within = self.set_aside(true);
+        let value = work();
+        self.set_aside(within);
+        beside.value = Some(value?);
+        beside.end = self.stream.dependencies()?;
+        self.stream.depend_on(&since, After::These)?;
         Ok(beside)
     }
 

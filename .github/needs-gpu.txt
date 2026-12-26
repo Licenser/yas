@@ -20,11 +20,13 @@ experts::placement::tests::routers_score_in_bf16_as_in_f32
 experts::places::tests::smaller_experts_from_disk_leave_larger_ones_their_places
 experts::tests::picked_experts_together_add_the_floats_of_each_alone
 gpu::graph::tests::launches_give_the_work_queued_directly
+gpu::graph::tests::memory_freed_since_a_point_waits_for_the_join
 gpu::graph::tests::synced_work_is_not_captured
 gpu::graph::tests::what_waits_for_the_work_waits_for_that_aside
 gpu::graph::tests::work_aside_gives_the_bytes_of_work_in_turn
 gpu::graph::tests::work_aside_hands_memory_back_on_a_full_gpu
 gpu::graph::tests::work_aside_is_not_captured
+gpu::graph::tests::work_forked_from_a_point_starts_there
 gpu::launches::tests::freed_matrices_are_forgotten
 gpu::launches::tests::the_sooner_way_is_found
 gpu::tests::a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch
