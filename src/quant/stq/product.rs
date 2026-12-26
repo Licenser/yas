@@ -11,8 +11,9 @@ pub(super) const ACROSS: usize = TURNED / SIDE;
 /// The sums of a row that are kept apart over a run, one for every fourth pair of inputs.
 pub(super) const LANES: usize = 4;
 
-/// The input at each place of a token's 16 for a tile, so that the pairs come in the order of the lanes.
-pub(super) const PLACES: [usize; SIDE] = [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
+/// The input at each place of a token's 16 for a tile, so that the pairs come in the order of the lanes: those of
+/// the windows' first weights, then those of their second.
+pub(super) const PLACES: [usize; SIDE] = [0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15];
 
 /// Tokens as [`Stq::products`](super::Stq::products) takes them: scaled and rotated for one matrix, each run
 /// of [`TURNED`] values rounded with a scale of its own.
@@ -99,10 +100,10 @@ pub(super) fn inverse(largest: f32) -> f32 {
 /// Fills the last with the products of two rows of tiles at a rate with tokens, a row's products together.
 pub(super) type Kernel = fn(Rate, &[u8], &Tokens, &mut [f32]);
 
-/// The fastest kernel on this CPU.
-pub(super) fn kernel() -> Kernel {
+/// The quickest kernel on this CPU for tiles at `rate` with `count` tokens.
+pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
     #[cfg(target_arch = "x86_64")]
-    if let Some(kernel) = super::avx2::kernel() {
+    if let Some(kernel) = super::avx2::kernel(rate, count) {
         return kernel;
     }
     portable

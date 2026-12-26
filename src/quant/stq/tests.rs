@@ -1,4 +1,4 @@
-use super::product::{kernel, portable, rounded, rounding};
+use super::product::{Kernel, portable, rounded, rounding};
 use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::quant::TURNED;
 use half::f16;
@@ -10,6 +10,14 @@ use proptest::sample::select;
 /// `exl3_pair1_tiles.safetensors`.
 const TILES: &[u8] = include_bytes!("../testdata/STQ.tiles");
 const HALVES: &[u8] = include_bytes!("../testdata/STQ.halves");
+
+/// Every kernel that this CPU runs, the portable one first.
+fn kernels() -> Vec<Kernel> {
+    let mut kernels: Vec<Kernel> = vec![portable];
+    #[cfg(target_arch = "x86_64")]
+    kernels.extend(super::avx2::kernels().into_iter().flatten());
+    kernels
+}
 
 fn rates() -> impl Iterator<Item = Rate> {
     (0..=u8::MAX).filter_map(Rate::new)
@@ -158,7 +166,7 @@ proptest! {
                 weights[row * TURNED + number / 2 * SIDE..][..SIDE].copy_from_slice(tile);
             }
         }
-        for kernel in [portable, kernel()] {
+        for kernel in kernels() {
             let mut out = vec![f32::NAN; weights.len()];
             kernel(rate, &tiles, &tokens, &mut out);
             for value in &mut out {
@@ -184,12 +192,15 @@ proptest! {
         matrix.decode(&mut weights);
         let x = &values[..count * case.cols];
         let tokens = matrix.prepare(x);
-        let [got, same] = [portable, kernel()].map(|kernel| {
+        let products = |kernel| {
             let mut out = vec![f32::NAN; (case.rows - first) * count];
             matrix.products_by(kernel, first, &tokens, &mut out);
             out
-        });
-        prop_assert_eq!(&got, &same);
+        };
+        let got = products(portable);
+        for kernel in kernels() {
+            prop_assert_eq!(&got, &products(kernel));
+        }
         let (mut off, mut all) = (0.0, 0.0);
         for (weights, products) in weights.chunks_exact(case.cols).skip(first).zip(got.chunks_exact(count)) {
             for (token, got) in x.chunks_exact(case.cols).zip(products) {

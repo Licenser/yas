@@ -287,7 +287,11 @@ impl<'a> Stq<'a> {
     ///
     /// When `tokens` are not as wide as the matrix, or the rows are not whole runs of [`TURNED`] of its rows.
     pub fn products(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
-        self.products_by(product::kernel(), first, tokens, out);
+        self.products_by(self.kernel(tokens), first, tokens, out);
+    }
+
+    fn kernel(&self, tokens: &Tokens) -> Kernel {
+        product::kernel(self.rate, tokens.count())
     }
 
     fn products_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
@@ -302,7 +306,7 @@ impl<'a> Stq<'a> {
     ///
     /// When `tokens` are not as wide as the matrix, or the rows are not whole runs of [`SUMMED`] of its rows.
     pub fn sums(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
-        self.sums_by(product::kernel(), first, tokens, out);
+        self.sums_by(self.kernel(tokens), first, tokens, out);
     }
 
     fn sums_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
