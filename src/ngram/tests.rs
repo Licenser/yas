@@ -147,6 +147,25 @@ fn an_end_of_sequence_cuts_the_tokens_before_it() {
 }
 
 proptest! {
+    /// N-grams have equal keys exactly where they are of the same tokens, and then read the same rows:
+    /// what a key is kept under is all its rows depend on.
+    #[test]
+    fn equal_keys_are_of_equal_ngrams(ids in proptest::collection::vec(0_u32..4, 3..40)) {
+        let ngrams = qwen4();
+        let tokens: Vec<TokenId> = ids.iter().copied().map(TokenId).collect();
+        let hashes = ngrams.hash(&tokens, &mut Lookback::default());
+        let (rows, _) = hashes.layer(0).as_chunks::<8>();
+        let read: Vec<_> = hashes.keys(0).iter().zip(rows).skip(4).collect();
+        prop_assert_eq!(read.len(), 2 * (ids.len() - 2));
+        let of = |n: usize| (n % 2, &ids[n / 2 + 1 - n % 2..n / 2 + 3]);
+        for (a, (key, rows)) in read.iter().enumerate() {
+            for (b, (other, others)) in read[..a].iter().enumerate() {
+                prop_assert_eq!(key == other, of(a) == of(b));
+                prop_assert!(key != other || rows == others);
+            }
+        }
+    }
+
     /// However a sequence is cut into calls, each token hashes as it does in one call: the
     /// lookback carries what a cut needs across calls.
     #[test]

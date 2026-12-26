@@ -54,13 +54,25 @@ pub struct NgramHash {
 #[derive(Clone, Debug, Default)]
 pub struct Lookback(pub(crate) Vec<i64>);
 
+/// What decides the rows an n-gram reads in a hashed layer's table: n-grams of equal keys read the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NgramKey {
+    /// The hash of its tokens, before each head's remainder.
+    pub(crate) hash: i64,
+    /// Which of the hashed lengths it has, from the shortest.
+    pub(crate) length: u8,
+}
+
 /// The rows each hashed layer reads for a chunk's tokens.
 #[derive(Clone, Debug)]
 pub struct Hashes {
     /// Per hashed layer, per token, a row per n-gram length and head.
     rows: Vec<usize>,
+    /// Per hashed layer, per token, a key per n-gram length.
+    keys: Vec<NgramKey>,
     tokens: usize,
     cols: usize,
+    lengths: usize,
 }
 
 impl Hashes {
@@ -69,6 +81,14 @@ impl Hashes {
     pub fn layer(&self, index: usize) -> &[usize] {
         let width = self.tokens * self.cols;
         &self.rows[index * width..(index + 1) * width]
+    }
+
+    /// The keys of the n-grams that hashed layer `index` reads rows for, each of an equal share of
+    /// [`Hashes::layer`] in turn.
+    #[must_use]
+    pub fn keys(&self, index: usize) -> &[NgramKey] {
+        let width = self.tokens * self.lengths;
+        &self.keys[index * width..(index + 1) * width]
     }
 
     /// How many tokens the rows are of.
@@ -181,8 +201,10 @@ impl NgramHash {
     /// When a token is outside the vocabulary.
     #[must_use]
     pub fn hash(&self, tokens: &[TokenId], lookback: &mut Lookback) -> Hashes {
-        let cols = (self.max_ngram - 1) * self.heads;
+        let lengths = self.max_ngram - 1;
+        let cols = lengths * self.heads;
         let mut rows = vec![0; self.layers * tokens.len() * cols];
+        let mut keys = vec![NgramKey::default(); self.layers * tokens.len() * lengths];
         let mut ngram = vec![0; self.max_ngram];
         for (t, token) in tokens.iter().enumerate() {
             ngram[0] = Self::id(self.tables.token_map.as_deref(), *token);
@@ -194,39 +216,46 @@ impl NgramHash {
                 *id = held.filter(|_| !cut).unwrap_or(self.before);
             }
             for layer in 0..self.layers {
-                let out = (layer * tokens.len() + t) * cols;
-                self.rows_of(layer, &ngram, &mut rows[out..out + cols]);
+                let at = layer * tokens.len() + t;
+                let keys = &mut keys[at * lengths..][..lengths];
+                self.keys_of(layer, &ngram, keys);
+                let rows = rows[at * cols..][..cols].chunks_exact_mut(self.heads);
+                for (key, rows) in keys.iter().zip(rows) {
+                    self.rows_of(layer, *key, rows);
+                }
             }
             self.push(lookback, ngram[0]);
         }
         Hashes {
             rows,
+            keys,
             tokens: tokens.len(),
             cols,
+            lengths,
         }
     }
 
-    /// The rows hashed layer `layer` reads for `ngram`, the ids of a token and of those before
-    /// it, newest first: per n-gram length, a row per head.
-    fn rows_of(&self, layer: usize, ngram: &[i64], out: &mut [usize]) {
-        let cols = out.len();
+    /// The keys in hashed layer `layer` of `ngram`, the ids of a token and of those before it, newest
+    /// first: a key per n-gram length.
+    fn keys_of(&self, layer: usize, ngram: &[i64], out: &mut [NgramKey]) {
         let multipliers = &self.tables.multipliers[layer * self.max_ngram..][..self.max_ngram];
-        let primes = &self.tables.primes[layer * cols..][..cols];
-        let offsets = &self.tables.offsets[layer * cols..][..cols];
-        let per_length = out
-            .chunks_exact_mut(self.heads)
-            .zip(primes.chunks_exact(self.heads))
-            .zip(offsets.chunks_exact(self.heads));
-        let mut rolling = ngram[0].wrapping_mul(multipliers[0]);
-        for (((out, primes), offsets), (id, multiplier)) in
-            per_length.zip(ngram.iter().zip(multipliers).skip(1))
-        {
-            // Each token further back makes `rolling` the hash of an n-gram one longer.
-            rolling ^= id.wrapping_mul(*multiplier);
-            for ((row, prime), offset) in out.iter_mut().zip(primes).zip(offsets) {
-                *row = usize::try_from(rolling.rem_euclid(*prime) + offset)
-                    .expect("rows are non-negative");
-            }
+        let mut hash = ngram[0].wrapping_mul(multipliers[0]);
+        let earlier = ngram.iter().zip(multipliers).skip(1);
+        for ((length, key), (id, multiplier)) in (0..).zip(out).zip(earlier) {
+            // Each token further back makes `hash` that of an n-gram one longer.
+            hash ^= id.wrapping_mul(*multiplier);
+            *key = NgramKey { hash, length };
+        }
+    }
+
+    /// The rows that hashed layer `layer` reads for the n-gram of `key`, a row per head.
+    fn rows_of(&self, layer: usize, key: NgramKey, out: &mut [usize]) {
+        let first = (layer * (self.max_ngram - 1) + usize::from(key.length)) * self.heads;
+        let primes = &self.tables.primes[first..][..self.heads];
+        let offsets = &self.tables.offsets[first..][..self.heads];
+        for ((row, prime), offset) in out.iter_mut().zip(primes).zip(offsets) {
+            *row = usize::try_from(key.hash.rem_euclid(*prime) + offset)
+                .expect("rows are non-negative");
         }
     }
 }
