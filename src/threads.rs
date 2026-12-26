@@ -69,7 +69,7 @@ impl Cpus {
 
     /// The lowest CPU of each core of `told`, the fastest cores first and at most `most`: the first
     /// is the engine thread's. `None` without a CPU.
-    // TODO: time a crew with a second thread on each core, on a machine with nothing else to do.
+    // TODO: have yas time a second thread on each core, which some weight types gain by and others lose by.
     fn among(told: &[Told], most: usize) -> Option<Self> {
         let mut cores: BTreeMap<Cpu, Told> = BTreeMap::new();
         for told in told {
