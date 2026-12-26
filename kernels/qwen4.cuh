@@ -494,6 +494,18 @@ struct UpRows {
     }
 };
 
+// The `words` of `up` that the thread multiplies in the mix of columns 32 * blockIdx.x on.
+template <typename Up, int COPIES, int DIM, int RANK>
+__device__ __forceinline__ void load_up(const typename Up::Block* __restrict__ up, typename Up::Words& words) {
+    using Rows = UpRows<COPIES, RANK>;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first = 32 * blockIdx.x;
+    const int at = Rows::row(warp, lane), copy = at / 32;
+    if (warp < Rows::WARPS) {
+        const auto* row = up + static_cast<size_t>(copy * DIM + first + at % 32) * (RANK / Up::VALUES);
+        Up::load(row, Rows::col(warp, lane), words);
+    }
+}
+
 // The mix of columns 32 * blockIdx.x on, as `hyper_read_up` gives it: hyper_low's int8 row of `projected`, each copy's
 // gates of the columns through `up`, and the mean of the gated `normed` streams.
 template <typename Up, int COPIES, int DIM, int RANK>
@@ -503,13 +515,10 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
     using Rows = UpRows<COPIES, RANK>;
     __shared__ __align__(16) uint8_t low[int8_row_bytes(RANK)];
     __shared__ float sums[Rows::SUMS][32];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first = 32 * blockIdx.x;
-    const int at = Rows::row(warp, lane), copy = at / 32, col = Rows::col(warp, lane);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first = 32 * blockIdx.x, col = Rows::col(warp, lane);
     const bool works = warp < Rows::WARPS;
     typename Up::Words w;
-    if (works) {
-        Up::load(up + static_cast<size_t>(copy * DIM + first + at % 32) * (RANK / Up::VALUES), col, w);
-    }
+    load_up<Up, COPIES, DIM, RANK>(up, w);
     if (warp < RANK / 32) {
         round_group(silu(__ldcg(projected + 32 * warp + lane) / COPIES), low, RANK, warp, lane);
     }
@@ -670,12 +679,10 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const ty
     using Rows = UpRows<COPIES, RANK>;
     constexpr int GROUPS = RANK / 32, TURNS = (ROUND * GROUPS + Rows::WARPS - 1) / Rows::WARPS;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, first_col = 32 * blockIdx.x;
-    const int at = Rows::row(warp, lane), copy = at / 32, col = Rows::col(warp, lane);
+    const int col = Rows::col(warp, lane);
     const bool works = warp < Rows::WARPS;
     typename Up::Words w;
-    if (works) {
-        Up::load(up + static_cast<size_t>(copy * DIM + first_col + at % 32) * (RANK / Up::VALUES), col, w);
-    }
+    load_up<Up, COPIES, DIM, RANK>(up, w);
     held(shared.mixing);
     for (int first = 0; first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first);

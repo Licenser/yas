@@ -112,6 +112,19 @@ impl ReadShape {
             .max(self.dim / 32)
             .max(self.copies * NORM_WARPS)
     }
+
+    /// Floats that a read of `tokens` tokens hands on between its steps: the norms' sums, and behind them the
+    /// parts of injections of their own, one for each block's 32 columns.
+    const fn sums(self, tokens: usize) -> usize {
+        let parts = if self.apart { self.dim / 32 } else { 0 };
+        tokens * self.copies * (NORM_WARPS + parts)
+    }
+
+    /// Bytes of the streams' int8 rows of `tokens` tokens, `None` where the blocks multiply floats.
+    fn rows(self, tokens: usize) -> Option<usize> {
+        let row = int8_row_bytes(self.copies * self.dim);
+        (!self.floats()).then_some(tokens * row)
+    }
 }
 
 /// The projections of a hyper-connection's read in a GPU's memory: that to the streams' injections
@@ -946,18 +959,16 @@ impl<'g> Kernels<'g> {
             int8_rows(rows, tokens * dim, dim);
         }
         let blocks = shape.blocks(down_rows);
-        // An injection's parts lie behind the norms' sums, one for each block's 32 columns.
-        let parts = if inject.is_some() { dim / 32 } else { 0 };
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums, mut injected) = unsafe {
             (
                 self.gpu.unwritten::<f32>(tokens * dim)?,
                 self.gpu.unwritten::<f32>(tokens * down_rows)?,
-                ((!shape.floats())
-                    .then(|| self.gpu.unwritten::<u8>(tokens * int8_row_bytes(width))))
+                (shape
+                    .rows(tokens)
+                    .map(|bytes| self.gpu.unwritten::<u8>(bytes)))
                 .transpose()?,
-                self.gpu
-                    .unwritten::<f32>(tokens * copies * (NORM_WARPS + parts))?,
+                self.gpu.unwritten::<f32>(shape.sums(tokens))?,
                 (inject.map(|_| self.gpu.unwritten::<f32>(tokens * copies))).transpose()?,
             )
         };
@@ -1127,7 +1138,7 @@ impl<'g> Kernels<'g> {
         assert_eq!(norm.len(), streams.len(), "a weight a value");
         assert_eq!(bias.len(), router.rows(), "a bias an expert");
         let Projections { down, up, .. } = by;
-        let (width, down_rows) = (copies * dim, down.rows());
+        let down_rows = down.rows();
         let shape = RouteShape {
             read: ReadShape::through(by, dim, copies).expect("a down projection in rows"),
             experts: router.rows(),
@@ -1136,13 +1147,14 @@ impl<'g> Kernels<'g> {
         let function = (self.routed_read(up.kind(), router.kind(), shape))
             .expect("a kernel for the shape routes_in_read takes");
         let blocks = shape.read.blocks(down_rows);
+        let row_bytes = shape.read.rows(1).expect("ROUTE_SHAPE reads in int8");
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums, mut logits, mut ids, mut weights) = unsafe {
             (
                 self.gpu.unwritten::<f32>(dim)?,
                 self.gpu.unwritten::<f32>(down_rows)?,
-                self.gpu.unwritten::<u8>(int8_row_bytes(width))?,
-                self.gpu.unwritten::<f32>(copies * NORM_WARPS)?,
+                self.gpu.unwritten::<u8>(row_bytes)?,
+                self.gpu.unwritten::<f32>(shape.read.sums(1))?,
                 self.gpu.unwritten::<f32>(router.rows())?,
                 self.gpu.unwritten::<u32>(used)?,
                 self.gpu.unwritten::<f32>(used)?,
