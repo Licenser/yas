@@ -65,13 +65,6 @@ pub(super) struct Rows {
     index: Part<f32>,
 }
 
-/// The rows that each token of a pass attends over, in slots of as many a token, and how many of
-/// its slots each fills.
-struct Lists {
-    rows: Buffer<u32>,
-    counts: Buffer<i32>,
-}
-
 impl Rows {
     /// Those of a sequence of the model `config` describes, before the first token.
     pub fn new(config: &Config) -> Self {
@@ -208,20 +201,18 @@ impl<'a> Attention<'a> {
         turned.join()?;
         let lists = lists.join()?;
         let picks = lists.as_ref().map(|lists| Picks::Blocks {
-            list: lists.rows.slice(..),
-            counts: Some(&lists.counts),
+            list: lists.slice(..),
+            counts: None,
             ratio: 1,
         });
         let stored = rows.kept.stored();
         let picks = picks.as_ref();
+        let (queries, reads) = (queries.slice(..), self.out.reads(gpu, tokens));
         if (2..=FEW).contains(&tokens) {
-            let each = k.attend_each(&queries, stored, heads, start, None, picks)?;
-            return Ok(Written::Floats(each));
+            k.attend_each(&queries, stored, heads, start, None, picks, reads)
+        } else {
+            k.attend(&queries, stored, heads, start, None, picks, reads)
         }
-        // TODO: let the attention write the int8 rows `out` reads, which a launch of its own makes.
-        let reads = self.out.reads(gpu, tokens);
-        let queries = queries.slice(..);
-        k.attend(&queries, stored, heads, start, None, picks, reads)
     }
 }
 
@@ -259,7 +250,7 @@ impl Indexer<'_> {
     }
 
     /// Takes the index keys of tokens from row `start` on, made of their products `new`, into `keys`;
-    /// where the last sees more rows than the budget, the rows each attends over by its query heads
+    /// where the last sees more rows than the budget, a list a token of the rows it attends over by its query heads
     /// `asking` and what the scores of each weigh.
     fn lists(
         &self,
@@ -269,7 +260,7 @@ impl Indexer<'_> {
         new: &Slice<f32>,
         keys: &mut Part<f32>,
         start: usize,
-    ) -> Result<Option<Lists>, GpuError> {
+    ) -> Result<Option<Buffer<u32>>, GpuError> {
         let (gpu, i) = (kernels.rows.gpu, &config.indexer);
         let (tokens, dim, budget) = (new.len() / i.head_dim, i.head_dim, i.top_k);
         let seen = start + tokens;
@@ -279,11 +270,11 @@ impl Indexer<'_> {
         };
         let queries = asking.join()?;
         // SAFETY: the picks write each token's count and as many of its slots, all that is read.
-        let mut lists = unsafe {
-            Lists {
-                rows: gpu.unwritten(tokens * budget)?,
-                counts: gpu.unwritten(tokens)?,
-            }
+        let (mut lists, mut counts) = unsafe {
+            (
+                gpu.unwritten::<u32>(tokens * budget)?,
+                gpu.unwritten::<i32>(tokens)?,
+            )
         };
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0 / ((dim * i.heads) as f32).sqrt();
@@ -307,14 +298,8 @@ impl Indexer<'_> {
             shape,
             seen,
             |scores, seen, run| {
-                let picks = &mut (lists.rows).slice_mut(run.start * budget..run.end * budget);
-                index.pick(
-                    scores,
-                    seen,
-                    budget,
-                    picks,
-                    &mut lists.counts.slice_mut(run),
-                )
+                let picks = &mut lists.slice_mut(run.start * budget..run.end * budget);
+                index.pick(scores, seen, budget, picks, &mut counts.slice_mut(run))
             },
         )?;
         Ok(Some(lists))

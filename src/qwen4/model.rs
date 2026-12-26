@@ -1866,9 +1866,9 @@ impl<'a> Model<'a> {
         let blocks = blocks.on_gpu_mut();
         let a = &self.config.attention;
         let hd = a.head_dim;
-        // A few tokens attend one by one, each as a single token, which gives their rows its bits.
+        // A few tokens attend each as a single token, which gives their rows its bits.
         let alone = (2..=FEW).contains(&tokens);
-        // So do more whose picked blocks no mask tells apart.
+        // More attend by lists too where no mask tells their picked blocks apart.
         let lists = alone || !AttentionKernels::masks(self.config.indexer.ratio);
         // The index reads the tokens alone, so it runs beside the heads.
         let index = gpu.fork(|| self.index(indexer, x, index_keys, blocks, start, lists))?;
@@ -1913,21 +1913,13 @@ impl<'a> Model<'a> {
             rows: &rows,
             layout,
         });
-        let picks = picks.as_ref();
-        if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
-            let each = (k.attention).attend_each(&queries, stored, heads, start, gates, picks)?;
-            return Ok(Written::Floats(each));
+        let (queries, picks, reads) = (queries.slice(..), picks.as_ref(), out.reads(gpu, tokens));
+        let k = &k.attention;
+        if alone {
+            k.attend_each(&queries, stored, heads, start, gates, picks, reads)
+        } else {
+            k.attend(&queries, stored, heads, start, gates, picks, reads)
         }
-        let queries = queries.slice(..);
-        k.attention.attend(
-            &queries,
-            stored,
-            heads,
-            start,
-            gates,
-            picks,
-            out.reads(gpu, tokens),
-        )
     }
 
     /// Adds the index keys of the tokens of `x`, from position `start` on, to the unfinished

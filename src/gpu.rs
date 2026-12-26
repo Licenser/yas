@@ -1898,9 +1898,10 @@ impl Gpu {
         self.multiprocessors
     }
 
-    /// Blocks of `shared` bytes of shared memory each that the GPU's multiprocessors hold at once.
+    /// Blocks of `shared` bytes of shared memory each that the GPU's multiprocessors hold at once: one each for a
+    /// kernel that declares its memory itself and gives 0.
     pub(crate) fn blocks_sharing(&self, shared: u32) -> usize {
-        self.multiprocessors as usize * (self.spread_shared / shared as usize)
+        self.multiprocessors as usize * self.spread_shared.checked_div(shared as usize).unwrap_or(1)
     }
 
     /// Blocks of `threads` threads of `function` the GPU runs at once, at most one a

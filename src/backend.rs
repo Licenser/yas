@@ -187,7 +187,7 @@ impl ScoreBlock {
 pub(crate) struct AttentionShared {
     /// Of [`Attention::attend_groups`].
     pub(crate) groups: u32,
-    /// Of [`Attention::attend_lists`].
+    /// Of [`Attention::attend_lists`] and [`Attention::attend_lists_few`].
     pub(crate) lists: u32,
     /// Of [`Attention::attend_shared`].
     pub(crate) shared: u32,
@@ -453,6 +453,8 @@ group! {
         attend_groups_bytes,
         attend_lists,
         attend_lists_bytes,
+        attend_lists_few,
+        attend_lists_few_bytes,
         share_blocks,
         attend_shared,
         attend_shared_bytes,

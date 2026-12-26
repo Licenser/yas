@@ -1,9 +1,11 @@
 use super::{
-    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Stored,
-    bytes,
+    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Split,
+    Stored, bytes,
 };
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
 use crate::gpu::{Buffer, Each, Forms, Gpu};
+use crate::products::Written;
+use crate::quant::Rounding;
 use half::f16;
 use std::sync::LazyLock;
 
@@ -352,6 +354,11 @@ fn attended_on_host(
     [want, ungated]
 }
 
+/// Rows split in parts of `part`, or whole.
+fn split_in(part: Option<usize>) -> Split {
+    part.map_or(Split::Whole, Split::Parts)
+}
+
 /// [`attends_as_the_host`] with `group` query heads to each key head.
 fn attends_in_groups(
     kernels: &'static AttentionKernels<'static>,
@@ -434,7 +441,7 @@ fn attends_in_groups(
                 grouped,
                 start,
                 gates,
-                part,
+                split_in(part),
                 picks.as_ref(),
                 reads,
             )
@@ -656,8 +663,15 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
         for part in [None, Some(32), Some(64)] {
             let attended = |picks| {
                 let both = (&queries.slice(..), Stored::Halves([&keys, &cache]));
-                let out =
-                    kernels.attend_split(both, grouped, start, None, part, picks, Forms::FLOATS);
+                let out = kernels.attend_split(
+                    both,
+                    grouped,
+                    start,
+                    None,
+                    split_in(part),
+                    picks,
+                    Forms::FLOATS,
+                );
                 gpu.download(&out.unwrap().into_floats()).unwrap()
             };
             assert!(
@@ -667,13 +681,148 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
             // The last token alone, which attends as if its list held every row.
             let own = queries.slice((tokens - 1) * heads * dim..);
             let both = (&own, Stored::Halves([&keys, &cache]));
-            let alone =
-                kernels.attend_split(both, grouped, rows - 1, None, part, None, Forms::FLOATS);
+            let alone = kernels.attend_split(
+                both,
+                grouped,
+                rows - 1,
+                None,
+                split_in(part),
+                None,
+                Forms::FLOATS,
+            );
             let alone = gpu.download(&alone.unwrap().into_floats()).unwrap();
             assert!(
                 alone == attended(None)[(tokens - 1) * heads * dim..],
                 "a token alone in parts of {part:?}"
             );
+        }
+    }
+}
+
+/// A few tokens attended in one launch have the bits each has in a pass of its own: over every row, and where a pass
+/// goes past the budget, so that its first tokens attend over all they see and its last over their picks; from rows few
+/// enough for one part to many parts, with gates and without, over rows in f16 and in 8 bits. Their int8 rows are the
+/// roundings of the outputs.
+#[test]
+fn a_few_tokens_have_the_bits_of_each_alone() {
+    // Query heads a key head, rows of a block, rows before the pass and the blocks a token picks at most.
+    let cases = [
+        (8, 4, 5, None),
+        (8, 4, 603, Some(152)),
+        (12, 4, 2050, Some(512)),
+        (16, 1, 260, Some(263)),
+        (20, 3, 130, Some(40)),
+    ];
+    for kernels in KERNELS.each() {
+        for (group, ratio, start, budget) in cases {
+            for tokens in [2, 5, 8] {
+                gives_each_its_own_bits(kernels, (group, ratio), (start, tokens), budget);
+            }
+        }
+    }
+}
+
+/// See [`a_few_tokens_have_the_bits_of_each_alone`], for `tokens` tokens after `start` rows.
+fn gives_each_its_own_bits(
+    kernels: &AttentionKernels,
+    (group, ratio): (usize, usize),
+    (start, tokens): (usize, usize),
+    budget: Option<usize>,
+) {
+    let gpu = kernels.gpu;
+    let grouped = Heads {
+        queries: 2 * group,
+        keys: 2,
+        dim: 256,
+    };
+    let (width, rows) = (grouped.queries * grouped.dim, start + tokens);
+    let queries = gpu
+        .upload(&halves(&values(8, tokens * width, 3.0)))
+        .unwrap();
+    let kept = [9, 10].map(|seed| values(seed, rows * grouped.keys * grouped.dim, 1.0));
+    let packed = (kept.each_ref()).map(|x| gpu.upload(&in_bytes(x, grouped.dim)).unwrap());
+    let [keys, cache] = kept.map(|x| gpu.upload(&halves(&x)).unwrap());
+    let gates = gpu.upload(&values(11, tokens * 2 * width, 3.0)).unwrap();
+    let layout = HeadsIn {
+        stride: 2 * grouped.dim,
+        offset: grouped.dim,
+        heads: grouped.queries,
+    };
+    // Every block a token sees while they fit, else the last of them, a slot past its picks left unwritten.
+    let picks_of = |token: usize, budget: usize| -> Vec<u32> {
+        let seen = (start + token + 1) / ratio;
+        let picks = seen.saturating_sub(budget)..seen;
+        let mut picks: Vec<u32> = picks.map(|block| u32::try_from(block).unwrap()).collect();
+        picks.resize(budget, u32::MAX);
+        picks
+    };
+    let lists = budget.map(|budget| {
+        let lists: Vec<u32> = (0..tokens).flat_map(|t| picks_of(t, budget)).collect();
+        (gpu.upload(&lists).unwrap(), budget)
+    });
+    let blocks = |tokens: std::ops::Range<usize>| {
+        (lists.as_ref()).map(|(list, budget)| Picks::Blocks {
+            list: list.slice(tokens.start * budget..tokens.end * budget),
+            counts: None,
+            ratio,
+        })
+    };
+    for stored in [
+        Stored::Halves([&keys, &cache]),
+        Stored::Bytes([&packed[0], &packed[1]]),
+    ] {
+        for gated in [false, true] {
+            let what = format!("{group} heads, {tokens} tokens after {start} rows, gated: {gated}");
+            let own_gates = |tokens: std::ops::Range<usize>| {
+                gates.slice(tokens.start * 2 * width..tokens.end * 2 * width)
+            };
+            let all = own_gates(0..tokens);
+            let every_gate = gated.then_some(Gates { rows: &all, layout });
+            let (every, picks) = (queries.slice(..), blocks(0..tokens));
+            let plain = Forms::int8(Rounding::Plain);
+            let together = kernels
+                .attend_each(
+                    &every,
+                    stored,
+                    grouped,
+                    start,
+                    every_gate,
+                    picks.as_ref(),
+                    plain,
+                )
+                .unwrap();
+            let got = gpu.download(together.tokens().floats().unwrap()).unwrap();
+            for token in 0..tokens {
+                let (at, own) = (start + token, token * width..(token + 1) * width);
+                // A token that sees no more blocks than it may pick attends over every row.
+                let picks = blocks(token..token + 1)
+                    .filter(|_| budget.is_some_and(|budget| (at + 1) / ratio > budget));
+                let (mine, rows) = (queries.slice(own.clone()), own_gates(token..token + 1));
+                let gates = gated.then_some(Gates {
+                    rows: &rows,
+                    layout,
+                });
+                let alone = kernels
+                    .attend(
+                        &mine,
+                        stored,
+                        grouped,
+                        at,
+                        gates,
+                        picks.as_ref(),
+                        Forms::FLOATS,
+                    )
+                    .unwrap();
+                let alone = gpu.download(&alone.into_floats()).unwrap();
+                assert!(got[own] == alone, "token {token} of {what}");
+            }
+            if let Written::Rounded(floats, rows) = &together {
+                let want = gpu.rounded_to_int8(floats, width).unwrap();
+                assert!(
+                    gpu.download(rows).unwrap() == gpu.download(&want).unwrap(),
+                    "int8 rows of {what}"
+                );
+            }
         }
     }
 }
@@ -700,8 +849,9 @@ fn queries_in_registers_attend_as_the_host() {
 
 /// Whether `tokens` tokens attend over every row of `stored` with their queries in registers.
 fn in_registers(kernels: &AttentionKernels, stored: Stored, heads: Heads, tokens: usize) -> bool {
-    let every = Picks::found(None, tokens, heads.queries / heads.keys, tokens);
-    let (chosen, _) = kernels.attention(stored, heads, &every, [heads.blocks(tokens, None), 1]);
+    let every = Picks::found(None, tokens, tokens);
+    let blocks = [heads.blocks(tokens, None), 1];
+    let (_, chosen, _) = kernels.attention(stored, heads, &every, false, blocks);
     let held = kernels.attend_held.as_ref();
     held.is_some_and(|held| held.kernels.iter().any(|held| std::ptr::eq(held, chosen)))
 }
@@ -743,7 +893,7 @@ fn long_passes_give_the_bits_of_short_ones() {
                     grouped,
                     first,
                     None,
-                    None,
+                    Split::Whole,
                     None,
                     Forms::FLOATS,
                 );

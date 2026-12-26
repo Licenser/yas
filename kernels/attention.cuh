@@ -9,6 +9,7 @@
 
 #include "architecture.cuh"
 #include "halves.cuh"
+#include "int8.cuh"
 #include "reduce.cuh"
 
 // The values of a head in 8 bits that share a scale.
@@ -285,6 +286,16 @@ extern "C" __global__ void __launch_bounds__(256) share_blocks(const uint8_t* __
 // those of its `picked` ones and of the block it does not see whole yet.
 __device__ __forceinline__ int rows_of(int position, bool picks, int picked, int block_rows) {
     return picks ? picked * block_rows + (position + 1) % block_rows : position + 1;
+}
+
+// The blocks that the token at `position` picks: as many as `counts` says, or those it sees whole up to `slots`.
+__device__ __forceinline__ int picks_of(int token, int position, const int* counts, int slots, int block_rows) {
+    return counts != nullptr ? counts[token] : min((position + 1) / block_rows, slots);
+}
+
+// The rows of a part where a token alone splits its `rows` in at most `splits`.
+__device__ __forceinline__ int part_alone(int rows, int splits) {
+    return ((rows + splits - 1) / splits + GROUP_KEYS - 1) / GROUP_KEYS * GROUP_KEYS;
 }
 
 // Chunk c of 8 halves of row r of a tile of rows GROUP_DIM wide, swizzled so that 8 rows at one chunk fall in distinct
@@ -614,18 +625,19 @@ constexpr int LIST_QUERIES = 16;
 
 // Block (LIST_QUERIES queries of a token, key head, split) of 4 warps, the last tokens first: attend_groups for tokens
 // that attend each over rows of their own, numbered in the order the token attends over them: those of the blocks of
-// `block_rows` rows in its `slots` of `blocks`, as many as `counts` says or all without, then those of the block it
-// does not see whole yet: every row where it has no slots. Each warp scores a quarter of a tile's keys by every query,
-// and sums a quarter of the outputs' dims over all of the tile's values, both in the order of attend_groups. Keys and
-// values take TURNS in one tile where two each leave a multiprocessor no room for three blocks; else the next keys load
-// while the block works, and a warp passes its scores on in a row of the tile's keys that it alone reads, and that it
-// alone copies, once every warp has them.
-template <Architecture Arch, typename Heads>
+// `block_rows` rows in its `slots` of `blocks`, as many as picks_of says, then those of the block it does not see whole
+// yet: every row where it has no slots. A split is `part` rows. With FEW it is `run` of the at most `splits` parts in
+// which the token alone would split its rows, one after another, and the block writes the outputs where one part holds
+// them all. Each warp scores a quarter of a tile's keys by every query, and sums a quarter of the outputs' dims over
+// all of the tile's values, both in the order of attend_groups. Keys and values take TURNS in one tile where two each
+// leave a multiprocessor no room for three blocks; else the next keys load while the block works, and a warp passes its
+// scores on in a row of the tile's keys that it alone reads, and that it alone copies, once every warp has them.
+template <Architecture Arch, typename Heads, bool FEW>
 __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads keys, Heads values, const float* gates,
                                                    int gate_stride, int gate_offset, Written out, int heads,
                                                    int kv_heads, int start, float scale, float* parts, int part,
-                                                   const unsigned* blocks, const int* counts, int slots,
-                                                   int block_rows) {
+                                                   int splits, int run, const unsigned* blocks, const int* counts,
+                                                   int slots, int block_rows) {
     constexpr int D = GROUP_DIM, T = GROUP_KEYS, WARPS = GROUP_WARPS, ROWS = T / WARPS, COLUMNS = D / 8 / WARPS;
     static_assert(T == 8 * WARPS && D / 8 == 32, "8 keys a warp, and a lane a chunk of a row");
     constexpr bool TURNS = !fit_beside<Arch>(3, 2 * T);
@@ -639,9 +651,10 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     const int group = heads / kv_heads, each = (group + LIST_QUERIES - 1) / LIST_QUERIES;
     const int unit = gridDim.x - 1 - blockIdx.x, token = unit / each, query = unit % each * LIST_QUERIES;
     const size_t nth_head = static_cast<size_t>(token) * heads + blockIdx.y * group + query;
-    const int picked = counts != nullptr ? counts[token] : slots, gathered = picked * block_rows;
+    const int picked = picks_of(token, start + token, counts, slots, block_rows), gathered = picked * block_rows;
     const int rows_seen = rows_of(start + token, true, picked, block_rows);
-    const int begin = blockIdx.z * part, end = min(begin + part, rows_seen);
+    part = FEW ? part_alone(rows_seen, splits) : part;
+    const int begin = blockIdx.z * run * part, end = min(begin + run * part, rows_seen);
     if (begin >= end) {
         return;
     }
@@ -694,7 +707,24 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     find(at, begin);
     copy_all(ks, keys);
     const float factor = scale * 1.4426950408889634f;
+    float* const parts_of = !FEW || part < rows_seen ? parts : nullptr;
+    int nth_part = blockIdx.z * run;
+    [[maybe_unused]] int ends = begin + part;
     float o[COLUMNS][4] = {}, most[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
+    // Leaves the part the warp has summed.
+    const auto leave = [&]() {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 1);
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
+            const int r = g + 8 * i;
+            if (query + r < group) {
+                const size_t at = nth_head + r;
+                leave_head(o, i, COLUMNS * warp, most[i], sum[i], at, gates, gate_stride, gate_offset, out,
+                           parts_of != nullptr ? parts_of + (at * splits + nth_part) * (GROUP_DIM + 2) : nullptr);
+            }
+        }
+    };
 #pragma unroll 1
     for (int first = begin; first < end; first += T) {
         if constexpr (!TURNS) {
@@ -794,17 +824,23 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
             find(at, first + T);
             copy_all(ks, keys);
         }
-    }
+        if constexpr (FEW) {
+            if (first + T == ends || !more) {
+                leave();
 #pragma unroll
-    for (int i = 0; i < 2; i++) {
-        sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 1);
-        sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
-        const int r = g + 8 * i;
-        if (query + r < group) {
-            const size_t at = nth_head + r;
-            float* const slot = parts != nullptr ? parts + (at * gridDim.z + blockIdx.z) * (GROUP_DIM + 2) : nullptr;
-            leave_head(o, i, COLUMNS * warp, most[i], sum[i], at, gates, gate_stride, gate_offset, out, slot);
+                for (int i = 0; i < 2; i++) {
+                    most[i] = -INFINITY, sum[i] = 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < COLUMNS; j++) {
+                    o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+                }
+                nth_part += 1, ends += part;
+            }
         }
+    }
+    if constexpr (!FEW) {
+        leave();
     }
 }
 
@@ -824,9 +860,21 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
         name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
              int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int start, float scale,      \
              float* parts, int part, const unsigned* blocks, const int* counts, int slots, int block_rows) {      \
-        attend_lists_block<Arch, Heads>(queries, Heads{keys}, Heads{values}, gates, gate_stride, gate_offset,     \
-                                        out, heads, kv_heads, start, scale, parts, part, blocks, counts, slots,   \
-                                        block_rows);                                                              \
+        attend_lists_block<Arch, Heads, false>(queries, Heads{keys}, Heads{values}, gates, gate_stride,           \
+                                               gate_offset, out, heads, kv_heads, start, scale, parts, part,      \
+                                               gridDim.z, 1, blocks, counts, slots, block_rows);                  \
+    }
+
+// The same for passes of a few tokens.
+#define ATTEND_LISTS_FEW_OF(Arch, name, Heads)                                                                    \
+    extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 3)                                             \
+        name(const __half* queries, const Heads::Stored* keys, const Heads::Stored* values, const float* gates,   \
+             int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int start, float scale,      \
+             float* parts, int run, int splits, const unsigned* blocks, const int* counts, int slots,             \
+             int block_rows) {                                                                                    \
+        attend_lists_block<Arch, Heads, true>(queries, Heads{keys}, Heads{values}, gates, gate_stride,            \
+                                              gate_offset, out, heads, kv_heads, start, scale, parts, 0, splits,  \
+                                              run, blocks, counts, slots, block_rows);                            \
     }
 
 // Two blocks beside each other on a multiprocessor.
@@ -853,60 +901,81 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
     ATTEND_GROUPS_OF(Arch, attend_groups_held_bytes, heads / kv_heads, ByteHeads, true)                           \
     ATTEND_LISTS_OF(Arch, attend_lists, HalfHeads)                                                                \
     ATTEND_LISTS_OF(Arch, attend_lists_bytes, ByteHeads)                                                          \
+    ATTEND_LISTS_FEW_OF(Arch, attend_lists_few, HalfHeads)                                                        \
+    ATTEND_LISTS_FEW_OF(Arch, attend_lists_few_bytes, ByteHeads)                                                  \
     ATTEND_SHARED_OF(Arch, attend_shared, HalfHeads)                                                              \
     ATTEND_SHARED_OF(Arch, attend_shared_bytes, ByteHeads)
 
 // The most parts of a head that merge_groups takes, and those whose outputs a thread loads at once.
-constexpr int MOST_PARTS = 512, PARTS_AHEAD = 8;
+constexpr int MOST_PARTS = 512, PARTS_AHEAD = 32;
 
 // Block (token, head), a thread a dim: merges the parts that attend_groups or attend_lists left of the head, `splits`
-// slots of up to `part` rows each, over the rows that the token at `start + token` attends over, every one up to its own
-// where it has no `slots`; the output, gated as attend_groups gates it, goes to its head of `out`.
+// slots of up to `part` rows each, over the rows that the token at `start + token` attends over, every one up to its
+// own where it has no `slots`; the output, gated as attend_groups gates it, goes to its head of `out`. Where `part` is
+// 0 the parts are as attend_lists_few says, and `out` holds the outputs of a token of one part. With `rows` they also
+// go there, a token an int8 row.
 extern "C" __global__ void merge_groups(const float* __restrict__ parts, const float* __restrict__ gates,
-                                        int gate_stride, int gate_offset, Written out, int heads,
-                                        int splits, int part, int start, const int* __restrict__ counts,
+                                        int gate_stride, int gate_offset, Written out, uint8_t* __restrict__ rows,
+                                        int heads, int splits, int part, int start, const int* __restrict__ counts,
                                         int slots, int block_rows) {
     constexpr int SLOT = GROUP_DIM + 2;
     const int token = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
-    const int picked = counts != nullptr ? counts[token] : slots;
-    const int used = (rows_of(start + token, slots > 0, picked, block_rows) + part - 1) / part;
-    const float* slot = parts + (static_cast<size_t>(token) * heads + head) * splits * SLOT;
-    // The maximum and the sum of each part, which every thread needs: a thread loads one of them.
-    __shared__ float2 of_part[MOST_PARTS];
-    for (int z = d; z < used; z += GROUP_DIM) {
-        of_part[z] = make_float2(slot[z * SLOT], slot[z * SLOT + 1]);
+    const int picked = picks_of(token, start + token, counts, slots, block_rows);
+    const int seen = rows_of(start + token, slots > 0, picked, block_rows);
+    const bool alone = part == 0;
+    part = alone ? part_alone(seen, splits) : part;
+    const int used = (seen + part - 1) / part;
+    const size_t at = static_cast<size_t>(token) * heads + head, to = at * GROUP_DIM + d;
+    const float* slot = parts + at * splits * SLOT;
+    const bool done = alone && used == 1;
+    if (done && rows == nullptr) {
+        return;
     }
-    float next[PARTS_AHEAD];
-    const auto load = [&](int first) {
-#pragma unroll
-        for (int i = 0; i < PARTS_AHEAD; i++) {
-            next[i] = first + i < used ? slot[(first + i) * SLOT + 2 + d] : 0.0f;
+    float value;
+    if (done) {
+        value = static_cast<const float*>(out.at)[to];
+    } else {
+        const float gate = gates != nullptr ? gates[at * gate_stride + gate_offset + d] : 0.0f;
+        // The maximum and the sum of each part, which every thread needs: a thread loads one of them.
+        __shared__ float2 of_part[MOST_PARTS];
+        for (int z = d; z < used; z += GROUP_DIM) {
+            of_part[z] = make_float2(slot[z * SLOT], slot[z * SLOT + 1]);
         }
-    };
-    load(0);
-    __syncthreads();
-    float top = -INFINITY;
-    for (int z = 0; z < used; z++) {
-        top = fmaxf(top, of_part[z].x);
-    }
-    float total = 0.0f, sum = 0.0f;
-    for (int first = 0; first < used; first += PARTS_AHEAD) {
-        float outputs[PARTS_AHEAD];
+        float next[PARTS_AHEAD];
+        const auto load = [&](int first) {
 #pragma unroll
-        for (int i = 0; i < PARTS_AHEAD; i++) {
-            outputs[i] = next[i];
+            for (int i = 0; i < PARTS_AHEAD; i++) {
+                next[i] = first + i < used ? slot[(first + i) * SLOT + 2 + d] : 0.0f;
+            }
+        };
+        load(0);
+        __syncthreads();
+        float top = -INFINITY;
+        for (int z = 0; z < used; z++) {
+            top = fmaxf(top, of_part[z].x);
         }
-        load(first + PARTS_AHEAD);
+        float total = 0.0f, sum = 0.0f;
+        for (int first = 0; first < used; first += PARTS_AHEAD) {
+            float outputs[PARTS_AHEAD];
 #pragma unroll
-        for (int i = 0; i < PARTS_AHEAD; i++) {
-            if (first + i < used) {
-                const float weight = exp2f(of_part[first + i].x - top);
-                total += weight * of_part[first + i].y;
-                sum += weight * outputs[i];
+            for (int i = 0; i < PARTS_AHEAD; i++) {
+                outputs[i] = next[i];
+            }
+            load(first + PARTS_AHEAD);
+#pragma unroll
+            for (int i = 0; i < PARTS_AHEAD; i++) {
+                if (first + i < used) {
+                    const float weight = exp2f(of_part[first + i].x - top);
+                    total += weight * of_part[first + i].y;
+                    sum += weight * outputs[i];
+                }
             }
         }
+        value = sum / total * (gates != nullptr ? sigmoid(gate) : 1.0f);
+        out.put(to, value);
     }
-    const size_t at = static_cast<size_t>(token) * heads + head;
-    const float gate = gates != nullptr ? sigmoid(gates[at * gate_stride + gate_offset + d]) : 1.0f;
-    out.put(at * GROUP_DIM + d, sum / total * gate);
+    if (rows != nullptr) {
+        const int cols = heads * GROUP_DIM;
+        round_group(value, rows + token * int8_row_bytes(cols), cols, head * (GROUP_DIM / 32) + d / 32, d % 32);
+    }
 }
