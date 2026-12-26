@@ -161,6 +161,39 @@ fn mistrals_form_is_read_from_its_template() {
     assert_eq!(start, Stage::Begun);
 }
 
+/// A template that refuses to render without reasoning is probed with it: its calls, marks and ends are read.
+#[test]
+fn a_template_that_refuses_one_setting_is_probed_by_the_other() {
+    let template = "{%- if enable_thinking is false -%}{{- raise_exception('off') -}}{%- endif -%}\
+        {%- for m in messages -%}\
+        {%- if m.role == 'assistant' -%}\
+        {%- if m.reasoning_content -%}{{- '[THINK]' + m.reasoning_content + '[/THINK]' -}}{%- endif -%}\
+        {{- m.content or '' -}}\
+        {%- for call in m.tool_calls or [] -%}\
+        {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + call.function.arguments|tojson -}}\
+        {%- endfor -%}{{- eos_token -}}\
+        {%- else -%}{{- '[INST]' + m.content + '[/INST]' -}}{%- endif -%}\
+        {%- endfor -%}";
+    let names = [
+        (0, "[TOOL_CALLS]"),
+        (2, "[ARGS]"),
+        (738, "[INST]"),
+        (739, "[/INST]"),
+        (740, "[THINK]"),
+        (741, "[/THINK]"),
+    ];
+    let tokenizer = renamed(&names);
+    let read = form(template, &tokenizer);
+    let marks = Marks {
+        open: TokenId(740),
+        close: TokenId(741),
+    };
+    assert_eq!(read.1.calls(), Some(Syntax::Mistral));
+    assert_eq!(read.1.reasoning(), Some(marks));
+    assert_eq!(read.1.opening, [TokenId(739)]);
+    assert_eq!(read.1.ends, [tokenizer.eos()]);
+}
+
 /// A model may have marks of its own, open its reasoning itself, and end an answer with what
 /// opens the next turn.
 #[test]

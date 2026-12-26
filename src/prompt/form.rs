@@ -76,8 +76,14 @@ impl Form {
     /// How a model that reads what `template` writes answers, its vocabulary `tokenizer`'s.
     #[must_use]
     pub fn of(template: &ChatTemplate, tokenizer: Arc<Tokenizer>) -> Self {
+        // A template may refuse one of the two settings of reasoning.
         let written = |messages: &[Message], tools: &[Tool], thinking| {
-            template.render(messages, tools, false, thinking).ok()
+            let other = match thinking {
+                Thinking::Off => Thinking::On,
+                Thinking::On => Thinking::Off,
+            };
+            let render = |thinking| template.render(messages, tools, false, thinking).ok();
+            render(thinking).or_else(|| render(other))
         };
         let [asked, answered, again] = PROBES;
         let plain = [asks(asked), answers(answered), asks(again)];
