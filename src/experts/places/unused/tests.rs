@@ -1,4 +1,4 @@
-use super::{Part, Places, Reading, Unused, time};
+use super::{Part, Places, Reading, Unused, first_to_last, time};
 use crate::experts::fixture::{Laid, MEMORY, layer_in};
 use crate::experts::places::Settings;
 use crate::experts::places::tests::{assert_near, layer, lend, loaded, one_card, span, tokens};
@@ -50,6 +50,16 @@ fn reads_stop_between_parts() {
     let read = time(&past, &AtomicBool::new(false));
     assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert!(time(&past, &AtomicBool::new(true)).is_ok());
+}
+
+/// Reads at once take from the first one's start to the last one's end, whichever threads those are.
+#[test]
+fn reads_at_once_take_from_the_first_start_to_the_last_end() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let reads = [(at(5), at(20)), (at(2), at(9)), (at(3), at(30))];
+    assert_eq!(first_to_last(&reads), Duration::from_millis(28));
+    assert_eq!(first_to_last(&[]), Duration::ZERO);
 }
 
 /// The ways of an expert to and from a card are timed by one in the memory lent to it, where it has no place of

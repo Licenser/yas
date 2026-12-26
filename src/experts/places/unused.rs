@@ -13,7 +13,7 @@ use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::matrix::{Matrix, Region, Space};
 use crate::model_files::Location;
 use crate::stats::ExpertCount;
-use crate::threads::crew;
+use crate::threads::{self, crew};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -150,17 +150,19 @@ struct Part {
     len: usize,
 }
 
-/// How long reading `parts` takes, as many at once as the crew that reads a layer's experts has threads;
-/// no further one is read after `stop`.
+/// How long reading `parts` takes, as many at once as the crew that reads a layer's experts has threads
+/// and on CPUs beside the engine's core; no further one is read after `stop`.
 fn time(parts: &[Part], stop: &AtomicBool) -> io::Result<Duration> {
     let files = parts.iter().map(|part| File::open(&part.path));
     let files: Vec<File> = files.collect::<io::Result<_>>()?;
-    let threads = crew().threads().clamp(1, parts.len().max(1));
-    let (next, ready) = (AtomicUsize::new(0), Barrier::new(threads + 1));
-    let read = || -> io::Result<()> {
+    let count = crew().threads().clamp(1, parts.len().max(1));
+    let (next, ready) = (AtomicUsize::new(0), Barrier::new(count));
+    let read = || -> io::Result<(Instant, Instant)> {
+        threads::leave_engine_core();
         // Written to once, so that the reads take no new pages.
         let mut memory = vec![1; PIECE];
         ready.wait();
+        let began = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let turn = next.fetch_add(1, Ordering::Relaxed);
             let Some((part, file)) = parts.get(turn).zip(files.get(turn)) else {
@@ -168,16 +170,24 @@ fn time(parts: &[Part], stop: &AtomicBool) -> io::Result<Duration> {
             };
             file.read_exact_at(&mut memory[..part.len], part.at)?;
         }
-        Ok(())
+        Ok((began, Instant::now()))
     };
-    thread::scope(|scope| {
-        let readers: Vec<_> = (0..threads).map(|_| scope.spawn(read)).collect();
-        ready.wait();
-        let began = Instant::now();
-        let mut readers = readers.into_iter();
-        readers.try_for_each(|reader| reader.join().expect("a read that does not panic"))?;
-        Ok(began.elapsed())
-    })
+    let took = thread::scope(|scope| {
+        let readers: Vec<_> = (0..count).map(|_| scope.spawn(read)).collect();
+        let readers = readers.into_iter();
+        let took = readers.map(|reader| reader.join().expect("a read that does not panic"));
+        took.collect::<io::Result<Vec<_>>>()
+    });
+    Ok(first_to_last(&took?))
+}
+
+/// The time from the first start to the last end of `reads`, each a start and an end.
+fn first_to_last(reads: &[(Instant, Instant)]) -> Duration {
+    let began = reads.iter().map(|(began, _)| *began).min();
+    let ended = reads.iter().map(|(_, ended)| *ended).max();
+    began
+        .zip(ended)
+        .map_or(Duration::ZERO, |(began, ended)| ended - began)
 }
 
 impl Places<'_> {

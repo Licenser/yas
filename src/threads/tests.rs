@@ -1,4 +1,4 @@
-use super::{Cpu, Cpus, Crew, Told};
+use super::{Cpu, Cpus, Crew, Told, engine, keep_engine_core, leave_engine_core};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 fn cpus(ids: &[usize]) -> Vec<Cpu> {
     ids.iter().copied().map(Cpu).collect()
+}
+
+fn cpus_of(cores: &[core_affinity::CoreId]) -> Vec<Cpu> {
+    cores.iter().map(|core| Cpu(core.id)).collect()
 }
 
 fn told(cpu: usize, core: usize, speed: usize) -> Told {
@@ -38,6 +42,28 @@ fn the_machine_tells_its_cpus() {
         .map(|core| core.id)
         .collect();
     assert!(allowed.contains(&engine.0) && crew.iter().all(|cpu| allowed.contains(&cpu.0)));
+}
+
+/// A thread that the engine thread starts runs on the crew's cores once it has left the engine's, where
+/// there are any.
+#[test]
+fn a_thread_the_engine_starts_leaves_its_core() {
+    let allowed = || cpus_of(&core_affinity::get_core_ids().unwrap());
+    let started = thread::spawn(move || {
+        keep_engine_core();
+        let left = thread::spawn(move || {
+            leave_engine_core();
+            allowed()
+        });
+        (allowed(), left.join().unwrap())
+    });
+    let (kept, mut left) = started.join().unwrap();
+    let engine = engine();
+    assert_eq!(kept, engine.cpu.into_iter().collect::<Vec<_>>());
+    let mut others = engine.others.clone();
+    left.sort();
+    others.sort();
+    assert!(others.is_empty() || left == others);
 }
 
 /// The CPUs of up to 16 cores of one or two siblings, numbered together or apart, some of them
