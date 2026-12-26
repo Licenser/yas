@@ -3,6 +3,7 @@
 use indicatif::{DecimalBytes, HumanCount};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -18,7 +19,7 @@ use yas::api::{self, Load, Models, Refusal, Switch};
 use yas::calls::CallLog;
 use yas::catalog::{self, CatalogError, Catalogs, Item, Offer, SourceError};
 use yas::cli::{
-    self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Serving, Tuning,
+    self, CatalogOptions, Chosen, ChosenError, Command, Manage, Parts, Profiling, Serving, Tuning,
 };
 use yas::config::{self, ConfigError, Kept};
 use yas::console::Console;
@@ -37,6 +38,7 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
+use yas::profile::{Profile, ProfileError};
 use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
 use yas::sampler::Recommended;
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
     let done = match cli.command {
         Command::Run(serving) => run(&Arc::from(serving), &console),
         Command::Tune(tuning) => tune(&tuning),
+        Command::Profile(profiling) => profile(&profiling),
         Command::Manage(asked) => manage(asked, &console),
     };
     match done {
@@ -130,6 +133,10 @@ enum StartError {
     Log { path: PathBuf, source: io::Error },
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
+    #[error("cannot write {}: {source}", path.display())]
+    Output { path: PathBuf, source: io::Error },
     #[error("the settings do not hold what was timed")]
     Unkept,
     #[error("the engine thread stopped while loading the model")]
@@ -182,6 +189,25 @@ fn tune_for(model: &Chosen, kept: Kept) -> Result<Tuned, LoadError> {
     engine::know_tiles(&cards.0, &kept);
     opened.expect(&cards)?;
     Ok(engine::tune(&cards.0, kept))
+}
+
+/// Measures this machine with the model of `profiling`, and writes what it finds to a new file.
+fn profile(profiling: &Profiling) -> Result<(), StartError> {
+    let path = profiling.output();
+    let unwritten = |source| StartError::Output {
+        path: path.to_owned(),
+        source,
+    };
+    // Told before the measuring, which takes a while.
+    if path.exists() {
+        return Err(unwritten(ErrorKind::AlreadyExists.into()));
+    }
+    let chosen = profiling.chosen(cli::installed().as_ref())?;
+    let profile = Profile::take(&chosen.path, chosen.options.asked())?;
+    profile.write(path).map_err(unwritten)?;
+    println!("wrote {}", path.display());
+    println!("  yas sent it nowhere: look through it before you share it");
+    Ok(())
 }
 
 /// Does what is `asked` with the installed models and LoRAs, with downloads shown on `console`.

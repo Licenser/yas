@@ -52,6 +52,7 @@ pub use costs::Lanes;
 use half::f16;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
 pub use places::Planning;
+use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hint::spin_loop;
@@ -123,7 +124,8 @@ impl FirstTokens {
 const KEPT_PICKS: usize = 2;
 
 /// The share, from 0 to 1, of the range of a token's scores that the experts on the GPU gain.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct ExpertBonus(f32);
 
 /// Why a value is not an expert bonus.

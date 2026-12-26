@@ -601,6 +601,11 @@ impl Opened {
         self.lack
     }
 
+    /// The files that hold the model, and those of a drafter beside it.
+    pub(crate) fn files(&self) -> (&ModelFiles, Option<&ModelFiles>) {
+        (&self.files, self.drafter.as_ref())
+    }
+
     /// The files the model is read from, its own first.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.paths()

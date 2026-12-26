@@ -91,6 +91,23 @@ pub struct Tuning {
     options: ModelOptions,
 }
 
+/// The model to measure a machine with, and where to write what comes of it.
+#[derive(Debug, Args)]
+pub struct Profiling {
+    #[command(flatten)]
+    settings: Settings,
+
+    /// The name of an installed model, or a model's file.
+    model: PathBuf,
+
+    /// The file to write, which must not be there yet.
+    #[arg(value_name = "FILE", default_value = "yas-profile.json")]
+    output: PathBuf,
+
+    #[command(flatten)]
+    options: ModelOptions,
+}
+
 /// How the server listens, and the model it runs.
 #[derive(Debug, Args)]
 pub struct Serving {
@@ -142,6 +159,11 @@ pub enum Command {
     /// `yas run`, which otherwise times them between a model's first answers, starts with them. Takes the options of
     /// `yas run` that change which kernels run. Best with nothing else on the GPUs.
     Tune(Box<Tuning>),
+    /// Measures this machine with a model on it and writes what it finds to a file, which helps to make yas faster on
+    /// machines like it: hardware, sizes, options and times, but no prompts, answers, paths or names of users. yas
+    /// sends the file nowhere and leaves the settings as they are. Takes the options of `yas run` that change its
+    /// speed. Best with nothing else running.
+    Profile(Box<Profiling>),
     #[command(flatten)]
     Manage(Manage),
 }
@@ -811,6 +833,23 @@ impl Tuning {
         names
             .map(|name| self.options.switched(&name, installed))
             .collect()
+    }
+}
+
+impl Profiling {
+    /// The file to write.
+    #[must_use]
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    /// The model named.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelOptions::choose`].
+    pub fn chosen(&self, installed: Option<&Installed>) -> Result<Chosen, ChosenError> {
+        self.options.choose(&self.model, installed)
     }
 }
 

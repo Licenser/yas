@@ -4566,7 +4566,6 @@ impl Gpu {
     }
 
     /// The architecture of the GPU's kernels.
-    #[cfg(test)]
     pub(crate) fn architecture(&self) -> Architecture {
         self.architecture
     }

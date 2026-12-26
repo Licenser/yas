@@ -9,16 +9,19 @@ use crate::gpu::{Bytes, GpuError, Slice};
 use crate::sequence::{Part, Walk};
 use clap::ValueEnum;
 use half::f16;
+use serde::Serialize;
 
 /// How the values of kept keys and values are stored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 pub enum Precision {
     /// 16-bit floats.
     #[default]
     #[value(name = "f16")]
+    #[serde(rename = "f16")]
     Halves,
     /// 8-bit integers with a scale for every 32.
     #[value(name = "q8")]
+    #[serde(rename = "q8")]
     Bytes,
 }
 

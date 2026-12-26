@@ -1,0 +1,181 @@
+use super::machine::{Machine, Words};
+use super::{Options, Part, Weights, text};
+use crate::engine::Slots;
+use crate::gpu::{Bytes, Ordinal};
+use crate::lora::Source;
+use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model_files;
+use crate::model_files::NumberFormat;
+use crate::model_files::fixture::{model, spec};
+use proptest::collection::{btree_map, vec};
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+/// JSON of any shape, its numbers with few digits.
+fn values() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        (-999_i32..1000, -9..9_i32).prop_map(|(n, to)| Value::from(f64::from(n) * 10_f64.powi(to))),
+        "\\PC{0,40}".prop_map(Value::from),
+    ];
+    leaf.prop_recursive(4, 64, 8, |of| {
+        prop_oneof![
+            vec(of.clone(), 0..8).prop_map(Value::from),
+            btree_map("\\PC{0,20}", of, 0..8).prop_map(|of| of.into_iter().collect()),
+        ]
+    })
+}
+
+proptest! {
+    /// The text reads back as what it is of, with each number as short as is told.
+    #[test]
+    fn the_text_reads_back(value in values()) {
+        let read: Value = serde_json::from_str(&text::of(value.clone())).unwrap();
+        prop_assert_eq!(read, text::rounded(value));
+    }
+
+    /// Whatever the system calls a thing, the file gets no path or long text of it.
+    #[test]
+    fn words_hold_no_paths(told in "\\PC{0,200}") {
+        let words = serde_json::to_value(Words::of(&told)).unwrap();
+        let words = words.as_str().unwrap();
+        prop_assert!(words.len() <= 64 && !words.contains(['/', '\\', '"', '~', ':']), "{words}");
+    }
+}
+
+/// Every option that names a file is told without its name.
+#[test]
+fn options_tell_no_paths() {
+    let secret = "/home/me/secret.gguf";
+    let asked = Asked {
+        tables: vec![secret.into()],
+        loras: vec![Source {
+            path: secret.into(),
+            scale: 1.0,
+        }],
+        cards: Vec::new(),
+        expert_profile: Some(secret.into()),
+        profiles: Some(secret.into()),
+        expert_ram: Some(Bytes(1 << 30)),
+        free_memory: None,
+        expert_bonus: None,
+        drafts: Some(Drafts {
+            from: DraftSource::File(secret.into()),
+            full_precision: false,
+            card: Some(Ordinal(1)),
+        }),
+        slots: Slots(NonZeroUsize::MIN),
+        max_context: None,
+        cache_ram: None,
+        cache_precision: None,
+        f16_products: true,
+        rounded_connections: false,
+        #[cfg(feature = "share-weights")]
+        shared_weights: Some(secret.into()),
+    };
+    let told = serde_json::to_value(Options::of(&asked)).unwrap();
+    assert!(!told.to_string().contains("secret"), "{told}");
+    assert_eq!(told["tables"], 1);
+    assert_eq!(told["loras"], 1);
+    assert_eq!(told["expert_profile"], true);
+    assert_eq!(told["expert_ram_bytes"], 1 << 30);
+    let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
+    assert_eq!(told["drafts"], drafts);
+}
+
+/// A machine with two fast cores of two threads that share a cache, and a slow one of one thread with its own, is
+/// told as its system describes it, and what a system does not say is left out.
+#[test]
+fn a_machine_is_told_by_its_kinds_of_cores() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "etc/os-release",
+        "NAME=\"My own\"\nID=ubuntu\nVERSION_ID=\"26.04\"\n",
+    );
+    write("proc/sys/kernel/osrelease", "7.0.0-48-built-by-me\n");
+    write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: A CPU @ 3 GHz\nflags\t\t: fpu avx2 f16c\n",
+    );
+    write("proc/meminfo", "MemTotal:       1024 kB\n");
+    fs::create_dir_all(root.path().join("sys/devices/system/node/node0")).unwrap();
+    for (cpu, threads, clock, shared) in [
+        (0, "0,3", "5000", "0-1,3-4"),
+        (1, "1,4", "5000", "0-1,3-4"),
+        (2, "2", "3000", "2"),
+        (3, "0,3", "5000", "0-1,3-4"),
+        (4, "1,4", "5000", "0-1,3-4"),
+    ] {
+        let folder = format!("sys/devices/system/cpu/cpu{cpu}");
+        write(&format!("{folder}/topology/thread_siblings_list"), threads);
+        write(&format!("{folder}/cpufreq/cpuinfo_max_freq"), clock);
+        write(&format!("{folder}/cache/index2/size"), "512K");
+        write(&format!("{folder}/cache/index3/size"), "16384K\n");
+        write(&format!("{folder}/cache/index3/shared_cpu_list"), shared);
+    }
+    let told = serde_json::to_value(Machine::under(root.path())).unwrap();
+    assert_eq!(told["system"], "ubuntu");
+    assert_eq!(told["system_version"], "26.04");
+    assert_eq!(told["kernel"], "7.0.0");
+    assert_eq!(told["cpu"], "A CPU @ 3 GHz");
+    assert_eq!(told["instruction_sets"], json!(["avx2", "f16c"]));
+    assert_eq!(told["memory_nodes"], 1);
+    assert_eq!(told["memory_bytes"], 1 << 20);
+    let cores = |count, khz, threads, sharing| json!({"count": count, "most_khz": khz, "threads": threads, "cache_bytes": 16 << 20, "cores_a_cache": sharing});
+    assert_eq!(
+        told["cores"],
+        json!([cores(2, 5000, 2, 2), cores(1, 3000, 1, 1)])
+    );
+    let nothing = Machine::under(Path::new("/nowhere"));
+    assert_eq!(nothing, Machine::default());
+}
+
+/// Tensors are counted by what they are for and their type, and files alike in names, types and dimensions share a
+/// layout whatever their weights are.
+#[test]
+fn weights_are_told_by_part_and_type() {
+    let files = |byte: u8, rows: u64| {
+        let tensor = |name: &str, kind: NumberFormat, dims: &[u64]| {
+            let values: u64 = dims.iter().product();
+            let layout = kind.layout();
+            let bytes = usize::try_from(values).unwrap() / layout.block * layout.bytes;
+            spec(name, kind, dims, vec![byte; bytes])
+        };
+        let metadata = (
+            "general.architecture".to_owned(),
+            model_files::Value::String("qwen4exp".to_owned()),
+        );
+        let tensors = [
+            tensor("token_embd.weight", NumberFormat::F32, &[4, rows]),
+            tensor("blk.0.ffn_up_exps.weight", NumberFormat::F32, &[4, 4, 2]),
+            tensor("blk.1.ffn_up_exps.weight", NumberFormat::F32, &[4, 4, 2]),
+            tensor("blk.0.attn_q.weight", NumberFormat::F16, &[4, 4]),
+        ];
+        Weights::of(&model(&[metadata], &tensors)).unwrap()
+    };
+    let told = files(1, 8);
+    let alike: Vec<_> = (told.tensors.iter())
+        .map(|of| (of.part, of.kind, of.count, of.bytes))
+        .collect();
+    assert_eq!(
+        alike,
+        [
+            (Part::Experts, NumberFormat::F32, 2, Bytes(256)),
+            (Part::Tables, NumberFormat::F32, 1, Bytes(128)),
+            (Part::Dense, NumberFormat::F16, 1, Bytes(32)),
+        ]
+    );
+    assert_eq!(told.layout.len(), 16);
+    assert_eq!(told.layout, files(2, 8).layout);
+    assert_ne!(told.layout, files(1, 9).layout);
+}
