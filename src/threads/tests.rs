@@ -4,6 +4,7 @@ use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -116,6 +117,23 @@ proptest! {
         let crew = Crew::new(&cpus(&(1..=workers).collect::<Vec<_>>()));
         let doubled = crew.map(items.clone(), |item| u64::from(item) * 2);
         prop_assert_eq!(doubled, items.iter().map(|&item| u64::from(item) * 2).collect::<Vec<_>>());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Each item is dropped once, on a crew of any size, also where a task panics.
+    #[test]
+    fn items_are_dropped_once(workers in 0_usize..4, count in 0_usize..200, panics in 0_usize..400) {
+        let crew = Crew::new(&cpus(&(1..=workers).collect::<Vec<_>>()));
+        let held = Arc::new(());
+        let items = (0..count).map(|i| (i, Arc::clone(&held))).collect();
+        let job = panic::catch_unwind(AssertUnwindSafe(|| {
+            crew.for_each(items, |(i, _item): (usize, Arc<()>)| assert_ne!(i, panics));
+        }));
+        prop_assert_eq!(job.is_err(), panics < count);
+        prop_assert_eq!(Arc::strong_count(&held), 1);
     }
 }
 

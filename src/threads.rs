@@ -257,6 +257,35 @@ struct Shared {
 #[repr(align(128))]
 struct Line<T>(T);
 
+/// A job's items, each taken out by the thread that claims its task.
+struct Items<T> {
+    /// Their memory, in a vector of length 0 so that each is dropped by the thread that took it.
+    memory: Vec<T>,
+    count: usize,
+}
+
+// SAFETY: threads share the items only to move each out, once.
+unsafe impl<T: Send> Sync for Items<T> {}
+
+impl<T> Items<T> {
+    fn new(mut memory: Vec<T>) -> Self {
+        let count = memory.len();
+        // SAFETY: every vector may be shortened to no elements.
+        unsafe { memory.set_len(0) };
+        Self { memory, count }
+    }
+
+    /// Moves out the item at `index`.
+    ///
+    /// # Safety
+    ///
+    /// `index` is below `count`, and taken only once.
+    unsafe fn take(&self, index: usize) -> T {
+        // SAFETY: the vector held an item there, which no one else moves out.
+        unsafe { self.memory.as_ptr().add(index).read() }
+    }
+}
+
 /// Keeps the crew looking for jobs until dropped.
 pub struct Awake<'c>(&'c Crew);
 
@@ -318,25 +347,17 @@ impl Crew {
     /// # Panics
     ///
     /// As [`Crew::for_each`], and when `beside` panics, once the crew's threads are out of the
-    /// job.
+    /// job; items that no thread took by then are leaked.
     pub fn for_each_beside<T: Send, R>(
         &self,
         items: Vec<T>,
         task: impl Fn(T) + Sync,
         beside: impl FnOnce() -> R,
     ) -> R {
-        let items: Vec<Mutex<Option<T>>> = items
-            .into_iter()
-            .map(|item| Mutex::new(Some(item)))
-            .collect();
-        let task = |i: usize| {
-            let item = items[i]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            task(item.expect("each task runs once"));
-        };
-        self.run_beside(items.len(), &task, beside)
+        let items = Items::new(items);
+        // SAFETY: a job runs each task below its count once.
+        let task = |i: usize| task(unsafe { items.take(i) });
+        self.run_beside(items.count, &task, beside)
     }
 
     /// `task` of each of `items`, in their order, each run as [`Crew::for_each`] runs it.
@@ -375,7 +396,7 @@ impl Crew {
         Awake(self)
     }
 
-    /// Runs `task(i)` for each `i` below `count`, as [`Crew::for_each_beside`] does.
+    /// Runs `task(i)` once for each `i` below `count`, as [`Crew::for_each_beside`] does.
     fn run_beside<R>(&self, count: usize, task: Task, beside: impl FnOnce() -> R) -> R {
         if count == 0 {
             return beside();
