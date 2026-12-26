@@ -33,6 +33,7 @@ constexpr int PART_SQUARES = 2;
 constexpr int PART_SUMS = PART_SQUARES + COEFFICIENTS;
 
 // Most tokens a block of `hyper_post_parts` takes, and the warps of its blocks.
+// TODO: time a few tokens in warps of their own: one after another, each further one takes a launch 0.5 us on an A40.
 constexpr int PART_RUN = 96, PART_WARPS = 4;
 
 // Lanes HALF apart give each other the half of their first 2 HALF values that the other keeps, and
