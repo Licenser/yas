@@ -3,7 +3,7 @@ use super::{
     bytes,
 };
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
-use crate::gpu::{Buffer, Each, Gpu};
+use crate::gpu::{Buffer, Each, Forms, Gpu};
 use half::f16;
 use std::sync::LazyLock;
 
@@ -421,11 +421,11 @@ fn attends_in_groups(
         let per = AttentionKernels::unit(group).unwrap();
         kernels.share_blocks(&mask, tokens, start, per).unwrap()
     });
-    let attended = |stored, gates, in_halves| {
+    let attended = |stored, gates, reads| {
         if let Some(shared) = &shared {
             let both = (&queries.slice(..), stored);
             return kernels
-                .attend_shared(both, grouped, start, gates, shared, in_halves)
+                .attend_shared(both, grouped, start, gates, shared, reads == Forms::HALVES)
                 .unwrap();
         }
         kernels
@@ -436,7 +436,7 @@ fn attends_in_groups(
                 gates,
                 part,
                 picks.as_ref(),
-                in_halves,
+                reads,
             )
             .unwrap()
     };
@@ -445,11 +445,11 @@ fn attends_in_groups(
     );
     let floats = |x: &Buffer<f32>| gpu.download(x).unwrap();
     let stored = Stored::Halves([&keys, &cache]);
-    let got = floats(&attended(stored, None, false).into_floats());
+    let got = floats(&attended(stored, None, Forms::FLOATS).into_floats());
     assert_close(&got, &ungated, 2e-3, &format!("{what}, ungated"));
-    let got = floats(&attended(stored, Some(gates), false).into_floats());
+    let got = floats(&attended(stored, Some(gates), Forms::FLOATS).into_floats());
     assert_close(&got, &want, 2e-3, &what);
-    let rounded = attended(stored, Some(gates), true);
+    let rounded = attended(stored, Some(gates), Forms::HALVES);
     let rounded = rounded.tokens().halves().unwrap();
     let own = gpu.download(rounded).unwrap();
     assert!(own == halves(&got), "{what}, in f16");
@@ -458,7 +458,7 @@ fn attends_in_groups(
         Stored::Bytes([&packed[0], &packed[1]]),
         Stored::Halves([&unpacked[0], &unpacked[1]]),
     ]
-    .map(|stored| floats(&attended(stored, Some(gates), false).into_floats()));
+    .map(|stored| floats(&attended(stored, Some(gates), Forms::FLOATS).into_floats()));
     assert!(from_bytes == from_halves, "{what}, over rows in 8 bits");
 }
 
@@ -656,7 +656,8 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
         for part in [None, Some(32), Some(64)] {
             let attended = |picks| {
                 let both = (&queries.slice(..), Stored::Halves([&keys, &cache]));
-                let out = kernels.attend_split(both, grouped, start, None, part, picks, false);
+                let out =
+                    kernels.attend_split(both, grouped, start, None, part, picks, Forms::FLOATS);
                 gpu.download(&out.unwrap().into_floats()).unwrap()
             };
             assert!(
@@ -666,7 +667,8 @@ fn lists_of_every_row_give_the_bits_of_every_row() {
             // The last token alone, which attends as if its list held every row.
             let own = queries.slice((tokens - 1) * heads * dim..);
             let both = (&own, Stored::Halves([&keys, &cache]));
-            let alone = kernels.attend_split(both, grouped, rows - 1, None, part, None, false);
+            let alone =
+                kernels.attend_split(both, grouped, rows - 1, None, part, None, Forms::FLOATS);
             let alone = gpu.download(&alone.unwrap().into_floats()).unwrap();
             assert!(
                 alone == attended(None)[(tokens - 1) * heads * dim..],
@@ -736,8 +738,15 @@ fn long_passes_give_the_bits_of_short_ones() {
             assert!(!in_registers(kernels, stored, grouped, 8));
             let attended = |first: usize, count: usize| {
                 let own = queries.slice(first * width..(first + count) * width);
-                let out =
-                    kernels.attend_split((&own, stored), grouped, first, None, None, None, false);
+                let out = kernels.attend_split(
+                    (&own, stored),
+                    grouped,
+                    first,
+                    None,
+                    None,
+                    None,
+                    Forms::FLOATS,
+                );
                 gpu.download(&out.unwrap().into_floats()).unwrap()
             };
             let short = (0..tokens).step_by(8).flat_map(|first| attended(first, 8));

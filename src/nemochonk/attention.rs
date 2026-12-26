@@ -219,9 +219,9 @@ impl<'a> Attention<'a> {
             return Ok(Written::Floats(each));
         }
         // TODO: let the attention write the int8 rows `out` reads, which a launch of its own makes.
-        let halves = self.out.takes_halves(gpu, tokens);
+        let reads = self.out.reads(gpu, tokens);
         let queries = queries.slice(..);
-        k.attend(&queries, stored, heads, start, None, picks, halves)
+        k.attend(&queries, stored, heads, start, None, picks, reads)
     }
 }
 

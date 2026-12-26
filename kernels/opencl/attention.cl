@@ -259,13 +259,13 @@ inline int rows_of(int position, bool picks, int picked, int block_rows) {
     return picks ? picked * block_rows + (position + 1) % block_rows : position + 1;
 }
 
-// Leaves the `count` dims from `first` on, `o`, of an attention's head `at` of the pass: without `parts` in `out`, over
-// `sum` and gated by the sigmoid of the head's gate where there are `gates`; else in the block's split of `parts`, after
-// `most` and `sum`.
+// Leaves the `count` dims from `first` on, `o`, of an attention's head `at` of the pass: without a `slot` in `out`, over
+// `sum` and gated by the sigmoid of the head's gate where there are `gates`; else in that slot of a part, after `most`
+// and `sum`.
 inline void leave_head(const float* o, int count, int first, float most, float sum, size_t at,
                        __global const float* gates, int gate_stride, int gate_offset, Written out,
-                       __global float* parts) {
-    if (parts == 0) {
+                       __global float* slot) {
+    if (slot == 0) {
         const float inverse = 1.0f / sum;
         const size_t to = at * GROUP_DIM + first;
         #pragma unroll
@@ -278,7 +278,6 @@ inline void leave_head(const float* o, int count, int first, float most, float s
             put_pair(out, to + i, o[i] * inverse * by.x, o[i + 1] * inverse * by.y);
         }
     } else {
-        __global float* slot = parts + (at * gridDim_z + blockIdx_z) * (GROUP_DIM + 2);
         if (first == 0) {
             slot[0] = most;
             slot[1] = sum;
@@ -425,7 +424,9 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
     if (t > last || tid / 2 >= taken) {
         return;
     }
-    leave_head(o, HALF_D, side * HALF_D, most, sum, (size_t)t * heads + head, gates, gate_stride, gate_offset, out, parts);
+    const size_t at = (size_t)t * heads + head;
+    __global float* const slot = parts != 0 ? parts + (at * gridDim_z + blockIdx_z) * (GROUP_DIM + 2) : 0;
+    leave_head(o, HALF_D, side * HALF_D, most, sum, at, gates, gate_stride, gate_offset, out, slot);
 #undef D
 #undef T
 #undef HALF_D
@@ -534,7 +535,9 @@ inline void attend_lists_block(__local ushort (*ks)[GROUP_DIM], __local ushort (
         sum = sum * fade + added;
     }
     if (query + summed < group) {
-        leave_head(o, DIMS_EACH, first_dim, most, sum, nth_head + summed, gates, gate_stride, gate_offset, out, parts);
+        const size_t at = nth_head + summed;
+        __global float* const slot = parts != 0 ? parts + (at * gridDim_z + blockIdx_z) * (GROUP_DIM + 2) : 0;
+        leave_head(o, DIMS_EACH, first_dim, most, sum, at, gates, gate_stride, gate_offset, out, slot);
     }
 #undef D
 #undef T

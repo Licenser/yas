@@ -1926,7 +1926,7 @@ impl<'a> Model<'a> {
             start,
             gates,
             picks,
-            out.takes_halves(gpu, tokens),
+            out.reads(gpu, tokens),
         )
     }
 

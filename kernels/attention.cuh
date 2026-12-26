@@ -328,14 +328,14 @@ struct ByteHeads {
 };
 
 // A warp's lanes of an attention's row `i` of the two each holds: leaves the 8 dims from `8 * (first + j)` on of
-// each column j of `o` for head `at` of the pass. Without `parts` they go to `out`, over `sum` and gated by the
-// sigmoid of the head's gate where there are `gates`; else to the block's split of `parts`, after `most` and `sum`.
+// each column j of `o` for head `at` of the pass. Without a `slot` they go to `out`, over `sum` and gated by the
+// sigmoid of the head's gate where there are `gates`; else to that slot of a part, after `most` and `sum`.
 template <int COLUMNS>
 __device__ __forceinline__ void leave_head(const float (&o)[COLUMNS][4], int i, int first, float most, float sum,
                                            size_t at, const float* gates, int gate_stride, int gate_offset, Written out,
-                                           float* parts) {
+                                           float* slot) {
     const int tq = threadIdx.x & 3;
-    if (parts == nullptr) {
+    if (slot == nullptr) {
         const float inverse = 1.0f / sum;
         const float* gate = gates != nullptr ? gates + at * gate_stride + gate_offset : nullptr;
         const size_t to = at * GROUP_DIM;
@@ -350,7 +350,6 @@ __device__ __forceinline__ void leave_head(const float (&o)[COLUMNS][4], int i, 
             }
         }
     } else {
-        float* slot = parts + (at * gridDim.z + blockIdx.z) * (GROUP_DIM + 2);
         if (first == 0 && tq == 0) {
             slot[0] = most;
             slot[1] = sum;
@@ -605,7 +604,8 @@ __device__ __forceinline__ void attend_groups_block(int group, const __half* que
             continue;
         }
         const size_t at = static_cast<size_t>(token[i]) * heads + kv * group + in_token;
-        leave_head(o, i, 0, most[i], sum[i], at, gates, gate_stride, gate_offset, out, parts);
+        float* const slot = parts != nullptr ? parts + (at * gridDim.z + blockIdx.z) * (GROUP_DIM + 2) : nullptr;
+        leave_head(o, i, 0, most[i], sum[i], at, gates, gate_stride, gate_offset, out, slot);
     }
 }
 
@@ -801,7 +801,9 @@ __device__ __forceinline__ void attend_lists_block(const __half* queries, Heads 
         sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
         const int r = g + 8 * i;
         if (query + r < group) {
-            leave_head(o, i, COLUMNS * warp, most[i], sum[i], nth_head + r, gates, gate_stride, gate_offset, out, parts);
+            const size_t at = nth_head + r;
+            float* const slot = parts != nullptr ? parts + (at * gridDim.z + blockIdx.z) * (GROUP_DIM + 2) : nullptr;
+            leave_head(o, i, COLUMNS * warp, most[i], sum[i], at, gates, gate_stride, gate_offset, out, slot);
         }
     }
 }

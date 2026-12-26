@@ -9,7 +9,7 @@ mod tests;
 
 use crate::backend::{AttendHeld, Attention, AttentionShared};
 use crate::gpu::{
-    Arg, Buffer, DeviceRepr, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View,
+    Arg, Buffer, DeviceRepr, Forms, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View,
 };
 use crate::products::{Written, WrittenAt};
 use crate::rows::{blocks, int};
@@ -617,7 +617,7 @@ impl<'g> AttentionKernels<'g> {
 
     /// Each token's `queries`, as `heads` says, attending over the rows of `stored` up to its own,
     /// `start + token`, those of the blocks it picks where `picked` is given; its output gated where
-    /// `gates` are given, and in f16 where `halves`.
+    /// `gates` are given, and in the form that `reads` names, or in f32.
     ///
     /// # Errors
     ///
@@ -628,7 +628,7 @@ impl<'g> AttentionKernels<'g> {
     /// When heads are not 256 wide or the key heads do not divide them, the rows end before the last
     /// token's, or the picks or gates are of other tokens or the mask of fewer rows.
     #[allow(clippy::too_many_arguments)]
-    pub fn attend(
+    pub(crate) fn attend(
         &self,
         queries: &View<f16>,
         stored: Stored,
@@ -636,7 +636,7 @@ impl<'g> AttentionKernels<'g> {
         start: usize,
         gates: Option<Gates>,
         picked: Option<&Picks>,
-        halves: bool,
+        reads: Forms,
     ) -> Result<Written, GpuError> {
         let tokens = queries.len() / (heads.queries * heads.dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
@@ -647,6 +647,7 @@ impl<'g> AttentionKernels<'g> {
             && tokens.div_ceil(per) * heads.keys * SPLITS >= processors
         {
             let shared = self.share_blocks(mask, tokens, start, per)?;
+            let halves = reads == Forms::HALVES;
             return self.attend_shared((queries, stored), heads, start, gates, &shared, halves);
         }
         let part = (blocks < processors).then(|| {
@@ -655,7 +656,7 @@ impl<'g> AttentionKernels<'g> {
                 .div_ceil(splits)
                 .next_multiple_of(GROUP_KEYS)
         });
-        self.attend_split((queries, stored), heads, start, gates, part, picked, halves)
+        self.attend_split((queries, stored), heads, start, gates, part, picked, reads)
     }
 
     /// [`Self::attend`] for a few tokens, each in launches of its own, so that its outputs have the bits
@@ -707,7 +708,7 @@ impl<'g> AttentionKernels<'g> {
                 Some(Picks::Mask(_)) => panic!("a list for each token"),
             };
             let (mine, picked) = (queries.slice(own(width)), picked.as_ref());
-            let one = self.attend(&mine, stored, heads, at, gates, picked, false)?;
+            let one = self.attend(&mine, stored, heads, at, gates, picked, Forms::FLOATS)?;
             let mut rows = attended.slice_mut(own(width));
             self.gpu.copy_into(&one.into_floats().slice(..), &mut rows)
         })?;
@@ -885,7 +886,7 @@ impl<'g> AttentionKernels<'g> {
         gates: Option<Gates>,
         part: Option<usize>,
         picked: Option<&Picks>,
-        halves: bool,
+        reads: Forms,
     ) -> Result<Written, GpuError> {
         let Heads {
             queries: heads,
@@ -906,6 +907,7 @@ impl<'g> AttentionKernels<'g> {
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
         assert!(splits <= MOST_PARTS, "parts that the merge takes");
+        let halves = reads == Forms::HALVES;
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
         let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * head_dim, halves) }?;
         let slots = tokens * heads * splits * (GROUP_DIM + 2);
