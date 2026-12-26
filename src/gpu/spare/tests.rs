@@ -134,6 +134,32 @@ fn steps(depth: usize) -> BoxedStrategy<Vec<Step>> {
 }
 
 proptest! {
+    /// Passes of two kinds that take turns, as a model's and its drafts' do, find all their memory in
+    /// what was freed before once each kind has run, and nothing kept is freed.
+    #[test]
+    fn passes_of_two_kinds_in_turn_take_the_memory_of_those_before(
+        kinds in prop::array::uniform2(prop::collection::vec(1_usize..5, 0..12)),
+    ) {
+        let (mut kept, mut made) = (Kept::default(), 0);
+        for (turn, sizes) in kinds.iter().cycle().take(8).enumerate() {
+            let unused = kept.turn().into_values().flatten().count();
+            prop_assert_eq!(unused, 0, "memory freed at turn {}", turn);
+            let before = made;
+            let mut live = Vec::new();
+            for &bytes in sizes {
+                let at = kept.take(Bytes(bytes)).unwrap_or_else(|| {
+                    made += 1;
+                    made
+                });
+                live.push((Bytes(bytes), at));
+            }
+            prop_assert!(turn < kinds.len() || made == before, "memory made at turn {turn}");
+            for (bytes, at) in live {
+                kept.keep(bytes, at);
+            }
+        }
+    }
+
     /// A kernel takes no memory that work it does not wait for uses, and an upload none that the capture it
     /// goes ahead of uses; after the launches, all memory freed is there for the next work.
     #[test]

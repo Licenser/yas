@@ -766,7 +766,7 @@ impl Spare {
         }
     }
 
-    /// Starts a pass, freeing what the pass before went without.
+    /// Starts a pass, freeing what the two passes before went without.
     fn open(&mut self) {
         let unused = self.kept.turn();
         self.free(unused);

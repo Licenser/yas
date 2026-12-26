@@ -2844,10 +2844,10 @@ fn a_pass_takes_the_memory_it_freed_again() {
     }
 }
 
-/// Memory a pass frees stays for the next pass, and is freed once a pass goes without it or a pass
+/// Memory a pass frees stays for the next two passes, and is freed once both go without it or a pass
 /// of many tokens comes.
 #[test]
-fn spare_memory_lasts_a_pass_unused() {
+fn spare_memory_lasts_two_passes_unused() {
     for gpu in own_with_stand_ins() {
         let spare = || gpu.spare.lock().unwrap().kept.bytes();
         let pass = |free: bool| {
@@ -2861,10 +2861,12 @@ fn spare_memory_lasts_a_pass_unused() {
         assert_eq!(spare(), Bytes(0), "kept only in passes");
         pass(true);
         assert_eq!(spare(), Bytes(4000), "kept for the next pass");
+        for _ in 0..2 {
+            pass(false);
+            assert_eq!(spare(), Bytes(4000), "kept through a pass");
+        }
         pass(false);
-        assert_eq!(spare(), Bytes(4000), "kept through a pass");
-        pass(false);
-        assert_eq!(spare(), Bytes(0), "freed after a pass without it");
+        assert_eq!(spare(), Bytes(0), "freed after two passes without it");
         pass(true);
         gpu.free_spare();
         assert_eq!(spare(), Bytes(0), "freed for many tokens");

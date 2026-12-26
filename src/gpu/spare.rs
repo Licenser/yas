@@ -5,7 +5,7 @@ mod tests;
 
 use crate::gpu::Bytes;
 use std::collections::BTreeMap;
-use std::mem;
+use std::{iter, mem};
 
 /// GPU memory freed, by size.
 pub(super) type Freed = BTreeMap<Bytes, Vec<u64>>;
@@ -27,8 +27,9 @@ fn pop(kept: &mut Freed, bytes: Bytes) -> Option<u64> {
 pub(super) struct Kept {
     /// Freed in the running pass.
     now: Freed,
-    /// Freed in the pass before, for the running pass to take.
-    before: Freed,
+    /// Freed in the two passes before, the latest first, for the running pass to take: a model's passes
+    /// and its drafts' take turns.
+    before: [Freed; 2],
     /// Freed while work is captured, for the captured work alone until its launch.
     held: Option<Freed>,
     /// Freed while work runs beside other work, for the work queued after both.
@@ -39,9 +40,11 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    /// Starts a pass; gives what the pass before went without.
+    /// Starts a pass; gives what the two passes before went without.
     pub(super) fn turn(&mut self) -> Freed {
-        mem::replace(&mut self.before, mem::take(&mut self.now))
+        let [latest, unused] = mem::take(&mut self.before);
+        self.before = [mem::take(&mut self.now), latest];
+        unused
     }
 
     /// Memory of `bytes` for the work queued or captured next.
@@ -52,7 +55,8 @@ impl Kept {
 
     /// [`Kept::take`], of memory the work captured has not used, which its uploads write first.
     pub(super) fn take_ahead(&mut self, bytes: Bytes) -> Option<u64> {
-        pop(&mut self.now, bytes).or_else(|| pop(&mut self.before, bytes))
+        let mut kept = iter::once(&mut self.now).chain(&mut self.before);
+        kept.find_map(|kept| pop(kept, bytes))
     }
 
     /// Keeps the memory of `bytes` at `at`, which the work queued or captured last may still use.
@@ -106,8 +110,9 @@ impl Kept {
     }
 
     /// Takes all the memory that the next work may take.
-    pub(super) fn drain(&mut self) -> [Freed; 2] {
-        [mem::take(&mut self.now), mem::take(&mut self.before)]
+    pub(super) fn drain(&mut self) -> [Freed; 3] {
+        let [latest, earlier] = mem::take(&mut self.before);
+        [mem::take(&mut self.now), latest, earlier]
     }
 
     /// Gives all the memory kept to the next work, whatever still runs beside other work or is captured.
@@ -122,7 +127,7 @@ impl Kept {
     /// The memory the next work may take.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> Bytes {
-        let kept = self.now.iter().chain(&self.before);
+        let kept = iter::once(&self.now).chain(&self.before).flatten();
         Bytes(
             kept.map(|(Bytes(bytes), memory)| bytes * memory.len())
                 .sum(),
