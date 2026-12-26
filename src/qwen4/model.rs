@@ -412,13 +412,17 @@ impl<'a> Model<'a> {
         };
         let delta = Delta::new(gpu, config.delta, rules)?;
         let tensors = Tensors::new(files).with_loras(loras);
+        let ngrams = Self::ngrams(&config);
+        let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
+        let mut table = LookupTable::new(table, config.ple.heads);
+        if !files.stays_unread() {
+            lookup::begin(files, [&mut table]);
+        }
         let few = Arc::new(gpu.upload(&[1.0_f32; FEW])?);
         let layers = (config.layers.iter().enumerate())
             .map(|(l, &mixer)| Self::layer(&tensors, &config, l, mixer, gpu, &few))
             .collect::<Result<Vec<_>, LoadError>>()?;
-        let ngrams = Self::ngrams(&config);
         let embedding = tensors.embedding("token_embd.weight", config.dim)?;
-        let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
         let vocab = embedding.rows();
         let next = match config.next.filter(|_| drafts) {
             Some(mixer) => Some(Self::next(&tensors, &config, mixer, gpu, &few)?),
@@ -433,7 +437,7 @@ impl<'a> Model<'a> {
             kernels,
             delta,
             embedding,
-            table: LookupTable::new(table, config.ple.heads),
+            table,
             layers,
             next,
             gpu,

@@ -357,6 +357,11 @@ impl ModelFiles {
         thread.spawn(read).ok()
     }
 
+    /// The size of the model's files.
+    pub(crate) fn size(&self) -> Bytes {
+        Bytes(self.files.iter().map(|file| file.map.len()).sum())
+    }
+
     /// The model's metadata, from its first file.
     #[must_use]
     pub fn metadata(&self) -> &Metadata {

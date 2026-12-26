@@ -516,6 +516,10 @@ impl<'a> Model<'a> {
         let mut blocks = (0..config.layers.len())
             .map(|layer| Block::load(&loader, layer, ngrams.as_ref()))
             .collect::<Result<Vec<_>, LoadError>>()?;
+        if !files.stays_unread() {
+            let engrams = blocks.iter_mut().filter_map(|block| block.engram.as_mut());
+            lookup::begin(files, engrams.map(Engram::table_mut));
+        }
         for block in &mut blocks {
             places.join(files, block.layer, &mut block.moe, config.runs(block.layer));
         }

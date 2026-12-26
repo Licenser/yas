@@ -1,5 +1,5 @@
 use super::{
-    Cache, Lookup, LookupTable, embeddings, embeddings_on_gpu, reading_ahead, settle_in,
+    Cache, Lookup, LookupTable, begin_in, embeddings, embeddings_on_gpu, reading_ahead, settle_in,
     streams_on_gpu,
 };
 use crate::gpu::each_architecture;
@@ -25,24 +25,31 @@ static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
 });
 
 /// A model's tables are all read into memory where half of what is free holds them together, else none
-/// is.
+/// is; beside the load that takes room for the rest of the files too.
 #[test]
 fn tables_are_in_memory_where_half_of_it_holds_them_all() {
     let table = |name| spec(name, NumberFormat::F32, &[4, 2], vec![0; 32]);
     let files = model(&[], &["a", "b"].map(table));
     let both = 2 * 32;
-    for (free, on_disk) in [
-        (Some(2 * both), false),
-        (Some(2 * both - 1), true),
-        (None, true),
+    let rest = files.size().0 - both;
+    for (early, free, on_disk) in [
+        (None, Some(2 * both), false),
+        (None, Some(2 * both - 1), true),
+        (None, None, true),
+        (Some(rest + 2 * both), None, false),
+        (Some(rest + 2 * both - 1), None, true),
     ] {
         let mut tables = ["a", "b"].map(|name| {
             let bytes = files.tensor(name).unwrap().mapped().unwrap();
             LookupTable::new(Table::new(NumberFormat::F32, &[4, 2], bytes).unwrap(), 1)
         });
+        begin_in(early.map(Bytes), &files, &mut tables);
         settle_in(free.map(Bytes), &files, &mut tables);
         let left = tables.each_ref().map(LookupTable::on_disk);
-        assert_eq!(left, [on_disk; 2], "{free:?} free");
+        assert_eq!(
+            left, [on_disk; 2],
+            "{early:?} free before the load, {free:?} after"
+        );
     }
 }
 

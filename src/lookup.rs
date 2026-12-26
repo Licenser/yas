@@ -194,10 +194,46 @@ impl<'a> LookupTable<'a> {
     }
 }
 
-/// Reads `tables`, all that a model in `files` looks rows up in, into memory beside its work, where they
-/// take at most half of what is free. Elsewhere they stay on disk but for the rows that text often reads,
-/// and the threads of [`reading_ahead`] start, so that a caller that later keeps to one CPU leaves them
-/// the others.
+/// Starts to read `tables`, all that a model in `files` looks rows up in, into memory beside its load,
+/// where [`settle`] would find memory for them were the rest of the files in memory too.
+pub fn begin<'t, 'a: 't>(
+    files: &ModelFiles,
+    tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
+) {
+    begin_in(host::available(), files, tables);
+}
+
+/// [`begin`] with `free` bytes of memory.
+fn begin_in<'t, 'a: 't>(
+    free: Option<Bytes>,
+    files: &ModelFiles,
+    tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
+) {
+    let mut tables: Vec<_> = tables.into_iter().collect();
+    let rest = files.size().0.saturating_sub(size(&tables));
+    let free = free.map(|free| Bytes(free.0.saturating_sub(rest)));
+    read_where_they_fit(free, files, &mut tables);
+}
+
+/// The bytes that `tables` take together.
+fn size(tables: &[&mut LookupTable]) -> usize {
+    tables.iter().map(|its| its.table.bytes().len()).sum()
+}
+
+/// Has threads read `tables` into memory where they take at most half of the `free` bytes.
+fn read_where_they_fit(free: Option<Bytes>, files: &ModelFiles, tables: &mut [&mut LookupTable]) {
+    let bytes = size(tables);
+    if free.is_some_and(|free| bytes <= free.0 / 2) {
+        for its in tables {
+            its.on_disk = files.read_ahead(its.table.bytes()).is_none();
+        }
+    }
+}
+
+/// Reads those of `tables`, all that a model in `files` looks rows up in, that [`begin`] left on disk
+/// into memory beside its work, where they take at most half of what is free. Elsewhere they stay on
+/// disk but for the rows that text often reads, and the threads of [`reading_ahead`] start, so that a
+/// caller that later keeps to one CPU leaves them the others.
 pub fn settle<'t, 'a: 't>(
     files: &ModelFiles,
     tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
@@ -211,16 +247,12 @@ fn settle_in<'t, 'a: 't>(
     files: &ModelFiles,
     tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
 ) {
-    let mut tables: Vec<_> = tables.into_iter().collect();
-    let bytes: usize = tables.iter().map(|its| its.table.bytes().len()).sum();
+    let mut tables: Vec<_> = tables.into_iter().filter(|its| its.on_disk).collect();
+    let bytes = size(&tables);
     if bytes == 0 {
         return;
     }
-    if free.is_some_and(|free| bytes <= free.0 / 2) {
-        for its in &mut tables {
-            its.on_disk = files.read_ahead(its.table.bytes()).is_none();
-        }
-    }
+    read_where_they_fit(free, files, &mut tables);
     if tables.iter().any(|its| its.on_disk) {
         let gib = bytes >> 30;
         tracing::info!("tables of {gib} GiB stay on disk but for the rows that text often reads");
