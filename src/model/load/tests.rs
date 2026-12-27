@@ -382,6 +382,34 @@ fn another_models_drafter_is_refused() {
     }
 }
 
+/// A model whose settings count a next-token layer that its files do not hold opens as one without the layer, until a
+/// drafter's file brings it.
+#[test]
+fn a_next_token_layer_is_known_by_its_tensors() {
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    for whole in [&qwen4, &*nemochonk::fixture::LEVELLED_LOGIT] {
+        let [trunk, layer] = split(whole);
+        let counted = model(&parts(whole).0, &parts(&trunk).1);
+        let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();
+        let drafts = |its: &ModelFiles, from: DraftSource| {
+            let drafts = Drafts {
+                from,
+                full_precision: false,
+                card: None,
+            };
+            let asked = Asked {
+                drafts: Some(drafts),
+                ..nothing()
+            };
+            let (opened, _) = Opened::open(&path(its), asked, &Arc::default()).unwrap();
+            opened.drafts()
+        };
+        assert!(drafts(whole, DraftSource::Own));
+        assert!(!drafts(&counted, DraftSource::Own));
+        assert!(drafts(&counted, DraftSource::File(path(&layer))));
+    }
+}
+
 /// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
 #[test]
 fn a_model_keeps_the_cache_in_the_precision_asked_for() {

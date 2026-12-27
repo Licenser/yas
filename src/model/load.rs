@@ -175,6 +175,21 @@ impl Architecture {
         read(metadata).map_err(LoadError::Config)
     }
 
+    /// The architecture, with a next-token layer only where `files` hold its tensors, as some files' settings count one
+    /// that was left out.
+    fn held_by(mut self, files: &ModelFiles) -> Self {
+        let held = self.next_layer().is_some_and(|layer| {
+            let start = format!("blk.{layer}.nextn.");
+            files.names().any(|name| name.starts_with(&start))
+        });
+        match &mut self {
+            Self::Qwen4(config) if !held => (config.next, config.unused) = (None, 0),
+            Self::NemoChonk(config) => config.next &= held,
+            Self::Qwen4(_) | Self::DeepSeek(_) => {}
+        }
+        self
+    }
+
     /// The architecture, its next-token layer that of the file `drafter` where it drafts with one, which has to continue
     /// the model's layers.
     fn drafted_by(self, drafter: &ModelFiles) -> Result<Self, LoadError> {
@@ -511,7 +526,7 @@ impl Opened {
                  --rounded-connections runs those, which answers faster"
             );
         }
-        let mut architecture = Architecture::of(files.metadata())?;
+        let mut architecture = Architecture::of(files.metadata())?.held_by(&files);
         let lack = architecture.lack(&files);
         if let Some(lack) = &lack {
             tracing::warn!("{}: {lack}", path.display());
