@@ -45,7 +45,10 @@ fn kernel(on: Runnable) -> Kernel {
     match on.set() {
         InstructionSet::Portable => portable,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => |runs| {
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => |runs| {
             // SAFETY: the CPU has AVX2.
             unsafe { avx2::rotate(runs) }
         },

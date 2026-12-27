@@ -37,6 +37,11 @@ pub(super) fn decode<const LEVELS: usize>(block: &[u8], out: &mut [f32; 256]) {
 }
 
 /// What a level counts in each 32 values.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
 pub(super) fn scales<const LEVELS: usize>(block: &[u8]) -> [f32; 8] {
     let unit = f32_at(block, LEVELS + 4);
     // A byte is the top of an f32: three bits of its mantissa under an exponent from 2^-25 on.
@@ -51,7 +56,11 @@ pub(super) fn minimums<const LEVELS: usize>(block: &[u8], scales: &[f32; 8]) -> 
 }
 
 /// The numbers of the 32 values `sub`, a word for each bit: value `8 * (t % 4) + t / 4` has bit `t` of each.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
 pub(super) fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [u32; BITS] {
     let word = |plane: usize, sub: usize| {
         let at = place::<LEVELS>(plane, sub);

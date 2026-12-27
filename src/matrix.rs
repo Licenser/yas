@@ -11,7 +11,7 @@ use crate::host;
 use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
 use crate::probes;
-use crate::quant::int8::{self, Product, Q8Blocks, Q8Token};
+use crate::quant::int8::{self, Products, Q8Blocks, Q8Token};
 use crate::quant::packed::Packed;
 use crate::quant::stq::{self, Rate, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of};
@@ -223,7 +223,7 @@ enum Form {
 struct Rows {
     kind: WeightType,
     decode: Decode,
-    product: Option<Product>,
+    products: Option<Products>,
     row_bytes: usize,
 }
 
@@ -563,7 +563,7 @@ impl<'a> Matrix<'a> {
             kind,
             decode,
             // Tokens quantize in whole blocks of `int8::BLOCK` values.
-            product: int8::product(kind).filter(|_| cols.is_multiple_of(int8::BLOCK)),
+            products: int8::product(kind).filter(|_| cols.is_multiple_of(int8::BLOCK)),
             row_bytes,
         });
         Ok(Layout { rows, cols, form }.placed(bytes))
@@ -714,7 +714,7 @@ impl<'a> Matrix<'a> {
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         match self.layout.form {
             Form::Stq(rate) => Tokens::Rotated(self.as_stq(rate).prepare(x)),
-            Form::Rows(rows) if rows.product.is_some() => {
+            Form::Rows(rows) if rows.products.is_some() => {
                 let token = |x| Q8Token::of(rows.kind, x);
                 Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
             }
@@ -727,7 +727,7 @@ impl<'a> Matrix<'a> {
     pub fn prepared_in_blocks(&self, tokens: TokenCount) -> Option<Q8Blocks> {
         let blocks = self.layout.cols / int8::BLOCK;
         match self.layout.form {
-            Form::Rows(rows) if rows.product.is_some() => {
+            Form::Rows(rows) if rows.products.is_some() => {
                 Some(Q8Blocks::new(rows.kind, blocks, tokens))
             }
             // TODO: STQ and floats in blocks too; one thread still prepares them whole.
@@ -802,19 +802,21 @@ impl<'a> Matrix<'a> {
             first + out.len() / count <= self.layout.rows,
             "rows of the matrix"
         );
-        let (product, row_bytes) = match (self.layout.form, tokens) {
+        let (products, row_bytes) = match (self.layout.form, tokens) {
             (Form::Stq(rate), Tokens::Rotated(tokens)) => {
                 return self.as_stq(rate).sums(first, tokens, out);
             }
-            (Form::Rows(rows), _) => (rows.product, rows.row_bytes),
+            (Form::Rows(rows), _) => (rows.products, rows.row_bytes),
             (Form::Stq(_), _) => panic!("tokens prepared for another matrix"),
         };
         let rows = out.chunks_exact_mut(count).enumerate();
-        match (product, tokens) {
-            (Some(product), Tokens::Quantized(tokens)) => {
+        match (products, tokens) {
+            (Some(products), Tokens::Quantized(tokens)) => {
+                let products = products.quickest(TokenCount::of(count));
                 for (i, out) in rows {
                     let r = first + i;
-                    product(&self.bytes[r * row_bytes..(r + 1) * row_bytes], tokens, out);
+                    let row = &self.bytes[r * row_bytes..(r + 1) * row_bytes];
+                    products.multiply(row, tokens, out);
                 }
             }
             // TODO: multiply many tokens of f16 and BF16 rows in f16 where allowed, on CPUs with AVX512-FP16.

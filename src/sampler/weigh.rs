@@ -24,7 +24,10 @@ fn weigh_in(on: Runnable, candidates: &mut [(f32, u32)], max: f32, temperature: 
     let rest = match on.set() {
         InstructionSet::Portable => candidates,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => {
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => {
             let (runs, rest) = candidates.as_chunks_mut();
             // SAFETY: the CPU has AVX2 and FMA.
             unsafe { avx2::weigh(runs, max, temperature) };

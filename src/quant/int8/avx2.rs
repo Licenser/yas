@@ -1,13 +1,16 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{GROUP, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
+use super::{
+    GROUP, Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized,
+};
 use crate::quant::{WeightType, trellis};
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepi8_epi16,
     _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
     _mm_cvtss_f32, _mm_loadu_si128, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_slli_epi16, _mm_slli_epi32,
-    _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi16,
+    _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32,
+    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
     _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
     _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16,
     _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32, _mm256_loadu_si256,
@@ -472,27 +475,25 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn named<const T: usize>(
-        table: &[[u8; 16]; T],
-        numbers: [u32; trellis::BITS],
-    ) -> __m256i {
+    unsafe fn named<const LEVELS: usize>(block: &[u8], ib: usize) -> __m256i {
+        // TODO: shorten the loops this lies in: where the CPU decodes one anew each round, it takes 1.45 times as long.
         // Bit `t` belongs to value `8 * (t % 4) + t / 4`: four shifts each put the bits of eight values, in order, in
         // the nibbles of a word.
         let fourths = _mm_set_epi32(3, 2, 1, 0);
-        let lowest = |word: u32| {
-            let words = _mm_srlv_epi32(_mm_set1_epi32(word.cast_signed()), fourths);
-            _mm_and_si128(words, _mm_set1_epi32(0x1111_1111))
+        let lowest = |words: __m128i| {
+            _mm_and_si128(_mm_srlv_epi32(words, fourths), _mm_set1_epi32(0x1111_1111))
         };
         let bytes = |nibbles: __m128i| {
             let low = _mm_and_si128(nibbles, _mm_set1_epi8(0x0F));
             let high = _mm_and_si128(_mm_srli_epi16::<4>(nibbles), _mm_set1_epi8(0x0F));
             _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high))
         };
-        let bits = numbers.map(lowest);
+        let bits = numbers::<LEVELS>(block, ib).map(lowest);
         let pair = |j: usize| _mm_or_si128(bits[j], _mm_slli_epi32::<1>(bits[j + 1]));
         let (lower, upper) = (_mm_or_si128(pair(0), _mm_slli_epi32::<2>(pair(2))), pair(4));
         let numbers = _mm256_or_si256(bytes(lower), _mm256_slli_epi16::<4>(bytes(upper)));
         let mut named = _mm256_setzero_si256();
+        let (table, _) = block[..LEVELS].as_chunks::<16>();
         for (k, sixteen) in (0_i8..).step_by(16).zip(table) {
             // SAFETY: the table's part holds the 16 bytes read.
             let sixteen = unsafe { _mm_loadu_si128(sixteen.as_ptr().cast()) };
@@ -504,6 +505,44 @@ impl Simd for Avx2 {
         }
         named
     }
+}
+
+/// The words that [`trellis::numbers`] gives, computed in vectors, each in all four lanes.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [__m128i; trellis::BITS] {
+    let word = |plane: usize, sub: usize| {
+        let at = trellis::place::<LEVELS>(plane, sub);
+        _mm_set1_epi32(i32::from_le_bytes(
+            *block[at..].first_chunk().expect("a word"),
+        ))
+    };
+    let path = word(0, sub);
+    // The path begins with zeros in each block.
+    let before = if sub == 0 {
+        _mm_setzero_si128()
+    } else {
+        word(0, sub - 1)
+    };
+    let both = _mm_unpacklo_epi32(before, path);
+    let both = _mm_unpacklo_epi64(both, both);
+    let lowest = _mm_xor_si128(back::<2>(both), back::<4>(both));
+    let second = _mm_xor_si128(path, _mm_xor_si128(back::<5>(both), back::<6>(both)));
+    let upper = |plane: usize| {
+        if plane < trellis::planes(LEVELS) {
+            word(plane, sub)
+        } else {
+            _mm_setzero_si128()
+        }
+    };
+    [lowest, second, upper(1), upper(2), upper(3), upper(4)]
+}
+
+/// The path moved back by `BY` values, in all four lanes, from `both`: the word before it and its own, twice.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn back<const BY: i32>(both: __m128i) -> __m128i {
+    _mm_shuffle_epi32::<0b11_11_01_01>(_mm_slli_epi64::<BY>(both))
 }
 
 /// All ones in each byte `j` of `spread` whose bit `j % 8` is set, zeros in the others.
@@ -520,8 +559,8 @@ products_in!(
     Avx2
 );
 
-/// [`Q8Token::new`], compiled for AVX2.
+/// [`Quantize`](super::Quantize), compiled for AVX2.
 #[target_feature(enable = "avx2")]
-pub(super) fn quantize(x: &[f32]) -> Q8Token {
-    quantized(x)
+pub(super) fn quantize(x: &[f32], minimums: Minimums) -> Q8Token {
+    quantized(x, minimums)
 }

@@ -3,11 +3,13 @@
 #[cfg(test)]
 mod tests;
 
+use crate::instructions::Runnable;
 use crate::stats::Milliseconds;
 use crate::timings::{SPENT, Timings, count};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::fmt::Display;
+use std::time::{Duration, Instant};
 
 /// The share of the time that may be lost to trying the other ways, less than a speed told by a
 /// watch strays by.
@@ -293,4 +295,80 @@ fn class(size: usize) -> usize {
         Some(power @ 2..) => 4 * (power as usize - 2) + (size >> (power - 2)),
         _ => size,
     }
+}
+
+/// How often a way of a [`Race`] goes at its turn before it is timed, which has its code and its memory in the cache.
+const BEFORE: usize = 3;
+
+/// How often the ways of a [`Race`] take turns, and how often each is timed at its turn.
+const TURNS: usize = 2;
+const TIMED: usize = 3;
+
+/// Which of several ways of doing the same work is the quickest, by times taken at once.
+#[derive(Clone, Debug)]
+pub(crate) struct Race {
+    pub(crate) quickest: usize,
+    /// What each way took, unless it is the only one.
+    pub(crate) times: Vec<Timings<1, { TURNS * TIMED }>>,
+}
+
+impl Race {
+    /// Has each of `ways` ways do the work by `run`, forward and backward in turn, so that none gains by its place.
+    /// Each goes for `settled` before it is timed.
+    pub(crate) fn of(ways: usize, settled: Duration, mut run: impl FnMut(usize)) -> Self {
+        let mut times = vec![Timings::default(); ways];
+        if ways < 2 {
+            return Self { quickest: 0, times };
+        }
+        for turn in 0..TURNS {
+            for place in 0..ways {
+                let way = if turn % 2 == 0 {
+                    place
+                } else {
+                    ways - 1 - place
+                };
+                (0..BEFORE).for_each(|_| run(way));
+                let started = Instant::now();
+                while started.elapsed() < settled {
+                    run(way);
+                }
+                for _ in 0..TIMED {
+                    let started = Instant::now();
+                    run(way);
+                    times[way].push(started.elapsed().as_secs_f64());
+                }
+            }
+        }
+        let typical = |way: &usize| times[*way].typical().unwrap_or(f64::INFINITY);
+        let quickest = (0..ways).min_by(|a, b| typical(a).total_cmp(&typical(b)));
+        Self {
+            quickest: quickest.unwrap_or(0),
+            times,
+        }
+    }
+
+    /// Logs what the ways, which `names` names, took for `work`.
+    pub(crate) fn tell(&self, work: &str, names: impl IntoIterator<Item = impl Display>) {
+        let ways = names.into_iter().zip(&self.times);
+        let took = ways.filter_map(|(name, times)| {
+            let microseconds = times.typical()? * 1e6;
+            Some(format!("{name} {microseconds:.2} µs"))
+        });
+        let took: Vec<_> = took.collect();
+        if !took.is_empty() {
+            tracing::debug!("{work}: {}", took.join(", "));
+        }
+    }
+}
+
+/// The quickest of `forms` of a kernel, each with its name, by a [`Race`] of `run` with each, which does `work`. They
+/// must give the same bits.
+///
+/// # Panics
+///
+/// When there is no form.
+pub(crate) fn raced<K: Copy>(work: &str, forms: &[(impl Display, K)], mut run: impl FnMut(K)) -> K {
+    let race = Race::of(forms.len(), Runnable::settled(), |way| run(forms[way].1));
+    race.tell(work, forms.iter().map(|(name, _)| name));
+    forms[race.quickest].1
 }

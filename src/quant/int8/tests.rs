@@ -1,5 +1,6 @@
-use super::{BLOCK, GROUP, Q8Blocks, Q8Token, product, product_in, quantized};
-use crate::instructions::{InstructionSet, Runnable};
+use super::forms::forms;
+use super::{BLOCK, GROUP, Q8Blocks, Q8Token, product, quantize_in, quantized};
+use crate::instructions::Runnable;
 use crate::quant::fixture::head_of_trellis;
 use crate::quant::{Minimums, Rounding, WeightType, dequantize, rotate};
 use crate::tokens::TokenCount;
@@ -125,7 +126,7 @@ proptest! {
         #[expect(clippy::cast_possible_truncation, reason = "saturates")]
         let want: Vec<i8> = x.iter().map(|v| (v * inverse).round_ties_even() as i8).collect();
         prop_assert_eq!(&Q8Token::new(&x).values, &want);
-        prop_assert_eq!(quantized(&x).values, want);
+        prop_assert_eq!(quantized(&x, Minimums::None).values, want);
     }
 
     /// Tokens rounded a block at a time, in any order, are the tokens rounded whole.
@@ -160,7 +161,9 @@ proptest! {
     #[test]
     fn products_are_the_decoded_dot_products((kind, row, tokens) in case(1..3 * GROUP)) {
         let mut got = vec![f32::NAN; tokens.len()];
-        product(kind).unwrap()(&row, &tokens, &mut got);
+        let products = product(kind).unwrap();
+        let quickest = products.quickest(TokenCount::of(tokens.len()));
+        quickest.multiply(&row, &tokens, &mut got);
         let mut weights = vec![0.0; tokens[0].values.len()];
         dequantize(kind.format(), &row, &mut weights).unwrap();
         let rotated = kind.rounding() == Rounding::Rotated;
@@ -197,12 +200,14 @@ proptest! {
     /// Tokens never mix: a row's products with many tokens are each token's alone, bit for bit.
     #[test]
     fn tokens_are_independent((kind, row, tokens) in case(1..3 * GROUP)) {
-        let product = product(kind).unwrap();
+        let products = product(kind).unwrap();
         let mut together = vec![f32::NAN; tokens.len()];
-        product(&row, &tokens, &mut together);
+        let all = products.quickest(TokenCount::of(tokens.len()));
+        all.multiply(&row, &tokens, &mut together);
         for (token, together) in tokens.iter().zip(together) {
             let mut alone = [f32::NAN];
-            product(&row, std::slice::from_ref(token), &mut alone);
+            let one = products.quickest(TokenCount(1));
+            one.multiply(&row, std::slice::from_ref(token), &mut alone);
             prop_assert_eq!(alone[0].to_bits(), together.to_bits());
         }
     }
@@ -245,16 +250,19 @@ fn one_thread_rounds_each_block() {
     }
 }
 
-/// The bits of the products of `row` with `tokens` in each set that this CPU runs, the scalar ones first.
-fn in_each_set(
+/// Each form that this CPU runs, the scalar one first, with the bits of its products of `row` with `tokens`.
+fn by_each_form(
     kind: WeightType,
     row: &[u8],
     tokens: &[Q8Token],
-) -> impl Iterator<Item = (InstructionSet, Vec<u32>)> {
-    Runnable::all().iter().map(move |&on| {
+) -> impl Iterator<Item = (String, Vec<u32>)> {
+    let sets = Runnable::all().iter();
+    let forms = sets.flat_map(move |on| forms(*on, kind, tokens.len()));
+    forms.map(|form| {
         let mut out = vec![f32::NAN; tokens.len()];
-        product_in(on, kind).unwrap()(row, tokens, &mut out);
-        (on.set(), out.into_iter().map(f32::to_bits).collect())
+        form.grouped.multiply(row, tokens, &mut out);
+        let bits = out.into_iter().map(f32::to_bits).collect();
+        (form.to_string(), bits)
     })
 }
 
@@ -267,44 +275,47 @@ fn the_largest_sums_are_the_scalar_sums() {
         let tokens = [1.0, -1.0, 1e-40, -1e-40].map(|value| Q8Token::of(kind, &[value; BLOCK]));
         for byte in 0..=u8::MAX {
             let row = scaled(kind, vec![byte; size], f16::ONE);
-            let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
-            for (set, got) in in_each_set(kind, &row, &tokens) {
-                assert_eq!(got, want, "{kind} of bytes {byte} in {set}");
+            let (_, want) = by_each_form(kind, &row, &tokens).next().unwrap();
+            for (form, got) in by_each_form(kind, &row, &tokens) {
+                assert_eq!(got, want, "{kind} of bytes {byte} by {form}");
             }
         }
     }
 }
 
 proptest! {
-    /// The products in each set are the scalar products bit for bit, whatever the count of tokens.
+    /// The products by each form are the scalar products bit for bit, whatever the count of tokens.
     #[test]
-    fn products_are_the_scalar_products((kind, row, tokens) in case(1..3 * GROUP)) {
-        let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
-        for (set, got) in in_each_set(kind, &row, &tokens) {
-            prop_assert_eq!(&got, &want, "{} in {}", kind, set);
+    fn products_are_the_scalar_products((kind, row, tokens) in case(1..5 * GROUP)) {
+        let (_, want) = by_each_form(kind, &row, &tokens).next().unwrap();
+        for (form, got) in by_each_form(kind, &row, &tokens) {
+            prop_assert_eq!(&got, &want, "{} by {}", kind, form);
         }
     }
 
     /// Every count of tokens in a group gives the scalar products bit for bit.
     #[test]
     fn each_count_of_tokens_gives_the_scalar_products((kind, row, tokens) in case(GROUP..GROUP + 1)) {
-        let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
+        let (_, want) = by_each_form(kind, &row, &tokens).next().unwrap();
         for count in 1..=GROUP {
-            for (set, got) in in_each_set(kind, &row, &tokens[..count]) {
-                prop_assert_eq!(&got, &want[..count], "{} in {}", kind, set);
+            for (form, got) in by_each_form(kind, &row, &tokens[..count]) {
+                prop_assert_eq!(&got, &want[..count], "{} by {}", kind, form);
             }
         }
     }
 
-    /// Tokens quantize in each set as the scalar code quantizes them, bit for bit.
+    /// Tokens quantize in each set as the scalar code quantizes them, bit for bit, and with the same sums.
     #[test]
     fn tokens_quantize_as_the_scalar_code_does(x in (1_usize..4).prop_flat_map(activations)) {
         let bits = |token: &Q8Token| token.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let want = quantized(&x);
-        for on in Runnable::all() {
-            let got = Q8Token::in_set(*on, &x);
-            prop_assert_eq!(&got.values, &want.values, "{}", on.set());
-            prop_assert_eq!(bits(&got), bits(&want), "{}", on.set());
+        for minimums in [Minimums::None, Minimums::Of16, Minimums::Of32] {
+            let want = quantized(&x, minimums);
+            for (on, quantize) in Runnable::all().iter().filter_map(|on| Some((on, quantize_in(*on)?))) {
+                let got = quantize(&x, minimums);
+                prop_assert_eq!(&got.values, &want.values, "{}", on.set());
+                prop_assert_eq!(bits(&got), bits(&want), "{}", on.set());
+                prop_assert_eq!(&got.sums, &want.sums, "{}", on.set());
+            }
         }
     }
 }

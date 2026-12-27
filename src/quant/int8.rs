@@ -5,13 +5,24 @@ use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, tre
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest;
+use std::hint::black_box;
+use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
+mod as_avx2;
+#[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod avx_vnni;
 mod blocks;
+mod forms;
 mod native;
 
 pub use blocks::Q8Blocks;
+pub use forms::{Products, product};
 
 /// Values per activation block: the super-block of every type with an integer product.
 pub const BLOCK: usize = 256;
@@ -33,17 +44,7 @@ impl Q8Token {
     /// When `x` is not whole blocks.
     #[must_use]
     pub fn new(x: &[f32]) -> Self {
-        Self::in_set(Runnable::latest(), x)
-    }
-
-    /// [`Q8Token::new`] as compiled for a set of this CPU.
-    fn in_set(on: Runnable, x: &[f32]) -> Self {
-        match on.set() {
-            InstructionSet::Portable => quantized(x),
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: the CPU has AVX2.
-            InstructionSet::X86(X86::Avx2) => unsafe { avx2::quantize(x) },
-        }
+        quantizing()(x, Minimums::None)
     }
 
     /// `x` as the product of rows of `kind` takes it.
@@ -53,36 +54,69 @@ impl Q8Token {
     /// When `x` is not whole blocks.
     #[must_use]
     pub fn of(kind: WeightType, x: &[f32]) -> Self {
-        let mut token = match kind.rounding() {
-            Rounding::Plain => Self::new(x),
+        match kind.rounding() {
+            Rounding::Plain => quantizing()(x, kind.minimums()),
             Rounding::Rotated => {
                 let mut rotated = x.to_vec();
                 rotate(&mut rotated);
-                Self::new(&rotated)
+                quantizing()(&rotated, kind.minimums())
             }
-        };
-        match kind.minimums() {
-            Minimums::None => {}
-            Minimums::Of16 => token.sums = sums::<16>(&token.values),
-            Minimums::Of32 => token.sums = sums::<32>(&token.values),
         }
-        token
     }
 }
 
-/// The sum of each `N` of `values`.
-fn sums<const N: usize>(values: &[i8]) -> Vec<i16> {
-    let sum = |values: &[i8; N]| values.iter().map(|&v| i16::from(v)).sum();
-    values.as_chunks::<N>().0.iter().map(sum).collect()
+/// Quantizes a token's whole blocks of values, with the sums that a type with such minimums takes.
+type Quantize = fn(&[f32], Minimums) -> Q8Token;
+
+/// The quickest [`Quantize`] on this CPU.
+fn quantizing() -> Quantize {
+    static QUICKEST: OnceLock<Quantize> = OnceLock::new();
+    *QUICKEST.get_or_init(|| {
+        let x: Vec<f32> = (0..16_i16)
+            .cycle()
+            .take(16 * BLOCK)
+            .map(f32::from)
+            .collect();
+        let forms = Runnable::forms(quantize_in);
+        quickest::raced("rounding tokens to int8", &forms, |quantize| {
+            black_box(quantize(black_box(&x), Minimums::Of32));
+        })
+    })
 }
 
-/// [`Q8Token::new`], inlined where it is compiled for the CPU's vector units.
+/// [`Quantize`] as compiled for a set of this CPU, unless that of an earlier set serves it too.
+fn quantize_in(on: Runnable) -> Option<Quantize> {
+    Some(match on.set() {
+        InstructionSet::Portable => |x, minimums| quantized(x, minimums),
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(set) => match set {
+            // SAFETY: the CPU has AVX2.
+            X86::Avx2 => |x, minimums| unsafe { avx2::quantize(x, minimums) },
+            // SAFETY: the CPU has AVX-512.
+            X86::Avx512 => |x, minimums| unsafe { avx512::quantize(x, minimums) },
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+        },
+    })
+}
+
+/// The sum of each `N` of `values`, inlined where it is compiled for the CPU's vector units.
 #[expect(
     clippy::inline_always,
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-fn quantized(x: &[f32]) -> Q8Token {
+fn sums<const N: usize>(values: &[i8]) -> Vec<i16> {
+    let sum = |values: &[i8; N]| values.iter().map(|&v| i16::from(v)).sum();
+    values.as_chunks::<N>().0.iter().map(sum).collect()
+}
+
+/// [`Quantize`] in portable code, inlined where it is compiled for the CPU's vector units.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn quantized(x: &[f32], minimums: Minimums) -> Q8Token {
     let (blocks, rest) = x.as_chunks::<BLOCK>();
     assert!(rest.is_empty(), "tokens are whole blocks of {BLOCK} values");
     let mut values = vec![0; x.len()];
@@ -111,10 +145,15 @@ fn quantized(x: &[f32]) -> Q8Token {
         }
         *scale = max / 127.0;
     }
+    let sums = match minimums {
+        Minimums::None => Vec::new(),
+        Minimums::Of16 => sums::<16>(&values),
+        Minimums::Of32 => sums::<32>(&values),
+    };
     Q8Token {
         values,
         scales,
-        sums: Vec::new(),
+        sums,
     }
 }
 
@@ -122,33 +161,37 @@ fn quantized(x: &[f32]) -> Q8Token {
 /// values made by [`Q8Token::of`] for the type, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
-/// The integer product for rows of `kind`, if they hold levels: in vectors where the CPU has them.
-#[must_use]
-pub fn product(kind: WeightType) -> Option<Product> {
-    product_in(Runnable::latest(), kind)
-}
-
-/// [`product`] as compiled for a set of this CPU.
-fn product_in(on: Runnable, kind: WeightType) -> Option<Product> {
-    match on.set() {
-        InstructionSet::Portable => native::product(kind),
-        #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => avx2::product(kind),
-    }
-}
-
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
 const GROUP: usize = 8;
 
 /// Values in a sub-block, the unit a block is decoded in.
 const SUB: usize = 32;
 
+/// Fills `$out` by groups of `$tokens`: `$counted` where `$simd` has a loop for the count, else `$any`.
+macro_rules! by_count {
+    ($simd:ident, |$tokens:ident, $out:ident| $counted:expr, $any:expr) => {
+        const { assert!($simd::COUNTED <= 8, "a loop for each count") }
+        for ($tokens, $out) in $tokens.chunks(GROUP).zip($out.chunks_mut(GROUP)) {
+            by_count!(1 2 3 4 5 6 7 8: $simd, $tokens, $out, $counted, $any);
+        }
+    };
+    ($($n:literal)*: $simd:ident, $tokens:ident, $out:ident, $counted:expr, $any:expr) => {
+        match $tokens.len() {
+            $($n if $n <= $simd::COUNTED => {
+                let $tokens = $tokens.first_chunk::<$n>().expect("a group's tokens");
+                $out.copy_from_slice(&$counted);
+            })*
+            _ => $any,
+        }
+    };
+}
+
 /// The operations the products are written in, one implementation per instruction set.
 ///
 /// # Safety
 ///
 /// Each method runs only on a CPU with its implementation's instruction set.
-trait Simd {
+trait Simd: Sized {
     /// The most tokens that a loop compiled for their count takes.
     const COUNTED: usize;
 
@@ -254,11 +297,57 @@ trait Simd {
     /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
     /// first byte's lowest first.
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
-    /// Per value of a sub-block, the byte of `table` that its number names, as [`trellis::numbers`] gives them.
-    unsafe fn named<const T: usize>(
-        table: &[[u8; 16]; T],
-        numbers: [u32; trellis::BITS],
-    ) -> Self::Bytes;
+    /// Per value of sub-block `ib`, that of the `LEVELS` bytes `block` starts with which its number names, as
+    /// [`trellis::numbers`] gives them.
+    unsafe fn named<const LEVELS: usize>(block: &[u8], ib: usize) -> Self::Bytes;
+    /// [`products`], a sub-block at a time unless the set sums more of them at once.
+    #[expect(
+        clippy::inline_always,
+        reason = "takes on the vector units of its caller"
+    )]
+    #[inline(always)]
+    unsafe fn products<const B: usize, U>(
+        row: &[u8],
+        tokens: &[Q8Token],
+        out: &mut [f32],
+        scale: impl Fn(&[u8; B]) -> u16 + Copy,
+        unpack: impl Fn(&[u8; B]) -> U + Copy,
+        decode: impl Fn(&[u8; B], &U, usize) -> Weights<Self> + Copy,
+    ) {
+        // The closures are moved in, so each inlines into the instruction set's wrapper.
+        by_count!(
+            Self,
+            // SAFETY: the CPU has the instruction set.
+            |tokens, out| unsafe { products_of(row, tokens, scale, unpack, decode) },
+            // SAFETY: the CPU has the instruction set.
+            unsafe { products_of_any(row, tokens, out, scale, unpack, decode) }
+        );
+    }
+    /// [`scaled_blocks`], four sub-blocks at a time unless the set sums them otherwise.
+    #[expect(
+        clippy::inline_always,
+        reason = "takes on the vector units of its caller"
+    )]
+    #[inline(always)]
+    unsafe fn scaled_blocks<const B: usize, const N: usize, const LARGEST: u8>(
+        row: &[u8],
+        tokens: &[Q8Token],
+        out: &mut [f32],
+        scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
+        levels: impl Fn(&[[u8; B]; N], usize) -> Self::Bytes + Copy,
+    ) {
+        by_count!(
+            Self,
+            // SAFETY: the CPU has the instruction set.
+            |tokens, out| unsafe {
+                scaled_blocks_of::<Self, B, N, LARGEST, _>(row, tokens, scales, levels)
+            },
+            // SAFETY: the CPU has the instruction set.
+            unsafe {
+                scaled_blocks_of_any::<Self, B, N, LARGEST>(row, tokens, out, scales, levels);
+            }
+        );
+    }
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -320,25 +409,6 @@ static IQ2_XXS_SIGNS: Signs = Signs::at(32, 7);
 /// `IQ2_XS` signs: each 16-bit word's top seven bits.
 static IQ2_XS_SIGNS: Signs = Signs::at(9, 16);
 
-/// Fills `$out` by groups of `$tokens`: `$counted` where `$simd` has a loop for the count, else `$any`.
-macro_rules! by_count {
-    ($simd:ident, |$tokens:ident, $out:ident| $counted:expr, $any:expr) => {
-        const { assert!($simd::COUNTED <= 8, "a loop for each count") }
-        for ($tokens, $out) in $tokens.chunks(GROUP).zip($out.chunks_mut(GROUP)) {
-            by_count!(1 2 3 4 5 6 7 8: $simd, $tokens, $out, $counted, $any);
-        }
-    };
-    ($($n:literal)*: $simd:ident, $tokens:ident, $out:ident, $counted:expr, $any:expr) => {
-        match $tokens.len() {
-            $($n if $n <= $simd::COUNTED => {
-                let $tokens = $tokens.first_chunk::<$n>().expect("a group's tokens");
-                $out.copy_from_slice(&$counted);
-            })*
-            _ => $any,
-        }
-    };
-}
-
 /// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's f16 scale,
 /// `unpack` what its sub-blocks share and `decode` its sub-blocks.
 ///
@@ -358,14 +428,8 @@ unsafe fn products<S: Simd, const B: usize, U>(
     unpack: impl Fn(&[u8; B]) -> U + Copy,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S> + Copy,
 ) {
-    // The closures are moved in, so each inlines into the instruction set's wrapper.
-    by_count!(
-        S,
-        // SAFETY: the CPU has `S`'s instruction set.
-        |tokens, out| unsafe { products_of(row, tokens, scale, unpack, decode) },
-        // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { products_of_any(row, tokens, out, scale, unpack, decode) }
-    );
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { S::products(row, tokens, out, scale, unpack, decode) }
 }
 
 /// The [`products`] of `row` with a group of any count of tokens.
@@ -672,15 +736,8 @@ unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize, const LARGEST: 
     // Gives the signed levels of a sub-block.
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes + Copy,
 ) {
-    by_count!(
-        S,
-        // SAFETY: the CPU has `S`'s instruction set.
-        |tokens, out| unsafe {
-            scaled_blocks_of::<S, B, N, LARGEST, _>(row, tokens, scales, levels)
-        },
-        // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { scaled_blocks_of_any::<S, B, N, LARGEST>(row, tokens, out, scales, levels) }
-    );
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { S::scaled_blocks::<B, N, LARGEST>(row, tokens, out, scales, levels) }
 }
 
 /// The products of [`scaled_blocks`] of a group of any count of tokens.
@@ -1828,8 +1885,8 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
-/// Products of rows of blocks of `B` bytes whose values name one of `LEVELS` levels, `T` times 16, by a trellis; per
-/// 32, a scale and a minimum under the levels.
+/// Products of rows of blocks of `B` bytes whose values name one of `LEVELS` levels by a trellis; per 32, a scale and
+/// a minimum under the levels.
 ///
 /// # Safety
 ///
@@ -1839,24 +1896,31 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-unsafe fn trellis_coded<S: Simd, const B: usize, const LEVELS: usize, const T: usize>(
+unsafe fn trellis_coded<S: Simd, const B: usize, const LEVELS: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
 ) {
     // TODO: take the numbers of all 256 values at once: one token's rows take 4 to 5 times as long as Q4_K's.
     let scales = |[block]: &[[u8; B]; 1]| trellis::scales::<LEVELS>(block);
-    let levels = |[block]: &[[u8; B]; 1], ib: usize| {
-        let table = block
-            .as_chunks()
-            .0
-            .first_chunk()
-            .expect("a table of levels");
-        // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::named::<T>(table, trellis::numbers::<LEVELS>(block, ib)) }
-    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |[block]: &[[u8; B]; 1], ib: usize| unsafe { S::named::<LEVELS>(block, ib) };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, B, 1, 127>(row, tokens, out, scales, levels) }
+    less_trellis_minimums::<B, LEVELS>(row, tokens, out);
+}
+
+/// Takes from each of `out` a token's product with what the levels of [`trellis_coded`] rows lie above.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn less_trellis_minimums<const B: usize, const LEVELS: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+) {
     for (b, block) in row.as_chunks::<B>().0.iter().enumerate() {
         let minimums = trellis::minimums::<LEVELS>(block, &trellis::scales::<LEVELS>(block));
         for (out, token) in out.iter_mut().zip(tokens) {
@@ -1878,7 +1942,7 @@ unsafe fn trellis_coded<S: Simd, const B: usize, const LEVELS: usize, const T: u
 #[inline(always)]
 unsafe fn t4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { trellis_coded::<S, 176, 32, 2>(row, tokens, out) }
+    unsafe { trellis_coded::<S, 176, 32>(row, tokens, out) }
 }
 
 /// Products of `T5_K` rows, by [`trellis_coded`].
@@ -1893,24 +1957,24 @@ unsafe fn t4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 #[inline(always)]
 unsafe fn t5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { trellis_coded::<S, 240, 64, 4>(row, tokens, out) }
+    unsafe { trellis_coded::<S, 240, 64>(row, tokens, out) }
 }
 
-/// `$product` in `$simd`'s operations: one token compiled apart, so its constants stay in registers.
+/// `$product`, compiled with `$features`: one token compiled apart, so its constants stay in registers.
 macro_rules! integers {
-    (#[$features:meta] $simd:ty, $product:ident) => {{
+    (#[$features:meta] $($product:tt)+) => {{
         #[$features]
         unsafe fn one(row: &[u8], token: &Q8Token, out: &mut f32) {
             use std::slice::{from_mut, from_ref};
             // SAFETY: compiled with the instruction set the operations use.
-            unsafe { super::$product::<$simd>(row, from_ref(token), from_mut(out)) }
+            unsafe { $($product)+(row, from_ref(token), from_mut(out)) }
         }
         #[$features]
         unsafe fn several(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             // SAFETY: compiled with the instruction set the operations use.
-            unsafe { super::$product::<$simd>(row, tokens, out) }
+            unsafe { $($product)+(row, tokens, out) }
         }
-        // SAFETY: `super::product_in` hands these out only where the CPU has the instruction set.
+        // SAFETY: `forms` hands these out only where the CPU has the instruction set.
         |row, tokens, out| unsafe {
             if let ([token], [out]) = (tokens, &mut *out) {
                 one(row, token, out);
@@ -1937,7 +2001,7 @@ macro_rules! products_in {
                     WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
                         return None;
                     }
-                    $(WeightType::$kind => integers!(#[$features] $simd, [<$kind:lower>]),)*
+                    $(WeightType::$kind => integers!(#[$features] super::[<$kind:lower>]::<$simd>),)*
                 };
                 Some(product)
             }
@@ -1946,5 +2010,7 @@ macro_rules! products_in {
 }
 use products_in;
 
+#[cfg(test)]
+mod speeds;
 #[cfg(test)]
 mod tests;

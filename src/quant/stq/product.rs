@@ -74,7 +74,10 @@ pub(super) fn rounding(on: Runnable) -> Rounding {
     match on.set() {
         InstructionSet::Portable => rounded,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => |run, values| {
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => |run, values| {
             // SAFETY: the CPU has AVX2.
             unsafe { super::avx2::rounded(run, values) }
         },
@@ -130,7 +133,10 @@ pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
     match Runnable::latest().set() {
         InstructionSet::Portable => Vec::new(),
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => super::avx2::compared(),
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => super::avx2::compared(),
     }
 }
 
@@ -140,7 +146,10 @@ pub(super) fn kernels(on: Runnable) -> Vec<Kernel> {
     match on.set() {
         InstructionSet::Portable => vec![portable],
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => super::avx2::KERNELS.to_vec(),
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => super::avx2::KERNELS.to_vec(),
     }
 }
 
@@ -149,7 +158,10 @@ pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
     match Runnable::latest().set() {
         InstructionSet::Portable => portable,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => super::avx2::kernel(rate, count),
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => super::avx2::kernel(rate, count),
     }
 }
 

@@ -29,7 +29,10 @@ fn decoder_in(on: Runnable) -> Decode {
     match on.set() {
         InstructionSet::Portable => plain,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(X86::Avx2) => |bytes, out| {
+        InstructionSet::X86(
+            // TODO: AVX-512.
+            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
+        ) => |bytes, out| {
             // SAFETY: the CPU has AVX2 and F16C.
             unsafe { f16c::decode(bytes, out) }
         },

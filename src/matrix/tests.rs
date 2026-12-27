@@ -260,12 +260,12 @@ proptest! {
         let mut out = vec![f32::NAN; x.len() / cols * rows];
         matrix.apply(&x, &mut out);
         let kind = WeightType::of(kind).unwrap();
-        let product = int8::product(kind).unwrap();
+        let product = int8::product(kind).unwrap().quickest(TokenCount(1));
         for (t, token) in x.chunks_exact(cols).enumerate() {
             let token = Q8Token::of(kind, token);
             for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
                 let mut alone = [f32::NAN];
-                product(row, std::slice::from_ref(&token), &mut alone);
+                product.multiply(row, std::slice::from_ref(&token), &mut alone);
                 prop_assert_eq!(bits(out[t * rows + r]), bits(alone[0]), "token {} row {}", t, r);
             }
         }

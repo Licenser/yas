@@ -224,15 +224,13 @@ impl Simd for Native {
         std::array::from_fn(|k| u16::from(low[k]) | u16::from((high[k / 8] >> (k % 8)) & 1) << 8)
     }
 
-    unsafe fn named<const T: usize>(
-        table: &[[u8; 16]; T],
-        numbers: [u32; trellis::BITS],
-    ) -> [i8; SUB] {
+    unsafe fn named<const LEVELS: usize>(block: &[u8], ib: usize) -> [i8; SUB] {
+        let numbers = trellis::numbers::<LEVELS>(block, ib);
         std::array::from_fn(|i| {
             let t = 4 * (i % 8) + i / 8;
             let bit = |(j, word): (usize, &u32)| usize::from(word >> t & 1 == 1) << j;
             let number: usize = numbers.iter().enumerate().map(bit).sum();
-            table.as_flattened()[number].cast_signed()
+            block[number].cast_signed()
         })
     }
 }

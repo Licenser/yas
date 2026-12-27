@@ -1,6 +1,6 @@
-use super::{Quickest, Run, class};
+use super::{Quickest, Race, Run, class};
 use crate::stats::Milliseconds;
-use crate::timings::count;
+use crate::timings::{Timings, count};
 use proptest::array::uniform3;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -220,4 +220,22 @@ fn a_way_far_behind_is_tried_seldom() {
         }
     }
     assert!(tried[1] > 50 && tried[2] < 5, "{tried:?}");
+}
+
+/// Each way of a race goes as often as the others and has all its times told, and a way alone does not go at all.
+#[test]
+fn ways_race_alike() {
+    for ways in 1..5 {
+        let mut runs = vec![0; ways];
+        let race = Race::of(ways, Duration::ZERO, |way| runs[way] += 1);
+        assert!(race.quickest < ways);
+        assert_eq!(race.times.len(), ways);
+        let held = race.times.iter().map(Timings::held);
+        if ways == 1 {
+            assert_eq!((runs[0], held.max()), (0, Some(0)));
+        } else {
+            assert!(runs.iter().all(|run| *run == runs[0]), "{runs:?}");
+            assert!(held.clone().min() > Some(0) && held.clone().min() == held.max());
+        }
+    }
 }

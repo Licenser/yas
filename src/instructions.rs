@@ -5,6 +5,7 @@ mod tests;
 
 use std::fmt;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 /// An instruction set that each kernel of the CPU names a form for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,15 @@ pub enum InstructionSet {
 pub enum X86 {
     /// AVX2, FMA and F16C.
     Avx2,
+    /// [`X86::Avx2`] and sums of the products of bytes and words in one step, in vectors of 32 bytes.
+    AvxVnni,
+    /// [`X86::Avx2`] and vectors of 64 bytes of any integers: the parts F, BW, DQ and VL, which every core for servers
+    /// has from Skylake on, and Zen from the fourth.
+    Avx512,
+    /// [`X86::Avx512`] and sums as those of [`X86::AvxVnni`] in vectors of 64 bytes.
+    Avx512Vnni,
+    /// [`X86::Avx512Vnni`] and lookups of bytes in tables of 64 (VBMI).
+    Avx512Vbmi,
 }
 
 impl InstructionSet {
@@ -29,6 +39,14 @@ impl InstructionSet {
         Self::Portable,
         #[cfg(target_arch = "x86_64")]
         Self::X86(X86::Avx2),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::AvxVnni),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::Avx512),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::Avx512Vnni),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::Avx512Vbmi),
     ];
 
     /// Whether this CPU runs it.
@@ -47,6 +65,13 @@ impl X86 {
         use std::arch::is_x86_feature_detected as has;
         match self {
             Self::Avx2 => has!("avx2") && has!("fma") && has!("f16c"),
+            Self::AvxVnni => Self::Avx2.runs() && has!("avxvnni"),
+            Self::Avx512 => {
+                let parts = has!("avx512f") && has!("avx512bw") && has!("avx512dq");
+                Self::Avx2.runs() && parts && has!("avx512vl")
+            }
+            Self::Avx512Vnni => Self::Avx512.runs() && has!("avx512vnni"),
+            Self::Avx512Vbmi => Self::Avx512Vnni.runs() && has!("avx512vbmi"),
         }
     }
 }
@@ -56,7 +81,13 @@ impl fmt::Display for InstructionSet {
         f.write_str(match self {
             Self::Portable => "portable code",
             #[cfg(target_arch = "x86_64")]
-            Self::X86(X86::Avx2) => "AVX2",
+            Self::X86(set) => match set {
+                X86::Avx2 => "AVX2",
+                X86::AvxVnni => "AVX-VNNI",
+                X86::Avx512 => "AVX-512",
+                X86::Avx512Vnni => "AVX-512 with VNNI",
+                X86::Avx512Vbmi => "AVX-512 with VNNI and VBMI",
+            },
         })
     }
 }
@@ -83,20 +114,47 @@ impl Runnable {
         *RUNNABLE.last().expect("a set that every CPU runs")
     }
 
+    /// The sets of which the quickest is to be found: portable code only where the CPU has no other.
+    pub(crate) fn choices() -> &'static [Self] {
+        match &RUNNABLE[..] {
+            [_portable, sets @ ..] if !sets.is_empty() => sets,
+            all => all,
+        }
+    }
+
+    /// The forms of a kernel among the [`choices`](Self::choices), where `form` gives one for a set.
+    pub(crate) fn forms<K>(form: impl Fn(Self) -> Option<K>) -> Vec<(InstructionSet, K)> {
+        let sets = Self::choices().iter();
+        sets.filter_map(|&on| Some((on.set(), form(on)?))).collect()
+    }
+
+    /// How long a kernel goes before it is timed: a CPU that lowers its clock for vectors of 64 bytes takes most of a
+    /// millisecond to raise it again.
+    pub(crate) fn settled() -> Duration {
+        match Self::latest().set() {
+            InstructionSet::Portable => Duration::ZERO,
+            #[cfg(target_arch = "x86_64")]
+            InstructionSet::X86(set) => match set {
+                X86::Avx2 | X86::AvxVnni => Duration::ZERO,
+                X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi => Duration::from_millis(1),
+            },
+        }
+    }
+
     pub(crate) fn set(self) -> InstructionSet {
         self.0
     }
 }
 
-/// Logs which instruction set the kernels of the CPU run in.
+/// Logs which instruction sets the kernels of the CPU run in.
 pub(crate) fn tell() {
-    match Runnable::latest().set() {
-        InstructionSet::Portable => {
-            tracing::warn!(
-                "no kernel is written for this CPU's vectors: its work runs in portable code"
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        set @ InstructionSet::X86(_) => tracing::info!("the CPU's kernels run in {set}"),
+    let names: Vec<_> = (Runnable::choices().iter())
+        .map(|on| on.set().to_string())
+        .collect();
+    if let [only] = &names[..] {
+        tracing::info!("the CPU's kernels run in {only}");
+    } else {
+        let names = names.join(", ");
+        tracing::info!("the CPU's kernels run each in the quickest of {names}");
     }
 }
