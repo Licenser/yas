@@ -171,6 +171,22 @@ pub fn drawn_stq(
     [tiles, scales]
 }
 
+/// A packed expert drawn from `rng`, of `hidden` activations for tokens of `dim` values, whose scales lie about 1.
+pub fn drawn_packed([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
+    let runs = dim / 256;
+    let mut expert: Vec<u8> = (0..hidden / 4).map(|_| rng.random()).collect();
+    let long: usize = expert.iter().map(|byte| byte.count_ones() as usize).sum();
+    expert.extend((0..hidden * runs).map(|_| rng.random_range(110_u8..125)));
+    expert.extend((0..2 * hidden * runs).map(|_| rng.random::<u8>()));
+    for _ in 0..hidden / 256 {
+        expert.extend((0..dim).map(|_| rng.random_range(110_u8..125)));
+        expert.extend((0..2 * dim).map(|_| rng.random::<u8>()));
+    }
+    let units = (2 * hidden - long) * runs * 96 + long * runs * 128;
+    expert.extend((0..units).map(|_| rng.random::<u8>()));
+    expert
+}
+
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
 /// values near 1 values near 1.
 pub fn drawn_to_size(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {

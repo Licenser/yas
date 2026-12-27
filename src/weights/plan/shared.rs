@@ -92,7 +92,7 @@ impl<'a> Plan<'a> {
         let free = host::lockable().map(|free| Bytes(free.0.saturating_sub(held.0)));
         let stretches = of_groups.iter().map(|group| {
             let pieces = pieces[group.clone()].iter();
-            pieces.map(|piece| (piece.from, piece.len)).collect()
+            pieces.map(|piece| (piece.from, piece.placed())).collect()
         });
         let extents = share.extents(stretches, free)?;
         let (mut starts, mut lacks) = (Vec::with_capacity(slots.len()), BTreeMap::new());
@@ -123,8 +123,10 @@ impl<'a> Plan<'a> {
             Bytes(lacks.values().map(|(extent, _)| extent.at.len()).sum()),
             bytes(&from_there),
         );
+        let lacking_pieces = lacks.values().flat_map(|(_, group)| &pieces[group.clone()]);
+        let in_files = distinct(lacking_pieces);
         let progress = apart.as_ref().unwrap_or(files.progress());
-        progress.expect(read, read, slots.iter().filter_map(Slot::to_gpu));
+        progress.expect(in_files, read, slots.iter().filter_map(Slot::to_gpu));
         progress.enter(Phase::Reading);
         let mut memory = share.map().map_err(ReadError::Memory)?;
         let anew = !extents.iter().any(|extent| share.is_filled(extent));
@@ -191,11 +193,11 @@ fn lacking<'m>(
         rest = &mut mem::take(&mut rest)[start - passed..];
         passed = start;
         for &piece in &pieces[group.clone()] {
-            let (place, after) = mem::take(&mut rest).split_at_mut(piece.len);
+            let (place, after) = mem::take(&mut rest).split_at_mut(piece.placed());
             from.push(piece);
             places.push(Place::Memory(place));
             rest = after;
-            passed += piece.len;
+            passed += piece.placed();
         }
     }
     (from, places)

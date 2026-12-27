@@ -1,12 +1,16 @@
-use super::fixture::{Spec, gguf, spec};
+use super::fixture::{Spec, gguf, list_packed, model, spec};
 use super::{
     FileError, GgufProblem, Listing, Location, MakeError, Metadata, MetadataError, ModelFiles,
     NumberFormat, Pace, Problem, READ_AHEAD, Rate, Shape, Value, shares,
 };
 use crate::gpu::Bytes;
+use crate::quant::fixture::drawn_packed;
+use crate::quant::packed::{Packed, Side};
 use proptest::collection::{hash_map, hash_set, vec};
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
@@ -882,4 +886,28 @@ fn rows_that_do_not_fit_are_refused() {
             assert_eq!(refused, MakeError::Rows(runs.last().unwrap().0.into()));
         }
     });
+}
+
+/// The matrices of a packed expert are told in blocks, and the bytes they share count once.
+#[test]
+fn packed_experts_are_told_as_matrices() {
+    let shape = [256, 512];
+    let expert = drawn_packed(shape, &mut StdRng::seed_from_u64(33));
+    let tensor = spec(
+        "e",
+        NumberFormat::I8,
+        &[expert.len() as u64],
+        expert.clone(),
+    );
+    let mut model = model(&[], &[tensor]);
+    list_packed(&mut model, "e", shape, ["up", "down"]);
+    for (side, name) in [(Side::Up, "up"), (Side::Down, "down")] {
+        let packed = Packed::new(side, shape).unwrap();
+        let mut blocks = vec![0; packed.unpacked()];
+        packed.unpack(&expert, &mut blocks).unwrap();
+        let tensor = model.tensor(name).unwrap();
+        assert!(tensor.bytes() == blocks);
+        assert_eq!((tensor.size(), tensor.mapped()), (blocks.len(), None));
+    }
+    assert_eq!(model.read_in_place(), Bytes(expert.len()));
 }

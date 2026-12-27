@@ -3,11 +3,16 @@ use crate::gpu::Bytes;
 use crate::host;
 use crate::model_files::{Location, Order};
 use crate::progress::LoadProgress;
+use crate::quant::fixture::drawn_packed;
+use crate::quant::packed::{Packed, Side};
 use crate::quant::weave;
 use crate::weights::plan::ReadError;
 use crate::weights::plan::cursor::tests::{pieces, sizes};
 use crate::weights::plan::cursor::{Piece, Sizes};
+use proptest::collection::vec;
 use proptest::prelude::*;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::path::{Path, PathBuf};
 
 /// The tiny model's file, read whole.
@@ -25,7 +30,7 @@ fn read(
     readers: usize,
     most: usize,
 ) -> Result<Vec<Vec<u8>>, ReadError> {
-    let mut got: Vec<Vec<u8>> = pieces.iter().map(|piece| vec![0; piece.len]).collect();
+    let mut got: Vec<Vec<u8>> = pieces.iter().map(|piece| vec![0; piece.placed()]).collect();
     let places = got.iter_mut().map(|got| Place::Memory(got)).collect();
     let readers = Readers(readers.try_into().unwrap());
     let progress = LoadProgress::default();
@@ -54,6 +59,56 @@ proptest! {
                 weave(held, &mut want);
             }
             prop_assert_eq!(got, &want, "piece {}", index);
+        }
+    }
+
+    /// The matrices of a packed expert come to all their places in blocks, in any order and beside other bytes, however
+    /// the reads split it; one whose flags tell of other bytes is told with its file.
+    #[test]
+    fn packed_experts_come_to_their_places_in_blocks(
+        before in 0_usize..20_000,
+        sides in vec(prop::sample::select(vec![Some(Side::Up), Some(Side::Down), None]), 1..5),
+        sizes in sizes(host::block(&tiny().0)),
+        readers in 1_usize..5,
+        most in 0_usize..1_000_000,
+        seed: u64,
+        torn: bool,
+    ) {
+        let shape = [512, 256];
+        let mut expert = drawn_packed(shape, &mut StdRng::seed_from_u64(seed));
+        expert[0] ^= u8::from(torn);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experts");
+        let ahead = vec![7; before];
+        std::fs::write(&path, [&ahead[..], &expert].concat()).unwrap();
+        let packed = |side| Packed::new(side, shape).unwrap();
+        let pieces: Vec<Piece> = (sides.iter())
+            .map(|side| match side {
+                Some(side) => Piece {
+                    from: Location { file: 0, at: before as u64 },
+                    len: expert.len(),
+                    order: Order::Packed(packed(*side)),
+                },
+                None => Piece { from: Location { file: 0, at: 0 }, len: before, order: Order::Blocks },
+            })
+            .collect();
+        let got = read(&[path.as_path()], &pieces, sizes, readers, most);
+        if torn && sides.iter().any(Option::is_some) {
+            let told = matches!(
+                got,
+                Err(ReadError::File { path: at, source })
+                    if at == path && source.kind() == std::io::ErrorKind::InvalidData
+            );
+            prop_assert!(told);
+            return Ok(());
+        }
+        for (side, got) in sides.iter().zip(got.unwrap()) {
+            let mut want = ahead.clone();
+            if let Some(side) = side {
+                want = vec![0; packed(*side).unpacked()];
+                packed(*side).unpack(&expert, &mut want).unwrap();
+            }
+            prop_assert!(got == want, "{:?}", side);
         }
     }
 }

@@ -13,6 +13,13 @@ pub struct Piece {
     pub order: Order,
 }
 
+impl Piece {
+    /// How many bytes it takes in its place.
+    pub fn placed(&self) -> usize {
+        self.order.placed(self.len)
+    }
+}
+
 /// How the files are read: in reads of up to `chunk` bytes, through gaps of up to `gap` bytes
 /// between pieces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

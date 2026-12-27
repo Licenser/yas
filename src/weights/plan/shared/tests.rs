@@ -1,8 +1,11 @@
 use crate::gpu::{Bytes, Gpu, cuda_in_turn};
 use crate::host;
 use crate::matrix::{Matrix, Space};
-use crate::model_files::ModelFiles;
+use crate::model_files::fixture::{gguf, spec};
+use crate::model_files::{ModelFiles, NumberFormat};
 use crate::progress::LoadProgress;
+use crate::quant::fixture::drawn_packed;
+use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
 use crate::shared::{Shared, share};
 use crate::weights::Weights;
@@ -10,6 +13,8 @@ use crate::weights::plan::Plan;
 use crate::weights::plan::cursor::Sizes;
 use crate::weights::plan::stream::Readers;
 use crate::weights::plan::tests::products;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
@@ -185,4 +190,53 @@ fn runs_share_experts_in_stq() {
         progress.snapshot().memory.total
     });
     assert_eq!(from_disk, [Bytes(3 * (tiles + scales)), Bytes(0)]);
+}
+
+/// A packed expert lies in shared memory as the blocks of its matrices, which the next run finds there; the reads tell
+/// the bytes of its file.
+#[test]
+fn runs_share_packed_experts() {
+    let shape = [512, 256];
+    let expert = drawn_packed(shape, &mut StdRng::seed_from_u64(32));
+    let tensor = spec(
+        "expert",
+        NumberFormat::I8,
+        &[expert.len() as u64],
+        expert.clone(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("experts.gguf");
+    fs::write(&path, gguf(&[], &[tensor])).unwrap();
+    let packed = [Side::Up, Side::Down].map(|side| Packed::new(side, shape).unwrap());
+    let memory = share().unwrap();
+    let from_disk = [(); 2].map(|()| {
+        let progress = Arc::new(LoadProgress::default());
+        let mut file = ModelFiles::open(&path)
+            .unwrap()
+            .telling(Arc::clone(&progress));
+        file.lie_in(&Shared::open(&crate::shared::tests::path(&memory)).unwrap())
+            .unwrap();
+        let bytes = file.tensor("expert").unwrap().mapped().unwrap();
+        let matrices = packed.map(|packed| Matrix::packed(packed, bytes).unwrap());
+        let mut plan = Plan::new(&file);
+        plan.join(&matrices);
+        let planned = matrices.map(|matrix| plan.memory(matrix));
+        let mut placed = plan.read().unwrap();
+        let there = planned.map(|planned| placed.take(planned));
+        for (packed, there) in packed.into_iter().zip(&there) {
+            let mut blocks = vec![0; packed.unpacked()];
+            packed.unpack(&expert, &mut blocks).unwrap();
+            assert!(there.in_memory().unwrap().bytes() == blocks);
+        }
+        // Stays mapped, so that what other tests write at its address is not taken for a change to it.
+        mem::forget(there);
+        let told = progress.snapshot();
+        assert_eq!(told.read.done, told.read.total);
+        [told.read.total, told.memory.total]
+    });
+    let blocks = packed.map(Packed::unpacked).iter().sum();
+    assert_eq!(
+        from_disk,
+        [[Bytes(expert.len()), Bytes(blocks)], [Bytes(0); 2]]
+    );
 }

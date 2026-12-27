@@ -3,6 +3,7 @@
 pub(crate) mod grids;
 pub mod int8;
 mod mxfp8;
+pub mod packed;
 mod rotation;
 pub mod rounding;
 pub mod stq;

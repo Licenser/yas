@@ -302,7 +302,7 @@ impl State<'_> {
                 len: PIECE.min(bytes - from),
             })
         };
-        let parts = layer.routed.file(id).iter().flat_map(Matrix::parts);
+        let parts = Matrix::parts_of(layer.routed.file(id).iter());
         parts.flat_map(pieces).collect()
     }
 }

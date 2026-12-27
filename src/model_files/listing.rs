@@ -1,7 +1,8 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
 use super::{Mapped, NumberFormat, Order, Shape};
-use crate::quant::{decoder_of, weave};
+use crate::quant::decoder_of;
+use crate::quant::packed::Packed;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -29,6 +30,8 @@ pub(super) enum From {
     File(Span),
     /// Bytes of a file in [`Order::Planar`].
     Planar(Span),
+    /// Bytes of a file that hold both matrices of an expert, in [`Order::Packed`].
+    Packed(Packed, Span),
     Made(Recipe),
 }
 
@@ -72,6 +75,8 @@ pub enum Source<'a> {
     Mapped(&'a [u8]),
     /// As a file holds them in [`Order::Planar`].
     Planar(&'a [u8]),
+    /// As a file holds them together with those of an expert's other matrix, in [`Order::Packed`].
+    Packed(Packed, &'a [u8]),
     /// Made anew each time they are asked for.
     Made(Unmade<'a>),
 }
@@ -105,17 +110,21 @@ impl<'a> TensorRef<'a> {
     }
 
     /// The tensor's bytes.
+    ///
+    /// # Panics
+    ///
+    /// When it is packed in bytes that do not hold an expert.
     #[must_use]
     pub fn bytes(&self) -> Cow<'a, [u8]> {
-        match self.source {
-            Source::Mapped(bytes) => Cow::Borrowed(bytes),
-            Source::Planar(planes) => {
-                let mut bytes = vec![0; planes.len()];
-                weave(planes, &mut bytes);
-                Cow::Owned(bytes)
-            }
-            Source::Made(unmade) => Cow::Owned(unmade.bytes()),
-        }
+        let (order, held) = match self.source {
+            Source::Mapped(bytes) => return Cow::Borrowed(bytes),
+            Source::Made(unmade) => return Cow::Owned(unmade.bytes()),
+            Source::Planar(planes) => (Order::Planar, planes),
+            Source::Packed(packed, expert) => (Order::Packed(packed), expert),
+        };
+        let mut bytes = vec![0; order.placed(held.len())];
+        (order.lay(held, &mut bytes)).expect("the bytes of an expert");
+        Cow::Owned(bytes)
     }
 
     /// The tensor's bytes where a file holds them block after block.
@@ -123,7 +132,7 @@ impl<'a> TensorRef<'a> {
     pub fn mapped(&self) -> Option<&'a [u8]> {
         match self.source {
             Source::Mapped(bytes) => Some(bytes),
-            Source::Planar(_) | Source::Made(_) => None,
+            Source::Planar(_) | Source::Packed(..) | Source::Made(_) => None,
         }
     }
 }
@@ -184,13 +193,14 @@ impl From {
         match order {
             Order::Blocks => Self::File(span),
             Order::Planar => Self::Planar(span),
+            Order::Packed(packed) => Self::Packed(packed, span),
         }
     }
 
     /// The same bytes once `files` others go before the files they are in.
     fn shift(&mut self, files: usize) {
         match self {
-            Self::File(span) | Self::Planar(span) => span.file += files,
+            Self::File(span) | Self::Planar(span) | Self::Packed(_, span) => span.file += files,
             Self::Made(Recipe::Joined(spans)) => {
                 for span in spans {
                     span.file += files;
@@ -211,7 +221,7 @@ impl From {
     /// The spans of the files it reads.
     pub(super) fn spans(&self) -> Vec<&Span> {
         match self {
-            Self::File(span) | Self::Planar(span) => vec![span],
+            Self::File(span) | Self::Planar(span) | Self::Packed(_, span) => vec![span],
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
             Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],

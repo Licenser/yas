@@ -2,7 +2,7 @@
 //! there, and are read into memory once a layer picks them, or ahead of a layer of a long pass.
 
 use super::Layer;
-use super::pool::{Pool, Taken};
+use super::pool::{self, Pool};
 use super::watched::shown;
 use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{AtOnce, PerToken, Rate, Worth};
@@ -15,7 +15,6 @@ use crate::matrix::Space;
 use crate::model_files::{Location, ModelFiles, Order};
 #[cfg(feature = "glados-program")]
 use crate::program;
-use crate::quant::weave;
 use crate::stats::ExpertCount;
 use crate::threads::{self, crew};
 use crate::timings;
@@ -28,7 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use std::{io, ptr};
+use std::{io, mem, ptr, slice};
 use yas_plan::flow::{By, Flows};
 use yas_plan::live::READ;
 
@@ -126,31 +125,50 @@ impl Piece {
     }
 }
 
-/// An expert's bytes to read into its place, and the parts of the place to weave once they are there.
+/// An expert's bytes to read into its place, and those of them that are to be laid as blocks once they are there.
 struct Bringing {
     pieces: Vec<Piece>,
-    planar: Vec<Planar>,
+    laying: Vec<Laying>,
 }
 
-/// The part of a place in memory that a matrix read in [`Order::Planar`] takes.
-struct Planar {
+/// Bytes read into a place that hold blocks in another [`Order`], and what of the place each matrix in them takes.
+#[derive(Clone)]
+struct Laying {
     space: Space,
-    at: Range<usize>,
+    bytes: Range<usize>,
+    to: Vec<(Order, Range<usize>)>,
 }
 
-impl Planar {
-    /// Weaves its blocks where they lie.
+/// A copy of the bytes of a [`Laying`], whose place takes the blocks.
+struct Taken {
+    space: Space,
+    bytes: Vec<u8>,
+    to: Vec<(Order, Range<usize>)>,
+}
+
+impl Laying {
+    /// Takes the bytes out of the place.
+    fn take(self) -> Taken {
+        let Self { space, bytes, to } = self;
+        let (region, start) = space.in_region();
+        let bytes = region[start + bytes.start..start + bytes.end].to_vec();
+        Taken { space, bytes, to }
+    }
+}
+
+impl Taken {
+    /// Lays the blocks of matrix `of` in the place.
     ///
     /// # Safety
     ///
     /// As for [`Piece::read`].
-    unsafe fn weave(&self) {
+    unsafe fn lay(&self, of: usize) -> io::Result<()> {
         let (region, start) = self.space.in_region();
-        let at = &region[start + self.at.start..start + self.at.end];
-        let mut blocks = vec![0; at.len()];
-        weave(at, &mut blocks);
+        let (order, at) = &self.to[of];
+        let to = &region[start + at.start..start + at.end];
         // SAFETY: the bytes are writable, and the caller leaves them to this call.
-        unsafe { ptr::copy_nonoverlapping(blocks.as_ptr(), at.as_ptr().cast_mut(), at.len()) };
+        let to = unsafe { slice::from_raw_parts_mut(to.as_ptr().cast_mut(), to.len()) };
+        Ok(order.lay(&self.bytes, to)?)
     }
 }
 
@@ -223,7 +241,7 @@ impl<'a> Disk<'a> {
         home: &Home,
         taken: Arc<AtomicBool>,
     ) -> io::Result<mpsc::Receiver<io::Result<Took>>> {
-        let Bringing { pieces, planar } = self.pieces(layer, id, home, usize::MAX)?;
+        let Bringing { pieces, laying } = self.pieces(layer, id, home, usize::MAX)?;
         let (done, read) = mpsc::channel();
         let reading = Arc::clone(&self.reading);
         self.readers.spawn_fifo(move || {
@@ -231,8 +249,12 @@ impl<'a> Disk<'a> {
                 let (began, others) = (Instant::now(), reading.fetch_add(1, Ordering::Relaxed));
                 // SAFETY: the place was made writable and is no expert's until it is settled.
                 let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
-                // SAFETY: as above.
-                planar.iter().for_each(|planar| unsafe { planar.weave() });
+                let read = read.and_then(|()| {
+                    laying.into_iter().map(Laying::take).try_for_each(|taken| {
+                        // SAFETY: as above.
+                        (0..taken.to.len()).try_for_each(|of| unsafe { taken.lay(of) })
+                    })
+                });
                 let same = reading.fetch_sub(1, Ordering::Relaxed) == others + 1;
                 let took = same.then(|| (ExpertCount(others + 1), began.elapsed()));
                 // Nobody asks any more once the model is dropped.
@@ -274,30 +296,39 @@ impl<'a> Disk<'a> {
             .find(|(model, _)| ptr::eq(*model, layer.files))
             .expect("the files of every layer");
         let (space, mut end) = (layer.routed.at(home), 0);
-        let (mut pieces, mut planar) = (Vec::new(), Vec::new());
+        let (mut pieces, mut laying) = (Vec::new(), Vec::<Laying>::new());
         let (region, start) = space.in_region();
+        let mut last: Option<&[u8]> = None;
         for matrix in layer.routed.file(id).iter() {
-            if matrix.order() == Order::Planar {
-                let (space, at) = (space.clone(), end..end + matrix.size().0);
-                planar.push(Planar { space, at });
-            }
+            let to = end..end + matrix.size().0;
+            let mut next = mem::replace(&mut end, to.end);
             for part in matrix.parts() {
+                let laid = (matrix.order() != Order::Blocks).then(|| (matrix.order(), to.clone()));
+                let known = last.replace(part).is_some_and(|last| ptr::eq(last, part));
+                if let (true, Some(laying)) = (known, laying.last_mut()) {
+                    laying.to.extend(laid);
+                    continue;
+                }
                 let from = layer.files.locate(part);
                 let Location { file, at } = from.expect("an expert in the model's files");
-                for from in (0..part.len()).step_by(most) {
-                    let len = most.min(part.len() - from);
+                let bytes = next..next + part.len();
+                if let Some(laid) = laid {
+                    let (space, bytes, to) = (space.clone(), bytes.clone(), vec![laid]);
+                    laying.push(Laying { space, bytes, to });
+                }
+                for from in bytes.clone().step_by(most) {
                     pieces.push(Piece {
                         file: Arc::clone(&files[file]),
-                        at: at + from as u64,
+                        at: at + (from - bytes.start) as u64,
                         space: space.clone(),
-                        to: end..end + len,
+                        to: from..bytes.end.min(from.saturating_add(most)),
                     });
-                    end += len;
                 }
+                next = bytes.end;
             }
         }
         host::make_writable(&region[start..start + end])?;
-        Ok(Bringing { pieces, planar })
+        Ok(Bringing { pieces, laying })
     }
 }
 
@@ -442,8 +473,8 @@ impl<'a> Fetch<'_, 'a> {
                 break;
             };
             let (home, left) = match taken {
-                Taken::Empty(home) => (home, None),
-                Taken::Over((of, old)) => {
+                pool::Taken::Empty(home) => (home, None),
+                pool::Taken::Over((of, old)) => {
                     let layer = self.layers[of].as_mut().expect("a layer that joined");
                     layer.backed[old.0] = Backed::No;
                     let home = layer.routed.leave(old);
@@ -615,18 +646,22 @@ impl<'a> Fetch<'_, 'a> {
         let layer = self.layer(row);
         let pieces = |Coming { id, home, .. }: &Coming| self.disk.pieces(layer, *id, home, PIECE);
         let each: Vec<Bringing> = coming.iter().map(pieces).collect::<io::Result<_>>()?;
-        let (pieces, planar): (Vec<_>, Vec<_>) =
-            each.into_iter().map(|one| (one.pieces, one.planar)).unzip();
-        let planar: Vec<Planar> = planar.into_iter().flatten().collect();
+        let (pieces, laying): (Vec<_>, Vec<_>) =
+            each.into_iter().map(|one| (one.pieces, one.laying)).unzip();
         let reading = &self.disk.reading;
         reading.fetch_add(coming.len(), Ordering::Relaxed);
         // SAFETY: the places were made writable and are no expert's until they are settled.
         let read = crew().map(pieces.concat(), |piece| unsafe { piece.read() });
         reading.fetch_sub(coming.len(), Ordering::Relaxed);
         read.into_iter().collect::<io::Result<()>>()?;
+        let taken = crew().map(laying.concat(), Laying::take);
+        let mut matrices: Vec<(&Taken, usize)> = Vec::new();
+        for taken in &taken {
+            matrices.extend((0..taken.to.len()).map(|of| (taken, of)));
+        }
         // SAFETY: as above, and every read is done.
-        crew().map(planar, |planar| unsafe { planar.weave() });
-        Ok(())
+        let laid = crew().map(matrices, |(taken, of)| unsafe { taken.lay(of) });
+        laid.into_iter().collect()
     }
 
     /// Begins to read the experts of the layer of row `row` that lie on disk alone, the hottest first,

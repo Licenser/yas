@@ -6,8 +6,8 @@ use super::{Blocks, Lending, Places, Prices, Settings};
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
-    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, layer_of, on,
-    read_dense, stq_decoded, wait_for_copies,
+    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, drawn_packed, layer_in, layer_of,
+    on, read_dense, stq_decoded, wait_for_copies,
 };
 use crate::experts::heat::Heat;
 use crate::experts::limits::AHEAD_SHARE;
@@ -990,7 +990,19 @@ fn experts_in_planes_run_as_those_in_blocks() {
     let kinds = |_| [NumberFormat::MXFP4; 3];
     let blocks: Vec<&ModelFiles> = (0..8).map(|seed| drawn(940 + seed, DIM, kinds)).collect();
     let planes: Vec<ModelFiles> = blocks.iter().map(|file| in_planes(file)).collect();
-    let planes: Vec<&ModelFiles> = planes.iter().collect();
+    run_alike(&blocks, &planes.iter().collect::<Vec<_>>());
+}
+
+/// As those in planes, experts whose matrices up and down a file holds packed together.
+#[test]
+fn packed_experts_run_as_those_in_blocks() {
+    let files = (0..8).map(|seed| drawn_packed(980 + seed, DIM));
+    let (packed, blocks): (Vec<_>, Vec<_>) = files.map(|[packed, blocks]| (packed, blocks)).unzip();
+    run_alike(&blocks, &packed);
+}
+
+/// Checks that the experts of the layers in `stored` give the outputs of those in `blocks`, from memory, a card and disk.
+fn run_alike(blocks: &[&ModelFiles], stored: &[&ModelFiles]) {
     let mut rng = StdRng::seed_from_u64(19);
     let x = tokens(40, &mut rng);
     let everywhere = |(_, ExpertId(id)): Owner| [on(0), MEMORY, DISK][id % 3];
@@ -1001,11 +1013,11 @@ fn experts_in_planes_run_as_those_in_blocks() {
         } else {
             half_on_disk
         };
-        let (whole, expected) = laid_by(&blocks, gpu, seat);
-        let (woven, layers) = laid_by(&planes, gpu, seat);
+        let (whole, expected) = laid_by(blocks, gpu, seat);
+        let (laid, layers) = laid_by(stored, gpu, seat);
         for row in 0..blocks.len() {
             let want = run(&whole, row, &expected[row], &x);
-            let got = run(&woven, row, &layers[row], &x);
+            let got = run(&laid, row, &layers[row], &x);
             assert_near(&got, &want, &format!("layer {row}, GPU {}", gpu.is_some()));
         }
     }

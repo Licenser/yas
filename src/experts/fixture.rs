@@ -8,10 +8,10 @@ use super::table;
 use super::{Copies, Early, Expert, ExpertId, Moe, Picking, Router};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
-use crate::model_files::fixture::{Spec, model, parts, spec};
+use crate::model_files::fixture::{Spec, list_packed, model, parts, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Source};
 use crate::pass::family::Runs;
-use crate::quant::fixture::{drawn_stq, drawn_within};
+use crate::quant::fixture::{self, drawn_stq, drawn_within};
 use crate::quant::stq::Stq;
 use crate::rows::{RowKernels, Score};
 use crate::weights::Weights;
@@ -131,6 +131,38 @@ pub(super) fn drawn(
     drawn_as(seed, dim, kinds, Spec::clone)
 }
 
+/// A drawn layer of `MXFP4` experts in two files: with each expert's matrices up and down packed, and in blocks.
+pub(super) fn drawn_packed(seed: u64, dim: usize) -> [&'static ModelFiles; 2] {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let shape = [HIDDEN, dim];
+    let (settings, tensors) = parts(drawn(seed, dim, |_| [NumberFormat::MXFP4; 3]));
+    let experts: Vec<Spec> = (0..EXPERTS)
+        .map(|e| {
+            let expert = fixture::drawn_packed(shape, &mut rng);
+            let dims = [expert.len() as u64];
+            spec(&format!("{e}"), NumberFormat::I8, &dims, expert)
+        })
+        .collect();
+    let names = |expert: &str| [1, 2].map(|m| format!("{expert}.{m}"));
+    let in_experts =
+        |tensor: &Spec| (experts.iter()).any(|e| names(&e.name).contains(&tensor.name));
+    let others = tensors.into_iter().filter(|tensor| !in_experts(tensor));
+    let mut packed = model(
+        &settings,
+        &others.chain(experts.clone()).collect::<Vec<_>>(),
+    );
+    for expert in &experts {
+        let [up, down] = names(&expert.name);
+        list_packed(&mut packed, &expert.name, shape, [&up, &down]);
+    }
+    let in_blocks = packed.tensors().map(|(name, tensor)| {
+        let dims = tensor.shape.dims();
+        spec(name, tensor.kind, dims, tensor.bytes().into_owned())
+    });
+    let blocks = model(&settings, &in_blocks.collect::<Vec<_>>());
+    [packed, blocks].map(|file| &*Box::leak(Box::new(file)))
+}
+
 /// The matrix `tensor` holds, decoded to an `F32` one.
 pub(super) fn decoded(tensor: &Spec) -> Spec {
     let matrix = Matrix::new(tensor.kind, &tensor.dims, &tensor.data).unwrap();
@@ -179,6 +211,7 @@ pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -
                 Matrix::stq(rate, sides, tiles, scales.mapped().unwrap())
             }
             (kind, Source::Planar(planes)) => Matrix::planar(kind, dims, planes),
+            (_, Source::Packed(packed, expert)) => Matrix::packed(packed, expert),
             (kind, _) => Matrix::new(kind, dims, tensor.mapped().unwrap()),
         };
         Weights::Mapped(matrix.unwrap())

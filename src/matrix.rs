@@ -12,8 +12,9 @@ use crate::model_files::{NumberFormat, Order};
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Blocks, Q8Token};
+use crate::quant::packed::Packed;
 use crate::quant::stq::{self, Rate, Stq, StqError};
-use crate::quant::{Decode, TURNED, WeightType, decoder_of, weave};
+use crate::quant::{Decode, TURNED, WeightType, decoder_of};
 use crate::quickest::{Compared, Quickest};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -24,6 +25,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::mem;
 use std::ops::Range;
+use std::ptr;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -432,6 +434,34 @@ impl<'a> Matrix<'a> {
         Ok(Self { order, ..matrix })
     }
 
+    /// The matrix `packed` of an expert whose file holds both of its matrices together in the bytes of `expert`,
+    /// which multiplies once it is placed.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::Length`] when no such expert takes as many bytes.
+    pub fn packed(packed: Packed, expert: &'a [u8]) -> Result<Self, MatrixError> {
+        let kind = NumberFormat::MXFP4;
+        let [rows, cols] = packed.shape();
+        if !packed.may_take(expert.len()) {
+            return Err(MatrixError::Length {
+                kind,
+                dims: vec![cols as u64, rows as u64],
+                bytes: expert.len(),
+            });
+        }
+        let matrix = Self::of(Table {
+            kind,
+            decode: decoder_of(kind).ok_or(MatrixError::Unsupported(kind))?,
+            rows,
+            cols,
+            row_bytes: packed.unpacked() / rows,
+            bytes: expert,
+        })?;
+        let order = Order::Packed(packed);
+        Ok(Self { order, ..matrix })
+    }
+
     /// The matrix of `rows` rows of `cols` weights in STQ whose file holds its `tiles` and, elsewhere, the
     /// `scales` of its columns and then of its rows.
     ///
@@ -461,16 +491,17 @@ impl<'a> Matrix<'a> {
     }
 
     /// Its bytes as they lie where it is placed.
+    ///
+    /// # Panics
+    ///
+    /// As [`Matrix::write_blocks`].
     pub(crate) fn blocks(&self) -> Cow<'a, [u8]> {
-        match self.order {
-            Order::Blocks if self.scales.is_empty() => Cow::Borrowed(self.bytes),
-            Order::Blocks => Cow::Owned([self.bytes, self.scales].concat()),
-            Order::Planar => {
-                let mut blocks = vec![0; self.bytes.len()];
-                weave(self.bytes, &mut blocks);
-                Cow::Owned(blocks)
-            }
+        if self.order == Order::Blocks && self.scales.is_empty() {
+            return Cow::Borrowed(self.bytes);
         }
+        let mut blocks = vec![0; self.size().0];
+        self.write_blocks(&mut blocks);
+        Cow::Owned(blocks)
     }
 
     /// The bytes of a matrix that was placed, whose blocks lie one after another.
@@ -484,15 +515,14 @@ impl<'a> Matrix<'a> {
     }
 
     /// Writes its bytes as they lie where it is placed into `out`, which is as long.
+    ///
+    /// # Panics
+    ///
+    /// When it is packed in bytes that do not hold an expert.
     pub(crate) fn write_blocks(&self, out: &mut [u8]) {
-        match self.order {
-            Order::Blocks => {
-                let (bytes, scales) = out.split_at_mut(self.bytes.len());
-                bytes.copy_from_slice(self.bytes);
-                scales.copy_from_slice(self.scales);
-            }
-            Order::Planar => weave(self.bytes, out),
-        }
+        let (blocks, scales) = out.split_at_mut(self.order.placed(self.bytes.len()));
+        (self.order.lay(self.bytes, blocks)).expect("the bytes of an expert");
+        scales.copy_from_slice(self.scales);
     }
 
     /// The matrices of a 3-D tensor of `kind`, one per index of ggml's outermost dimension.
@@ -596,6 +626,18 @@ impl<'a> Matrix<'a> {
     pub fn parts(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
         let parts = [self.bytes, self.scales].into_iter();
         parts.filter(|part| !part.is_empty())
+    }
+
+    /// The parts of a file that hold `matrices`, an expert's, each once where they are packed together.
+    pub(crate) fn parts_of<'m>(
+        matrices: impl IntoIterator<Item = &'m Self>,
+    ) -> impl Iterator<Item = &'a [u8]>
+    where
+        'a: 'm,
+    {
+        let mut last: Option<&[u8]> = None;
+        let parts = matrices.into_iter().flat_map(Self::parts);
+        parts.filter(move |&part| !last.replace(part).is_some_and(|last| ptr::eq(last, part)))
     }
 
     /// The memory it takes where it is placed.

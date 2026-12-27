@@ -172,6 +172,9 @@ impl<'a> Tensors<'a> {
             (kind, Source::Planar(planes)) => {
                 Matrix::planar(kind, tensor.shape.dims(), planes).map_err(undecodable(name))
             }
+            (_, Source::Packed(packed, expert)) => {
+                Matrix::packed(packed, expert).map_err(undecodable(name))
+            }
             (_, Source::Mapped(_) | Source::Made(_)) => self.matrix(name, cols, rows),
         }
     }
@@ -227,7 +230,7 @@ impl<'a> Tensors<'a> {
     ) -> Result<Weights<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
         let weights = match tensor.source {
-            Source::Mapped(_) | Source::Planar(_) => {
+            Source::Mapped(_) | Source::Planar(_) | Source::Packed(..) => {
                 Weights::Mapped(self.to_place(name, cols, rows)?)
             }
             Source::Made(unmade) => {

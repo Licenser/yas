@@ -1,6 +1,8 @@
 //! The number formats that files hold tensors in.
 
+use crate::quant::packed::{Packed, Torn};
 use crate::quant::stq::Rate;
+use crate::quant::weave;
 use serde::{Serialize, Serializer};
 use std::fmt;
 
@@ -19,6 +21,36 @@ pub enum Order {
     Blocks,
     /// The codes of all `MXFP4` blocks, two neighbouring values a byte, then the exponents of all.
     Planar,
+    /// Packed with the other matrix of an expert, whose bytes are those of both.
+    Packed(Packed),
+}
+
+impl Order {
+    /// How many bytes the blocks take that `bytes` bytes hold in this order.
+    pub(crate) fn placed(self, bytes: usize) -> usize {
+        match self {
+            Self::Blocks | Self::Planar => bytes,
+            Self::Packed(packed) => packed.unpacked(),
+        }
+    }
+
+    /// Writes the blocks that `bytes` hold in this order into `out`, one after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Packed::unpack`].
+    ///
+    /// # Panics
+    ///
+    /// When `out` is not as long as the blocks.
+    pub(crate) fn lay(self, bytes: &[u8], out: &mut [u8]) -> Result<(), Torn> {
+        match self {
+            Self::Blocks => out.copy_from_slice(bytes),
+            Self::Planar => weave(bytes, out),
+            Self::Packed(packed) => packed.unpack(bytes, out)?,
+        }
+        Ok(())
+    }
 }
 
 /// Declares the formats, each with its elements per block and bytes per block.

@@ -233,19 +233,19 @@ impl<'a> Plan<'a> {
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let mut rest = region.bytes_mut();
         let mut places = Vec::with_capacity(pieces.len());
+        let mut next = pieces.iter();
         for slot in &slots {
+            let own = next.by_ref().take(slot.matrix().parts().count());
             match slot {
-                Slot::Memory(matrix) => places.extend(matrix.parts().map(|part| {
-                    let (place, after) = mem::take(&mut rest).split_at_mut(part.len());
+                Slot::Memory(_) => places.extend(own.map(|piece| {
+                    let (place, after) = mem::take(&mut rest).split_at_mut(piece.placed());
                     rest = after;
                     Place::Memory(place)
                 })),
-                Slot::Gpu(gpu, matrix, copy) => {
-                    places.extend(matrix.parts().scan(0, |end, part| {
-                        let start = mem::replace(end, *end + part.len());
-                        Some(Place::Gpu(gpu, copy, start))
-                    }));
-                }
+                Slot::Gpu(gpu, _, copy) => places.extend(own.scan(0, |end, piece| {
+                    let start = mem::replace(end, *end + piece.placed());
+                    Some(Place::Gpu(gpu, copy, start))
+                })),
             }
         }
         let progress = apart.as_ref().unwrap_or(files.progress());
@@ -272,8 +272,11 @@ impl<'a> Plan<'a> {
 }
 
 /// The bytes of the files that `pieces` hold, one that goes to two places counted once.
-fn distinct(pieces: &[Piece]) -> Bytes {
-    let once: BTreeMap<_, _> = pieces.iter().map(|piece| (piece.from, piece.len)).collect();
+fn distinct<'p>(pieces: impl IntoIterator<Item = &'p Piece>) -> Bytes {
+    let once: BTreeMap<_, _> = pieces
+        .into_iter()
+        .map(|piece| (piece.from, piece.len))
+        .collect();
     Bytes(once.values().sum())
 }
 

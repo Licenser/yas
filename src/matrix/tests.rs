@@ -1,7 +1,8 @@
 use super::{Matrix, MatrixError, Resident, Split};
 use crate::model_files::NumberFormat;
-use crate::quant::fixture::drawn_stq;
+use crate::quant::fixture::{drawn_packed, drawn_stq};
 use crate::quant::int8::{self, BLOCK, Q8Token};
+use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::{Rate, Stq};
 use crate::quant::{TURNED, WeightType, dequantize};
 use crate::tokens::TokenCount;
@@ -455,4 +456,25 @@ fn shapes_must_fit_the_bytes() {
         Matrix::new(NumberFormat::F8_E4M3, &[32, 1], &[0; 32]),
         Err(MatrixError::LookedUp(NumberFormat::F8_E4M3))
     ));
+}
+
+/// The two matrices of a packed expert take the memory of their blocks, share one part of a file, and are copied as
+/// blocks; bytes that no such expert takes are refused.
+#[test]
+fn packed_matrices_are_copied_as_blocks() {
+    let shape = [512, 256];
+    let expert = drawn_packed(shape, &mut StdRng::seed_from_u64(31));
+    let packed = [Side::Up, Side::Down].map(|side| Packed::new(side, shape).unwrap());
+    let matrices = packed.map(|packed| Matrix::packed(packed, &expert).unwrap());
+    let parts: Vec<&[u8]> = Matrix::parts_of(&matrices).collect();
+    assert_eq!(parts, [&expert[..]]);
+    for (packed, matrix) in packed.into_iter().zip(matrices) {
+        let mut blocks = vec![0; packed.unpacked()];
+        packed.unpack(&expert, &mut blocks).unwrap();
+        assert_eq!([matrix.rows(), matrix.cols()], packed.shape());
+        assert_eq!(matrix.size().0, blocks.len());
+        assert!(Resident::copy(matrix).matrix().bytes() == blocks);
+        let short = Matrix::packed(packed, &expert[1..]);
+        assert!(matches!(short, Err(MatrixError::Length { .. })));
+    }
 }
