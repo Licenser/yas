@@ -114,6 +114,16 @@ files = [
   { path = "Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00002-of-00002.gguf", bytes = 15873604288, sha256 = "6680ddce9491ef6bae06fd090137b524b89076b00cef831866d6c0553e2439d1" },
 ]
 
+[mistral-5-nano.model.aether]
+name = "Aether"
+made-by = "Hadrian Labs"
+yas = { min = "0.3.8", tested = "0.3.8" }
+repo = "HadrianLabs/NemoChonk-Nano-95B-A7B-Aether"
+commit = "d841a3fe36f477b1b558a7234b00d34719ed00f9"
+files = [
+  { path = "NemoChonk-Nano-95B-A7B.aether", bytes = 47099996160, sha256 = "7e67cd7281d14159a9537bd1bbe806564cf3c77c563db2afc4c230d39147cda1" },
+]
+
 [mistral-5-nano.drafter.dmtp5]
 name = "DMTP5"
 made-by = "Strata"
