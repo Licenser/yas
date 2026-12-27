@@ -15,6 +15,7 @@ use crate::probes;
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
 use crate::sampler;
+use crate::threads::waits::CoreWaits;
 use crate::tokens::{TokenCount, TokenId};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ pub struct Replay {
     pub passes: Vec<Pass>,
     /// What making the drafts took, where there were a few.
     pub drafting: Option<DraftTook>,
+    /// How long this thread waited for its core in the prompt's read, then in each step, where the system tells.
+    pub waits: Option<Vec<Duration>>,
     /// When the replay hashed them, a hash of the logits after the prompt, then after each step.
     pub hashes: Vec<Hash>,
 }
@@ -169,12 +172,19 @@ pub fn replay_with(
     model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     let mut gave = None;
+    // TODO: tell the waits of the crew's threads too, which hold a pass up where the CPU runs experts.
+    let mut core = CoreWaits::of_this_thread();
+    let mut waits = core.as_ref().map(|_| Vec::with_capacity(1 + answer.len()));
     // The model learns what steps take from when their logits came, as it does while it serves.
     let mut feed = |conversation: &mut Conversation<'_, '_>, tokens: &[TokenId], phase| {
         model.places().logits_given(gave);
+        core.as_mut().map(CoreWaits::since);
         let start = Instant::now();
         let logits = conversation.feed(tokens, phase, needs, model, &marks)?;
         let end = Instant::now();
+        if let (Some(core), Some(waits)) = (&mut core, &mut waits) {
+            waits.push(core.since());
+        }
         gave = Some(end);
         Ok::<_, GpuError>((logits, end - start))
     };
@@ -213,6 +223,7 @@ pub fn replay_with(
         drafts,
         passes,
         drafting: conversation.drafting(),
+        waits,
         hashes,
     })
 }

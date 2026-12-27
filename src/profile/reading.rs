@@ -1,6 +1,6 @@
 //! How the model reads prompts, from short to long.
 
-use super::decoding::REPLAYS;
+use super::decoding::{REPLAYS, Waits, waits};
 use crate::gpu::GpuError;
 use crate::logits::Needs;
 use crate::prompt::Prompt;
@@ -45,6 +45,7 @@ pub(super) struct Reads {
     milliseconds: Vec<Milliseconds>,
     /// The steps of a token each after every read.
     step_milliseconds: Vec<Vec<Milliseconds>>,
+    core_wait_milliseconds: Vec<Waits>,
 }
 
 /// The tokens of [`TEXTS`], after the one that starts a sentence where `tokenizer` has one.
@@ -106,6 +107,7 @@ impl Reads {
             drafts,
             milliseconds: Vec::new(),
             step_milliseconds: Vec::new(),
+            core_wait_milliseconds: Vec::new(),
         };
         for _ in 0..REPLAYS {
             ready.time_ways()?;
@@ -116,6 +118,7 @@ impl Reads {
             ready.model.places().end_read();
             longest = longest.max(replayed.prompt);
             timed.milliseconds.push(replayed.prompt.into());
+            timed.core_wait_milliseconds.push(waits(&replayed));
             if !drafts {
                 let steps = replayed.steps.iter().map(|step| step.time.into());
                 timed.step_milliseconds.push(steps.collect());

@@ -145,6 +145,8 @@ fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
         let answer = greedy(model, &ids(&[2, 3, 4, 5, 6]), TokenCount(6));
         let first = hashed(model, plain, &answer);
         assert_eq!(first.hashes.len(), 1 + answer.len());
+        let waits = first.waits.as_ref().map(Vec::len);
+        assert!(waits.is_none_or(|waits| waits == 1 + answer.len()));
         let again = hashed(model, plain, &answer);
         assert_eq!(again.hashes, first.hashes);
         let drafts = drafts_of(model, tiny.drafter.as_ref(), true);

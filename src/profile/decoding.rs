@@ -89,12 +89,22 @@ struct Run {
     plan: Option<Planning>,
 }
 
+/// How long the engine's thread waited in a replay's read of the prompt, then in each step, as something else ran on
+/// its core; none where the system does not tell.
+pub(super) type Waits = Option<Vec<Milliseconds>>;
+
+pub(super) fn waits(replay: &Replay) -> Waits {
+    let waits = replay.waits.as_ref()?;
+    Some(waits.iter().map(|&wait| wait.into()).collect())
+}
+
 /// The times of a replay.
 #[derive(Debug, Serialize)]
 struct Replayed {
     prompt_milliseconds: Milliseconds,
     /// Of each of the answer's tokens, next to nothing where it is a draft that was read.
     step_milliseconds: Vec<Milliseconds>,
+    core_wait_milliseconds: Waits,
     /// How many of the answer's first tokens were the greedy picks again.
     greedy_tokens: TokenCount,
     /// The passes with drafts, the drafts that they read and those of them that were the answer's.
@@ -148,6 +158,7 @@ impl From<&Replay> for Replayed {
         Self {
             prompt_milliseconds: replay.prompt.into(),
             step_milliseconds: (replay.steps.iter()).map(|step| step.time.into()).collect(),
+            core_wait_milliseconds: waits(replay),
             greedy_tokens: replay.greedy,
             draft_steps: replay.drafts.steps,
             drafted: replay.drafts.drafted,

@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod tests;
+pub mod waits;
 
 use crate::host;
 use crate::timings::Timings;
