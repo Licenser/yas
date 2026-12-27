@@ -1,6 +1,6 @@
 use super::{Matrix, MatrixError, Resident, Split};
 use crate::model_files::NumberFormat;
-use crate::quant::fixture::{drawn_packed, drawn_stq};
+use crate::quant::fixture::{drawn_packed, drawn_stq, head_of_trellis};
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::{Rate, Stq};
@@ -112,14 +112,23 @@ fn integer_kind() -> impl Strategy<Value = NumberFormat> {
     select(kinds.map(WeightType::format).collect::<Vec<_>>())
 }
 
-/// [`product`] for a kind with an integer product, its bytes any.
+/// [`product`] for a kind with an integer product, its bytes any that a file may hold.
 fn integer_product() -> impl Strategy<Value = (NumberFormat, usize, usize, Vec<u8>, Vec<f32>)> {
     (integer_kind(), 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(
         |(kind, rows, blocks, tokens)| {
             let cols = blocks * BLOCK;
             let size = rows * cols / kind.layout().block * kind.layout().bytes;
-            (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
-                .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
+            (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols)).prop_map(
+                move |(mut bytes, x)| {
+                    if let NumberFormat::T4_K | NumberFormat::T5_K = kind {
+                        // Loading refuses levels above 127, which some forms read as negative.
+                        for block in bytes.chunks_exact_mut(kind.layout().bytes) {
+                            head_of_trellis(kind, block, 63.4, 0.01);
+                        }
+                    }
+                    (kind, rows, cols, bytes, x)
+                },
+            )
         },
     )
 }
@@ -243,19 +252,8 @@ proptest! {
     /// Rows with an integer product multiply each token quantized to 8 bits.
     #[test]
     fn integer_rows_multiply_quantized_tokens(
-        (kind, rows, blocks, bytes, x) in (
-            integer_kind(),
-            1_usize..5,
-            1_usize..3,
-            1_usize..4,
-        )
-            .prop_flat_map(|(kind, rows, blocks, tokens)| {
-                let layout = kind.layout();
-                let size = rows * blocks * BLOCK / layout.block * layout.bytes;
-                (Just(kind), Just(rows), Just(blocks), vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * blocks * BLOCK))
-            }),
+        (kind, rows, cols, bytes, x) in integer_product(),
     ) {
-        let cols = blocks * BLOCK;
         let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
         let mut out = vec![f32::NAN; x.len() / cols * rows];
         matrix.apply(&x, &mut out);
