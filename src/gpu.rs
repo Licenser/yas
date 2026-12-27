@@ -1681,7 +1681,6 @@ fn in_order_launch(
 
 /// The int8 rows that experts' products become where their activation is the squared `ReLU`, as
 /// [`crate::rows::Activated::Int8`] has them.
-#[cfg(test)]
 pub(crate) struct SquaredRows<'r> {
     pub(crate) limit: f32,
     /// The weight of each row, and its rounding where the matrices that read the rows take several.
@@ -1695,7 +1694,6 @@ enum ProductsTo<'o> {
     /// As they are, into the same rows of this.
     Floats(&'o mut Slice<f32>),
     /// Activated, into the same rows of this, by kernels of [`crate::backend::Int8::grouped_squared`].
-    #[cfg(test)]
     Squared(SquaredRows<'o>),
 }
 
@@ -2328,6 +2326,77 @@ impl Gpu {
                 }
             })
         })
+    }
+
+    /// Whether [`Gpu::grouped_squared_products`] takes `matrix` and a span of `tokens` tokens.
+    pub(crate) fn squares(&self, matrix: &GpuMatrix, tokens: usize) -> bool {
+        let sooner = |levels: &Levels<Kernel>| {
+            let from = levels
+                .int8
+                .grouped_squared
+                .as_ref()
+                .map(|squared| squared.from);
+            matches!(levels.grouped, Grouped::Tiles)
+                && from.is_some_and(|from| TokenCount::of(tokens) >= from)
+        };
+        tokens > INT8_NARROW as usize
+            && matrix.rows().is_multiple_of(INT8_ROWS as usize)
+            && self.groups(matrix)
+            && matrix
+                .kind()
+                .and_then(|kind| self.levels_of(kind))
+                .is_some_and(sooner)
+    }
+
+    /// As [`Gpu::grouped_products`] for those of `matrices` that [`Gpu::squares`] takes, their products
+    /// activated in the same launches; gives the other matrices with their spans.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `squared` does not hold the rows of the spans.
+    pub(crate) fn grouped_squared_products<'m>(
+        &self,
+        matrices: &[&'m GpuMatrix],
+        spans: &[(usize, usize)],
+        rounded: &EachRounding<impl Deref<Target = Slice<u8>>>,
+        listed: Option<&[u32]>,
+        squared: SquaredRows,
+    ) -> Result<spread::Spans<'m>, GpuError> {
+        type Both<'m> = (spread::Spans<'m>, spread::Spans<'m>);
+        let all = matrices.iter().copied().zip(spans.iter().copied());
+        let ((matrices, spans), others): Both = {
+            let (wide, others): (Vec<_>, Vec<_>) =
+                all.partition(|&(matrix, (_, tokens))| self.squares(matrix, tokens));
+            (wide.into_iter().unzip(), others.into_iter().unzip())
+        };
+        let Some(first) = matrices.first() else {
+            return Ok(others);
+        };
+        let held = squared.weights.len();
+        let bytes = held * int8_row_bytes(first.rows());
+        assert!(
+            spans.iter().all(|(first, tokens)| first + tokens <= held)
+                && squared.taken.is_none_or(|taken| taken.len() == held),
+            "a weight and a rounding for each row"
+        );
+        for rows in squared.rows.both_mut().into_iter().flatten() {
+            assert!(rows.len() >= bytes, "the int8 rows");
+        }
+        let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
+        let to = ProductsTo::Squared(squared);
+        self.grouped_with(&matrices, &spans, &rows, listed, to, |kind| {
+            let kernels = (self.levels_of(kind))
+                .and_then(|levels| levels.int8.grouped_squared.as_ref())
+                .expect("checked above");
+            // TODO: time the forms of these tiles by themselves between answers, as `Gpu::tile_form` does the others'.
+            let form = self.form_of_many(&matrices, &spans, kind);
+            GroupedKernels::tiles([kernels.tiles.in_form(form); 2])
+        })?;
+        Ok(others)
     }
 
     /// Whether [`Gpu::few_grouped_products`] takes `matrix` and spans of `tokens` tokens.
@@ -3647,7 +3716,6 @@ impl Gpu {
                     ProductsTo::Floats(out) => {
                         launch.arg(&mut **out).arg(&rows).arg(&cols);
                     }
-                    #[cfg(test)]
                     ProductsTo::Squared(squared) => {
                         launch.arg(&rows).arg(&cols);
                         launch.arg(squared.weights).arg(&squared.limit);

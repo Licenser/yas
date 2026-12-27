@@ -450,8 +450,8 @@ fn of_both_roundings(expert: usize) -> [NumberFormat; 3] {
 }
 
 /// On each architecture, experts of any types and of a width that the int8 kernels leave columns of
-/// give the outputs of their decoded matrices on the host for a token, a few and a chunk, wherever they
-/// lie, within the rounding of their activations to int8.
+/// give the outputs of their decoded matrices on the host for a token, a few, a chunk and a prompt whose
+/// experts take tiles of 128 tokens, wherever they lie, within the rounding of their activations to int8.
 #[test]
 fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(13);
@@ -467,7 +467,7 @@ fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     ] {
         let (file, exact) = (drawn(14, dim, kinds), drawn_as(14, dim, kinds, decoded));
         let host = activated_on(exact, activation, [], |_| MEMORY);
-        let each = [1, 3, 40].map(|tokens| evenly(tokens * dim, &mut rng));
+        let each = [1, 3, 40, 240].map(|tokens| evenly(tokens * dim, &mut rng));
         let each = each.map(|x| (host.run(&x), x));
         for cards in cards() {
             for (lie, seat) in LIES {

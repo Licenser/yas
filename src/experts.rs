@@ -17,6 +17,7 @@ pub(crate) mod placement;
 pub mod places;
 pub mod profile;
 mod routed;
+mod squared;
 pub(crate) mod table;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
+use crate::experts::squared::Squared;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
     self, Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
@@ -866,25 +868,28 @@ fn activated_to_int8(
     Ok(rows.map(Int8Rows::Own))
 }
 
-/// As [`activated_to_int8`], the rows in `form`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the products and how they are read"
-)]
+/// As [`activated_to_int8`] with the weights and roundings of `sent`, the rows in `form`.
 fn activated_rows(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
     hidden: usize,
-    weights: &View<f32>,
+    sent: &Weighed,
     activation: Activation,
     form: Form,
-    taken: Option<&View<u32>>,
     capacity: usize,
 ) -> Result<TokenRows<'static>, GpuError> {
     let gpu = kernels.gpu;
+    let (weights, taken) = (&sent.weights(), sent.roundings());
     match form {
         Form::Int8(roundings) => activated_to_int8(
-            kernels, hiddens, hidden, weights, activation, roundings, taken, capacity,
+            kernels,
+            hiddens,
+            hidden,
+            weights,
+            activation,
+            roundings,
+            taken.as_ref(),
+            capacity,
         )
         .map(TokenRows::Int8),
         Form::Half => {
@@ -1159,6 +1164,19 @@ impl PicksByExpert {
         };
         gpu.stq_experts(&picks, x, out)
     }
+}
+
+/// The rounding of each pick's activated row, by the matrix of `downs` whose span of `spans` holds it, where `form` has
+/// several.
+fn roundings_by_pick(
+    form: Form,
+    downs: &[&GpuMatrix],
+    spans: &[(usize, usize)],
+) -> impl Iterator<Item = Rounding> + Clone {
+    let several = matches!(form, Form::Int8(taken) if taken.several());
+    (downs.iter().zip(spans).filter(move |_| several))
+        .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
+        .flatten()
 }
 
 /// The weights of a pass's picks and the order their outputs add up in, sent to a GPU in one copy.
@@ -2101,6 +2119,15 @@ impl<'a> Moe<'a> {
         // let go once read.
         // SAFETY: the products write the first `count` rows of each step; only those are read.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(steps.len() * capacity * hidden) }?;
+        let form = gpu.form(&downs);
+        let by_pick = roundings_by_pick(form, &downs, spans);
+        let mut squared = match forms[..] {
+            [(Form::Int8(_), false)] => {
+                let (from, to) = ((&inner[..], &picks), (form, by_pick.clone()));
+                Squared::of(gpu, activation, from, to, (capacity, hidden))?
+            }
+            _ => None,
+        };
         let each = inner.chunks(at_once).zip(inner_spans.chunks(at_once));
         for ((matrices, spans), &(form, few)) in each.zip(&forms) {
             let (listed, out) = (Some(&inner_rows[..]), &mut hiddens);
@@ -2111,32 +2138,27 @@ impl<'a> Moe<'a> {
                 (Form::Int8(_), _, Some(x)) if few => {
                     gpu.few_grouped_products(matrices, spans, x, listed, out)?;
                 }
-                (Form::Int8(_), _, Some(x)) => {
-                    gpu.grouped_products(matrices, spans, x, listed, out)?;
-                }
+                (Form::Int8(_), _, Some(x)) => match &mut squared {
+                    Some(squared) => squared.multiply(gpu, (matrices, spans), x, listed, out)?,
+                    None => gpu.grouped_products(matrices, spans, x, listed, out)?,
+                },
                 _ => gpu.each_product(matrices, spans, floats, listed, out)?,
             }
         }
         drop((converted, rounded));
         // The GPU runs the products above while the host lists what is read after them.
-        let form = gpu.form(&downs);
-        let several = matches!(form, Form::Int8(taken) if taken.several());
-        let by_pick = (downs.iter().zip(spans).filter(|_| several))
-            .filter_map(|(down, &(_, picks))| Some(std::iter::repeat_n(down.rounding()?, picks)))
-            .flatten();
         let (order, per_token) = picks.by_token(TokenCount::of(tokens));
-        let weights = picks.weights.iter().copied();
-        let sent = Weighed::sent(gpu, weights, by_pick, order.iter().copied())?;
-        let activated = activated_rows(
-            kernels,
-            &mut hiddens,
-            hidden,
-            &sent.weights(),
-            activation,
-            form,
-            sent.roundings().as_ref(),
-            capacity,
-        )?;
+        let order = order.iter().copied();
+        let (activated, sent) = if let Some(squared) = squared {
+            let activated = squared.finish(kernels, &mut hiddens, hidden)?;
+            (activated, Weighed::sent(gpu, [], [], order)?)
+        } else {
+            let sent = Weighed::sent(gpu, picks.weights.iter().copied(), by_pick, order)?;
+            let hiddens = &mut hiddens;
+            let activated =
+                activated_rows(kernels, hiddens, hidden, &sent, activation, form, capacity)?;
+            (activated, sent)
+        };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;

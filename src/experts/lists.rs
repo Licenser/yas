@@ -196,6 +196,6 @@ impl PickedTokens {
 }
 
 /// A token or a pick as the kernels count them.
-fn as_u32(at: usize) -> u32 {
+pub(super) fn as_u32(at: usize) -> u32 {
     u32::try_from(at).expect("tokens and picks fit in u32")
 }
