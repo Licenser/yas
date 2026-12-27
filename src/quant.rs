@@ -16,6 +16,7 @@ use half::{bf16, f16};
 pub use rotation::{Rounding, TURNED, rotate};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+pub(crate) use trellis::interleaved::Interleaved;
 
 /// Why values could not be decoded.
 #[derive(Debug, thiserror::Error)]

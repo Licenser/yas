@@ -1,7 +1,7 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
 use super::stq::Rate;
-use super::{WeightType, decoder};
+use super::{WeightType, decoder, trellis};
 use crate::model_files::NumberFormat;
 use half::{bf16, f16};
 use rand::RngExt;
@@ -156,6 +156,39 @@ pub fn head_of_trellis(kind: NumberFormat, block: &mut [u8], middle: f32, unit: 
         *scale = 136 + *scale % 65;
     }
     levels
+}
+
+/// A matrix of `rows` rows of `runs` runs of `T4_K` or `T5_K` drawn from `rng`: its blocks, and the same runs with their
+/// words interleaved as Aether's files hold them.
+pub fn drawn_interleaved(
+    kind: NumberFormat,
+    [rows, runs]: [usize; 2],
+    rng: &mut StdRng,
+) -> [Vec<u8>; 2] {
+    let mut blocks = drawn(kind, rows, runs * 256, rng);
+    let levels = if kind == NumberFormat::T4_K { 32 } else { 64 };
+    for block in blocks.chunks_exact_mut(kind.layout().bytes) {
+        // The files' unit is above 0.
+        block[levels + 7] &= 0x7F;
+    }
+    let place = |plane, sub| match kind {
+        NumberFormat::T4_K => trellis::place::<32>(plane, sub),
+        _ => trellis::place::<64>(plane, sub),
+    };
+    let words = (0..trellis::planes(levels)).flat_map(|plane| (0..8).map(move |sub| (plane, sub)));
+    let words = words.map(|(plane, sub)| (place(plane, sub), 4));
+    let scales = (0..8).map(|sub| (levels + 8 + sub, 1));
+    let each: Vec<&[u8]> = blocks.chunks_exact(kind.layout().bytes).collect();
+    let by_row: Vec<_> = each.chunks_exact(runs).collect();
+    let mut held = Vec::new();
+    for (at, len) in words.chain(scales) {
+        for group in by_row.chunks(256 / runs) {
+            for run in 0..runs {
+                held.extend(group.iter().flat_map(|row| &row[run][at..at + len]));
+            }
+        }
+    }
+    [blocks, held]
 }
 
 /// The tiles of a matrix of `rows` rows of `cols` weights in STQ at `rate`, drawn from `rng`, and the scales

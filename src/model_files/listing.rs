@@ -1,8 +1,8 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
 use super::{Mapped, NumberFormat, Order, Shape};
-use crate::quant::decoder_of;
 use crate::quant::packed::Packed;
+use crate::quant::{Interleaved, decoder_of};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -54,6 +54,12 @@ pub(super) enum Recipe {
         levels: Span,
         scales: Span,
     },
+    /// The blocks of `rows` of the matrix `of`, whose words lie interleaved in `held`.
+    Interleaved {
+        of: Arc<Interleaved>,
+        held: Span,
+        rows: Vec<Range<usize>>,
+    },
 }
 
 impl fmt::Debug for Recipe {
@@ -63,6 +69,9 @@ impl fmt::Debug for Recipe {
             Self::Values { of, .. } => f.debug_tuple("Values").field(of).finish(),
             Self::Scaled { levels, scales, .. } => {
                 f.debug_tuple("Scaled").field(levels).field(scales).finish()
+            }
+            Self::Interleaved { held, rows, .. } => {
+                (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
             }
         }
     }
@@ -168,6 +177,7 @@ impl Unmade<'_> {
                 levels,
                 scales,
             } => scaled(*kind, at(levels), at(scales)),
+            Recipe::Interleaved { of, held, rows } => of.blocks(at(held), rows),
         }
     }
 }
@@ -215,6 +225,7 @@ impl From {
                 levels.file += files;
                 scales.file += files;
             }
+            Self::Made(Recipe::Interleaved { held, .. }) => held.file += files,
         }
     }
 
@@ -225,6 +236,7 @@ impl From {
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
             Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],
+            Self::Made(Recipe::Interleaved { held, .. }) => vec![held],
         }
     }
 }
@@ -273,13 +285,33 @@ impl Listing {
     ///
     /// # Errors
     ///
-    /// [`MakeError::Rows`] when a tensor has not such rows, or rows unlike the others'.
+    /// [`MakeError::Rows`] when a tensor has not such rows, or rows unlike the others', among which are those of
+    /// another tensor beside interleaved ones.
     pub fn rows(
         &mut self,
         name: String,
         of: &Self,
         runs: &[(&str, Range<usize>)],
     ) -> Result<(), MakeError> {
+        let first = runs.first().and_then(|(from, _)| of.0.get(*from));
+        if let Some(Placed {
+            kind,
+            shape,
+            from: From::Made(Recipe::Interleaved { of, held, .. }),
+        }) = first
+        {
+            let has = |rows: &Range<usize>| rows.end <= of.shape()[0];
+            if let Some((other, _)) = (runs.iter()).find(|run| run.0 != runs[0].0 || !has(&run.1)) {
+                return Err(MakeError::Rows((*other).to_owned()));
+            }
+            let rows: Vec<_> = runs.iter().map(|(_, rows)| rows.clone()).collect();
+            let total: usize = rows.iter().map(Range::len).sum();
+            let (kind, shape) = (*kind, Shape::from(vec![shape.dims()[0], total as u64]));
+            let (of, held) = (Arc::clone(of), held.clone());
+            let from = From::Made(Recipe::Interleaved { of, held, rows });
+            self.0.insert(name, Placed { kind, shape, from });
+            return Ok(());
+        }
         let mut spans: Vec<Span> = Vec::new();
         let (mut alike, mut total) = (None, 0);
         for (from, rows) in runs {

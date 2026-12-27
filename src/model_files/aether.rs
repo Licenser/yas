@@ -6,6 +6,7 @@ mod deepseek41;
 use super::gguf::IDS;
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
+use crate::quant::Interleaved;
 use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
@@ -32,6 +33,9 @@ const STQ: usize = 192;
 
 /// The ids of the formats that a layout has beside GGUF's and STQ.
 const OWN: [(usize, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
+
+/// The format of matrices whose levels a trellis codes, each of parts that lie one after another.
+const PACKED: &str = "PACKED_DENSE";
 
 /// The names of formats of experts that yas does not know, by their ids.
 const UNKNOWN: [(usize, &str); 1] = [(40, "NVFP4")];
@@ -116,6 +120,23 @@ struct Listed {
     bytes: usize,
     #[serde(default = "gguf")]
     section: String,
+    /// The parts of a tensor in [`PACKED`].
+    #[serde(default)]
+    packed: Vec<Packed>,
+}
+
+/// Rows of a matrix in [`PACKED`] under a table of their own.
+#[derive(Deserialize)]
+struct Packed {
+    rows: usize,
+    /// Runs of 256 weights a row.
+    runs: usize,
+    bits: usize,
+    #[serde(rename = "mid")]
+    middle: f32,
+    unit: f32,
+    /// The table's levels, two hexadecimal digits each.
+    levels: String,
 }
 
 /// The section of the tensors that name none.
@@ -132,7 +153,11 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     let mut read = READ.map(str::to_owned).to_vec();
     for (name, listed) in meta.tensors {
         let listed: Listed = serde_json::from_value(listed).map_err(wrong)?;
-        tensors.push(listed.parsed(name, &sections)?);
+        if listed.format == PACKED {
+            tensors.extend(listed.parts(&name, &sections)?);
+        } else {
+            tensors.push(listed.parsed(name, &sections)?);
+        }
         if !read.contains(&listed.section) {
             read.push(listed.section);
         }
@@ -382,6 +407,61 @@ impl Listed {
             return Err(AetherProblem::Shape(name));
         }
         tensor(name, kind, &self.shape, (&within, self.offset))
+    }
+
+    /// The parts of the tensor `name` in [`PACKED`], one below another: under its name where there is one alone, else
+    /// each with its number behind it.
+    fn parts(&self, name: &str, sections: &Sections) -> Result<Vec<Parsed>, AetherProblem> {
+        let shape = || AetherProblem::Shape(name.to_owned());
+        let within = sections.find(&self.section);
+        let within = within.ok_or_else(|| AetherProblem::Elsewhere(name.to_owned()))?;
+        let mut parts = Vec::with_capacity(self.packed.len());
+        let (mut rows, mut size) = (0, 0);
+        for (number, packed) in self.packed.iter().enumerate() {
+            let of = packed.table().ok_or_else(|| AetherProblem::Format {
+                name: name.to_owned(),
+                format: format!("{PACKED} of {} bits", packed.bits),
+            })?;
+            let [own, cols] = of.shape().map(|dim| dim as u64);
+            if self.shape.first() != Some(&cols) {
+                return Err(shape());
+            }
+            let start = self.offset.checked_add(size);
+            let bytes = start.and_then(|start| part(&within, start, of.size()));
+            let bytes = bytes.ok_or_else(|| AetherProblem::Truncated(format!("`{name}`")))?;
+            (rows, size) = (rows + own, size + of.size());
+            parts.push(Parsed {
+                name: match self.packed.len() {
+                    1 => name.to_owned(),
+                    _ => format!("{name}.{number}"),
+                },
+                kind: of.kind(),
+                shape: Shape::from(vec![cols, own]),
+                bytes,
+                held: Held::Interleaved(of),
+            });
+        }
+        let whole = self.shape.get(1..) == Some(&[rows][..]) && size == self.bytes;
+        whole.then_some(parts).ok_or_else(shape)
+    }
+}
+
+impl Packed {
+    /// How its rows lie in their bytes, if it is of a kind that yas multiplies.
+    fn table(&self) -> Option<Interleaved> {
+        let digit = |digit: u8| char::from(digit).to_digit(16);
+        let levels = self.levels.as_bytes().chunks(2).map(|level| match level {
+            &[high, low] => u8::try_from(16 * digit(high)? + digit(low)?).ok(),
+            _ => None,
+        });
+        let levels: Vec<u8> = levels.collect::<Option<_>>()?;
+        let table = Interleaved::new(levels, [self.middle, self.unit], [self.rows, self.runs])?;
+        let bits = if table.kind() == NumberFormat::T4_K {
+            4
+        } else {
+            5
+        };
+        (bits == self.bits).then_some(table)
     }
 }
 

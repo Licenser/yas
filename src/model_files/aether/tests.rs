@@ -2,8 +2,9 @@ use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, spec};
-use crate::model_files::{ModelFiles, NumberFormat, Value};
+use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
+use crate::quant::fixture::drawn_interleaved;
 use crate::quant::stq::Rate;
 use half::f16;
 use proptest::prelude::*;
@@ -361,6 +362,121 @@ fn a_head_of_8_bit_rows_holds_its_levels_under_their_scales() {
         assert_eq!(
             parse(&headed(&head, &levels, apart, &scales)).err(),
             Some(problem)
+        );
+    }
+}
+
+/// The parts of a packed matrix of rows of 512 weights, each as its blocks and as the file holds it, and the entry of
+/// the list of tensors that tells them.
+fn packed() -> ([[Vec<u8>; 2]; 2], Json) {
+    let mut rng = StdRng::seed_from_u64(46);
+    let parts = [(NumberFormat::T4_K, 4, 130), (NumberFormat::T5_K, 5, 3)];
+    let drawn = parts.map(|(kind, _, rows)| drawn_interleaved(kind, [rows, 2], &mut rng));
+    let told = parts.iter().zip(&drawn).map(|((_, bits, rows), [blocks, _])| {
+        let (levels, table) = blocks.split_at(2 << bits);
+        let float = |at: usize| f32::from_le_bytes(*table[at..].first_chunk().unwrap());
+        let digits = levels.iter().flat_map(|level| [level >> 4, level & 15]);
+        let levels: String = digits.map(|digit| char::from_digit(digit.into(), 16).unwrap()).collect();
+        json!({
+            "rows": rows, "runs": 2, "bits": bits, "mid": float(0), "unit": float(4), "levels": levels,
+        })
+    });
+    let entry = json!({
+        "type": "PACKED_DENSE", "shape": [512, 133], "offset": 64, "section": "packed",
+        "bytes": drawn[0][1].len() + drawn[1][1].len(), "packed": told.collect::<Vec<_>>(),
+    });
+    (drawn, entry)
+}
+
+/// The file of a model with the tensors `told` in a section that holds `parts`.
+fn packing(parts: &[[Vec<u8>; 2]; 2], told: &[(&str, &Json)]) -> Vec<u8> {
+    let (mut sections, _) = model();
+    let mut metas = sections.iter_mut();
+    let (_, meta) = metas.find(|(name, _)| name == "meta").unwrap();
+    let mut settings: Json = serde_json::from_slice(meta).unwrap();
+    for (name, entry) in told {
+        settings["tensors"][name] = (*entry).clone();
+    }
+    *meta = settings.to_string().into_bytes();
+    let held = [&[0; 64][..], &parts[0][1], &parts[1][1]];
+    sections.push(("packed".to_owned(), held.concat()));
+    file(&sections)
+}
+
+/// The parts of a packed matrix are told as the blocks that its words make, each under its number, one alone under the
+/// matrix's name; their rows can be picked, but not joined with those of another part.
+#[test]
+fn packed_matrices_are_told_as_the_blocks_of_their_parts() {
+    let (parts, both) = packed();
+    let mut one = both.clone();
+    one["packed"].as_array_mut().unwrap().truncate(1);
+    one["shape"][1] = json!(130);
+    one["bytes"] = json!(parts[0][1].len());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packed.aether");
+    fs::write(&path, packing(&parts, &[("both", &both), ("one", &one)])).unwrap();
+    let mut model = ModelFiles::open(&path).unwrap();
+    for (name, kind, [blocks, _]) in [
+        ("both.0", NumberFormat::T4_K, &parts[0]),
+        ("both.1", NumberFormat::T5_K, &parts[1]),
+        ("one", NumberFormat::T4_K, &parts[0]),
+    ] {
+        let got = model.tensor(name).unwrap();
+        let rows = blocks.len() / (2 * kind.layout().bytes);
+        assert_eq!(
+            (got.kind, got.shape.dims()),
+            (kind, &[512, rows as u64][..])
+        );
+        assert!(*got.bytes() == **blocks, "{name}");
+    }
+    let mut picked = Listing::default();
+    let mut pick = |runs: &[_]| picked.rows("t".into(), &model.tensors, runs);
+    for runs in [
+        [("both.0", 0..1), ("both.1", 0..1)],
+        [("both.0", 0..1), ("both.0", 0..131)],
+    ] {
+        let refused = MakeError::Rows(runs[1].0.to_owned());
+        assert_eq!(pick(&runs), Err(refused));
+    }
+    pick(&[("both.0", 7..130), ("both.0", 2..4)]).unwrap();
+    model.tensors = picked;
+    let got = model.tensor("t").unwrap();
+    let row = 2 * NumberFormat::T4_K.layout().bytes;
+    assert_eq!(got.shape.dims(), [512, 125]);
+    assert!(*got.bytes() == [&parts[0][0][7 * row..], &parts[0][0][2 * row..4 * row]].concat());
+}
+
+/// A packed matrix is refused where its parts do not make it up, or their tables are of no format of yas's.
+#[test]
+fn packed_matrices_that_do_not_add_up_are_refused() {
+    let (parts, both) = packed();
+    let shape = || AetherProblem::Shape("both".to_owned());
+    let bits = |bits: usize| AetherProblem::Format {
+        name: "both".to_owned(),
+        format: format!("PACKED_DENSE of {bits} bits"),
+    };
+    let cut = || AetherProblem::Truncated("`both`".to_owned());
+    for (at, value, problem) in [
+        ("/shape/0", json!(768), shape()),
+        ("/shape/1", json!(134), shape()),
+        ("/bytes", json!(1), shape()),
+        ("/packed/1/rows", json!(4), cut()),
+        ("/offset", json!(usize::MAX), cut()),
+        ("/packed/0/bits", json!(5), bits(5)),
+        ("/packed/0/levels", json!("80".repeat(32)), bits(4)),
+        ("/packed/0/levels", json!("0g".repeat(32)), bits(4)),
+        (
+            "/section",
+            json!("other"),
+            AetherProblem::Elsewhere("both".to_owned()),
+        ),
+    ] {
+        let mut told = both.clone();
+        *told.pointer_mut(at).unwrap() = value;
+        assert_eq!(
+            parse(&packing(&parts, &[("both", &told)])).err(),
+            Some(problem),
+            "{at}"
         );
     }
 }

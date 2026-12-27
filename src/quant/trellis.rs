@@ -5,6 +5,7 @@
 //! MIT licences in `third_party/`. A block starts `levels: [u8; LEVELS], middle: f32, unit: f32, scales: [u8; 8]`,
 //! 32 levels for 4 bits a value and 64 for 5; a word of the path and of each upper bit follow for each 32 values.
 
+pub(super) mod interleaved;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -78,12 +79,12 @@ pub(super) fn lower(path: u32, before: u32) -> [u32; 2] {
 }
 
 /// The words of 32 values: their path's and one for each upper bit of their numbers.
-const fn planes(levels: usize) -> usize {
+pub(super) const fn planes(levels: usize) -> usize {
     levels.ilog2() as usize - 1
 }
 
 /// Where the word `plane` of the 32 values `sub` lies: the path's first, then the upper bits', lowest first.
-const fn place<const LEVELS: usize>(plane: usize, sub: usize) -> usize {
+pub(super) const fn place<const LEVELS: usize>(plane: usize, sub: usize) -> usize {
     let words = LEVELS + 16;
     if planes(LEVELS) == 4 {
         words + 16 * sub + 4 * plane

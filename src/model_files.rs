@@ -27,6 +27,7 @@ pub use strata::StrataProblem;
 
 use crate::gpu::Bytes;
 use crate::progress::LoadProgress;
+use crate::quant::Interleaved;
 use crate::quant::packed::Side;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
@@ -36,6 +37,7 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
+use std::iter;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -797,6 +799,8 @@ enum Held {
     Blocks(Order),
     /// The 8-bit levels of its rows alone, of which each of `scales` counts for as many in turn.
     Levels { scales: Range<usize> },
+    /// The words of its blocks, those of many rows in turn.
+    Interleaved(Interleaved),
 }
 
 impl Parsed {
@@ -811,6 +815,11 @@ impl Parsed {
                 kind,
                 levels: bytes,
                 scales: span(scales),
+            }),
+            Held::Interleaved(of) => Origin::Made(Recipe::Interleaved {
+                rows: iter::once(0..of.shape()[0]).collect(),
+                of: Arc::new(of),
+                held: bytes,
             }),
         };
         let shape = self.shape;
