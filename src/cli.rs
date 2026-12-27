@@ -324,9 +324,9 @@ struct OnAdaOptions {
     ada: bool,
 
     /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada card with
-    /// --ada: for passes of 1,024 tokens and more, and with --f16-products from 96 on. The products change by about
-    /// 4% of their usual size, 3% where the file holds FP8 (MXFP8), against 0.03% in f16, which can change the
-    /// answer.
+    /// --ada: for passes of 1,024 tokens and more, and with --f16-products from 96 on. So do the experts of an Aether
+    /// file for prompts, where yas times that sooner. The products change by about 4% of their usual size, 3% where
+    /// the file holds FP8 (MXFP8), against 0.03% in f16, which can change the answer.
     #[arg(
         long,
         env = "YAS_FP8_PRODUCTS",

@@ -1,6 +1,7 @@
 use super::{CHUNK, MANY, MOST_PARTS, Picked};
 use crate::backend::TileForm;
-use crate::gpu::fixture::each_architecture;
+use crate::gpu::fixture::{each_architecture, own_ada};
+use crate::gpu::fp8::tests::{NORMAL, nearest, rounded};
 use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
 use crate::matrix::Matrix;
 use crate::quant::TURNED;
@@ -276,6 +277,70 @@ fn sums_in_f16_are_near_those_in_f32_or_the_same() {
             let [want, got] = both(30_000.0);
             assert!(want.iter().any(|sum| sum.abs() > f16::MAX.to_f32()));
             assert_eq!(bits(&got), bits(&want));
+        }
+    }
+}
+
+/// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 and to its tokens over their own powers
+/// of two, in narrow tiles and in wide ones, however the columns are split: tokens of a single 1 tell the weights.
+#[test]
+fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
+    let Some(gpu) = own_ada() else { return };
+    let shape @ [rows, cols] = [TURNED, 2 * TURNED];
+    let rng = &mut StdRng::seed_from_u64(5);
+    // The last piece holds fewer tokens than it may.
+    let others = MANY + MANY / 2;
+    let ones =
+        (0..cols * cols).map(|at| f16::from_f32(if at % (cols + 1) == 0 { 1.0 } else { 0.0 }));
+    let mut tokens: Vec<f16> = ones.collect();
+    for t in 0..others {
+        let most = 4_f32.powi(i32::try_from(t % 9).unwrap() - 4);
+        tokens.extend((0..cols).map(|_| f16::from_f32(most * rng.random_range(-1.0..1.0))));
+    }
+    let on_gpu = gpu.upload(&tokens).unwrap();
+    for (words, parts) in [(24, 1), (42, 3), (44, 1), (64, 3)] {
+        let rate = Rate::new(words).unwrap();
+        let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], rng);
+        let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
+        let matrix = gpu.matrix(&matrix).unwrap();
+        let sums = |form| -> Vec<f64> {
+            let kernels = gpu.stq_launches(Some(form)).unwrap();
+            let split = kernels
+                .split(&[(&matrix, (0, cols + others))], shape)
+                .unwrap();
+            let sums = kernels.multiply(&split, &on_gpu, shape, parts).unwrap();
+            let sums = gpu.download(&sums).unwrap();
+            let stride = sums.len() / parts;
+            (0..stride)
+                .map(|at| {
+                    (0..parts)
+                        .map(|part| f64::from(sums[part * stride + at]))
+                        .sum()
+                })
+                .collect()
+        };
+        let [stored, got] = [TileForm::Words, TileForm::Fp8].map(sums);
+        // The kernels' sums are of the weights times 2^12.
+        let weight = |row: usize, col: usize| nearest(8.0 * stored[col * rows + row]);
+        for (t, token) in tokens.chunks(cols).enumerate() {
+            let wide: Vec<f64> = token.iter().map(|v| v.to_f64()).collect();
+            let (scale, values) = rounded(&wide).expect("a token of more than zeros");
+            for row in 0..rows {
+                let (mut want, mut within) = (0.0, 0.0);
+                for (col, v) in values.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                    let w = weight(row, col);
+                    want += w * v;
+                    // The tensor cores may take a value below the least of full precision as 0.
+                    let below = w.abs() < NORMAL || v.abs() < NORMAL;
+                    within += (w * v).abs() * if below { 1.0 } else { 3e-5 };
+                }
+                let [want, within] = [want, within].map(|sum| sum * scale / 8.0);
+                let got = got[t * rows + row];
+                assert!(
+                    (got - want).abs() <= within,
+                    "{words} half words, token {t}, row {row}: {got} against {want}"
+                );
+            }
         }
     }
 }

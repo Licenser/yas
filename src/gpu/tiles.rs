@@ -1,6 +1,6 @@
-//! Which form of a kernel's tiles runs the soonest on a GPU. The forms give the same floats, but for sums in f16,
-//! a form only where they are allowed. So those of each shape of a model's matrices are timed once, between answers,
-//! and its launches take the soonest from then on.
+//! Which form of a kernel's tiles runs the soonest on a GPU. The forms give the same floats, but for sums in f16 and
+//! products in FP8, forms only where they are allowed. So those of each shape of a model's matrices are timed once,
+//! between answers, and its launches take the soonest from then on.
 
 #[cfg(test)]
 mod tests;
@@ -11,8 +11,9 @@ use super::{
     Buffer, Bytes, DeviceRepr, Gpu, GpuError, GpuMatrix, GroupedKernels, INT8_BLOCKS, INT8_ROWS,
     INT8_WIDE, Kernel, Kind, Lane, Slice, int8_row_bytes, stq_product_bytes,
 };
-use crate::backend::{Grouped, Levels, Many, TileForm};
+use crate::backend::{Backend, Grouped, Levels, Many, TileForm};
 use crate::model_files::NumberFormat;
+use crate::quant::WeightType;
 use crate::quant::stq::Rate;
 use crate::quickest::{Compared, WayTimes};
 use crate::timings::Timings;
@@ -331,13 +332,23 @@ pub(super) fn begins_wider(
     tiles > 1 && rows.div_ceil(INT8_ROWS) * tiles >= rounds * multiprocessors
 }
 
-/// The forms of launches of matrices in STQ: sums in f16 where the GPU has a kernel of them `in_half` and is `allowed`
-/// products that differ slightly.
-const fn stq_forms(in_half: bool, allowed: bool) -> &'static [TileForm] {
-    if in_half && allowed {
-        &[TileForm::Words, TileForm::Halves]
-    } else {
-        &[TileForm::Words]
+/// Whether launches of matrices in STQ take `form`: with sums in f16 or products in FP8, which differ slightly, where the
+/// GPU has a kernel of them and is allowed it, `in_half` and `in_fp8`.
+const fn stq_takes(form: TileForm, in_half: bool, in_fp8: bool) -> bool {
+    match form {
+        TileForm::Words => true,
+        TileForm::Halves => in_half,
+        TileForm::Fp8 => in_fp8,
+        TileForm::Ldmatrix | TileForm::Wider => false,
+    }
+}
+
+/// The mark of the kernels of `backend` that forms are timed of, with those of products in FP8 where they are allowed.
+pub(super) fn build_of(backend: &dyn Backend, in_fp8: bool) -> String {
+    let build = backend.product(WeightType::Q8_0).build();
+    match backend.fp8().filter(|_| in_fp8) {
+        Some(fp8) => format!("{build} {}", fp8.stq_many.module.build()),
+        None => build.to_owned(),
     }
 }
 
@@ -397,8 +408,9 @@ impl Gpu {
     fn forms_of(&self, shape: &TileShape) -> impl Iterator<Item = TileForm> {
         let has = |form: &TileForm| {
             let Kind::Rows(kind) = shape.kind else {
-                let in_half = self.backend().stq_many_in_half().is_some();
-                return stq_forms(in_half, self.f16_products).contains(form);
+                let in_half = self.f16_products && self.backend().stq_many_in_half().is_some();
+                let in_fp8 = self.fp8_products && self.backend().fp8().is_some();
+                return stq_takes(*form, in_half, in_fp8);
             };
             let Some(int8) = self.levels_of(kind).map(|levels| &levels.int8) else {
                 return false;
@@ -450,6 +462,7 @@ impl Gpu {
     }
 
     /// Takes what was timed on a GPU like this one before; what does not fit its kernels is timed anew.
+    // TODO: keep which forms were timed: a shape known from a start without --f16-products never times sums in f16.
     pub fn know_tiles(&self, known: impl IntoIterator<Item = (TileShape, Soonest)>) {
         for (shape, soonest) in known {
             let has: Vec<TileForm> = self.forms_of(&shape).collect();

@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 /// The largest value of E4M3, and its least of full precision.
 const MOST: f64 = 448.0;
-const NORMAL: f64 = 1.0 / 64.0;
+pub(in crate::gpu) const NORMAL: f64 = 1.0 / 64.0;
 
 /// The magnitude of each code of E4M3 without its sign: four bits of exponent, the least for steps of 2^-9, and three of
 /// mantissa.
@@ -25,7 +25,7 @@ static MAGNITUDES: LazyLock<Vec<f64>> = LazyLock::new(|| {
 });
 
 /// The value of E4M3 nearest `x`, that of the even code where two are as near.
-fn nearest(x: f64) -> f64 {
+pub(in crate::gpu) fn nearest(x: f64) -> f64 {
     let magnitude = x.abs().min(MOST);
     let above = MAGNITUDES.partition_point(|&value| value < magnitude);
     let below = above.saturating_sub(1);
@@ -49,7 +49,7 @@ fn value(code: u8) -> f64 {
 }
 
 /// The least power of two that `row`'s values divided by are all within E4M3's, and those rounded; none of a row of zeros.
-fn rounded(row: &[f64]) -> Option<(f64, Vec<f64>)> {
+pub(in crate::gpu) fn rounded(row: &[f64]) -> Option<(f64, Vec<f64>)> {
     let most = row.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
     let mut scale = 2_f64.powi(-200);
     while most > scale * MOST {

@@ -2,7 +2,7 @@
 //! FP8 holds nearest theirs, the least power that keeps the largest within 448.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::{
     Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Slice,
@@ -55,7 +55,11 @@ impl Fp8Rows {
     }
 
     /// The rows of `cols` values of `halves`, each value rounded.
-    fn of_halves(
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn of_halves(
         gpu: &Gpu,
         kernels: &Fp8<Kernel>,
         halves: &Slice<f16>,

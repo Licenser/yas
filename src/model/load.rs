@@ -432,18 +432,21 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     }
 }
 
-/// What a model of `files` can do of [`OnAda::fp8_products`]: its matrices that an Ada card multiplies long passes with in
-/// f16 multiply so, but the routers, whose picks f16 decides to the bit, and the experts, which take int8 tiles.
+/// What a model of `files` can do of [`OnAda::fp8_products`]: its matrices in STQ, and those that an Ada card multiplies
+/// long passes with in f16, multiply so, but the routers, whose picks f16 decides to the bit, and the experts in other
+/// types, which take int8 tiles.
 fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
-        WeightType::of(tensor.kind).is_some_and(multiplies_in_fp8)
-            && multiplies_passes(name, tensor)
-            && !of_experts(name)
+        let in_stq = matches!(tensor.kind, NumberFormat::STQ(_));
+        let decoded = || WeightType::of(tensor.kind).is_some_and(multiplies_in_fp8);
+        multiplies_passes(name, tensor) && (in_stq || decoded() && !of_experts(name))
     };
     if files.any(|file| file.tensors().any(multiplies)) {
         Answer::Acts
     } else {
-        Answer::Cannot("an Ada card multiplies none of the model's matrices in f16 but its routers")
+        Answer::Cannot(
+            "the model has no matrices in STQ, and none that an Ada card multiplies in f16 but its routers",
+        )
     }
 }
 

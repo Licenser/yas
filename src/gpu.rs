@@ -3573,7 +3573,7 @@ impl Gpu {
         Ok(Identity {
             name: self.name()?,
             driver,
-            build: self.backend().product(WeightType::Q8_0).build().to_owned(),
+            build: tiles::build_of(self.backend(), self.fp8_products),
         })
     }
 

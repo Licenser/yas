@@ -34,6 +34,7 @@ gpu::graph::tests::work_aside_is_not_captured
 gpu::graph::tests::work_forked_from_a_point_starts_there
 gpu::launches::tests::freed_matrices_are_forgotten
 gpu::launches::tests::the_sooner_way_is_found
+gpu::stq::tests::sums_in_fp8_are_those_of_the_nearest_weights_and_tokens
 gpu::tests::a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch
 gpu::tests::a_table_mended_is_the_one_made_anew
 gpu::tests::blocks_in_groups_of_token_tiles_multiply_as_in_any_order

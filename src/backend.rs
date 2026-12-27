@@ -1094,7 +1094,8 @@ pub(crate) struct Levels<K = Entry> {
     pub(crate) few: Few<K>,
 }
 
-/// How the kernels of a type's tiles multiply, with the same bits in each form but [`TileForm::Halves`].
+/// How the kernels of a type's tiles multiply, with the same bits in each form but [`TileForm::Halves`] and
+/// [`TileForm::Fp8`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileForm {
@@ -1106,10 +1107,18 @@ pub enum TileForm {
     Wider,
     /// As [`TileForm::Words`] for a matrix in STQ, with sums in f16.
     Halves,
+    /// As [`TileForm::Words`] for a matrix in STQ, with weights and tokens in FP8.
+    Fp8,
 }
 
 impl TileForm {
-    pub(crate) const ALL: [Self; 4] = [Self::Words, Self::Ldmatrix, Self::Wider, Self::Halves];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Words,
+        Self::Ldmatrix,
+        Self::Wider,
+        Self::Halves,
+        Self::Fp8,
+    ];
 }
 
 /// A kernel of tiles of 128 tokens, in the forms that its type has.
@@ -1127,7 +1136,7 @@ impl<K> Wide<K> {
         match form {
             TileForm::Words => Some(&self.words),
             TileForm::Ldmatrix => self.ldmatrix.as_ref(),
-            TileForm::Wider | TileForm::Halves => None,
+            TileForm::Wider | TileForm::Halves | TileForm::Fp8 => None,
         }
     }
 
@@ -1379,6 +1388,8 @@ pub(crate) struct Fp8<K = Entry> {
     /// As [`Many::Decoded`] multiplies.
     pub(crate) multiply: K,
     pub(crate) shared: u32,
+    /// [`Stq::stq_many`] for tokens rounded by `from_half`, its weights rounded too.
+    pub(crate) stq_many: K,
 }
 
 impl Fp8 {
@@ -1393,6 +1404,7 @@ impl Fp8 {
             from_mxfp8: load(self.from_mxfp8)?,
             multiply: sharing(self.multiply, self.shared)?,
             shared: self.shared,
+            stq_many: load(self.stq_many)?,
         })
     }
 }

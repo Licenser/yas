@@ -292,24 +292,31 @@ struct StqCodebook {
         lower = __byte_perm(piece.masks[0], piece.masks[1], 0x5410);
         upper = __byte_perm(piece.masks[0], piece.masks[1], 0x7632);
     }
-    // The two weights of a window, the first in the low half.
-    __device__ __forceinline__ uint32_t weights(uint32_t window) const {
+    // The two weights of a window as they are stored, the first in the low half.
+    __device__ __forceinline__ __half2 stored(uint32_t window) const {
         const uint32_t product = window * factor, turned = __funnelshift_l(product, product, turn);
         const __half2 low = stq_halves(__byte_perm(product, turned, 0x5410) & lower);
         const __half2 high = stq_halves(__byte_perm(product, turned, 0x7632) & upper);
-        // As stored, small weights are subnormal, which the tensor cores may flush to zero.
-        return stq_bits(__hmul2(__hadd2(low, high), __float2half2_rn(4096.0f)));
+        return __hadd2(low, high);
+    }
+    // Those times 4,096: as stored, small weights are subnormal, which the tensor cores may flush to zero.
+    __device__ __forceinline__ uint32_t weights(uint32_t window) const {
+        return stq_bits(__hmul2(stored(window), __float2half2_rn(4096.0f)));
     }
 };
 
-// What a lane fetches of a chunk: up to 32 bytes of its tiles, and its part of the tokens' fragments.
+// What a lane fetches of a chunk: up to 32 bytes of its tiles, and its part of the tokens' fragments, of each 32 columns
+// the eight values that fill an `Eight`.
 // TODO: time the tiles copied straight into shared memory (`Arch::copy_16`) on each architecture.
-template <int EIGHTS>
+template <int EIGHTS, typename Eight = uint4>
 struct StqFetched {
-    uint4 tiles[2], tokens[EIGHTS][2];
+    uint4 tiles[2];
+    Eight tokens[EIGHTS][2];
     // `count` of the chunk's 16 bytes from `from` on, and columns `col` on of the lane's `rows` of tokens.
-    __device__ __forceinline__ void fetch(const uint4* from, int count, const __half* const (&rows)[EIGHTS], int col,
+    template <typename Value>
+    __device__ __forceinline__ void fetch(const uint4* from, int count, const Value* const (&rows)[EIGHTS], int col,
                                           int lane) {
+        static_assert(sizeof(Eight) == 8 * sizeof(Value), "eight values");
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             if (lane + 32 * k < count) {
@@ -317,7 +324,7 @@ struct StqFetched {
             }
 #pragma unroll
             for (int e = 0; e < EIGHTS; ++e) {
-                tokens[e][k] = *reinterpret_cast<const uint4*>(rows[e] + col + 32 * k);
+                tokens[e][k] = *reinterpret_cast<const Eight*>(rows[e] + col + 32 * k);
             }
         }
     }

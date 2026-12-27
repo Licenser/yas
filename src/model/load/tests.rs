@@ -494,8 +494,8 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
     assert_eq!(holding("ffn.0.weight", in_stq, &[256, 128]), Answer::Acts);
 }
 
-/// A dense matrix that an Ada card multiplies long passes with in f16 can multiply them in FP8; experts, routers,
-/// embeddings and matrices for int8 tiles alone cannot.
+/// A matrix in STQ, or a dense one that an Ada card multiplies long passes with in f16, can multiply them in FP8; other
+/// experts, routers, embeddings and matrices for int8 tiles alone cannot.
 #[cfg(feature = "cuda")]
 #[test]
 fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
@@ -521,6 +521,8 @@ fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
         }
     }
     assert!(!acts("blk.0.ffn_up_shexp.weight", NumberFormat::MXFP4));
+    let in_stq = NumberFormat::STQ(Rate::new(42).unwrap());
+    assert!(acts("blk.0.ffn_up_exps.weight", in_stq));
 }
 
 /// The weights fit up to the last byte that the pass on the first card and the spare memory of the others

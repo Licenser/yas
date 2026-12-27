@@ -106,6 +106,11 @@ struct E4m3InHardware {
         return __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
     }
 
+    // The codes of the values nearest two f16, the low half's in the low byte.
+    __device__ __forceinline__ static __nv_fp8x2_storage_t codes(__half2 x) {
+        return __nv_cvt_halfraw2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
+    }
+
     // The values of two codes, that of the low byte first.
     __device__ __forceinline__ static __half2 halves(__nv_fp8x2_storage_t codes) {
         return __half2(__nv_cvt_fp8x2_to_halfraw2(codes, __NV_E4M3));

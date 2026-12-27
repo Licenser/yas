@@ -12,7 +12,7 @@ use super::{
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
-use crate::kernels::ada::{deepseek, matrix};
+use crate::kernels::ada::{deepseek, matrix, stq};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -162,6 +162,7 @@ impl Backend for Ada {
             from_mxfp8: matrix::MXFP8_TO_FP8,
             multiply: matrix::FP8_GEMM,
             shared: DECODED_SHARED,
+            stq_many: stq::STQ_MANY_IN_FP8,
         })
     }
 

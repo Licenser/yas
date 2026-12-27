@@ -8,6 +8,7 @@
 #[cfg(test)]
 mod tests;
 
+use super::fp8::Fp8Rows;
 use super::handles::{Access, Dependent, Function};
 use super::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, MatrixTable, Slice,
@@ -533,9 +534,9 @@ impl<'g> StqKernels<'g> {
         let stride = split.rows * rows;
         // SAFETY: the products write every part of the rows of each piece, and no work reads another row.
         let mut sums = unsafe { self.gpu.unwritten::<f32>(stride * parts) }?;
-        let few = (c"stq_few", &self.functions.stq_few);
-        let many = self.many(split.many.as_ref(), shape)?;
-        for ((name, function), pieces, busy) in
+        let few = (c"stq_few", &self.functions.stq_few, None);
+        let many = self.many(split.many.as_ref(), tokens, shape)?;
+        for ((name, function, rounded), pieces, busy) in
             [(few, &split.few, BUSY), (many, &split.many, BUSY_MANY)]
         {
             let Some(pieces) = pieces else {
@@ -547,7 +548,12 @@ impl<'g> StqKernels<'g> {
             let dependent = self.ahead(config, busy);
             let ahead = i32::from(dependent);
             let mut launch = self.sums(function, dependent);
-            launch.arg(&pieces.on_gpu).arg(tokens).arg(&mut sums);
+            launch.arg(&pieces.on_gpu);
+            match &rounded {
+                Some(Fp8Rows { codes, scales }) => launch.arg(codes).arg(scales),
+                None => launch.arg(tokens),
+            };
+            launch.arg(&mut sums);
             launch.arg(&rows).arg(&cols).arg(&parts).arg(&stride);
             launch.arg(&ahead);
             self.gpu.timed(name, pieces.bytes, || {
@@ -560,24 +566,34 @@ impl<'g> StqKernels<'g> {
         Ok(sums)
     }
 
-    /// `stq_many` and its name, in the form for `pieces` of matrices of `shape`.
+    /// `stq_many` and its name, in the form for `pieces` of matrices of `shape`, and the prepared `tokens` rounded to FP8
+    /// where that form multiplies them so.
     fn many(
         &self,
         pieces: Option<&Pieces>,
+        tokens: &Slice<f16>,
         shape: [usize; 2],
-    ) -> Result<(&'static CStr, &'g Function), GpuError> {
+    ) -> Result<(&'static CStr, &'g Function, Option<Fp8Rows>), GpuError> {
         let soonest = |pieces: &Pieces| {
             let shape = TileShape::in_stq(pieces.rate, shape.map(fits));
             let count = TileCount(fits(pieces.on_gpu.len()));
             self.gpu.tile_form(shape, count)
         };
-        let form = self.form.or_else(|| pieces.map(soonest));
+        let form = pieces.map(|pieces| self.form.unwrap_or_else(|| soonest(pieces)));
         if form == Some(TileForm::Halves)
             && let Some(function) = self.gpu.stq_many_in_half()?
         {
-            return Ok((c"stq_many_in_half", function));
+            return Ok((c"stq_many_in_half", function, None));
         }
-        Ok((c"stq_many", &self.functions.stq_many))
+        if form == Some(TileForm::Fp8)
+            && let Some(kernels) = self.gpu.fp8()?
+        {
+            // TODO: round only the rows of `pieces`, not those of the pieces of few tokens beside them.
+            let rounded = Fp8Rows::of_halves(self.gpu, kernels, tokens, shape[1])?;
+            let many = &kernels.stq_many;
+            return Ok((many.name, &many.function, Some(rounded)));
+        }
+        Ok((c"stq_many", &self.functions.stq_many, None))
     }
 
     /// [`Gpu::picked_stq_products`] with columns split into `parts`, or else into as many as keep the GPU busy.

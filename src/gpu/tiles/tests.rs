@@ -1,12 +1,15 @@
 use super::{
-    Kind, Launched, Soonest, TURNS, TileCount, TileShape, Tiles, Timing, begins_wider, stq_forms,
+    Kind, Launched, Soonest, TURNS, TileCount, TileShape, Tiles, Timing, begins_wider, stq_takes,
 };
 use crate::backend::TileForm;
+#[cfg(feature = "cuda")]
+use crate::backend::{Ada, Ampere};
 use crate::quant::WeightType;
 use crate::stats::Milliseconds;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
+use std::iter;
 use std::time::Duration;
 
 /// Launches of `rows` rows of one matrix.
@@ -43,7 +46,7 @@ proptest! {
     #[test]
     fn each_count_takes_its_soonest_form(
         counts in btree_set(1..500_u32, 1..8),
-        times in vec([1_000..2_000_u64, 1_000..2_000, 1_000..2_000, 1_000..2_000], 8),
+        times in vec(vec(1_000..2_000_u64, TileForm::ALL.len()), 8),
         strays in vec(0..10_u64, 64),
         more in 0..500_u32,
     ) {
@@ -161,14 +164,33 @@ fn a_shape_is_timed_once() {
     assert!(tiles.lacking.is_empty());
 }
 
-/// Launches of matrices in STQ sum in f16, which changes their products, only where that is allowed.
+/// Launches of matrices in STQ sum in f16 and multiply in FP8, which change their products, only where each is allowed.
 #[test]
-fn stq_sums_in_f16_only_where_allowed() {
-    for (in_half, allowed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let forms = stq_forms(in_half, allowed);
-        assert_eq!(forms[0], TileForm::Words);
-        assert_eq!(forms.contains(&TileForm::Halves), in_half && allowed);
+fn stq_changes_its_products_only_where_allowed() {
+    for (in_half, in_fp8) in [(false, false), (false, true), (true, false), (true, true)] {
+        let taken: Vec<_> = TileForm::ALL
+            .into_iter()
+            .filter(|&form| stq_takes(form, in_half, in_fp8))
+            .collect();
+        let slight = [(in_half, TileForm::Halves), (in_fp8, TileForm::Fp8)];
+        let slight = slight.into_iter().filter(|(allowed, _)| *allowed);
+        let want: Vec<_> = iter::once(TileForm::Words)
+            .chain(slight.map(|(_, form)| form))
+            .collect();
+        assert_eq!(taken, want);
     }
+}
+
+/// A start that allows products in FP8 takes no times of one that did not, and other cards' times hold for both.
+#[cfg(feature = "cuda")]
+#[test]
+fn times_without_products_in_fp8_do_not_hold_with_them() {
+    let ada = Ada { own: true };
+    assert_ne!(super::build_of(&ada, false), super::build_of(&ada, true));
+    assert_eq!(
+        super::build_of(&Ampere, false),
+        super::build_of(&Ampere, true)
+    );
 }
 
 /// On a GPU of 68 multiprocessors, a launch begins in tiles of 256 tokens where those were timed sooner on a
