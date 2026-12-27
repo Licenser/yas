@@ -3,7 +3,7 @@
 //! a folder beside the file.
 
 use super::names::tekken;
-use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
+use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::quant::E8P_GRID;
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
@@ -210,11 +210,10 @@ fn tensor(
         kind,
         shape: Shape::from(dims),
         bytes,
-        order: match kind {
+        held: Held::Blocks(match kind {
             NumberFormat::MXFP4 => Order::Planar,
             _ => Order::Blocks,
-        },
-        scales: None,
+        }),
     })
 }
 

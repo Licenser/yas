@@ -4,7 +4,7 @@
 mod deepseek41;
 
 use super::gguf::IDS;
-use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
+use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -332,8 +332,7 @@ fn tensor(
         kind,
         shape: Shape::from(dims.to_vec()),
         bytes,
-        order: Order::Blocks,
-        scales: None,
+        held: Held::Blocks(Order::Blocks),
     })
 }
 
@@ -363,8 +362,7 @@ impl Head {
             kind,
             shape: Shape::from(dims.to_vec()),
             bytes,
-            order: Order::Blocks,
-            scales: Some(scales),
+            held: Held::Levels { scales },
         })
     }
 }
@@ -468,8 +466,7 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
             kind,
             shape: Shape::from(dims.to_vec()),
             bytes,
-            order: Order::Blocks,
-            scales: Some(of_scales),
+            held: Held::Levels { scales: of_scales },
         });
     }
     Ok(Some(copies))

@@ -788,9 +788,15 @@ struct Parsed {
     kind: NumberFormat,
     shape: Shape,
     bytes: Range<usize>,
-    order: Order,
-    /// What scales runs of as many of its levels each, where `bytes` hold rows of 8-bit levels alone.
-    scales: Option<Range<usize>>,
+    held: Held,
+}
+
+/// What the bytes of a listed tensor hold.
+enum Held {
+    /// Its blocks.
+    Blocks(Order),
+    /// The 8-bit levels of its rows alone, of which each of `scales` counts for as many in turn.
+    Levels { scales: Range<usize> },
 }
 
 impl Parsed {
@@ -799,13 +805,13 @@ impl Parsed {
         let kind = self.kind;
         let span = |bytes| Span { file, bytes };
         let bytes = span(self.bytes);
-        let from = match self.scales.map(span) {
-            Some(scales) => Origin::Made(Recipe::Scaled {
+        let from = match self.held {
+            Held::Blocks(order) => Origin::file(bytes, order),
+            Held::Levels { scales } => Origin::Made(Recipe::Scaled {
                 kind,
                 levels: bytes,
-                scales,
+                scales: span(scales),
             }),
-            None => Origin::file(bytes, self.order),
         };
         let shape = self.shape;
         (self.name, Placed { kind, shape, from })
