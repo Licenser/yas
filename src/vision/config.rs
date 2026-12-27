@@ -13,6 +13,9 @@ pub const ARCHITECTURE: &str = "clip";
 /// The `projector_type` of the encoder that Qwen's models since Qwen3-VL share.
 const PROJECTOR: &str = "qwen3vl_merger";
 
+/// The pixels that Qwen's processor resizes a picture to at least and at most, where a file states none.
+const PIXELS: [usize; 2] = [1 << 16, 1 << 24];
+
 /// The shape and settings of an image encoder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -30,6 +33,10 @@ pub struct Config {
     pub grid: usize,
     /// Patches a side of the square that makes a token.
     pub merge: usize,
+    /// The fewest pixels that a picture is resized to.
+    pub min_pixels: usize,
+    /// The most.
+    pub max_pixels: usize,
     /// Width of a token's row, which is that of the model beside.
     pub out: usize,
     /// What is taken from the red, green and blue of a pixel, each from 0 to 1.
@@ -77,6 +84,7 @@ impl Config {
             whole,
             "must be a multiple of the patch's",
         )?;
+        let [min_pixels, max_pixels] = pixels(read)?;
         let std = colours(read, "vision.image_std")?;
         let divides = std.iter().all(|&value| value > 0.0);
         read.check("vision.image_std", divides, "must be positive")?;
@@ -89,11 +97,24 @@ impl Config {
             patch,
             grid: side / patch,
             merge: positive("vision.spatial_merge_size")?,
+            min_pixels,
+            max_pixels,
             out: positive("vision.projection_dim")?,
             mean: colours(read, "vision.image_mean")?,
             std,
         })
     }
+}
+
+/// The fewest and the most pixels that a picture is resized to.
+fn pixels(read: &Settings) -> Result<[usize; 2], ConfigError> {
+    let (least, most) = ("vision.image_min_pixels", "vision.image_max_pixels");
+    let [min, max] = PIXELS;
+    let min = read.optional(least, Settings::size)?.unwrap_or(min);
+    let max = read.optional(most, Settings::size)?.unwrap_or(max);
+    read.check(least, min > 0, "must be positive")?;
+    read.check(most, min <= max, "must be at least the fewest pixels")?;
+    Ok([min, max])
 }
 
 /// Setting `name`, a value for each of red, green and blue.

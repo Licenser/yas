@@ -3,6 +3,9 @@
 pub mod config;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub mod patches;
+pub mod picture;
+mod resize;
 #[cfg(test)]
 mod tests;
 

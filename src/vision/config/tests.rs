@@ -46,12 +46,21 @@ fn the_encoders_metadata_reads_as_its_shape() {
         patch: 16,
         grid: 48,
         merge: 2,
+        min_pixels: 65_536,
+        max_pixels: 16_777_216,
         out: 2048,
         mean: [0.5, 0.25, 0.75],
         std: [0.5, 1.0, 2.0],
     };
     assert_eq!(Config::from_metadata(&metadata).unwrap(), want);
     assert_eq!(metadata.unread("clip."), Vec::<&str>::new());
+    let number = |key, n| (key, Some(Value::U32(n)));
+    let limited = qwen(&[
+        number("vision.image_min_pixels", 1024),
+        number("vision.image_max_pixels", 4096),
+    ]);
+    let limited = Config::from_metadata(&limited).unwrap();
+    assert_eq!([limited.min_pixels, limited.max_pixels], [1024, 4096]);
     // Older files leave out what they do as others.
     let sparse = qwen(
         &[
@@ -81,6 +90,8 @@ fn an_encoder_that_yas_does_not_run_is_refused_by_the_setting() {
         number("vision.patch_size", 0),
         number("vision.image_size", 760),
         number("vision.spatial_merge_size", 0),
+        number("vision.image_min_pixels", 0),
+        number("vision.image_max_pixels", 65_535),
         ("vision.image_mean", floats(&[0.5; 2])),
         ("vision.image_std", floats(&[0.5, 0.0, 0.5])),
     ] {

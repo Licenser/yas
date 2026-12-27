@@ -3,6 +3,9 @@
 use crate::model_files::fixture::{Drawing, model};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::vision::config::{ARCHITECTURE, Config};
+use crate::vision::picture::{Picture, Size};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
 
 /// The settings of the made encoder. Counts and widths that mean different things are different numbers.
 fn metadata() -> Vec<(String, Value)> {
@@ -12,6 +15,8 @@ fn metadata() -> Vec<(String, Value)> {
         ("vision.projection_dim", Value::U32(128)),
         ("vision.image_size", Value::U32(24)),
         ("vision.patch_size", Value::U32(4)),
+        ("vision.image_min_pixels", Value::U32(256)),
+        ("vision.image_max_pixels", Value::U32(4096)),
         ("vision.embedding_length", Value::U32(64)),
         ("vision.feed_forward_length", Value::U32(96)),
         ("vision.block_count", Value::U32(3)),
@@ -69,4 +74,25 @@ pub fn tiny() -> ModelFiles {
     linear(&mut draw, "mm.0", [joined, joined]);
     linear(&mut draw, "mm.2", [joined, config.out]);
     model(&metadata, &draw.tensors)
+}
+
+/// A picture made up of `width` by `height` pixels: every line, column and colour has values of its own.
+pub fn picture(width: usize, height: usize) -> Picture {
+    let value = |x: usize, y: usize, colour: usize| x * x * 7 + y * 31 + colour * 85 + x * y * 3;
+    let pixels = (0..height * width * 3)
+        .map(|at| value(at / 3 % width, at / 3 / width, at % 3).to_le_bytes()[0])
+        .collect();
+    Picture {
+        size: Size { width, height },
+        pixels,
+    }
+}
+
+/// The SHA-256 of `bytes` as text.
+pub fn digest(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").unwrap();
+        text
+    })
 }
