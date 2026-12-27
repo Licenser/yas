@@ -479,8 +479,30 @@ const FLOATS: [ReadShape; 2] = [
     },
 ];
 
+/// Qwen4-35B-A3B's streams through a down projection of `down`.
+const fn through_down(down: WeightType) -> ReadShape {
+    ReadShape {
+        down,
+        ..ROUTE_SHAPE.read
+    }
+}
+
+/// The types of down projections that a launch reads Qwen4-35B-A3B's streams through on every architecture, each with
+/// those of [`UPS`] that it reads them through behind it.
+const DOWNS: [(WeightType, &[NumberFormat]); 3] = [
+    (WeightType::Q8_0, &UPS),
+    (WeightType::Q4_K, &[NumberFormat::Q4_K]),
+    (WeightType::Q6_K, &[NumberFormat::Q4_K, NumberFormat::Q6_K]),
+];
+
 /// The shapes of streams that a launch reads a few tokens of on every architecture.
-const SHAPES: [ReadShape; 3] = [ROUTE_SHAPE.read, FLASH_NEXT, FLASH_NEXT_APART];
+const SHAPES: [ReadShape; 5] = [
+    through_down(WeightType::Q8_0),
+    through_down(WeightType::Q4_K),
+    through_down(WeightType::Q6_K),
+    FLASH_NEXT,
+    FLASH_NEXT_APART,
+];
 
 /// Every kernel that reads streams of `shape` through an up projection of `kind`, after `write` where one waits, of
 /// `tokens` tokens at once.
@@ -571,7 +593,7 @@ proptest! {
         let shape = *shape.get(&shapes);
         let ReadShape { copies, dim, rank, apart, .. } = shape;
         let (width, rows, row_bytes) = (copies * dim, down_rows(shape), int8_row_bytes(dim));
-        let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
+        let down = drawn_to_size(gpu, shape.down.format(), rows, width, seed);
         let apart = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 4));
         let all = values(seed ^ 2, PERSIST_TOKENS * width, 3.0);
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
@@ -693,7 +715,7 @@ proptest! {
         let ReadShape { copies, dim, apart, .. } = shape;
         let (width, rows) = (copies * dim, down_rows(shape));
         let picks = in_parts.then_some(picks);
-        let down = drawn_to_size(gpu, NumberFormat::Q8_0, rows, width, seed);
+        let down = drawn_to_size(gpu, shape.down.format(), rows, width, seed);
         let up = drawn_to_size(gpu, kind, width, shape.rank, seed ^ 1);
         let inject = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 2));
         let by = Projections { inject: inject.as_ref(), ..through(&down, &up) };
@@ -916,12 +938,21 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         };
         let named =
             |down: &GpuMatrix, up: &GpuMatrix| kernels.general_read(through(down, up), 2048, 4);
-        for kind in UPS {
-            let up = drawn(gpu, kind, 8192, 256, 2);
-            let fits = fits(ROUTE_SHAPE.read, kind, down.rows());
-            assert_eq!(reads(&down, &up, 2048, 4), fits, "{kind:?}");
-            assert_eq!(named(&down, &up).is_none(), fits, "{kind:?}");
-            assert!(!kernels.reads_persistent(through(&down, &up), 2048, 4, PERSIST_TOKENS + 1));
+        for (of, ups) in DOWNS {
+            let down = drawn(gpu, of.format(), 260, 8192, 1);
+            for &kind in ups {
+                let up = drawn(gpu, kind, 8192, 256, 2);
+                let by = through(&down, &up);
+                assert!(
+                    kernels
+                        .reads_through(up.kind().unwrap(), through_down(of))
+                        .is_some()
+                );
+                let fits = fits(through_down(of), kind, down.rows());
+                assert_eq!(reads(&down, &up, 2048, 4), fits, "{of:?} {kind:?}");
+                assert_eq!(named(&down, &up).is_none(), fits, "{of:?} {kind:?}");
+                assert!(!kernels.reads_persistent(by, 2048, 4, PERSIST_TOKENS + 1));
+            }
         }
         let q5 = |rows, cols| drawn(gpu, NumberFormat::Q5_K, rows, cols, 3);
         assert!(!reads(&down, &q5(8192, 256), 2048, 4));
@@ -1074,20 +1105,22 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     /// The routed read gives a token the bits of the read, the router and the route, ties included,
-    /// through each type of up projection and router it has a kernel for.
+    /// through each type of up projection and router it has a kernel for with a type of down projection.
     #[test]
     fn a_tokens_routed_read_picks_as_the_router_and_route(
         architecture in architecture(),
+        (down, ups) in select(DOWNS.as_slice()),
         twins in 0..=128_usize,
         biased in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let RouteShape { read: ReadShape { copies, dim, rank, .. }, experts, used } = ROUTE_SHAPE;
+        let shape = RouteShape { read: through_down(down), ..ROUTE_SHAPE };
+        let RouteShape { read: ReadShape { copies, dim, rank, .. }, experts, used } = shape;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
-        let down = drawn(gpu, NumberFormat::Q8_0, rank + copies, width, seed);
+        let down = drawn(gpu, down.format(), rank + copies, width, seed);
         let streams = gpu.upload(&values(seed ^ 2, width, 3.0)).unwrap();
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
         let mut router = values(seed ^ 4, experts * dim, 0.05);
@@ -1099,13 +1132,13 @@ proptest! {
         }
         let routers = ROUTERS.map(|kind| router_matrix(gpu, kind, &router, experts));
         let bias = gpu.upload(&bias).unwrap();
-        if !runs_at_once(kernels, ROUTE_SHAPE.read, down.rows()) {
+        if !runs_at_once(kernels, shape.read, down.rows()) {
             return Ok(());
         }
-        for (kind, router) in UPS.into_iter().flat_map(|up| routers.iter().map(move |router| (up, router))) {
+        for (&kind, router) in ups.iter().flat_map(|up| routers.iter().map(move |router| (up, router))) {
             let up = drawn(gpu, kind, width, rank, seed ^ 1);
             let by = (kind, router.kind());
-            if kernels.routed_read(up.kind(), router.kind(), ROUTE_SHAPE).is_none() {
+            if kernels.routed_read(up.kind(), router.kind(), shape).is_none() {
                 continue;
             }
             prop_assert!(kernels.routes_in_read(through(&down, &up), router, dim, copies, used));

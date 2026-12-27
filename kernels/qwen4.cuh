@@ -401,9 +401,52 @@ __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ stre
     }
 }
 
-// Whether the reads in one launch multiply a down projection of `Levels`: a scale to each 32 columns, and no minimums.
+// Pairs of scales that a row of `Levels` has for a step's 64 columns.
 template <typename Levels>
-constexpr bool READS_DOWN = Levels::SCALE == 32 && !Levels::MINIMUMS;
+constexpr int PAIRS = 32 / Levels::SCALE;
+
+// The groups of 16 bytes of a token's int8 row that a product with a matrix of `Levels` reads: the levels, the scales
+// and, for its minimums, the sums.
+template <typename Levels>
+__host__ __device__ constexpr int read_chunks(int cols) {
+    return cols / 16 + (SUMMED<Levels> ? 2 : 1) * (cols / 128);
+}
+
+// A step's dots of the row's levels `q` with the token's `levels`, one to each of the row's scales, by the token's
+// `scales` at the step's columns.
+template <typename Levels>
+__device__ __forceinline__ void scaled_dots(const int (&q)[16], const int (&levels)[16], const float* scales,
+                                            float2 (&x)[PAIRS<Levels>]) {
+    static_assert(!ADDED<Levels>, "a sum to each minimum's columns");
+    constexpr int SCALES = 64 / Levels::SCALE;
+    int dots[SCALES] = {};
+#pragma unroll
+    for (int h = 0; h < SCALES; ++h) {
+#pragma unroll
+        for (int k = 0; k < 16 / SCALES; ++k) {
+            dots[h] = __dp4a(q[16 / SCALES * h + k], levels[16 / SCALES * h + k], dots[h]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PAIRS<Levels>; ++k) {
+        x[k] = make_float2(static_cast<float>(dots[2 * k]) * scales[2 * k / PAIRS<Levels>],
+                           static_cast<float>(dots[2 * k + 1]) * scales[(2 * k + 1) / PAIRS<Levels>]);
+    }
+}
+
+// Adds a pair of a step's scaled dots `x` times the row's scales `d` to its `sum`, each followed by the token's sum of
+// `sums` that the row's minimum of `m` takes off, in the order of `add_dots`.
+template <typename Levels>
+__device__ __forceinline__ void add_scaled(float2 x, float2 d, float2 m, const float* sums, float& sum) {
+    sum = fmaf(x.x, d.x, sum);
+    if constexpr (SUMMED<Levels>) {
+        sum = fmaf(-sums[0], m.x, sum);
+    }
+    sum = fmaf(x.y, d.y, sum);
+    if constexpr (SUMMED<Levels>) {
+        sum = fmaf(-sums[1], m.y, sum);
+    }
+}
 
 // The block's rows of the down projection, a warp's step of DOWN_STEP columns each, as `single_product` sums them: the
 // int8 row `x_row` staged in shared memory, the rows' weights loading behind it, and each row's steps summed in order,
@@ -411,11 +454,18 @@ constexpr bool READS_DOWN = Levels::SCALE == 32 && !Levels::MINIMUMS;
 template <typename Down, int WARPS, int WIDTH, int PROJECTED>
 __device__ __forceinline__ void persist_down(const typename Down::Block* __restrict__ down, const uint8_t* x_row,
                                              float* projected, float* copies, int down_rows) {
-    static_assert(READS_DOWN<Down>, "a type whose dots this sums");
+    constexpr int steps = WIDTH / DOWN_STEP, chunks = read_chunks<Down>(WIDTH), GROUPS = WIDTH / 32;
     __shared__ int4 staged[WIDTH / 16];
-    __shared__ __align__(16) float x_scales[WIDTH / 32];
+    // The row's scales, and the sums behind them.
+    __shared__ __align__(16) float x_scales[4 * (chunks - WIDTH / 16)];
     __shared__ float4 steps_of[WARPS][32];
-    constexpr int steps = WIDTH / DOWN_STEP, chunks = WIDTH / 16 + WIDTH / 128;
+    [[maybe_unused]] __shared__ float2 minimums[SUMMED<Down> ? WARPS : 1][32];
+    static_assert(PAIRS<Down> <= 2 && sizeof(staged) >= sizeof(steps_of), "the second pairs in the levels' place");
+    // Pair `k` of a step's scaled dots and scales: the second takes the place of the levels, once all have read them.
+    const auto pair_of = [&](int k, int warp) -> float4& {
+        return k == 0 ? steps_of[warp][threadIdx.x % 32]
+                      : reinterpret_cast<float4*>(staged)[32 * warp + threadIdx.x % 32];
+    };
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row = WARPS / steps * b + warp / steps, step = warp % steps;
     const int col = 64 * lane + DOWN_STEP * step;
@@ -444,29 +494,40 @@ __device__ __forceinline__ void persist_down(const typename Down::Block* __restr
         }
     }
     __syncthreads();
+    float2 x[PAIRS<Down>];
+    float d[64 / Down::SCALE], m[64 / Down::SCALE];
     if (works) {
         int levels[16], q[16];
-        float d[2], m[2];
         token_levels(nullptr, staged, true, col, levels);
         Down::unpack(w, col, q, d, m);
-        int dots[2] = {0, 0};
+        scaled_dots<Down>(q, levels, x_scales + col / 32, x);
+    }
+    if constexpr (PAIRS<Down> > 1) {
+        __syncthreads();
+    }
+    if (works) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                dots[h] = __dp4a(q[8 * h + k], levels[8 * h + k], dots[h]);
-            }
+        for (int k = 0; k < PAIRS<Down>; ++k) {
+            pair_of(k, warp) = make_float4(x[k].x, d[2 * k], x[k].y, d[2 * k + 1]);
         }
-        const float xs0 = x_scales[col / 32], xs1 = x_scales[col / 32 + 1];
-        steps_of[warp][lane] = make_float4(static_cast<float>(dots[0]) * xs0, d[0], static_cast<float>(dots[1]) * xs1, d[1]);
+        if constexpr (SUMMED<Down>) {
+            minimums[warp][lane] = make_float2(m[0], m[1]);
+        }
     }
     __syncthreads();
     if (works && step == 0) {
         float sum = 0.0f;
         for (int s = 0; s < steps; ++s) {
-            const float4 p = steps_of[warp + s][lane];
-            sum = fmaf(p.x, p.y, sum);
-            sum = fmaf(p.z, p.w, sum);
+#pragma unroll
+            for (int k = 0; k < PAIRS<Down>; ++k) {
+                const float4 p = pair_of(k, warp + s);
+                float2 less = {};
+                if constexpr (SUMMED<Down>) {
+                    less = minimums[warp + s][lane];
+                }
+                add_scaled<Down>(make_float2(p.x, p.z), make_float2(p.y, p.w), less,
+                                 x_scales + GROUPS + (64 * lane + DOWN_STEP * s) / 32, sum);
+            }
         }
         sum = row_sum(sum, 32);
         if (lane == 0) {
@@ -583,10 +644,19 @@ __device__ __forceinline__ void persist_mix(const float* projected, const typena
 constexpr int PERSIST_ROUND = 4;
 
 // The shared memory of a read of up to MOST tokens, whose steps take it in turn: a write's columns, the normed streams,
-// a round's int8 rows, the steps of the down projection's sums with the scales last, and what the mix reads.
-template <int COPIES, int DIM, int RANK, int MOST>
+// a round's int8 rows, the steps of the sums of `Down`'s rows, and what the mix reads.
+template <typename Down, int COPIES, int DIM, int RANK, int MOST>
 struct FewShared {
-    static constexpr int LEVELS = COPIES * DIM / 16, CHUNKS = LEVELS + COPIES * DIM / 128;
+    // The pieces of 16 bytes of a token's levels and scales, and those of its sums where `Down` has minimums.
+    static constexpr int LEVELS = COPIES * DIM / 16, HELD = LEVELS + COPIES * DIM / 128;
+    static constexpr int SUMS = read_chunks<Down>(COPIES * DIM) - HELD, WARPS = persist_warps(COPIES, RANK);
+    // The pairs of each token's scaled dots, those of the rows' scales last, and the rows' minimums.
+    struct Steps {
+        float2 pairs[PERSIST_ROUND + 1][PAIRS<Down>][WARPS][32];
+        float2 minimums[SUMMED<Down> ? WARPS : 1][32];
+    };
+    static_assert(SUMS == 0 || sizeof(Steps) <= PERSIST_ROUND * HELD * sizeof(int4),
+                  "the tokens' sums left in place by the steps");
     struct Low {
         float sums[UpRows<COPIES, RANK>::SUMS][32];
         __align__(16) uint8_t row[int8_row_bytes(RANK)];
@@ -594,8 +664,9 @@ struct FewShared {
     union {
         float fresh[COPIES][DIM / (32 * NORM_WARPS)][32];
         float normed[MOST][COPIES][32];
-        int4 staged[PERSIST_ROUND][CHUNKS];
-        float2 steps[PERSIST_ROUND + 1][persist_warps(COPIES, RANK)][32];
+        // Each token's levels and scales, then each token's sums.
+        int4 staged[PERSIST_ROUND + (SUMS > 0 ? 1 : 0)][HELD];
+        Steps steps;
         struct {
             float mixing[MOST][COPIES][32];
             Low low[PERSIST_ROUND];
@@ -609,15 +680,19 @@ template <typename Down, int ROUND, int WARPS, int WIDTH, int PROJECTED, typenam
 __device__ __forceinline__ void persist_down_few(const typename Down::Block* __restrict__ down, const uint8_t* x_row,
                                                  float* projected, float* copies, int down_rows, int tokens,
                                                  Shared& shared) {
-    static_assert(READS_DOWN<Down>, "a type whose dots this sums");
-    constexpr int STEPS = WIDTH / DOWN_STEP, LEVELS = Shared::LEVELS, CHUNKS = Shared::CHUNKS, THREADS = 32 * WARPS;
-    constexpr int LOADS = (ROUND * CHUNKS + THREADS - 1) / THREADS;
+    constexpr int STEPS = WIDTH / DOWN_STEP, LEVELS = Shared::LEVELS, HELD = Shared::HELD, SUMS = Shared::SUMS;
+    constexpr int CHUNKS = HELD + SUMS, THREADS = 32 * WARPS, LOADS = (ROUND * CHUNKS + THREADS - 1) / THREADS;
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row = WARPS / STEPS * b + warp / STEPS, step = warp % STEPS;
     const int col = 64 * lane + DOWN_STEP * step;
     const bool works = warp < WARPS && row < down_rows;
+    constexpr int MOST = ROUND < PERSIST_ROUND ? ROUND : PERSIST_TOKENS;
     typename Down::Words w;
-    for (int first = 0; first < tokens; first += ROUND) {
+    int q[16];
+    float d[64 / Down::SCALE], m[64 / Down::SCALE];
+    // Unrolled, so that no state of a loop takes registers from the decoded row, which all rounds use.
+#pragma unroll
+    for (int first = 0; first < MOST && first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first), chunks = count * CHUNKS;
         // Each block starts at its own chunk of the rows, spreading the blocks' first reads over the L2.
         const int start = count * (37 * b % CHUNKS);
@@ -631,7 +706,10 @@ __device__ __forceinline__ void persist_down_few(const typename Down::Block* __r
                 const int at = slot + start < chunks ? slot + start : slot + start - chunks;
                 const int p = at / CHUNKS, chunk = at % CHUNKS;
                 const uint8_t* token_row = x_row + static_cast<size_t>(first + p) * int8_row_bytes(WIDTH);
-                to[k] = p * CHUNKS + (chunk < LEVELS ? chunk ^ ((chunk >> 3) & 3) : chunk);
+                to[k] = p * HELD + (chunk < LEVELS ? chunk ^ ((chunk >> 3) & 3) : chunk);
+                if (SUMS > 0 && chunk >= HELD) {
+                    to[k] = PERSIST_ROUND * HELD + p * SUMS + chunk - HELD;
+                }
                 got[k] = __ldcg(reinterpret_cast<const int4*>(token_row) + chunk);
             }
         }
@@ -649,50 +727,54 @@ __device__ __forceinline__ void persist_down_few(const typename Down::Block* __r
             }
         }
         __syncthreads();
-        // Each token's dots by their scales, and the rows' own scales last.
-        float2 scaled[ROUND + 1];
+        float2 x[ROUND][PAIRS<Down>];
         if (works) {
-            int q[16];
-            float d[2], m[2];
-            Down::unpack(w, col, q, d, m);
-            scaled[ROUND] = make_float2(d[0], d[1]);
+            if (first == 0) {
+                Down::unpack(w, col, q, d, m);
+            }
 #pragma unroll
             for (int p = 0; p < ROUND; ++p) {
                 if (p < count) {
                     int levels[16];
                     token_levels(nullptr, shared.staged[p], true, col, levels);
-                    int dots[2] = {0, 0};
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            dots[h] = __dp4a(q[8 * h + k], levels[8 * h + k], dots[h]);
-                        }
-                    }
-                    const float* xs = reinterpret_cast<const float*>(shared.staged[p] + LEVELS) + col / 32;
-                    scaled[p] = make_float2(static_cast<float>(dots[0]) * xs[0], static_cast<float>(dots[1]) * xs[1]);
+                    const float* scales = reinterpret_cast<const float*>(shared.staged[p] + LEVELS) + col / 32;
+                    scaled_dots<Down>(q, levels, scales, x[p]);
                 }
             }
         }
         __syncthreads();
         if (works) {
 #pragma unroll
-            for (int p = 0; p <= ROUND; ++p) {
-                if (p < count || p == ROUND) {
-                    shared.steps[p][warp][lane] = scaled[p];
+            for (int k = 0; k < PAIRS<Down>; ++k) {
+#pragma unroll
+                for (int p = 0; p < ROUND; ++p) {
+                    if (p < count) {
+                        shared.steps.pairs[p][k][warp][lane] = x[p][k];
+                    }
                 }
+                shared.steps.pairs[ROUND][k][warp][lane] = make_float2(d[2 * k], d[2 * k + 1]);
+            }
+            if constexpr (SUMMED<Down>) {
+                shared.steps.minimums[warp][lane] = make_float2(m[0], m[1]);
             }
         }
         __syncthreads();
         // A row's warp of step p sums token p, its steps in order.
         for (int p = step; works && p < count; p += STEPS) {
+            const float* sums = reinterpret_cast<const float*>(shared.staged) + 4 * (PERSIST_ROUND * HELD + p * SUMS);
             float sum = 0.0f;
 #pragma unroll
             for (int s = 0; s < STEPS; ++s) {
-                const float2 x = shared.steps[p][warp - step + s][lane];
-                const float2 d = shared.steps[ROUND][warp - step + s][lane];
-                sum = fmaf(x.x, d.x, sum);
-                sum = fmaf(x.y, d.y, sum);
+                const int of = warp - step + s;
+                float2 less = {};
+                if constexpr (SUMMED<Down>) {
+                    less = shared.steps.minimums[of][lane];
+                }
+#pragma unroll
+                for (int k = 0; k < PAIRS<Down>; ++k) {
+                    add_scaled<Down>(shared.steps.pairs[p][k][of][lane], shared.steps.pairs[ROUND][k][of][lane], less,
+                                     sums + (64 * lane + DOWN_STEP * s) / 32, sum);
+                }
             }
             sum = row_sum(sum, 32);
             if (lane == 0) {
@@ -886,7 +968,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     constexpr Handing HANDING = handing<Up>(DIM, APART, Write::ADDS, MOST);
     static_assert(WIDTH % DOWN_STEP == 0 && WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
-    static_assert(WIDTH / 16 + WIDTH / 128 <= 2 * WAITER, "a token's int8 row staged in two loads a thread");
+    static_assert(read_chunks<Down>(WIDTH) <= 2 * WAITER, "a token's int8 row staged in two loads a thread");
     static_assert(DIM % 32 == 0 && COPIES <= MOST_COPIES && COPIES <= WARPS, "a warp a copy's 32 columns");
     static_assert(RANK % 64 == 0 && RANK / 32 <= WARPS, "a warp a group of the bottleneck, 64 of it a lane");
     static_assert(!std::is_same_v<Up, Q6KPairedLevels> || UpRows<COPIES, RANK>::WHOLE, "a row's steps in a warp");
@@ -908,7 +990,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             float normed[1][COPIES][32];
         };
     };
-    using Shared = std::conditional_t<MOST == 1, OneShared, FewShared<COPIES, DIM, RANK, MOST>>;
+    using Shared = std::conditional_t<MOST == 1, OneShared, FewShared<Down, COPIES, DIM, RANK, MOST>>;
     __shared__ __align__(16) uint8_t memory[sizeof(Shared)];
     auto& shared = *reinterpret_cast<Shared*>(memory);
     unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
@@ -1082,6 +1164,9 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
@@ -1095,6 +1180,12 @@ HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
 // The most shared memory a block of a token's read through bf16 matrices takes, in bytes, and what one of a few tokens'
 // takes, with that for each token.

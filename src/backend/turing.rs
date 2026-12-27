@@ -518,6 +518,9 @@ impl Backend for Turing {
                 write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
                 write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
                 write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 2),
+                write_reads!(qwen4, Q4_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
+                write_reads!(qwen4, Q6_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 4),
+                write_reads!(qwen4, Q6_K Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 4),
             ]
         }
     }
@@ -541,6 +544,10 @@ impl Backend for Turing {
                 reads!(qwen4, Q8_0 Q4_K, 4 2048 256, few; columns from 3),
                 reads!(qwen4, Q8_0 Q6_K, 4 2048 256, few; columns from 2),
                 reads!(qwen4, Q8_0 Q8_0, 4 2048 256, few; columns from 2),
+                reads!(qwen4, Q4_K Q4_K, 4 2048 256, few; columns from 3),
+                reads!(qwen4, Q6_K Q4_K, 4 2048 256, few; columns from 4),
+                reads!(qwen4, Q6_K Q6_K, 4 2048 256, few; columns from 4),
+                // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320, few),
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, few),
                 // TODO: time reads through BF16 in one launch, for one token and for a few.

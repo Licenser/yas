@@ -498,6 +498,9 @@ macro_rules! forms {
                         write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, None, None),
                         write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, None, None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q4_K Q4_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q6_K Q4_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q6_K Q6_K, 4 2048 256, 8, None, None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 1),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 2),
                     ]
@@ -526,6 +529,10 @@ macro_rules! forms {
                         reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed; columns from 4),
                         reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed; columns from 4),
                         reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed; columns from 4),
+                        reads!(qwen4, Q4_K Q4_K, 4 2048 256, one few routed; columns from 3),
+                        reads!(qwen4, Q6_K Q4_K, 4 2048 256, one few routed; columns from 4),
+                        reads!(qwen4, Q6_K Q6_K, 4 2048 256, one few routed; columns from 5),
+                        // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320, one few; columns from 1),
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one few; columns from 2),
                         // TODO: route in the read through BF16, as through int8 projections.

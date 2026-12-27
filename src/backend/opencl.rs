@@ -271,6 +271,9 @@ macro_rules! opencl_backend {
                         write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q4_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q6_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q6_K Q6_K, 4 2048 256, 8, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320, 10, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), None),
                     ]
@@ -292,6 +295,10 @@ macro_rules! opencl_backend {
                         reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed),
+                        reads!(qwen4, Q4_K Q4_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q6_K Q4_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q6_K Q6_K, 4 2048 256, one few routed),
+                        // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320, one few),
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one few),
                         reads!(qwen4, BF16 BF16, 4 2048 256, one few, None),

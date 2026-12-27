@@ -284,7 +284,7 @@ struct RouteShape {
     used: usize,
 }
 
-/// The shape the routed read has a kernel for.
+/// The shape the routed read has kernels for, whatever type of down projection the reads have.
 // TODO: one for Flash-Next: 512 experts to pick from in 80 mixing blocks of 256 threads.
 const ROUTE_SHAPE: RouteShape = RouteShape {
     read: ReadShape {
@@ -1177,7 +1177,7 @@ impl<'g> Kernels<'g> {
     ) -> Option<Persistent<'_>> {
         let reads = self.reads_through(up?, shape.read)?;
         (reads.routed.as_ref()?.by(router?))
-            .filter(|_| shape == ROUTE_SHAPE)
+            .filter(|_| (shape.experts, shape.used) == (ROUTE_SHAPE.experts, ROUTE_SHAPE.used))
             .map(|function| Persistent::by_rows(function, shape.read))
     }
 

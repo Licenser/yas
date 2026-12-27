@@ -119,10 +119,13 @@ HYPER_READ_UP(q8_0, Q8_0)
 // 16-byte loads of a round's int8 rows a thread makes, and the groups of its bottlenecks' rows it rounds.
 #define ROUND_LOADS 5
 #define ROUND_TURNS 2
-// Fails to compile where they are too few for a shape of streams.
-#define ROUND_FITS(COPIES, DIM, RANK)                                                                              \
-    typedef char RoundFits_##COPIES##_##DIM##_##RANK                                                               \
-        [PERSIST_ROUND * INT8_ROW_CHUNKS(COPIES * DIM) <= ROUND_LOADS * 32 * PERSIST_WARPS(COPIES, RANK) &&        \
+// Pieces of 16 bytes of an int8 row that a product with a matrix of type `NAME` reads: the levels, the scales and, for
+// its minimums, the sums.
+#define READ_CHUNKS(NAME, COLS) ((COLS) / 16 + (SUMMED(NAME) ? 2 : 1) * ((COLS) / 128))
+// Fails to compile where they are too few for a shape of streams and the type of their down projection.
+#define ROUND_FITS(down_name, DOWN, COPIES, DIM, RANK)                                                             \
+    typedef char RoundFits_##down_name##_##COPIES##_##DIM##_##RANK                                                 \
+        [PERSIST_ROUND * READ_CHUNKS(DOWN, COPIES * DIM) <= ROUND_LOADS * 32 * PERSIST_WARPS(COPIES, RANK) &&      \
                  PERSIST_ROUND * ((RANK) / 32) <= ROUND_TURNS * PERSIST_WARPS(COPIES, RANK)                        \
              ? 1                                                                                                   \
              : -1];
@@ -229,28 +232,30 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
 // Runs of 32 columns that a warp of `norm_rows` sums of a stream.
 #define NORM_RUNS(DIM) ((DIM) / (32 * NORM_WARPS))
 
-// The local memory of `persist_down` and `persist_mix` for a shape of streams: rows of a warp's 32 lanes where a warp
-// or a copy has some.
-#define PERSIST_ONE(COPIES, DIM, RANK)                                                                             \
-    struct PersistOne_##COPIES##_##DIM##_##RANK {                                                                  \
+// Pairs of scales that a row of type `NAME` has for a step's 64 columns.
+#define PAIRS(NAME) (32 / NAME##_SCALE)
+
+// The local memory of `persist_down` and `persist_mix` for a shape of streams and the type of their down projection:
+// rows of a warp's 32 lanes where a warp or a copy has some.
+#define PERSIST_ONE(down_name, DOWN, COPIES, DIM, RANK)                                                            \
+    struct PersistOne_##down_name##_##COPIES##_##DIM##_##RANK {                                                    \
         int4 staged[COPIES * DIM / 16];                                                                            \
-        float4 x_scales[COPIES * DIM / 128];                                                                       \
+        float4 x_scales[READ_CHUNKS(DOWN, COPIES * DIM) - COPIES * DIM / 16];                                      \
         float4 steps_of[PERSIST_WARPS(COPIES, RANK) * 32];                                                         \
+        float2 minimums[SUMMED(DOWN) ? PERSIST_WARPS(COPIES, RANK) * 32 : 1];                                      \
         int4 low[INT8_ROW_BYTES(RANK) / 16];                                                                       \
         float sums[UP_SUMS(COPIES, RANK) * 32];                                                                    \
         float normed[COPIES * 32];                                                                                 \
     };
 
-// Pieces of 16 bytes of an int8 row's levels and scales.
-#define INT8_ROW_CHUNKS(COLS) ((COLS) / 16 + (COLS) / 128)
-
 // The local memory of a read of a few tokens, whose steps take it in turn: the normed streams, a round's int8 rows or a
-// write's columns, the steps of the down projection's sums with the scales first, and what the mix reads.
-#define PERSIST_FEW(COPIES, DIM, RANK)                                                                             \
-    union PersistFew_##COPIES##_##DIM##_##RANK {                                                                   \
+// write's columns, the steps of the down projection's sums with the scales first and the minimums last, and what the
+// mix reads. The steps leave the tokens' sums, behind all levels and scales, in place where the minimums need them.
+#define PERSIST_FEW(down_name, DOWN, COPIES, DIM, RANK)                                                            \
+    union PersistFew_##down_name##_##COPIES##_##DIM##_##RANK {                                                     \
         float normed[PERSIST_TOKENS * COPIES * 32];                                                                \
-        int4 staged[PERSIST_ROUND * INT8_ROW_CHUNKS(COPIES * DIM)];                                                \
-        float2 steps[(PERSIST_ROUND + 1) * PERSIST_WARPS(COPIES, RANK) * 32];                                      \
+        int4 staged[PERSIST_ROUND * READ_CHUNKS(DOWN, COPIES * DIM)];                                              \
+        float2 steps[((PERSIST_ROUND + 1) * PAIRS(DOWN) + SUMMED(DOWN)) * PERSIST_WARPS(COPIES, RANK) * 32];       \
         struct {                                                                                                   \
             int4 low[PERSIST_ROUND * (INT8_ROW_BYTES(RANK) / 16)];                                                 \
             float sums[PERSIST_ROUND * UP_SUMS(COPIES, RANK) * 32];                                                \
@@ -258,12 +263,18 @@ inline void persist_norm_sums(__global const float* restrict streams, __global f
         } mix;                                                                                                     \
     };
 
-PERSIST_ONE(4, 2048, 256)
-PERSIST_ONE(4, 2560, 320)
-PERSIST_FEW(4, 2048, 256)
-PERSIST_FEW(4, 2560, 320)
-ROUND_FITS(4, 2048, 256)
-ROUND_FITS(4, 2560, 320)
+PERSIST_ONE(q8_0, Q8_0, 4, 2048, 256)
+PERSIST_ONE(q4_k, Q4_K, 4, 2048, 256)
+PERSIST_ONE(q6_k, Q6_K, 4, 2048, 256)
+PERSIST_ONE(q8_0, Q8_0, 4, 2560, 320)
+PERSIST_FEW(q8_0, Q8_0, 4, 2048, 256)
+PERSIST_FEW(q4_k, Q4_K, 4, 2048, 256)
+PERSIST_FEW(q6_k, Q6_K, 4, 2048, 256)
+PERSIST_FEW(q8_0, Q8_0, 4, 2560, 320)
+ROUND_FITS(q8_0, Q8_0, 4, 2048, 256)
+ROUND_FITS(q4_k, Q4_K, 4, 2048, 256)
+ROUND_FITS(q6_k, Q6_K, 4, 2048, 256)
+ROUND_FITS(q8_0, Q8_0, 4, 2560, 320)
 
 // The row of a block's copies' columns, 32 a copy, that a thread of `persist_mix` works on, `steps` times 64 columns of
 // the bottleneck long, and its first column: a row's steps in neighbouring lanes where a warp holds whole rows, else a
@@ -299,16 +310,39 @@ inline float gate_of(__local const float* sums, int steps, int copy, int lane) {
     return sum;
 }
 
+// A step's dots of the row's levels `q` with the token's `levels`, one to each of the row's scales, `scale` columns
+// each, by the token's `scales` at the step's columns.
+inline void scaled_dots(const int* q, const int* levels, int scale, __local const float* scales, float2* x) {
+    int dots[4];
+    decoded_dots(q, levels, scale, dots);
+    for (int k = 0; k < 32 / scale; ++k) {
+        x[k] = (float2)((float)dots[2 * k] * scales[2 * k * scale / 32],
+                        (float)dots[2 * k + 1] * scales[(2 * k + 1) * scale / 32]);
+    }
+}
+
+// Adds a pair of a step's scaled dots `x` times the row's scales `d` to its `sum`, each followed, with `minimums`, by
+// the token's sum of `sums` that the row's minimum of `m` takes off, in the order of `add_dots`.
+inline float add_scaled(float2 x, float2 d, bool minimums, float2 m, __local const float* sums, float sum) {
+    sum = fma(x.x, d.x, sum);
+    if (minimums) {
+        sum = fma(-sums[0], m.x, sum);
+    }
+    sum = fma(x.y, d.y, sum);
+    return minimums ? fma(-sums[1], m.y, sum) : sum;
+}
+
 // The block's rows of the down projection, a warp's step of DOWN_STEP columns each, as `single_product` sums them:
 // the int8 row `x_row` staged in local memory, the rows' weights loading behind it, and each row's steps summed in
 // order.
 #define PERSIST_DOWN(name, NAME)                                                                                   \
     inline void persist_down_##name(__global const Block_##name* restrict down, __global const uchar* x_row,       \
                                     __global float* projected, int warps, int width, int down_rows,                \
-                                    __local int4* staged, __local float4* scales, __local float4* steps_of) {      \
+                                    __local int4* staged, __local float4* scales, __local float4* steps_of,        \
+                                    __local float2* minimums) {                                                    \
         const int b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE, steps = width / DOWN_STEP;                 \
         const int row = warps / steps * b + warp / steps, step = warp % steps;                                     \
-        const int col = 64 * lane + DOWN_STEP * step, chunks = width / 16 + width / 128;                           \
+        const int col = 64 * lane + DOWN_STEP * step, chunks = READ_CHUNKS(NAME, width);                           \
         const bool works = warp < warps && row < down_rows;                                                        \
         /* Each block starts at its own chunk of the row, spreading the blocks' first reads over the caches. */    \
         int4 got[2];                                                                                               \
@@ -333,27 +367,37 @@ inline float gate_of(__local const float* sums, int steps, int copy, int lane) {
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         __local const float* x_scales = (__local const float*)scales;                                              \
+        float2 x[PAIRS(NAME)];                                                                                     \
+        float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                          \
         if (works) {                                                                                               \
             int levels[16], q[16];                                                                                 \
-            float d[2], m[2];                                                                                      \
             token_levels(0, staged, true, col, levels);                                                            \
             unpack_##name(w, col, q, d, m);                                                                        \
-            int dots[2] = {0, 0};                                                                                  \
-            for (int h = 0; h < 2; ++h) {                                                                          \
-                for (int k = 0; k < 8; ++k) {                                                                      \
-                    dots[h] = dp4a(q[8 * h + k], levels[8 * h + k], dots[h]);                                      \
-                }                                                                                                  \
+            scaled_dots(q, levels, NAME##_SCALE, x_scales + col / 32, x);                                          \
+        }                                                                                                          \
+        /* A step's second pair takes the place of the levels, once all have read them. */                         \
+        if (PAIRS(NAME) > 1) {                                                                                     \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
+        if (works) {                                                                                               \
+            for (int k = 0; k < PAIRS(NAME); ++k) {                                                                \
+                (k == 0 ? steps_of : (__local float4*)staged)[32 * warp + lane] =                                  \
+                    (float4)(x[k].x, d[2 * k], x[k].y, d[2 * k + 1]);                                              \
             }                                                                                                      \
-            const float xs0 = x_scales[col / 32], xs1 = x_scales[col / 32 + 1];                                    \
-            steps_of[32 * warp + lane] = (float4)((float)dots[0] * xs0, d[0], (float)dots[1] * xs1, d[1]);         \
+            if (SUMMED(NAME)) {                                                                                    \
+                minimums[32 * warp + lane] = (float2)(m[0], m[1]);                                                 \
+            }                                                                                                      \
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
         if (works && step == 0) {                                                                                  \
             float sum = 0.0f;                                                                                      \
-            for (int k = 0; k < steps; ++k) {                                                                      \
-                const float4 p = steps_of[32 * (warp + k) + lane];                                                 \
-                sum = fma(p.x, p.y, sum);                                                                          \
-                sum = fma(p.z, p.w, sum);                                                                          \
+            for (int s = 0; s < steps; ++s) {                                                                      \
+                const int of = 32 * (warp + s) + lane;                                                             \
+                __local const float* sums = x_scales + width / 32 + (64 * lane + DOWN_STEP * s) / 32;              \
+                for (int k = 0; k < PAIRS(NAME); ++k) {                                                            \
+                    const float4 p = (k == 0 ? steps_of : (__local const float4*)staged)[of];                      \
+                    sum = add_scaled(p.xz, p.yw, SUMMED(NAME), minimums[SUMMED(NAME) ? of : 0], sums, sum);        \
+                }                                                                                                  \
             }                                                                                                      \
             sum = row_sum(sum, 32);                                                                                \
             if (lane == 0) {                                                                                       \
@@ -363,6 +407,8 @@ inline float gate_of(__local const float* sums, int steps, int copy, int lane) {
     }
 
 PERSIST_DOWN(q8_0, Q8_0)
+PERSIST_DOWN(q4_k, Q4_K)
+PERSIST_DOWN(q6_k, Q6_K)
 
 // The mix of columns 32 * blockIdx.x on, as `hyper_read_up` gives it: hyper_low's int8 row of `projected`, each
 // copy's gates of the columns through `up`, and the mean of the gated `normed` streams.
@@ -420,7 +466,9 @@ PERSIST_MIX(q8_0, Q8_0)
                                         __local int4* staged, __local float2* steps_of) {                          \
         const int b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE, steps = width / DOWN_STEP;                 \
         const int row = warps / steps * b + warp / steps, step = warp % steps;                                     \
-        const int col = 64 * lane + DOWN_STEP * step, each = INT8_ROW_CHUNKS(width);                               \
+        const int col = 64 * lane + DOWN_STEP * step, each = READ_CHUNKS(NAME, width);                             \
+        /* The tokens' levels and scales lie before their sums, `behind` pieces each, and a step's `pairs` in rows. */ \
+        const int held = width / 16 + width / 128, behind = each - held, pairs = PAIRS(NAME), row_of = 32 * warps; \
         const bool works = warp < warps && row < down_rows;                                                        \
         Words_##name w;                                                                                            \
         for (int first = 0; first < tokens; first += PERSIST_ROUND) {                                              \
@@ -436,7 +484,10 @@ PERSIST_MIX(q8_0, Q8_0)
                     const int at = slot + start < chunks ? slot + start : slot + start - chunks;                   \
                     const int p = at / each, chunk = at % each;                                                    \
                     __global const uchar* token_row = x_row + (size_t)(first + p) * int8_row_bytes(width);         \
-                    to[k] = p * each + (chunk < width / 16 ? chunk ^ ((chunk >> 3) & 3) : chunk);                  \
+                    to[k] = p * held + (chunk < width / 16 ? chunk ^ ((chunk >> 3) & 3) : chunk);                  \
+                    if (SUMMED(NAME) && chunk >= held) {                                                           \
+                        to[k] = PERSIST_ROUND * held + p * behind + chunk - held;                                  \
+                    }                                                                                              \
                     got[k] = ldcg_i4((__global const int4*)token_row + chunk);                                     \
                 }                                                                                                  \
             }                                                                                                      \
@@ -453,47 +504,49 @@ PERSIST_MIX(q8_0, Q8_0)
                 }                                                                                                  \
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
-            float2 scaled[PERSIST_ROUND], own;                                                                     \
+            float2 x[PERSIST_ROUND][PAIRS(NAME)];                                                                  \
+            float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                      \
             if (works) {                                                                                           \
                 int q[16];                                                                                         \
-                float d[2], m[2];                                                                                  \
                 unpack_##name(w, col, q, d, m);                                                                    \
-                own = (float2)(d[0], d[1]);                                                                        \
                 for (int p = 0; p < PERSIST_ROUND; ++p) {                                                          \
                     if (p < count) {                                                                               \
                         int levels[16];                                                                            \
-                        token_levels(0, staged + p * each, true, col, levels);                                     \
-                        int dots[2] = {0, 0};                                                                      \
-                        for (int h = 0; h < 2; ++h) {                                                              \
-                            for (int k = 0; k < 8; ++k) {                                                          \
-                                dots[h] = dp4a(q[8 * h + k], levels[8 * h + k], dots[h]);                          \
-                            }                                                                                      \
-                        }                                                                                          \
-                        __local const float* xs =                                                                  \
-                            (__local const float*)(staged + p * each + width / 16) + col / 32;                     \
-                        scaled[p] = (float2)((float)dots[0] * xs[0], (float)dots[1] * xs[1]);                      \
+                        token_levels(0, staged + p * held, true, col, levels);                                     \
+                        __local const float* scales =                                                              \
+                            (__local const float*)(staged + p * held + width / 16) + col / 32;                     \
+                        scaled_dots(q, levels, NAME##_SCALE, scales, x[p]);                                        \
                     }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
-            /* The rows' scales, then each token's dots by its scales. */                                          \
+            /* The rows' scales, then each token's dots by its scales, and the rows' minimums. */                  \
             if (works) {                                                                                           \
-                steps_of[32 * warp + lane] = own;                                                                  \
-                for (int p = 0; p < PERSIST_ROUND; ++p) {                                                          \
-                    if (p < count) {                                                                               \
-                        steps_of[32 * ((p + 1) * warps + warp) + lane] = scaled[p];                                \
+                const int of = 32 * warp + lane;                                                                   \
+                for (int k = 0; k < pairs; ++k) {                                                                  \
+                    steps_of[k * row_of + of] = (float2)(d[2 * k], d[2 * k + 1]);                                  \
+                    for (int p = 0; p < PERSIST_ROUND; ++p) {                                                      \
+                        if (p < count) {                                                                           \
+                            steps_of[((p + 1) * pairs + k) * row_of + of] = x[p][k];                               \
+                        }                                                                                          \
                     }                                                                                              \
+                }                                                                                                  \
+                if (SUMMED(NAME)) {                                                                                \
+                    steps_of[(PERSIST_ROUND + 1) * pairs * row_of + of] = (float2)(m[0], m[1]);                    \
                 }                                                                                                  \
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
             /* A row's warp of step p sums token p, its steps in order. */                                         \
             for (int p = step; works && p < count; p += steps) {                                                   \
+                __local const float* sums = (__local const float*)(staged + PERSIST_ROUND * held + p * behind);    \
                 float sum = 0.0f;                                                                                  \
-                for (int k = 0; k < steps; ++k) {                                                                  \
-                    const int of = 32 * (warp - step + k) + lane;                                                  \
-                    const float2 x = steps_of[(p + 1) * warps * 32 + of], d = steps_of[of];                        \
-                    sum = fma(x.x, d.x, sum);                                                                      \
-                    sum = fma(x.y, d.y, sum);                                                                      \
+                for (int s = 0; s < steps; ++s) {                                                                  \
+                    const int of = 32 * (warp - step + s) + lane;                                                  \
+                    const float2 less = steps_of[SUMMED(NAME) ? (PERSIST_ROUND + 1) * pairs * row_of + of : of];   \
+                    for (int k = 0; k < pairs; ++k) {                                                              \
+                        sum = add_scaled(steps_of[((p + 1) * pairs + k) * row_of + of], steps_of[k * row_of + of], \
+                                         SUMMED(NAME), less, sums + (64 * lane + DOWN_STEP * s) / 32, sum);        \
+                    }                                                                                              \
                 }                                                                                                  \
                 sum = row_sum(sum, 32);                                                                            \
                 if (lane == 0) {                                                                                   \
@@ -504,6 +557,8 @@ PERSIST_MIX(q8_0, Q8_0)
     }
 
 PERSIST_DOWN_FEW(q8_0, Q8_0)
+PERSIST_DOWN_FEW(q4_k, Q4_K)
+PERSIST_DOWN_FEW(q6_k, Q6_K)
 
 // The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, PERSIST_ROUND at a time; a
 // token's row of `projected` is `stride` floats, and `up` loads once.
@@ -765,16 +820,17 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
 // The function `one##suffix` that reads a single token's streams, with the write before where WRITES.
 #define READ_ONE(down_name, DOWN, up_name, UP, COPIES, DIM, RANK, APART, suffix, WRITES, one)                      \
     HYPER_READ_PERSISTENT(one##_##down_name##_##up_name##_##DIM##suffix, down_name, DOWN, up_name, UP, COPIES, DIM,\
-                          RANK, APART, 1, WRITES, struct PersistOne_##COPIES##_##DIM##_##RANK,                     \
+                          RANK, APART, 1, WRITES, struct PersistOne_##down_name##_##COPIES##_##DIM##_##RANK,       \
                           persist_down_##down_name(down, x_row, projected, WARPS, WIDTH, down_rows, s->staged,     \
-                                                   s->x_scales, s->steps_of),                                      \
+                                                   s->x_scales, s->steps_of, s->minimums),                         \
                           persist_mix_##up_name(projected, up, mixed, rows, dim, copies, rank, s->low, s->sums,    \
                                                 s->normed))
 
 // The function `few##suffix` that reads the streams of up to PERSIST_TOKENS tokens so.
 #define READ_FEW(down_name, DOWN, up_name, UP, COPIES, DIM, RANK, APART, suffix, WRITES, few)                      \
     HYPER_READ_PERSISTENT(few##_##down_name##_##up_name##_##DIM##suffix, down_name, DOWN, up_name, UP, COPIES, DIM,\
-                          RANK, APART, PERSIST_TOKENS, WRITES, union PersistFew_##COPIES##_##DIM##_##RANK,         \
+                          RANK, APART, PERSIST_TOKENS, WRITES,                                                     \
+                          union PersistFew_##down_name##_##COPIES##_##DIM##_##RANK,                                \
                           persist_down_few_##down_name(down, x_row, projected, WARPS, WIDTH, down_rows, tokens,    \
                                                        s->staged, s->steps),                                       \
                           if (holds) {                                                                             \
@@ -826,18 +882,24 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
     READ_ONE(down_name, DOWN, up_name, UP, COPIES, DIM, RANK, APART, apart, true, write_read_one)                  \
     READ_FEW(down_name, DOWN, up_name, UP, COPIES, DIM, RANK, APART, apart, true, write_read_few)                  \
     PERSISTENT_READ(down_name, up_name, COPIES, DIM, RANK, apart, read_alone_##down_name##_##up_name##_##DIM##apart,\
-                    struct PersistOne_##COPIES##_##DIM##_##RANK)                                                   \
+                    struct PersistOne_##down_name##_##COPIES##_##DIM##_##RANK)                                     \
     PERSISTENT_READ(down_name, up_name, COPIES, DIM, RANK, apart##_few,                                            \
-                    read_few_##down_name##_##up_name##_##DIM##apart, union PersistFew_##COPIES##_##DIM##_##RANK)   \
+                    read_few_##down_name##_##up_name##_##DIM##apart,                                               \
+                    union PersistFew_##down_name##_##COPIES##_##DIM##_##RANK)                                      \
     WRITE_READ(down_name, up_name, COPIES, DIM, RANK, picks, apart,                                                \
-               write_read_one_##down_name##_##up_name##_##DIM##apart, struct PersistOne_##COPIES##_##DIM##_##RANK) \
+               write_read_one_##down_name##_##up_name##_##DIM##apart,                                              \
+               struct PersistOne_##down_name##_##COPIES##_##DIM##_##RANK)                                          \
     WRITE_READ(down_name, up_name, COPIES, DIM, RANK, picks, apart##_few,                                          \
-               write_read_few_##down_name##_##up_name##_##DIM##apart, union PersistFew_##COPIES##_##DIM##_##RANK)
+               write_read_few_##down_name##_##up_name##_##DIM##apart,                                              \
+               union PersistFew_##down_name##_##COPIES##_##DIM##_##RANK)
 
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, 8 experts a token.
 PERSISTENT_READS(q8_0, Q8_0, q4_k, Q4_K, 4, 2048, 256, false, 8, )
 PERSISTENT_READS(q8_0, Q8_0, q6_k, Q6_K, 4, 2048, 256, false, 8, )
 PERSISTENT_READS(q8_0, Q8_0, q8_0, Q8_0, 4, 2048, 256, false, 8, )
+PERSISTENT_READS(q4_k, Q4_K, q4_k, Q4_K, 4, 2048, 256, false, 8, )
+PERSISTENT_READS(q6_k, Q6_K, q4_k, Q4_K, 4, 2048, 256, false, 8, )
+PERSISTENT_READS(q6_k, Q6_K, q6_k, Q6_K, 4, 2048, 256, false, 8, )
 
 // The read of a token's streams as they are, for the routed read.
 #define ROUTED_READ(down_name, up_name)                                                                            \
@@ -847,7 +909,7 @@ PERSISTENT_READS(q8_0, Q8_0, q8_0, Q8_0, 4, 2048, 256, false, 8, )
         __global const ushort* restrict inject, __global float* projected, __global float* restrict mixed,         \
         __global uchar* restrict rows, __global float* restrict injected, __global uchar* x_row,                   \
         __global float* sums, __global uint* arrived, int down_rows, int blocks, float eps, int tokens,            \
-        __local struct PersistOne_4_2048_256* s) {                                                                 \
+        __local struct PersistOne_##down_name##_4_2048_256* s) {                                                   \
         return read_alone_##down_name##_##up_name##_2048((__global float*)streams, weight, down, up, inject,       \
                                                          projected, mixed, rows, injected, x_row, sums, arrived,   \
                                                          down_rows, blocks, eps, tokens, 0, s);                    \
@@ -856,6 +918,9 @@ PERSISTENT_READS(q8_0, Q8_0, q8_0, Q8_0, 4, 2048, 256, false, 8, )
 ROUTED_READ(q8_0, q4_k)
 ROUTED_READ(q8_0, q6_k)
 ROUTED_READ(q8_0, q8_0)
+ROUTED_READ(q4_k, q4_k)
+ROUTED_READ(q6_k, q4_k)
+ROUTED_READ(q6_k, q6_k)
 
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, 10 experts a token, their injections in `down`
 // or apart.
@@ -1077,7 +1142,7 @@ HYPER_READ_FLOATS(4, 2560, 320, _few, PERSIST_TOKENS)
         __global uint* ids, __global float* weights, int down_rows, int blocks, float eps) {                       \
         const int DIM = 2048, EXPERTS = 256, USED = 8, ROUTERS = EXPERTS / ROUTE_ROWS;                             \
         const int WAITER = 32 * PERSIST_WARPS(4, 256);                                                             \
-        __local struct PersistOne_4_2048_256 shared;                                                               \
+        __local struct PersistOne_##down_name##_4_2048_256 shared;                                                 \
         __local float x[2048];                                                                                     \
         __local struct RouteShared route;                                                                          \
         __local bool last;                                                                                         \
@@ -1146,6 +1211,12 @@ HYPER_READ_ROUTED(q8_0, Q8_0, q6_k, Q6_K, f32, float, (float))
 HYPER_READ_ROUTED(q8_0, Q8_0, q6_k, Q6_K, bf16, ushort, from_bf16)
 HYPER_READ_ROUTED(q8_0, Q8_0, q8_0, Q8_0, f32, float, (float))
 HYPER_READ_ROUTED(q8_0, Q8_0, q8_0, Q8_0, bf16, ushort, from_bf16)
+HYPER_READ_ROUTED(q4_k, Q4_K, q4_k, Q4_K, f32, float, (float))
+HYPER_READ_ROUTED(q4_k, Q4_K, q4_k, Q4_K, bf16, ushort, from_bf16)
+HYPER_READ_ROUTED(q6_k, Q6_K, q4_k, Q4_K, f32, float, (float))
+HYPER_READ_ROUTED(q6_k, Q6_K, q4_k, Q4_K, bf16, ushort, from_bf16)
+HYPER_READ_ROUTED(q6_k, Q6_K, q6_k, Q6_K, f32, float, (float))
+HYPER_READ_ROUTED(q6_k, Q6_K, q6_k, Q6_K, bf16, ushort, from_bf16)
 
 // Block `blockIdx.x` of `NAME_ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of
 // `w` with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as

@@ -50,6 +50,41 @@ struct RowFragments<Q8_0Levels, PAIRS> {
     }
 };
 
+// The levels, scales and minimums of a lane's `nibbles` of pair `p` of a block that starts with `head`.
+__device__ __forceinline__ void unpack_q4_k(uint4 head, uint2 nibbles, int p, uint32_t (&q)[2][2], float (&d)[2][1],
+                                            float (&m)[2]) {
+    const float scale = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
+    const float min_scale = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int shift = 8 * (2 * (p % 2) + h);
+        const uint32_t first = head.y >> shift, second = head.z >> shift, third = head.w >> shift;
+        const uint32_t of = p < 2 ? first & 63 : (third & 0xF) | (first >> 6 & 3) << 4;
+        const uint32_t min = p < 2 ? second & 63 : (third >> 4 & 0xF) | (second >> 6 & 3) << 4;
+        d[h][0] = scale * static_cast<float>(of);
+        m[h] = min_scale * static_cast<float>(min);
+        q[h][0] = nibbles.x >> (4 * h) & 0x0F0F0F0Fu;
+        q[h][1] = nibbles.y >> (4 * h) & 0x0F0F0F0Fu;
+    }
+}
+
+// The levels and scales of a lane's bytes `fours` and `twos` of a pair of a Q6_K block that takes the nibbles `nibble`
+// of them, by the block's `scale` and the pair's four scale bytes `of`.
+__device__ __forceinline__ void unpack_q6_k(const uint32_t (&fours)[2][2], const uint32_t (&twos)[2], int nibble,
+                                            float scale, uint32_t of, uint32_t (&q)[2][2], float (&d)[2][2]) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const uint32_t level = (fours[h][e] >> (4 * nibble) & 0x0F0F0F0Fu) |
+                                   (twos[e] >> (2 * (2 * nibble + h)) & 0x03030303u) << 4;
+            // Each byte less 32, borrowing nothing from the next.
+            q[h][e] = ((level | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            d[h][e] = scale * static_cast<float>(static_cast<int8_t>(of >> (8 * (2 * h + e))));
+        }
+    }
+}
+
 template <>
 struct RowFragments<Q4KLevels, 4> {
     static constexpr int SPLITS = 1;
@@ -67,19 +102,7 @@ struct RowFragments<Q4KLevels, 4> {
     }
 
     __device__ __forceinline__ void unpack(int p, int, uint32_t (&q)[2][2], float (&d)[2][1], float (&m)[2]) const {
-        const float scale = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
-        const float min_scale = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int shift = 8 * (2 * (p % 2) + h);
-            const uint32_t first = head.y >> shift, second = head.z >> shift, third = head.w >> shift;
-            const uint32_t of = p < 2 ? first & 63 : (third & 0xF) | (first >> 6 & 3) << 4;
-            const uint32_t min = p < 2 ? second & 63 : (third >> 4 & 0xF) | (second >> 6 & 3) << 4;
-            d[h][0] = scale * static_cast<float>(of);
-            m[h] = min_scale * static_cast<float>(min);
-            q[h][0] = nibbles[p].x >> (4 * h) & 0x0F0F0F0Fu;
-            q[h][1] = nibbles[p].y >> (4 * h) & 0x0F0F0F0Fu;
-        }
+        unpack_q4_k(head, nibbles[p], p, q, d, m);
     }
 };
 
@@ -107,21 +130,84 @@ struct RowFragments<Q6KLevels, 4> {
         const int half = p / 2, nibble = p % 2;
         const float scale = __half2float(__ushort_as_half(static_cast<uint16_t>(scales[4] >> scales[5])));
         const uint32_t of = __funnelshift_r(scales[p], scales[p + 1], scales[5]);
-        uint32_t twos[2];
+        uint32_t fours[2][2], twos[2];
         shift_words(high[half], twos);
+        shift_words(low[2 * half], fours[0]);
+        shift_words(low[2 * half + 1], fours[1]);
+        unpack_q6_k(fours, twos, nibble, scale, of, q, d);
+    }
+};
+
+// As `RowFragments`, for pairs a step of the down projection apart: `at` gives each one's block of the weights, where
+// all lie at the place of the 64 columns that the block of threads multiplies.
+template <typename Levels, int PAIRS>
+struct StepFragments;
+
+template <int PAIRS>
+struct StepFragments<Q8_0Levels, PAIRS> : RowFragments<Q8_0Levels, PAIRS> {};
+
+template <int PAIRS>
+struct StepFragments<Q4KLevels, PAIRS> {
+    static constexpr int SPLITS = 1;
+    static constexpr bool MINIMUMS = true;
+    uint4 heads[PAIRS];
+    uint2 nibbles[PAIRS];
+
+    __device__ __forceinline__ static int pair() { return blockIdx.x % 4; }
+
+    __device__ __forceinline__ void load(const auto& at, int t) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            uint32_t fours[2];
-            shift_words(low[2 * half + h], fours);
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const uint32_t level = (fours[e] >> (4 * nibble) & 0x0F0F0F0Fu) |
-                                       (twos[e] >> (2 * (2 * nibble + h)) & 0x03030303u) << 4;
-                // Each byte less 32, borrowing nothing from the next.
-                q[h][e] = ((level | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                d[h][e] = scale * static_cast<float>(static_cast<int8_t>(of >> (8 * (2 * h + e))));
-            }
+        for (int p = 0; p < PAIRS; ++p) {
+            heads[p] = *reinterpret_cast<const uint4*>(at(p));
+            nibbles[p] = *reinterpret_cast<const uint2*>(at(p) + 16 + 32 * pair() + 8 * t);
         }
+    }
+
+    __device__ __forceinline__ void unpack(int p, int, uint32_t (&q)[2][2], float (&d)[2][1], float (&m)[2]) const {
+        unpack_q4_k(heads[p], nibbles[p], pair(), q, d, m);
+    }
+};
+
+template <int PAIRS>
+struct StepFragments<Q6KLevels, PAIRS> {
+    static constexpr int SPLITS = 2;
+    static constexpr bool MINIMUMS = false;
+    // The aligned words that the lane's bytes and the pair's scales lie in, the block's scale, and the bits that all of
+    // them are shifted by, as the blocks lie whole words apart.
+    uint32_t low[PAIRS][2][3], high[PAIRS][3], scales[PAIRS][2], shift;
+    __half units[PAIRS];
+
+    __device__ __forceinline__ static int pair() { return blockIdx.x % 4; }
+
+    __device__ __forceinline__ void load(const auto& at, int t) {
+        const int half = pair() / 2;
+        const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at(0)) & 2);
+        shift = 8 * misaligned;
+#pragma unroll
+        for (int p = 0; p < PAIRS; ++p) {
+            const uint32_t* words = reinterpret_cast<const uint32_t*>(at(p) - misaligned);
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                low[p][0][k] = words[16 * half + 2 * t + k];
+                low[p][1][k] = words[16 * half + 8 + 2 * t + k];
+                high[p][k] = words[32 + 8 * half + 2 * t + k];
+            }
+            scales[p][0] = words[48 + pair()];
+            scales[p][1] = words[49 + pair()];
+            units[p] = *reinterpret_cast<const __half*>(at(p) + 208);
+        }
+    }
+
+    __device__ __forceinline__ void unpack(int p, int, uint32_t (&q)[2][2], float (&d)[2][2], float (&)[2]) const {
+        uint32_t fours[2][2], twos[2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            fours[0][e] = __funnelshift_r(low[p][0][e], low[p][0][e + 1], shift);
+            fours[1][e] = __funnelshift_r(low[p][1][e], low[p][1][e + 1], shift);
+            twos[e] = __funnelshift_r(high[p][e], high[p][e + 1], shift);
+        }
+        const uint32_t of = __funnelshift_r(scales[p][0], scales[p][1], shift);
+        unpack_q6_k(fours, twos, pair() % 2, __half2float(units[p]), of, q, d);
     }
 };
 
@@ -131,10 +217,8 @@ using TokenRows = uint8_t[PERSIST_TOKENS][int8_row_bytes(COLS)];
 
 // Adds to `sums`, as add_dots does, the products of pair `p` of 32 columns of rows g and g + 8 with tokens 2t and
 // 2t + 1 of `x`, for g = lane / 4 and t = lane % 4.
-template <typename Arch, int COLS, typename Levels, int PAIRS>
-__device__ __forceinline__ void add_pair(const RowFragments<Levels, PAIRS> (&rows)[2], int p, const TokenRows<COLS>& x,
-                                         float (&sums)[2][2]) {
-    using Row = RowFragments<Levels, PAIRS>;
+template <typename Arch, int COLS, typename Row>
+__device__ __forceinline__ void add_pair(const Row (&rows)[2], int p, const TokenRows<COLS>& x, float (&sums)[2][2]) {
     const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
     uint32_t q[2][2][2];
     float d[2][2][Row::SPLITS], m[2][2];
@@ -222,7 +306,7 @@ struct ColumnRead {
     static constexpr int NORMS = (PERSIST_TOKENS * COPIES + WARPS - 1) / WARPS;
     using Shared = ColumnShared<COPIES, DIM, RANK>;
     using Room = ColumnRoom<RANK, APART>;
-    using DownRows = RowFragments<Down, STEPS>;
+    using DownRows = StepFragments<Down, STEPS>;
     using Rows = RowFragments<Up, PAIRS>;
     static_assert(WIDTH % DOWN_STEP == 0 && RANK % 64 == 0, "whole steps of both projections");
     static_assert(COLUMN_BLOCKS <= PARTS && PERSIST_TOKENS * LOWS <= PARTS, "every step's blocks among those that mix");
