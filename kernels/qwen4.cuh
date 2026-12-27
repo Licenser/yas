@@ -950,9 +950,20 @@ __device__ __forceinline__ void persist_write_sums(const auto& write, float* sum
     }
 }
 
+// The shared memory of a single token's read: a write's columns, then the normed streams.
+template <int COPIES, int DIM>
+union OneShared {
+    float fresh[COPIES][DIM / (32 * NORM_WARPS)][32];
+    float normed[1][COPIES][32];
+};
+
+// The shared memory that a kernel gives its read of up to MOST tokens.
+template <typename Down, int COPIES, int DIM, int RANK, int MOST>
+using ReadShared = std::conditional_t<MOST == 1, OneShared<COPIES, DIM>, FewShared<Down, COPIES, DIM, RANK, MOST>>;
+
 // `tokens` tokens' hyper reads after the `write` that waits, the bits of norm_rows, single_product and hyper_read_up;
 // with APART their products with `inject` go to `injected`, summed behind the norms' `sums`, and the copies of the
-// projections lie last there. Returns the sense.
+// projections lie last there. The steps share `shared`. Returns the sense.
 template <typename Down, typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           const float* __restrict__ weight,
@@ -962,6 +973,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                           float* __restrict__ injected, uint8_t* x_row, float* sums,
                                                           unsigned* arrived, int down_rows, int blocks, float eps,
+                                                          ReadShared<Down, COPIES, DIM, RANK, MOST>& shared,
                                                           int tokens, int round = 1, const Write& write = {}) {
     constexpr int WIDTH = COPIES * DIM, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS, PARTS = DIM / 32;
     constexpr Handing HANDING = handing<Up>(DIM, APART, Write::ADDS, MOST);
@@ -983,15 +995,6 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     static_assert(MOST <= PERSIST_TOKENS && MOST <= WARPS, "tokens whose sums a block's warps add");
     constexpr int RUNS = DIM / (32 * NORM_WARPS);
     static_assert(!Write::ADDS || MOST <= WARPS - RUNS, "warps for the tokens beside those for a write's runs");
-    struct OneShared {
-        union {
-            float fresh[COPIES][RUNS][32];
-            float normed[1][COPIES][32];
-        };
-    };
-    using Shared = std::conditional_t<MOST == 1, OneShared, FewShared<Down, COPIES, DIM, RANK, MOST>>;
-    __shared__ __align__(16) uint8_t memory[sizeof(Shared)];
-    auto& shared = *reinterpret_cast<Shared*>(memory);
     unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
     tokens = MOST == 1 ? 1 : tokens;
     // Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on; before a write,
@@ -1138,9 +1141,10 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens, int round) {             \
+        __shared__ __align__(16) ReadShared<Down, copies, dim, rank, most> shared;                                     \
         hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(streams, weight, down, up, inject, projected,  \
                                                                         mixed, rows, injected, x_row, sums, arrived,   \
-                                                                        down_rows, blocks, eps, tokens, round);        \
+                                                                        down_rows, blocks, eps, shared, tokens, round);\
     }
 
 // The read of HYPER_READ_PERSISTENT that adds the write that waits for it first: `out`, or its parts with `picks`
@@ -1154,9 +1158,11 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens, int round,               \
             const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
             const float* __restrict__ injections, int stride, int from) {                                              \
+        __shared__ __align__(16) ReadShared<Down, copies, dim, rank, most> shared;                                     \
         hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(                                               \
             streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows,      \
-            blocks, eps, tokens, round, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});   \
+            blocks, eps, shared, tokens, round,                                                                        \
+            WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});                               \
     }
 
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
@@ -1705,9 +1711,10 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
         warm_l2<WARM_LOADS>(regions, quads, blocks, arrived + 1);
         return;
     }
+    __shared__ __align__(16) ReadShared<Down, COPIES, DIM, RANK, 1> shared;
     unsigned sense = hyper_read_persistent<Down, Up, COPIES, DIM, RANK, false, 1>(
         streams, weight, down, up, nullptr, projected, mixed, rows, nullptr, x_row, sums, arrived, down_rows, blocks,
-        eps, 1);
+        eps, shared, 1);
     if (b >= ROUTERS) {
         return;
     }

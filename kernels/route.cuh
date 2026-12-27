@@ -31,12 +31,13 @@ __device__ __forceinline__ void write_picks(const float* picked, const unsigned*
     }
 }
 
-// The route kernel's pick for one token, on threads 0 to `threads - 1`, an expert each, `sync()` their barrier.
-template <typename Logit, typename Sync>
+// The route kernel's pick for one token among up to MOST experts, on threads 0 to `threads - 1`, an expert each,
+// `sync()` their barrier.
+template <int MOST = 1024, typename Logit, typename Sync>
 __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsigned* ids, float* weights,
                                             int experts, int used, int normalize, float scale, int score_by,
                                             unsigned threads, Sync sync) {
-    __shared__ __align__(16) float shared[1024];
+    __shared__ __align__(16) float shared[MOST];
     __shared__ float most_of[32];
     __shared__ float picked[32];
     __shared__ unsigned picked_id[32];
@@ -86,7 +87,7 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         own += (other > mine) | ((other == mine) & (i < lane));
     }
     // Only a warp's first `used` can be among the token's; each is a candidate, its value and expert.
-    __shared__ float2 candidates[1024];
+    __shared__ float2 candidates[MOST];
     const int warp = e / 32, count = warps * used;
     if (own < used) {
         candidates[warp * used + own] = make_float2(mine, __int_as_float(e));
