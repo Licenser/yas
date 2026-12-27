@@ -443,14 +443,9 @@ extern "C" __global__ void __launch_bounds__(256)
                      uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
     const size_t row = blockIdx.x;
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
-    const float weight = weights[row];
     float values[NEIGHBOURS];
     load_neighbours(x + row * hidden, hidden, at, values);
-#pragma unroll
-    for (int k = 0; k < NEIGHBOURS; ++k) {
-        const float kept = values[k] > 0.0f ? __fmul_rn(limit, tanhf(__fdiv_rn(values[k], limit))) : 0.0f;
-        values[k] = __fmul_rn(weight, __fmul_rn(kept, kept));
-    }
+    square_values(values, weights[row], Divisor(limit));
     write_row(values, row, at, hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
 }
 

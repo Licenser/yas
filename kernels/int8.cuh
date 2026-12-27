@@ -40,6 +40,21 @@ __device__ __forceinline__ void round_group(float value, uint8_t* row, int cols,
     }
 }
 
+// Divides by `by` with the operations of `/` for quotients and divisors far from the ends of a float's range, so to
+// its bits there, with the reciprocal worked out once.
+struct Divisor {
+    float by, inverse;
+    __device__ __forceinline__ explicit Divisor(float by) : by(by) {
+        float near;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(near) : "f"(by));
+        inverse = __fmaf_rn(near, __fmaf_rn(near, -by, 1.0f), near);
+    }
+    __device__ __forceinline__ float divide(float value) const {
+        const float quotient = __fmul_rn(value, inverse);
+        return __fmaf_rn(inverse, __fmaf_rn(quotient, -by, value), quotient);
+    }
+};
+
 // The roundings, as the host names them.
 constexpr unsigned PLAIN = 0, ROTATED = 1;
 
@@ -104,6 +119,39 @@ __device__ __forceinline__ void gate_neighbours(const float (&gates)[NEIGHBOURS]
         }
         const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
         values[k] = __fmul_rn(weight, __fmul_rn(silu, u));
+    }
+}
+
+// From here on `tanhf` takes an exponential, below it a polynomial alone.
+constexpr float TANH_SPLIT = 0.6f;
+
+// Makes each value x of `values` the row's `weight` times the square of `limit * tanh(x / limit)` where it is positive,
+// else zero.
+template <int N>
+__device__ __forceinline__ void square_values(float (&values)[N], float weight, const Divisor& limit) {
+    bool large = false;
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        values[k] = limit.divide(fmaxf(values[k], 0.0f));
+        large |= !(fabsf(values[k]) < TANH_SPLIT);
+    }
+    // The branch leaves the exponentials out of the warps that hold small values alone.
+    if (large) {
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            // Where the quotient overflowed `tanh` is one; it is odd, so the signs keep the two calls apart.
+            values[k] = -tanhf(-(values[k] < 16.0f ? values[k] : 16.0f));
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            values[k] = fabsf(values[k]) >= TANH_SPLIT ? 0.0f : tanhf(values[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const float kept = __fmul_rn(limit.by, values[k]);
+        values[k] = __fmul_rn(weight, __fmul_rn(kept, kept));
     }
 }
 
