@@ -261,6 +261,13 @@ impl Listing {
         self.0.contains_key(name)
     }
 
+    /// How many rows tensor `name` has, 0 where there is none.
+    pub(super) fn height(&self, name: &str) -> usize {
+        let dims = self.0.get(name).map(|placed| placed.shape.dims());
+        let rows = dims.map_or(0, |dims| dims.iter().skip(1).product());
+        usize::try_from(rows).unwrap_or(usize::MAX)
+    }
+
     /// Every tensor's name, in no particular order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)

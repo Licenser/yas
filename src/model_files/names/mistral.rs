@@ -12,7 +12,7 @@ use std::sync::Arc;
 const PARAMETERS: &str = "nemochonk.params_json";
 
 /// How often a token updates a delta net's state.
-pub(super) const UPDATES: usize = 3;
+const UPDATES: usize = 3;
 
 /// The settings of `params.json` that yas reads.
 #[derive(Deserialize)]
@@ -47,12 +47,12 @@ struct Indexing {
 pub(super) struct DeltaNet {
     conv_kernel_size: u32,
     decay: Decay,
-    pub(super) n_qk_heads: usize,
-    pub(super) n_v_heads: usize,
+    n_qk_heads: usize,
+    n_v_heads: usize,
     num_householder: usize,
     output_gate: String,
-    pub(super) qk_head_dim: usize,
-    pub(super) v_head_dim: usize,
+    qk_head_dim: usize,
+    v_head_dim: usize,
 }
 
 #[derive(Deserialize)]
@@ -314,6 +314,31 @@ impl Parameters {
         (settings.into_iter())
             .map(|(name, value)| (format!("nemochonk.{name}"), value))
             .collect()
+    }
+}
+
+impl DeltaNet {
+    /// The matrices of a delta net's inputs, with their rows: the first three make what its convolution takes.
+    pub(super) fn inputs(&self) -> [(&'static str, usize); 6] {
+        let [q, k, v] = self.convolved().map(|(_, rows)| rows);
+        [
+            ("wq", q),
+            ("wk", k),
+            ("wv", v),
+            ("wo_gate", self.n_v_heads * self.v_head_dim),
+            ("w_decay", self.n_v_heads),
+            ("w_beta", self.n_v_heads * UPDATES),
+        ]
+    }
+
+    /// The matrices of a delta net's convolution, with their rows.
+    pub(super) fn convolved(&self) -> [(&'static str, usize); 3] {
+        let values = self.n_v_heads * self.v_head_dim;
+        [
+            ("q_conv1d", self.n_qk_heads * self.qk_head_dim),
+            ("k_conv1d", self.n_v_heads * UPDATES * self.qk_head_dim),
+            ("v_conv1d", UPDATES * values),
+        ]
     }
 }
 

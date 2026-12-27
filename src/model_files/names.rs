@@ -47,6 +47,42 @@ pub enum NamesError {
     Make(#[from] MakeError),
 }
 
+/// Lists in `to` the matrices `own`, each named with its rows, that follow one another in the matrix that `of` holds
+/// as `parts`, one below another; does nothing where `of` has none of them.
+///
+/// # Errors
+///
+/// [`MakeError::Rows`] when the parts have fewer rows than the matrices, or rows that no format joins.
+fn split(
+    to: &mut Listing,
+    of: &Listing,
+    parts: &[&str],
+    own: impl IntoIterator<Item = (String, usize)>,
+) -> Result<(), MakeError> {
+    let Some(last) = parts.iter().rfind(|part| of.has(part)) else {
+        return Ok(());
+    };
+    let mut end = 0;
+    for (name, rows) in own {
+        let wanted = end..end + rows;
+        let (mut first, mut runs) = (0, Vec::new());
+        for part in parts {
+            let start = first;
+            first += of.height(part);
+            let held = wanted.start.max(start)..wanted.end.min(first);
+            if !held.is_empty() {
+                runs.push((*part, held.start - start..held.end - start));
+            }
+        }
+        if first < wanted.end {
+            return Err(MakeError::Rows((*last).to_owned()));
+        }
+        end = wanted.end;
+        to.rows(name, of, &runs)?;
+    }
+    Ok(())
+}
+
 /// The settings and tensors of a model under the names yas reads, where they come under others.
 pub(super) fn translated(
     metadata: &Metadata,
@@ -57,3 +93,6 @@ pub(super) fn translated(
         .map(|scheme| (scheme.translate)(metadata, tensors))
         .transpose()
 }
+
+#[cfg(test)]
+mod tests;
