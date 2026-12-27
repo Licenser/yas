@@ -4,7 +4,8 @@ use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, spec};
 use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
-use crate::quant::fixture::drawn_interleaved;
+use crate::quant::fixture::{drawn_interleaved, drawn_packed};
+use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
 use half::f16;
 use proptest::prelude::*;
@@ -478,6 +479,119 @@ fn packed_matrices_that_do_not_add_up_are_refused() {
             Some(problem),
             "{at}"
         );
+    }
+}
+
+/// The sections of a model of two layers of three experts without a gate, for tokens projected to 512 values, that
+/// `layout` lists after a first line; the experts of the second layer come first.
+fn projecting(experts: &[Vec<u8>], layout: &str) -> Vec<(String, Vec<u8>)> {
+    let settings = json!({
+        "general.architecture": "made", "made.embedding_length": 1024, "made.expert_latent_length": 512,
+        "made.expert_feed_forward_length": 256, "made.expert_count": 3,
+    });
+    let mut all = sections(&settings, &[], &[], &[]);
+    all.retain(|(name, _)| !name.starts_with("experts"));
+    let blocks = 2 * 256 * 512 / 32 * 17;
+    let second: usize = experts[3..].iter().map(Vec::len).sum();
+    let layout = format!("{layout}\n0 39 39 {second} {blocks}\n1 39 39 0 {blocks}\n");
+    all.push((
+        "experts".into(),
+        [&experts[3..], &experts[..3]].concat().concat(),
+    ));
+    all.push(("experts.layout".into(), layout.into_bytes()));
+    all
+}
+
+/// Packed experts are told as the two matrices that they unpack to, each where the sizes before it end, and are refused
+/// where the sizes are not those of experts or do not fit the file.
+#[test]
+fn packed_experts_are_told_by_their_sizes() {
+    let mut rng = StdRng::seed_from_u64(47);
+    let experts: Vec<_> = (0..6).map(|_| drawn_packed([256, 512], &mut rng)).collect();
+    let layout = "# layer gu_type d_type offset blob_bytes";
+    let with = |sizes: &[usize]| {
+        let sizes = sizes
+            .iter()
+            .map(|size| u32::try_from(*size).unwrap().to_le_bytes());
+        let mut sections = projecting(&experts, layout);
+        sections.push(("experts.packed".into(), sizes.collect::<Vec<_>>().concat()));
+        sections
+    };
+    let sizes: Vec<usize> = experts.iter().map(Vec::len).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packed.aether");
+    fs::write(&path, file(&with(&sizes))).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    for (at, expert) in experts.iter().enumerate() {
+        for (name, side, dims) in [
+            ("up", Side::Up, [512, 256]),
+            ("down", Side::Down, [256, 512]),
+        ] {
+            let got = model
+                .tensor(&format!("experts.{}.{}.{name}", at / 3, at % 3))
+                .unwrap();
+            assert_eq!(
+                (got.kind, got.shape.dims()),
+                (NumberFormat::MXFP4, &dims[..])
+            );
+            let packed = Packed::new(side, [256, 512]).unwrap();
+            let mut blocks = vec![0; packed.unpacked()];
+            packed.unpack(expert, &mut blocks).unwrap();
+            assert!(*got.bytes() == *blocks, "expert {at} {name}");
+        }
+    }
+    assert_eq!(
+        why(&with(&sizes[..5])),
+        AetherProblem::Truncated("section `experts.packed`".into())
+    );
+    let mut wrong = sizes.clone();
+    wrong[1] += 32;
+    assert_eq!(
+        why(&with(&wrong)),
+        AetherProblem::Shape("experts.0.1".into())
+    );
+    // A unit more of 4 bits instead of 3 is still an expert's size.
+    wrong[1] = sizes[1] + 64;
+    assert_eq!(
+        why(&with(&wrong)),
+        AetherProblem::Truncated("`experts.0.2`".into())
+    );
+    let mxfp4 = 2 * 256 * 512 / 32 * 17;
+    let line = format!("\n1 39 39 0 {mxfp4}");
+    let told = |line_of: &str| why(&edited(&with(&sizes), "experts.layout", &line, line_of));
+    assert_eq!(
+        told(&format!("\n1 46 39 0 {mxfp4}")),
+        AetherProblem::Shape("experts.1.0".into())
+    );
+    let layout = NumberFormat::MXFP8.layout();
+    let mxfp8 = 2 * 256 * 512 / layout.block * layout.bytes;
+    let unpackable = AetherProblem::Format {
+        name: "experts.1.0".into(),
+        format: "packed MXFP8".into(),
+    };
+    assert_eq!(told(&format!("\n1 46 46 0 {mxfp8}")), unpackable);
+}
+
+/// Experts without a gate that are not packed lie up before down, as many as the layout's first line says.
+#[test]
+fn experts_without_a_gate_are_told_in_blocks() {
+    let mut rng = StdRng::seed_from_u64(48);
+    let side = 256 * 512 / 32 * 17;
+    let experts: Vec<Vec<u8>> = (0..6)
+        .map(|_| (0..2 * side).map(|_| rng.random()).collect())
+        .collect();
+    let layout = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert 3, total 0; blob [up | down], no gate)";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocks.aether");
+    fs::write(&path, file(&projecting(&experts, layout))).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    for (at, expert) in experts.iter().enumerate() {
+        for (name, bytes) in [("up", &expert[..side]), ("down", &expert[side..])] {
+            let got = model
+                .tensor(&format!("experts.{}.{}.{name}", at / 3, at % 3))
+                .unwrap();
+            assert!(*got.bytes() == *bytes, "expert {at} {name}");
+        }
     }
 }
 

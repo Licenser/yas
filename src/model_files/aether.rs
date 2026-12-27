@@ -7,6 +7,7 @@ use super::gguf::IDS;
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
+use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
@@ -47,7 +48,20 @@ const HEAD: &str = "output.weight";
 const TEMPLATE: &str = "tokenizer.chat_template";
 
 /// The sections read under their own names, besides those that the list of tensors names.
-const READ: [&str; 5] = ["meta", "dense", "dense.index", "experts", "experts.layout"];
+const READ: [&str; 6] = [
+    "meta",
+    "dense",
+    "dense.index",
+    "experts",
+    "experts.layout",
+    LENGTHS,
+];
+
+/// The section of the bytes of each packed expert, a `u32` for each of a layer and layer after layer.
+const LENGTHS: &str = "experts.packed";
+
+/// The first line of a layout that tells no version and leaves the number of experts to the settings.
+const BARE: &str = "# layer gu_type d_type offset blob_bytes";
 
 /// The section of the hyper-connections' copies in 8 bits: what it starts with, the version of its table that yas
 /// reads, the bytes of the table's header and of an entry, and those of an entry's name.
@@ -578,18 +592,23 @@ fn experts(
     settings: &Map<String, Json>,
     tensors: &mut Vec<Parsed>,
 ) -> Result<(), AetherProblem> {
-    let (layers, count) = layout(sections.text("experts.layout")?)?;
-    let within = sections.range("experts")?;
     let architecture = settings.get("general.architecture").and_then(Json::as_str);
     let length = |key: &str| {
         let key = format!("{}.{key}", architecture.unwrap_or_default());
         let length = settings.get(&key).and_then(Json::as_u64);
         length.ok_or(AetherProblem::Setting(key))
     };
-    let (width, hidden) = (
-        length("embedding_length")?,
-        length("expert_feed_forward_length")?,
-    );
+    let text = sections.text("experts.layout")?;
+    let count = || {
+        usize::try_from(length("expert_count")?).map_err(|_| AetherProblem::Layout(BARE.to_owned()))
+    };
+    let (layers, count) = layout(text, count)?;
+    let hidden = length("expert_feed_forward_length")?;
+    if let Ok(latent) = length("expert_latent_length") {
+        return ungated(sections, (&layers, count), [latent, hidden], tensors);
+    }
+    let within = sections.range("experts")?;
+    let width = length("embedding_length")?;
     let parts = [
         ("gate", [width, hidden]),
         ("up", [width, hidden]),
@@ -624,22 +643,103 @@ fn experts(
     Ok(())
 }
 
-/// The layers of experts that `text` lists, and how many experts each has.
-fn layout(text: &str) -> Result<(Vec<Layer>, usize), AetherProblem> {
+/// Adds to `tensors` the matrices of every expert of `layers`, `count` in each, that have no gate and take tokens of
+/// `latent` values to `hidden` activations, named by the layer's number among those of experts and by their own.
+fn ungated(
+    sections: &Sections,
+    (layers, count): (&[Layer], usize),
+    [latent, hidden]: [u64; 2],
+    tensors: &mut Vec<Parsed>,
+) -> Result<(), AetherProblem> {
+    let within = sections.range("experts")?;
+    let lengths = lengths(sections, layers.len().checked_mul(count))?;
+    let dims = [[latent, hidden], [hidden, latent]];
+    for layer in layers {
+        let mut at = layer.start;
+        for number in 0..count {
+            let expert = format!("experts.{}.{number}", layer.number);
+            let ([_, up, down], bytes) = *layer.own.get(number).unwrap_or(&layer.all);
+            let blocks = [size(up, &dims[0]), size(down, &dims[1])];
+            if blocks.into_iter().sum::<Option<usize>>() != Some(bytes) {
+                return Err(AetherProblem::Shape(expert));
+            }
+            let Some(lengths) = &lengths else {
+                for (side, kind, dims) in [("up", up, dims[0]), ("down", down, dims[1])] {
+                    let matrix = tensor(format!("{expert}.{side}"), kind, &dims, (&within, at))?;
+                    at += matrix.bytes.len();
+                    tensors.push(matrix);
+                }
+                continue;
+            };
+            if let Some(kind) = [up, down].iter().find(|kind| **kind != NumberFormat::MXFP4) {
+                return Err(AetherProblem::Format {
+                    name: expert,
+                    format: format!("packed {}", kind.name()),
+                });
+            }
+            let first = layer.number.checked_mul(count);
+            let own = first.and_then(|first| lengths.get(first..)?.get(number));
+            let own =
+                own.ok_or_else(|| AetherProblem::Layout(format!("layer {}", layer.number)))?;
+            let held = part(&within, at, *own);
+            let held = held.ok_or_else(|| AetherProblem::Truncated(format!("`{expert}`")))?;
+            tensors.extend(packed(&expert, &held, dims)?);
+            at += own;
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of each packed expert, layer after layer, of which there are to be `count`; `None` where the file's experts
+/// are not packed.
+fn lengths(sections: &Sections, count: Option<usize>) -> Result<Option<Vec<usize>>, AetherProblem> {
+    let Some(range) = sections.find(LENGTHS) else {
+        return Ok(None);
+    };
+    let (lengths, rest) = sections.file[range].as_chunks::<4>();
+    if Some(lengths.len()) != count || !rest.is_empty() {
+        return Err(AetherProblem::Truncated(format!("section `{LENGTHS}`")));
+    }
+    let lengths = lengths.iter().map(|own| u32::from_le_bytes(*own) as usize);
+    Ok(Some(lengths.collect()))
+}
+
+/// The matrices of `dims`, up and down, that `expert` unpacks to, both from the bytes `held`.
+fn packed(
+    expert: &str,
+    held: &Range<usize>,
+    dims: [[u64; 2]; 2],
+) -> Result<[Parsed; 2], AetherProblem> {
+    let shape = || AetherProblem::Shape(expert.to_owned());
+    let whole = dims[1].map(|dim| usize::try_from(dim).unwrap_or(usize::MAX));
+    let matrix = |name: &str, side, dims: [u64; 2]| {
+        let of = PackedExpert::new(side, whole).filter(|of| of.may_take(held.len()))?;
+        Some(Parsed {
+            name: format!("{expert}.{name}"),
+            kind: NumberFormat::MXFP4,
+            shape: Shape::from(dims.to_vec()),
+            bytes: held.clone(),
+            held: Held::Blocks(Order::Packed(of)),
+        })
+    };
+    let [up, down] = dims;
+    let up = matrix("up", Side::Up, up).ok_or_else(shape)?;
+    let down = matrix("down", Side::Down, down).ok_or_else(shape)?;
+    Ok([up, down])
+}
+
+/// The layers of experts that `text` lists, and how many experts each has, which `count` gives where it does not say.
+fn layout(
+    text: &str,
+    count: impl Fn() -> Result<usize, AetherProblem>,
+) -> Result<(Vec<Layer>, usize), AetherProblem> {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
-    let (version, rest) = first.split_once(':').unwrap_or((first, ""));
-    let number = version
-        .strip_prefix("# experts v")
-        .and_then(|number| number.parse().ok());
-    if number.is_none_or(|number: u32| number > LAYOUT) {
-        return Err(AetherProblem::Layout(version.to_owned()));
-    }
-    let count = rest
-        .split_once("(n_expert ")
-        .and_then(|(_, rest)| rest.split(',').next());
-    let count = count.and_then(|count| count.parse().ok());
-    let count: usize = count.ok_or_else(|| AetherProblem::Layout(first.to_owned()))?;
+    let count = if first == BARE {
+        count()?
+    } else {
+        told(first)?
+    };
     let mut layers: Vec<Layer> = Vec::new();
     for line in lines {
         let unread = || AetherProblem::Layout(line.to_owned());
@@ -672,6 +772,22 @@ fn layout(text: &str) -> Result<(Vec<Layer>, usize), AetherProblem> {
         ))),
         None => Ok((layers, count)),
     }
+}
+
+/// How many experts a layer has by the `first` line of a layout, which is of a version that yas reads.
+fn told(first: &str) -> Result<usize, AetherProblem> {
+    let (version, rest) = first.split_once(':').unwrap_or((first, ""));
+    let number = version
+        .strip_prefix("# experts v")
+        .and_then(|number| number.parse().ok());
+    if number.is_none_or(|number: u32| number > LAYOUT) {
+        return Err(AetherProblem::Layout(version.to_owned()));
+    }
+    let count = rest
+        .split_once("(n_expert ")
+        .and_then(|(_, rest)| rest.split(',').next());
+    let count = count.and_then(|count| count.parse().ok());
+    count.ok_or_else(|| AetherProblem::Layout(first.to_owned()))
 }
 
 /// The formats that a layout gives the `ids` of for an expert of layer `layer`.
