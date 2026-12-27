@@ -2397,6 +2397,84 @@ __device__ __forceinline__ BlockTiles block_tiles(int group) {
     return {within / here, first + within % here};
 }
 
+// The sums of a block of `int8_products` as they are.
+struct FloatSums {
+    static constexpr bool ACTIVATED = false;
+};
+
+// The sums of a block of `int8_products` of 128 tokens as the int8 rows that `activate_squared` writes: a tile's tokens,
+// which go to one matrix, by one rounding.
+struct SquaredSums {
+    static constexpr bool ACTIVATED = true;
+    // The tokens whose sums each of a block's two tiles holds at once, and the bytes between their rows there, which put
+    // a warp's stores into every bank as often.
+    static constexpr int HELD = 32, STRIDE = 544;
+
+    // A weight for each token, and the rounding of each where `taken` is given.
+    const float* weights;
+    float limit;
+    uint8_t *plain, *rotated;
+    const unsigned* taken;
+
+    __device__ __forceinline__ void write(const float (&acc)[4][4][4], int8_t* xq, int8_t* wq, int rows, int first_row,
+                                          int first_token, int count) const {
+        static_assert(HELD * STRIDE <= 128 * 144, "a tile holds the sums");
+        const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+        // The warps of the tokens from `side` on share a tile.
+        const int side = warp / 4 * 64;
+        int8_t* tile = side == 0 ? xq : wq;
+        const bool rotates = taken != nullptr ? taken[first_token] == ROTATED : rotated != nullptr;
+        uint8_t* to = rotates ? rotated : plain;
+        const Divisor by(limit);
+#pragma unroll
+        for (int round = 0; round < 2; ++round) {
+            if (round * HELD >= count) {
+                break;
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int held = mt * 16 + g + 8 * h, n = warp % 4 * 32 + nt * 8 + 2 * t;
+                        const float(&sums)[4] = acc[2 * round + mt][nt];
+                        *reinterpret_cast<float2*>(tile + held * STRIDE + n * sizeof(float)) =
+                            make_float2(sums[2 * h], sums[2 * h + 1]);
+                    }
+                }
+            }
+            __syncthreads();
+            // A warp takes four tokens' 128 values at once, eight lanes each.
+#pragma unroll 1
+            for (int four = 0; four < HELD / 4; four += 4) {
+                const int first = side + round * HELD, held = warp % 4 * (HELD / 4) + four;
+                if (first + held >= count) {
+                    break;
+                }
+                const int own = held + lane / 8, at = lane % 8 * SIXTEEN;
+                const bool written = first + own < count;
+                const size_t row = first_token + (written ? first + own : 0);
+                float values[SIXTEEN];
+#pragma unroll
+                for (int k = 0; k < SIXTEEN; k += 4) {
+                    const float4 loaded = reinterpret_cast<const float4*>(tile + own * STRIDE)[(at + k) / 4];
+                    values[k] = loaded.x;
+                    values[k + 1] = loaded.y;
+                    values[k + 2] = loaded.z;
+                    values[k + 3] = loaded.w;
+                }
+                square_values(values, weights[row], by);
+                if (rotates) {
+                    rotate_sixteen(values, lane % 8);
+                }
+                round_sixteen(values, to + row * int8_row_bytes(rows), rows, first_row + at, written);
+            }
+            __syncthreads();
+        }
+    }
+};
+
 // Bytes of shared memory the tiles of `int8_products` take for `TOKENS` tokens of `Levels`.
 template <typename Levels, int TOKENS>
 constexpr int INT8_TILE_BYTES = (TOKENS + 128) * 144 + TOKENS * 16 * (1 + SUMMED<Levels> + ADDED<Levels>) +
@@ -2407,12 +2485,13 @@ constexpr int INT8_TILE_BYTES = (TOKENS + 128) * 144 + TOKENS * 16 * (1 + SUMMED
 // from `first_step` to `last_step`, into `out`, a token's outputs after another's. Each pair of threads decodes a
 // row's 128 levels of the step, or its scales alone where the threads copy the matrix's int8 levels in chunks; the
 // warps then multiply the levels on the tensor cores, a scale's worth at a time, and add each product times its
-// scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does.
-template <Architecture Arch, typename Levels, int TOKENS, bool BY_LDMATRIX = false>
+// scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does. `sums` says
+// what becomes of a block's sums, `out` where they are floats.
+template <Architecture Arch, typename Levels, int TOKENS, bool BY_LDMATRIX = false, typename Sums = FloatSums>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_row, int first_token, int count, int first_step,
-                                              int last_step, int summed = -1) {
+                                              int last_step, int summed = -1, const Sums& sums = {}) {
     constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
@@ -2589,16 +2668,20 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         }
         __syncthreads();
     }
+    if constexpr (Sums::ACTIVATED) {
+        sums.write(acc, xq, wq, rows, first_row, first_token, count);
+    } else {
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
+        for (int mt = 0; mt < M_TILES; ++mt) {
 #pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
+            for (int nt = 0; nt < N_TILES; ++nt) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = wm + mt * 16 + g + 8 * (i / 2), n = first_row + wn + nt * 8 + 2 * t + i % 2;
-                if (r < count && n < rows) {
-                    float* to = out + static_cast<size_t>(first_token + r) * rows + n;
-                    *to = summed < 0 ? acc[mt][nt][i] : (summed == 0 ? 0.0f : *to) + acc[mt][nt][i];
+                for (int i = 0; i < 4; ++i) {
+                    const int r = wm + mt * 16 + g + 8 * (i / 2), n = first_row + wn + nt * 8 + 2 * t + i % 2;
+                    if (r < count && n < rows) {
+                        float* to = out + static_cast<size_t>(first_token + r) * rows + n;
+                        *to = summed < 0 ? acc[mt][nt][i] : (summed == 0 ? 0.0f : *to) + acc[mt][nt][i];
+                    }
                 }
             }
         }
@@ -3083,6 +3166,49 @@ struct ManyLevels {
         int8_products<Arch, Levels, 128, true>(matrices[tile[0]], x, x_rows, out, rows, cols,                    \
                                                blockIdx.x * Arch::ROWS, tile[1], tile[2], 0, cols / 128);        \
     }
+
+// `int8_grouped_<name>_128` and `int8_grouped_<name>_128_ldmatrix` for experts whose activation is the squared ReLU: the
+// products, a whole number of 128 rows, go on as the int8 rows that `activate_squared` makes of them.
+// TODO: the same for tiles of 32 tokens, `int8_experts_few_*`, `int8_whole_*`, `half_grouped_*` and shared experts.
+// TODO: a block of 64 rows of a gate and 64 of its up for SwiGLU: 13% under both and `activate`, 512 x 2,048 on an A40.
+#define INT8_SQUARED_KERNEL(Arch, kernel, Levels, BY_LDMATRIX)                                                   \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        kernel(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x, const unsigned* x_rows, \
+               int rows, int cols, const float* weights, float limit, uint8_t* plain, uint8_t* rotated,          \
+               const unsigned* taken) {                                                                          \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        int8_products<Arch, Levels, 128, BY_LDMATRIX>(matrices[tile[0]], x, x_rows, nullptr, rows, cols,         \
+                                                      blockIdx.x * Arch::ROWS, tile[1], tile[2], 0, cols / 128,  \
+                                                      -1, SquaredSums{weights, limit, plain, rotated, taken});   \
+    }
+#define INT8_SQUARED_PRODUCTS(Arch, name, Levels)                               \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_##name##_128_squared, Levels, false) \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_##name##_128_ldmatrix_squared, Levels, true)
+
+// The kernels above for every type that experts multiply in tiles on each architecture; Q2_K, Q3_K and Q6_K have a scale
+// for 16 levels, half of what a fragment by `ldmatrix` holds.
+// TODO: T4_K and T5_K, once a file has experts of them.
+#define INT8_SQUARED_TYPES(Arch)                                               \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_q2_k_128_squared, Q2KLevels, false) \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_q3_k_128_squared, Q3KLevels, false) \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_q6_k_128_squared, Q6KLevels, false) \
+    INT8_SQUARED_PRODUCTS(Arch, q4_k, Q4KLevels)                               \
+    INT8_SQUARED_PRODUCTS(Arch, q5_k, Q5KLevels)                               \
+    INT8_SQUARED_PRODUCTS(Arch, q8_0, Q8_0Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, q8_f32, Q8F32Levels)                           \
+    INT8_SQUARED_PRODUCTS(Arch, mxfp4, Mxfp4Levels)                            \
+    INT8_SQUARED_PRODUCTS(Arch, iq3_s, Iq3SLevels)                             \
+    INT8_SQUARED_PRODUCTS(Arch, iq4_nl, Iq4NlLevels)                           \
+    INT8_SQUARED_PRODUCTS(Arch, iq4_xs, Iq4XsLevels)                           \
+    INT8_SQUARED_PRODUCTS(Arch, q4_0, Q4_0Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, q4_1, Q4_1Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, q5_0, Q5_0Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, q5_1, Q5_1Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, q2_0, Q2_0Levels)                              \
+    INT8_SQUARED_PRODUCTS(Arch, s8_k, S8KLevels)                               \
+    INT8_SQUARED_PRODUCTS(Arch, s6_k, S6KLevels)                               \
+    INT8_SQUARED_PRODUCTS(Arch, s3_k, S3KLevels)                               \
+    INT8_SQUARED_PRODUCTS(Arch, s2_e8p, S2E8PLevels)
 
 // `INT8_LDMATRIX_PRODUCTS` for every type with a scale for 32 levels, as many as a fragment by `ldmatrix` holds.
 #define INT8_LDMATRIX_TYPES(Arch)                       \

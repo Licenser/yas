@@ -47,6 +47,7 @@ INT8_PRODUCTS(Blackwell, s3_k, S3KLevels)
 INT8_PRODUCTS(Blackwell, s2_e8p, S2E8PLevels)
 
 INT8_LDMATRIX_TYPES(Blackwell)
+INT8_SQUARED_TYPES(Blackwell)
 INT8_WIDER_TYPES(Blackwell)
 
 HALF_PRODUCTS(Blackwell, iq3_xxs, Iq3XxsLevels)

@@ -6,13 +6,17 @@ use super::{
     IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads,
     by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
-    levels, reads, rotated, row_and_tiles, wider, write_reads,
+    levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
+
+/// Tokens of an expert from which one launch multiplies and activates sooner than two, as timed on an A40 over every
+/// type: all that take tiles of 128.
+const SQUARED_FROM: TokenCount = TokenCount(33);
 
 /// Tokens from which decoding a matrix to f16 once outruns the tiles.
 const DECODED_FROM: usize = 1024;
@@ -185,6 +189,7 @@ macro_rules! forms {
                 };
                 product
                     .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+                    .squared(squared!(matrix, kind), SQUARED_FROM)
                     .wider(wider!(matrix, kind), None)
                     .picked_by_16_bytes(by_16_bytes!(matrix, kind), false)
             }

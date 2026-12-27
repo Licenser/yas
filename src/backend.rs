@@ -1041,6 +1041,15 @@ impl Product {
         }
         self
     }
+
+    /// The product with `tiles`, where given, for experts of `from` tokens and more whose activation is the squared
+    /// `ReLU`.
+    fn squared(mut self, tiles: Option<Wide>, from: TokenCount) -> Self {
+        if let Product::Levels(levels) = &mut self {
+            levels.int8.grouped_squared = tiles.map(|tiles| SquaredTiles { tiles, from });
+        }
+        self
+    }
 }
 
 /// Shared memory a block of the tiles of 256 tokens takes, the kernels' `INT8_WIDER_SHARED`.
@@ -1109,6 +1118,34 @@ macro_rules! by_ldmatrix {
 }
 #[cfg(feature = "cuda")]
 use by_ldmatrix;
+
+/// The tiles in the module `$matrix` of `$kind` for experts whose activation is the squared `ReLU`, for the types
+/// that experts multiply in tiles.
+#[cfg(feature = "cuda")]
+macro_rules! squared {
+    ($matrix:ident, $kind:expr) => {
+        crate::backend::squared!(
+            $matrix, $kind, [Q2_K Q3_K Q6_K],
+            [Q4_K Q5_K Q8_0 Q8_F32 MXFP4 IQ3_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P]
+        )
+    };
+    ($matrix:ident, $kind:expr, [$($words:ident)+], [$($both:ident)+]) => {
+        pastey::paste! {
+            match $kind {
+                $(WeightType::$words => Some(crate::backend::Wide::words(
+                    $matrix::[<INT8_GROUPED_ $words _128_SQUARED>],
+                )),)+
+                $(WeightType::$both => Some(crate::backend::Wide::by_ldmatrix(
+                    $matrix::[<INT8_GROUPED_ $both _128_SQUARED>],
+                    $matrix::[<INT8_GROUPED_ $both _128_LDMATRIX_SQUARED>],
+                )),)+
+                _ => None,
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use squared;
 
 /// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
 pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
@@ -1241,6 +1278,15 @@ pub(crate) struct Wide<K = Entry> {
     first: TileForm,
 }
 
+/// Tiles of 128 tokens whose products go on as the int8 rows that `activate_squared` makes of them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SquaredTiles<K = Entry> {
+    pub(crate) tiles: Wide<K>,
+    /// Tokens of a matrix from which they outrun its products and `activate_squared` after them.
+    // TODO: have yas time it on each card, and list it among the settings in `yas profile`.
+    pub(crate) from: TokenCount,
+}
+
 impl<K> Wide<K> {
     /// The kernel in `form`, where the type has it.
     pub(crate) fn of(&self, form: TileForm) -> Option<&K> {
@@ -1273,6 +1319,16 @@ impl Wide {
         }
     }
 
+    /// The kernels `words` and `ldmatrix`, which launches begin with.
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn by_ldmatrix(words: Entry, ldmatrix: Entry) -> Self {
+        Self {
+            words,
+            ldmatrix: Some(ldmatrix),
+            first: TileForm::Ldmatrix,
+        }
+    }
+
     /// The kernels with what `load` makes of each.
     fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Wide<L>, E> {
         Ok(Wide {
@@ -1295,6 +1351,7 @@ pub(crate) struct Int8<K = Entry> {
     /// The same over several matrices that read a span of tokens each.
     pub(crate) grouped_wide: Wide<K>,
     pub(crate) grouped: K,
+    pub(crate) grouped_squared: Option<SquaredTiles<K>>,
     /// A single token.
     pub(crate) single: K,
     /// Up to 8 tokens.
@@ -1333,6 +1390,12 @@ impl Int8 {
             narrow: load(self.narrow)?,
             grouped_wide: self.grouped_wide.load(&load)?,
             grouped: load(self.grouped)?,
+            grouped_squared: (self.grouped_squared)
+                .map(|SquaredTiles { tiles, from }| {
+                    let tiles = tiles.load(&load)?;
+                    Ok(SquaredTiles { tiles, from })
+                })
+                .transpose()?,
             single: load(self.single)?,
             few: load(self.few)?,
             grouped_single: load(self.grouped_single)?,
@@ -1821,6 +1884,7 @@ macro_rules! levels {
                     narrow: $matrix::[<INT8_ $kind _32>],
                     grouped_wide: crate::backend::Wide::words($matrix::[<INT8_GROUPED_ $kind _128>]),
                     grouped: $matrix::[<INT8_GROUPED_ $kind>],
+                    grouped_squared: None,
                     single: $matrix::[<INT8_ $kind _1>],
                     few: $matrix::[<INT8_ $kind _8>],
                     grouped_single: $matrix::[<INT8_GROUPED_ $kind _1>],

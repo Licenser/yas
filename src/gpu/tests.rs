@@ -3,22 +3,24 @@ use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
     Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
     INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
-    MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ROWS_PER_BLOCK, Roundings,
-    SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP,
-    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
-    group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
-    own_with_stand_ins, packed_lanes, parts_order, reads_once, roomiest_first, row_form_for,
-    tile_for, tiles_of, token_blocks,
+    MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ProductsTo, ROWS_PER_BLOCK,
+    Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS, TILE_THREADS,
+    TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
+    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    roomiest_first, row_form_for, tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
 use crate::backend::{Grouped, Many, ROW_FORMS, RowShare, TILE_TOKENS, TileForm};
 use crate::deepseek41::fixture::Reference;
+use crate::experts::activation::Activation;
 use crate::kernels::Kernel;
 use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::quant::{Rounding, WeightType, int8, rotate};
+use crate::rows::{Activated, RowKernels};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -1311,6 +1313,110 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
     }
 }
 
+/// In each form of the tiles of each type that has them, products activated in the launch that multiplies
+/// them are the int8 rows, bit for bit, that `activate_squared` makes of the products: by either rounding
+/// or each matrix's rows by one, for spans of part of a tile and of several, and weights of zero.
+#[test]
+fn products_activated_in_their_launch_are_those_activated_after_it() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let (hidden, cols, tokens) = (384, 768, 60);
+    let spans = [(0, 33), (33, 128), (161, 300)];
+    let picks = 461;
+    let listed: Vec<u32> = (0..picks).map(|i| i * 37 % tokens).collect();
+    let x: Vec<f32> = (0..tokens as usize * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let weights: Vec<f32> = (0..picks)
+        .map(|pick| {
+            if pick % 7 == 0 {
+                0.0
+            } else {
+                rng.random_range(0.0..2.0)
+            }
+        })
+        .collect();
+    let by_matrix: Vec<u32> = (spans.iter().zip([1, 0, 1]))
+        .flat_map(|(&(_, count), rounding)| std::iter::repeat_n(rounding, count))
+        .collect();
+    let of = |taken: &[Rounding]| Roundings::among(taken.iter().copied());
+    let both = [Rounding::Plain, Rounding::Rotated];
+    let roundings = [
+        (of(&both[..1]), false),
+        (of(&both[1..]), false),
+        (of(&both), true),
+    ];
+    for gpu in in_turn() {
+        let kernels = RowKernels::new(gpu).unwrap();
+        let [x, weights] = [&x, &weights].map(|values| gpu.upload(values).unwrap());
+        let by_matrix = gpu.upload(&by_matrix).unwrap();
+        for &kind in WeightType::ALL {
+            let Some(squared) =
+                (gpu.levels_of(kind)).and_then(|levels| levels.int8.grouped_squared.as_ref())
+            else {
+                continue;
+            };
+            let bytes = drawn(kind.format(), hidden, cols, &mut rng);
+            let matrix = Matrix::new(kind.format(), &[cols as u64, hidden as u64], &bytes).unwrap();
+            let matrix = gpu.matrix(&matrix).unwrap();
+            let on = [&matrix; 3];
+            let rounded = rows_for(gpu, &on, &x, cols);
+            let mut floats = gpu.zeros(picks as usize * hidden).unwrap();
+            gpu.grouped_products(&on, &spans, &rounded, Some(&listed), &mut floats)
+                .unwrap();
+            // Limits that some and that none of the products reach.
+            for (limit, (roundings, own)) in [0.2, 1e4]
+                .into_iter()
+                .flat_map(|limit| roundings.map(|by| (limit, by)))
+            {
+                let taken = own.then(|| by_matrix.slice(..));
+                let room = || {
+                    roundings
+                        .each(|_| gpu.zeroed::<u8>(picks as usize * int8_row_bytes(hidden)))
+                        .unwrap()
+                };
+                let read = |rows: EachRounding<Buffer<u8>>| {
+                    both.map(|by| rows.find(by).map(|rows| gpu.download(rows).unwrap()))
+                };
+                let mut want = room();
+                let mut products = gpu.upload(&gpu.download(&floats).unwrap()).unwrap();
+                let activation = Activation::SquaredRelu { limit };
+                let to = Activated::Int8(&mut want, taken.as_ref());
+                kernels
+                    .activate(
+                        &mut products.slice_mut(..),
+                        None,
+                        &weights.slice(..),
+                        activation,
+                        to,
+                    )
+                    .unwrap();
+                let want = read(want);
+                for form in [TileForm::Words, TileForm::Ldmatrix] {
+                    let Some(kernel) = squared.tiles.of(form) else {
+                        continue;
+                    };
+                    let mut rows = room();
+                    let to = ProductsTo::Squared(SquaredRows {
+                        limit,
+                        weights: &weights.slice(..),
+                        taken: taken.as_ref(),
+                        rows: &mut rows,
+                    });
+                    let x = |kind: WeightType| &**rounded.get(kind.rounding());
+                    gpu.grouped_with(&on, &spans, &x, Some(&listed), to, |_| {
+                        GroupedKernels::tiles([kernel; 2])
+                    })
+                    .unwrap();
+                    assert!(
+                        read(rows) == want,
+                        "{kind:?} {form:?}, limit {limit}, {roundings:?} on {gpu:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Grouped int8 products of the IQ types give the decoded rows' dot products with the tokens a list
 /// names, rounded to int8, within f32 rounding: in tiles of tokens part full, spans of several
 /// tiles, rows past a block's 128, and rows only 2-byte aligned.
@@ -1752,7 +1858,8 @@ fn the_forms_of_each_types_tiles_give_the_same_bits() {
                 let kernels = [int8.grouped_wide.of(form)?, &int8.grouped];
                 let mut out = gpu.zeros(tokens * rows).unwrap();
                 let spans = [(0, tokens)];
-                gpu.grouped_with(&[&whole], &spans, &|_| &*rounded, None, &mut out, |_| {
+                let to = ProductsTo::Floats(&mut out);
+                gpu.grouped_with(&[&whole], &spans, &|_| &*rounded, None, to, |_| {
                     GroupedKernels::tiles(kernels)
                 })
                 .unwrap();

@@ -1679,6 +1679,26 @@ fn in_order_launch(
     (kernel, config)
 }
 
+/// The int8 rows that experts' products become where their activation is the squared `ReLU`, as
+/// [`crate::rows::Activated::Int8`] has them.
+#[cfg(test)]
+pub(crate) struct SquaredRows<'r> {
+    pub(crate) limit: f32,
+    /// The weight of each row, and its rounding where the matrices that read the rows take several.
+    pub(crate) weights: &'r View<'r, f32>,
+    pub(crate) taken: Option<&'r View<'r, u32>>,
+    pub(crate) rows: &'r mut EachRounding<Buffer<u8>>,
+}
+
+/// Where [`Gpu::grouped_with`] writes the products of its spans.
+enum ProductsTo<'o> {
+    /// As they are, into the same rows of this.
+    Floats(&'o mut Slice<f32>),
+    /// Activated, into the same rows of this, by kernels of [`crate::backend::Int8::grouped_squared`].
+    #[cfg(test)]
+    Squared(SquaredRows<'o>),
+}
+
 /// `levels` loaded by `loader`, the kernels that spread for blocks of up to `spread` bytes of shared
 /// memory.
 fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<Kernel>, GpuError> {
@@ -2287,6 +2307,7 @@ impl Gpu {
             // A tile takes as long for one token as for a whole tile of them.
             let (matrices, spans) =
                 self.spread_few(sums, (&matrices, &spans), &rows, listed, out)?;
+            let out = ProductsTo::Floats(out);
             self.grouped_with(&matrices, &spans, &rows, listed, out, |kind| {
                 let levels = self
                     .levels_of(kind)
@@ -2347,6 +2368,7 @@ impl Gpu {
             return self.spread_products(Sums::Single, matrices, (spans, 1), row, &rows, out);
         }
         let cols = matrices.first().map_or(0, |matrix| matrix.cols());
+        let out = ProductsTo::Floats(out);
         self.grouped_with(matrices, spans, &rows, listed, out, |kind| {
             let kernel = &self.int8_for(kind, cols).expect("checked above").spans_few;
             GroupedKernels {
@@ -3530,6 +3552,7 @@ impl Gpu {
                 self.multiply_experts_few(sums, way, all, &|_| x, listed, out)?;
             let (matrices, spans) =
                 self.spread_few(sums, (&matrices, &spans), &|_| x, listed, out)?;
+            let out = ProductsTo::Floats(out);
             self.grouped_with(&matrices, &spans, &|_| x, listed, out, |kind| {
                 let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
                 let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {
@@ -3548,7 +3571,7 @@ impl Gpu {
         spans: &[(usize, usize)],
         x: &impl Fn(WeightType) -> &'x Slice<T>,
         listed: Option<&[u32]>,
-        out: &mut Slice<f32>,
+        mut to: ProductsTo,
         kernels: impl Fn(WeightType) -> GroupedKernels<'a>,
     ) -> Result<(), GpuError> {
         // The kernels read row `i` of `x` for token `i` without a list.
@@ -3620,11 +3643,26 @@ impl Gpu {
                     Some(listed) => launch.arg(&**listed),
                     None => launch.arg(&unlisted),
                 };
-                launch.arg(&mut *out).arg(&rows).arg(&cols);
+                match &mut to {
+                    ProductsTo::Floats(out) => {
+                        launch.arg(&mut **out).arg(&rows).arg(&cols);
+                    }
+                    #[cfg(test)]
+                    ProductsTo::Squared(squared) => {
+                        launch.arg(&rows).arg(&cols);
+                        launch.arg(squared.weights).arg(&squared.limit);
+                        let [plain, rotated] = squared.rows.both_mut();
+                        launch.arg(plain).arg(rotated);
+                        match squared.taken {
+                            Some(taken) => launch.arg(taken),
+                            None => launch.arg(&unlisted),
+                        };
+                    }
+                }
                 self.timed(name, 0, || {
                     // SAFETY: each tile reads its matrix, `rows` rows of `cols` values, and its tokens'
                     // rows of `x`, which `listed` names within it, and writes those tokens' `rows`
-                    // outputs to `out`.
+                    // outputs, or the int8 rows of them, to `to`.
                     unsafe { launch.launch(config) }?;
                     Ok(())
                 })?;

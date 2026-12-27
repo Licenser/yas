@@ -349,6 +349,7 @@ KERNEL void add_picks(__global const float* from, __global const uint* picks, __
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
 // silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
 // place of the gate where `in_place`. Unless `named` is null, the rows are those it names.
+// TODO: activate in the launch of a prompt's expert products, as `int8_grouped_<type>_128_squared` does on CUDA.
 KERNEL void activate(__global float* gate, __global const float* up, __global const float* weights, int hidden,
                      float limit, int in_place, __global ushort* halves, __global uchar* plain,
                      __global uchar* rotated, __global const uint* taken, __global const uint* named) {

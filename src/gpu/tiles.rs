@@ -9,7 +9,7 @@ use super::launches::Launched;
 use super::stq;
 use super::{
     Buffer, Bytes, DeviceRepr, Gpu, GpuError, GpuMatrix, GroupedKernels, INT8_BLOCKS, INT8_ROWS,
-    INT8_WIDE, Kernel, Kind, Lane, Slice, int8_row_bytes, stq_product_bytes,
+    INT8_WIDE, Kernel, Kind, Lane, ProductsTo, Slice, int8_row_bytes, stq_product_bytes,
 };
 use crate::backend::{Backend, Grouped, Levels, Many, TileForm};
 use crate::model_files::NumberFormat;
@@ -609,6 +609,7 @@ impl Gpu {
             }
             Launched::Together => {
                 let on: Vec<&GpuMatrix> = matrices.iter().collect();
+                let out = ProductsTo::Floats(out);
                 self.grouped_with(&on, spans, &|_| &**rounded, None, out, |_| {
                     GroupedKernels::tiles([kernels.grouped_wide.in_form(form), &kernels.grouped])
                 })

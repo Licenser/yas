@@ -47,6 +47,7 @@ INT8_PRODUCTS(Ampere, s3_k, S3KLevels)
 INT8_PRODUCTS(Ampere, s2_e8p, S2E8PLevels)
 
 INT8_LDMATRIX_TYPES(Ampere)
+INT8_SQUARED_TYPES(Ampere)
 INT8_WIDER_TYPES(Ampere)
 
 HALF_PRODUCTS(Ampere, iq3_xxs, Iq3XxsLevels)

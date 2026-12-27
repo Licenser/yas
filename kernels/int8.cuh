@@ -179,3 +179,80 @@ __device__ __forceinline__ void rotate_run(float (&values)[NEIGHBOURS], int lane
         values[k] *= TURNED_SCALE;
     }
 }
+
+// Values next to each other that a thread takes where a block holds whole runs of a row.
+constexpr int SIXTEEN = 16;
+
+// Eight lanes holding a run of 128 `values`, lane `eighth` its sixteen: rotates them as rotate_run does.
+__device__ __forceinline__ void rotate_sixteen(float (&values)[SIXTEEN], int eighth) {
+#pragma unroll
+    for (int half = 1; half < SIXTEEN; half *= 2) {
+#pragma unroll
+        for (int k = 0; k < SIXTEEN; ++k) {
+            if ((k & half) == 0) {
+                const float a = values[k], b = values[k + half];
+                values[k] = a + b;
+                values[k + half] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int half = 1; half < 8; half *= 2) {
+        const float sign = (eighth & half) != 0 ? -1.0f : 1.0f;
+#pragma unroll
+        for (int k = 0; k < SIXTEEN; ++k) {
+            values[k] = __fmaf_rn(values[k], sign, __shfl_xor_sync(0xffffffffu, values[k], half));
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < SIXTEEN; ++k) {
+        values[k] *= TURNED_SCALE;
+    }
+}
+
+// Two lanes holding a group of 32 `values`, each its sixteen: rounds them to int8 as round_group does, from value `at`
+// of the token's `row` of `cols` on, and writes them where `written`.
+__device__ __forceinline__ void round_sixteen(const float (&values)[SIXTEEN], uint8_t* row, int cols, int at,
+                                              bool written) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < SIXTEEN; ++k) {
+        amax = fmaxf(amax, fabsf(values[k]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    float scale;
+    int levels[SIXTEEN];
+    if (amax == 0.0f || (amax > 0x1p-60f && amax < 0x1p60f)) {
+        scale = Divisor(127.0f).divide(amax);
+        Divisor by(scale);
+        by.inverse = amax == 0.0f ? 0.0f : by.inverse;
+#pragma unroll
+        for (int k = 0; k < SIXTEEN; ++k) {
+            // Added to 1.5 * 2^23, a level is what the sum's bits hold past that number's.
+            levels[k] = static_cast<int>(__float_as_uint(__fadd_rn(by.divide(values[k]), 0x1.8p23f)) - 0x4B400000u);
+        }
+    } else {
+        scale = amax / 127.0f;
+#pragma unroll
+        for (int k = 0; k < SIXTEEN; ++k) {
+            levels[k] = __float2int_rn(values[k] / scale);
+        }
+    }
+    int sum = 0;
+    uint32_t words[SIXTEEN / 4] = {};
+#pragma unroll
+    for (int k = 0; k < SIXTEEN; ++k) {
+        sum += levels[k];
+        words[k / 4] |= (static_cast<uint32_t>(levels[k]) & 0xFFu) << (8 * (k % 4));
+    }
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    if (!written) {
+        return;
+    }
+    *reinterpret_cast<uint4*>(row + at) = make_uint4(words[0], words[1], words[2], words[3]);
+    if (at % 32 == 0) {
+        float* scales = reinterpret_cast<float*>(row + cols);
+        scales[at / 32] = scale;
+        scales[cols / 32 + at / 32] = static_cast<float>(sum) * scale;
+    }
+}

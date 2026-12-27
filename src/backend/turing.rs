@@ -6,7 +6,7 @@ use super::{
     IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product, Qwen4, ReadShape,
     Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_16_bytes, by_ldmatrix,
     few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
-    row_and_tiles, wider, write_reads,
+    row_and_tiles, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -14,6 +14,10 @@ use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, r
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
+
+/// Tokens of an expert from which one launch multiplies and activates sooner than two, as timed on an RTX 2080 Ti over
+/// every type.
+const SQUARED_FROM: TokenCount = TokenCount(56);
 
 // TODO: time rows at 512 tokens for under 204 rows: index keys took 33 us in rows at 256 tokens, 128 in f16 at 512.
 /// Tokens from which decoding a matrix to f16 once outruns the tiles in every type and shape.
@@ -220,6 +224,7 @@ impl Backend for Turing {
         };
         product
             .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
+            .squared(squared!(matrix, kind), SQUARED_FROM)
             .wider(wider!(matrix, kind), Some(WIDER_ROUNDS))
             // Timed on a 2080 Ti with 1 to 8 tokens.
             .picked_by_16_bytes(by_16_bytes!(matrix, kind), true)
