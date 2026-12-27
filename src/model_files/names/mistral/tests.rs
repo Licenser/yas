@@ -2,7 +2,7 @@ use super::{NamesError, Parameters, layers};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::names::tekken;
 use crate::model_files::strata::KNOWN;
-use crate::model_files::{Metadata, ModelFiles, NumberFormat, Value};
+use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::nemochonk::fixture::LEVELLED;
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,7 +61,7 @@ fn by_head(tensor: &Spec, from: usize, width: usize) -> Vec<u8> {
 }
 
 /// `tensor` of the made model as files with Mistral's names hold it.
-fn stored(tensor: &Spec) -> Vec<Spec> {
+pub fn stored(tensor: &Spec) -> Vec<Spec> {
     let floats = |name: String, values: &[f32]| {
         let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         spec(&name, NumberFormat::F32, &[values.len() as u64], bytes)
@@ -219,25 +219,28 @@ fn check(model: &ModelFiles) {
         own.keys().collect::<Vec<_>>()
     );
     for (name, tensor) in &own {
-        let got = read[name];
-        assert_eq!((got.kind, got.shape), (tensor.kind, tensor.shape), "{name}");
-        match known(name) {
-            Some(want) => {
-                let got = floats(&got.bytes());
-                let near = got
-                    .iter()
-                    .zip(&want)
-                    .all(|(a, b)| (a - b).abs() <= 2e-6 * b.abs().max(1.0));
-                assert!(near, "{name}: {got:?}, not {want:?}");
-            }
-            None => assert!(got.bytes() == tensor.bytes(), "{name}"),
-        }
+        same(name, read[name], *tensor);
     }
+}
+
+/// Checks that `got` is `tensor`, the made model's tensor `name`.
+pub fn same(name: &str, got: TensorRef, tensor: TensorRef) {
+    assert_eq!((got.kind, got.shape), (tensor.kind, tensor.shape), "{name}");
+    let Some(want) = known(name) else {
+        assert!(got.bytes() == tensor.bytes(), "{name}");
+        return;
+    };
+    let got = floats(&got.bytes());
+    let near = got
+        .iter()
+        .zip(&want)
+        .all(|(a, b)| (a - b).abs() <= 2e-6 * b.abs().max(1.0));
+    assert!(near, "{name}: {got:?}, not {want:?}");
 }
 
 /// The settings yas reads of `metadata`, without the widths of dense networks, which the made model has
 /// two of and Mistral's parameters one.
-fn settings(metadata: &Metadata) -> BTreeMap<String, Value> {
+pub fn settings(metadata: &Metadata) -> BTreeMap<String, Value> {
     let read = |key: &str| key.starts_with("nemochonk.") && key != "nemochonk.feed_forward_length";
     metadata.pairs().filter(|(key, _)| read(key)).collect()
 }

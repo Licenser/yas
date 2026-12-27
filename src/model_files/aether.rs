@@ -2,6 +2,7 @@
 //! JSON, a list of the tensors that are floats, and the experts with a list of their formats.
 
 mod deepseek41;
+mod mistral5;
 
 use super::gguf::IDS;
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
@@ -108,6 +109,8 @@ struct Meta {
     gguf_kv: Map<String, Json>,
     tensors: Map<String, Json>,
     head_i8: Option<Head>,
+    /// The settings of the release that the model was made from, as it states them.
+    params: Option<Json>,
 }
 
 /// The output head as rows of 8-bit levels, from the start of its section on, and a scale for each row.
@@ -201,6 +204,12 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     settings.extend(template.map(|text| (TEMPLATE.to_owned(), Value::String(text.to_owned()))));
     if architecture.as_deref() == Some(deepseek41::ARCHITECTURE) {
         deepseek41::complete(&mut settings, &tensors);
+    }
+    let release = meta
+        .params
+        .filter(|_| architecture.as_deref() == Some(mistral5::ARCHITECTURE));
+    if let Some(parameters) = release {
+        mistral5::complete(&mut settings, &parameters);
     }
     tell_unread(&sections, &read);
     Ok(Header {

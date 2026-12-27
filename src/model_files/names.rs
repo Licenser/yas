@@ -1,5 +1,6 @@
 //! The schemes by which makers of files name tensors and settings, each translated to the names yas reads.
 
+mod aether;
 mod mistral;
 mod strata;
 pub(super) mod tekken;
@@ -19,7 +20,11 @@ struct Scheme {
 
 /// The schemes besides yas's own names, which are those of llama.cpp.
 /// The first that fits is taken, so one that adds to another's names goes before it.
-const SCHEMES: [Scheme; 2] = [
+const SCHEMES: [Scheme; 3] = [
+    Scheme {
+        names: aether::names,
+        translate: aether::translate,
+    },
     Scheme {
         names: strata::names,
         translate: strata::translate,

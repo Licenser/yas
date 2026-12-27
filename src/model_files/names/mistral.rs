@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The setting that holds `params.json` whole.
-const PARAMETERS: &str = "nemochonk.params_json";
+pub(super) const PARAMETERS: &str = "nemochonk.params_json";
+
+/// What the names of the next-token layer's tensors start with.
+pub(super) const NEXT: &str = "mtp_layers.0";
 
 /// How often a token updates a delta net's state.
 const UPDATES: usize = 3;
@@ -66,7 +69,7 @@ pub(super) struct Experts {
     expert_hidden_dim: u32,
     pub(super) expert_latent_dim: u32,
     #[serde(rename = "num_experts")]
-    count: u32,
+    pub(super) count: u32,
     num_experts_per_tok: u32,
     #[serde(rename = "num_shared_experts")]
     shared: u32,
@@ -200,6 +203,32 @@ impl Parameters {
         let parameters: Self = serde_json::from_str(text)?;
         parameters.check()?;
         Ok(parameters)
+    }
+
+    /// How many half-layers the model has.
+    pub(super) fn halves(&self) -> usize {
+        self.hybrid_layer_pattern.chars().count()
+    }
+
+    /// The numbers of the half-layers that the tensors of the layers with experts go by.
+    pub(super) fn routed(&self) -> Result<Vec<usize>, NamesError> {
+        let layers = layers(&self.hybrid_layer_pattern)?;
+        let feeds = layers.iter().filter_map(|layer| layer.feed);
+        let routed = feeds.filter(|(_, feed)| *feed == Feed::Experts);
+        Ok(routed.map(|(half, _)| half).collect())
+    }
+
+    /// The matrices of an attention layer's queries, keys and values, with their rows.
+    pub(super) fn projections(&self) -> [(&'static str, usize); 3] {
+        let [queries, own] =
+            [self.n_heads, self.n_kv_heads].map(|n| n as usize * self.head_dim as usize);
+        [("wq", queries), ("wk", own), ("wv", own)]
+    }
+
+    /// The matrices of an indexer's keys and of the weights of its heads, with their rows.
+    pub(super) fn indexing(&self) -> [(&'static str, usize); 2] {
+        let [keys, heads] = [self.dsa.head_dim, self.dsa.n_heads].map(|n| n as usize);
+        [("indexer.wk", keys), ("indexer.weights_proj", heads)]
     }
 
     /// Checks what yas takes as given.
@@ -397,7 +426,7 @@ impl Names<'_> {
                 Feed::Experts => self.experts(&to, &from)?,
             }
         }
-        let (to, from) = (format!("blk.{}", layers.len()), "mtp_layers.0");
+        let (to, from) = (format!("blk.{}", layers.len()), NEXT);
         self.mixer(&to, from, true)?;
         self.take(
             format!("{to}.ffn_norm.weight"),

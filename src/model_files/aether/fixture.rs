@@ -15,7 +15,7 @@ const ALIGNMENT: usize = 64;
 pub type Expert = [(Spec, Option<Spec>); 3];
 
 /// The id that a layout gives `kind`.
-fn id(kind: NumberFormat) -> usize {
+pub fn id(kind: NumberFormat) -> usize {
     if let NumberFormat::STQ(rate) = kind {
         return 192 + (rate.tile_bytes() / 2 - 24) / 2;
     }
