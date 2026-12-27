@@ -114,6 +114,8 @@ pub enum Setting {
     ReadStreamsInOneLaunch,
     /// The down projection of that launch is shared out by columns, in place of rows, until yas has timed both.
     ReadStreamsByColumns,
+    /// By rows, that launch takes four tokens at a time, in place of two.
+    ReadFourTokensStreamsAtATime,
     /// One token is routed as its streams are read.
     RouteAsStreamsAreRead,
     /// A block's summed output is written as the streams are read.
@@ -310,6 +312,7 @@ impl Setting {
                 | Self::PickedRowsAWarpEach
                 | Self::PickedRowsAWarpEachWithIdleLanes
                 | Self::PackedPickedRowsOfTwiceTheThreads
+                | Self::LoadPackedPickedRowsFourWordsAtATime
                 | Self::PackedPickedRowsOfOneTokenAsOfSeveral
                 | Self::SpreadPickedRows
                 | Self::SpreadPickedRowsOfFourLanes
@@ -321,6 +324,7 @@ impl Setting {
                 | Self::ShareATokensStreamsAmongBlocks
                 | Self::ReadStreamsInOneLaunch
                 | Self::ReadStreamsByColumns
+                | Self::ReadFourTokensStreamsAtATime
                 | Self::RouteAsStreamsAreRead
                 | Self::WriteASummedOutputAsStreamsAreRead
                 | Self::WriteOneTokensPartsAsStreamsAreRead
@@ -348,6 +352,7 @@ impl Setting {
             Self::MultiplyLevelsInF32Tiles if self.is_taken_over(kind) => Vec::new(),
             Self::MultiplyInFp8WhereAllowed
             | Self::MultiplyFloatTilesInFp8WhereAllowed
+            | Self::ReadFourTokensStreamsAtATime
             | Self::ReadAllTokensStreamsAtOnce
             | Self::IndexScoresATokenAtATime => Vec::new(),
             Self::MultiplyLevelsInF32Tiles
@@ -503,11 +508,8 @@ fn picks(backend: &dyn Backend) -> Vec<Values> {
         (
             Setting::LoadPackedPickedRowsFourWordsAtATime,
             by_levels(backend, |_, levels| {
-                let loads = levels.int8.loads_picks_by_16_bytes();
-                loads
-                    .then_some((None, Value::Used(true)))
-                    .into_iter()
-                    .collect()
+                let by = levels.int8.picked_by_16_bytes.iter();
+                by.map(|by| (None, Value::Used(by.begins))).collect()
             }),
         ),
         (
@@ -557,10 +559,15 @@ fn experts(backend: &dyn Backend) -> Vec<Values> {
 fn streams(backend: &dyn Backend) -> Vec<Values> {
     let apart = backend.streams_apart();
     let at_once = (backend.reads().iter()).map(|&(shape, up, reads)| {
-        let least = if reads.one.is_some() { 1 } else { 2 };
-        let value = Value::FromTokens(TokenCount(least));
+        let value = Value::FromTokens(reads.begins);
         (None, Some(Case::Streams { shape, up }), value)
     });
+    let mut shapes = backend.reads().iter().map(|(shape, ..)| shape.down);
+    let rounds = if shapes.any(|down| down != WeightType::BF16) {
+        any(Value::FromTokens(TokenCount(3)))
+    } else {
+        Vec::new()
+    };
     let columns = backend.reads().iter().filter_map(|&(shape, up, reads)| {
         let from = Value::FromTokens(reads.columns?.from);
         Some((None, Some(Case::Streams { shape, up }), from))
@@ -578,7 +585,7 @@ fn streams(backend: &dyn Backend) -> Vec<Values> {
     });
     let rounded = backend.many_reads().iter().map(|many| {
         let case = Case::StreamsAToken(many.copies);
-        (None, Some(case), Value::Used(many.up_mix_rounded.is_some()))
+        (None, Some(case), Value::Used(many.rounds_with_rows))
     });
     let all = (backend.many_reads().iter()).map(|many| {
         (
@@ -598,6 +605,7 @@ fn streams(backend: &dyn Backend) -> Vec<Values> {
         ),
         (Setting::ReadStreamsInOneLaunch, at_once.collect()),
         (Setting::ReadStreamsByColumns, columns.collect()),
+        (Setting::ReadFourTokensStreamsAtATime, rounds),
         (Setting::RouteAsStreamsAreRead, routed.collect()),
         (Setting::WriteASummedOutputAsStreamsAreRead, summed),
         (Setting::WriteOneTokensPartsAsStreamsAreRead, parts),

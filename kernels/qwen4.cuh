@@ -686,13 +686,12 @@ __device__ __forceinline__ void persist_down_few(const typename Down::Block* __r
     const int row = WARPS / STEPS * b + warp / STEPS, step = warp % STEPS;
     const int col = 64 * lane + DOWN_STEP * step;
     const bool works = warp < WARPS && row < down_rows;
-    constexpr int MOST = ROUND < PERSIST_ROUND ? ROUND : PERSIST_TOKENS;
     typename Down::Words w;
     int q[16];
     float d[64 / Down::SCALE], m[64 / Down::SCALE];
     // Unrolled, so that no state of a loop takes registers from the decoded row, which all rounds use.
 #pragma unroll
-    for (int first = 0; first < MOST && first < tokens; first += ROUND) {
+    for (int first = 0; first < PERSIST_TOKENS && first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first), chunks = count * CHUNKS;
         // Each block starts at its own chunk of the rows, spreading the blocks' first reads over the L2.
         const int start = count * (37 * b % CHUNKS);
@@ -963,7 +962,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                           float* __restrict__ injected, uint8_t* x_row, float* sums,
                                                           unsigned* arrived, int down_rows, int blocks, float eps,
-                                                          int tokens, const Write& write = {}) {
+                                                          int tokens, int round = 1, const Write& write = {}) {
     constexpr int WIDTH = COPIES * DIM, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS, PARTS = DIM / 32;
     constexpr Handing HANDING = handing<Up>(DIM, APART, Write::ADDS, MOST);
     static_assert(WIDTH % DOWN_STEP == 0 && WARPS % (WIDTH / DOWN_STEP) == 0,
@@ -1085,7 +1084,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     if constexpr (MOST == 1) {
         persist_down<Down, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows);
     } else {
-        if (tokens <= 2) {
+        if (round == 2) {
             persist_down_few<Down, 2, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows, tokens,
                                                                shared);
         } else {
@@ -1119,7 +1118,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
         if constexpr (MOST == 1) {
             persist_mix<EARLY, Up, COPIES, DIM, RANK>(own, up, early, shared.normed[0], mixed, rows);
         } else {
-            if (tokens <= 2) {
+            if (round == 2) {
                 persist_mix_few<2, EARLY, Up, COPIES, DIM, RANK>(own, up, early, held, mixed, rows, down_rows, tokens,
                                                                  shared);
             } else {
@@ -1138,10 +1137,10 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             const float* __restrict__ streams, const float* __restrict__ weight, const Down::Block* __restrict__ down, \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
-            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens) {                        \
+            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens, int round) {             \
         hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(streams, weight, down, up, inject, projected,  \
                                                                         mixed, rows, injected, x_row, sums, arrived,   \
-                                                                        down_rows, blocks, eps, tokens);               \
+                                                                        down_rows, blocks, eps, tokens, round);        \
     }
 
 // The read of HYPER_READ_PERSISTENT that adds the write that waits for it first: `out`, or its parts with `picks`
@@ -1152,12 +1151,12 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             float* streams, const float* __restrict__ weight, const Down::Block* __restrict__ down,                    \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
-            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens,                          \
+            float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens, int round,               \
             const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
             const float* __restrict__ injections, int stride, int from) {                                              \
         hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(                                               \
             streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows,      \
-            blocks, eps, tokens, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});          \
+            blocks, eps, tokens, round, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});   \
     }
 
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.

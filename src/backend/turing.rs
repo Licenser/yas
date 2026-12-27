@@ -3,10 +3,10 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped, Index,
-    IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
-    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
-    wider, write_reads,
+    IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product, Qwen4, ReadShape,
+    Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_16_bytes, by_ldmatrix,
+    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
+    row_and_tiles, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -89,12 +89,22 @@ const FEW_128: FewBlocks = FewBlocks {
     columns: 128,
     tables: Bytes(0),
     shared: Bytes(usize::MAX),
+    other: Some(OtherColumns {
+        kernel: matrix::INT8_EXPERTS_FEW_256,
+        most: TokenCount(8),
+        columns: 256,
+    }),
 };
 
 /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
 const FEW_256: FewBlocks = FewBlocks {
     kernel: matrix::INT8_EXPERTS_FEW_256,
     columns: 256,
+    other: Some(OtherColumns {
+        kernel: matrix::INT8_EXPERTS_FEW_128,
+        most: TokenCount(8),
+        columns: 128,
+    }),
     ..FEW_128
 };
 
@@ -118,15 +128,6 @@ macro_rules! by_row {
             )
         }
     };
-}
-
-/// `product` with its packed picks, one token's too, in `kernel`.
-fn packed_by(mut product: Product, kernel: Entry) -> Product {
-    if let Product::Levels(levels) = &mut product {
-        levels.int8.picked_packed = kernel;
-        levels.int8.picked_packed_single = kernel;
-    }
-    product
 }
 
 /// The forms that the tiles of 128 tokens of `kind` begin with, of one matrix and of many, as timed on
@@ -167,7 +168,7 @@ impl Backend for Turing {
             WeightType::Q3_K => by_row!(Q3_K),
             WeightType::Q4_K => by_row!(Q4_K),
             WeightType::Q5_K => by_row!(Q5_K),
-            WeightType::Q6_K => packed_by(by_row!(Q6_K), matrix::INT8_PICKED_QUADS_Q6_K_8),
+            WeightType::Q6_K => by_row!(Q6_K),
             WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
             WeightType::Q8_F32 => by_row!(Q8_F32, None),
             WeightType::T4_K => by_row!(T4_K, None),
@@ -190,15 +191,12 @@ impl Backend for Turing {
             WeightType::IQ2_S => {
                 few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES)
             }
-            WeightType::IQ4_NL => packed_by(
-                levels!(
-                    matrix,
-                    IQ4_NL,
-                    Many::Tiles,
-                    Grouped::Tiles,
-                    row_and_tiles!(matrix, IQ4_NL)
-                ),
-                matrix::INT8_PICKED_QUADS_IQ4_NL_8,
+            WeightType::IQ4_NL => levels!(
+                matrix,
+                IQ4_NL,
+                Many::Tiles,
+                Grouped::Tiles,
+                row_and_tiles!(matrix, IQ4_NL)
             )
             .in_order(in_order!(matrix, IQ4_NL)),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
@@ -207,10 +205,9 @@ impl Backend for Turing {
             WeightType::Q5_0 => by_row!(Q5_0).in_order(in_order!(matrix, Q5_0)),
             WeightType::Q5_1 => by_row!(Q5_1).in_order(in_order!(matrix, Q5_1)),
             WeightType::Q2_0 => by_row!(Q2_0).in_order(in_order!(matrix, Q2_0)),
-            WeightType::S8_K => packed_by(
-                rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K)),
-                matrix::INT8_PICKED_QUADS_S8_K_8,
-            ),
+            WeightType::S8_K => {
+                rotated!(matrix, S8_K, row_and_tiles!(matrix, S8_K))
+            }
             WeightType::S6_K => {
                 rotated!(matrix, S6_K, row_and_tiles!(matrix, S6_K))
             }
@@ -224,6 +221,8 @@ impl Backend for Turing {
         product
             .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
             .wider(wider!(matrix, kind), Some(WIDER_ROUNDS))
+            // Timed on a 2080 Ti with 1 to 8 tokens.
+            .picked_by_16_bytes(by_16_bytes!(matrix, kind), true)
     }
 
     fn common(&self) -> Common {
@@ -307,7 +306,6 @@ impl Backend for Turing {
         let blocks = |narrow, wide| ExpertsFew {
             narrow,
             wide,
-            // TODO: time the widths between 768 and 2,048 columns.
             wide_from: 1024,
             outruns_spread: true,
         };
@@ -528,7 +526,8 @@ impl Backend for Turing {
             low: qwen4::HYPER_LOW_HALF,
             up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
             up_mix: qwen4::HYPER_UP_MIX_4,
-            up_mix_rounded: None,
+            up_mix_rounded: qwen4::HYPER_UP_MIX_ROUNDED_4,
+            rounds_with_rows: false,
             shared: DECODED_SHARED,
         }]
     }
@@ -536,12 +535,12 @@ impl Backend for Turing {
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         const {
             &[
-                reads!(qwen4, Q8_0 Q4_K, 4 2048 256, few; columns from 3),
-                reads!(qwen4, Q8_0 Q6_K, 4 2048 256, few; columns from 2),
-                reads!(qwen4, Q8_0 Q8_0, 4 2048 256, few; columns from 2),
-                reads!(qwen4, Q4_K Q4_K, 4 2048 256, few; columns from 3),
-                reads!(qwen4, Q6_K Q4_K, 4 2048 256, few; columns from 4),
-                reads!(qwen4, Q6_K Q6_K, 4 2048 256, few; columns from 4),
+                reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few; from 2; columns from 3),
+                reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few; from 2; columns from 2),
+                reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few; from 2; columns from 2),
+                reads!(qwen4, Q4_K Q4_K, 4 2048 256, one few; from 2; columns from 3),
+                reads!(qwen4, Q6_K Q4_K, 4 2048 256, one few; from 2; columns from 4),
+                reads!(qwen4, Q6_K Q6_K, 4 2048 256, one few; from 2; columns from 4),
                 // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320, few),
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, few),

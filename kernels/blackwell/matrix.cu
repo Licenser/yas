@@ -5,6 +5,7 @@
 #include "../experts_few.cuh"
 #include "../matrix.cuh"
 #include "../picked_mixed.cuh"
+#include "../quads.cuh"
 #include "../spread.cuh"
 #include "../spread_halves.cuh"
 #include "../spread_picked.cuh"
@@ -88,10 +89,11 @@ EXPERTS_FEW(Blackwell, 128, 32, FewOf<6, Q2KLevels>, FewOf<7, Q3KLevels>, FewOf<
             FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>,
             FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<24, S8KLevels>,
             FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>)
-EXPERTS_FEW(Blackwell, 256, 16, FewOf<8, Q4KLevels>, FewOf<12, Mxfp4Levels>, FewOf<17, Iq4NlLevels>,
-            FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>,
-            FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>,
-            FewOf<27, S2E8PLevels>)
+EXPERTS_FEW(Blackwell, 256, 16, FewOf<6, Q2KLevels>, FewOf<7, Q3KLevels>, FewOf<8, Q4KLevels>, FewOf<9, Q5KLevels>,
+            FewOf<10, Q6KLevels>, FewOf<11, Q8_0Levels>, FewOf<12, Mxfp4Levels>, FewTables<15, Iq3SSpread>,
+            FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>,
+            FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<24, S8KLevels>,
+            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>)
 
 HALF_EXPERTS_FEW(Blackwell, iq3_xxs, Iq3XxsHalves)
 HALF_EXPERTS_FEW(Blackwell, iq1_s, Iq1SHalves)

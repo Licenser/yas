@@ -1,6 +1,6 @@
 //! Which way a few tokens' streams are read, after the write that waits for the read where one does.
 
-use super::{Kernels, PERSIST_TOKENS, Persistent, Projections, ReadShape, Sharing};
+use super::{Kernels, PERSIST_TOKENS, Persistent, Projections, ReadShape, Sharing, TWO_TOKENS};
 use crate::gpu::{Begun, Choice, GpuError, GpuMatrix, Way, Written};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -41,9 +41,15 @@ impl Reading {
 pub(super) const fn sharing(way: Way) -> Option<Sharing> {
     match way {
         Way::ByRows => Some(Sharing::Rows),
+        Way::ByRowsInTwos => Some(Sharing::RowsInTwos),
         Way::ByColumns => Some(Sharing::Columns),
         _ => None,
     }
+}
+
+/// Whether a read goes in one launch in `way`, its route after it.
+pub(crate) const fn is_at_once(way: Way) -> bool {
+    sharing(way).is_some()
 }
 
 impl Kernels<'_> {
@@ -68,14 +74,12 @@ impl Kernels<'_> {
             let reads = self.reads_through(up, shape)?;
             (reads.one.as_ref(), &reads.few, reads.columns.as_ref())
         };
-        let by_rows = match tokens {
-            1 => one?,
-            2..=PERSIST_TOKENS => few,
+        let function = match (sharing, tokens) {
+            (Sharing::Rows, 1) => one?,
+            (Sharing::Rows, 2..=PERSIST_TOKENS) => few,
+            (Sharing::RowsInTwos, 2..=PERSIST_TOKENS) if !shape.floats() => few,
+            (Sharing::Columns, 1..=PERSIST_TOKENS) => &columns?.kernel,
             _ => return None,
-        };
-        let function = match sharing {
-            Sharing::Rows => by_rows,
-            Sharing::Columns => &columns?.kernel,
         };
         Some(Persistent {
             function,
@@ -90,22 +94,24 @@ impl Kernels<'_> {
             Some(sharing) => {
                 (self.at_once(reading, tokens, sharing)).is_some_and(|read| self.persists(by, read))
             }
-            None => way == Way::Apart && reading.write.is_some(),
+            None => way == Way::Apart,
         }
+    }
+
+    /// Whether `tokens` tokens' streams, with no write before, can be read through `by` in one launch.
+    pub(super) fn reads_at_once(&self, by: Projections, reading: Reading, tokens: usize) -> bool {
+        let mut ways = [Way::ByRows, Way::ByColumns].into_iter();
+        ways.any(|way| self.reads_in(by, reading, tokens, way))
     }
 
     /// The way that `tokens` tokens' streams are read through `by` as `reading` says until the ways are timed, routed
     /// after the read: the one that the backend names, or else one that there is a kernel for.
-    pub(super) fn begun_way(
-        &self,
-        by: Projections,
-        reading: Reading,
-        tokens: usize,
-    ) -> Option<Way> {
+    pub(super) fn begun_way(&self, by: Projections, reading: Reading, tokens: usize) -> Way {
         let named = self.named_way(reading, TokenCount::of(tokens));
-        let ways = [named, Way::ByRows, Way::ByColumns, Way::Apart];
-        ways.into_iter()
+        let ways = [named, Way::ByRows, Way::ByColumns];
+        (ways.into_iter())
             .find(|&way| self.reads_in(by, reading, tokens, way))
+            .unwrap_or(Way::Apart)
     }
 
     /// The way that the backend names for `tokens` tokens' reads as `reading` says.
@@ -117,14 +123,20 @@ impl Kernels<'_> {
         let sharing = |columns: Option<TokenCount>| {
             if reached(columns) {
                 Way::ByColumns
+            } else if tokens == TWO_TOKENS && !shape.floats() {
+                Way::ByRowsInTwos
             } else {
                 Way::ByRows
             }
         };
         let Some(write) = write else {
-            let reads = self.reads_through(up, shape);
-            let columns = reads.and_then(|reads| reads.columns.as_ref());
-            return sharing(columns.map(|columns| columns.from));
+            let Some(reads) = self
+                .reads_through(up, shape)
+                .filter(|reads| tokens >= reads.begins)
+            else {
+                return Way::Apart;
+            };
+            return sharing(reads.columns.as_ref().map(|columns| columns.from));
         };
         let Some(reads) = self.write_reads_through(up, shape) else {
             return Way::Apart;
@@ -141,8 +153,8 @@ impl Kernels<'_> {
     }
 
     /// Begins the read of `tokens` tokens' `copies` streams of `dim` values through `by`, `with` what it goes with, in
-    /// the way it goes, up to [`Gpu::end`](crate::gpu::Gpu::end), which comes once the tokens are routed; `None` where
-    /// no kernel reads them at once. A write waits from before the products that make it, which may add it to the
+    /// the way it goes, up to [`Gpu::end`](crate::gpu::Gpu::end), which comes once the tokens are routed; `None` for
+    /// projections whose rows have no type. A write waits from before the products that make it, which may add it to the
     /// streams themselves.
     ///
     /// # Errors
@@ -156,17 +168,17 @@ impl Kernels<'_> {
         with: ReadWith,
     ) -> Result<Option<Begun>, GpuError> {
         // TODO: add the write in the reads through BF16 too, which have no kernels for it.
-        let begun = Reading::of(by, dim, copies, with)
-            .and_then(|reading| Some((reading, self.begun_way(by, reading, tokens)?)));
-        let Some((reading, begun)) = begun else {
+        let Some(reading) = Reading::of(by, dim, copies, with) else {
             return Ok(None);
         };
+        let begun = self.begun_way(by, reading, tokens);
         let routes = tokens == 1
             && (with.router)
                 .is_some_and(|(router, used)| self.routes_in_read(by, router, dim, copies, used));
         let begun = match begun {
-            Way::ByRows | Way::ByColumns if reading.write.is_some() || !routes => begun,
-            _ if routes => Way::Routed,
+            Way::Apart if routes => Way::Routed,
+            Way::Apart => begun,
+            _ if routes && reading.write.is_none() => Way::Routed,
             _ => begun,
         };
         let Reading {

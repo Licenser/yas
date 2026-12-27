@@ -462,8 +462,8 @@ proptest! {
             gpu.download(&out).unwrap().into_iter().map(f32::to_bits).collect()
         };
         let want = pass();
-        // Three rounds of the most ways that a launch has.
-        for _ in 0..3 * 8 {
+        // Three rounds of the most ways that a launch and one within it have.
+        for _ in 0..3 * 12 {
             gpu.begin_pass();
             let got = pass();
             let left = gpu.end_pass(true).unwrap();

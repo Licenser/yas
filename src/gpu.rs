@@ -47,7 +47,7 @@ pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
 pub use launches::Launched;
-use picked::{Picked, PickedBy, PickedReads};
+use picked::{Packing, Picked, PickedBy, PickedReads};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use settings::{Case, Fixed, Setting, TimedOn, Value};
@@ -2846,6 +2846,9 @@ impl Gpu {
             let kind = picked::Kind {
                 tokens: self.backend().picked_tokens(of.kind),
                 tables: spreads.map(|spreads| spreads.tables),
+                by_16_bytes: (self.int8_for(of.kind, cols))
+                    .and_then(|int8| int8.picked_by_16_bytes.as_ref())
+                    .map(|by| by.begins),
             };
             let room = self.spread_shared;
             let begun = match picked.begun(kind, room) {
@@ -2907,12 +2910,15 @@ impl Gpu {
                     out,
                 );
             }
-            PickedBy::Packed { single, lanes } => {
+            PickedBy::Packed { kernel, lanes } => {
                 let lanes = u32::try_from(lanes).expect("at most 32 lanes");
-                let kernel = if single {
-                    &kernels.picked_packed_single
-                } else {
-                    &kernels.picked_packed
+                let kernel = match kernel {
+                    Packing::One => &kernels.picked_packed_single,
+                    Packing::Several => &kernels.picked_packed,
+                    Packing::By16Bytes => {
+                        let by = kernels.picked_by_16_bytes.as_ref();
+                        &by.expect("a type with the kernel by 16 bytes").kernel
+                    }
                 };
                 PickedLaunch {
                     kernel,

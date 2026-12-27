@@ -114,6 +114,14 @@ pub enum Choice {
         columns: u32,
         halves: bool,
     },
+    /// The blocks of those that take blocks of a few tokens.
+    PromptBlocks {
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+        halves: bool,
+    },
     /// The write into `streams` streams a token of `columns` floats before `reads` reads of them, the output of a
     /// second block `beside` it or not.
     StreamWrite {
@@ -162,8 +170,9 @@ pub enum Way {
     UpTo8Warps,
     /// The output in launches before the read's.
     Apart,
-    /// All in one launch, the down projection shared out by rows or by columns.
+    /// All in one launch, the down projection shared out by rows, for up to four tokens at a time or two, or by columns.
     ByRows,
+    ByRowsInTwos,
     ByColumns,
     /// The read and the route in one launch, after the output in launches before it.
     Routed,
@@ -176,6 +185,11 @@ pub enum Way {
     PackedTwice,
     PackedAsSeveral,
     PackedTwiceAsSeveral,
+    /// The same by the kernel that loads 16 bytes of levels at a time.
+    #[serde(rename = "packed_by_16_bytes")]
+    PackedBy16Bytes,
+    #[serde(rename = "packed_twice_by_16_bytes")]
+    PackedTwiceBy16Bytes,
     /// A warp to each row by the kernel for a few tokens, its blocks taking as many tokens as the backend says, or one
     /// or four.
     FewTokensAWarp,
@@ -203,6 +217,19 @@ pub enum Way {
     UpTo8Tokens,
     UpTo16Tokens,
     UpTo32Tokens,
+    /// Blocks of so many warps, each taking so many columns at a time.
+    #[serde(rename = "4_warps_of_128_columns")]
+    Warps4Of128Columns,
+    #[serde(rename = "4_warps_of_256_columns")]
+    Warps4Of256Columns,
+    #[serde(rename = "8_warps_of_128_columns")]
+    Warps8Of128Columns,
+    #[serde(rename = "8_warps_of_256_columns")]
+    Warps8Of256Columns,
+    #[serde(rename = "16_warps_of_128_columns")]
+    Warps16Of128Columns,
+    #[serde(rename = "16_warps_of_256_columns")]
+    Warps16Of256Columns,
     /// One launch, whose blocks take a token each or a part of one.
     Together,
     TogetherInParts,
@@ -237,6 +264,35 @@ impl Way {
             Self::UpTo8Warps => Some(Warps(8)),
             _ => None,
         }
+    }
+
+    /// Those of blocks of so many warps and columns.
+    pub(super) const BLOCKS: [Self; 6] = [
+        Self::Warps4Of128Columns,
+        Self::Warps4Of256Columns,
+        Self::Warps8Of128Columns,
+        Self::Warps8Of256Columns,
+        Self::Warps16Of128Columns,
+        Self::Warps16Of256Columns,
+    ];
+
+    /// The warps of its blocks and the columns that each takes at a time, where it is one of those.
+    pub(super) const fn block(self) -> Option<(Warps, usize)> {
+        match self {
+            Self::Warps4Of128Columns => Some((Warps(4), 128)),
+            Self::Warps4Of256Columns => Some((Warps(4), 256)),
+            Self::Warps8Of128Columns => Some((Warps(8), 128)),
+            Self::Warps8Of256Columns => Some((Warps(8), 256)),
+            Self::Warps16Of128Columns => Some((Warps(16), 128)),
+            Self::Warps16Of256Columns => Some((Warps(16), 256)),
+            _ => None,
+        }
+    }
+
+    /// The way of blocks of `warps` warps that take `columns` columns at a time.
+    pub(super) fn of_block(warps: Warps, columns: usize) -> Self {
+        let is = |way: &Self| way.block() == Some((warps, columns));
+        (Self::BLOCKS.into_iter().find(is)).expect("a way for the blocks of a backend")
     }
 
     /// How many tokens it takes at once, where that is not all of them.
@@ -285,7 +341,13 @@ impl Choice {
         match self {
             Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread],
             Self::SpreadBlocks { .. } => &Way::MOST_WARPS,
-            Self::StreamRead { .. } => &[Way::ByRows, Way::ByColumns, Way::Routed, Way::Apart],
+            Self::StreamRead { .. } => &[
+                Way::ByRows,
+                Way::ByRowsInTwos,
+                Way::ByColumns,
+                Way::Routed,
+                Way::Apart,
+            ],
             Self::SharedExpert { .. } => &[Way::WithRouter, Way::WithRoute],
             Self::PickedRows { .. } => &[
                 Way::Spread,
@@ -294,6 +356,8 @@ impl Choice {
                 Way::PackedTwice,
                 Way::PackedAsSeveral,
                 Way::PackedTwiceAsSeveral,
+                Way::PackedBy16Bytes,
+                Way::PackedTwiceBy16Bytes,
             ],
             Self::MixedPicks { .. } => &[Way::Packed, Way::PackedTwice],
             Self::FloatRows { .. } => &[
@@ -315,6 +379,7 @@ impl Choice {
                 Way::UpTo16Tokens,
                 Way::UpTo32Tokens,
             ],
+            Self::PromptBlocks { .. } => &Way::BLOCKS,
             Self::StreamWrite { .. } => &[Way::Apart, Way::Together, Way::TogetherInParts],
             Self::ReadOfMany { .. } => &[Way::RoundedWithRows, Way::RoundedAfter],
             Self::TokensOfARead { .. } => &[

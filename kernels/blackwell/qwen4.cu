@@ -5,11 +5,9 @@
 
 HYPER_READ_MANY(Blackwell, 4)
 // Outruns rounding the int8 rows in a launch of its own on Ampere.
-// TODO: time this choice of Ampere's on a Blackwell card.
 HYPER_READ_MANY_ROUNDED(Blackwell, 4)
 
 // A single token's reads of Qwen4-35B-A3B's streams in one launch, as on Ampere.
-// TODO: time Ampere's reads on a Blackwell card.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 1, )

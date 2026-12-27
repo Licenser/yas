@@ -1,17 +1,24 @@
 use super::super::tests::off_from_decoded;
-use super::{Launch, Sums, Tile};
+use super::{FewWays, Launch, Sums, Tile};
+#[cfg(feature = "cuda")]
+use crate::backend::{Ampere, Backend, Turing};
+#[cfg(feature = "cuda")]
+use crate::gpu::Bytes;
 use crate::gpu::fixture::in_turn;
-use crate::gpu::{Form, Gpu, GpuMatrix, Roundings, TokenRows};
+use crate::gpu::{Form, Gpu, GpuMatrix, Roundings, TokenRows, Way};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
 use half::f16;
 use proptest::collection::vec;
+use proptest::option::of;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+#[cfg(feature = "cuda")]
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tokens of a matrix that the tiles multiply.
 const TILED: usize = 40;
@@ -45,6 +52,41 @@ proptest! {
     }
 }
 
+/// Every backend's blocks are those of a way, and the blocks of each way have its warps and columns, a kernel that takes
+/// as many columns and the threads that fill their tables.
+#[cfg(feature = "cuda")]
+#[test]
+fn blocks_of_every_way_have_a_kernel_for_their_columns() {
+    let backends: [&dyn Backend; 2] = [&Ampere, &Turing];
+    for (backend, kind) in backends
+        .into_iter()
+        .flat_map(|backend| WeightType::ALL.iter().map(move |&kind| (backend, kind)))
+    {
+        let few = [backend.experts_few(kind), backend.experts_few_halves(kind)];
+        for blocks in few
+            .into_iter()
+            .flatten()
+            .flat_map(|few| [few.narrow, few.wide])
+        {
+            let begun = Way::of_block(blocks.warps, blocks.at_a_time());
+            let mut kernels = BTreeMap::new();
+            for way in Way::BLOCKS {
+                let (warps, columns) = way.block().unwrap();
+                let Some(of) = blocks.of(warps, columns) else {
+                    assert_ne!(way, begun, "{kind:?}");
+                    continue;
+                };
+                assert_eq!((of.warps, of.at_a_time()), (warps, columns), "{kind:?}");
+                assert!(of.tables == Bytes(0) || warps.threads() >= 256, "{kind:?}");
+                let name = kernels.entry(columns).or_insert(of.kernel.name);
+                assert_eq!(*name, of.kernel.name, "{kind:?}");
+            }
+            let names: BTreeSet<_> = kernels.values().collect();
+            assert_eq!(names.len(), kernels.len(), "{kind:?}");
+        }
+    }
+}
+
 /// The types of which `gpu` multiplies some experts' `sums` in these launches.
 fn taken(gpu: &Gpu, sums: Sums) -> Vec<NumberFormat> {
     let kernels = match sums {
@@ -67,7 +109,7 @@ fn taken_at(gpu: &Gpu, sums: Sums, cols: usize) -> Vec<NumberFormat> {
 /// The most tokens of its own that these launches give `matrix`.
 fn most(gpu: &Gpu, sums: Sums, matrix: &GpuMatrix) -> usize {
     (1..TILED)
-        .rfind(|&tokens| gpu.few_of(sums, matrix, tokens, None).is_some())
+        .rfind(|&tokens| (gpu.few_of(sums, matrix, tokens, FewWays::default())).is_some())
         .unwrap_or(0)
 }
 
@@ -177,11 +219,13 @@ fn every_listed_type_multiplies_its_decoded_rows() {
 }
 
 /// The bits of the products of a matrix of every type that `gpu` lists for `sums` with the first `picks` of
-/// [`TILED`] tokens, up to one more than these launches take, and those that the tiles give all of them.
+/// [`TILED`] tokens, up to one more than these launches take, in `blocks` where a type has them, and those that the
+/// tiles give all of them.
 fn few_and_tiled(
     (gpu, sums): (&Gpu, Sums),
     (rows, cols): (usize, usize),
     picks: &[Index],
+    blocks: Option<Way>,
     seed: u64,
 ) -> Vec<(NumberFormat, [Vec<u32>; 2])> {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -208,7 +252,25 @@ fn few_and_tiled(
     let of = |picks: &[usize]| -> Vec<Vec<u32>> {
         let spans: Vec<(usize, usize)> = (0..).step_by(TILED).zip(picks.iter().copied()).collect();
         let mut out = gpu.zeros(listed.len() * rows).unwrap();
-        gpu.grouped(&on, &spans, &x, Some(&listed), &mut out)
+        let (ways, all) = (
+            FewWays {
+                takes: None,
+                blocks,
+            },
+            (&*on, &*spans),
+        );
+        let (others, left) = match &x {
+            TokenRows::Int8(x) => {
+                let x = |kind: WeightType| &**x.get(kind.rounding());
+                gpu.multiply_in_blocks(sums, ways, all, &x, Some(&listed), &mut out)
+            }
+            TokenRows::Half(x) => {
+                gpu.multiply_in_blocks(sums, ways, all, &|_| &**x, Some(&listed), &mut out)
+            }
+            TokenRows::Floats(_) => unreachable!("rows for `sums`"),
+        }
+        .unwrap();
+        gpu.grouped(&others, &left, &x, Some(&listed), &mut out)
             .unwrap();
         let out = gpu.download(&out).unwrap();
         let bits = |&(first, take): &(usize, usize)| {
@@ -233,17 +295,18 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Matrices of every listed type that a few int8 or f16 tokens each read give the floats of the tiles
-    /// of the same form, whatever rows the last block takes and wherever the columns end.
+    /// of the same form, whatever the blocks, the rows that the last one takes and wherever the columns end.
     #[test]
     fn products_are_the_tiles(
         picks in vec(any::<Index>(), 24),
         rows in 1..200_usize,
         cols in select(vec![256_usize, 512, 640, 768, 1024, 1152, 2048, 2304, 4096, 5120]),
+        blocks in of(select(&Way::BLOCKS[..])),
         seed in any::<u64>(),
     ) {
         for gpu in in_turn() {
             for sums in [Sums::Grouped, Sums::Halves] {
-                for (kind, [few, tiled]) in few_and_tiled((gpu, sums), (rows, cols), &picks, seed) {
+                for (kind, [few, tiled]) in few_and_tiled((gpu, sums), (rows, cols), &picks, blocks, seed) {
                     prop_assert_eq!(&few[..], &tiled[..few.len()], "{:?}", kind);
                 }
             }

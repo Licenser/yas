@@ -90,6 +90,7 @@ pub(crate) trait Backend: Sync {
     fn index(&self) -> Index;
 
     /// What a block of [`Index::index_scores`] takes.
+    // TODO: build kernels of other blocks, for yas to time in conversations of more keys than its passes have.
     fn score_block(&self) -> ScoreBlock;
 
     /// The attention over grouped heads that any model runs.
@@ -257,7 +258,21 @@ pub(crate) struct FewBlocks<K = Entry> {
     /// Shared memory that a block's tables take, and that a block takes at most.
     pub(crate) tables: Bytes,
     pub(crate) shared: Bytes,
+    /// The kernel whose warps decode another count of columns at a time, where there is one.
+    pub(crate) other: Option<OtherColumns<K>>,
 }
+
+/// A kernel as that of [`FewBlocks`], for matrices of up to `most` tokens, whose warps decode `columns` columns at a
+/// time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OtherColumns<K = Entry> {
+    pub(crate) kernel: K,
+    pub(crate) most: TokenCount,
+    pub(crate) columns: usize,
+}
+
+/// Columns that a warp multiplies at a time by the kernels in f16, which decode none ahead.
+const HALVES_COLUMNS: usize = 256;
 
 /// The most entries of a decoder's table of signs, of which each thread of a block writes one.
 const SIGN_ENTRIES: u32 = 256;
@@ -266,6 +281,50 @@ impl<K> FewBlocks<K> {
     /// Whether a block has the threads to fill the tables that it decodes with.
     const fn fills_tables(&self) -> bool {
         self.tables.0 == 0 || self.warps.threads() >= SIGN_ENTRIES
+    }
+
+    /// Columns that a warp takes at a time.
+    pub(crate) const fn at_a_time(&self) -> usize {
+        if self.columns == 0 {
+            HALVES_COLUMNS
+        } else {
+            self.columns
+        }
+    }
+
+    /// These blocks, by reference to their kernel.
+    pub(crate) const fn as_ref(&self) -> FewBlocks<&K> {
+        FewBlocks {
+            kernel: &self.kernel,
+            most: self.most,
+            warps: self.warps,
+            columns: self.columns,
+            tables: self.tables,
+            shared: self.shared,
+            other: None,
+        }
+    }
+
+    /// Such blocks of `warps` warps that take `columns` columns at a time, of any shared memory, where a kernel does.
+    pub(crate) fn of(&self, warps: Warps, columns: usize) -> Option<FewBlocks<&K>> {
+        let own = self.as_ref();
+        let blocks = if columns == self.at_a_time() {
+            own
+        } else {
+            let other = (self.other.as_ref()).filter(|other| other.columns == columns)?;
+            FewBlocks {
+                kernel: &other.kernel,
+                most: other.most,
+                columns,
+                ..own
+            }
+        };
+        let blocks = FewBlocks {
+            warps,
+            shared: Bytes(usize::MAX),
+            ..blocks
+        };
+        blocks.fills_tables().then_some(blocks)
     }
 }
 
@@ -292,6 +351,15 @@ impl ExpertsFew {
                 columns: blocks.columns,
                 tables: blocks.tables,
                 shared: blocks.shared,
+                other: (blocks.other)
+                    .map(|other| {
+                        Ok(OtherColumns {
+                            kernel: load(other.kernel)?,
+                            most: other.most,
+                            columns: other.columns,
+                        })
+                    })
+                    .transpose()?,
             })
         };
         Ok(ExpertsFew {
@@ -317,8 +385,10 @@ pub(crate) struct ManyReads<K = Entry> {
     pub(crate) up_mix_half: K,
     /// The same with the mix in f32 too.
     pub(crate) up_mix: K,
-    /// The same with its int8 rows too, where that outruns rounding them in a launch of its own.
-    pub(crate) up_mix_rounded: Option<K>,
+    /// The same with its int8 rows too.
+    pub(crate) up_mix_rounded: K,
+    /// Whether that goes before rounding them in a launch of its own until yas has timed both.
+    pub(crate) rounds_with_rows: bool,
     pub(crate) shared: u32,
 }
 
@@ -533,6 +603,8 @@ pub(crate) struct Reads<K = Entry> {
     pub(crate) one: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,
+    /// The fewest tokens that they read before launches of a step each do until yas has timed both.
+    pub(crate) begins: TokenCount,
     /// The same by columns.
     pub(crate) columns: Option<ByColumns<K>>,
     /// A single token and its route.
@@ -552,6 +624,7 @@ impl Reads {
         Ok(Reads {
             one: self.one.map(&one).transpose()?,
             few: few(self.few)?,
+            begins: self.begins,
             columns: self.columns.map(|columns| columns.load(&few)).transpose()?,
             routed: self.routed.map(|routed| routed.load(&one)).transpose()?,
             shared: self.shared,
@@ -702,10 +775,10 @@ macro_rules! write_reads {
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
 /// by a down projection of `$down` and an up projection of `$up` in the module `$qwen4`, with the forms
-/// named and, for `BF16`, the `shared` given, beside that shape and the type of up; the kernel by
-/// columns takes the tokens that it is said to, where there is one.
+/// named and, for `BF16`, the `shared` given, beside that shape and the type of up; they begin with the
+/// tokens said, or the fewest that they take, and the kernel by columns with those said, where there is one.
 macro_rules! reads {
-    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)? $(; columns from $from:literal)?) => {
+    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)? $(; from $begins:literal)? $(; columns from $from:literal)?) => {
         (
             crate::backend::ReadShape {
                 down: crate::quant::WeightType::$down,
@@ -718,6 +791,7 @@ macro_rules! reads {
             crate::backend::Reads {
                 columns: crate::backend::by_columns!($qwen4 HYPER_READ_COLUMNS, $down $up, $copies $dim $rank $($apart)?; $($from)?),
                 shared: crate::backend::reads!(@ shared $up $(, $shared)?),
+                $(begins: crate::tokens::TokenCount($begins),)?
                 ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, $($form)+)
             },
         )
@@ -741,6 +815,7 @@ macro_rules! reads {
         pastey::paste! {
             crate::backend::Reads {
                 one: None,
+                begins: crate::tokens::TokenCount(2),
                 few: $qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
                 columns: None,
                 routed: None,
@@ -752,6 +827,7 @@ macro_rules! reads {
         pastey::paste! {
             crate::backend::Reads {
                 one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>]),
+                begins: crate::tokens::TokenCount(1),
                 ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, few)
             }
         }
@@ -945,6 +1021,15 @@ impl Product {
         self
     }
 
+    /// The product with `kernel` for packed picks by 16 bytes, where its type has one, beside those by words, which
+    /// launches begin with unless it `begins`.
+    fn picked_by_16_bytes(mut self, kernel: Option<Entry>, begins: bool) -> Self {
+        if let Product::Levels(levels) = &mut self {
+            levels.int8.picked_by_16_bytes = kernel.map(|kernel| By16Bytes { kernel, begins });
+        }
+        self
+    }
+
     /// The product with `kernels` by `ldmatrix` beside its tiles of 128 tokens, of one matrix and of
     /// many, where its type has them; launches of each begin with the form of `first`.
     fn by_ldmatrix(mut self, kernels: Option<[Entry; 2]>, first: [TileForm; 2]) -> Self {
@@ -982,6 +1067,22 @@ macro_rules! wider {
 }
 #[cfg(feature = "cuda")]
 use wider;
+
+/// The packed picks by 16 bytes in the module `$matrix` of `$kind`, where its blocks align to fewer.
+// TODO: build them for OpenCL too, once an Arc card can time them.
+#[cfg(feature = "cuda")]
+macro_rules! by_16_bytes {
+    ($matrix:ident, $kind:expr) => {
+        match $kind {
+            WeightType::Q6_K => Some($matrix::INT8_PICKED_QUADS_Q6_K_8),
+            WeightType::S8_K => Some($matrix::INT8_PICKED_QUADS_S8_K_8),
+            WeightType::IQ4_NL => Some($matrix::INT8_PICKED_QUADS_IQ4_NL_8),
+            _ => None,
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use by_16_bytes;
 
 /// The tiles by `ldmatrix` in the module `$matrix` of `$kind`, of one matrix and of many, where its
 /// fragments hold as many levels as share a scale.
@@ -1208,17 +1309,22 @@ pub(crate) struct Int8<K = Entry> {
     pub(crate) picked: K,
     pub(crate) picked_packed: K,
     pub(crate) picked_packed_single: K,
+    /// The packed ones of up to 8 tokens with their levels loaded 16 bytes at a time, where there are such.
+    pub(crate) picked_by_16_bytes: Option<By16Bytes<K>>,
     /// Matrices of any rows that read one token, or up to 8.
     pub(crate) one_row: K,
     pub(crate) one_row_few: K,
 }
 
-impl Int8 {
-    /// Whether the kernel of packed picks loads their levels 16 bytes at a time.
-    pub(crate) fn loads_picks_by_16_bytes(&self) -> bool {
-        (self.picked_packed.name.to_bytes()).starts_with(b"int8_picked_quads_")
-    }
+/// A kernel of [`Int8`] that loads 16 bytes at a time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct By16Bytes<K = Entry> {
+    pub(crate) kernel: K,
+    /// Whether it goes before those that load a word at a time until yas has timed both.
+    pub(crate) begins: bool,
+}
 
+impl Int8 {
     /// The kernels with what `load` makes of each.
     pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Int8<L>, E> {
         Ok(Int8 {
@@ -1235,6 +1341,14 @@ impl Int8 {
             picked: load(self.picked)?,
             picked_packed: load(self.picked_packed)?,
             picked_packed_single: load(self.picked_packed_single)?,
+            picked_by_16_bytes: (self.picked_by_16_bytes)
+                .map(|by| {
+                    Ok(By16Bytes {
+                        kernel: load(by.kernel)?,
+                        begins: by.begins,
+                    })
+                })
+                .transpose()?,
             one_row: load(self.one_row)?,
             one_row_few: load(self.one_row_few)?,
         })
@@ -1715,6 +1829,7 @@ macro_rules! levels {
                     picked: $matrix::[<INT8_PICKED_ $kind _1>],
                     picked_packed: $matrix::[<INT8_PICKED_ $kind _8>],
                     picked_packed_single: $matrix::[<INT8_PICKED_ $kind _PACKED_1>],
+                    picked_by_16_bytes: None,
                     one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
                     one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
                 },

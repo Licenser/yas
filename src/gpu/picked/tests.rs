@@ -1,7 +1,7 @@
-use super::{Kind, Picked, PickedBy, PickedReads, SHARING, rounds_of};
+use super::{Kind, Packing, Picked, PickedBy, PickedReads, SHARING, rounds_of};
 use crate::backend::PickedTokens;
 #[cfg(feature = "cuda")]
-use crate::backend::{Ampere, Backend, Turing};
+use crate::backend::{Ampere, Backend, Product, Turing};
 use crate::gpu::Choice;
 use crate::gpu::Kind::Rows;
 use crate::gpu::in_turn;
@@ -18,27 +18,33 @@ const ROOM: usize = 64 << 10;
 const IQ2_S: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ2_S),
     tables: Some(5120),
+    by_16_bytes: None,
 };
 const IQ3_XXS: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ3_XXS),
     tables: Some(2048),
+    by_16_bytes: None,
 };
 const IQ4_NL: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ4_NL),
     tables: None,
+    by_16_bytes: None,
 };
 const Q2_K: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::Q2_K),
     tables: None,
+    by_16_bytes: None,
 };
 const Q8_0: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::Q8_0),
     tables: None,
+    by_16_bytes: None,
 };
 
 const S2_E8P: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::S2_E8P),
     tables: None,
+    by_16_bytes: None,
 };
 
 /// One token's ten gates and ten ups of Flash-Next, which its downs wait for.
@@ -127,11 +133,11 @@ fn of(tokens: usize, picked: Picked) -> Picked {
 #[test]
 fn experts_take_the_kernels_that_suit_their_layer() {
     let packed = |lanes| PickedBy::Packed {
-        single: false,
+        kernel: Packing::Several,
         lanes,
     };
     let alone = |lanes| PickedBy::Packed {
-        single: true,
+        kernel: Packing::One,
         lanes,
     };
     let awaited_downs = Picked {
@@ -186,24 +192,29 @@ fn experts_take_the_kernels_that_suit_their_layer() {
     }
 }
 
-/// A card takes the form that is the faster one there: lanes to a row of Flash-Next's downs, and a warp or
-/// packed rows to Mistral 5 Flash's.
+/// A card takes the form that is the faster one there: lanes to a row of Flash-Next's downs and the bytes loaded at a
+/// time, and a warp or packed rows to Mistral 5 Flash's.
 #[cfg(feature = "cuda")]
 #[test]
 fn each_card_takes_its_own_forms() {
     let on = |backend: &dyn Backend, kind, tables, picked: Picked| {
-        let tokens = backend.picked_tokens(kind);
-        by(picked, Kind { tokens, tables }, ROOM)
+        let Product::Levels(levels) = backend.product(kind) else {
+            panic!("a type of int8 levels");
+        };
+        let kind = Kind {
+            tokens: backend.picked_tokens(kind),
+            tables,
+            by_16_bytes: levels.int8.picked_by_16_bytes.map(|by| by.begins),
+        };
+        by(picked, kind, ROOM)
     };
-    let packed = |lanes| PickedBy::Packed {
-        single: false,
-        lanes,
-    };
+    let packed = |kernel, lanes| PickedBy::Packed { kernel, lanes };
     let cards: [&dyn Backend; 2] = [&Ampere, &Turing];
     let downs = cards.map(|card| on(card, WeightType::IQ4_NL, None, of(8, FLASH_NEXT_DOWNS)));
-    assert_eq!(downs, [packed(2), packed(4)]);
+    let want = [packed(Packing::Several, 2), packed(Packing::By16Bytes, 4)];
+    assert_eq!(downs, want);
     let downs = cards.map(|card| on(card, WeightType::IQ2_XS, Some(5120), of(4, FLASH_DOWNS)));
-    assert_eq!(downs, [PickedBy::Rows, packed(16)]);
+    assert_eq!(downs, [PickedBy::Rows, packed(Packing::Several, 16)]);
 }
 
 /// One token's last picks take several rounds a block where longer work runs beside them: Nano's downs
@@ -283,16 +294,19 @@ proptest! {
         (rows, cols) in (1_usize..400, 1_usize..64).prop_map(|(rows, blocks)| (rows * 32, blocks * 256)),
         (tokens, per_token) in (1_usize..9, 1_usize..10),
         (awaited, kind) in (any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
+        by_16_bytes in any::<Option<bool>>(),
         room in 0_usize..=ROOM,
     ) {
+        let kind = Kind { by_16_bytes, ..kind };
         let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, ..FLASH_NEXT_DOWNS };
         prop_assert!(picked.in_way(picked.begun(kind, room), kind, room).is_some());
         let choice = Choice::PickedRows { kind: Rows(WeightType::IQ2_S), rows: 1, columns: 1, picks: 1, runs: 1, awaited };
         for &way in choice.ways() {
             match picked.in_way(way, kind, room) {
-                Some(PickedBy::Packed { single, lanes }) => {
+                Some(PickedBy::Packed { kernel, lanes }) => {
                     prop_assert!((2..=32).contains(&lanes) && lanes.is_power_of_two());
-                    prop_assert!(!single || tokens == 1 && !awaited);
+                    prop_assert!(kernel != Packing::One || tokens == 1 && !awaited);
+                    prop_assert!(kernel != Packing::By16Bytes || by_16_bytes.is_some());
                 }
                 Some(PickedBy::Spread { narrow, shared, .. }) => {
                     let lanes = if narrow { 4 } else { 8 };

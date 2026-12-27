@@ -71,20 +71,30 @@ pub(super) struct Kind {
     pub(super) tokens: PickedTokens,
     /// Bytes of the tables of the type's spread kernels, if it has those.
     pub(super) tables: Option<usize>,
+    /// Whether packed rows begin with the kernel that loads 16 bytes at a time, if the type has one.
+    pub(super) by_16_bytes: Option<bool>,
 }
 
-/// What multiplies [`Picked`] matrices, `single` in the kernel for one token.
+/// A type's kernel for packed rows: for one token, for several, or for several that loads 16 bytes at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Packing {
+    One,
+    Several,
+    By16Bytes,
+}
+
+/// What multiplies [`Picked`] matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickedBy {
     /// Blocks of `shared` bytes of shared memory that spread over the rows of all the matrices, `narrow` ones with
-    /// four lanes each.
+    /// four lanes each, `single` in the kernel for one token.
     Spread {
         single: bool,
         narrow: bool,
         shared: usize,
     },
     /// Blocks of one matrix's rows, `lanes` threads to each.
-    Packed { single: bool, lanes: usize },
+    Packed { kernel: Packing, lanes: usize },
     /// Blocks of one matrix's rows, [`single_lanes`] threads to each.
     Rows,
     /// Blocks that each take the rows of as many blocks of [`PickedBy::Rows`] in turn.
@@ -145,6 +155,14 @@ impl Picked {
         // launches would come before the products that wait for these.
         let single = self.tokens == 1 && !self.awaited;
         let lanes = packed_lanes(self.cols);
+        let twice = matches!(
+            way,
+            Way::PackedTwice | Way::PackedTwiceAsSeveral | Way::PackedTwiceBy16Bytes
+        );
+        let packed = |kernel| {
+            let lanes = if twice { 2 * lanes } else { lanes };
+            Some(PickedBy::Packed { kernel, lanes })
+        };
         match way {
             Way::Spread => self.spread(of.tables?, room),
             Way::WarpARow => {
@@ -157,20 +175,18 @@ impl Picked {
                     PickedBy::Rows
                 })
             }
-            Way::Packed => Some(PickedBy::Packed { single, lanes }),
-            Way::PackedTwice | Way::PackedTwiceAsSeveral if 2 * lanes > MOST_LANES => None,
-            Way::PackedTwice => Some(PickedBy::Packed {
-                single,
-                lanes: 2 * lanes,
-            }),
-            Way::PackedAsSeveral => single.then_some(PickedBy::Packed {
-                single: false,
-                lanes,
-            }),
-            Way::PackedTwiceAsSeveral => single.then_some(PickedBy::Packed {
-                single: false,
-                lanes: 2 * lanes,
-            }),
+            Way::PackedAsSeveral | Way::PackedTwiceAsSeveral if !single => None,
+            Way::PackedBy16Bytes | Way::PackedTwiceBy16Bytes if of.by_16_bytes.is_none() => None,
+            Way::PackedTwice | Way::PackedTwiceAsSeveral | Way::PackedTwiceBy16Bytes
+                if 2 * lanes > MOST_LANES =>
+            {
+                None
+            }
+            Way::Packed | Way::PackedTwice if single => packed(Packing::One),
+            Way::Packed | Way::PackedTwice | Way::PackedAsSeveral | Way::PackedTwiceAsSeveral => {
+                packed(Packing::Several)
+            }
+            Way::PackedBy16Bytes | Way::PackedTwiceBy16Bytes => packed(Packing::By16Bytes),
             _ => None,
         }
     }
@@ -206,6 +222,13 @@ impl Picked {
             .map(|(_, tokens)| tokens)
             .any(|tokens| self.tokens <= tokens);
         let several = self.tokens == 1 && !self.awaited && AS_SEVERAL.contains(&self.cols);
+        if of.by_16_bytes == Some(true) {
+            return if doubled {
+                Way::PackedTwiceBy16Bytes
+            } else {
+                Way::PackedBy16Bytes
+            };
+        }
         match (doubled, several) {
             (false, false) => Way::Packed,
             (false, true) => Way::PackedAsSeveral,

@@ -165,6 +165,7 @@ fn blocks_too_small_for_their_tables_do_not_load() {
         columns: 128,
         tables: kib(4),
         shared: kib(100),
+        other: None,
     };
     let few = ExpertsFew {
         narrow: blocks,

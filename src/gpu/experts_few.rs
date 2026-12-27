@@ -71,7 +71,7 @@ unsafe impl DeviceRepr for Tile {}
 
 /// The matrices that a launch multiplies, and what it takes for them.
 struct Planned<'a> {
-    blocks: &'a FewBlocks<Kernel>,
+    blocks: FewBlocks<&'a Kernel>,
     tiles: Vec<Tile>,
     /// The most shared memory that a block takes for one of them.
     shared: Bytes,
@@ -99,6 +99,21 @@ impl Launch {
         }
         Self { tiles, rows }
     }
+}
+
+/// How the products of a prompt's experts go where that is not as the backend says for each type.
+#[derive(Clone, Copy, Debug, Default)]
+struct FewWays {
+    /// Which matrices take blocks of a few tokens.
+    takes: Option<Way>,
+    /// What those blocks are.
+    blocks: Option<Way>,
+}
+
+/// How many tokens' rows `spans` have, for choices: how many experts share the tokens changes with the picks.
+fn rows_of(spans: &[(usize, usize)]) -> usize {
+    let tokens = spans.iter().map(|(_, tokens)| tokens).sum::<usize>().max(1);
+    1 << tokens.ilog2()
 }
 
 /// The most tokens of a matrix that takes blocks of a few tokens first in `way`.
@@ -171,10 +186,8 @@ impl Gpu {
             TokenCount(32) if few.outruns_spread => Way::UpTo32Tokens,
             _ => Way::SpreadFirst,
         };
-        // How many experts share the tokens changes with the picks.
-        let tokens = spans.iter().map(|(_, tokens)| tokens).sum::<usize>().max(1);
         let runs = |way| most_tokens(way).map_or(spreads, |most| most <= blocks.most);
-        self.choose(choice, 1 << tokens.ilog2(), begun, runs, |way| {
+        self.choose(choice, rows_of(spans), begun, runs, |way| {
             launch((way != begun).then_some(way))
         })
     }
@@ -198,29 +211,43 @@ impl Gpu {
         Some((few, blocks))
     }
 
-    /// The blocks that multiply `matrix` with `tokens` tokens of its own, for `sums`, where those take as many `way`, or
-    /// as the backend says.
+    /// The blocks that multiply `matrix` with `tokens` tokens of its own, for `sums`, in `ways`: the backend's where
+    /// those of the way have no room for as many.
     fn few_of(
         &self,
         sums: Sums,
         matrix: &GpuMatrix,
         tokens: usize,
-        way: Option<Way>,
-    ) -> Option<&FewBlocks<Kernel>> {
-        let (kind, cols) = (matrix.kind()?, matrix.cols());
+        ways: FewWays,
+    ) -> Option<FewBlocks<&Kernel>> {
+        let cols = matrix.cols();
         let (few, blocks) = self.blocks_of_few(sums, matrix)?;
-        let first = way.map_or(few.outruns_spread, |way| way != Way::SpreadFirst);
-        let room = blocks.shared.min(Bytes(self.spread_shared));
+        let first = (ways.takes).map_or(few.outruns_spread, |way| way != Way::SpreadFirst);
+        let most = ways.takes.and_then(most_tokens).unwrap_or(blocks.most);
         let takes = tokens > 0
-            && TokenCount::of(tokens) <= way.and_then(most_tokens).unwrap_or(blocks.most)
+            && TokenCount::of(tokens) <= most
             && cols.is_multiple_of(COLUMNS)
-            && shared_bytes(blocks, (sums, kind, cols), tokens) <= room
             && (first || !self.takes_spread(sums, matrix));
-        takes.then_some(blocks)
+        let named = (ways.blocks.and_then(Way::block)).and_then(|(warps, at)| blocks.of(warps, at));
+        let mut either = named.into_iter().chain([blocks.as_ref()]);
+        either.find(|blocks| takes && self.has_room(blocks, (sums, matrix), tokens))
+    }
+
+    /// Whether one of `blocks` takes `tokens` tokens of `matrix`.
+    fn has_room<K>(
+        &self,
+        blocks: &FewBlocks<K>,
+        (sums, matrix): (Sums, &GpuMatrix),
+        tokens: usize,
+    ) -> bool {
+        let room = blocks.shared.min(Bytes(self.spread_shared));
+        TokenCount::of(tokens) <= blocks.most
+            && shared_bytes(blocks, (sums, matrix.row_type(), matrix.cols()), tokens) <= room
     }
 
     /// Multiplies those of `matrices`, all of one shape, that few tokens read, as many as [`Gpu::few_of`]
-    /// takes in `way`, as [`Gpu::spread_few`] does, a launch for each kernel, and gives the other matrices with their spans.
+    /// takes in `way`, as [`Gpu::spread_few`] does, in the blocks that go soonest, and gives the other matrices with
+    /// their spans.
     ///
     /// # Errors
     ///
@@ -229,6 +256,45 @@ impl Gpu {
         &self,
         sums: Sums,
         way: Option<Way>,
+        all: (&[&'m GpuMatrix], &[(usize, usize)]),
+        x: &impl Fn(WeightType) -> &'x Slice<T>,
+        listed: Option<&[u32]>,
+        out: &mut Slice<f32>,
+    ) -> Result<Spans<'m>, GpuError> {
+        let (matrices, spans) = all;
+        let ways = |blocks| FewWays { takes: way, blocks };
+        let mut few = matrices.iter().zip(spans);
+        let takes =
+            few.any(|(matrix, span)| self.few_of(sums, matrix, span.1, ways(None)).is_some());
+        let largest = matrices.iter().max_by_key(|matrix| matrix.at.len());
+        let largest = largest.filter(|_| takes);
+        let blocks =
+            largest.and_then(|largest| Some((largest, self.blocks_of_few(sums, largest)?.1)));
+        let Some((largest, blocks)) = blocks else {
+            return self.multiply_in_blocks(sums, ways(None), all, x, listed, out);
+        };
+        let choice = Choice::PromptBlocks {
+            kind: Kind::Rows(largest.row_type()),
+            rows: largest.rows.unsigned_abs(),
+            columns: largest.cols.unsigned_abs(),
+            halves: matches!(sums, Sums::Halves),
+        };
+        let begun = Way::of_block(blocks.warps, blocks.at_a_time());
+        let runs = |way: Way| {
+            let named = way.block().and_then(|(warps, at)| blocks.of(warps, at));
+            named.is_some_and(|blocks| self.has_room(&blocks, (sums, largest), 1))
+        };
+        self.choose(choice, rows_of(spans), begun, runs, |way| {
+            let named = (way != begun).then_some(way);
+            self.multiply_in_blocks(sums, ways(named), all, x, listed, out)
+        })
+    }
+
+    /// [`Gpu::multiply_experts_few`] in `ways`, a launch for each kernel and count of warps.
+    fn multiply_in_blocks<'m, 'x, T: DeviceRepr + 'x>(
+        &self,
+        sums: Sums,
+        ways: FewWays,
         (matrices, spans): (&[&'m GpuMatrix], &[(usize, usize)]),
         x: &impl Fn(WeightType) -> &'x Slice<T>,
         listed: Option<&[u32]>,
@@ -239,7 +305,7 @@ impl Gpu {
         let mut read = Vec::new();
         let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
         for (&matrix, &(first, tokens)) in matrices.iter().zip(spans) {
-            let Some(blocks) = self.few_of(sums, matrix, tokens, way) else {
+            let Some(blocks) = self.few_of(sums, matrix, tokens, ways) else {
                 others.0.push(matrix);
                 others.1.push((first, tokens));
                 continue;
@@ -272,12 +338,12 @@ impl Gpu {
                 tokens: u32::try_from(tokens).expect("a few tokens"),
                 kind: kind as u32,
             };
-            let shared = shared_bytes(blocks, (sums, kind, cols), tokens);
-            let same = |of: &FewBlocks<Kernel>| {
+            let shared = shared_bytes(&blocks, (sums, kind, cols), tokens);
+            let same = |of: &FewBlocks<&Kernel>| {
                 (of.kernel.name, of.warps) == (blocks.kernel.name, blocks.warps)
             };
             let bytes = matrix.at.len();
-            if let Some(planned) = launches.iter_mut().find(|planned| same(planned.blocks)) {
+            if let Some(planned) = launches.iter_mut().find(|planned| same(&planned.blocks)) {
                 planned.tiles.push(tile);
                 planned.shared = shared.max(planned.shared);
                 planned.read.0 += bytes;
@@ -298,7 +364,7 @@ impl Gpu {
         } in launches
         {
             let launch = Launch::of(tiles, row);
-            self.launch_experts_few(blocks, &launch, (shared, read), matrices[0], out)?;
+            self.launch_experts_few(&blocks, &launch, (shared, read), matrices[0], out)?;
         }
         drop(read);
         Ok(others)
@@ -307,13 +373,13 @@ impl Gpu {
     /// Runs `launch` of matrices of the shape of `like`, `read` in all, in `blocks` with `shared` memory each.
     fn launch_experts_few(
         &self,
-        blocks: &FewBlocks<Kernel>,
+        blocks: &FewBlocks<&Kernel>,
         launch: &Launch,
         (shared, read): (Bytes, Bytes),
         like: &GpuMatrix,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let Kernel { name, function, .. } = &blocks.kernel;
+        let Kernel { name, function, .. } = blocks.kernel;
         let (tiles, rows) = (self.upload(&launch.tiles)?, self.upload(&launch.rows)?);
         let config = LaunchConfig {
             grid_dim: (

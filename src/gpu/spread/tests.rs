@@ -271,6 +271,7 @@ fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
     let kind = Kind {
         tokens: gpu.backend().picked_tokens(kind),
         tables: gpu.spreads_picked(kind).map(|spreads| spreads.tables),
+        by_16_bytes: None,
     };
     picked.begun(kind, gpu.spread_shared) == Way::Spread
 }

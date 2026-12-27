@@ -176,7 +176,6 @@ impl Backend for Ada {
     }
 
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
-        // TODO: time the rounds of 2 and of 4 tokens that these and the reads by themselves take in kernels/qwen4.cuh.
         Ampere.write_reads()
     }
 

@@ -458,11 +458,12 @@ PERSIST_MIX(q4_k, Q4_K)
 PERSIST_MIX(q6_k, Q6_K)
 PERSIST_MIX(q8_0, Q8_0)
 
-// The block's rows of the down projection, as `persist_down` gives them, for `tokens` int8 rows of `x_row`,
-// PERSIST_ROUND at a time; the weights load once, and `steps_of` takes the memory of the `staged` rows after them.
+// The block's rows of the down projection, as `persist_down` gives them, for `tokens` int8 rows of `x_row`, `round` at
+// a time, up to PERSIST_ROUND; the weights load once, and `steps_of` takes the memory of the `staged` rows after them.
 #define PERSIST_DOWN_FEW(name, NAME)                                                                               \
     inline void persist_down_few_##name(__global const Block_##name* restrict down, __global const uchar* x_row,   \
                                         __global float* projected, int warps, int width, int down_rows, int tokens,\
+                                        int round,                                                                 \
                                         __local int4* staged, __local float2* steps_of) {                          \
         const int b = blockIdx_x, warp = threadIdx_x / 32, lane = LANE, steps = width / DOWN_STEP;                 \
         const int row = warps / steps * b + warp / steps, step = warp % steps;                                     \
@@ -471,8 +472,8 @@ PERSIST_MIX(q8_0, Q8_0)
         const int held = width / 16 + width / 128, behind = each - held, pairs = PAIRS(NAME), row_of = 32 * warps; \
         const bool works = warp < warps && row < down_rows;                                                        \
         Words_##name w;                                                                                            \
-        for (int first = 0; first < tokens; first += PERSIST_ROUND) {                                              \
-            const int count = min(PERSIST_ROUND, tokens - first), chunks = count * each;                           \
+        for (int first = 0; first < tokens; first += round) {                                                      \
+            const int count = min(round, tokens - first), chunks = count * each;                                   \
             /* Each block starts at its own chunk of the rows, spreading the first reads over the caches. */       \
             const int start = count * (37 * b % each);                                                             \
             int4 got[ROUND_LOADS];                                                                                 \
@@ -560,13 +561,13 @@ PERSIST_DOWN_FEW(q8_0, Q8_0)
 PERSIST_DOWN_FEW(q4_k, Q4_K)
 PERSIST_DOWN_FEW(q6_k, Q6_K)
 
-// The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, PERSIST_ROUND at a time; a
-// token's row of `projected` is `stride` floats, and `up` loads once.
-// TODO: take two tokens two at a time, as CUDA's kernels do, once an Arc card has timed it.
+// The mixes of `tokens` tokens in columns 32 * blockIdx.x on, as `persist_mix` gives each, `round` at a time, up to
+// PERSIST_ROUND; a token's row of `projected` is `stride` floats, and `up` loads once.
 #define PERSIST_MIX_FEW(name, NAME)                                                                                \
     inline void persist_mix_few_##name(__global const float* projected, __global const Block_##name* restrict up,  \
                                        __global float* restrict mixed, __global uchar* restrict rows, int dim,     \
-                                       int copies, int rank, int stride, int tokens, __local int4* low_rows,       \
+                                       int copies, int rank, int stride, int tokens, int round,                    \
+                                       __local int4* low_rows,                                                     \
                                        __local float* sums, __local const float* normed) {                         \
         const int warp = threadIdx_x / 32, lane = LANE, steps = rank / 64, first_col = 32 * blockIdx_x;            \
         const int warps = PERSIST_WARPS(copies, rank), groups = rank / 32, kept = 32 * UP_SUMS(copies, rank);      \
@@ -576,8 +577,8 @@ PERSIST_DOWN_FEW(q6_k, Q6_K)
         if (works) {                                                                                               \
             load_##name(up + (size_t)(copy * dim + first_col + at % 32) * (rank / NAME##_VALUES), col, w);         \
         }                                                                                                          \
-        for (int first = 0; first < tokens; first += PERSIST_ROUND) {                                              \
-            const int count = min(PERSIST_ROUND, tokens - first);                                                  \
+        for (int first = 0; first < tokens; first += round) {                                                      \
+            const int count = min(round, tokens - first);                                                          \
             /* Warp g rounds group g % groups of token g / groups; its loads all go out before it waits for one. */ \
             float values[ROUND_TURNS];                                                                             \
             for (int k = 0; k < ROUND_TURNS; ++k) {                                                                \
@@ -627,7 +628,7 @@ PERSIST_DOWN_FEW(q6_k, Q6_K)
                 }                                                                                                  \
             }                                                                                                      \
             /* The tokens' sums and rows are read before the next tokens' take their memory. */                    \
-            if (first + PERSIST_ROUND < tokens) {                                                                  \
+            if (first + round < tokens) {                                                                          \
                 barrier(CLK_LOCAL_MEM_FENCE);                                                                      \
             }                                                                                                      \
         }                                                                                                          \
@@ -725,7 +726,7 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
                          __global const ushort* restrict inject, __global float* projected,                        \
                          __global float* restrict mixed, __global uchar* restrict rows,                            \
                          __global float* restrict injected, __global uchar* x_row, __global float* sums,           \
-                         __global uint* arrived, int down_rows, int blocks, float eps, int tokens,                 \
+                         __global uint* arrived, int down_rows, int blocks, float eps, int tokens, int round,      \
                          const WaitingWrite* write, __local Shared* s) {                                           \
         const int WIDTH = COPIES * DIM, WARPS = PERSIST_WARPS(COPIES, RANK), WAITER = 32 * WARPS;                  \
         const int PARTS = DIM / 32, dim = DIM, copies = COPIES, rank = RANK;                                       \
@@ -831,14 +832,14 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
     HYPER_READ_PERSISTENT(few##_##down_name##_##up_name##_##DIM##suffix, down_name, DOWN, up_name, UP, COPIES, DIM,\
                           RANK, APART, PERSIST_TOKENS, WRITES,                                                     \
                           union PersistFew_##down_name##_##COPIES##_##DIM##_##RANK,                                \
-                          persist_down_few_##down_name(down, x_row, projected, WARPS, WIDTH, down_rows, tokens,    \
+                          persist_down_few_##down_name(down, x_row, projected, WARPS, WIDTH, down_rows, tokens, round,\
                                                        s->staged, s->steps),                                       \
                           if (holds) {                                                                             \
                               hold_streams(s->mix.normed, values, held, token, token_step, from, copy_step, tokens,\
                                            COPIES);                                                                \
                           }                                                                                        \
                           persist_mix_few_##up_name(projected, up, mixed, rows, dim, copies, rank, down_rows,      \
-                                                    tokens, s->mix.low, s->mix.sums, s->mix.normed))
+                                                    tokens, round, s->mix.low, s->mix.sums, s->mix.normed))
 
 // The kernel of `read`, with its local memory. Its blocks' size has the compiler fit their registers.
 #define PERSISTENT_READ(down_name, up_name, COPIES, DIM, RANK, suffix, read, Shared)                               \
@@ -849,10 +850,10 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
         __global const ushort* restrict inject,                                                                    \
         __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,                  \
         __global float* restrict injected, __global uchar* x_row, __global float* sums, __global uint* arrived,    \
-        int down_rows, int blocks, float eps, int tokens) {                                                        \
+        int down_rows, int blocks, float eps, int tokens, int round) {                                             \
         __local Shared shared;                                                                                     \
         read(streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows, \
-             blocks, eps, tokens, 0, &shared);                                                                     \
+             blocks, eps, tokens, round, 0, &shared);                                                              \
     }
 
 // The kernel of `read` that adds the write that waits for it, `out` or its parts with `picks` picked experts a token.
@@ -864,13 +865,13 @@ inline void persist_write_sums(const WaitingWrite* write, __global const float* 
         __global const ushort* restrict inject,                                                                    \
         __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,                  \
         __global float* restrict injected, __global uchar* x_row, __global float* sums, __global uint* arrived,    \
-        int down_rows, int blocks, float eps, int tokens, __global const float* restrict out,                      \
+        int down_rows, int blocks, float eps, int tokens, int round, __global const float* restrict out,           \
         __global const float* restrict gates, __global const float* restrict picked,                               \
         __global const float* restrict injections, int stride, int from) {                                         \
         __local Shared shared;                                                                                     \
         const WaitingWrite write = {out, gates, picked, injections, picks, stride, from};                          \
         read(streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows, \
-             blocks, eps, tokens, &write, &shared);                                                                \
+             blocks, eps, tokens, round, &write, &shared);                                                         \
     }
 
 // TODO: hand on copies of the projections and of the int8 rows, as CUDA's `Handing` does, once timed on an Arc card.
@@ -912,7 +913,7 @@ PERSISTENT_READS(q6_k, Q6_K, q6_k, Q6_K, 4, 2048, 256, false, 8, )
         __local struct PersistOne_##down_name##_4_2048_256* s) {                                                   \
         return read_alone_##down_name##_##up_name##_2048((__global float*)streams, weight, down, up, inject,       \
                                                          projected, mixed, rows, injected, x_row, sums, arrived,   \
-                                                         down_rows, blocks, eps, tokens, 0, s);                    \
+                                                         down_rows, blocks, eps, tokens, 1, 0, s);                 \
     }
 
 ROUTED_READ(q8_0, q4_k)

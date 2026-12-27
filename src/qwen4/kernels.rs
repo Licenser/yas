@@ -15,12 +15,13 @@ use crate::index::IndexKernels;
 use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
+use crate::tokens::TokenCount;
 use half::f16;
 use serde::Serialize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-pub(crate) use ways::ReadWith;
 use ways::Reading;
+pub(crate) use ways::{ReadWith, is_at_once};
 
 /// The most rows `ple_history` keeps.
 const MOST_HELD: usize = 16;
@@ -69,6 +70,9 @@ const UP_MIX_THREADS: u32 = 128;
 
 /// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
 pub const PERSIST_TOKENS: usize = 8;
+/// Tokens that such a read by rows takes at a time, of the most or in twos: the kernels' `PERSIST_ROUND`.
+const PERSIST_ROUND: TokenCount = TokenCount(4);
+const TWO_TOKENS: TokenCount = TokenCount(2);
 /// Copies that a read keeps of its projections, and an int8 one of the streams' int8 rows: the kernels'
 /// `PROJECTED_COPIES` and `ROW_COPIES`.
 const PROJECTED_COPIES: usize = 8;
@@ -160,8 +164,10 @@ impl ReadShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sharing {
-    /// A block multiplies all columns of its rows.
+    /// A block multiplies all columns of its rows, with up to four tokens at a time.
     Rows,
+    /// The same with two tokens at a time.
+    RowsInTwos,
     /// A block multiplies its columns of half the rows, which it rounds itself.
     Columns,
 }
@@ -187,7 +193,7 @@ impl<'k> Persistent<'k> {
     /// The threads of a block, one of which waits at the grid's barriers.
     fn threads(self) -> u32 {
         match self.sharing {
-            Sharing::Rows => self.shape.threads(),
+            Sharing::Rows | Sharing::RowsInTwos => self.shape.threads(),
             Sharing::Columns => u32::try_from(32 * COLUMN_WARPS).expect("threads fit in u32"),
         }
     }
@@ -195,7 +201,7 @@ impl<'k> Persistent<'k> {
     /// The blocks that wait at the barriers with `down_rows` rows of the down projection.
     fn blocks(self, down_rows: usize) -> usize {
         match self.sharing {
-            Sharing::Rows => self.shape.blocks(down_rows),
+            Sharing::Rows | Sharing::RowsInTwos => self.shape.blocks(down_rows),
             Sharing::Columns => COLUMN_BLOCKS.max(self.shape.dim / 32),
         }
     }
@@ -203,13 +209,22 @@ impl<'k> Persistent<'k> {
     /// Whether the kernel takes a down projection of `rows` rows: by columns the bottleneck's and the injections' alone.
     fn takes(self, rows: usize) -> bool {
         let ReadShape { rank, copies, .. } = self.shape;
-        rows >= rank && (self.sharing == Sharing::Rows || rows <= rank + copies)
+        rows >= rank && (self.sharing != Sharing::Columns || rows <= rank + copies)
+    }
+
+    /// The tokens it takes at a time, which kernels that multiply int8 rows are told.
+    fn round(self) -> Option<TokenCount> {
+        match self.sharing {
+            Sharing::Rows => (!self.shape.floats()).then_some(PERSIST_ROUND),
+            Sharing::RowsInTwos => Some(TWO_TOKENS),
+            Sharing::Columns => None,
+        }
     }
 
     /// Bytes of what the blocks norm, round and send each other for `tokens` tokens.
     fn room(self, tokens: usize, writes: bool) -> usize {
         match self.sharing {
-            Sharing::Rows => self.shape.rows(tokens),
+            Sharing::Rows | Sharing::RowsInTwos => self.shape.rows(tokens),
             Sharing::Columns => self.shape.column_room(tokens, writes),
         }
     }
@@ -461,9 +476,8 @@ impl<'g> Kernels<'g> {
                 low: gpu.function(many.low)?,
                 up_mix_half: gpu.function_sharing(many.up_mix_half, many.shared)?,
                 up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
-                up_mix_rounded: (many.up_mix_rounded)
-                    .map(|entry| gpu.function_sharing(entry, many.shared))
-                    .transpose()?,
+                up_mix_rounded: gpu.function_sharing(many.up_mix_rounded, many.shared)?,
+                rounds_with_rows: many.rounds_with_rows,
                 shared: many.shared,
             })
         });
@@ -726,7 +740,7 @@ impl<'g> Kernels<'g> {
         tokens: usize,
     ) -> bool {
         Reading::of(by, dim, copies, ReadWith::default())
-            .is_some_and(|reading| self.begun_way(by, reading, tokens).is_some())
+            .is_some_and(|reading| self.reads_at_once(by, reading, tokens))
     }
 
     /// Whether the persistent kernel `read` reads streams through `by`, all its blocks at once.
@@ -898,9 +912,8 @@ impl<'g> Kernels<'g> {
         let (tokens, width) = (of.len(), copies * dim);
         let plain = mixed.int8.find(Rounding::Plain).is_some();
         // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
-        let rounds =
-            |_| many.up_mix_rounded.is_some() && plain && dim.is_multiple_of(2 * INT8_GROUP);
-        let begun = if rounds(Way::RoundedWithRows) {
+        let rounds = |_| plain && dim.is_multiple_of(2 * INT8_GROUP);
+        let begun = if many.rounds_with_rows && rounds(Way::RoundedWithRows) {
             Way::RoundedWithRows
         } else {
             Way::RoundedAfter
@@ -917,7 +930,7 @@ impl<'g> Kernels<'g> {
         let [plain, _] = mixed.int8.both_mut();
         let bytes = int8_row_bytes(dim);
         let mut rounded = plain.map(|rows| rows.slice_mut(of.start * bytes..of.end * bytes));
-        let together = (many.up_mix_rounded.as_ref()).filter(|_| begun.way == Way::RoundedWithRows);
+        let together = (begun.way == Way::RoundedWithRows).then_some(&many.up_mix_rounded);
         let mix = match together {
             Some(together) => together,
             None if floats.is_some() => &many.up_mix,
@@ -1139,7 +1152,7 @@ impl<'g> Kernels<'g> {
         let weights = [down.bytes(), up.bytes()];
         let inject = inject.map(GpuMatrix::bytes);
         let sizes = [down_rows, blocks].map(int);
-        let count = int(tokens);
+        let (count, round) = (int(tokens), read.round().map(|round| int(round.0 as usize)));
         let shared = (up.kind()).and_then(|up| self.reads_through(up, shape)?.shared);
         let config = self.cooperative(read, shared.map_or(0, |shared| shared(tokens)));
         let bytes = weights.iter().chain(&inject).map(View::len).sum();
@@ -1169,6 +1182,9 @@ impl<'g> Kernels<'g> {
             launch.arg(size);
         }
         launch.arg(&eps).arg(&count);
+        if let Some(round) = &round {
+            launch.arg(round);
+        }
         if let Some(write) = &write {
             for rows in write.rows {
                 match rows {
@@ -1246,8 +1262,9 @@ impl<'g> Kernels<'g> {
         used: usize,
     ) -> Option<String> {
         let (dim, experts, kind) = (router.cols(), router.rows(), router.format());
-        let apart = self.reads_persistent(by, dim, copies, 1)
-            && !self.routes_in_read(by, router, dim, copies, used);
+        let begins = Reading::of(by, dim, copies, ReadWith::default())
+            .is_some_and(|reading| self.begun_way(by, reading, 1) != Way::Apart);
+        let apart = begins && !self.routes_in_read(by, router, dim, copies, used);
         apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
     }
 

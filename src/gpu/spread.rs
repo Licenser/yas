@@ -278,6 +278,7 @@ impl Launch {
 }
 
 /// The fewest warps of a block where the most allow them: fewer stage 8 tokens later on the GPUs timed.
+// TODO: have yas time fewer too.
 pub(super) const STAGING_WARPS: u32 = 8;
 
 /// A block's warps for `rows` rows over `blocks` blocks: the fewest in `most`'s rounds that stage the tokens.

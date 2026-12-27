@@ -3,10 +3,10 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
-    IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4,
-    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix,
-    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
-    row_and_tiles, wider, write_reads,
+    IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads,
+    by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
+    levels, reads, rotated, row_and_tiles, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -186,6 +186,7 @@ macro_rules! forms {
                 product
                     .by_ldmatrix(by_ldmatrix!(matrix, kind), first_forms(kind))
                     .wider(wider!(matrix, kind), None)
+                    .picked_by_16_bytes(by_16_bytes!(matrix, kind), false)
             }
 
             fn common(&self) -> Common {
@@ -239,12 +240,22 @@ macro_rules! forms {
                     columns: 128,
                     tables: Bytes(0),
                     shared: Bytes(usize::MAX),
+                    other: Some(OtherColumns {
+                        kernel: matrix::INT8_EXPERTS_FEW_256,
+                        most: TokenCount(16),
+                        columns: 256,
+                    }),
                 };
                 /// [`FEW_128`] with 256 columns at a time, for types that decode fast.
                 const FEW_256: FewBlocks = FewBlocks {
                     kernel: matrix::INT8_EXPERTS_FEW_256,
                     most: TokenCount(16),
                     columns: 256,
+                    other: Some(OtherColumns {
+                        kernel: matrix::INT8_EXPERTS_FEW_128,
+                        most: TokenCount(32),
+                        columns: 128,
+                    }),
                     ..FEW_128
                 };
 
@@ -252,7 +263,6 @@ macro_rules! forms {
                 let blocks = |narrow, wide| ExpertsFew {
                     narrow,
                     wide,
-                    // TODO: time the widths between 768 and 2,048 columns.
                     wide_from: 1024,
                     outruns_spread: true,
                 };
@@ -326,6 +336,7 @@ macro_rules! forms {
                     columns: 0,
                     tables: Bytes(tables),
                     shared: Bytes(usize::MAX),
+                    other: None,
                 };
                 Some(ExpertsFew {
                     narrow: FewBlocks {
@@ -333,7 +344,6 @@ macro_rules! forms {
                         ..blocks
                     },
                     wide: blocks,
-                    // TODO: time the widths between 512 and 2,048 columns.
                     wide_from: 1024,
                     outruns_spread: true,
                 })
@@ -515,7 +525,9 @@ macro_rules! forms {
                     low: qwen4::HYPER_LOW_HALF,
                     up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
                     up_mix: qwen4::HYPER_UP_MIX_4,
-                    up_mix_rounded: Some(qwen4::HYPER_UP_MIX_ROUNDED_4),
+                    up_mix_rounded: qwen4::HYPER_UP_MIX_ROUNDED_4,
+                    // Timed on an A40.
+                    rounds_with_rows: true,
                     shared: DECODED_SHARED,
                 }]
             }

@@ -526,7 +526,7 @@ fn at_once<'k>(
         write,
         router: None,
     });
-    ([Sharing::Rows, Sharing::Columns].into_iter())
+    ([Sharing::Rows, Sharing::RowsInTwos, Sharing::Columns].into_iter())
         .filter_map(move |sharing| kernels.at_once(reading?, tokens, sharing))
 }
 
@@ -1066,6 +1066,7 @@ fn a_read_short_of_a_block_gives_up_waiting() {
             .arg(&mut *sums)
             .arg(&*kernels.arrived);
         launch.arg(&sizes[0]).arg(&sizes[1]).arg(&eps).arg(&count);
+        launch.arg(&count);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(blocks - 1).unwrap(), 1, 1),
             block_dim: (shape.threads(), 1, 1),
@@ -1188,7 +1189,7 @@ proptest! {
 }
 
 /// The routed read takes a read the persistent read takes and a router it has a kernel for, f32 or BF16,
-/// where the GPU runs its blocks at once. Where none is, separate launches read a single token.
+/// where the GPU runs its blocks at once. A single token is read in one launch wherever a kernel does so, routed or not.
 #[test]
 fn a_routed_read_takes_the_routers_it_has_kernels_for() {
     for kernels in KERNELS.each() {
@@ -1197,10 +1198,15 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
         let scores = values(3, 256 * 2048, 0.05);
         let [router, halved] = ROUTERS.map(|kind| router_matrix(gpu, kind, &scores, 256));
-        let fits = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows())
+        let at_once = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows());
+        let fits = at_once
             && kernels
                 .routed_read(up.kind(), router.kind(), ROUTE_SHAPE)
                 .is_some();
+        let alone = up
+            .kind()
+            .and_then(|up| kernels.reads_through(up, ROUTE_SHAPE.read));
+        let alone = at_once && alone.is_some_and(|reads| reads.one.is_some());
         for router in [&router, &halved] {
             assert_eq!(
                 kernels.routes_in_read(through(&down, &up), router, 2048, 4, 8),
@@ -1209,7 +1215,7 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         }
         assert_eq!(
             kernels.reads_persistent(through(&down, &up), 2048, 4, 1),
-            fits
+            alone
         );
         assert!(
             kernels

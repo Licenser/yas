@@ -41,6 +41,7 @@ use crate::quant::Rounding;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
     BlockOutput, Kernels, MoeParts, Projections, ReadWith, Route, RoutedRead, Source, Write,
+    is_at_once,
 };
 use crate::qwen4::memory;
 use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
@@ -1635,12 +1636,15 @@ impl<'a> Model<'a> {
         if (streams.write.as_ref()).is_some_and(Waiting::makes_gates) {
             self.settle(streams)?;
         }
-        let begun = if let Some(begun) = streams.begun.take() {
-            Some(begun)
+        let (begun, writes) = if let Some(begun) = streams.begun.take() {
+            (Some(begun), true)
         } else {
             let written = |waiting: &Waiting| waiting.written(tokens * dim);
             let write = streams.write.as_ref().map(written);
-            self.begin_read(hyper, tokens, write, router)?
+            (
+                self.begin_read(hyper, tokens, write, router)?,
+                write.is_some(),
+            )
         };
         let (forms, way) = (forms.plain(), begun.as_ref().map(|begun| begun.way));
         let Read {
@@ -1649,7 +1653,7 @@ impl<'a> Model<'a> {
             route,
             ..
         } = match (way, hyper.matrices_on(self.gpu)) {
-            (Some(way @ (Way::ByRows | Way::ByColumns)), Some(by)) => {
+            (Some(way), Some(by)) if is_at_once(way) => {
                 let write = streams.write.take();
                 let source = match &write {
                     Some(waiting) => Source::Writing(&mut streams.rows, waiting.write()),
@@ -1662,8 +1666,10 @@ impl<'a> Model<'a> {
                 let at_once = by.zip(router).filter(|_| way == Some(Way::Routed));
                 if let Some((by, router)) = at_once {
                     self.read_routed(&streams.rows, &hyper.norm, by, forms, router)?
-                } else {
+                } else if writes {
                     self.read_few(&streams.rows, hyper, forms)?
+                } else {
+                    self.read_in_steps(&streams.rows, hyper, forms)?
                 }
             }
         };
@@ -1815,8 +1821,29 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// [`Model::read_on`] in one launch where a few tokens' shape has a kernel, else a kernel a step.
+    /// [`Model::read_on`] of streams that no write waits for, in one launch or a kernel a step.
     fn read_few(
+        &self,
+        streams: &Slice<f32>,
+        hyper: &Hyper,
+        int8: bool,
+    ) -> Result<Read<TokenFloats>, GpuError> {
+        let gpu = self.gpu;
+        let tokens = streams.len() / (self.config.dim * self.config.hyper.copies);
+        let begun = self.begin_read(hyper, tokens, None, None)?;
+        let way = begun.as_ref().map(|begun| begun.way);
+        let read = match (way, hyper.matrices_on(gpu)) {
+            (Some(way), Some(by)) if is_at_once(way) => {
+                self.read_at_once(Source::Settled(streams), &hyper.norm, by, int8, way)?
+            }
+            _ => self.read_in_steps(streams, hyper, int8)?,
+        };
+        begun.map(|begun| gpu.end(begun)).transpose()?;
+        Ok(read)
+    }
+
+    /// [`Model::read_few`] by a kernel a step.
+    fn read_in_steps(
         &self,
         streams: &Slice<f32>,
         hyper: &Hyper,
@@ -1828,13 +1855,6 @@ impl<'a> Model<'a> {
         // SAFETY: the kernel given them writes every group of every row.
         let rows_of = |wanted, cols| unsafe { products::int8_room(gpu, tokens, cols, wanted) };
         let k = &self.kernels;
-        if let Some(begun) = self.begin_read(hyper, tokens, None, None)? {
-            let by = hyper.matrices_on(gpu).expect("matrices of a read begun");
-            let source = Source::Settled(streams);
-            let read = self.read_at_once(source, &hyper.norm, by, int8, begun.way)?;
-            gpu.end(begun)?;
-            return Ok(read);
-        }
         let norm = Norm {
             weight: &hyper.norm,
             width: dim,
