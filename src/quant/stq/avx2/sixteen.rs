@@ -24,16 +24,18 @@ type Vectors<T> = [[T; 2 * GROUPS]; ACROSS];
 
 /// Where the windows of a tile lie: a group's come from 16 bytes of the tile, or from 16 for its first eight windows
 /// and 16 for its others.
+/// Its vectors come first and from a cache line on, so that none crosses one.
+#[repr(C, align(64))]
 struct Windows {
-    /// Whether 16 bytes hold a whole group's.
-    whole: bool,
-    /// The byte that they start at; the first group's are the tile's last four and its first twelve.
-    starts: [[usize; 2]; GROUPS],
     /// The two bytes at which each window begins, and the third above an empty byte.
     begins: [[[u8; 32]; 2]; GROUPS],
     ends: [[[u8; 32]; 2]; GROUPS],
     /// What moves each window to the top of its first two bytes: two to the power of the bits before it.
     lifts: [[u16; 16]; GROUPS],
+    /// The byte that they start at; the first group's are the tile's last four and its first twelve.
+    starts: [[usize; 2]; GROUPS],
+    /// Whether 16 bytes hold a whole group's.
+    whole: bool,
 }
 
 impl Windows {

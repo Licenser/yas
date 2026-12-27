@@ -19,11 +19,13 @@ const VECTORS: usize = 16;
 const WINDOWS_OF: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
 
 /// Where the windows of a tile lie: a vector's are picked from 16 bytes of the tile and shifted down.
+/// Its vectors come first and from a cache line on, so that none crosses one.
+#[repr(C, align(64))]
 struct Windows {
-    /// The byte that a vector's 16 start at; the first vector's are the tile's last four and its first twelve.
-    starts: [usize; VECTORS],
     picks: [[u8; 32]; VECTORS],
     shifts: [[u32; 8]; VECTORS],
+    /// The byte that a vector's 16 start at; the first vector's are the tile's last four and its first twelve.
+    starts: [usize; VECTORS],
 }
 
 impl Windows {

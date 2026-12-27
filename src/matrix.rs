@@ -9,7 +9,7 @@ pub use resident::{Region, Resident, Space};
 use crate::gpu::Bytes;
 use crate::host;
 use crate::model_files::{NumberFormat, Order};
-use crate::ops::dot;
+use crate::ops::dots;
 use crate::probes;
 use crate::quant::int8::{self, Products, Q8Blocks, Q8Token};
 use crate::quant::packed::Packed;
@@ -82,9 +82,12 @@ pub fn compared() -> Vec<Compared<HostProduct, Threads>> {
         .collect()
 }
 
+/// Rows that are decoded for one token at once, few enough that a core's cache holds them.
+const AT_ONCE: usize = 4;
+
 thread_local! {
-    /// A decoded row, reused across products on this thread.
-    static ROW: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// The decoded rows, reused across products on this thread.
+    static DECODED: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Tokens as a matrix multiplies them: quantized to 8 bits where its kind has an integer product,
@@ -809,23 +812,30 @@ impl<'a> Matrix<'a> {
             (Form::Rows(rows), _) => (rows.products, rows.row_bytes),
             (Form::Stq(_), _) => panic!("tokens prepared for another matrix"),
         };
-        let rows = out.chunks_exact_mut(count).enumerate();
         match (products, tokens) {
             (Some(products), Tokens::Quantized(tokens)) => {
                 let products = products.quickest(TokenCount::of(count));
-                for (i, out) in rows {
+                for (i, out) in out.chunks_exact_mut(count).enumerate() {
                     let r = first + i;
                     let row = &self.bytes[r * row_bytes..(r + 1) * row_bytes];
                     products.multiply(row, tokens, out);
                 }
             }
             // TODO: multiply many tokens of f16 and BF16 rows in f16 where allowed, on CPUs with AVX512-FP16.
-            (None, Tokens::Floats(x)) => ROW.with_borrow_mut(|row| {
-                row.resize(cols, 0.0);
-                for (i, out) in rows {
-                    self.row(first + i, row);
-                    for (out, token) in out.iter_mut().zip(x.chunks_exact(cols)) {
-                        *out = dot(row, token);
+            // TODO: sum the products of BF16 rows by `vdpbf16ps` where a flag allows its rounding, on CPUs with AVX512-BF16.
+            (None, Tokens::Floats(x)) => DECODED.with_borrow_mut(|decoded| {
+                let together = if count == 1 { AT_ONCE } else { 1 };
+                decoded.resize(together * cols, 0.0);
+                for (i, out) in out.chunks_mut(together * count).enumerate() {
+                    let decoded = &mut decoded[..out.len() / count * cols];
+                    let rows = decoded.chunks_exact_mut(cols);
+                    for (row, values) in (first + i * together..).zip(rows) {
+                        self.row(row, values);
+                    }
+                    if count == 1 {
+                        dots(x, decoded, out);
+                    } else {
+                        dots(decoded, x, out);
                     }
                 }
             }),

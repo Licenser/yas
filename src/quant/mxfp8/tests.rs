@@ -11,7 +11,10 @@ proptest! {
         let [mut got, mut want] = [(); 2].map(|()| vec![0.0; blocks.len() * VALUES]);
         plain(&bytes, &mut want);
         for on in Runnable::all() {
-            decoder_in(*on)(&bytes, &mut got);
+            let Some(decode) = decoder_in(*on) else {
+                continue;
+            };
+            decode(&bytes, &mut got);
             for (got, want) in got.iter().zip(&want) {
                 let alike = got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan();
                 prop_assert!(alike, "{}", on.set());

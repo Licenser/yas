@@ -1,4 +1,4 @@
-use super::product::{self, Kernel, Rounding, portable, rounded, rounding};
+use super::product::{self, Kernel, Rounding, portable, rounded, rounding_in};
 use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::instructions::Runnable;
 use crate::quant::TURNED;
@@ -15,7 +15,8 @@ const HALVES: &[u8] = include_bytes!("../testdata/STQ.halves");
 /// Every kernel that this CPU runs, the portable one first.
 fn kernels() -> Vec<Kernel> {
     let sets = Runnable::all().iter().copied();
-    sets.flat_map(product::kernels).collect()
+    let kernels = sets.flat_map(product::kernels);
+    kernels.map(|(_, kernel)| *kernel).collect()
 }
 
 fn rates() -> impl Iterator<Item = Rate> {
@@ -221,7 +222,9 @@ proptest! {
             (values, scale.to_bits())
         };
         for on in Runnable::all() {
-            prop_assert_eq!(by(rounding(*on)), by(rounded), "{}", on.set());
+            if let Some(round) = rounding_in(*on) {
+                prop_assert_eq!(by(round), by(rounded), "{}", on.set());
+            }
         }
     }
 

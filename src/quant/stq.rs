@@ -4,6 +4,8 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod product;
 #[cfg(test)]
 mod tests;
@@ -369,6 +371,7 @@ fn turn(run: &mut [f32], stride: usize, scales: &[[u8; 2]; TURNED]) {
 }
 
 /// Multiplies each of `values`, whole runs of [`TURNED`], by its f16 in `scales`.
+// TODO: scale in the vectors of the CPU's latest set.
 fn scale(values: &mut [f32], scales: &[[u8; 2]]) {
     let runs = values.as_chunks_mut::<TURNED>().0.iter_mut();
     for (run, scales) in runs.zip(scales.as_chunks::<TURNED>().0) {

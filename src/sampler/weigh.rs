@@ -9,32 +9,55 @@ mod tests;
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest;
+use std::hint::black_box;
+use std::sync::OnceLock;
 
 /// How many tokens are weighed at once.
-#[cfg(target_arch = "x86_64")]
 const AT_ONCE: usize = 16;
+
+/// Turns the logits of candidates into their weights, by the largest logit and the temperature.
+type Kernel = fn(&mut [(f32, u32)], f32, f32);
 
 /// Turns each logit of `candidates` into its weight: `exp((logit - max) / temperature)`, 0 for NaN.
 pub(super) fn weigh(candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
-    weigh_in(Runnable::latest(), candidates, max, temperature);
+    static QUICKEST: OnceLock<Kernel> = OnceLock::new();
+    let kernel = QUICKEST.get_or_init(|| {
+        let mut candidates = [(0.0, 0); 32 * AT_ONCE];
+        quickest::raced("weights of tokens", &Runnable::forms(kernel_in), |kernel| {
+            candidates.fill((-1.0, 0));
+            kernel(black_box(&mut candidates), 0.0, 1.0);
+        })
+    });
+    kernel(candidates, max, temperature);
 }
 
-/// [`weigh`] as compiled for a set of this CPU.
-fn weigh_in(on: Runnable, candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
-    let rest = match on.set() {
-        InstructionSet::Portable => candidates,
+/// [`weigh`] as compiled for a set of this CPU, unless that of an earlier set serves it too.
+fn kernel_in(on: Runnable) -> Option<Kernel> {
+    Some(match on.set() {
+        InstructionSet::Portable => each,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => {
-            let (runs, rest) = candidates.as_chunks_mut();
-            // SAFETY: the CPU has AVX2 and FMA.
-            unsafe { avx2::weigh(runs, max, temperature) };
-            rest
-        }
-    };
-    for (weight, _) in rest {
+        InstructionSet::X86(set) => match set {
+            X86::Avx2 => |candidates, max, temperature| {
+                let (runs, rest) = candidates.as_chunks_mut();
+                // SAFETY: the CPU has AVX2 and FMA.
+                unsafe { vectors::avx2(runs, max, temperature) };
+                each(rest, max, temperature);
+            },
+            X86::Avx512 => |candidates, max, temperature| {
+                let (runs, rest) = candidates.as_chunks_mut();
+                // SAFETY: the CPU has AVX-512 and FMA.
+                unsafe { vectors::avx512(runs, max, temperature) };
+                each(rest, max, temperature);
+            },
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+        },
+    })
+}
+
+/// Weighs a token at a time.
+fn each(candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
+    for (weight, _) in candidates {
         *weight = one(*weight, max, temperature);
     }
 }
@@ -45,7 +68,7 @@ pub(super) fn one(logit: f32, max: f32, temperature: f32) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+mod vectors {
     use super::AT_ONCE;
     use std::array;
     use std::f64::consts::LOG2_E;
@@ -84,11 +107,25 @@ mod avx2 {
     });
 
     #[target_feature(enable = "avx2,fma")]
+    pub(super) fn avx2(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {
+        weigh(runs, max, temperature);
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    pub(super) fn avx512(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {
+        weigh(runs, max, temperature);
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "compiled in the vectors of its caller"
+    )]
+    #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "an index is taken within the table, and a weight is rounded to f32"
     )]
-    pub(super) fn weigh(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {
+    fn weigh(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {
         let powers = &*POWERS;
         for run in runs {
             let weights: [f32; AT_ONCE] = array::from_fn(|at| {

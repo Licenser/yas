@@ -1,6 +1,7 @@
 //! Decodes ggml's quantized blocks to f32: the plain reference that fast kernels are checked against.
 
 pub(crate) mod grids;
+mod halves;
 pub mod int8;
 mod mxfp8;
 pub mod packed;
@@ -12,7 +13,8 @@ mod trellis;
 use crate::model_files::NumberFormat;
 pub(crate) use grids::E8P_GRID;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
-use half::{bf16, f16};
+use half::f16;
+use halves::Half;
 pub use rotation::{Rounding, TURNED, rotate};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -160,6 +162,7 @@ impl fmt::Display for WeightType {
 }
 
 /// The decoder for `kind`.
+// TODO: decode levels in vectors too, which the rows of embeddings and weights that are rounded anew take.
 #[must_use]
 pub fn decoder(kind: WeightType) -> Decode {
     match kind {
@@ -168,16 +171,8 @@ pub fn decoder(kind: WeightType) -> Decode {
                 o[0] = f32::from_le_bytes(*b);
             });
         },
-        WeightType::F16 => |bytes, out| {
-            each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
-                o[0] = f16::from_le_bytes(*b).to_f32();
-            });
-        },
-        WeightType::BF16 => |bytes, out| {
-            each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
-                o[0] = bf16::from_le_bytes(*b).to_f32();
-            });
-        },
+        WeightType::F16 => halves::decoder(Half::F16),
+        WeightType::BF16 => halves::decoder(Half::BF16),
         WeightType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
         WeightType::Q2_K => |bytes, out| each(bytes, out, q2_k),
         WeightType::Q3_K => |bytes, out| each(bytes, out, q3_k),

@@ -13,12 +13,20 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 #[cfg(test)]
 mod tests;
 
 use super::trellis;
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest;
 use std::array::from_fn;
+use std::hint::black_box;
 use std::io;
+use std::sync::OnceLock;
 
 /// The weights of a run, and those that share a scale.
 const RUN: usize = 256;
@@ -228,26 +236,63 @@ struct Kernels {
 }
 
 impl Kernels {
-    /// A word at a time.
-    const PLAIN: Self = Self {
-        row: write_row,
-        columns: write_columns,
-    };
-
-    /// In the vectors that the CPU has.
+    /// The quickest on this CPU, a row's and the columns' each.
     fn quickest() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            return Self {
-                // SAFETY: the CPU has AVX2.
-                row: |run, scales, blocks| unsafe { avx2::write_row(run, scales, blocks) },
-                // SAFETY: as above.
-                columns: |runs, scales, out, width| unsafe {
-                    avx2::write_columns(runs, scales, out, width);
-                },
+        static QUICKEST: OnceLock<Kernels> = OnceLock::new();
+        *QUICKEST.get_or_init(|| {
+            const RUNS: usize = 32;
+            let run = Run {
+                planes: &[[0x35; PLANE]; 3],
+                long: false,
             };
-        }
-        Self::PLAIN
+            let forms = Runnable::forms(Self::compiled);
+            let of = |form: &(InstructionSet, Self)| (form.0, form.1.row);
+            let rows: Vec<_> = forms.iter().map(of).collect();
+            let mut blocks = [[0; BLOCK]; 8];
+            let row = quickest::raced("rows of packed experts", &rows, |row| {
+                for _ in 0..RUNS {
+                    row(black_box(run), [1; 8], black_box(&mut blocks));
+                }
+            });
+            let of = |form: &(InstructionSet, Self)| (form.0, form.1.columns);
+            let columns: Vec<_> = forms.iter().map(of).collect();
+            let mut blocks = vec![0; RUN * BLOCK];
+            let columns = quickest::raced("columns of packed experts", &columns, |columns| {
+                let runs = black_box([run; SHARED]);
+                columns(&runs, &[1; RUN], black_box(&mut blocks), BLOCK);
+            });
+            Self { row, columns }
+        })
+    }
+
+    /// Those compiled for a set of this CPU, unless those of an earlier set serve it too.
+    fn compiled(on: Runnable) -> Option<Self> {
+        Some(match on.set() {
+            InstructionSet::Portable => Self {
+                row: write_row,
+                columns: write_columns,
+            },
+            #[cfg(target_arch = "x86_64")]
+            InstructionSet::X86(set) => match set {
+                X86::Avx2 => Self {
+                    // SAFETY: the CPU has AVX2.
+                    row: |run, scales, blocks| unsafe { avx2::write_row(run, scales, blocks) },
+                    // SAFETY: as above.
+                    columns: |runs, scales, out, width| unsafe {
+                        avx2::write_columns(runs, scales, out, width);
+                    },
+                },
+                X86::Avx512 => Self {
+                    // SAFETY: the CPU has AVX-512.
+                    row: |run, scales, blocks| unsafe { avx512::write_row(run, scales, blocks) },
+                    // SAFETY: as above.
+                    columns: |runs, scales, out, width| unsafe {
+                        avx512::write_columns(runs, scales, out, width);
+                    },
+                },
+                X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            },
+        })
     }
 }
 

@@ -1,12 +1,16 @@
 //! Products of two rows of tiles with tokens rounded to 13 bits, summed in integers.
 
-use super::{Rate, SIDE, TURNED, UNITS, tile, units};
+use super::{CODEBOOKS, Rate, SIDE, SUMMED, TURNED, UNITS, tile, units};
+#[cfg(target_arch = "x86_64")]
+use super::{avx2, avx512};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
-use crate::quickest::Compared;
+use crate::quickest::{self, Compared, Race, WayTimes};
 use crate::tokens::TokenCount;
 use serde::Serialize;
+use std::hint::black_box;
+use std::sync::OnceLock;
 
 /// What the largest value of a run of a token rounds to: a lane's sum over the run stays below 2^31.
 pub(super) const LARGEST: f32 = 4095.0;
@@ -37,7 +41,7 @@ pub(super) type Run<'a> = (&'a [[i16; SIDE]; ACROSS], f32);
 impl Tokens {
     /// The tokens of `x`, `cols` values each, which are scaled and rotated.
     pub(super) fn new(x: &[f32], cols: usize) -> Self {
-        let round = rounding(Runnable::latest());
+        let round = rounding();
         let mut values = vec![0; x.len()];
         let runs = x.as_chunks().0.iter().zip(values.as_chunks_mut().0);
         let scales = runs.map(|(run, values)| round(run, values)).collect();
@@ -69,19 +73,38 @@ impl Tokens {
 /// Rounds a run of a token into the last, each 16 inputs in the order of [`PLACES`], and gives its scale.
 pub(super) type Rounding = fn(&[f32; TURNED], &mut [i16; TURNED]) -> f32;
 
-/// The rounding compiled for a set of this CPU.
-pub(super) fn rounding(on: Runnable) -> Rounding {
-    match on.set() {
+/// The quickest rounding on this CPU.
+fn rounding() -> Rounding {
+    static QUICKEST: OnceLock<Rounding> = OnceLock::new();
+    *QUICKEST.get_or_init(|| {
+        let runs = [[1.0; TURNED]; 32];
+        let mut values = [0; TURNED];
+        let forms = Runnable::forms(rounding_in);
+        quickest::raced("rounding tokens for STQ", &forms, |round| {
+            for run in black_box(&runs) {
+                black_box(round(run, &mut values));
+            }
+        })
+    })
+}
+
+/// The rounding compiled for a set of this CPU, unless that of an earlier set serves it too.
+pub(super) fn rounding_in(on: Runnable) -> Option<Rounding> {
+    Some(match on.set() {
         InstructionSet::Portable => rounded,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => |run, values| {
-            // SAFETY: the CPU has AVX2.
-            unsafe { super::avx2::rounded(run, values) }
+        InstructionSet::X86(set) => match set {
+            X86::Avx2 => |run, values| {
+                // SAFETY: the CPU has AVX2.
+                unsafe { avx2::rounded(run, values) }
+            },
+            X86::Avx512 => |run, values| {
+                // SAFETY: the CPU has AVX-512.
+                unsafe { avx512::rounded(run, values) }
+            },
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
-    }
+    })
 }
 
 /// The rounding for any CPU.
@@ -112,12 +135,17 @@ pub(super) fn inverse(largest: f32) -> f32 {
 /// Fills the last with the products of two rows of tiles at a rate with tokens, a row's products together.
 pub(super) type Kernel = fn(Rate, &[u8], &Tokens, &mut [f32]);
 
-/// The windows of a tile that a kernel for a CPU's vectors takes in one of them.
+/// The windows of a tile that a kernel takes in one vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Windows {
+    /// One, in no vector.
+    One,
     Eight,
     Sixteen,
+    ThirtyTwo,
+    /// [`Windows::ThirtyTwo`], whose products with a token VNNI sums.
+    ThirtyTwoVnni,
 }
 
 /// A row of tiles at a rate that a kernel multiplies with `tokens` tokens.
@@ -127,41 +155,84 @@ pub struct TilesTimed {
     pub tokens: TokenCount,
 }
 
-/// The latest times of the kernels on this CPU, for every rate and count of tokens that was timed.
-#[must_use]
-pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
-    match Runnable::latest().set() {
-        InstructionSet::Portable => Vec::new(),
-        #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => super::avx2::compared(),
-    }
+/// Counts of tokens less than twice apart are timed as one, and all from the last on.
+const COUNTS: usize = 4;
+
+/// The quickest kernel for some tiles, and what each took.
+struct Known {
+    kernel: Kernel,
+    times: Vec<WayTimes<Windows>>,
 }
 
-/// The kernels compiled for a set of this CPU.
-#[cfg(test)]
-pub(super) fn kernels(on: Runnable) -> Vec<Kernel> {
+/// What is known by the tiles' rate and the count of tokens.
+static KNOWN: [[OnceLock<Known>; COUNTS]; CODEBOOKS.len()] =
+    [const { [const { OnceLock::new() }; COUNTS] }; CODEBOOKS.len()];
+
+/// The times of the kernels on this CPU, for every rate and count of tokens that was timed.
+#[must_use]
+pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
+    let rates = Rate::all().zip(&KNOWN);
+    let known = rates.flat_map(|(rate, counts)| {
+        let counts = counts.iter().enumerate();
+        counts.filter_map(move |(power, known)| {
+            let tokens = TokenCount(1 << power);
+            Some((TilesTimed { rate, tokens }, known.get()?))
+        })
+    });
+    let timed = known.filter(|(_, known)| known.times.len() > 1);
+    timed
+        .map(|(of, known)| Compared {
+            of,
+            ways: known.times.clone(),
+        })
+        .collect()
+}
+
+/// The kernels compiled for a set of this CPU, none where those of an earlier set serve it too.
+pub(super) fn kernels(on: Runnable) -> &'static [(Windows, Kernel)] {
     match on.set() {
-        InstructionSet::Portable => vec![portable],
+        InstructionSet::Portable => &[(Windows::One, portable)],
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => super::avx2::KERNELS.to_vec(),
+        InstructionSet::X86(set) => match set {
+            X86::Avx2 => &avx2::KERNELS,
+            // TODO: sum the products of words in one step in vectors of 32 bytes.
+            X86::AvxVnni | X86::Avx512Vbmi => &[],
+            X86::Avx512 => &avx512::PLAIN,
+            X86::Avx512Vnni => &avx512::VNNI,
+        },
     }
 }
 
 /// The quickest kernel on this CPU for tiles at `rate` with `count` tokens.
 pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
-    match Runnable::latest().set() {
-        InstructionSet::Portable => portable,
-        #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => super::avx2::kernel(rate, count),
+    let power = count.checked_ilog2().unwrap_or(0) as usize;
+    let power = power.min(COUNTS - 1);
+    let known = KNOWN[rate.index()][power].get_or_init(|| quickest(rate, 1 << power));
+    known.kernel
+}
+
+/// The quickest kernel for tiles at `rate` with `count` tokens, by the times of a row of them.
+fn quickest(rate: Rate, count: usize) -> Known {
+    // Runs in the row: enough that what a call costs beside its tiles counts for little.
+    const RUNS: usize = 8;
+    let sets = Runnable::choices().iter();
+    let kernels: Vec<_> = sets.flat_map(|on| kernels(*on)).collect();
+    let tokens = Tokens::new(&vec![1.0; count * RUNS * TURNED], RUNS * TURNED);
+    let bytes = vec![0; 2 * ACROSS * RUNS * rate.tile_bytes()];
+    let mut out = vec![0.0; SUMMED * count];
+    let outcome = Race::of(kernels.len(), Runnable::settled(), |way| {
+        kernels[way].1(rate, &bytes, &tokens, black_box(&mut out));
+    });
+    let names = kernels.iter().map(|(way, _)| format!("{way:?} at once"));
+    outcome.tell(&format!("STQ at {rate:?} with {count} tokens"), names);
+    let ways = kernels.iter().zip(&outcome.times);
+    let took = ways.map(|((way, _), took)| WayTimes {
+        way: *way,
+        milliseconds: took.each().collect(),
+    });
+    Known {
+        kernel: kernels[outcome.quickest].1,
+        times: took.collect(),
     }
 }
 

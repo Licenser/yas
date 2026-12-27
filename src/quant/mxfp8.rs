@@ -4,6 +4,8 @@
 //! projects' MIT licences in `third_party/`.
 
 #[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "x86_64")]
 mod f16c;
 #[cfg(test)]
 mod tests;
@@ -12,31 +14,45 @@ use super::{Decode, e8m0_half, f8_e4m3};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest;
+use std::hint::black_box;
+use std::sync::OnceLock;
 
 /// Bytes and values of a block, and the values that share a scale.
 const BYTES: usize = 4 + VALUES;
 const VALUES: usize = 128;
 const SHARED: usize = 32;
 
-/// The decoder in this CPU's widest vectors.
+/// The quickest decoder on this CPU.
 pub(super) fn decoder() -> Decode {
-    decoder_in(Runnable::latest())
+    static QUICKEST: OnceLock<Decode> = OnceLock::new();
+    *QUICKEST.get_or_init(|| {
+        const BLOCKS: usize = 32;
+        let bytes = [0x7F; BLOCKS * BYTES];
+        let mut values = [0.0; BLOCKS * VALUES];
+        quickest::raced("rows of MXFP8", &Runnable::forms(decoder_in), |decode| {
+            decode(black_box(&bytes), black_box(&mut values));
+        })
+    })
 }
 
-/// The decoder compiled for a set of this CPU.
-// TODO: decode 16 codes at once in AVX-512, timed on a CPU that has it.
-fn decoder_in(on: Runnable) -> Decode {
-    match on.set() {
+/// The decoder compiled for a set of this CPU, unless that of an earlier set serves it too.
+fn decoder_in(on: Runnable) -> Option<Decode> {
+    Some(match on.set() {
         InstructionSet::Portable => plain,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => |bytes, out| {
-            // SAFETY: the CPU has AVX2 and F16C.
-            unsafe { f16c::decode(bytes, out) }
+        InstructionSet::X86(set) => match set {
+            X86::Avx2 => |bytes, out| {
+                // SAFETY: the CPU has AVX2 and F16C.
+                unsafe { f16c::decode(bytes, out) }
+            },
+            X86::Avx512 => |bytes, out| {
+                // SAFETY: the CPU has AVX-512.
+                unsafe { avx512::decode(bytes, out) }
+            },
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
-    }
+    })
 }
 
 /// Decodes a value at a time.

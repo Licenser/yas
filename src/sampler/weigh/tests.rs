@@ -1,4 +1,4 @@
-use super::{one, weigh_in};
+use super::{kernel_in, one};
 use crate::instructions::Runnable;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -22,8 +22,11 @@ proptest! {
     #[test]
     fn many_tokens_weigh_what_each_does_alone(logits in logits(), temperature in 0.05_f32..=2.0) {
         for on in Runnable::all() {
+            let Some(kernel) = kernel_in(*on) else {
+                continue;
+            };
             let mut candidates: Vec<(f32, u32)> = logits.iter().copied().zip(0..).collect();
-            weigh_in(*on, &mut candidates, 0.0, temperature);
+            kernel(&mut candidates, 0.0, temperature);
             let bits = candidates.iter().map(|&(weight, id)| (weight.to_bits(), id));
             let alone = logits.iter().map(|&logit| one(logit, 0.0, temperature).to_bits()).zip(0..);
             prop_assert!(bits.eq(alone), "{}", on.set());

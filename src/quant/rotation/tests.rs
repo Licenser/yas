@@ -1,4 +1,4 @@
-use super::{Kernel, TURNED, kernel, portable};
+use super::{Kernel, TURNED, kernel_in, portable};
 use crate::instructions::Runnable;
 use proptest::array::{uniform4, uniform32};
 use proptest::collection::vec;
@@ -15,7 +15,9 @@ proptest! {
             runs.concat().into_iter().map(f32::to_bits).collect::<Vec<_>>()
         };
         for on in Runnable::all() {
-            prop_assert_eq!(by(kernel(*on)), by(portable), "{}", on.set());
+            if let Some(kernel) = kernel_in(*on) {
+                prop_assert_eq!(by(kernel), by(portable), "{}", on.set());
+            }
         }
     }
 }

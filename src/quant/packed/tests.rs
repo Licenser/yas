@@ -1,4 +1,5 @@
 use super::{Kernels, Packed, RUN, SHARED, Side};
+use crate::instructions::Runnable;
 use crate::model_files::NumberFormat;
 use crate::quant::dequantize;
 use crate::quant::fixture::drawn_packed;
@@ -82,11 +83,14 @@ proptest! {
         for (side, want) in [Side::Up, Side::Down].into_iter().zip(weights(&expert, shape)) {
             let packed = Packed::new(side, shape).unwrap();
             prop_assert!(packed.may_take(expert.len()));
-            let mut plain = vec![0xFF; packed.unpacked()];
-            packed.write(&expert, packed.unit_bytes(&expert).unwrap(), Kernels::PLAIN, &mut plain);
             let mut blocks = vec![0xFF; packed.unpacked()];
             packed.unpack(&expert, &mut blocks).unwrap();
-            prop_assert!(plain == blocks, "{:?} differs in vectors", side);
+            for on in Runnable::all() {
+                let Some(kernels) = Kernels::compiled(*on) else { continue };
+                let mut same = vec![0xFF; packed.unpacked()];
+                packed.write(&expert, packed.unit_bytes(&expert).unwrap(), kernels, &mut same);
+                prop_assert!(same == blocks, "{:?} differs in {}", side, on.set());
+            }
             let mut got = vec![f32::NAN; want.len()];
             dequantize(NumberFormat::MXFP4, &blocks, &mut got).unwrap();
             let bits = |x: &[f32]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();

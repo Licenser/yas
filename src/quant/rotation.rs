@@ -3,12 +3,17 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 #[cfg(test)]
 mod tests;
 
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest;
+use std::hint::black_box;
+use std::sync::OnceLock;
 
 /// Values that are rotated together.
 pub const TURNED: usize = 128;
@@ -34,25 +39,42 @@ pub enum Rounding {
 pub fn rotate(values: &mut [f32]) {
     let (runs, rest) = values.as_chunks_mut::<TURNED>();
     assert!(rest.is_empty(), "whole runs of {TURNED} values");
-    kernel(Runnable::latest())(runs);
+    kernel()(runs);
 }
 
 /// Rotates each run.
 type Kernel = fn(&mut [[f32; TURNED]]);
 
-/// The kernel compiled for a set of this CPU.
-fn kernel(on: Runnable) -> Kernel {
-    match on.set() {
+/// The quickest kernel on this CPU.
+fn kernel() -> Kernel {
+    static QUICKEST: OnceLock<Kernel> = OnceLock::new();
+    *QUICKEST.get_or_init(|| {
+        let mut runs = [[1.0; TURNED]; 32];
+        let forms = Runnable::forms(kernel_in);
+        quickest::raced("rotating tokens", &forms, |kernel| {
+            kernel(black_box(&mut runs));
+            runs.as_flattened_mut().fill(1.0);
+        })
+    })
+}
+
+/// The kernel compiled for a set of this CPU, unless that of an earlier set serves it too.
+fn kernel_in(on: Runnable) -> Option<Kernel> {
+    Some(match on.set() {
         InstructionSet::Portable => portable,
         #[cfg(target_arch = "x86_64")]
-        InstructionSet::X86(
-            // TODO: AVX-512.
-            X86::Avx2 | X86::AvxVnni | X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi,
-        ) => |runs| {
-            // SAFETY: the CPU has AVX2.
-            unsafe { avx2::rotate(runs) }
+        InstructionSet::X86(set) => match set {
+            X86::Avx2 => |runs| {
+                // SAFETY: the CPU has AVX2.
+                unsafe { avx2::rotate(runs) }
+            },
+            X86::Avx512 => |runs| {
+                // SAFETY: the CPU has AVX-512.
+                unsafe { avx512::rotate(runs) }
+            },
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
-    }
+    })
 }
 
 /// The kernel for any CPU.

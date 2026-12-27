@@ -1,12 +1,16 @@
 //! Kernels over activation vectors.
 
+mod dots;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use dots::dots;
 
 /// Partial sums kept apart, so the loop runs in vector registers.
 const LANES: usize = 16;
 
 /// The dot product of `a` and `b`, which have the same length.
+// TODO: take the scores of attention on the CPU by `dots`.
 #[must_use]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -18,8 +22,13 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
             *lane += a * b;
         }
     }
+    ended(lanes, a_rest, b_rest)
+}
+
+/// The sum of the `lanes` and of the products of what is left of two vectors.
+fn ended(lanes: [f32; LANES], a: &[f32], b: &[f32]) -> f32 {
     let mut sum: f32 = lanes.iter().sum();
-    for (a, b) in a_rest.iter().zip(b_rest) {
+    for (a, b) in a.iter().zip(b) {
         sum += a * b;
     }
     sum

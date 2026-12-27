@@ -1,97 +1,28 @@
-//! The products in AVX2 vectors, in two forms of which the quicker on this CPU is taken.
+//! The products in AVX2 vectors, in two forms.
 
 mod eight;
 mod sixteen;
 
-use super::product::{ACROSS, Kernel, LARGEST, TilesTimed, Tokens, Windows, inverse};
-use super::{CODEBOOKS, Rate, SIDE, SUMMED, TURNED};
-use crate::quickest::{Compared, Quickest};
-use crate::tokens::TokenCount;
+use super::product::{Kernel, LARGEST, Windows, inverse};
+use super::{SIDE, TURNED};
 use std::arch::x86_64::{
     __m256, __m256i, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadu_si128, _mm_setr_epi8, _mm256_andnot_ps,
     _mm256_broadcastsi128_si256, _mm256_castps256_ps128, _mm256_cvtps_epi32, _mm256_extractf128_ps,
     _mm256_loadu_ps, _mm256_max_ps, _mm256_mul_ps, _mm256_packs_epi32, _mm256_permute4x64_epi64,
     _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8, _mm256_storeu_ps, _mm256_storeu_si256,
 };
-use std::hint::black_box;
-use std::sync::OnceLock;
-use std::time::Instant;
 
 /// The kernels, for a CPU with AVX2: with eight windows of a tile in a vector, and with 16.
-pub(super) const KERNELS: [Kernel; 2] = [
-    |rate, tiles, tokens, out| {
+pub(super) const KERNELS: [(Windows, Kernel); 2] = [
+    (Windows::Eight, |rate, tiles, tokens, out| {
         // SAFETY: the CPU has AVX2.
         unsafe { eight::products(rate, tiles, tokens, out) }
-    },
-    |rate, tiles, tokens, out| {
+    }),
+    (Windows::Sixteen, |rate, tiles, tokens, out| {
         // SAFETY: the CPU has AVX2.
         unsafe { sixteen::products(rate, tiles, tokens, out) }
-    },
+    }),
 ];
-
-/// Counts of tokens less than twice apart are timed as one, and all from the last on.
-const COUNTS: usize = 4;
-
-/// Which of the [`KERNELS`] is the quickest here, by the tiles' rate and the count of tokens, and what they took.
-static QUICKEST: [[OnceLock<(usize, Quickest<2>)>; COUNTS]; CODEBOOKS.len()] =
-    [const { [const { OnceLock::new() }; COUNTS] }; CODEBOOKS.len()];
-
-/// The quickest of the [`KERNELS`] here for tiles at `rate` with `count` tokens.
-pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
-    let power = count.checked_ilog2().unwrap_or(0) as usize;
-    let power = power.min(COUNTS - 1);
-    let known = &QUICKEST[rate.index()][power];
-    let (quickest, _) = known.get_or_init(|| quickest(&KERNELS, rate, 1 << power));
-    KERNELS[*quickest]
-}
-
-/// The latest times of the [`KERNELS`], for every rate and count of tokens that was timed.
-pub(super) fn compared() -> Vec<Compared<TilesTimed, Windows>> {
-    let rates = Rate::all().zip(&QUICKEST);
-    let known = rates.flat_map(|(rate, counts)| {
-        let known = counts.iter().filter_map(OnceLock::get);
-        known.map(move |(_, ways)| (rate, ways))
-    });
-    known
-        .flat_map(|(rate, ways)| {
-            let of = move |tokens| TilesTimed {
-                rate,
-                tokens: TokenCount::of(tokens),
-            };
-            ways.compared([Windows::Eight, Windows::Sixteen], of)
-        })
-        .collect()
-}
-
-/// Which of `kernels` is the quickest for tiles at `rate` with `count` tokens, by the times of a row of them, which
-/// come with it.
-fn quickest(kernels: &[Kernel; 2], rate: Rate, count: usize) -> (usize, Quickest<2>) {
-    // Runs in the row: enough that what a call costs beside its tiles counts for little.
-    const RUNS: usize = 8;
-    // How often each goes before it is timed, which has its code and its memory in the cache.
-    const BEFORE: usize = 4;
-    let tokens = Tokens::new(&vec![1.0; count * RUNS * TURNED], RUNS * TURNED);
-    let tiles = vec![0; 2 * ACROSS * RUNS * rate.tile_bytes()];
-    let mut out = vec![0.0; SUMMED * count];
-    let mut multiply = |way: usize| kernels[way](rate, &tiles, &tokens, black_box(&mut out));
-    (0..BEFORE)
-        .flat_map(|_| 0..kernels.len())
-        .for_each(&mut multiply);
-    let mut ways = Quickest::<2>::default();
-    loop {
-        let run = ways.pick(count);
-        if !run.timed {
-            tracing::debug!(
-                "STQ at {rate:?} with {count} tokens: kernel {} is the quickest",
-                run.way
-            );
-            return (run.way, ways);
-        }
-        let started = Instant::now();
-        multiply(run.way);
-        ways.learn(run, started.elapsed());
-    }
-}
 
 /// Rounds a `run` of a token into `values` and gives its scale.
 #[target_feature(enable = "avx2")]
@@ -131,7 +62,7 @@ pub(super) fn rounded(run: &[f32; TURNED], values: &mut [i16; TURNED]) -> f32 {
 /// The sum of each half of `sums`, its first two lanes and its last two first.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn rows(sums: __m256) -> [f32; 2] {
+pub(super) fn rows(sums: __m256) -> [f32; 2] {
     [
         _mm256_castps256_ps128(sums),
         _mm256_extractf128_ps::<1>(sums),
