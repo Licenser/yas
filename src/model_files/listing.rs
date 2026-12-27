@@ -241,6 +241,19 @@ impl From {
     }
 }
 
+/// Where the rows `own` of those that `picked` names, one run after another, lie.
+fn among(picked: &[Range<usize>], own: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    let runs = picked.iter().scan(0, |end, run| {
+        let start = *end;
+        *end += run.len();
+        Some((start, run))
+    });
+    runs.filter_map(move |(start, run)| {
+        let held = own.start.max(start)..own.end.min(start + run.len());
+        (!held.is_empty()).then(|| run.start + held.start - start..run.start + held.end - start)
+    })
+}
+
 /// Why a tensor cannot be put together as a naming scheme says.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MakeError {
@@ -304,14 +317,17 @@ impl Listing {
         if let Some(Placed {
             kind,
             shape,
-            from: From::Made(Recipe::Interleaved { of, held, .. }),
+            from: From::Made(Recipe::Interleaved { of, held, rows }),
         }) = first
         {
-            let has = |rows: &Range<usize>| rows.end <= of.shape()[0];
+            let all: usize = rows.iter().map(Range::len).sum();
+            let has = |own: &Range<usize>| own.end <= all;
             if let Some((other, _)) = (runs.iter()).find(|run| run.0 != runs[0].0 || !has(&run.1)) {
                 return Err(MakeError::Rows((*other).to_owned()));
             }
-            let rows: Vec<_> = runs.iter().map(|(_, rows)| rows.clone()).collect();
+            let rows: Vec<_> = (runs.iter())
+                .flat_map(|(_, own)| among(rows, own.clone()))
+                .collect();
             let total: usize = rows.iter().map(Range::len).sum();
             let (kind, shape) = (*kind, Shape::from(vec![shape.dims()[0], total as u64]));
             let (of, held) = (Arc::clone(of), held.clone());

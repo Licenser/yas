@@ -440,11 +440,21 @@ fn packed_matrices_are_told_as_the_blocks_of_their_parts() {
         assert_eq!(pick(&runs), Err(refused));
     }
     pick(&[("both.0", 7..130), ("both.0", 2..4)]).unwrap();
+    let mut again = Listing::default();
+    let mut pick = |runs: &[_]| again.rows("t".into(), &picked, runs);
+    let refused = MakeError::Rows("t".to_owned());
+    assert_eq!(pick(&[("t", 0..126)]), Err(refused));
+    pick(&[("t", 122..125), ("t", 1..2)]).unwrap();
+    let row = 2 * NumberFormat::T4_K.layout().bytes;
+    let rows = |rows: std::ops::Range<usize>| &parts[0][0][rows.start * row..rows.end * row];
+    model.tensors = again;
+    assert!(
+        *model.tensor("t").unwrap().bytes() == [rows(129..130), rows(2..4), rows(8..9)].concat()
+    );
     model.tensors = picked;
     let got = model.tensor("t").unwrap();
-    let row = 2 * NumberFormat::T4_K.layout().bytes;
     assert_eq!(got.shape.dims(), [512, 125]);
-    assert!(*got.bytes() == [&parts[0][0][7 * row..], &parts[0][0][2 * row..4 * row]].concat());
+    assert!(*got.bytes() == [rows(7..130), rows(2..4)].concat());
 }
 
 /// A packed matrix is refused where its parts do not make it up, or their tables are of no format of yas's.
