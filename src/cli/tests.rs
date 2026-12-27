@@ -398,17 +398,17 @@ fn f16_products_are_asked_for() {
     assert!(asked(&["yas", "run", "--f16-products"]));
 }
 
-/// Ada's own kernels run only where they are asked for.
+/// Ada's own kernels run only where they are asked for, and multiply in FP8 only where that is asked for too.
 #[test]
 fn adas_kernels_are_asked_for() {
     let asked = |args: &[&str]| {
-        options(Cli::try_parse_from(args).unwrap())
-            .asked()
-            .on_ada
-            .kernels
+        let asked = options(Cli::try_parse_from(args).unwrap()).asked();
+        (asked.on_ada.kernels, asked.on_ada.fp8_products)
     };
-    assert!(!asked(&["yas", "run"]));
-    assert!(asked(&["yas", "run", "--ada"]));
+    assert_eq!(asked(&["yas", "run"]), (false, false));
+    assert_eq!(asked(&["yas", "run", "--ada"]), (true, false));
+    let both = ["yas", "run", "--ada", "--fp8-products"];
+    assert_eq!(asked(&both), (true, true));
 }
 
 /// Keys and values are kept as the model does by default unless a precision is named.

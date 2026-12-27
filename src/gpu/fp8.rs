@@ -1,0 +1,221 @@
+//! Products in FP8 (E4M3) on the tensor cores: the rows of matrices and tokens each as a power of two times the values that
+//! FP8 holds nearest theirs, the least power that keeps the largest within 448.
+
+#[cfg(test)]
+mod tests;
+
+use super::{
+    Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Slice,
+    ViewMut,
+};
+use crate::backend::Fp8;
+use crate::quant::WeightType;
+use half::f16;
+
+/// Rows in FP8, one after another.
+pub(super) struct Fp8Rows {
+    /// Each value's code.
+    pub(super) codes: Buffer<u8>,
+    /// What each row's values are times.
+    pub(super) scales: Buffer<f32>,
+}
+
+/// The rows of matrices and of tokens that a launch on the tensor cores multiplies.
+pub(super) enum LongRows<'r> {
+    Halves {
+        weights: &'r Slice<f16>,
+        x: &'r Slice<f16>,
+    },
+    Fp8 {
+        weights: &'r Fp8Rows,
+        x: &'r Fp8Rows,
+    },
+}
+
+impl LongRows<'_> {
+    /// The values of the matrices, and those of the tokens.
+    pub(super) fn values(&self) -> [usize; 2] {
+        match self {
+            Self::Halves { weights, x } => [weights.len(), x.len()],
+            Self::Fp8 { weights, x } => [weights.codes.len(), x.codes.len()],
+        }
+    }
+}
+
+impl Fp8Rows {
+    /// Room for `rows` rows of `cols` values.
+    ///
+    /// # Safety
+    ///
+    /// Every row is written before it is read.
+    unsafe fn unwritten(gpu: &Gpu, rows: usize, cols: usize) -> Result<Self, GpuError> {
+        // SAFETY: as the caller ensures.
+        let (codes, scales) = unsafe { (gpu.unwritten(rows * cols)?, gpu.unwritten(rows)?) };
+        Ok(Self { codes, scales })
+    }
+
+    /// The rows of `cols` values of `halves`, each value rounded.
+    fn of_halves(
+        gpu: &Gpu,
+        kernels: &Fp8<Kernel>,
+        halves: &Slice<f16>,
+        cols: usize,
+    ) -> Result<Self, GpuError> {
+        // SAFETY: the kernel writes every row.
+        let mut rows = unsafe { Self::unwritten(gpu, halves.len() / cols, cols) }?;
+        let (codes, scales) = (
+            &mut rows.codes.slice_mut(..),
+            &mut rows.scales.slice_mut(..),
+        );
+        round_halves(gpu, kernels, halves, codes, scales)?;
+        Ok(rows)
+    }
+
+    /// The rows of `matrices` for `tokens` tokens, each matrix's from a multiple of `tile` rows on, after those of the
+    /// one before: the values of MXFP8 as they are, those of the other types rounded from f16.
+    fn of_matrices(
+        gpu: &Gpu,
+        kernels: &Fp8<Kernel>,
+        matrices: &[&GpuMatrix],
+        tokens: usize,
+        tile: usize,
+    ) -> Result<Self, GpuError> {
+        let end = |from: usize, matrix: &&GpuMatrix| from.next_multiple_of(tile) + matrix.rows();
+        let rows = matrices.iter().fold(0, end);
+        let cols = matrices[0].cols();
+        // SAFETY: the kernels write every row that a product reads.
+        let mut all = unsafe { Self::unwritten(gpu, rows, cols) }?;
+        let mut done = 0;
+        for matrix in matrices {
+            let to = end(done, matrix);
+            let from = to - matrix.rows();
+            let codes = &mut all.codes.slice_mut(from * cols..to * cols);
+            let scales = &mut all.scales.slice_mut(from..to);
+            if matrix.row_type() == WeightType::MXFP8 {
+                let kernel = &kernels.from_mxfp8;
+                let bytes = matrix.bytes();
+                let width = i32::try_from(cols).map_err(|_| GpuError::TooLarge { rows, cols })?;
+                let config = a_block_a_row(matrix.rows(), cols)?;
+                let mut launch = gpu.launcher(&kernel.function);
+                launch.arg(codes).arg(scales).arg(&bytes).arg(&width);
+                gpu.timed(kernel.name, matrix.at.len(), || {
+                    // SAFETY: a block reads a row of the matrix, in MXFP8, and writes as many codes and a scale.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })?;
+            } else {
+                let halves = GpuMatrix::decoded(gpu, &[matrix], tokens, 1)?;
+                round_halves(gpu, kernels, &halves, codes, scales)?;
+            }
+            done = to;
+        }
+        Ok(all)
+    }
+}
+
+/// A launch with a block to each of `rows` rows of `cols` values.
+fn a_block_a_row(rows: usize, cols: usize) -> Result<LaunchConfig, GpuError> {
+    let blocks = u32::try_from(rows).map_err(|_| GpuError::TooLarge { rows, cols })?;
+    Ok(LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (HALF_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+/// Queues the rounding of `halves` into a row of `codes` for each of `scales`.
+fn round_halves(
+    gpu: &Gpu,
+    kernels: &Fp8<Kernel>,
+    halves: &Slice<f16>,
+    codes: &mut ViewMut<u8>,
+    scales: &mut ViewMut<f32>,
+) -> Result<(), GpuError> {
+    let (rows, cols) = (scales.len(), halves.len() / scales.len());
+    assert!(cols.is_multiple_of(8), "whole runs of a thread");
+    assert_eq!(
+        [halves.len(), codes.len()],
+        [rows * cols; 2],
+        "a code a value"
+    );
+    let config = a_block_a_row(rows, cols)?;
+    let width = i32::try_from(cols).map_err(|_| GpuError::TooLarge { rows, cols })?;
+    let mut launch = gpu.launcher(&kernels.from_half.function);
+    launch.arg(codes).arg(scales).arg(halves).arg(&width);
+    gpu.timed(kernels.from_half.name, halves.num_bytes(), || {
+        // SAFETY: a block reads a row of `halves` and writes as many codes and a scale.
+        unsafe { launch.launch(config) }?;
+        Ok(())
+    })
+}
+
+impl Gpu {
+    /// The kernels of products in FP8 where the GPU has them and [may](Gpu::with_fp8_products) round so, loaded when
+    /// first asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot load them.
+    pub(super) fn fp8(&self) -> Result<Option<&Fp8<Kernel>>, GpuError> {
+        if !self.fp8_products {
+            return Ok(None);
+        }
+        if let Some(kernels) = self.fp8.get() {
+            return Ok(kernels.as_ref());
+        }
+        let load = |kernels: Fp8| {
+            kernels.load(
+                |entry| self.kernels.kernel(entry),
+                |entry, bytes| self.kernels.kernel_sharing(entry, bytes),
+            )
+        };
+        let kernels = self.backend().fp8().map(load).transpose()?;
+        Ok(self.fp8.get_or_init(|| kernels).as_ref())
+    }
+
+    /// Queues the products of the f16 tokens `x` with `matrices`, all of `cols` columns and each one's rows from a multiple
+    /// of `tile` on, into `outs` as [`Gpu::rows_products`] does, both rounded to FP8.
+    // TODO: keep the tokens' FP8 rows for the next matrices that read the same tokens.
+    pub(super) fn products_in_fp8(
+        &self,
+        kernels: &Fp8<Kernel>,
+        (matrices, tile): (&[&GpuMatrix], usize),
+        x: &Slice<f16>,
+        outs: &mut [&mut Slice<f32>],
+        [cols, tokens]: [usize; 2],
+    ) -> Result<(), GpuError> {
+        let rows = LongRows::Fp8 {
+            weights: &Fp8Rows::of_matrices(self, kernels, matrices, tokens, tile)?,
+            x: &Fp8Rows::of_halves(self, kernels, x, cols)?,
+        };
+        let multiply = (&kernels.multiply, kernels.shared);
+        self.rows_products(multiply, &rows, outs, [cols, tokens])
+    }
+}
+
+impl GpuMatrix {
+    /// [`GpuMatrix::products_in_half`], in FP8 where the GPU [may](Gpu::with_fp8_products) round so.
+    ///
+    /// # Errors
+    ///
+    /// As [`GpuMatrix::products_in_half`].
+    ///
+    /// # Panics
+    ///
+    /// As [`GpuMatrix::products_in_half`].
+    pub(crate) fn products_from_half(
+        gpu: &Gpu,
+        matrices: &[&Self],
+        x: &Slice<f16>,
+        outs: &mut [&mut Slice<f32>],
+    ) -> Result<(), GpuError> {
+        let Some(kernels) = gpu.fp8()? else {
+            return Self::products_in_half(gpu, matrices, x, outs);
+        };
+        assert_eq!(matrices.len(), outs.len(), "an output for each matrix");
+        let cols = matrices[0].cols();
+        assert!(matrices.iter().all(|m| m.cols() == cols), "one width");
+        let rows = (matrices, HALF_GEMM_TILE as usize);
+        gpu.products_in_fp8(kernels, rows, x, outs, [cols, x.len() / cols])
+    }
+}

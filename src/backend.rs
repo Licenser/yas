@@ -126,6 +126,9 @@ pub(crate) trait Backend: Sync {
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
 
+    /// The products of matrices and tokens rounded to FP8, in place of those in f16, where the architecture has them.
+    fn fp8(&self) -> Option<Fp8>;
+
     /// The products of matrices in STQ.
     fn stq(&self) -> Stq;
 
@@ -1363,6 +1366,34 @@ impl<K> Many<K> {
                 self.in_half(kind, tokens, cols)
             }
         }
+    }
+}
+
+/// The kernels that round rows to FP8 and multiply them so.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fp8<K = Entry> {
+    /// Rounds rows of f16.
+    pub(crate) from_half: K,
+    /// Takes the rows of a matrix in MXFP8, which are in FP8 but for their scales.
+    pub(crate) from_mxfp8: K,
+    /// As [`Many::Decoded`] multiplies.
+    pub(crate) multiply: K,
+    pub(crate) shared: u32,
+}
+
+impl Fp8 {
+    /// The kernels with what `load` makes of each, and `sharing` of each that takes shared memory.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+        sharing: impl Fn(Entry, u32) -> Result<L, E>,
+    ) -> Result<Fp8<L>, E> {
+        Ok(Fp8 {
+            from_half: load(self.from_half)?,
+            from_mxfp8: load(self.from_mxfp8)?,
+            multiply: sharing(self.multiply, self.shared)?,
+            shared: self.shared,
+        })
     }
 }
 

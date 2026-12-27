@@ -313,7 +313,7 @@ fn together(
             let rounded = x.int8_rows(gpu, first.cols(), rounding)?;
             gpu.one_row_int8_products(&on, &rounded, tokens, &mut each)?;
         }
-        (None, Some(halves)) => GpuMatrix::products_in_half(gpu, &on, halves, &mut each)?,
+        (None, Some(halves)) => GpuMatrix::products_from_half(gpu, &on, halves, &mut each)?,
         (None, None) => unreachable!("a launch of several matrices reads int8 or f16 rows"),
     }
     Ok(outs)

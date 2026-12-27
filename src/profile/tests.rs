@@ -125,7 +125,10 @@ fn options_tell_no_paths() {
         cache_ram: None,
         cache_precision: None,
         f16_products: true,
-        on_ada: OnAda { kernels: true },
+        on_ada: OnAda {
+            kernels: true,
+            fp8_products: true,
+        },
         rounded_connections: false,
         #[cfg(feature = "share-weights")]
         shared_weights: Some(secret.into()),
@@ -137,6 +140,7 @@ fn options_tell_no_paths() {
     assert_eq!(told["expert_profile"], true);
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
     assert_eq!(told["ada"], true);
+    assert_eq!(told["fp8_products"], true);
     let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
     assert_eq!(told["drafts"], drafts);
 }

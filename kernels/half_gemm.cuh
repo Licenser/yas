@@ -14,12 +14,21 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);
 }
 
+// The products of a fragment of 16 columns in f16.
+template <Architecture Arch>
+struct HalfColumns {
+    __device__ __forceinline__ static void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+        Arch::mma_f16(c, a, b0, b1);
+    }
+};
+
 // TODO: split a launch's columns among the multiprocessors its tiles leave idle: few tiles take their columns' time.
 // Block (128 rows, 128 tokens) of 4 warps, 64 x 64 each, two blocks a multiprocessor: products of the f16 rows `w`
 // with the tokens' f16 rows in `x`, 32 columns a step, the steps' tiles copied ahead through a ring in shared memory.
 // `row_at(first_row, r)` names the row of `w` that is row `r` of the block, and `put(sums, first_row, first_token, count)`
 // takes each lane's sums: `sums[mt][nt][2 * h + k]` of 16 tokens' steps `mt`, 8 rows' steps `nt`, half `h` and row `k`.
-template <Architecture Arch>
+// `Columns` multiplies the fragments, which may hold other values in the place of f16.
+template <Architecture Arch, typename Columns = HalfColumns<Arch>>
 __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x, int rows, int cols, int tokens,
                                                const auto& row_at, const auto& put) {
     // Stages of the ring of tiles in shared memory, halves in each tile, and chunks of it each thread copies.
@@ -103,8 +112,8 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
                 for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
-                        Arch::mma_f16(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
-                                      b[slice][nt / 2][2 * (nt % 2) + 1]);
+                        Columns::add(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
+                                     b[slice][nt / 2][2 * (nt % 2) + 1]);
                     }
                 }
             }
@@ -134,11 +143,17 @@ __device__ __forceinline__ int matrix_of(const HalfOuts& of, int row) {
     return m;
 }
 
-// half_gemm_sums of the matrices `of` with `all` rows, each one's written to its output, a token's products after
-// another's.
-template <Architecture Arch>
+// The factor of rows and tokens that hold their own values.
+struct Unscaled {
+    __device__ __forceinline__ float operator()(int) const { return 1.0f; }
+};
+
+// half_gemm_sums of the matrices `of` with `all` rows, each one's times the factors of its row and its token written to
+// its output, a token's products after another's.
+template <Architecture Arch, typename Columns = HalfColumns<Arch>, typename Factor = Unscaled>
 __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, const HalfOuts& of, int all, int cols,
-                                                int tokens) {
+                                                int tokens, const Factor& row_factor = {},
+                                                const Factor& token_factor = {}) {
     // Past its matrix's last row a block loads rows from the first on, as blocks that all load one row wait for each other.
     const auto row_at = [&](int first_row, int r) {
         const int m = matrix_of(of, first_row), first = of.first[m], rows = of.rows[m];
@@ -151,14 +166,22 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
         // A lane's two neighbouring outputs of a token as one 8-byte store where the rows keep them aligned.
         const int g = lane / 4, t = lane % 4;
         const bool pairs = rows % 2 == 0;
+        float by_row[8][2];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            by_row[i / 2][i % 2] = row_factor(of.first[m] + min(wn + i / 2 * 8 + 2 * t + i % 2, rows - 1));
+        }
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
+            const float by_token[2] = {token_factor(first_token + min(wm + mt * 16 + g, count - 1)),
+                                       token_factor(first_token + min(wm + mt * 16 + g + 8, count - 1))};
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int r = wm + mt * 16 + g + 8 * h, n = wn + nt * 8 + 2 * t;
-                    const float first = acc[mt][nt][2 * h], second = acc[mt][nt][2 * h + 1];
+                    const float first = acc[mt][nt][2 * h] * by_row[nt][0] * by_token[h];
+                    const float second = acc[mt][nt][2 * h + 1] * by_row[nt][1] * by_token[h];
                     float* to = of.out[m] + static_cast<size_t>(first_token + r) * rows + n;
                     if (r >= count || n >= rows) {
                         continue;
@@ -175,5 +198,5 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             }
         }
     };
-    half_gemm_sums<Arch>(w, x, all, cols, tokens, row_at, put);
+    half_gemm_sums<Arch, Columns>(w, x, all, cols, tokens, row_at, put);
 }

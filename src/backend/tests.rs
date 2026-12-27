@@ -125,6 +125,19 @@ fn adas_own_kernels_run_only_where_asked_for() {
     assert!(own.iter().all(|build| !theirs.contains(build)), "{own:?}");
 }
 
+/// Only an Ada card asked for its own kernels multiplies in FP8, in blocks of the shared memory that f16 takes.
+#[cfg(feature = "cuda")]
+#[test]
+fn fp8_products_come_with_adas_own_kernels() {
+    let fp8 = Ada { own: true }.fp8().expect("products in FP8");
+    let Many::Decoded { shared, .. } = *Ampere.product(WeightType::BF16).many() else {
+        panic!("products in f16");
+    };
+    assert_eq!(fp8.shared, shared);
+    let others: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada { own: false }, &Blackwell];
+    assert!(others.iter().all(|backend| backend.fp8().is_none()));
+}
+
 /// Every choice of blocks for a prompt's experts of few tokens has the threads that its tables need.
 #[cfg(feature = "cuda")]
 #[test]

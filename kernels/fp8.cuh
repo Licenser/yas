@@ -85,8 +85,7 @@ struct E4m3InHardware {
     __device__ __forceinline__ static void round_eight(float (&x)[4][2], float scale, float inverse) {
 #pragma unroll
         for (float(&two)[2] : x) {
-            const float2 near = make_float2(two[0] * inverse, two[1] * inverse);
-            const float2 values = __half22float2(halves(__nv_cvt_float2_to_fp8x2(near, __NV_SATFINITE, __NV_E4M3)));
+            const float2 values = __half22float2(halves(codes(make_float2(two[0] * inverse, two[1] * inverse))));
             two[0] = values.x * scale;
             two[1] = values.y * scale;
         }
@@ -100,6 +99,11 @@ struct E4m3InHardware {
 
     __device__ __forceinline__ static __half half(unsigned code) {
         return __low2half(halves(static_cast<__nv_fp8x2_storage_t>(code)));
+    }
+
+    // The codes of the values nearest two floats, the first's in the low byte.
+    __device__ __forceinline__ static __nv_fp8x2_storage_t codes(float2 x) {
+        return __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
     }
 
     // The values of two codes, that of the low byte first.

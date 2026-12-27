@@ -7,7 +7,7 @@ use super::Ampere as Forms;
 use super::ampere::OnBlackwell as Forms;
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
+    DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
 use crate::gpu::Bytes;
@@ -141,6 +141,11 @@ impl Backend for Blackwell {
 
     fn qwen4(&self) -> Qwen4 {
         Forms.qwen4()
+    }
+
+    fn fp8(&self) -> Option<Fp8> {
+        // TODO: multiply in FP8 with a scale for each 32 columns, which the tensor cores of 12.x take.
+        None
     }
 
     fn stq(&self) -> Stq {

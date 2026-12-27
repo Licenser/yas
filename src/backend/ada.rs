@@ -4,15 +4,15 @@
 #[cfg(test)]
 mod tests;
 
-use super::ampere::ATTEND_SHARED;
+use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
+    DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
-use crate::kernels::ada::deepseek;
+use crate::kernels::ada::{deepseek, matrix};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -151,6 +151,18 @@ impl Backend for Ada {
 
     fn qwen4(&self) -> Qwen4 {
         Ampere.qwen4()
+    }
+
+    fn fp8(&self) -> Option<Fp8> {
+        // TODO: time FP8 against f16 on an Ada card by type and tokens, and against the int8 tiles of the types that
+        // have no products in f16.
+        // TODO: multiply Qwen4's projections of long passes in FP8 too, which `kernels/qwen4.cuh` sums from f16.
+        self.own.then_some(Fp8 {
+            from_half: matrix::HALF_TO_FP8,
+            from_mxfp8: matrix::MXFP8_TO_FP8,
+            multiply: matrix::FP8_GEMM,
+            shared: DECODED_SHARED,
+        })
     }
 
     fn stq(&self) -> Stq {

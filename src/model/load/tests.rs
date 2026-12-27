@@ -494,6 +494,35 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
     assert_eq!(holding("ffn.0.weight", in_stq, &[256, 128]), Answer::Acts);
 }
 
+/// A dense matrix that an Ada card multiplies long passes with in f16 can multiply them in FP8; experts, routers,
+/// embeddings and matrices for int8 tiles alone cannot.
+#[cfg(feature = "cuda")]
+#[test]
+fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
+    let acts = |name: &str, kind: NumberFormat| {
+        let layout = kind.layout();
+        let bytes = vec![0; 256 * 128 / layout.block * layout.bytes];
+        let files = model(&[], &[spec(name, kind, &[256, 128], bytes)]);
+        super::fp8_products([&files].into_iter()) == Answer::Acts
+    };
+    for kind in [
+        NumberFormat::BF16,
+        NumberFormat::MXFP8,
+        NumberFormat::Q8_0,
+        NumberFormat::T4_K,
+    ] {
+        assert!(acts("blk.0.ffn_up_shexp.weight", kind), "{kind:?}");
+        for name in [
+            "blk.0.ffn_gate_inp.weight",
+            "token_embd.weight",
+            "blk.0.ffn_up_exps.weight",
+        ] {
+            assert!(!acts(name, kind), "{name} in {kind:?}");
+        }
+    }
+    assert!(!acts("blk.0.ffn_up_shexp.weight", NumberFormat::MXFP4));
+}
+
 /// The weights fit up to the last byte that the pass on the first card and the spare memory of the others
 /// leave, and a card with less than that takes nothing from what the others hold.
 #[test]

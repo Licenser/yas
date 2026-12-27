@@ -2,11 +2,11 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, IQ3_S_TABLES,
-    Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
-    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
-    wider, write_reads,
+    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
+    IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4,
+    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix,
+    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
+    row_and_tiles, wider, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -19,7 +19,7 @@ const DECODED_FROM: usize = 1024;
 
 /// Bytes of shared memory a block of `half_gemm` takes: a ring of three steps' tiles of 128 tokens
 /// and 128 rows, 32 f16 columns a step.
-const DECODED_SHARED: u32 = 3 * 2 * 128 * 32 * 2;
+pub(super) const DECODED_SHARED: u32 = 3 * 2 * 128 * 32 * 2;
 
 /// Products of a row with a token from which each of `ROW_FORMS` outruns the one before, timed on an A40 with BF16.
 const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
@@ -468,6 +468,10 @@ macro_rules! forms {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$group
+            }
+
+            fn fp8(&self) -> Option<Fp8> {
+                None
             }
 
             fn stq(&self) -> Stq {

@@ -18,7 +18,7 @@ use crate::engine::{Counted, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
-use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
+use crate::gpu::{Bytes, Gpu, GpuError, Ordinal, multiplies_in_fp8};
 use crate::host;
 use crate::lookup::remembered::Remembered;
 use crate::lora::{LoraError, Loras};
@@ -27,8 +27,10 @@ use crate::model_files::{
 };
 use crate::nemochonk;
 use crate::progress::{LoadProgress, Phase};
+use crate::quant::WeightType;
 use crate::qwen4;
 use crate::settings;
+use crate::tensors::of_experts;
 use crate::tokens::TokenCount;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -254,11 +256,11 @@ impl Architecture {
     }
 
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any, and its answer
-    /// on [`Asked::f16_products`].
+    /// on [`Asked::f16_products`] and [`OnAda::fp8_products`].
     fn answers(
         &self,
         drafter: Option<&ModelFiles>,
-        f16_products: Answer,
+        [halves, fp8]: [Answer; 2],
     ) -> Result<Answers, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
@@ -272,12 +274,13 @@ impl Architecture {
                         "the model drafts only with a `--drafter`, and none is given",
                     ),
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
-                    f16_products,
+                    f16_products: halves,
                     ada: Answer::Acts,
+                    fp8_products: fp8,
                 }
             }
-            Self::Qwen4(config) => drafting_itself(config.next.is_some(), f16_products),
-            Self::NemoChonk(config) => drafting_itself(config.next, f16_products),
+            Self::Qwen4(config) => drafting_itself(config.next.is_some(), [halves, fp8]),
+            Self::NemoChonk(config) => drafting_itself(config.next, [halves, fp8]),
         })
     }
 
@@ -420,9 +423,7 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
         matches!(
             tensor.kind,
             NumberFormat::F16 | NumberFormat::BF16 | NumberFormat::MXFP8 | NumberFormat::STQ(_)
-        ) && tensor.shape.dims().len() > 1
-            && !name.ends_with("embd.weight")
-            && !name.contains("ffn_gate_inp")
+        ) && multiplies_passes(name, tensor)
     };
     if files.any(|file| file.tensors().any(multiplies)) {
         Answer::Acts
@@ -431,9 +432,31 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     }
 }
 
+/// What a model of `files` can do of [`OnAda::fp8_products`]: its matrices that an Ada card multiplies long passes with in
+/// f16 multiply so, but the routers, whose picks f16 decides to the bit, and the experts, which take int8 tiles.
+fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
+    let multiplies = |(name, tensor): (&str, TensorRef)| {
+        WeightType::of(tensor.kind).is_some_and(multiplies_in_fp8)
+            && multiplies_passes(name, tensor)
+            && !of_experts(name)
+    };
+    if files.any(|file| file.tensors().any(multiplies)) {
+        Answer::Acts
+    } else {
+        Answer::Cannot("an Ada card multiplies none of the model's matrices in f16 but its routers")
+    }
+}
+
+/// Whether the tensor `name` is a matrix that multiplies the tokens of a pass and no router.
+fn multiplies_passes(name: &str, tensor: TensorRef) -> bool {
+    tensor.shape.dims().len() > 1
+        && !name.ends_with("embd.weight")
+        && !name.contains("ffn_gate_inp")
+}
+
 /// What a model can do that drafts with its own next-token layer, where it `has` one, and keeps its cache
-/// in any precision, its answer on [`Asked::f16_products`] as given.
-fn drafting_itself(has: bool, f16_products: Answer) -> Answers {
+/// in any precision, its answers on [`Asked::f16_products`] and [`OnAda::fp8_products`] as given.
+fn drafting_itself(has: bool, [halves, fp8]: [Answer; 2]) -> Answers {
     let next = if has {
         Answer::Acts
     } else {
@@ -444,8 +467,9 @@ fn drafting_itself(has: bool, f16_products: Answer) -> Answers {
         draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
         own_drafts: next,
         cache_precision: Answer::Acts,
-        f16_products,
-        ada: Answer::Cannot("only DeepSeek-V4.1 has kernels for Ada cards"),
+        f16_products: halves,
+        ada: Answer::Cannot("without --fp8-products only DeepSeek-V4.1 has kernels for Ada cards"),
+        fp8_products: fp8,
     }
 }
 
@@ -554,8 +578,11 @@ impl Opened {
         if let Some(drafter) = &drafter {
             architecture = architecture.drafted_by(drafter)?;
         }
-        let all = iter::once(&files).chain(&drafter);
-        let products = f16_products(all.chain(loras.iter().flat_map(Loras::files)));
+        let all = || {
+            let own = iter::once(&files).chain(&drafter);
+            own.chain(loras.iter().flat_map(Loras::files))
+        };
+        let products = [f16_products(all()), fp8_products(all())];
         let answers = architecture.answers(drafter.as_ref(), products)?;
         let (asked, notes) = asked.within(answers, architecture.context());
         for note in notes {
@@ -676,13 +703,21 @@ impl Opened {
     pub fn cards(&self) -> Result<Cards, LoadError> {
         let Asked {
             f16_products: allowed,
-            on_ada: OnAda { kernels: ada },
+            on_ada:
+                OnAda {
+                    kernels: ada,
+                    fp8_products: in_fp8,
+                },
             ..
         } = self.asked;
+        let own = [(ada, "--ada"), (in_fp8, "--fp8-products")];
         let open = |ordinal| {
-            let card = Gpu::new(ordinal)?.with_f16_products(allowed).with_ada(ada);
-            if ada && !card.has_ada() {
-                tracing::warn!("--ada does nothing on GPU {ordinal}: it is no Ada card");
+            let card = Gpu::new(ordinal)?
+                .with_f16_products(allowed)
+                .with_ada(ada)
+                .with_fp8_products(in_fp8);
+            for (_, option) in own.iter().filter(|(asked, _)| *asked && !card.has_ada()) {
+                tracing::warn!("{option} does nothing on GPU {ordinal}: it is no Ada card");
             }
             if allowed && !card.backend().leaves_tiles() {
                 tracing::warn!(
@@ -697,8 +732,8 @@ impl Opened {
                 "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
             );
         }
-        if ada && cards.is_empty() {
-            tracing::warn!("--ada does nothing without a GPU");
+        for (_, option) in own.iter().filter(|(asked, _)| *asked && cards.is_empty()) {
+            tracing::warn!("{option} does nothing without a GPU");
         }
         Ok(Cards(cards))
     }

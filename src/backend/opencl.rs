@@ -4,9 +4,9 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Few, Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes,
-    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps,
-    WriteReads, floats, kib, levels, reads, rotated, write_reads,
+    DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many, ManyReads,
+    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
+    Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
@@ -241,6 +241,10 @@ macro_rules! opencl_backend {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$groups
+            }
+
+            fn fp8(&self) -> Option<Fp8> {
+                None
             }
 
             fn stq(&self) -> Stq {

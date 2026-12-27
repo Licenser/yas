@@ -120,6 +120,8 @@ pub struct OnAda {
     /// Whether they run the kernels of their own module.
     #[serde(rename = "ada")]
     pub kernels: bool,
+    /// Whether those kernels round matrices and tokens to FP8 where they would multiply in f16.
+    pub fp8_products: bool,
 }
 
 /// The drafts a model decodes with.
@@ -158,7 +160,9 @@ pub(super) struct Answers {
     pub own_drafts: Answer,
     pub cache_precision: Answer,
     pub f16_products: Answer,
+    /// Without [`OnAda::fp8_products`], which acts by kernels of Ada's own for every model it acts on.
     pub ada: Answer,
+    pub fp8_products: Answer,
 }
 
 /// What the start says of an option given that the model does not act on.
@@ -214,7 +218,15 @@ impl Asked {
             self.f16_products.then_some(()),
             &mut notes,
         );
-        let ada = (answers.ada).keep("--ada", self.on_ada.kernels.then_some(()), &mut notes);
+        let in_fp8 = if self.on_ada.kernels {
+            answers.fp8_products
+        } else {
+            Answer::Cannot("only the kernels that --ada asks for multiply in FP8")
+        };
+        let fp8_products = self.on_ada.fp8_products.then_some(());
+        let fp8_products = in_fp8.keep("--fp8-products", fp8_products, &mut notes);
+        let own = fp8_products.map_or(answers.ada, |()| Answer::Acts);
+        let ada = own.keep("--ada", self.on_ada.kernels.then_some(()), &mut notes);
         let max_context = self.max_context.and_then(|most| {
             let answer = if TokenCount::from(most) < context {
                 Answer::Acts
@@ -229,6 +241,7 @@ impl Asked {
             f16_products: products.is_some(),
             on_ada: OnAda {
                 kernels: ada.is_some(),
+                fp8_products: fp8_products.is_some(),
             },
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
             ..self

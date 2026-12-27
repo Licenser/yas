@@ -10,6 +10,7 @@ mod clocks;
 pub(crate) mod cuda;
 mod experts_few;
 mod formed;
+mod fp8;
 mod graph;
 mod handles;
 mod launches;
@@ -33,6 +34,7 @@ pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watc
 pub use cuda::Capability;
 pub use formed::Formed;
 pub(crate) use formed::Forms;
+use fp8::LongRows;
 pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
@@ -59,7 +61,7 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, Common, Few, Floats, Grouped, InOrder, Int8, Levels, Many, Product, ROW_FORMS,
+    Backend, Common, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many, Product, ROW_FORMS,
     RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
 };
 #[cfg(feature = "arc")]
@@ -144,6 +146,21 @@ impl Architecture {
             Self::Ada => Some(&Ada { own: true }),
             _ => None,
         }
+    }
+}
+
+/// Whether Ada's own kernels multiply long passes with matrices of `kind` in FP8, where they
+/// [may](Gpu::with_fp8_products).
+pub(crate) fn multiplies_in_fp8(kind: WeightType) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        let ada = Ada { own: true };
+        ada.fp8().is_some() && matches!(ada.product(kind).many(), Many::Decoded { .. })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = kind;
+        false
     }
 }
 
@@ -457,6 +474,10 @@ pub struct Gpu {
     tiles: Mutex<Tiles>,
     /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
     f16_products: bool,
+    /// Whether matrices and tokens may be rounded to FP8 where they would multiply in f16.
+    fp8_products: bool,
+    /// [`Backend::fp8`], loaded with the first such product.
+    fp8: OnceLock<Option<Fp8<Kernel>>>,
     capture: graph::Capture,
 }
 
@@ -1826,6 +1847,8 @@ impl Gpu {
             launches: Mutex::default(),
             tiles: Mutex::default(),
             f16_products: false,
+            fp8_products: false,
+            fp8: OnceLock::new(),
             capture: graph::Capture::new(allocating),
         })
     }
@@ -1836,6 +1859,14 @@ impl Gpu {
     #[must_use]
     pub fn with_f16_products(mut self, allowed: bool) -> Self {
         self.f16_products = allowed;
+        self
+    }
+
+    /// The GPU, whose passes may, if `allowed`, round matrices and tokens to FP8 where they would multiply in f16 and it
+    /// has the kernels, which are [those of Ada's own](Gpu::with_ada): the products then differ.
+    #[must_use]
+    pub fn with_fp8_products(mut self, allowed: bool) -> Self {
+        self.fp8_products = allowed;
         self
     }
 
@@ -3067,19 +3098,17 @@ impl Gpu {
         Ok(())
     }
 
-    /// Queues the products of the `tokens` f16 rows of `x` with matrices of `cols` columns on the
-    /// tensor cores by `multiply` with its shared memory, into each matrix's of `outs` a token's after
-    /// another's. The matrices' f16 rows lie in `weights`, each one's from a whole tile of rows on.
-    fn half_products(
+    /// Queues the products of `tokens` tokens with matrices of `cols` columns on the tensor cores by
+    /// `multiply` with its shared memory, into each matrix's of `outs` a token's after another's. The
+    /// matrices' rows lie one after another, each one's from a whole tile of rows on.
+    fn rows_products(
         &self,
         (multiply, shared): (&Kernel, u32),
-        weights: &Slice<f16>,
-        x: &Slice<f16>,
+        rows: &LongRows,
         outs: &mut [&mut Slice<f32>],
         [cols, tokens]: [usize; 2],
     ) -> Result<(), GpuError> {
         assert!(outs.len() <= HALF_MATRICES, "matrices the kernel takes");
-        assert_eq!(x.len(), tokens * cols, "an f16 a token's value");
         let tile = HALF_GEMM_TILE as usize;
         let mut of = HalfOuts {
             out: [0; HALF_MATRICES],
@@ -3099,7 +3128,8 @@ impl Gpu {
             of.rows[m] = i32::try_from(rows).map_err(too_large)?;
             held.push(written);
         }
-        assert_eq!(weights.len(), all * cols, "an f16 a weight");
+        let values = [all * cols, tokens * cols];
+        assert_eq!(rows.values(), values, "a value a weight, and a token's");
         let too_large = |_| GpuError::TooLarge { rows: all, cols };
         let blocks = all.div_ceil(tile) * tokens.div_ceil(tile);
         let config = LaunchConfig {
@@ -3110,14 +3140,25 @@ impl Gpu {
         let n = |n: usize| i32::try_from(n).map_err(too_large);
         let sizes = [n(all)?, n(cols)?, n(tokens)?];
         let mut launch = self.launcher(&multiply.function);
-        launch.arg(weights).arg(x).arg(&of);
+        let bytes = match rows {
+            LongRows::Halves { weights, x } => {
+                launch.arg(*weights).arg(*x);
+                weights.num_bytes()
+            }
+            LongRows::Fp8 { weights, x } => {
+                launch.arg(&weights.codes).arg(&weights.scales);
+                launch.arg(&x.codes).arg(&x.scales);
+                weights.codes.num_bytes()
+            }
+        };
+        launch.arg(&of);
         for size in &sizes {
             launch.arg(size);
         }
-        self.timed(multiply.name, all * cols * size_of::<f16>(), || {
-            // SAFETY: the kernel reads the matrices' rows of `cols` f16 from `weights`, `tokens` rows
-            // of `cols` f16 from `x`, and writes each matrix's products of the tokens to its output,
-            // which holds them.
+        self.timed(multiply.name, bytes, || {
+            // SAFETY: the kernel reads the matrices' rows of `cols` values and `tokens` rows of tokens,
+            // which `rows` holds, and writes each matrix's products of the tokens to its output, which
+            // holds them.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
@@ -5477,10 +5518,10 @@ impl GpuMatrix {
             converted = gpu.halved(&floats.slice(..), floats.len())?;
             &converted
         };
-        Self::products_in_half(gpu, &[self], half, &mut [out])
+        Self::products_from_half(gpu, &[self], half, &mut [out])
     }
 
-    /// The products of the f16 tokens `x` with each of `matrices` into its own of `outs`, a token's
+    /// The products in f16 of the tokens `x` with each of `matrices` into its own of `outs`, a token's
     /// after another's: one launch, so that `x` is read once.
     ///
     /// # Errors
@@ -5505,7 +5546,11 @@ impl GpuMatrix {
         let weights = Self::decoded(gpu, matrices, tokens, HALF_GEMM_TILE as usize)?;
         let (_, multiply, shared) =
             (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
-        gpu.half_products((multiply, shared), &weights, x, outs, [cols, tokens])
+        let rows = LongRows::Halves {
+            weights: &weights,
+            x,
+        };
+        gpu.rows_products((multiply, shared), &rows, outs, [cols, tokens])
     }
 
     /// The rows of `matrices` in f16, as `tokens` tokens multiply them: each matrix's from a multiple
@@ -5561,18 +5606,21 @@ impl GpuMatrix {
             matrices.iter().map(|m| m.rows()).sum::<usize>(),
             x.len() / cols,
         );
+        // SAFETY: the products below write every value.
+        let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
+        if let Some(kernels) = gpu.fp8()? {
+            let of = (matrices, 1);
+            gpu.products_in_fp8(kernels, of, x, &mut [&mut out], [cols, tokens])?;
+            return Ok(out);
+        }
         let weights = Self::decoded(gpu, matrices, tokens, 1)?;
         let (_, multiply, shared) =
             (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
-        // SAFETY: the products below write every value.
-        let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
-        gpu.half_products(
-            (multiply, shared),
-            &weights,
+        let all = LongRows::Halves {
+            weights: &weights,
             x,
-            &mut [&mut out],
-            [cols, tokens],
-        )?;
+        };
+        gpu.rows_products((multiply, shared), &all, &mut [&mut out], [cols, tokens])?;
         Ok(out)
     }
 

@@ -75,20 +75,30 @@ proptest! {
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
     /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision.
     #[test]
-    fn each_option_is_acted_on_or_told(acts in any::<[bool; 6]>(), own in any::<bool>(), full in any::<bool>()) {
+    fn each_option_is_acted_on_or_told(acts in any::<[bool; 7]>(), own in any::<bool>(), full in any::<bool>()) {
         let from = if own { DraftSource::Own } else { DraftSource::File("drafter".into()) };
         let asked = Asked {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
-            on_ada: OnAda { kernels: true },
+            on_ada: OnAda { kernels: true, fp8_products: true },
             ..nothing()
         };
         let given = acts.map(|acts| if acts { Answer::Acts } else { Answer::Cannot("why") });
-        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada] = given;
-        let answers = Answers { drafter, draft_card, own_drafts, cache_precision, f16_products, ada };
+        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada, fp8_products] = given;
+        let answers = Answers {
+            drafter,
+            draft_card,
+            own_drafts,
+            cache_precision,
+            f16_products,
+            ada,
+            fp8_products,
+        };
         let (kept, notes) = asked.clone().within(answers, CONTEXT);
-        let [file, card, itself, precision, products, own_kernels] = acts;
+        let [file, card, itself, precision, products, own_kernels, fp8] = acts;
+        // Products in FP8 are kernels of Ada's own.
+        let own_kernels = own_kernels || fp8;
         let drafting = if own { itself } else { file };
         let drafts = asked.drafts.filter(|_| drafting).map(|drafts| Drafts {
             card: drafts.card.filter(|_| card),
@@ -97,12 +107,13 @@ proptest! {
         prop_assert_eq!(kept.drafts, drafts);
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
-        prop_assert_eq!(kept.on_ada, OnAda { kernels: own_kernels });
+        prop_assert_eq!(kept.on_ada, OnAda { kernels: own_kernels, fp8_products: fp8 });
         let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
             (drafting || (own && !full), source),
             (card || !drafting, "--draft-card"),
             (products, "--f16-products"),
+            (fp8, "--fp8-products"),
             (own_kernels, "--ada"),
             (precision, "--cache-precision"),
         ];
@@ -113,24 +124,46 @@ proptest! {
     }
 }
 
+/// The answers of a model that acts on every option.
+const ON_ALL: Answers = Answers {
+    drafter: Answer::Acts,
+    draft_card: Answer::Acts,
+    own_drafts: Answer::Acts,
+    cache_precision: Answer::Acts,
+    f16_products: Answer::Acts,
+    ada: Answer::Acts,
+    fp8_products: Answer::Acts,
+};
+
+/// Products in FP8 asked for without the kernels that make them do nothing, and the start names the option they need.
+#[test]
+fn fp8_products_need_adas_own_kernels() {
+    let asked = Asked {
+        on_ada: OnAda {
+            kernels: false,
+            fp8_products: true,
+        },
+        ..nothing()
+    };
+    let (kept, notes) = asked.within(ON_ALL, CONTEXT);
+    assert_eq!(kept.on_ada, OnAda::default());
+    let [note] = &notes[..] else {
+        panic!("one note: {notes:?}");
+    };
+    assert_eq!(note.option, "--fp8-products");
+    assert!(note.why.contains("--ada"), "{note}");
+}
+
 /// A cap on the context is kept where the model reads more tokens than that, and else told to do nothing.
 #[test]
 fn a_cap_that_the_model_never_reaches_is_told() {
-    let answers = Answers {
-        drafter: Answer::Acts,
-        draft_card: Answer::Acts,
-        own_drafts: Answer::Acts,
-        cache_precision: Answer::Acts,
-        f16_products: Answer::Acts,
-        ada: Answer::Acts,
-    };
     for (most, acts) in [(1, true), (99, true), (100, false), (101, false)] {
         let max_context = NonZeroU32::new(most).map(MaxContext);
         let asked = Asked {
             max_context,
             ..nothing()
         };
-        let (kept, notes) = asked.within(answers, CONTEXT);
+        let (kept, notes) = asked.within(ON_ALL, CONTEXT);
         assert_eq!(kept.max_context, max_context.filter(|_| acts), "{most}");
         let told = notes.iter().any(|note| note.option == "--max-context");
         assert_eq!(told, !acts, "{most}");

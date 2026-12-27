@@ -322,11 +322,30 @@ struct OnAdaOptions {
         value_name = "BOOL"
     )]
     ada: bool,
+
+    /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada card with
+    /// --ada: for passes of 1,024 tokens and more, and with --f16-products from 96 on. The products change by about
+    /// 4% of their usual size, 3% where the file holds FP8 (MXFP8), against 0.03% in f16, which can change the
+    /// answer.
+    #[arg(
+        long,
+        env = "YAS_FP8_PRODUCTS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    fp8_products: bool,
 }
 
 impl From<OnAdaOptions> for OnAda {
-    fn from(OnAdaOptions { ada }: OnAdaOptions) -> Self {
-        Self { kernels: ada }
+    fn from(OnAdaOptions { ada, fp8_products }: OnAdaOptions) -> Self {
+        Self {
+            kernels: ada,
+            fp8_products,
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Grouped, Index,
+    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped, Index,
     IndexWide, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
     RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads, by_ldmatrix, few_bit,
     float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
@@ -489,6 +489,10 @@ impl Backend for Turing {
 
     fn qwen4(&self) -> Qwen4 {
         Qwen4::TURING
+    }
+
+    fn fp8(&self) -> Option<Fp8> {
+        None
     }
 
     fn stq(&self) -> Stq {
