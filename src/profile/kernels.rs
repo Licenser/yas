@@ -1,7 +1,7 @@
 //! What each kernel takes of the read of a prompt and of the steps after it.
 
-use super::reading;
-use crate::gpu::{Gpu, GpuError, Ordinal, Streams};
+use super::{clocks, reading};
+use crate::gpu::{During, Gpu, GpuError, Ordinal, Streams, Watch};
 use crate::logits::Needs;
 use crate::prompt::Prompt;
 use crate::replay::ready::Ready;
@@ -9,7 +9,7 @@ use crate::replay::{Logits, Step, replay_with};
 use crate::stats::Milliseconds;
 use crate::tokens::{TokenCount, TokenId};
 use serde::Serialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the GPUs did in passes of a conversation. Timing their work holds passes up: one kernel starts after another.
 #[derive(Debug, Serialize)]
@@ -40,6 +40,8 @@ pub(super) enum Part {
 #[derive(Debug, Serialize)]
 struct OnGpu {
     gpu: Ordinal,
+    /// Its clocks and power meanwhile.
+    clocks: During,
     #[serde(flatten)]
     streams: Streams,
 }
@@ -48,29 +50,37 @@ struct OnGpu {
 /// for each of `lengths`, and the steps after the longest.
 pub(super) fn passes(
     ready: Ready,
+    watch: &Watch,
     (question, answer): (&Prompt, &[TokenId]),
     text: &[TokenId],
     lengths: &[TokenCount],
 ) -> Result<Vec<Passes>, GpuError> {
-    let watch = |on: bool| ready.gpus.iter().for_each(|gpu| gpu.time_work(on));
-    watch(true);
-    let mut all = timed(ready, question, answer, false)?;
+    let time_work = |on: bool| ready.gpus.iter().for_each(|gpu| gpu.time_work(on));
+    time_work(true);
+    let mut all = timed(ready, watch, question, answer, false)?;
     if ready.drafting.is_some() {
-        all.extend(timed(ready, question, answer, true)?);
+        all.extend(timed(ready, watch, question, answer, true)?);
     }
     for &tokens in lengths {
         let (prompt, after) = reading::prompt(text, tokens);
         let longest = lengths.last() == Some(&tokens);
-        let of = timed(ready, &prompt, if longest { &after } else { &[] }, false)?;
+        let of = timed(
+            ready,
+            watch,
+            &prompt,
+            if longest { &after } else { &[] },
+            false,
+        )?;
         all.extend(of);
     }
-    watch(false);
+    time_work(false);
     Ok(all)
 }
 
 /// The passes of a replay of `answer` behind `prompt`, by their part.
 fn timed(
     ready: Ready,
+    watch: &Watch,
     prompt: &Prompt,
     answer: &[TokenId],
     drafts: bool,
@@ -79,8 +89,9 @@ fn timed(
     let (mut did, mut fed) = (Vec::new(), 0);
     let after = || {
         if let Some(part) = Part::ended(fed, answer.len()) {
-            let gpus = ready.gpus.iter().map(OnGpu::of);
-            did.push((part, gpus.collect::<Result<Vec<_>, _>>()?));
+            let end = Instant::now();
+            let worked = ready.gpus.iter().map(Gpu::take_worked);
+            did.push((part, end, worked.collect::<Result<Vec<_>, _>>()?));
         }
         fed += 1;
         Ok(())
@@ -90,11 +101,17 @@ fn timed(
     let replay = replay_with(ready.model, drafting, prompt, form, answer, needs, after)?;
     ready.model.places().end_read();
     let steps = |steps: &[Step]| (steps.len(), steps.iter().map(|step| step.time).sum());
-    let told = |(part, gpus)| {
+    let told = |(part, end, worked): (_, Instant, Vec<Streams>)| {
         let (tokens, time): (_, Duration) = match part {
             Part::Read => (prompt.tokens.len(), replay.prompt),
             Part::FirstStep => steps(&replay.steps[..1]),
             Part::Steps => steps(&replay.steps[1..]),
+        };
+        let clocks = watch.during(&clocks::span(end, time)).into_iter();
+        let on_gpu = |((gpu, clocks), streams)| OnGpu {
+            gpu,
+            clocks,
+            streams,
         };
         Passes {
             prompt_tokens: TokenCount::of(prompt.tokens.len()),
@@ -102,7 +119,7 @@ fn timed(
             drafts,
             tokens: TokenCount::of(tokens),
             milliseconds: time.into(),
-            gpus,
+            gpus: clocks.zip(worked).map(on_gpu).collect(),
         }
     };
     Ok(did.into_iter().map(told).collect())
@@ -116,15 +133,5 @@ impl Part {
             1 => Some(Self::FirstStep),
             _ => (fed == answer).then_some(Self::Steps),
         }
-    }
-}
-
-impl OnGpu {
-    /// What `gpu` did since it was asked last.
-    fn of(gpu: &Gpu) -> Result<Self, GpuError> {
-        Ok(Self {
-            gpu: gpu.ordinal(),
-            streams: gpu.take_worked()?,
-        })
     }
 }

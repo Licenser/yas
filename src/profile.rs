@@ -2,6 +2,7 @@
 //! machines like it. It holds numbers, names that yas knows, and what [`Words`] lets through of those that the system
 //! tells: no paths, prompts or answers.
 
+mod clocks;
 mod decoding;
 mod glados;
 mod kernels;
@@ -14,7 +15,7 @@ mod text;
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, FewTokens, FewWay, Gpu, GpuError, Ordinal, Tiled};
+use crate::gpu::{Bytes, FewTokens, FewWay, Gpu, GpuError, Limits, Ordinal, Tiled, Watch};
 use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model::load::{LoadError, Opened};
@@ -51,7 +52,8 @@ const FORMAT: u32 = 2;
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
                      processor and the GPUs are, the sizes and types of the model's weights, the options given that \
-                     change its speed, how long work took and each kernel of it, and how the model answered \
+                     change its speed, how long work took and each kernel of it, the clocks, power and \
+                     temperature of the GPUs meanwhile and what held the clocks down, and how the model answered \
                      questions that yas asked it: the tokens, and how often it picked each expert. The texts it read \
                      to be timed come with yas. It holds no prompts or answers of yours, and no paths, file names or \
                      names of users. With an expert profile, where the experts lie follows it. yas sends the file \
@@ -149,6 +151,7 @@ impl Profile {
             while gpu.time_tiles()? {}
         }
         drop(opened);
+        let watch = Watch::on(&cards.0);
         let (progress, began) = (opening.progress(), Instant::now());
         let measured = opening.on(&cards, Chooser::default(), |ready| {
             let load = Load {
@@ -156,22 +159,23 @@ impl Profile {
                 reads: progress.reads(),
             };
             let ((question, prompt), others) = questions.split_first().expect("a question");
-            let told = Decoding::of(ready, *question, prompt)?;
+            let told = Decoding::of(ready, &watch, *question, prompt)?;
             // The setup is of the first answer alone, before the other prompts pick other experts.
             let mut glados = Glados::of(ready.model.places(), told.sampling, told.drafting);
             let mut decoding = vec![told.decoding];
             for (question, prompt) in others {
                 if Decoding::fits(prompt, ready.model.context()) {
-                    decoding.push(Decoding::of(ready, *question, prompt)?.decoding);
+                    decoding.push(Decoding::of(ready, &watch, *question, prompt)?.decoding);
                 }
             }
-            let reading = Reads::of(ready, &text)?;
+            let reading = Reads::of(ready, &watch, &text)?;
             glados.lanes = ready.model.places().lanes();
             let ways = ready.model.compared();
             let mut lengths: Vec<TokenCount> = reading.iter().map(|reads| reads.tokens).collect();
             lengths.dedup();
             // Last, as timing kernels holds passes up, which the other times would show.
-            let kernels = kernels::passes(ready, (prompt, &decoding[0].answer), &text, &lengths)?;
+            let answered = (prompt, &*decoding[0].answer);
+            let kernels = kernels::passes(ready, &watch, answered, &text, &lengths)?;
             Ok::<_, GpuError>((load, decoding, reading, kernels, glados, ways))
         })?;
         let (load, decoding, reading, kernels, glados, model_ways) = measured?;
@@ -186,7 +190,7 @@ impl Profile {
             drafter,
             load,
             gpus: gpus
-                .map(|(gpu, free)| Card::of(gpu, free))
+                .map(|(gpu, free)| Card::of(gpu, free, watch.limits(gpu.ordinal())))
                 .collect::<Result<_, _>>()?,
             host_kernels: HostKernels {
                 products: matrix::compared(),
@@ -403,6 +407,8 @@ struct Card {
     memory_bytes: Bytes,
     /// What was free of it before the model's weights.
     free_bytes: Bytes,
+    #[serde(flatten)]
+    limits: Limits,
     /// What each form of the tiles took that many tokens are multiplied in, by the shape of the launch.
     tiles: Vec<Compared<Tiled, TileForm>>,
     /// The shapes of matrices that it had no room to time.
@@ -412,8 +418,9 @@ struct Card {
 }
 
 impl Card {
-    /// `gpu`, of whose memory so much was `free`, with all that it timed since it was opened.
-    fn of(gpu: &Gpu, free: Bytes) -> Result<Self, GpuError> {
+    /// `gpu`, of whose memory so much was `free` and whose clocks and power have these `limits`, with all that it timed
+    /// since it was opened.
+    fn of(gpu: &Gpu, free: Bytes, limits: Limits) -> Result<Self, GpuError> {
         let identity = gpu.identity()?;
         Ok(Self {
             gpu: gpu.ordinal(),
@@ -424,6 +431,7 @@ impl Card {
             multiprocessors: gpu.multiprocessors(),
             memory_bytes: gpu.memory()?.total,
             free_bytes: free,
+            limits,
             tiles: gpu.compared_tiles(),
             shapes_without_room: gpu.roomless_tiles(),
             few_tokens: gpu.compared_products(),

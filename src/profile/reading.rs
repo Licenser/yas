@@ -1,17 +1,18 @@
 //! How the model reads prompts, from short to long.
 
+use super::clocks::{self, OnGpu};
 use super::decoding::{REPLAYS, Waits, waits};
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, Watch};
 use crate::logits::Needs;
 use crate::prompt::Prompt;
 use crate::replay::ready::Ready;
-use crate::replay::{Logits, replay};
+use crate::replay::{Logits, replay_with};
 use crate::stats::Milliseconds;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use serde::Serialize;
 use std::iter;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the prompts are the start of: the licence first, which stays the same between versions of yas, and then code
 /// for the long ones.
@@ -43,6 +44,8 @@ pub(super) struct Reads {
     /// Whether the network that drafts read the prompts too.
     drafts: bool,
     milliseconds: Vec<Milliseconds>,
+    /// The GPUs' clocks and power during every read.
+    clocks: Vec<Vec<OnGpu>>,
     /// The steps of a token each after every read.
     step_milliseconds: Vec<Vec<Milliseconds>>,
     core_wait_milliseconds: Vec<Waits>,
@@ -73,7 +76,7 @@ pub(super) fn prompt(text: &[TokenId], tokens: TokenCount) -> (Prompt, Vec<Token
 
 impl Reads {
     /// The model that is `ready` reading more and more of `text`.
-    pub(super) fn of(ready: Ready, text: &[TokenId]) -> Result<Vec<Self>, GpuError> {
+    pub(super) fn of(ready: Ready, watch: &Watch, text: &[TokenId]) -> Result<Vec<Self>, GpuError> {
         let steps = u32::try_from(STEPS).expect("a few steps");
         let most = TokenCount(ready.model.context().0.saturating_sub(steps));
         let mut all = Vec::new();
@@ -81,7 +84,7 @@ impl Reads {
         while let Some(tokens) = length {
             let mut took = Duration::ZERO;
             for drafts in iter::once(false).chain(ready.drafting.map(|_| true)) {
-                let (one, longest) = Self::one(ready, text, tokens, drafts)?;
+                let (one, longest) = Self::one(ready, watch, text, tokens, drafts)?;
                 took = took.max(longest);
                 all.push(one);
             }
@@ -93,6 +96,7 @@ impl Reads {
     /// The reads of the first `tokens` of `text`, with the network that drafts or without, and the longest of them.
     fn one(
         ready: Ready,
+        watch: &Watch,
         text: &[TokenId],
         tokens: TokenCount,
         drafts: bool,
@@ -106,6 +110,7 @@ impl Reads {
             tokens,
             drafts,
             milliseconds: Vec::new(),
+            clocks: Vec::new(),
             step_milliseconds: Vec::new(),
             core_wait_milliseconds: Vec::new(),
         };
@@ -114,10 +119,17 @@ impl Reads {
             let drafting = ready.drafting.filter(|_| drafts);
             let form = ready.prompter.form();
             let needs = Logits::Read(Needs::Greedy);
-            let replayed = replay(ready.model, drafting, &prompt, form, &after, needs)?;
+            let mut read = None;
+            let ended = || {
+                read.get_or_insert_with(Instant::now);
+                Ok(())
+            };
+            let replayed = replay_with(ready.model, drafting, &prompt, form, &after, needs, ended)?;
             ready.model.places().end_read();
             longest = longest.max(replayed.prompt);
             timed.milliseconds.push(replayed.prompt.into());
+            let read = read.expect("the read ended");
+            (timed.clocks).push(clocks::told(watch, read, replayed.prompt));
             timed.core_wait_milliseconds.push(waits(&replayed));
             if !drafts {
                 let steps = replayed.steps.iter().map(|step| step.time.into());

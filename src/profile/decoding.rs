@@ -1,17 +1,19 @@
 //! How the model decodes its answers to questions that every profile asks.
 
+use super::clocks::{self, OnGpu};
 use crate::drafting::{DraftTook, Pass};
 use crate::experts::Planning;
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, Watch};
 use crate::logits::Needs;
 use crate::model::Drafting;
 use crate::openai::{Content, Message, Thinking};
 use crate::prompt::{Prompt, PromptError, Prompter};
 use crate::replay::ready::Ready;
-use crate::replay::{Logits, Replay, Step, greedy, replay};
+use crate::replay::{Logits, Replay, Step, greedy, replay_with};
 use crate::stats::{Milliseconds, Took};
 use crate::tokens::{TokenCount, TokenId};
 use serde::Serialize;
+use std::time::Instant;
 
 /// A question by what its answer is like, as drafts hit differently in each. Any model takes more than [`ANSWER`] tokens
 /// to answer it.
@@ -102,6 +104,9 @@ pub(super) fn waits(replay: &Replay) -> Waits {
 #[derive(Debug, Serialize)]
 struct Replayed {
     prompt_milliseconds: Milliseconds,
+    /// The GPUs' clocks and power during the prompt's read, then during all steps.
+    prompt_clocks: Vec<OnGpu>,
+    step_clocks: Vec<OnGpu>,
     /// Of each of the answer's tokens, next to nothing where it is a draft that was read.
     step_milliseconds: Vec<Milliseconds>,
     core_wait_milliseconds: Waits,
@@ -153,10 +158,14 @@ impl Drafted {
     }
 }
 
-impl From<&Replay> for Replayed {
-    fn from(replay: &Replay) -> Self {
+impl Replayed {
+    /// What `replay` took, whose prompt's read and last step ended at `ends`, with what `watch` saw of the GPUs.
+    fn of(replay: &Replay, ends: (Instant, Instant), watch: &Watch) -> Self {
+        let steps = replay.steps.iter().map(|step| step.time).sum();
         Self {
             prompt_milliseconds: replay.prompt.into(),
+            prompt_clocks: clocks::told(watch, ends.0, replay.prompt),
+            step_clocks: clocks::told(watch, ends.1, steps),
             step_milliseconds: (replay.steps.iter()).map(|step| step.time.into()).collect(),
             core_wait_milliseconds: waits(replay),
             greedy_tokens: replay.greedy,
@@ -176,7 +185,12 @@ impl Decoding {
 
     /// The model that is `ready` answering `question`, whose prompt is `prompt`, [`REPLAYS`] times without drafts and
     /// then as often with its own.
-    pub(super) fn of(ready: Ready, question: Question, prompt: &Prompt) -> Result<Told, GpuError> {
+    pub(super) fn of(
+        ready: Ready,
+        watch: &Watch,
+        question: Question,
+        prompt: &Prompt,
+    ) -> Result<Told, GpuError> {
         let (model, places) = (ready.model, ready.model.places());
         places.answers();
         let answer = greedy(model, &prompt.tokens, ANSWER);
@@ -186,8 +200,15 @@ impl Decoding {
                 ready.time_ways()?;
                 let form = ready.prompter.form();
                 let needs = Logits::Read(Needs::Greedy);
-                let replayed = replay(model, drafting, prompt, form, &answer, needs)?;
-                replays.push(Replayed::from(&replayed));
+                let mut ends = None;
+                let ended = || {
+                    let now = Instant::now();
+                    ends.get_or_insert((now, now)).1 = now;
+                    Ok(())
+                };
+                let replayed = replay_with(model, drafting, prompt, form, &answer, needs, ended)?;
+                let ends = ends.expect("the read ended");
+                replays.push(Replayed::of(&replayed, ends, watch));
                 took = replayed.drafting.or(took);
             }
             let run = Run {
