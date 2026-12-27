@@ -27,6 +27,7 @@ impl Read {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    // TODO: take so many of a long pass's tokens at once, from the write on, as Qwen4's reads do, for yas to time.
     pub fn of(
         &self,
         kernels: &RowKernels,

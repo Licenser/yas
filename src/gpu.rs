@@ -26,6 +26,7 @@ mod settings;
 mod slots;
 mod spare;
 mod spread;
+mod stacked;
 mod stq;
 mod tiles;
 mod values;
@@ -39,7 +40,7 @@ pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watc
 pub use cuda::Capability;
 pub use formed::Formed;
 pub(crate) use formed::Forms;
-use fp8::LongRows;
+use fp8::{LongRows, whole};
 pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
@@ -51,6 +52,7 @@ use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use settings::{Case, Fixed, Setting, TimedOn, Value};
 pub use slots::Slot;
+pub(crate) use stacked::Stacked;
 pub(crate) use stq::{Picked as PickedInStq, stq_product_bytes};
 pub use tiles::{Soonest, TileCount, TileShape, Tiled};
 pub use values::{DeviceRepr, ValidAsZeroBits};
@@ -3244,7 +3246,7 @@ impl Gpu {
         &self,
         (multiply, shared): (&Kernel, u32),
         rows: &LongRows,
-        outs: &mut [&mut Slice<f32>],
+        outs: &mut [ViewMut<f32>],
         [cols, tokens]: [usize; 2],
     ) -> Result<(), GpuError> {
         assert!(outs.len() <= HALF_MATRICES, "matrices the kernel takes");
@@ -5771,7 +5773,7 @@ impl GpuMatrix {
             weights: &weights,
             x,
         };
-        gpu.rows_products((multiply, shared), &rows, outs, [cols, tokens])
+        gpu.rows_products((multiply, shared), &rows, &mut whole(outs), [cols, tokens])
     }
 
     /// The rows of `matrices` in f16: each matrix's from a multiple of `tile` rows on, after those of the one before.
@@ -5804,45 +5806,6 @@ impl GpuMatrix {
             done = to;
         }
         Ok(weights)
-    }
-
-    /// The products of the f16 tokens `x` with `matrices` as those of one matrix of all their rows.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work, [`GpuError::TooLarge`] when the tokens
-    /// exceed the kernels' integers.
-    ///
-    /// # Panics
-    ///
-    /// When there is no matrix, or one multiplies as many tokens in another type.
-    pub(crate) fn stacked_products(
-        gpu: &Gpu,
-        matrices: &[&Self],
-        x: &Slice<f16>,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let (kind, cols) = (matrices[0].row_type(), matrices[0].cols());
-        let (rows, tokens) = (
-            matrices.iter().map(|m| m.rows()).sum::<usize>(),
-            x.len() / cols,
-        );
-        // SAFETY: the products below write every value.
-        let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
-        gpu.decoded_products(matrices, tokens, |fp8| {
-            if let Some(kernels) = fp8 {
-                let of = (matrices, 1);
-                return gpu.products_in_fp8(kernels, of, x, &mut [&mut out], [cols, tokens]);
-            }
-            let weights = Self::decoded(gpu, matrices, 1)?;
-            let (_, multiply, shared) =
-                (gpu.many_of(kind).decoding(kind, cols)).expect("a matrix that multiplies in f16");
-            let all = LongRows::Halves {
-                weights: &weights,
-                x,
-            };
-            gpu.rows_products((multiply, shared), &all, &mut [&mut out], [cols, tokens])
-        })?;
-        Ok(out)
     }
 
     /// Queues on `gpu` the decoding of the matrix with `decode` to f16 rows in `weights`.

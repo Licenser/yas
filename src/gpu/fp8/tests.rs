@@ -1,5 +1,5 @@
 use super::Fp8Rows;
-use crate::gpu::{Gpu, GpuMatrix, multiplies_in_fp8, own_ada};
+use crate::gpu::{Gpu, GpuMatrix, Stacked, multiplies_in_fp8, own_ada};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
@@ -207,7 +207,8 @@ fn many_tokens_multiply_the_matrix_rounded_to_fp8() {
     }
 }
 
-/// Matrices of several types and heights in one launch each give their own products, as the rows of one matrix do.
+/// Matrices of several types and heights in one launch each give their own products, as the rows of one matrix do in
+/// launches of some of the tokens each.
 #[test]
 fn matrices_beside_each_other_multiply_in_fp8() {
     let Some(gpu) = own_ada() else { return };
@@ -229,19 +230,26 @@ fn matrices_beside_each_other_multiply_in_fp8() {
     let all: Vec<_> = on_gpu.iter().collect();
     let x = some_tokens(tokens, cols, &mut rng);
     let halves: Vec<f16> = x.iter().copied().map(f16::from_f32).collect();
-    let halves = gpu.upload(&halves).unwrap();
+    let on_card = gpu.upload(&halves).unwrap();
     let mut outs: Vec<_> = (shapes.iter())
         .map(|(_, rows)| gpu.zeros(tokens * rows).unwrap())
         .collect();
     let mut each: Vec<_> = outs.iter_mut().map(|out| &mut **out).collect();
-    GpuMatrix::products_from_half(gpu, &all, &halves, &mut each).unwrap();
+    GpuMatrix::products_from_half(gpu, &all, &on_card, &mut each).unwrap();
     let outs: Vec<_> = outs.iter().map(|out| gpu.download(out).unwrap()).collect();
     for (matrix, got) in matrices.iter().zip(&outs) {
         check_products(matrix, &x, got);
     }
-    let stacked = GpuMatrix::stacked_products(gpu, &all, &halves).unwrap();
+    let mut rows = Stacked::new(&all);
+    let height = rows.rows();
+    let mut stacked = gpu.zeros(tokens * height).unwrap();
+    // The first tokens and the others apart, by rows decoded once.
+    for of in [0..128, 128..tokens] {
+        let some = gpu.upload(&halves[of.start * cols..of.end * cols]).unwrap();
+        let out = stacked.slice_mut(of.start * height..of.end * height);
+        rows.multiply(gpu, &some, out).unwrap();
+    }
     let stacked = gpu.download(&stacked).unwrap();
-    let height = stacked.len() / tokens;
     let mut above = 0;
     for ((_, rows), got) in shapes.iter().zip(&outs) {
         for t in 0..tokens {

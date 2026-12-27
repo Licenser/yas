@@ -1,6 +1,6 @@
 //! Times the ways that the GPUs' launches have to choose from in passes of the model, between answers. Every choice of
 //! a pass takes turns with its ways at once, and then whole passes are run both ways: only what makes them clearly
-//! quicker stays.
+//! quicker stays. Of passes too long for that some launches run by themselves.
 
 #[cfg(test)]
 mod tests;
@@ -10,7 +10,7 @@ use super::between::Work;
 use super::tiles::Store;
 use crate::experts::limits::STEP_TOKENS;
 use crate::gpu::{Changed, Gpu, GpuError};
-use crate::model::{Model, Sequence};
+use crate::model::{Model, Sequence, Zeros};
 use crate::quickest::turns::{MOST_TURNS, TURNS, Turns};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -46,8 +46,9 @@ pub struct Passes<'g> {
     cards: &'g [Gpu],
     tokenizer: &'g Tokenizer,
     text: Vec<TokenId>,
-    /// The counts of tokens yet to run, the next one last.
+    /// The counts of tokens yet to run, the next one last, and those whose passes would take long.
     left: Vec<usize>,
+    long: Vec<usize>,
     trial: Option<Trial>,
     /// What came of the passes since they were last told of.
     done: Done,
@@ -97,6 +98,8 @@ enum Stage {
     First,
     /// Its launches are timed.
     Race,
+    /// The same of launches that a pass too long to time runs, by themselves.
+    Alone { first: bool },
     /// It is timed as a whole, with the ways that launches began with or those timed.
     Whole(Whole),
 }
@@ -237,6 +240,15 @@ fn counts(context: usize) -> Vec<usize> {
     counts
 }
 
+/// What came of launches that ran by themselves for the time after `passes`, with `left` choices yet to be timed.
+const fn came_alone(ran: Zeros, left: usize, passes: usize) -> Came {
+    match ran {
+        Zeros::NoRoom => Came::NoRoom,
+        Zeros::Ran if left > 0 && passes < MOST => Came::GoesOn,
+        Zeros::Ran | Zeros::NoReads => Came::Ended,
+    }
+}
+
 impl<'g> Passes<'g> {
     /// On `cards`, of text that `tokenizer` tells apart, with every count of tokens that a model of `context` tokens
     /// has, or none where all is `known`.
@@ -257,6 +269,7 @@ impl<'g> Passes<'g> {
             tokenizer,
             text: Vec::new(),
             left,
+            long: Vec::new(),
             trial: None,
             done: Done::default(),
         }
@@ -283,6 +296,7 @@ impl<'g> Passes<'g> {
             // The driver keeps the memory of dropped graphs for new ones alone, which the next count's then take.
             model.drop_captures();
             if self.left.is_empty()
+                && self.long.is_empty()
                 && let Err(err) = model.fill_unused()
             {
                 tracing::warn!("cannot fill the memory that passes took from experts again: {err}");
@@ -309,6 +323,7 @@ impl<'g> Passes<'g> {
             Err(_) => {
                 self.cut_short(trial);
                 self.left.clear();
+                self.long.clear();
                 self.done = Done::default();
             }
         }
@@ -340,16 +355,46 @@ impl<'g> Passes<'g> {
 
     /// Passes of the next count of tokens left.
     fn next_trial(&mut self) -> Option<Trial> {
+        let (tokens, stage) = match self.left.pop() {
+            Some(tokens) => (tokens, Stage::First),
+            None => (self.long.pop()?, Stage::Alone { first: true }),
+        };
         Some(Trial {
-            tokens: self.left.pop()?,
+            tokens,
             passes: 0,
             sequence: None,
-            stage: Stage::First,
+            stage,
         })
+    }
+
+    /// Runs the launches of a long `trial` on `model` by themselves, where there is room for them.
+    fn alone(&mut self, model: &Model, trial: &mut Trial, first: bool) -> Result<Came, GpuError> {
+        self.cards.iter().for_each(Gpu::begin_pass);
+        let ran = model.read_zeros(TokenCount::of(trial.tokens));
+        trial.passes += 1;
+        let left = self.cards.iter().map(|gpu| gpu.end_pass(!first));
+        let left = left.sum::<Result<usize, _>>()?;
+        trial.stage = Stage::Alone { first: false };
+        let came = came_alone(ran?, left, trial.passes);
+        if came != Came::Ended {
+            return Ok(came);
+        }
+        for gpu in self.cards {
+            let found = gpu.end_trial();
+            self.done.timed += found.timed;
+            self.done.changed += found.changed.len();
+            for Changed { of, saves } in found.changed {
+                tracing::info!("{of:?} saves {saves:?} where its launches run by themselves");
+            }
+        }
+        Ok(came)
     }
 
     /// Runs the next pass of `trial` on `model`, where there is room for it.
     fn pass(&mut self, model: &Model, trial: &mut Trial) -> Result<Came, GpuError> {
+        if let Stage::Alone { first } = trial.stage {
+            return self.alone(model, trial, first);
+        }
         let tokens = trial.tokens;
         let context = model.context().0 as usize;
         let going_on = (trial.sequence.take()).filter(|(_, start)| start + tokens < context);
@@ -396,7 +441,7 @@ impl<'g> Passes<'g> {
                     let of = whole.held_back().filter(|(card, _)| *card == at);
                     gpu.hold_back(of.map(|(_, changed)| changed.of).collect());
                 }
-                Stage::First | Stage::Race => gpu.begin_pass(),
+                _ => gpu.begin_pass(),
             }
         }
         let started = Instant::now();
@@ -412,6 +457,8 @@ impl<'g> Passes<'g> {
         if step {
             trial.sequence = Some((sequence, start + ahead.len() + tokens));
         } else if took * 2 > LONGEST {
+            let long = self.left.iter().copied().filter(|&left| left > tokens);
+            self.long.extend(long);
             self.left.retain(|&left| left < tokens);
         }
         self.learn(trial, took)

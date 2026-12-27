@@ -8,8 +8,8 @@ use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
 use crate::backend::{ManyReads, Qwen4, ReadShape, Reads, WriteReads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
-    self, Buffer, Choice, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix,
-    INT8_GROUP, LaunchConfig, Slice, View, Way, Written, int8_row_bytes,
+    self, Buffer, Choice, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
+    LaunchConfig, Slice, Stacked, View, Way, Written, int8_row_bytes,
 };
 use crate::index::IndexKernels;
 use crate::quant::{Rounding, WeightType};
@@ -17,6 +17,7 @@ use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
 use serde::Serialize;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) use ways::ReadWith;
 use ways::Reading;
@@ -268,6 +269,32 @@ impl Source<'_> {
 pub struct ManyRead {
     pub mixed: Formed,
     pub projected: Buffer<f32>,
+}
+
+/// What a long pass reads each token's streams by.
+struct LongRead<'r> {
+    many: &'r ManyReads<Function>,
+    /// A weight for each value of a token's streams.
+    weight: &'r Slice<f32>,
+    dim: usize,
+    copies: usize,
+    /// The values of the bottleneck.
+    rank: usize,
+    eps: f32,
+}
+
+impl LongRead<'_> {
+    /// Room for the mixes of `tokens` tokens in at least `forms` but for int8 rows rounded rotated: in f16 alone or in
+    /// f32 too.
+    fn room(&self, gpu: &Gpu, tokens: usize, forms: Forms) -> Result<Formed, GpuError> {
+        let written = match forms.plain() {
+            _ if forms == Forms::HALVES => forms,
+            true => Forms::FLOATS | Forms::HALVES | Forms::int8(Rounding::Plain),
+            false => Forms::FLOATS | Forms::HALVES,
+        };
+        // SAFETY: the mixes write every row in each form.
+        unsafe { Formed::unwritten(gpu, tokens, self.dim, written) }
+    }
 }
 
 /// A shape the routed read has a kernel for: the read's, the router's experts and a token's picks.
@@ -767,7 +794,8 @@ impl<'g> Kernels<'g> {
 
     /// Many tokens' hyper reads in f16, with the bits of the kernels for each step, after the `write` into the
     /// streams where given, as [`Kernels::hyper_write`] adds it; the mixes at least in `forms`, but for int8 rows
-    /// rounded rotated, which are made from the f32 there then is.
+    /// rounded rotated, which are made from the f32 there then is. All tokens go at once, or so many after another, as
+    /// the GPU is quicker.
     ///
     /// # Errors
     ///
@@ -792,18 +820,86 @@ impl<'g> Kernels<'g> {
         let tokens = streams.len() / width;
         assert!(self.reads_many(by, dim, copies, tokens), "a read in f16");
         assert_eq!(weight.len(), width, "a weight a value of the streams");
-        let (normed, factors) = self.norm_in_half(streams, write, weight, dim, copies, eps)?;
-        let down: Vec<&GpuMatrix> = [Some(by.down), by.inject].into_iter().flatten().collect();
-        let projected = GpuMatrix::stacked_products(gpu, &down, &normed)?;
-        drop(normed);
-        let many = self.many_of(copies).expect("kernels for as many streams");
-        let low = self.low_in_half(many, &projected, [tokens, rank, copies])?;
-        let up = GpuMatrix::decoded(gpu, &[by.up], 1)?;
-        let both = Forms::FLOATS | Forms::HALVES;
-        // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
-        let rounds = |_| {
-            many.up_mix_rounded.is_some() && forms.plain() && dim.is_multiple_of(2 * INT8_GROUP)
+        if let Some(Write {
+            out,
+            projected,
+            rank,
+        }) = &write
+        {
+            assert_eq!(out.len(), tokens * dim, "an output a token");
+            assert_eq!(
+                projected.len(),
+                tokens * (rank + copies),
+                "injections a token"
+            );
+        }
+        let read = LongRead {
+            many: self.many_of(copies).expect("kernels for as many streams"),
+            weight,
+            dim,
+            copies,
+            rank,
+            eps,
         };
+        let choice = Choice::TokensOfARead {
+            streams: int(copies).cast_unsigned(),
+            columns: int(dim).cast_unsigned(),
+        };
+        let runs = |way: Way| way.at_once().is_none_or(|some| (some.0 as usize) < tokens);
+        let begun = gpu.begin(choice, tokens, Way::AllTokens, runs)?;
+        let at_once = (begun.way.at_once()).map_or(tokens, |some| some.0 as usize);
+
+        let down: Vec<&GpuMatrix> = [Some(by.down), by.inject].into_iter().flatten().collect();
+        let mut down = Stacked::new(&down);
+        let rows = down.rows();
+        // SAFETY: the products below write every value.
+        let mut projected = unsafe { gpu.unwritten(tokens * rows) }?;
+        let (mut up, mut mixed) = (None, None);
+        for start in (0..tokens).step_by(at_once) {
+            let of = start..tokens.min(start + at_once);
+            let (normed, factors) = self.norm_in_half(&read, streams, write, &of)?;
+            let out = projected.slice_mut(of.start * rows..of.end * rows);
+            down.multiply(gpu, &normed, out)?;
+            drop(normed);
+            if of.end == tokens {
+                down.let_go();
+            }
+            let its = projected.slice(of.start * rows..of.end * rows);
+            let low = self.low_in_half(&read, &its, of.len())?;
+            let up = match &up {
+                Some(up) => up,
+                None => &*up.insert(GpuMatrix::decoded(gpu, &[by.up], 1)?),
+            };
+            let mixed = match &mut mixed {
+                Some(mixed) => mixed,
+                None => mixed.insert(read.room(gpu, tokens, forms)?),
+            };
+            self.mix_in_half(&read, (up, &low), streams, &factors, (mixed, &of))?;
+        }
+        gpu.end(begun)?;
+        let mixed = mixed.expect("a read of tokens");
+        Ok(ManyRead { mixed, projected })
+    }
+
+    /// The mixes of the tokens `of` of a long `read` through `up` and their bottleneck `low`, whose streams' norms had
+    /// the `factors`, into their rows of `mixed` in all its forms.
+    fn mix_in_half(
+        &self,
+        read: &LongRead,
+        (up, low): (&Slice<f16>, &Slice<f16>),
+        streams: &Slice<f32>,
+        factors: &Slice<f32>,
+        (mixed, of): (&mut Formed, &Range<usize>),
+    ) -> Result<(), GpuError> {
+        let (gpu, many) = (self.gpu, read.many);
+        let &LongRead {
+            dim, copies, rank, ..
+        } = read;
+        let (tokens, width) = (of.len(), copies * dim);
+        let plain = mixed.int8.find(Rounding::Plain).is_some();
+        // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
+        let rounds =
+            |_| many.up_mix_rounded.is_some() && plain && dim.is_multiple_of(2 * INT8_GROUP);
         let begun = if rounds(Way::RoundedWithRows) {
             Way::RoundedWithRows
         } else {
@@ -814,24 +910,29 @@ impl<'g> Kernels<'g> {
             columns: int(dim).cast_unsigned(),
         };
         let begun = gpu.begin(choice, tokens, begun, rounds)?;
-        let rounded = (many.up_mix_rounded.as_ref()).filter(|_| begun.way == Way::RoundedWithRows);
-        let (mix, written) = match rounded {
-            Some(rounded) => (rounded, both | Forms::int8(Rounding::Plain)),
-            _ if forms == Forms::HALVES => (&many.up_mix_half, forms),
-            _ => (&many.up_mix, both),
+        let values = of.start * dim..of.end * dim;
+        let streams = streams.slice(of.start * width..of.end * width);
+        let mut floats = (mixed.floats.as_mut()).map(|rows| rows.slice_mut(values.clone()));
+        let mut halves = (mixed.halves.as_mut()).map(|rows| rows.slice_mut(values));
+        let [plain, _] = mixed.int8.both_mut();
+        let bytes = int8_row_bytes(dim);
+        let mut rounded = plain.map(|rows| rows.slice_mut(of.start * bytes..of.end * bytes));
+        let together = (many.up_mix_rounded.as_ref()).filter(|_| begun.way == Way::RoundedWithRows);
+        let mix = match together {
+            Some(together) => together,
+            None if floats.is_some() => &many.up_mix,
+            None => &many.up_mix_half,
         };
-        // SAFETY: the kernel writes every row in each form.
-        let mut mixed = unsafe { Formed::unwritten(gpu, tokens, dim, written) }?;
         let sizes = [dim, rank, tokens].map(int);
         let mut launch = gpu.launcher(mix);
-        launch.arg(&up).arg(&low).arg(&*streams).arg(&factors);
-        launch.arg(weight);
-        if let Some(floats) = &mut mixed.floats {
+        launch.arg(up).arg(low).arg(&streams).arg(factors);
+        launch.arg(read.weight);
+        if let Some(floats) = &mut floats {
             launch.arg(floats);
         }
-        launch.arg(mixed.halves.as_mut());
-        if let [Some(rows), _] = mixed.int8.both_mut() {
-            launch.arg(rows);
+        launch.arg(halves.as_mut().expect("a long read's mixes in f16"));
+        if together.is_some() {
+            launch.arg(rounded.as_mut().expect("int8 rows to round with the mixes"));
         }
         for size in &sizes {
             launch.arg(size);
@@ -848,27 +949,27 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        if forms.plain() && !written.plain() {
-            let rows = gpu.rounded_to_int8(mixed.floats(), dim)?;
-            mixed.int8 = EachRounding::plain(Some(rows));
+        drop(launch);
+        if let (None, Some(rounded), Some(floats)) = (together, &mut rounded, &floats) {
+            gpu.round_to_int8(Rounding::Plain, &floats.slice(..), dim, rounded)?;
         }
-        gpu.end(begun)?;
-        Ok(ManyRead { mixed, projected })
+        gpu.end(begun)
     }
 
-    /// The bottleneck of a read of `tokens` tokens' `copies` streams, `rank` values each, as
-    /// [`Kernels::hyper_low`] makes it of `projected`, in f16.
+    /// The bottleneck of a long `read` of `tokens` tokens' streams, as [`Kernels::hyper_low`] makes it of `projected`,
+    /// in f16.
     fn low_in_half(
         &self,
-        many: &ManyReads<Function>,
-        projected: &Slice<f32>,
-        [tokens, rank, copies]: [usize; 3],
+        read: &LongRead,
+        projected: &View<f32>,
+        tokens: usize,
     ) -> Result<Buffer<f16>, GpuError> {
+        let rank = read.rank;
         assert!(rank.is_multiple_of(2), "pairs of values");
         // SAFETY: the kernel writes every value.
         let mut low = unsafe { self.gpu.unwritten::<f16>(tokens * rank) }?;
-        let sizes = [rank, projected.len() / tokens, copies, tokens].map(int);
-        let mut launch = self.gpu.launcher(&many.low);
+        let sizes = [rank, projected.len() / tokens, read.copies, tokens].map(int);
+        let mut launch = self.gpu.launcher(&read.many.low);
         launch.arg(projected).arg(&mut low);
         for size in &sizes {
             launch.arg(size);
@@ -881,54 +982,57 @@ impl<'g> Kernels<'g> {
         Ok(low)
     }
 
-    /// The `copies` streams of each token, after the `write` into them where given, normed by their
-    /// parts of `weight` in f16, and the factor of each one's norm.
+    /// The streams of the tokens `of` of a long `read`, after the `write` into them where given, normed by their
+    /// parts of the weight in f16, and the factor of each one's norm.
     fn norm_in_half(
         &self,
+        read: &LongRead,
         streams: &mut Slice<f32>,
         write: Option<Write>,
-        weight: &Slice<f32>,
-        dim: usize,
-        copies: usize,
-        eps: f32,
+        of: &Range<usize>,
     ) -> Result<(Buffer<f16>, Buffer<f32>), GpuError> {
-        let (gpu, rows) = (self.gpu, streams.len() / dim);
+        let &LongRead {
+            many, dim, copies, ..
+        } = read;
+        let (gpu, rows, width) = (self.gpu, of.len() * copies, copies * dim);
         // SAFETY: the kernel writes every value of both.
         let (mut normed, mut factors) =
-            unsafe { (gpu.unwritten(streams.len())?, gpu.unwritten(rows)?) };
-        let many = self.many_of(copies).expect("kernels for as many streams");
+            unsafe { (gpu.unwritten(rows * dim)?, gpu.unwritten(rows)?) };
         let (kernel, name) = match write {
             Some(_) => (&many.write_norm, c"hyper_write_norm_half"),
             None => (&many.norm, c"hyper_norm_half"),
         };
-        let mut launch = gpu.launcher(kernel);
-        launch.arg(streams);
+        let mut streams = streams.slice_mut(of.start * width..of.end * width);
         let stride = write.map_or(0, |write| write.rank + copies);
-        if let Some(Write { out, projected, .. }) = &write {
-            let tokens = rows / copies;
-            assert_eq!(out.len(), tokens * dim, "an output a token");
-            assert_eq!(projected.len(), tokens * stride, "injections a token");
-            launch.arg(*out).arg(*projected);
+        let written = write.map(|Write { out, projected, .. }| {
+            let out = out.slice(of.start * dim..of.end * dim);
+            (out, projected.slice(of.start * stride..of.end * stride))
+        });
+        let mut launch = gpu.launcher(kernel);
+        launch.arg(&mut streams);
+        if let Some((out, projected)) = &written {
+            launch.arg(out).arg(projected);
         }
-        launch.arg(weight).arg(&mut normed).arg(&mut factors);
+        launch.arg(read.weight).arg(&mut normed).arg(&mut factors);
         let [dim, copies, stride] = [dim, copies, stride].map(int);
         let rank = int(write.map_or(0, |write| write.rank));
         launch.arg(&dim).arg(&copies);
         if write.is_some() {
             launch.arg(&stride).arg(&rank);
         }
-        launch.arg(&eps);
+        launch.arg(&read.eps);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         gpu.timed(name, 0, || {
-            // SAFETY: a block reads its stream, that copy's part of `weight`, and its token's rows of the write,
+            // SAFETY: a block reads its stream, that copy's part of the weight, and its token's rows of the write,
             // and writes the stream, its row of `normed` and its factor.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
+        drop(launch);
         Ok((normed, factors))
     }
 

@@ -33,7 +33,7 @@ use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{self, Keeps, Reach};
-use crate::pass::{self, Graphs, Layers};
+use crate::pass::{self, Graphs, Layers, Zeros};
 use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
@@ -1708,6 +1708,47 @@ impl<'a> Model<'a> {
             route: None,
             begun: None,
         })
+    }
+
+    /// Reads the streams of `tokens` tokens after a block's output as a layer's two reads in a long pass do, all of
+    /// zeros, where one does and a pass as long has room: what times those launches by themselves.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn read_zeros(&self, tokens: usize) -> Result<Zeros, GpuError> {
+        let (gpu, dim, hyper) = (self.gpu, self.config.dim, &self.config.hyper);
+        // A shared expert reads f32 and routed ones int8, a mixer f16.
+        let every = Forms::FLOATS | Forms::HALVES | Forms::int8(Rounding::Plain);
+        let read = self.layers.iter().find_map(|layer| {
+            let reads = [&layer.before_mix, &layer.before_moe];
+            let by = reads.map(|read| self.projections_of_many(read, tokens));
+            by[0]
+                .zip(by[1])
+                .map(|(mix, moe)| [(reads[0], mix, Forms::HALVES), (reads[1], moe, every)])
+        });
+        let Some(reads) = read.filter(|_| tokens <= self.pass) else {
+            return Ok(Zeros::NoReads);
+        };
+        let all = Position(0)..Position::after(tokens);
+        if self.lacks(&mut self.sequence(), &all)?.0 > 0 {
+            return Ok(Zeros::NoRoom);
+        }
+        let mut rows = Some(gpu.zeros(tokens * hyper.copies * dim)?);
+        for (read, by, forms) in reads {
+            let injections = gpu.zeros(tokens * (hyper.rank + hyper.copies))?;
+            let mut streams = Streams {
+                rows: rows.take().expect("streams for each read"),
+                write: Some(Waiting {
+                    out: Output::Summed(gpu.zeros(tokens * dim)?),
+                    injections: Injections::after(hyper.rank, injections),
+                }),
+                begun: None,
+            };
+            self.read_many(&mut streams, &read.norm, by, forms)?;
+            rows = Some(streams.rows);
+        }
+        Ok(Zeros::Ran)
     }
 
     /// [`Model::read_on`] of a token in one launch with its route by `router`.

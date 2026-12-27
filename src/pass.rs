@@ -69,6 +69,16 @@ pub trait Layers<'a> {
     fn keep(&mut self, layer: usize) -> Result<(), GpuError>;
 }
 
+/// What came of launches of a long pass that were to run by themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zeros {
+    Ran,
+    /// No pass so long has any that are timed that way.
+    NoReads,
+    /// The GPU had no room for a pass so long.
+    NoRoom,
+}
+
 /// Each layer's work up to its routes, captured, for passes of each count of a few tokens.
 #[derive(Debug)]
 pub struct Graphs(Vec<Mutex<Vec<Graph>>>);

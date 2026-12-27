@@ -124,6 +124,9 @@ pub enum Choice {
     },
     /// The int8 rows of many tokens' read of `streams` streams a token of `columns` floats.
     ReadOfMany { streams: u32, columns: u32 },
+    /// How many tokens at once that whole read takes, after the write before it: what a launch writes is still in the
+    /// GPU's caches when the next one reads it, where it fits.
+    TokensOfARead { streams: u32, columns: u32 },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -206,6 +209,16 @@ pub enum Way {
     /// With the rows, or in a launch after them.
     RoundedWithRows,
     RoundedAfter,
+    /// All tokens at once, or so many.
+    AllTokens,
+    #[serde(rename = "512_tokens")]
+    Tokens512,
+    #[serde(rename = "1024_tokens")]
+    Tokens1024,
+    #[serde(rename = "2048_tokens")]
+    Tokens2048,
+    #[serde(rename = "4096_tokens")]
+    Tokens4096,
     /// From logits in f16, those near the limit worked out again, or from f32.
     FromF16,
     FromF32,
@@ -222,6 +235,17 @@ impl Way {
             Self::UpTo24Warps => Some(Warps(24)),
             Self::UpTo12Warps => Some(Warps(12)),
             Self::UpTo8Warps => Some(Warps(8)),
+            _ => None,
+        }
+    }
+
+    /// How many tokens it takes at once, where that is not all of them.
+    pub(crate) const fn at_once(self) -> Option<TokenCount> {
+        match self {
+            Self::Tokens512 => Some(TokenCount(512)),
+            Self::Tokens1024 => Some(TokenCount(1024)),
+            Self::Tokens2048 => Some(TokenCount(2048)),
+            Self::Tokens4096 => Some(TokenCount(4096)),
             _ => None,
         }
     }
@@ -293,6 +317,13 @@ impl Choice {
             ],
             Self::StreamWrite { .. } => &[Way::Apart, Way::Together, Way::TogetherInParts],
             Self::ReadOfMany { .. } => &[Way::RoundedWithRows, Way::RoundedAfter],
+            Self::TokensOfARead { .. } => &[
+                Way::AllTokens,
+                Way::Tokens512,
+                Way::Tokens1024,
+                Way::Tokens2048,
+                Way::Tokens4096,
+            ],
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

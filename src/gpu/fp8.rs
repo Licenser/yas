@@ -32,6 +32,11 @@ pub(super) enum LongRows<'r> {
     },
 }
 
+/// All of each of `outs`.
+pub(super) fn whole<'o>(outs: &'o mut [&mut Slice<f32>]) -> Vec<ViewMut<'o, f32>> {
+    outs.iter_mut().map(|out| out.slice_mut(..)).collect()
+}
+
 impl LongRows<'_> {
     /// The values of the matrices, and those of the tokens.
     pub(super) fn values(&self) -> [usize; 2] {
@@ -77,7 +82,7 @@ impl Fp8Rows {
 
     /// The rows of `matrices`, each matrix's from a multiple of `tile` rows on, after those of the
     /// one before: the values of MXFP8 as they are, those of the other types rounded from f16.
-    fn of_matrices(
+    pub(super) fn of_matrices(
         gpu: &Gpu,
         kernels: &Fp8<Kernel>,
         matrices: &[&GpuMatrix],
@@ -213,7 +218,7 @@ impl Gpu {
             x: &Fp8Rows::of_halves(self, kernels, x, cols)?,
         };
         let multiply = (&kernels.multiply, kernels.shared);
-        self.rows_products(multiply, &rows, outs, [cols, tokens])
+        self.rows_products(multiply, &rows, &mut whole(outs), [cols, tokens])
     }
 }
 

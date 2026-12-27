@@ -1,5 +1,8 @@
-use super::{BEGUN, Came, Done, Judged, Passes, STEP_TOKENS, TIMED, WHOLE, Whole, counts};
+use super::{
+    BEGUN, Came, Done, Judged, MOST, Passes, STEP_TOKENS, TIMED, WHOLE, Whole, came_alone, counts,
+};
 use crate::gpu::{Changed, Choice, ChoiceFor, GpuError, Kind, Launched};
+use crate::model::Zeros;
 use crate::quant::WeightType;
 use crate::quickest::turns::{MOST_TURNS, TURNS};
 use crate::tokenizer::fixture::TOKENIZER;
@@ -102,15 +105,17 @@ proptest! {
         prop_assert_eq!(all, (0..count).map(|tokens| change(tokens).1.of).collect::<Vec<_>>());
     }
 
-    /// Every count of tokens has one trial, also after ones without room; the model counts as timed only where all had
+    /// Every count of tokens has one trial, long ones last, also after ones without room; the model counts as timed only where all had
     /// room. Once a pass failed none is left, and nothing is told of.
     #[test]
     fn every_count_of_tokens_has_one_trial(
         context in 16..10_000_u32,
+        long in 0..4_usize,
         came in vec(select(vec![Came::GoesOn, Came::Ended, Came::NoRoom]), 0..40),
         fails in any::<bool>(),
     ) {
         let mut passes = Passes::new(&[], &TOKENIZER, TokenCount(context), false);
+        passes.long = passes.left.drain(..long).collect();
         let last = if fails { Err(GpuError::NoDevice) } else { Ok(Came::Ended) };
         let mut came = came.into_iter().map(Ok).chain([last]);
         let (mut ran, mut roomless, mut failed) = (Vec::new(), 0, false);
@@ -147,5 +152,24 @@ proptest! {
         }
         prop_assert!(matches!(whole.judge(), Judged::TakenBack(of) if of.len() == count as usize));
         prop_assert!(!whole.goes_on());
+    }
+}
+
+/// Launches by themselves that had no room are told from ones that no pass so long has: the latter leave nothing to time.
+#[test]
+fn launches_without_room_are_not_told_as_timed() {
+    for (ran, left, passes, came) in [
+        (Zeros::Ran, 1, 1, Came::GoesOn),
+        (Zeros::Ran, 0, 1, Came::Ended),
+        (Zeros::Ran, 1, MOST, Came::Ended),
+        (Zeros::NoReads, 0, 1, Came::Ended),
+        (Zeros::NoRoom, 0, 1, Came::NoRoom),
+        (Zeros::NoRoom, 1, MOST, Came::NoRoom),
+    ] {
+        assert_eq!(
+            came_alone(ran, left, passes),
+            came,
+            "{ran:?} {left} {passes}"
+        );
     }
 }

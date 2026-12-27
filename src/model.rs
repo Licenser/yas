@@ -15,6 +15,7 @@ use crate::gpu::{Bytes, GpuError};
 use crate::logits::{Logits, Needs};
 use crate::lookup::remembered::Lookups;
 use crate::nemochonk;
+pub use crate::pass::Zeros;
 use crate::qwen4;
 use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -160,6 +161,18 @@ impl<'a> Model<'a> {
             }
             Self::Qwen4(model) => model.captured().clear(),
             Self::NemoChonk(model) => model.captured().clear(),
+        }
+    }
+
+    /// Runs launches of a pass of `tokens` tokens that a pass so long is timed by alone, on zeros.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn read_zeros(&self, tokens: TokenCount) -> Result<Zeros, GpuError> {
+        match self {
+            Self::Qwen4(model) => model.read_zeros(tokens.0 as usize),
+            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(Zeros::NoReads),
         }
     }
 

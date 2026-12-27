@@ -9,7 +9,7 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, Way, architecture,
-    int8_row_bytes, spreads_all,
+    int8_row_bytes, opened, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -29,6 +29,13 @@ use std::sync::atomic::Ordering;
 /// The kernels on a GPU of each architecture.
 static KERNELS: LazyLock<Each<Kernels<'static>>> =
     LazyLock::new(|| Each::new(|gpu| Kernels::new(gpu).unwrap()));
+
+/// Those of GPUs that no other test launches on, for one that times launches.
+static OWN: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
+    static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
+    let kernels = GPUS.iter().map(|gpu| Kernels::new(gpu).unwrap());
+    kernels.collect()
+});
 
 fn silu(x: f32) -> f32 {
     x * sigmoid(x)
@@ -844,7 +851,7 @@ proptest! {
         seed in any::<u64>(),
     ) {
         let reading = |kernels: &&Kernels| !kernels.gpu.backend().many_reads().is_empty();
-        for kernels in KERNELS.each().filter(reading) {
+        for kernels in OWN.iter().filter(reading) {
             let (gpu, copies) = (kernels.gpu, 4);
             let width = copies * dim;
             let drawn = |rows, cols, n| drawn_to_size(gpu, NumberFormat::Q8_0, rows, cols, seed ^ n);
@@ -872,35 +879,44 @@ proptest! {
             let rounded = gpu.download(&gpu.rounded_to_int8(&mixed, dim).unwrap()).unwrap();
             let (mixed, streams) = (floats(gpu, &mixed), floats(gpu, &streams));
             let both = Forms::FLOATS | Forms::HALVES;
-            for forms in [Forms::HALVES, both, both | Forms::int8(Rounding::Plain), drawn_forms] {
-                let mut together = gpu.upload(&start).unwrap();
-                let read = kernels
-                    .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6, forms)
-                    .unwrap();
-                prop_assert!(floats(gpu, &together) == streams, "streams of {forms:?}");
-                let (f32s, f16s) = (&read.mixed.floats, &read.mixed.halves);
-                let int8 = read.mixed.int8.find(Rounding::Plain);
-                prop_assert!(f32s.is_some() || !forms.floats && forms.int8.find(Rounding::Rotated).is_none());
-                prop_assert!(f16s.is_some() || !forms.halves);
-                prop_assert!(int8.is_some() || !forms.plain());
-                if let Some(rows) = f32s {
-                    prop_assert!(floats(gpu, rows) == mixed, "f32 of {forms:?}");
+            let all = [Forms::HALVES, both, both | Forms::int8(Rounding::Plain), drawn_forms];
+            // Whatever number of tokens the read takes at once, as passes time each in turn.
+            for pass in 0..64 {
+                gpu.begin_pass();
+                for &forms in if pass == 0 { &all[..] } else { &all[2..3] } {
+                    let mut together = gpu.upload(&start).unwrap();
+                    let read = kernels
+                        .hyper_read_many(&mut together, write, &weight, by, dim, copies, 1e-6, forms)
+                        .unwrap();
+                    prop_assert!(floats(gpu, &together) == streams, "streams of {forms:?}");
+                    let (f32s, f16s) = (&read.mixed.floats, &read.mixed.halves);
+                    let int8 = read.mixed.int8.find(Rounding::Plain);
+                    prop_assert!(f32s.is_some() || !forms.floats && forms.int8.find(Rounding::Rotated).is_none());
+                    prop_assert!(f16s.is_some() || !forms.halves);
+                    prop_assert!(int8.is_some() || !forms.plain());
+                    if let Some(rows) = f32s {
+                        prop_assert!(floats(gpu, rows) == mixed, "f32 of {forms:?}");
+                    }
+                    if let Some(rows) = f16s {
+                        prop_assert!(gpu.download(rows).unwrap() == halves(&mixed), "f16 of {forms:?}");
+                    }
+                    if let Some(rows) = int8 {
+                        prop_assert!(gpu.download(rows).unwrap() == rounded, "int8 of {forms:?}");
+                    }
+                    let injections = |rows: &[f32]| -> Vec<f32> {
+                        let rows = rows.chunks_exact(rows.len() / tokens);
+                        rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
+                    };
+                    prop_assert_eq!(
+                        injections(&floats(gpu, &read.projected)),
+                        injections(&floats(gpu, &injected))
+                    );
                 }
-                if let Some(rows) = f16s {
-                    prop_assert!(gpu.download(rows).unwrap() == halves(&mixed), "f16 of {forms:?}");
+                if gpu.end_pass(true).unwrap() == 0 {
+                    break;
                 }
-                if let Some(rows) = int8 {
-                    prop_assert!(gpu.download(rows).unwrap() == rounded, "int8 of {forms:?}");
-                }
-                let injections = |rows: &[f32]| -> Vec<f32> {
-                    let rows = rows.chunks_exact(rows.len() / tokens);
-                    rows.flat_map(|row| row[row.len() - copies..].to_vec()).collect()
-                };
-                prop_assert_eq!(
-                    injections(&floats(gpu, &read.projected)),
-                    injections(&floats(gpu, &injected))
-                );
             }
+            gpu.end_trial();
         }
     }
 }

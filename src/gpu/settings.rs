@@ -122,6 +122,8 @@ pub enum Setting {
     WriteOneTokensPartsAsStreamsAreRead,
     /// Many tokens' streams are rounded to int8 as they are read.
     RoundManyTokensStreamsAsTheyAreRead,
+    /// Many tokens' streams are written and read all at once, in place of so many tokens after another.
+    ReadAllTokensStreamsAtOnce,
     /// Many tokens are routed from logits in f16, those near the limit worked out again in f32.
     RouteManyTokensFromF16Logits,
     /// Keys and tokens of a block that scores an index.
@@ -323,6 +325,7 @@ impl Setting {
                 | Self::WriteASummedOutputAsStreamsAreRead
                 | Self::WriteOneTokensPartsAsStreamsAreRead
                 | Self::RoundManyTokensStreamsAsTheyAreRead
+                | Self::ReadAllTokensStreamsAtOnce
                 | Self::RouteManyTokensFromF16Logits
         )
     }
@@ -345,6 +348,7 @@ impl Setting {
             Self::MultiplyLevelsInF32Tiles if self.is_taken_over(kind) => Vec::new(),
             Self::MultiplyInFp8WhereAllowed
             | Self::MultiplyFloatTilesInFp8WhereAllowed
+            | Self::ReadAllTokensStreamsAtOnce
             | Self::IndexScoresATokenAtATime => Vec::new(),
             Self::MultiplyLevelsInF32Tiles
             | Self::PackedPickedRowsOfOneTokenAsOfSeveral
@@ -576,6 +580,13 @@ fn streams(backend: &dyn Backend) -> Vec<Values> {
         let case = Case::StreamsAToken(many.copies);
         (None, Some(case), Value::Used(many.up_mix_rounded.is_some()))
     });
+    let all = (backend.many_reads().iter()).map(|many| {
+        (
+            None,
+            Some(Case::StreamsAToken(many.copies)),
+            Value::Used(true),
+        )
+    });
     vec![
         (
             Setting::WriteStreamsBeforeTheirOneRead,
@@ -594,6 +605,7 @@ fn streams(backend: &dyn Backend) -> Vec<Values> {
             Setting::RoundManyTokensStreamsAsTheyAreRead,
             rounded.collect(),
         ),
+        (Setting::ReadAllTokensStreamsAtOnce, all.collect()),
     ]
 }
 

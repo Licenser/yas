@@ -355,6 +355,7 @@ impl Step<'_> {
     ///
     /// As [`expand_and_collapse`] does, when `next`'s projection is not on the kernels' GPU, and
     /// when rows to round are not whole groups of 32.
+    // TODO: take so many of a long pass's tokens at once, as Qwen4's reads do, for yas to time.
     pub fn mix_beside<T>(
         &self,
         output: Option<&Slice<f32>>,
