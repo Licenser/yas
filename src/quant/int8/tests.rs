@@ -1,4 +1,5 @@
-use super::{BLOCK, GROUP, Q8Blocks, Q8Token, native, product, quantized};
+use super::{BLOCK, GROUP, Q8Blocks, Q8Token, product, product_in, quantized};
+use crate::instructions::{InstructionSet, Runnable};
 use crate::quant::fixture::head_of_trellis;
 use crate::quant::{Minimums, Rounding, WeightType, dequantize, rotate};
 use crate::tokens::TokenCount;
@@ -244,6 +245,19 @@ fn one_thread_rounds_each_block() {
     }
 }
 
+/// The bits of the products of `row` with `tokens` in each set that this CPU runs, the scalar ones first.
+fn in_each_set(
+    kind: WeightType,
+    row: &[u8],
+    tokens: &[Q8Token],
+) -> impl Iterator<Item = (InstructionSet, Vec<u32>)> {
+    Runnable::all().iter().map(move |&on| {
+        let mut out = vec![f32::NAN; tokens.len()];
+        product_in(on, kind).unwrap()(row, tokens, &mut out);
+        (on.set(), out.into_iter().map(f32::to_bits).collect())
+    })
+}
+
 /// No sum overflows: the largest levels with values of 127 and -128 give the scalar products.
 #[test]
 fn the_largest_sums_are_the_scalar_sums() {
@@ -253,47 +267,45 @@ fn the_largest_sums_are_the_scalar_sums() {
         let tokens = [1.0, -1.0, 1e-40, -1e-40].map(|value| Q8Token::of(kind, &[value; BLOCK]));
         for byte in 0..=u8::MAX {
             let row = scaled(kind, vec![byte; size], f16::ONE);
-            let (mut got, mut want) = ([f32::NAN; 4], [f32::NAN; 4]);
-            product(kind).unwrap()(&row, &tokens, &mut got);
-            native::product(kind).unwrap()(&row, &tokens, &mut want);
-            assert_eq!(
-                got.map(f32::to_bits),
-                want.map(f32::to_bits),
-                "{kind} of bytes {byte}"
-            );
+            let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
+            for (set, got) in in_each_set(kind, &row, &tokens) {
+                assert_eq!(got, want, "{kind} of bytes {byte} in {set}");
+            }
         }
     }
 }
 
 proptest! {
-    /// The products handed out, in vectors where the CPU has them, are the scalar products bit
-    /// for bit.
+    /// The products in each set are the scalar products bit for bit, whatever the count of tokens.
     #[test]
     fn products_are_the_scalar_products((kind, row, tokens) in case(1..3 * GROUP)) {
-        let mut got = vec![f32::NAN; tokens.len()];
-        product(kind).unwrap()(&row, &tokens, &mut got);
-        let mut want = vec![f32::NAN; tokens.len()];
-        native::product(kind).unwrap()(&row, &tokens, &mut want);
-        prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
+        for (set, got) in in_each_set(kind, &row, &tokens) {
+            prop_assert_eq!(&got, &want, "{} in {}", kind, set);
+        }
     }
 
     /// Every count of tokens in a group gives the scalar products bit for bit.
     #[test]
     fn each_count_of_tokens_gives_the_scalar_products((kind, row, tokens) in case(GROUP..GROUP + 1)) {
+        let (_, want) = in_each_set(kind, &row, &tokens).next().unwrap();
         for count in 1..=GROUP {
-            let (mut got, mut want) = (vec![f32::NAN; count], vec![f32::NAN; count]);
-            product(kind).unwrap()(&row, &tokens[..count], &mut got);
-            native::product(kind).unwrap()(&row, &tokens[..count], &mut want);
-            prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            for (set, got) in in_each_set(kind, &row, &tokens[..count]) {
+                prop_assert_eq!(&got, &want[..count], "{} in {}", kind, set);
+            }
         }
     }
 
-    /// Tokens quantize as the scalar code quantizes them, bit for bit.
+    /// Tokens quantize in each set as the scalar code quantizes them, bit for bit.
     #[test]
     fn tokens_quantize_as_the_scalar_code_does(x in (1_usize..4).prop_flat_map(activations)) {
-        let (got, want) = (Q8Token::new(&x), quantized(&x));
-        prop_assert_eq!(got.values, want.values);
-        prop_assert_eq!(got.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let bits = |token: &Q8Token| token.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let want = quantized(&x);
+        for on in Runnable::all() {
+            let got = Q8Token::in_set(*on, &x);
+            prop_assert_eq!(&got.values, &want.values, "{}", on.set());
+            prop_assert_eq!(bits(&got), bits(&want), "{}", on.set());
+        }
     }
 }
 

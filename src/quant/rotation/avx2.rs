@@ -1,7 +1,6 @@
 //! The rotation in AVX2 vectors.
 
-use super::{Kernel, SCALE, TURNED};
-use std::arch::is_x86_feature_detected;
+use super::{SCALE, TURNED};
 use std::arch::x86_64::{
     __m256, _mm256_add_ps, _mm256_blend_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_permute_ps,
     _mm256_permute2f128_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
@@ -10,16 +9,8 @@ use std::arch::x86_64::{
 /// Values in a vector.
 const LANES: usize = 8;
 
-/// The kernel, if this CPU has its instructions.
-pub(super) fn kernel() -> Option<Kernel> {
-    is_x86_feature_detected!("avx2").then_some(|runs| {
-        // SAFETY: the CPU has AVX2.
-        unsafe { rotate(runs) }
-    })
-}
-
 #[target_feature(enable = "avx2")]
-fn rotate(runs: &mut [[f32; TURNED]]) {
+pub(super) fn rotate(runs: &mut [[f32; TURNED]]) {
     let scale = _mm256_set1_ps(SCALE);
     for run in runs {
         let mut vectors = [_mm256_setzero_ps(); TURNED / LANES];

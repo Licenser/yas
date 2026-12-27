@@ -1,6 +1,9 @@
 //! Products of two rows of tiles with tokens rounded to 13 bits, summed in integers.
 
 use super::{Rate, SIDE, TURNED, UNITS, tile, units};
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest::Compared;
 use crate::tokens::TokenCount;
 use serde::Serialize;
@@ -34,7 +37,7 @@ pub(super) type Run<'a> = (&'a [[i16; SIDE]; ACROSS], f32);
 impl Tokens {
     /// The tokens of `x`, `cols` values each, which are scaled and rotated.
     pub(super) fn new(x: &[f32], cols: usize) -> Self {
-        let round = rounding();
+        let round = rounding(Runnable::latest());
         let mut values = vec![0; x.len()];
         let runs = x.as_chunks().0.iter().zip(values.as_chunks_mut().0);
         let scales = runs.map(|(run, values)| round(run, values)).collect();
@@ -66,13 +69,16 @@ impl Tokens {
 /// Rounds a run of a token into the last, each 16 inputs in the order of [`PLACES`], and gives its scale.
 pub(super) type Rounding = fn(&[f32; TURNED], &mut [i16; TURNED]) -> f32;
 
-/// The fastest rounding on this CPU.
-pub(super) fn rounding() -> Rounding {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(rounding) = super::avx2::rounding() {
-        return rounding;
+/// The rounding compiled for a set of this CPU.
+pub(super) fn rounding(on: Runnable) -> Rounding {
+    match on.set() {
+        InstructionSet::Portable => rounded,
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => |run, values| {
+            // SAFETY: the CPU has AVX2.
+            unsafe { super::avx2::rounded(run, values) }
+        },
     }
-    rounded
 }
 
 /// The rounding for any CPU.
@@ -121,19 +127,30 @@ pub struct TilesTimed {
 /// The latest times of the kernels on this CPU, for every rate and count of tokens that was timed.
 #[must_use]
 pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
-    #[cfg(target_arch = "x86_64")]
-    return super::avx2::compared();
-    #[cfg(not(target_arch = "x86_64"))]
-    Vec::new()
+    match Runnable::latest().set() {
+        InstructionSet::Portable => Vec::new(),
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => super::avx2::compared(),
+    }
+}
+
+/// The kernels compiled for a set of this CPU.
+#[cfg(test)]
+pub(super) fn kernels(on: Runnable) -> Vec<Kernel> {
+    match on.set() {
+        InstructionSet::Portable => vec![portable],
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => super::avx2::KERNELS.to_vec(),
+    }
 }
 
 /// The quickest kernel on this CPU for tiles at `rate` with `count` tokens.
 pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(kernel) = super::avx2::kernel(rate, count) {
-        return kernel;
+    match Runnable::latest().set() {
+        InstructionSet::Portable => portable,
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => super::avx2::kernel(rate, count),
     }
-    portable
 }
 
 /// The kernel for any CPU.

@@ -2,6 +2,9 @@
 
 use super::grids::{E8P_GRID, IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
 use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, trellis, u16_at};
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -30,12 +33,17 @@ impl Q8Token {
     /// When `x` is not whole blocks.
     #[must_use]
     pub fn new(x: &[f32]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        Self::in_set(Runnable::latest(), x)
+    }
+
+    /// [`Q8Token::new`] as compiled for a set of this CPU.
+    fn in_set(on: Runnable, x: &[f32]) -> Self {
+        match on.set() {
+            InstructionSet::Portable => quantized(x),
+            #[cfg(target_arch = "x86_64")]
             // SAFETY: the CPU has AVX2.
-            return unsafe { avx2::quantize(x) };
+            InstructionSet::X86(X86::Avx2) => unsafe { avx2::quantize(x) },
         }
-        quantized(x)
     }
 
     /// `x` as the product of rows of `kind` takes it.
@@ -117,11 +125,16 @@ pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 /// The integer product for rows of `kind`, if they hold levels: in vectors where the CPU has them.
 #[must_use]
 pub fn product(kind: WeightType) -> Option<Product> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        return avx2::product(kind);
+    product_in(Runnable::latest(), kind)
+}
+
+/// [`product`] as compiled for a set of this CPU.
+fn product_in(on: Runnable, kind: WeightType) -> Option<Product> {
+    match on.set() {
+        InstructionSet::Portable => native::product(kind),
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => avx2::product(kind),
     }
-    native::product(kind)
 }
 
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
@@ -1897,7 +1910,7 @@ macro_rules! integers {
             // SAFETY: compiled with the instruction set the operations use.
             unsafe { super::$product::<$simd>(row, tokens, out) }
         }
-        // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
+        // SAFETY: `super::product_in` hands these out only where the CPU has the instruction set.
         |row, tokens, out| unsafe {
             if let ([token], [out]) = (tokens, &mut *out) {
                 one(row, token, out);

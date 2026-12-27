@@ -27,6 +27,7 @@ pub mod gui;
 mod host;
 pub mod index;
 pub mod installed;
+mod instructions;
 mod kernels;
 pub mod logits;
 pub mod logprobs;

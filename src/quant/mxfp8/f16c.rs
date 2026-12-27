@@ -1,8 +1,6 @@
 //! MXFP8 decoded in AVX2 vectors through the CPU's conversion of f16.
 
 use super::each_scale;
-use crate::quant::Decode;
-use std::arch::is_x86_feature_detected;
 use std::arch::x86_64::{
     _mm_and_si128, _mm_cmpeq_epi16, _mm_cvtepi8_epi16, _mm_loadl_epi64, _mm_or_si128,
     _mm_set1_epi16, _mm_slli_epi16, _mm256_cvtph_ps, _mm256_mul_ps, _mm256_set1_ps,
@@ -12,17 +10,8 @@ use std::arch::x86_64::{
 /// Values in a vector.
 const LANES: usize = 8;
 
-/// The decoder, if this CPU has its instructions.
-pub(super) fn decoder() -> Option<Decode> {
-    let has = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c");
-    has.then_some(|bytes, out| {
-        // SAFETY: the CPU has AVX2 and F16C.
-        unsafe { decode(bytes, out) }
-    })
-}
-
 #[target_feature(enable = "avx2,f16c")]
-fn decode(bytes: &[u8], out: &mut [f32]) {
+pub(super) fn decode(bytes: &[u8], out: &mut [f32]) {
     each_scale(bytes, out, |scale, codes, values| {
         scaled(scale, codes, values);
     });

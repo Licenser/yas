@@ -6,6 +6,10 @@ mod avx2;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
+
 /// Values that are rotated together.
 pub const TURNED: usize = 128;
 
@@ -30,19 +34,22 @@ pub enum Rounding {
 pub fn rotate(values: &mut [f32]) {
     let (runs, rest) = values.as_chunks_mut::<TURNED>();
     assert!(rest.is_empty(), "whole runs of {TURNED} values");
-    kernel()(runs);
+    kernel(Runnable::latest())(runs);
 }
 
 /// Rotates each run.
 type Kernel = fn(&mut [[f32; TURNED]]);
 
-/// The fastest kernel on this CPU.
-fn kernel() -> Kernel {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(kernel) = avx2::kernel() {
-        return kernel;
+/// The kernel compiled for a set of this CPU.
+fn kernel(on: Runnable) -> Kernel {
+    match on.set() {
+        InstructionSet::Portable => portable,
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => |runs| {
+            // SAFETY: the CPU has AVX2.
+            unsafe { avx2::rotate(runs) }
+        },
     }
-    portable
 }
 
 /// The kernel for any CPU.

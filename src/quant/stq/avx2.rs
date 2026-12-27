@@ -3,11 +3,10 @@
 mod eight;
 mod sixteen;
 
-use super::product::{ACROSS, Kernel, LARGEST, Rounding, TilesTimed, Tokens, Windows, inverse};
+use super::product::{ACROSS, Kernel, LARGEST, TilesTimed, Tokens, Windows, inverse};
 use super::{CODEBOOKS, Rate, SIDE, SUMMED, TURNED};
 use crate::quickest::{Compared, Quickest};
 use crate::tokens::TokenCount;
-use std::arch::is_x86_feature_detected;
 use std::arch::x86_64::{
     __m256, __m256i, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadu_si128, _mm_setr_epi8, _mm256_andnot_ps,
     _mm256_broadcastsi128_si256, _mm256_castps256_ps128, _mm256_cvtps_epi32, _mm256_extractf128_ps,
@@ -18,38 +17,35 @@ use std::hint::black_box;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// The kernels, if this CPU has their instructions: with eight windows of a tile in a vector, and with 16.
-pub(super) fn kernels() -> Option<[Kernel; 2]> {
-    is_x86_feature_detected!("avx2").then_some([
-        |rate, tiles, tokens, out| {
-            // SAFETY: the CPU has AVX2.
-            unsafe { eight::products(rate, tiles, tokens, out) }
-        },
-        |rate, tiles, tokens, out| {
-            // SAFETY: the CPU has AVX2.
-            unsafe { sixteen::products(rate, tiles, tokens, out) }
-        },
-    ])
-}
+/// The kernels, for a CPU with AVX2: with eight windows of a tile in a vector, and with 16.
+pub(super) const KERNELS: [Kernel; 2] = [
+    |rate, tiles, tokens, out| {
+        // SAFETY: the CPU has AVX2.
+        unsafe { eight::products(rate, tiles, tokens, out) }
+    },
+    |rate, tiles, tokens, out| {
+        // SAFETY: the CPU has AVX2.
+        unsafe { sixteen::products(rate, tiles, tokens, out) }
+    },
+];
 
 /// Counts of tokens less than twice apart are timed as one, and all from the last on.
 const COUNTS: usize = 4;
 
-/// Which of the [`kernels`] is the quickest here, by the tiles' rate and the count of tokens, and what they took.
+/// Which of the [`KERNELS`] is the quickest here, by the tiles' rate and the count of tokens, and what they took.
 static QUICKEST: [[OnceLock<(usize, Quickest<2>)>; COUNTS]; CODEBOOKS.len()] =
     [const { [const { OnceLock::new() }; COUNTS] }; CODEBOOKS.len()];
 
-/// The quickest of the [`kernels`] here for tiles at `rate` with `count` tokens.
-pub(super) fn kernel(rate: Rate, count: usize) -> Option<Kernel> {
-    let kernels = kernels()?;
+/// The quickest of the [`KERNELS`] here for tiles at `rate` with `count` tokens.
+pub(super) fn kernel(rate: Rate, count: usize) -> Kernel {
     let power = count.checked_ilog2().unwrap_or(0) as usize;
     let power = power.min(COUNTS - 1);
     let known = &QUICKEST[rate.index()][power];
-    let (quickest, _) = known.get_or_init(|| quickest(&kernels, rate, 1 << power));
-    Some(kernels[*quickest])
+    let (quickest, _) = known.get_or_init(|| quickest(&KERNELS, rate, 1 << power));
+    KERNELS[*quickest]
 }
 
-/// The latest times of the [`kernels`], for every rate and count of tokens that was timed.
+/// The latest times of the [`KERNELS`], for every rate and count of tokens that was timed.
 pub(super) fn compared() -> Vec<Compared<TilesTimed, Windows>> {
     let rates = Rate::all().zip(&QUICKEST);
     let known = rates.flat_map(|(rate, counts)| {
@@ -97,17 +93,9 @@ fn quickest(kernels: &[Kernel; 2], rate: Rate, count: usize) -> (usize, Quickest
     }
 }
 
-/// The rounding, if this CPU has its instructions.
-pub(super) fn rounding() -> Option<Rounding> {
-    is_x86_feature_detected!("avx2").then_some(|run, values| {
-        // SAFETY: the CPU has AVX2.
-        unsafe { rounded(run, values) }
-    })
-}
-
 /// Rounds a `run` of a token into `values` and gives its scale.
 #[target_feature(enable = "avx2")]
-fn rounded(run: &[f32; TURNED], values: &mut [i16; TURNED]) -> f32 {
+pub(super) fn rounded(run: &[f32; TURNED], values: &mut [i16; TURNED]) -> f32 {
     // SAFETY: the values are as many as the vector holds.
     let load = |x: &[f32; 8]| unsafe { _mm256_loadu_ps(x.as_ptr()) };
     let sign = _mm256_set1_ps(-0.0);

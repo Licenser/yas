@@ -9,6 +9,9 @@ mod f16c;
 mod tests;
 
 use super::{Decode, e8m0_half, f8_e4m3};
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
 
 /// Bytes and values of a block, and the values that share a scale.
 const BYTES: usize = 4 + VALUES;
@@ -16,13 +19,21 @@ const VALUES: usize = 128;
 const SHARED: usize = 32;
 
 /// The decoder in this CPU's widest vectors.
-// TODO: decode 16 codes at once in AVX-512, timed on a CPU that has it.
 pub(super) fn decoder() -> Decode {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(decode) = f16c::decoder() {
-        return decode;
+    decoder_in(Runnable::latest())
+}
+
+/// The decoder compiled for a set of this CPU.
+// TODO: decode 16 codes at once in AVX-512, timed on a CPU that has it.
+fn decoder_in(on: Runnable) -> Decode {
+    match on.set() {
+        InstructionSet::Portable => plain,
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => |bytes, out| {
+            // SAFETY: the CPU has AVX2 and F16C.
+            unsafe { f16c::decode(bytes, out) }
+        },
     }
-    plain
 }
 
 /// Decodes a value at a time.

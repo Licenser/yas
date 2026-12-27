@@ -6,6 +6,7 @@ mod tests;
 pub mod waits;
 
 use crate::host;
+use crate::instructions;
 use crate::timings::Timings;
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -156,9 +157,9 @@ fn engine() -> &'static Engine {
     })
 }
 
-/// Starts the [`crew`], a thread pinned to each core the process may use but the engine thread's.
-/// The calling thread keeps every CPU the process may use, as do the threads it starts later, which
-/// take that CPU mask.
+/// Starts the [`crew`], a thread pinned to each core the process may use but the engine thread's, and
+/// logs which instruction set the CPU's kernels run in. The calling thread keeps every CPU the process may
+/// use, as do the threads it starts later, which take that CPU mask.
 ///
 /// # Errors
 ///
@@ -170,6 +171,7 @@ pub fn start() -> Result<(), ThreadsError> {
         cpus.engine.0,
         cpus.crew
     );
+    instructions::tell();
     ENGINE
         .set(Engine::new(&cpus))
         .map_err(|_| ThreadsError::Started)

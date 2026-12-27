@@ -1,5 +1,6 @@
-use super::product::{Kernel, portable, rounded, rounding};
+use super::product::{self, Kernel, Rounding, portable, rounded, rounding};
 use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
+use crate::instructions::Runnable;
 use crate::quant::TURNED;
 use half::f16;
 use proptest::collection::vec;
@@ -13,10 +14,8 @@ const HALVES: &[u8] = include_bytes!("../testdata/STQ.halves");
 
 /// Every kernel that this CPU runs, the portable one first.
 fn kernels() -> Vec<Kernel> {
-    let mut kernels: Vec<Kernel> = vec![portable];
-    #[cfg(target_arch = "x86_64")]
-    kernels.extend(super::avx2::kernels().into_iter().flatten());
-    kernels
+    let sets = Runnable::all().iter().copied();
+    sets.flat_map(product::kernels).collect()
 }
 
 fn rates() -> impl Iterator<Item = Rate> {
@@ -216,12 +215,14 @@ proptest! {
     #[test]
     fn runs_are_rounded_alike(run in vec(-1.0_f32..1.0, TURNED), size in select(vec![0.0, 1e-30, 1.0, 1e30])) {
         let run: Vec<f32> = run.iter().map(|x| x * size).collect();
-        let [want, got] = [rounded, rounding()].map(|round| {
+        let by = |round: Rounding| {
             let mut values = [i16::MIN; TURNED];
             let scale = round(run.as_array().unwrap(), &mut values);
             (values, scale.to_bits())
-        });
-        prop_assert_eq!(got, want);
+        };
+        for on in Runnable::all() {
+            prop_assert_eq!(by(rounding(*on)), by(rounded), "{}", on.set());
+        }
     }
 
     /// Bytes that are not those of the matrix are refused.

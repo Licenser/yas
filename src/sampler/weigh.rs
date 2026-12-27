@@ -6,25 +6,32 @@
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_arch = "x86_64")]
+use crate::instructions::X86;
+use crate::instructions::{InstructionSet, Runnable};
+
 /// How many tokens are weighed at once.
 #[cfg(target_arch = "x86_64")]
 const AT_ONCE: usize = 16;
 
 /// Turns each logit of `candidates` into its weight: `exp((logit - max) / temperature)`, 0 for NaN.
 pub(super) fn weigh(candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
-    #[cfg(target_arch = "x86_64")]
-    let candidates = {
-        use std::arch::is_x86_feature_detected;
-        let (runs, rest) = candidates.as_chunks_mut();
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: the CPU has both.
+    weigh_in(Runnable::latest(), candidates, max, temperature);
+}
+
+/// [`weigh`] as compiled for a set of this CPU.
+fn weigh_in(on: Runnable, candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
+    let rest = match on.set() {
+        InstructionSet::Portable => candidates,
+        #[cfg(target_arch = "x86_64")]
+        InstructionSet::X86(X86::Avx2) => {
+            let (runs, rest) = candidates.as_chunks_mut();
+            // SAFETY: the CPU has AVX2 and FMA.
             unsafe { avx2::weigh(runs, max, temperature) };
             rest
-        } else {
-            candidates
         }
     };
-    for (weight, _) in candidates {
+    for (weight, _) in rest {
         *weight = one(*weight, max, temperature);
     }
 }
