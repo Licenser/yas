@@ -263,6 +263,7 @@ pub enum Way {
 
 impl Way {
     /// Those of blocks of up to so many warps, the most first.
+    // TODO: 16 warps too: Mistral 5 Nano's passes of 2 and 3 tokens 247 and 191 us less on an RTX 2080 Ti, more on an A40.
     pub(super) const MOST_WARPS: [Self; 3] =
         [Self::UpTo24Warps, Self::UpTo12Warps, Self::UpTo8Warps];
 

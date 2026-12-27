@@ -54,6 +54,8 @@ impl Loader {
     }
 
     /// [`Loader::kernel`] of a kernel launched with up to `bytes` of shared memory a block.
+    // TODO: time a preferred carveout too, `matrix_bf16_few` at 16 KB first: a one-token pass of Mistral 5 Nano 32 us less of 9,076 (A40).
+    // TODO: then one token's picks at 100 KB: 50 us less with it at one token, 293 more at 3 (Mistral 5 Nano, A40).
     pub(crate) fn kernel_sharing(&self, entry: Entry, bytes: u32) -> Result<Kernel, GpuError> {
         let function = self.loaded(entry)?;
         function.set_attribute(
