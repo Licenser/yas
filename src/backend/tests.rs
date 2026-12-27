@@ -1,5 +1,7 @@
 #[cfg(feature = "cuda")]
-use super::{Ada, Ampere, Blackwell, ExpertsFew, FewBlocks, Turing, Warps, kib};
+use super::{
+    Ada, Ampere, AttendWide, Blackwell, DeepSeek, ExpertsFew, FewBlocks, Turing, Warps, kib,
+};
 use super::{AttendHeld, Backend, Many};
 #[cfg(feature = "arc")]
 use super::{OpenCl, Xe2};
@@ -16,7 +18,9 @@ const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
     #[cfg(feature = "cuda")]
     (&Ampere, Some(1024)),
     #[cfg(feature = "cuda")]
-    (&Ada, Some(1024)),
+    (&Ada { own: false }, Some(1024)),
+    #[cfg(feature = "cuda")]
+    (&Ada { own: true }, Some(1024)),
     #[cfg(feature = "cuda")]
     (&Blackwell, Some(1024)),
     #[cfg(feature = "arc")]
@@ -100,11 +104,32 @@ fn launches_leave_tiles_for_f16_only_where_allowed() {
     }
 }
 
+/// An Ada card runs the kernels of Ampere's modules, and DeepSeek's in its own module only where that is asked for.
+#[cfg(feature = "cuda")]
+#[test]
+fn adas_own_kernels_run_only_where_asked_for() {
+    let builds = |backend: &dyn Backend| {
+        let DeepSeek {
+            fp8_rows,
+            attend_merge,
+            ..
+        } = backend.deepseek();
+        let AttendWide::Tiles { all, sums, .. } = backend.attend_wide() else {
+            panic!("tiles on CUDA's cards");
+        };
+        [fp8_rows, attend_merge, all, sums].map(|kernel| kernel.module.build())
+    };
+    let theirs = builds(&Ampere);
+    assert_eq!(builds(&Ada { own: false }), theirs);
+    let own = builds(&Ada { own: true });
+    assert!(own.iter().all(|build| !theirs.contains(build)), "{own:?}");
+}
+
 /// Every choice of blocks for a prompt's experts of few tokens has the threads that its tables need.
 #[cfg(feature = "cuda")]
 #[test]
 fn chosen_blocks_fill_their_tables() {
-    let backends: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada, &Blackwell];
+    let backends: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada { own: false }, &Blackwell];
     for backend in backends {
         for &kind in WeightType::ALL {
             for few in [backend.experts_few(kind), backend.experts_few_halves(kind)] {

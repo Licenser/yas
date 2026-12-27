@@ -13,7 +13,7 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
+use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, OnAda};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::convert::Infallible;
 use std::env;
@@ -304,6 +304,32 @@ fn args(loras: Vec<lora::Source>) -> Vec<LoraArg> {
     loras.into_iter().map(LoraArg::from).collect()
 }
 
+/// What NVIDIA's Ada cards alone do.
+#[derive(Clone, Copy, Debug, Args)]
+struct OnAdaOptions {
+    /// Runs the kernels that yas has for NVIDIA's Ada cards alone (compute capability 8.9), in place of those that they
+    /// share with the cards before them; on other cards nothing changes. No Ada card has run them yet, so the answers
+    /// may be wrong. DeepSeek-V4.1 has such kernels.
+    // TODO: drop the option once the tests and `yas profile` have run on an Ada card.
+    #[arg(
+        long,
+        env = "YAS_ADA",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    ada: bool,
+}
+
+impl From<OnAdaOptions> for OnAda {
+    fn from(OnAdaOptions { ada }: OnAdaOptions) -> Self {
+        Self { kernels: ada }
+    }
+}
+
 /// What a model is loaded with and how it runs, for every program that loads one.
 #[derive(Clone, Debug, Args)]
 pub struct ModelOptions {
@@ -387,6 +413,9 @@ pub struct ModelOptions {
         value_name = "BOOL"
     )]
     f16_products: bool,
+
+    #[command(flatten)]
+    on_ada: OnAdaOptions,
 
     /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its
     /// own BF16: that answers faster and changes the answers slightly.
@@ -541,6 +570,7 @@ impl Parts {
             cache_ram: None,
             cache_precision: None,
             f16_products: false,
+            on_ada: OnAda::default(),
             rounded_connections: false,
             #[cfg(feature = "share-weights")]
             shared_weights: None,
@@ -701,6 +731,7 @@ impl ModelOptions {
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
             f16_products: self.f16_products,
+            on_ada: self.on_ada.into(),
             rounded_connections: self.rounded_connections,
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),

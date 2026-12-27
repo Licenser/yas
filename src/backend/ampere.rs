@@ -85,7 +85,7 @@ macro_rules! halves {
 
 /// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
 /// `TileAttention::BYTES`.
-const ATTEND_SHARED: u32 = 100_992;
+pub(super) const ATTEND_SHARED: u32 = 100_992;
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens; with `$floats` in place of the
 /// type's kernel of tokens in floats.

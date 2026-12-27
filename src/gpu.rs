@@ -52,8 +52,8 @@ pub use worked::{Streams, Worked};
 #[cfg(test)]
 pub(crate) use fixture::{
     Each, Own, architecture, cuda_in_turn, each_architecture, gpu_of, in_turn, opened,
-    opened_for_models, own_of_each_architecture, own_of_each_cuda_architecture, own_with_stand_ins,
-    several_of_each_architecture, spreading, spreads_all,
+    opened_for_models, own_ada, own_of_each_architecture, own_of_each_cuda_architecture,
+    own_with_stand_ins, several_of_each_architecture, spreading, spreads_all,
 };
 
 #[cfg(feature = "cuda")]
@@ -127,13 +127,22 @@ impl Architecture {
             #[cfg(feature = "cuda")]
             Self::Ampere => &Ampere,
             #[cfg(feature = "cuda")]
-            Self::Ada => &Ada,
+            Self::Ada => &Ada { own: false },
             #[cfg(feature = "cuda")]
             Self::Blackwell => &Blackwell,
             #[cfg(feature = "arc")]
             Self::OpenCl => &OpenCl,
             #[cfg(feature = "arc")]
             Self::Xe2 => &Xe2,
+        }
+    }
+
+    /// What its GPUs run where the kernels are asked for that no card has run yet, if there are some.
+    fn untried(self) -> Option<&'static dyn Backend> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Ada => Some(&Ada { own: true }),
+            _ => None,
         }
     }
 }
@@ -433,6 +442,8 @@ pub struct Gpu {
     common: Common<Function>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
+    /// What it runs for every operation.
+    backend: &'static dyn Backend,
     kernels: Loader,
     /// Bytes of shared memory of a multiprocessor, all of which a block may take.
     spread_shared: usize,
@@ -1807,6 +1818,7 @@ impl Gpu {
             stq_many_in_half: OnceLock::new(),
             common,
             architecture,
+            backend,
             kernels,
             spread_shared: shared as usize,
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
@@ -1825,6 +1837,20 @@ impl Gpu {
     pub fn with_f16_products(mut self, allowed: bool) -> Self {
         self.f16_products = allowed;
         self
+    }
+
+    /// The GPU, which if `asked` runs the kernels of Ada's own module where it is an Ada card.
+    #[must_use]
+    pub fn with_ada(mut self, asked: bool) -> Self {
+        let own = asked.then(|| self.architecture.untried()).flatten();
+        self.backend = own.unwrap_or_else(|| self.architecture.backend());
+        self
+    }
+
+    /// Whether [`Gpu::with_ada`] changes what it runs.
+    #[must_use]
+    pub fn has_ada(&self) -> bool {
+        self.architecture.untried().is_some()
     }
 
     /// The tiled kernel for `tokens` tokens of a matrix of `kind` with `rows` rows of `cols`
@@ -4618,7 +4644,7 @@ impl Gpu {
 
     /// What the GPU runs for every operation.
     pub(crate) fn backend(&self) -> &'static dyn Backend {
-        self.architecture.backend()
+        self.backend
     }
 
     /// The kernel of `entry`, loaded onto the GPU.

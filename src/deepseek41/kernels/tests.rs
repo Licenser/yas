@@ -8,7 +8,7 @@ use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Architecture, Buffer, Gpu, Slice, architecture, each_architecture};
+use crate::gpu::{Buffer, Gpu, Slice, each_architecture, own_ada};
 use crate::ops::rms_norm;
 use crate::products::Written;
 use crate::tokens::{Position, TokenCount};
@@ -21,23 +21,18 @@ use proptest::test_runner::TestRunner;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// The model's own kernels on each of [`each_architecture`].
+/// The model's own kernels on each of [`each_architecture`] and of [`own_ada`].
 static KERNELS: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
-    each_architecture()
-        .iter()
-        .map(|gpu| Kernels::new(gpu).unwrap())
-        .collect()
+    let gpus = each_architecture().iter().chain(own_ada());
+    gpus.map(|gpu| Kernels::new(gpu).unwrap()).collect()
 });
 
-/// The kernels on the one of [`each_architecture`] of `architecture`.
-fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
-    KERNELS
-        .iter()
-        .find(|kernels| kernels.gpu.architecture() == architecture)
-        .unwrap()
+/// One of [`KERNELS`], each as likely.
+fn each_kernels() -> impl Strategy<Value = &'static Kernels<'static>> {
+    select(KERNELS.iter().collect::<Vec<_>>())
 }
 
-/// The kernels on one of [`each_architecture`] that attend on their tensor cores, where some do.
+/// One of [`KERNELS`] that attends on the tensor cores, each as likely, where some do.
 fn kernels_in_tiles() -> impl Strategy<Value = Option<&'static Kernels<'static>>> {
     let tiled = |kernels: &&Kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. });
     let mut drawn: Vec<_> = KERNELS.iter().filter(tiled).map(Some).collect();
@@ -505,13 +500,12 @@ proptest! {
     /// the bit, forward and back.
     #[test]
     fn heads_turn_as_on_the_host(
-        architecture in architecture(),
+        kernels in each_kernels(),
         ((head_dim, rope), rows, heads) in (head_shapes(), 1_usize..4, 1_usize..5),
         start in 0_u32..100_000,
         back in any::<bool>(),
         seed in vec(-4.0_f32..4.0, 512 * 4 * 3),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let x = &seed[..rows * heads * head_dim];
         let table = Rope::new(rope, 10_000.0, None);
@@ -534,13 +528,12 @@ proptest! {
     /// window's rows.
     #[test]
     fn keys_finish_as_on_the_host(
-        architecture in architecture(),
+        kernels in each_kernels(),
         ((n, rope), rows) in (select(vec![(64_usize, 32_usize), (256, 64), (480, 480), (512, 64)]), 1_usize..4),
         start in 0_u32..100_000,
         eps in select(vec![1e-20_f32, 1e-6]),
         seed in vec(-4.0_f32..4.0, 512 * 4),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let (x, weight) = (&seed[..rows * n], &seed[seed.len() - n..]);
         let table = Rope::new(rope, 10_000.0, None);
@@ -564,10 +557,9 @@ proptest! {
     /// Blocks of 32 round to e4m3 on the GPU to the host's bits.
     #[test]
     fn blocks_round_to_fp8_as_on_the_host(
-        architecture in architecture(),
+        kernels in each_kernels(),
         x in spread_values(1..8),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let mut want = x.clone();
         rounding::fp8(&mut want);
@@ -579,11 +571,10 @@ proptest! {
     /// Rows written in 4 bits are the bytes the host writes, so that each reads the other's.
     #[test]
     fn rows_in_4_bits_are_the_hosts(
-        architecture in architecture(),
+        kernels in each_kernels(),
         width in select(vec![32_usize, 64, 96, 512]),
         values in spread_values(48..49),
     ) {
-        let kernels = kernels_of(architecture);
         let mut want = vec![0; values.len() / width * fours::row_bytes(width)];
         for (row, bytes) in values.chunks_exact(width).zip(want.chunks_exact_mut(fours::row_bytes(width))) {
             fours::write(row, bytes);
@@ -595,7 +586,7 @@ proptest! {
     /// Columns land where they are sent, and the rest of the rows stay.
     #[test]
     fn columns_copy_to_their_places(
-        architecture in architecture(),
+        kernels in each_kernels(),
         rows in 1_usize..5,
         (from_width, from_offset, to_width, to_offset, width) in (1_usize..40, 1_usize..40, 0_usize..20)
             .prop_flat_map(|(from_width, to_width, width)| {
@@ -603,7 +594,6 @@ proptest! {
                 (Just(from_width), 0..=from_width - width, Just(to_width), 0..=to_width - width, Just(width))
             }),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let from: Vec<f32> = (0..rows * from_width).map(float).collect();
         let mut want = vec![-1.0; rows * to_width];
@@ -622,11 +612,10 @@ proptest! {
     /// Grouped, the GPU attends as it does in one buffer, each group a run of a token's heads.
     #[test]
     fn groups_hold_the_heads_in_order(
-        architecture in architecture(),
+        kernels in each_kernels(),
         case in cases(),
         groups in select(vec![1_usize, 2, 4]),
     ) {
-        let kernels = kernels_of(architecture);
         prop_assume!(case.heads.is_multiple_of(groups));
         let grouped = case.on_gpu_in_groups(kernels, true, groups);
         prop_assert_eq!(bits(&grouped), bits(&case.on_gpu(kernels, true, None)));
@@ -636,11 +625,10 @@ proptest! {
     /// the tensor cores take them or not, and merged from one part of their keys or from several.
     #[test]
     fn heads_in_int8_are_the_heads_rounded(
-        architecture in architecture(),
+        kernels in each_kernels(),
         case in prop_oneof![cases(), tile_cases(), long_cases(1..4)],
         groups in select(vec![1_usize, 2, 4]),
     ) {
-        let kernels = kernels_of(architecture);
         prop_assume!(case.heads.is_multiple_of(groups));
         let width = case.heads / groups * case.head_dim;
         let heads = case.on_gpu(kernels, true, None);
@@ -654,11 +642,10 @@ proptest! {
     /// rounded, almost every value equal and none more than a step of e4m3 off.
     #[test]
     fn tokens_attend_as_on_the_host(
-        architecture in architecture(),
+        kernels in each_kernels(),
         case in cases(),
         split in (1_usize..6, 1_usize..4).prop_map(|(keys, tokens)| Split { keys, tokens }),
     ) {
-        let kernels = kernels_of(architecture);
         for split in [case.model_split(), split].map(Some) {
             let got = case.on_gpu(kernels, false, split);
             let exact = case.on_host(false);
@@ -681,10 +668,9 @@ proptest! {
     /// lose nothing of what the model's rounding leaves.
     #[test]
     fn rows_in_4_bits_attend_as_their_values(
-        architecture in architecture(),
+        kernels in each_kernels(),
         case in prop_oneof![cases(), tile_cases()],
     ) {
-        let kernels = kernels_of(architecture);
         let case = case.reading_compressed();
         let split = Some(case.model_split());
         for split in [None, split] {
@@ -786,13 +772,12 @@ proptest! {
     /// and no others.
     #[test]
     fn streams_average_as_on_the_host(
-        architecture in architecture(),
+        kernels in each_kernels(),
         tokens in 1_usize..5,
         dim in select(vec![32_usize, 96, 256]),
         (before, after) in (0_usize..3, 0_usize..3),
         seed in vec(-4.0_f32..4.0, 4 * 4 * 256),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let streams = &seed[..tokens * COPIES * dim];
         let at = Columns { width: (before + 1 + after) * dim, offset: before * dim };
@@ -811,13 +796,12 @@ proptest! {
     /// their positions, and the other slots keep theirs.
     #[test]
     fn rings_keep_the_last_keys(
-        architecture in architecture(),
+        kernels in each_kernels(),
         slots in 1_usize..8,
         tokens in 1_usize..12,
         start in 0_u32..100,
         head_dim in select(vec![32_usize, 64]),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let ring: Vec<f32> = (0..slots * head_dim).map(|i| -float(i)).collect();
         let chunk: Vec<f32> = (0..tokens * head_dim).map(|i| float(i) + 1.0).collect();
@@ -859,14 +843,13 @@ proptest! {
     /// row 0: the lists take no fill.
     #[test]
     fn key_lists_write_every_entry(
-        architecture in architecture(),
+        kernels in each_kernels(),
         start in 0_usize..300,
         tokens in 1_usize..20,
         window in 1_usize..10,
         room in 0_usize..4,
         picks in proptest::option::of(vec(0_i32..4, 20)),
     ) {
-        let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let per_token = 4;
         let rows: Vec<u32> = (0..tokens * per_token).map(|r| u32::try_from(r).unwrap()).collect();

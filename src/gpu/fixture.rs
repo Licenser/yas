@@ -19,6 +19,21 @@ pub(crate) fn each_architecture() -> &'static [Gpu] {
     &GPUS
 }
 
+/// A card that runs the kernels of Ada's own module, shared by the tests of this process: an Ada card where the machine
+/// has one, else one that stands in for it, if any.
+pub(crate) fn own_ada() -> Option<&'static Gpu> {
+    #[cfg(feature = "cuda")]
+    {
+        static ADA: LazyLock<Option<Gpu>> = LazyLock::new(|| {
+            let (ordinal, opened) = super::cuda::as_ada().unwrap()?;
+            Some(Gpu::of(ordinal, opened).unwrap().with_ada(true))
+        });
+        ADA.as_ref()
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
 /// The GPUs of [`each_architecture`], opened anew.
 pub(crate) fn opened() -> Vec<Gpu> {
     let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();

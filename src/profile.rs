@@ -17,7 +17,7 @@ use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, FewTokens, FewWay, Gpu, GpuError, Limits, Ordinal, Tiled, Watch};
 use crate::matrix::{self, HostProduct, Threads};
-use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
 use crate::model::load::{LoadError, Opened};
 use crate::model_files::{MetadataError, ModelFiles, NumberFormat};
 use crate::payoff::Chooser;
@@ -235,6 +235,8 @@ struct Options {
     cache_ram_bytes: Option<Bytes>,
     cache_precision: Option<Precision>,
     f16_products: bool,
+    #[serde(flatten)]
+    on_ada: OnAda,
     rounded_connections: bool,
 }
 
@@ -273,6 +275,7 @@ impl Options {
             cache_ram,
             cache_precision,
             f16_products,
+            on_ada,
             rounded_connections,
             #[cfg(feature = "share-weights")]
                 shared_weights: _,
@@ -305,6 +308,7 @@ impl Options {
             cache_ram_bytes: *cache_ram,
             cache_precision: *cache_precision,
             f16_products: *f16_products,
+            on_ada: *on_ada,
             rounded_connections: *rounded_connections,
         }
     }

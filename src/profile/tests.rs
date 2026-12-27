@@ -10,7 +10,7 @@ use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora::Source;
 use crate::model::asked::tests::nothing;
-use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
 use crate::model::load::Opened;
 use crate::model::load::tests::split;
 use crate::model_files;
@@ -125,6 +125,7 @@ fn options_tell_no_paths() {
         cache_ram: None,
         cache_precision: None,
         f16_products: true,
+        on_ada: OnAda { kernels: true },
         rounded_connections: false,
         #[cfg(feature = "share-weights")]
         shared_weights: Some(secret.into()),
@@ -135,6 +136,7 @@ fn options_tell_no_paths() {
     assert_eq!(told["loras"], 1);
     assert_eq!(told["expert_profile"], true);
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
+    assert_eq!(told["ada"], true);
     let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
     assert_eq!(told["drafts"], drafts);
 }

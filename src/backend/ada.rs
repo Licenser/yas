@@ -1,5 +1,7 @@
-//! Compute capability 8.9: Ampere's machine code, with the token counts measured on Ampere.
+//! Compute capability 8.9: Ampere's machine code, with the token counts measured on Ampere, and where asked for the
+//! kernels of its own module.
 
+use super::ampere::ATTEND_SHARED;
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
@@ -7,11 +9,17 @@ use super::{
 };
 use crate::gpu::Bytes;
 use crate::kernels::Entry;
+use crate::kernels::ada::deepseek;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
-pub(crate) struct Ada;
+/// The backend of an Ada card.
+pub(crate) struct Ada {
+    /// Whether it runs the kernels of its own module, where it has them.
+    // TODO: run them without being asked once their tests have passed on an Ada card.
+    pub(crate) own: bool,
+}
 
 impl Backend for Ada {
     fn product(&self, kind: WeightType) -> Product {
@@ -112,11 +120,26 @@ impl Backend for Ada {
     }
 
     fn deepseek(&self) -> DeepSeek {
-        Ampere.deepseek()
+        if self.own {
+            DeepSeek::ADA
+        } else {
+            Ampere.deepseek()
+        }
     }
 
     fn attend_wide(&self) -> AttendWide {
-        Ampere.attend_wide()
+        // TODO: time the tiles of both modules on an Ada card.
+        if self.own {
+            AttendWide::Tiles {
+                all: deepseek::ATTEND_TILES,
+                few: deepseek::ATTEND_TILES_FEW,
+                shared: ATTEND_SHARED,
+                scores: deepseek::ATTEND_SCORES,
+                sums: deepseek::ATTEND_SUMS,
+            }
+        } else {
+            Ampere.attend_wide()
+        }
     }
 
     fn index_wide(&self) -> IndexWide {

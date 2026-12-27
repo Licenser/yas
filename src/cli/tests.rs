@@ -398,6 +398,19 @@ fn f16_products_are_asked_for() {
     assert!(asked(&["yas", "run", "--f16-products"]));
 }
 
+/// Ada's own kernels run only where they are asked for.
+#[test]
+fn adas_kernels_are_asked_for() {
+    let asked = |args: &[&str]| {
+        options(Cli::try_parse_from(args).unwrap())
+            .asked()
+            .on_ada
+            .kernels
+    };
+    assert!(!asked(&["yas", "run"]));
+    assert!(asked(&["yas", "run", "--ada"]));
+}
+
 /// Keys and values are kept as the model does by default unless a precision is named.
 #[test]
 fn a_cache_precision_is_named() {

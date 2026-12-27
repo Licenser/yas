@@ -88,6 +88,26 @@ fn blackwell_stand_in(capability: Capability) -> Option<Architecture> {
     (capability.major == 8 && capability.minor >= 6).then_some(Architecture::Blackwell)
 }
 
+/// A card opened as an Ada card: one where the machine has it, else one of compute capability 8.6 on, which runs the
+/// kernels of Ada's module in their machine code for 8.6; and its number, which is CUDA's.
+#[cfg(test)]
+pub(super) fn as_ada() -> Result<Option<(Ordinal, Opened)>, GpuError> {
+    let mut nearest = None;
+    for ordinal in 0..count()? {
+        let device = result::device::get(i32::try_from(ordinal).unwrap_or(i32::MAX))?;
+        let Capability { major, minor } = Capability::of(device)?;
+        if major == 8 && minor >= 6 {
+            nearest = nearest.max(Some((minor, ordinal)));
+        }
+    }
+    let Some((minor, ordinal)) = nearest else {
+        return Ok(None);
+    };
+    println!("Ada's kernels run on compute capability 8.{minor}");
+    let ordinal = Ordinal(ordinal);
+    Ok(Some((ordinal, open(ordinal, |_| Ok(Architecture::Ada))?)))
+}
+
 /// Whether `error` says that the GPU had no memory left for an allocation.
 pub(super) fn is_full(DriverError(code): DriverError) -> bool {
     code == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY

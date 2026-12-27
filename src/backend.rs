@@ -353,6 +353,18 @@ macro_rules! group {
             }
         }
     }};
+    // A group with kernels of Ada's own too.
+    ($(#[$about:meta])* $group:ident in $source:ident and ada { $($kernel:ident,)+ }) => {
+        group! { $(#[$about])* $group in $source { $($kernel,)+ } }
+        pastey::paste! {
+            impl $group {
+                #[cfg(feature = "cuda")]
+                const ADA: Self = Self {
+                    $($kernel: crate::kernels::ada::$source::[<$kernel:upper>],)+
+                };
+            }
+        }
+    };
 }
 
 group! {
@@ -418,7 +430,7 @@ group! {
 
 group! {
     /// The kernels of `kernels/deepseek.cuh` that every architecture runs.
-    DeepSeek in deepseek {
+    DeepSeek in deepseek and ada {
         hyper_post_parts,
         hyper_finish,
         hyper_mix,

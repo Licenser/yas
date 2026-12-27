@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note, OnAda};
 use crate::attention::kept::Precision;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
@@ -273,6 +273,7 @@ impl Architecture {
                     ),
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                     f16_products,
+                    ada: Answer::Acts,
                 }
             }
             Self::Qwen4(config) => drafting_itself(config.next.is_some(), f16_products),
@@ -444,6 +445,7 @@ fn drafting_itself(has: bool, f16_products: Answer) -> Answers {
         own_drafts: next,
         cache_precision: Answer::Acts,
         f16_products,
+        ada: Answer::Cannot("only DeepSeek-V4.1 has kernels for Ada cards"),
     }
 }
 
@@ -672,9 +674,16 @@ impl Opened {
     ///
     /// [`LoadError::Gpu`] when one cannot be opened.
     pub fn cards(&self) -> Result<Cards, LoadError> {
-        let allowed = self.asked.f16_products;
+        let Asked {
+            f16_products: allowed,
+            on_ada: OnAda { kernels: ada },
+            ..
+        } = self.asked;
         let open = |ordinal| {
-            let card = Gpu::new(ordinal)?.with_f16_products(allowed);
+            let card = Gpu::new(ordinal)?.with_f16_products(allowed).with_ada(ada);
+            if ada && !card.has_ada() {
+                tracing::warn!("--ada does nothing on GPU {ordinal}: it is no Ada card");
+            }
             if allowed && !card.backend().leaves_tiles() {
                 tracing::warn!(
                     "--f16-products does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
@@ -687,6 +696,9 @@ impl Opened {
             tracing::warn!(
                 "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
             );
+        }
+        if ada && cards.is_empty() {
+            tracing::warn!("--ada does nothing without a GPU");
         }
         Ok(Cards(cards))
     }

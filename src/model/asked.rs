@@ -9,6 +9,7 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora;
 use crate::tokens::TokenCount;
+use serde::Serialize;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -105,11 +106,20 @@ pub struct Asked {
     pub cache_precision: Option<Precision>,
     /// Whether the cards may multiply f16 and BF16 matrices in f16 for fewer tokens than they do by default.
     pub f16_products: bool,
+    pub on_ada: OnAda,
     /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.
     pub rounded_connections: bool,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
+}
+
+/// What is asked of Ada cards alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OnAda {
+    /// Whether they run the kernels of their own module.
+    #[serde(rename = "ada")]
+    pub kernels: bool,
 }
 
 /// The drafts a model decodes with.
@@ -148,6 +158,7 @@ pub(super) struct Answers {
     pub own_drafts: Answer,
     pub cache_precision: Answer,
     pub f16_products: Answer,
+    pub ada: Answer,
 }
 
 /// What the start says of an option given that the model does not act on.
@@ -203,6 +214,7 @@ impl Asked {
             self.f16_products.then_some(()),
             &mut notes,
         );
+        let ada = (answers.ada).keep("--ada", self.on_ada.kernels.then_some(()), &mut notes);
         let max_context = self.max_context.and_then(|most| {
             let answer = if TokenCount::from(most) < context {
                 Answer::Acts
@@ -215,6 +227,9 @@ impl Asked {
             drafts,
             max_context,
             f16_products: products.is_some(),
+            on_ada: OnAda {
+                kernels: ada.is_some(),
+            },
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
             ..self
         };

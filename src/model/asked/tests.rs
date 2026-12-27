@@ -1,5 +1,6 @@
 use super::{
-    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, ordinals,
+    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, OnAda,
+    ordinals,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
@@ -31,6 +32,7 @@ pub fn nothing() -> Asked {
         cache_ram: None,
         cache_precision: None,
         f16_products: false,
+        on_ada: OnAda::default(),
         rounded_connections: false,
         #[cfg(feature = "share-weights")]
         shared_weights: None,
@@ -73,19 +75,20 @@ proptest! {
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
     /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision.
     #[test]
-    fn each_option_is_acted_on_or_told(acts in any::<[bool; 5]>(), own in any::<bool>(), full in any::<bool>()) {
+    fn each_option_is_acted_on_or_told(acts in any::<[bool; 6]>(), own in any::<bool>(), full in any::<bool>()) {
         let from = if own { DraftSource::Own } else { DraftSource::File("drafter".into()) };
         let asked = Asked {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
+            on_ada: OnAda { kernels: true },
             ..nothing()
         };
         let given = acts.map(|acts| if acts { Answer::Acts } else { Answer::Cannot("why") });
-        let [drafter, draft_card, own_drafts, cache_precision, f16_products] = given;
-        let answers = Answers { drafter, draft_card, own_drafts, cache_precision, f16_products };
+        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada] = given;
+        let answers = Answers { drafter, draft_card, own_drafts, cache_precision, f16_products, ada };
         let (kept, notes) = asked.clone().within(answers, CONTEXT);
-        let [file, card, itself, precision, products] = acts;
+        let [file, card, itself, precision, products, own_kernels] = acts;
         let drafting = if own { itself } else { file };
         let drafts = asked.drafts.filter(|_| drafting).map(|drafts| Drafts {
             card: drafts.card.filter(|_| card),
@@ -94,11 +97,13 @@ proptest! {
         prop_assert_eq!(kept.drafts, drafts);
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
+        prop_assert_eq!(kept.on_ada, OnAda { kernels: own_kernels });
         let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
             (drafting || (own && !full), source),
             (card || !drafting, "--draft-card"),
             (products, "--f16-products"),
+            (own_kernels, "--ada"),
             (precision, "--cache-precision"),
         ];
         let named: Vec<_> = notes.iter().map(|note| note.option).collect();
@@ -117,6 +122,7 @@ fn a_cap_that_the_model_never_reaches_is_told() {
         own_drafts: Answer::Acts,
         cache_precision: Answer::Acts,
         f16_products: Answer::Acts,
+        ada: Answer::Acts,
     };
     for (most, acts) in [(1, true), (99, true), (100, false), (101, false)] {
         let max_context = NonZeroU32::new(most).map(MaxContext);

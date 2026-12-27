@@ -45,7 +45,7 @@ impl Nvcc {
 
 /// Each architecture's directory of kernel sources, and the targets nvcc compiles them for, as its
 /// arguments.
-const ARCHITECTURES: [(&str, &[&str]); 2] = [
+const ARCHITECTURES: [(&str, &[&str]); 3] = [
     // Machine code for compute capabilities 8.6 to 8.9 and 12.x, and its PTX for other later GPUs.
     (
         "ampere",
@@ -53,6 +53,16 @@ const ARCHITECTURES: [(&str, &[&str]); 2] = [
             "-gencode=arch=compute_86,code=sm_86",
             "-gencode=arch=compute_86,code=sm_120",
             "-gencode=arch=compute_86,code=compute_86",
+            "--threads=0",
+        ],
+    ),
+    // Machine code for compute capability 8.9 of what Ada has kernels of its own for, and for 8.6, on which the tests
+    // run them.
+    (
+        "ada",
+        &[
+            "-gencode=arch=compute_89,code=sm_89",
+            "-gencode=arch=compute_86,code=sm_86",
             "--threads=0",
         ],
     ),

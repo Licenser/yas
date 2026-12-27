@@ -130,7 +130,7 @@ proptest! {
         kind in select(WeightType::ALL.to_vec()),
         cols in 1..20_000_usize,
     ) {
-        for backend in [&Ampere as &dyn Backend, &Turing, &Ada, &Blackwell] {
+        for backend in [&Ampere as &dyn Backend, &Turing, &Ada { own: false }, &Blackwell] {
             let Warps(most) = backend.spread_warps(kind, cols);
             prop_assert!((1..=super::THREADS / 32).contains(&most));
         }
