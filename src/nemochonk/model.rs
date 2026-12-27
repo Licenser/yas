@@ -22,6 +22,7 @@ use crate::experts::places::{Blocks, Held, Lending, Places};
 use crate::gpu::{Buffer, Bytes, Formed, Forms, Gpu, GpuError, Slice, TokenFloats, View};
 use crate::index::IndexKernels;
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
 use crate::matrix::Matrix;
@@ -585,11 +586,13 @@ impl<'a> Model<'a> {
         self.catch_up(sequence)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
+        let given = sequence.given().clone();
+        let entering = given.over(sequence.next(), tokens);
         let Remembered { layers, steps, .. } = sequence.parts_mut();
         if back {
             self.make_steps(steps)?;
         }
-        let streams = lookup::streams_on_gpu(rows, &self.embedding, tokens, self.config.streams)?;
+        let streams = lookup::streams_on_gpu(rows, &self.embedding, entering, self.config.streams)?;
         // Uploaded before a graph captures the work that reads them.
         rows.ones(count)?;
         let captures = few && gpu.captures();
@@ -638,6 +641,7 @@ impl<'a> Model<'a> {
         sequence.make_room(Some(self.gpu), Position::after(at + most))?;
         let count = sequence.parts().notes.waiting() + 1;
         let mut held = self.hold(row..row + 1, 1, sequence)?;
+        let given = sequence.given().clone();
         let Remembered {
             next: state, notes, ..
         } = sequence.parts_mut();
@@ -655,7 +659,7 @@ impl<'a> Model<'a> {
             plan,
             &self.output,
             self.rough.as_ref(),
-            |read, kept| self.next_row(next, layer, read, kept, &mut held),
+            |read, kept| self.next_row(next, layer, &given, read, kept, &mut held),
             |row| {
                 let int8 = self.output.takes_int8(self.gpu, 1);
                 let rounded = int8.then(|| self.gpu.rounded_to_int8(row, row.len()));
@@ -711,13 +715,14 @@ impl<'a> Model<'a> {
     /// where that is a few tokens or more; the last pass then stays read.
     fn catch_up(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
         sequence.settle();
+        let given = sequence.given().clone();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_deref_mut()) else {
             return Ok(());
         };
         let NextState { layer, rows } = state;
         rows.catch_up(self.gpu, notes, |read, kept| {
-            let streams = self.next_streams(next, read, kept)?;
+            let streams = self.next_streams(next, &given, read, kept)?;
             self.keep_next(next, layer, streams, read.start)
         })
     }
@@ -733,6 +738,7 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         back: bool,
     ) -> Result<(), GpuError> {
+        let given = sequence.given().clone();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_deref_mut()) else {
             return Ok(());
@@ -746,7 +752,7 @@ impl<'a> Model<'a> {
         };
         let NextState { layer, rows } = state;
         rows.keep(self.gpu, notes, tokens, normed, back, |read, kept| {
-            let streams = self.next_streams(next, read, kept)?;
+            let streams = self.next_streams(next, &given, read, kept)?;
             self.keep_next(next, layer, streams, read.start)
         })
     }
@@ -756,11 +762,13 @@ impl<'a> Model<'a> {
     fn next_streams(
         &self,
         next: &Next<'a>,
+        given: &Given,
         read: &behind::Read,
         kept: &View<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows, count) = (self.gpu, &self.kernels.rows, read.tokens.len());
-        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, &read.tokens)?;
+        let entering = given.over(Position::after(read.start), &read.tokens);
+        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, entering)?;
         let int8 = next.pair.takes_int8(gpu, count);
         let norms = [&*next.enorm, &*next.hnorm];
         let paired = rows.next_rows(&embedded, kept, norms, self.config.norm_eps, int8)?;
@@ -795,12 +803,13 @@ impl<'a> Model<'a> {
         &self,
         next: &Next<'a>,
         state: &mut LayerState,
+        given: &Given,
         read: &behind::Read,
         kept: &View<f32>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows, width) = (self.gpu, &self.kernels.rows, next.head.width());
-        let streams = self.next_streams(next, read, kept)?;
+        let streams = self.next_streams(next, given, read, kept)?;
         // TODO: read the tokens before the last in the last one's launches.
         let (before, last) = next_token::split_last(gpu, streams, width)?;
         if let Some(before) = before {

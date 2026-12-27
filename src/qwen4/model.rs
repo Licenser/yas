@@ -24,6 +24,7 @@ use crate::gpu::{
 };
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::lookup::remembered::Lookups;
 use crate::lookup::{self, LookedUp, Lookup, LookupTable};
 use crate::lora::Loras;
@@ -1184,6 +1185,7 @@ impl<'a> Model<'a> {
         sequence.make_room(Some(self.gpu), Position::after(at + most))?;
         let count = sequence.parts().notes.next.waiting() + 1;
         let mut held = self.hold(trunk..trunk + 1, 1, sequence)?;
+        let given = sequence.given().clone();
         let parts = sequence.parts_mut();
         let Some(NextState { layer, rows }) = parts.next.as_deref_mut() else {
             return Ok((Vec::new(), Duration::ZERO));
@@ -1199,7 +1201,7 @@ impl<'a> Model<'a> {
             plan,
             &self.output,
             self.rough.as_ref(),
-            |read, kept| self.next_row(next, layer, read, kept, &mut held),
+            |read, kept| self.next_row(next, layer, &given, read, kept, &mut held),
             |streams| {
                 let int8 = self.output.takes_int8(self.gpu, 1);
                 Ok(self.read_few(streams, &next.head, int8)?.x)
@@ -1259,13 +1261,14 @@ impl<'a> Model<'a> {
     /// where that is a few tokens or more; the last pass then stays read.
     fn catch_up(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
         sequence.settle();
+        let given = sequence.given().clone();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_deref_mut()) else {
             return Ok(());
         };
         let NextState { layer, rows } = state;
         rows.catch_up(self.gpu, &mut notes.next, |read, kept| {
-            let streams = self.next_streams(next, read, kept)?;
+            let streams = self.next_streams(next, &given, read, kept)?;
             self.keep_block(&next.layer, (layer, None), &mut streams.into(), read.start)
         })
     }
@@ -1280,6 +1283,7 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         back: bool,
     ) -> Result<(), GpuError> {
+        let given = sequence.given().clone();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_deref_mut()) else {
             return Ok(());
@@ -1287,7 +1291,7 @@ impl<'a> Model<'a> {
         let NextState { layer, rows } = state;
         let notes = &mut notes.next;
         rows.keep(self.gpu, notes, tokens, streams, back, |read, kept| {
-            let streams = self.next_streams(next, read, kept)?;
+            let streams = self.next_streams(next, &given, read, kept)?;
             self.keep_block(&next.layer, (layer, None), &mut streams.into(), read.start)
         })
     }
@@ -1297,11 +1301,13 @@ impl<'a> Model<'a> {
     fn next_streams(
         &self,
         next: &Next<'a>,
+        given: &Given,
         read: &behind::Read,
         kept: &View<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
-        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, &read.tokens)?;
+        let entering = given.over(Position::after(read.start), &read.tokens);
+        let embedded = lookup::embeddings_on_gpu(gpu, &self.embedding, entering)?;
         let int8 = (next.pair).takes_int8(gpu, read.tokens.len() * config.hyper.copies);
         let (rows, norms) = (&self.kernels.rows, [&*next.enorm, &*next.hnorm]);
         let paired = rows.next_rows(&embedded, kept, norms, config.norm_eps, int8)?;
@@ -1314,11 +1320,12 @@ impl<'a> Model<'a> {
         &self,
         next: &Next<'a>,
         state: &mut LayerState,
+        given: &Given,
         read: &behind::Read,
         kept: &View<f32>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
-        let streams = self.next_streams(next, read, kept)?;
+        let streams = self.next_streams(next, given, read, kept)?;
         let width = self.config.hyper.copies * self.config.dim;
         // TODO: read the tokens before the last in the last one's launches, about 80 us a pass (A40).
         let (before, last) = next_token::split_last(self.gpu, streams, width)?;
@@ -1347,6 +1354,8 @@ impl<'a> Model<'a> {
         self.catch_up(sequence)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
+        let given = sequence.given().clone();
+        let entering = given.over(sequence.next(), tokens);
         let parts = sequence.parts_mut();
         parts.normed = None;
         if back {
@@ -1357,7 +1366,7 @@ impl<'a> Model<'a> {
         let lookups = (0..self.layers.len()).map(looks_up);
         let mut looked_up = LookedUp::new(gpu, held.lane(), lookups);
         let rows = &self.kernels.rows;
-        let streams = lookup::streams_on_gpu(rows, &self.embedding, tokens, config.hyper.copies)?;
+        let streams = lookup::streams_on_gpu(rows, &self.embedding, entering, config.hyper.copies)?;
         // Uploaded before a graph captures the work that reads them.
         rows.ones(count * config.indexer.heads)?;
         let captures = few && gpu.captures();

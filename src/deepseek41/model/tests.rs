@@ -14,6 +14,7 @@ use crate::gpu::{
     several_of_each_architecture,
 };
 use crate::logits::Logits;
+use crate::lookup::given::{Entering, Given};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
 use crate::pass::length::SLACK;
@@ -121,6 +122,40 @@ fn logits_match_the_reference() {
         .collect()
     };
     assert_eq!(likeliest(&ALONE), likeliest(&want));
+}
+
+/// Rows given for some tokens change the logits from the first of them on, alike in chunks that start and end
+/// anywhere among them.
+#[test]
+fn given_rows_are_read_at_their_positions_in_any_chunks() {
+    let tiny = Reference::open("tiny.gguf");
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let (from, to) = (6, 13);
+    let mut given = Given::default();
+    let other: Vec<TokenId> = (tokens[from..to].iter().map(|token| TokenId(token.0 ^ 1))).collect();
+    let rows = model.embeddings(Entering::from(&other[..]));
+    given.give(Position::after(from)..Position::after(to), rows.into());
+    let read = |chunks: &[usize]| {
+        let mut sequence = model.sequence();
+        sequence.give(given.clone());
+        let mut rest = &tokens[..];
+        let mut logits = Vec::new();
+        for &chunk in chunks {
+            let (now, after) = rest.split_at(chunk);
+            logits.extend(model.forward_each(now, &mut sequence));
+            rest = after;
+        }
+        logits
+    };
+    let alone = read(&[1; TOKENS]);
+    let vocab = alone.len() / TOKENS;
+    let same = |at: &usize| alone[at * vocab..][..vocab] == ALONE[at * vocab..][..vocab];
+    let unchanged: Vec<usize> = (0..TOKENS).filter(same).collect();
+    assert_eq!(unchanged, Vec::from_iter(0..from));
+    for chunks in [&[TOKENS][..], &[8, 12], &[6, 7, 7], &[3, 7, 1, 9]] {
+        assert_close(&read(chunks), &alone, 4e-6, &format!("{chunks:?}"));
+    }
 }
 
 /// A chunk gives the logits after each of its tokens that each gets fed alone, also where it

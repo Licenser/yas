@@ -20,6 +20,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Entering;
 use crate::lookup::remembered::Lookups;
 use crate::lookup::{self, LookedUp};
 use crate::lora::Loras;
@@ -731,7 +732,7 @@ impl<'a> Model<'a> {
         tapping: &mut Tapping,
     ) -> Result<Read, GpuError> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
-        let mut stream = self.embedded(tokens);
+        let mut stream = self.embedded(sequence.entering(tokens));
         let mut pre = first_alone(tokens.len(), copies);
         let mut handoff = Handoff::new(tokens.len());
         let start = sequence.next();
@@ -811,7 +812,7 @@ impl<'a> Model<'a> {
         let gpu = on_gpu.kernels.gpu;
         let mut held = self.begin_on_gpu(on_gpu, tokens, sequence, rows)?;
         let start = sequence.next();
-        let streams = self.streams_on_gpu(&on_gpu.kernels, tokens)?;
+        let streams = self.streams_on_gpu(&on_gpu.kernels, sequence.entering(tokens))?;
         let last = Pending {
             output: None,
             coefficients: gpu.upload(&first_alone(tokens.len(), COEFFICIENTS))?,
@@ -920,21 +921,17 @@ impl<'a> Model<'a> {
             && gpu.captures()
     }
 
-    /// On the GPU of `kernels`, each of `tokens`' embedding in each copy of its stream.
-    fn streams_on_gpu(
-        &self,
-        kernels: &Kernels,
-        tokens: &[TokenId],
-    ) -> Result<Buffer<f32>, GpuError> {
+    /// On the GPU of `kernels`, the row that each of `tokens` enters as in each copy of its stream.
+    fn streams_on_gpu(&self, kernels: &Kernels, tokens: Entering) -> Result<Buffer<f32>, GpuError> {
         let copies = self.config.hyper.copies;
         lookup::streams_on_gpu(&kernels.rows, &self.embedding.matrix(), tokens, copies)
     }
 
-    /// Each of `tokens`' embedding, in each copy of its stream.
-    fn embedded(&self, tokens: &[TokenId]) -> Vec<f32> {
+    /// The row that each of `tokens` enters as, in each copy of its stream.
+    fn embedded(&self, tokens: Entering) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let rows = self.embeddings(tokens);
-        let mut stream = vec![0.0; tokens.len() * copies * dim];
+        let mut stream = vec![0.0; rows.len() * copies];
         for (row, copies) in rows
             .chunks_exact(dim)
             .zip(stream.chunks_exact_mut(copies * dim))
@@ -946,8 +943,8 @@ impl<'a> Model<'a> {
         stream
     }
 
-    /// The embedding of each of `tokens`, one after another.
-    fn embeddings(&self, tokens: &[TokenId]) -> Vec<f32> {
+    /// The row that each of `tokens` enters as, one after another.
+    fn embeddings(&self, tokens: Entering) -> Vec<f32> {
         lookup::embeddings(&self.embedding.matrix(), tokens)
     }
 

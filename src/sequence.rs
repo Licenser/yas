@@ -8,6 +8,7 @@ pub(crate) mod tests;
 
 use crate::gpu::{Buffer, Bytes, DeviceRepr, Gpu, GpuError, Slice, ValidAsZeroBits, View, ViewMut};
 use crate::host;
+use crate::lookup::given::{Entering, Given};
 use crate::probes;
 use crate::tokens::{Position, TokenCount, TokenId};
 use half::f16;
@@ -960,6 +961,8 @@ pub struct Sequence<P: Parts> {
     parts: P,
     /// The position of its next token.
     next: usize,
+    /// The rows that some of its tokens enter as.
+    given: Given,
     /// The most positions it holds.
     most: usize,
     /// The positions its rows have room for.
@@ -1053,6 +1056,7 @@ impl<P: Parts> Sequence<P> {
         Self {
             parts,
             next: 0,
+            given: Given::default(),
             most: most.0 as usize,
             room: 0,
             bytes: 0,
@@ -1067,6 +1071,24 @@ impl<P: Parts> Sequence<P> {
     #[must_use]
     pub fn next(&self) -> Position {
         Position::after(self.next)
+    }
+
+    /// Has the tokens of later passes enter as the rows of `given` at its positions, and as their embeddings at
+    /// all others.
+    pub fn give(&mut self, given: Given) {
+        self.given = given;
+    }
+
+    /// The rows that some of its tokens enter as.
+    #[must_use]
+    pub const fn given(&self) -> &Given {
+        &self.given
+    }
+
+    /// How `tokens`, its next, enter.
+    #[must_use]
+    pub fn entering<'t>(&'t self, tokens: &'t [TokenId]) -> Entering<'t> {
+        self.given.over(self.next(), tokens)
     }
 
     /// What it holds.

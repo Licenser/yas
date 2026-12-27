@@ -1,3 +1,4 @@
+use super::given::{Entering, Given};
 use super::{
     Cache, Lookup, LookupTable, begin_in, embeddings, embeddings_on_gpu, reading_ahead, settle_in,
     streams_on_gpu,
@@ -9,7 +10,7 @@ use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
 use crate::ngram::NgramKey;
 use crate::rows::RowKernels;
-use crate::tokens::TokenId;
+use crate::tokens::{Position, TokenId};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -118,13 +119,48 @@ proptest! {
         let rows = tokens.iter().map(|token| &embedding[token.0 as usize * width..][..width]);
         let want = rows.clone().collect::<Vec<_>>().concat();
         let streams: Vec<f32> = rows.flat_map(|row| row.repeat(copies)).collect();
-        prop_assert_eq!(&embeddings(&matrix, &tokens), &want);
+        let entering = Entering::from(&tokens[..]);
+        prop_assert_eq!(&embeddings(&matrix, entering), &want);
         for kernels in &*KERNELS {
             let gpu = kernels.gpu;
-            let got = embeddings_on_gpu(gpu, &matrix, &tokens).unwrap();
+            let got = embeddings_on_gpu(gpu, &matrix, entering).unwrap();
             prop_assert_eq!(&gpu.download(&got).unwrap(), &want);
-            let got = streams_on_gpu(kernels, &matrix, &tokens, copies).unwrap();
+            let got = streams_on_gpu(kernels, &matrix, entering, copies).unwrap();
             prop_assert_eq!(&gpu.download(&got).unwrap(), &streams);
         }
+    }
+
+    /// A token enters with the row given for its position, where there is one, and else with its embedding,
+    /// wherever the pass that reads it starts and ends.
+    #[test]
+    fn given_rows_enter_in_place_of_embeddings(
+        (width, embedding, tokens) in (1_usize..20, 1_u32..20).prop_flat_map(|(width, vocab)| (
+            Just(width),
+            vec(-100.0_f32..100.0, vocab as usize * width),
+            vec((0..vocab).prop_map(TokenId), 1..60),
+        )),
+        runs in vec((0_usize..8, 1_usize..8), 0..6),
+        start in 0_usize..40,
+    ) {
+        let bytes: Vec<u8> = embedding.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let dims = [width, embedding.len() / width].map(|n| n as u64);
+        let matrix = Matrix::new(NumberFormat::F32, &dims, &bytes).unwrap();
+        // Each a value of its own, so that no row passes for another.
+        let row = |position: usize| (0..width).map(move |at| f32::from(u16::try_from(1000 + position * width + at).unwrap()));
+        let (mut given, mut named, mut end) = (Given::default(), vec![], 0);
+        for (gap, len) in runs {
+            let at = end + gap..end + gap + len;
+            let rows: Vec<f32> = at.clone().flat_map(row).collect();
+            given.give(Position::after(at.start)..Position::after(at.end), rows.into());
+            end = at.end;
+            named.extend(at);
+        }
+        let want: Vec<f32> = (start..).zip(&tokens).flat_map(|(position, token)| {
+            if named.contains(&position) {
+                return row(position).collect();
+            }
+            embedding[token.0 as usize * width..][..width].to_vec()
+        }).collect();
+        prop_assert_eq!(embeddings(&matrix, given.over(Position::after(start), &tokens)), want);
     }
 }

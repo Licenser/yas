@@ -174,7 +174,7 @@ impl Correcting<'_, '_, '_> {
         let dim = row.len();
         let mut joined = vec![0.0; 2 * dim];
         rms_norm(row, &self.weights.hidden_norm, self.eps, &mut joined[..dim]);
-        let embedding = self.model.embeddings(&[token]);
+        let embedding = self.model.embeddings([token][..].into());
         let embed_norm = &self.weights.embed_norm;
         rms_norm(&embedding, embed_norm, self.eps, &mut joined[dim..]);
         joined

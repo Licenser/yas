@@ -924,7 +924,7 @@ impl<'a> Drafter<'a> {
         let tokens = self.settings.block;
         let ring = Ring::reaching(TokenCount::of(self.settings.stages.attention.window));
         let mut block = DraftBlock::new(gpu, last, tokens, ring)?;
-        let mut streams = model.streams_on_gpu(kernels, &self.block(anchor))?;
+        let mut streams = model.streams_on_gpu(kernels, self.block(anchor)[..].into())?;
         let mut last = Pending {
             output: None,
             coefficients: gpu.upload(&first_alone(tokens, COEFFICIENTS))?,
@@ -998,7 +998,7 @@ impl<'a> Drafter<'a> {
 
     /// The stream of a block's tokens.
     fn anchored(&self, model: &Model, anchor: TokenId) -> Vec<f32> {
-        model.embedded(&self.block(anchor))
+        model.embedded(self.block(anchor)[..].into())
     }
 
     /// Runs `stream` through the stages, each attending by `attend`, their experts where they lie;

@@ -2,6 +2,7 @@
 //! from disk ahead, decoded by the crew, and brought to a GPU and into a model's streams there.
 
 mod cache;
+pub mod given;
 pub mod remembered;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use crate::rows::RowKernels;
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use cache::Cache;
+use given::{Entering, Piece};
 use rayon::{ScopeFifo, ThreadPool, ThreadPoolBuilder};
 use std::sync::{Arc, LazyLock};
 
@@ -73,22 +75,29 @@ fn decode<N: Copy + Sync>(
     crew().for_each(tasks.collect(), decode);
 }
 
-/// Writes into `out` the row of each of `tokens` in `embedding`, which has one for each token of the
-/// vocabulary.
-fn embed(embedding: &Matrix, tokens: &[TokenId], out: &mut [f32]) {
+/// Writes into `out` the row that each of `tokens` enters as: its own in `embedding`, which has one for each
+/// token of the vocabulary, or the one given for it.
+fn embed(embedding: &Matrix, tokens: Entering, mut out: &mut [f32]) {
     let table = embedding.table();
     let row = |token: TokenId, out: &mut [f32]| table.row(token.0 as usize, out);
-    decode(&table, tokens, 1, row, out);
+    for Piece { tokens, rows } in tokens.pieces() {
+        let here = out.split_off_mut(..tokens.len() * table.cols());
+        let here = here.expect("a row for each token");
+        match rows {
+            Some(rows) => here.copy_from_slice(rows),
+            None => decode(&table, tokens, 1, row, here),
+        }
+    }
 }
 
-/// The rows of `embedding` that embed `tokens`, one after another.
+/// The rows that `tokens` enter a model with this `embedding` as, one after another.
 ///
 /// # Panics
 ///
-/// When the matrix lacks the row of a token.
+/// When the matrix lacks the row of a token, or a given row is not as wide as its own.
 #[must_use]
-pub fn embeddings(embedding: &Matrix, tokens: &[TokenId]) -> Vec<f32> {
-    let mut rows = vec![0.0; tokens.len() * embedding.cols()];
+pub fn embeddings(embedding: &Matrix, tokens: Entering) -> Vec<f32> {
+    let mut rows = vec![0.0; tokens.count() * embedding.cols()];
     embed(embedding, tokens, &mut rows);
     rows
 }
@@ -105,15 +114,15 @@ pub fn embeddings(embedding: &Matrix, tokens: &[TokenId]) -> Vec<f32> {
 pub fn embeddings_on_gpu(
     gpu: &Gpu,
     embedding: &Matrix,
-    tokens: &[TokenId],
+    tokens: Entering,
 ) -> Result<Buffer<f32>, GpuError> {
-    gpu.upload_filled(tokens.len() * embedding.cols(), |out| {
+    gpu.upload_filled(tokens.count() * embedding.cols(), |out| {
         embed(embedding, tokens, out);
     })
 }
 
 /// The streams `tokens` enter a model of `copies` hyper-connected streams a token with, on the GPU
-/// of `kernels`: each token's row of `embedding` in each of its streams.
+/// of `kernels`: the row it enters as, by `embedding` or given, in each of its streams.
 ///
 /// # Errors
 ///
@@ -125,7 +134,7 @@ pub fn embeddings_on_gpu(
 pub fn streams_on_gpu(
     kernels: &RowKernels,
     embedding: &Matrix,
-    tokens: &[TokenId],
+    tokens: Entering,
     copies: usize,
 ) -> Result<Buffer<f32>, GpuError> {
     let embedded = embeddings_on_gpu(kernels.gpu, embedding, tokens)?;
