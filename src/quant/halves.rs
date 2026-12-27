@@ -3,11 +3,12 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Decode, each};
+use super::{Decode, WeightType, each};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use half::{bf16, f16};
 use std::hint::black_box;
 use std::sync::OnceLock;
@@ -27,7 +28,12 @@ pub(super) fn decoder(of: Half) -> Decode {
         let bytes = [0x35; 2 * VALUES];
         let mut values = [0.0; VALUES];
         let forms = Runnable::forms(|on| decoder_in(on, of));
-        quickest::raced(&format!("rows of {of:?}"), &forms, |decode| {
+        let weights = match of {
+            Half::F16 => WeightType::F16,
+            Half::BF16 => WeightType::BF16,
+        };
+        let kernel = HostKernel::DecodeRows { weights };
+        quickest::raced(kernel, &forms, |decode| {
             decode(black_box(&bytes), black_box(&mut values));
         })
     })

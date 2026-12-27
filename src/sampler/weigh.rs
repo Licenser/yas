@@ -10,6 +10,7 @@ mod tests;
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -24,10 +25,14 @@ pub(super) fn weigh(candidates: &mut [(f32, u32)], max: f32, temperature: f32) {
     static QUICKEST: OnceLock<Kernel> = OnceLock::new();
     let kernel = QUICKEST.get_or_init(|| {
         let mut candidates = [(0.0, 0); 32 * AT_ONCE];
-        quickest::raced("weights of tokens", &Runnable::forms(kernel_in), |kernel| {
-            candidates.fill((-1.0, 0));
-            kernel(black_box(&mut candidates), 0.0, 1.0);
-        })
+        quickest::raced(
+            HostKernel::WeighTokens,
+            &Runnable::forms(kernel_in),
+            |kernel| {
+                candidates.fill((-1.0, 0));
+                kernel(black_box(&mut candidates), 0.0, 1.0);
+            },
+        )
     });
     kernel(candidates, max, temperature);
 }

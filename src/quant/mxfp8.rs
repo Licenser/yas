@@ -10,11 +10,12 @@ mod f16c;
 #[cfg(test)]
 mod tests;
 
-use super::{Decode, e8m0_half, f8_e4m3};
+use super::{Decode, WeightType, e8m0_half, f8_e4m3};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -30,9 +31,15 @@ pub(super) fn decoder() -> Decode {
         const BLOCKS: usize = 32;
         let bytes = [0x7F; BLOCKS * BYTES];
         let mut values = [0.0; BLOCKS * VALUES];
-        quickest::raced("rows of MXFP8", &Runnable::forms(decoder_in), |decode| {
-            decode(black_box(&bytes), black_box(&mut values));
-        })
+        quickest::raced(
+            HostKernel::DecodeRows {
+                weights: WeightType::MXFP8,
+            },
+            &Runnable::forms(decoder_in),
+            |decode| {
+                decode(black_box(&bytes), black_box(&mut values));
+            },
+        )
     })
 }
 

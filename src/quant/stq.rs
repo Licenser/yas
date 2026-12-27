@@ -14,6 +14,7 @@ use super::{TURNED, rotate};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use product::Kernel;
+pub(crate) use product::time_kernels;
 pub use product::{TilesTimed, Tokens, Windows, compared};
 use serde::{Deserialize, Serialize};
 

@@ -23,6 +23,7 @@ use super::trellis;
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::array::from_fn;
 use std::hint::black_box;
 use std::io;
@@ -226,6 +227,11 @@ impl Packed {
     }
 }
 
+/// Times the forms of the kernels that unpack.
+pub(crate) fn time_kernels() {
+    Kernels::quickest();
+}
+
 /// How the CPU writes the blocks of runs.
 #[derive(Clone, Copy)]
 struct Kernels {
@@ -249,7 +255,7 @@ impl Kernels {
             let of = |form: &(InstructionSet, Self)| (form.0, form.1.row);
             let rows: Vec<_> = forms.iter().map(of).collect();
             let mut blocks = [[0; BLOCK]; 8];
-            let row = quickest::raced("rows of packed experts", &rows, |row| {
+            let row = quickest::raced(HostKernel::UnpackRows, &rows, |row| {
                 for _ in 0..RUNS {
                     row(black_box(run), [1; 8], black_box(&mut blocks));
                 }
@@ -257,7 +263,7 @@ impl Kernels {
             let of = |form: &(InstructionSet, Self)| (form.0, form.1.columns);
             let columns: Vec<_> = forms.iter().map(of).collect();
             let mut blocks = vec![0; RUN * BLOCK];
-            let columns = quickest::raced("columns of packed experts", &columns, |columns| {
+            let columns = quickest::raced(HostKernel::UnpackColumns, &columns, |columns| {
                 let runs = black_box([run; SHARED]);
                 columns(&runs, &[1; RUN], black_box(&mut blocks), BLOCK);
             });

@@ -4,7 +4,7 @@ mod dots;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dots::dots;
+pub(crate) use dots::{dots, time_dots};
 
 /// Partial sums kept apart, so the loop runs in vector registers.
 const LANES: usize = 16;

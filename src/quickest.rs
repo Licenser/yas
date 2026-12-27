@@ -1,11 +1,13 @@
 //! Learns, while yas runs, which of several ways of doing the same work is the quickest at a size.
 
+pub(crate) mod host;
 #[cfg(test)]
 mod tests;
 
 use crate::instructions::Runnable;
 use crate::stats::Milliseconds;
 use crate::timings::{SPENT, Timings, count};
+use host::HostKernel;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -361,14 +363,20 @@ impl Race {
     }
 }
 
-/// The quickest of `forms` of a kernel, each with its name, by a [`Race`] of `run` with each, which does `work`. They
-/// must give the same bits.
+/// The quickest of `forms` of `kernel`, each with its name, by a [`Race`] of `run` with each. They must give the same
+/// bits.
 ///
 /// # Panics
 ///
 /// When there is no form.
-pub(crate) fn raced<K: Copy>(work: &str, forms: &[(impl Display, K)], mut run: impl FnMut(K)) -> K {
+pub(crate) fn raced<K: Copy>(
+    kernel: HostKernel,
+    forms: &[(impl Display, K)],
+    mut run: impl FnMut(K),
+) -> K {
     let race = Race::of(forms.len(), Runnable::settled(), |way| run(forms[way].1));
-    race.tell(work, forms.iter().map(|(name, _)| name));
+    let names: Vec<_> = forms.iter().map(|(name, _)| name.to_string()).collect();
+    race.tell(&kernel.to_string(), &names);
+    host::keep(kernel, names, &race);
     forms[race.quickest].1
 }

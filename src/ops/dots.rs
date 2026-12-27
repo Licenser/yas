@@ -9,6 +9,7 @@ use super::dot;
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -35,14 +36,21 @@ pub(crate) fn dots(x: &[f32], others: &[f32], out: &mut [f32]) {
     QUICKEST[power].get_or_init(|| quickest(1 << power))(x, others, out);
 }
 
+/// Times the kernels for the counts of vectors that did not come yet.
+pub(crate) fn time_dots() {
+    for power in 0..COUNTS {
+        dots(&[1.0], &vec![1.0; 1 << power], &mut vec![0.0; 1 << power]);
+    }
+}
+
 /// The quickest kernel on this CPU for `count` vectors at once.
 fn quickest(count: usize) -> Kernel {
     const VALUES: usize = 1024;
     let vectors = vec![1.0; VALUES * (1 + count)];
     let (x, others) = vectors.split_at(VALUES);
     let mut out = vec![0.0; count];
-    let work = format!("dot products with {count} vectors");
-    quickest::raced(&work, &Runnable::forms(kernel_in), |kernel| {
+    let kernel = HostKernel::DotProducts { vectors: count };
+    quickest::raced(kernel, &Runnable::forms(kernel_in), |kernel| {
         kernel(black_box(x), black_box(others), black_box(&mut out));
     })
 }

@@ -6,6 +6,7 @@ use super::{avx2, avx512};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
+use crate::quickest::host::HostKernel;
 use crate::quickest::{self, Compared, Race, WayTimes};
 use crate::tokens::TokenCount;
 use serde::Serialize;
@@ -80,7 +81,7 @@ fn rounding() -> Rounding {
         let runs = [[1.0; TURNED]; 32];
         let mut values = [0; TURNED];
         let forms = Runnable::forms(rounding_in);
-        quickest::raced("rounding tokens for STQ", &forms, |round| {
+        quickest::raced(HostKernel::RoundTokensForStq, &forms, |round| {
             for run in black_box(&runs) {
                 black_box(round(run, &mut values));
             }
@@ -153,6 +154,8 @@ pub enum Windows {
 pub struct TilesTimed {
     pub rate: Rate,
     pub tokens: TokenCount,
+    /// What the kernel that was taken takes in one vector.
+    pub taken: Windows,
 }
 
 /// Counts of tokens less than twice apart are timed as one, and all from the last on.
@@ -161,6 +164,7 @@ const COUNTS: usize = 4;
 /// The quickest kernel for some tiles, and what each took.
 struct Known {
     kernel: Kernel,
+    taken: Windows,
     times: Vec<WayTimes<Windows>>,
 }
 
@@ -175,17 +179,27 @@ pub fn compared() -> Vec<Compared<TilesTimed, Windows>> {
     let known = rates.flat_map(|(rate, counts)| {
         let counts = counts.iter().enumerate();
         counts.filter_map(move |(power, known)| {
-            let tokens = TokenCount(1 << power);
-            Some((TilesTimed { rate, tokens }, known.get()?))
+            let known = known.get()?;
+            let of = TilesTimed {
+                rate,
+                tokens: TokenCount(1 << power),
+                taken: known.taken,
+            };
+            let ways = known.times.clone();
+            Some(Compared { of, ways })
         })
     });
-    let timed = known.filter(|(_, known)| known.times.len() > 1);
-    timed
-        .map(|(of, known)| Compared {
-            of,
-            ways: known.times.clone(),
-        })
-        .collect()
+    known.collect()
+}
+
+/// Times the kernels for the rates and counts of tokens that did not come yet, and the rounding.
+pub(crate) fn time_kernels() {
+    rounding();
+    for rate in Rate::all() {
+        for power in 0..COUNTS {
+            kernel(rate, 1 << power);
+        }
+    }
 }
 
 /// The kernels compiled for a set of this CPU, none where those of an earlier set serve it too.
@@ -230,8 +244,10 @@ fn quickest(rate: Rate, count: usize) -> Known {
         way: *way,
         milliseconds: took.each().collect(),
     });
+    let (taken, kernel) = *kernels[outcome.quickest];
     Known {
-        kernel: kernels[outcome.quickest].1,
+        kernel,
+        taken,
         times: took.collect(),
     }
 }

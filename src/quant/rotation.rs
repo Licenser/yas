@@ -12,6 +12,7 @@ mod tests;
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -51,7 +52,7 @@ fn kernel() -> Kernel {
     *QUICKEST.get_or_init(|| {
         let mut runs = [[1.0; TURNED]; 32];
         let forms = Runnable::forms(kernel_in);
-        quickest::raced("rotating tokens", &forms, |kernel| {
+        quickest::raced(HostKernel::RotateTokens, &forms, |kernel| {
             kernel(black_box(&mut runs));
             runs.as_flattened_mut().fill(1.0);
         })

@@ -25,6 +25,7 @@ use crate::progress::ReadSpeed;
 use crate::prompt::PromptError;
 use crate::quant::stq::{self, TilesTimed, Windows};
 use crate::quickest::Compared;
+use crate::quickest::host::{self, Taken};
 use crate::qwen4::model::Ways;
 use crate::replay::ready::{Opening, OpeningError};
 use crate::stats::Milliseconds;
@@ -115,6 +116,8 @@ struct Load {
 struct HostKernels {
     products: Vec<Compared<HostProduct, Threads>>,
     stq: Vec<Compared<TilesTimed, Windows>>,
+    /// Of the kernels that have a form for each of several instruction sets.
+    forms: Vec<Compared<Taken, String>>,
 }
 
 impl Profile {
@@ -151,6 +154,7 @@ impl Profile {
             while gpu.time_tiles()? {}
         }
         drop(opened);
+        host::time_all();
         let watch = Watch::on(&cards.0);
         let (progress, began) = (opening.progress(), Instant::now());
         let measured = opening.on(&cards, Chooser::default(), |ready| {
@@ -195,6 +199,7 @@ impl Profile {
             host_kernels: HostKernels {
                 products: matrix::compared(),
                 stq: stq::compared(),
+                forms: host::compared(),
             },
             model_ways,
             decoding,

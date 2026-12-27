@@ -6,6 +6,7 @@ use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, tre
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
+use crate::quickest::host::HostKernel;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -78,7 +79,7 @@ fn quantizing() -> Quantize {
             .map(f32::from)
             .collect();
         let forms = Runnable::forms(quantize_in);
-        quickest::raced("rounding tokens to int8", &forms, |quantize| {
+        quickest::raced(HostKernel::RoundTokens, &forms, |quantize| {
             black_box(quantize(black_box(&x), Minimums::Of32));
         })
     })
