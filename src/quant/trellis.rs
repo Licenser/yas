@@ -59,7 +59,7 @@ pub(super) fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [u32; BI
     let path = word(0, sub);
     // The path begins with zeros in each block.
     let before = if sub == 0 { 0 } else { word(0, sub - 1) };
-    let back = |by: u32| path << by | before >> (32 - by);
+    let [lowest, second] = lower(path, before);
     let upper = |plane: usize| {
         if plane < planes(LEVELS) {
             word(plane, sub)
@@ -67,14 +67,14 @@ pub(super) fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [u32; BI
             0
         }
     };
-    [
-        back(2) ^ back(4),
-        path ^ back(5) ^ back(6),
-        upper(1),
-        upper(2),
-        upper(3),
-        upper(4),
-    ]
+    [lowest, second, upper(1), upper(2), upper(3), upper(4)]
+}
+
+/// The two lower bits of the numbers of 32 values, from the word of their `path` and the one `before` it.
+#[inline]
+pub(super) fn lower(path: u32, before: u32) -> [u32; 2] {
+    let back = |by: u32| path << by | before >> (32 - by);
+    [back(2) ^ back(4), path ^ back(5) ^ back(6)]
 }
 
 /// The words of 32 values: their path's and one for each upper bit of their numbers.
