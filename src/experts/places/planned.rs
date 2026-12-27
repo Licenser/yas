@@ -960,6 +960,7 @@ impl<'a> Planned<'a> {
                 }
                 Some(_) | None => {}
             }
+            // TODO: hold a later card's next matrix while the CPU and an earlier link are busy: 0.16 ms less of a drafted DeepSeek pass of 38, 0.06 more where memory serves all three (replayed).
             let bytes = state.needs(later.expert());
             state.copied.0 += bytes.0;
             #[cfg(feature = "glados-program")]

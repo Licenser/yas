@@ -423,7 +423,6 @@ impl State {
     }
 
     /// A slot of `lane`, one with a queue of its own, that runs no copy.
-    // TODO: none while the other link copies and the CPU computes: 0.1 ms less of a drafted DeepSeek pass of 30 (A40, calculated).
     fn free_slot(&self, lane: LaneId) -> Option<Slot> {
         let busy = &self.busy[usize::from(lane.0)];
         let free = busy.iter().position(|busy| !busy)?;
