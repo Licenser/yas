@@ -3,9 +3,9 @@ use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
     Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
     INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
-    MATRIX_ALIGN, MOST_MATRICES, OfKind, Ordinal, Parts, ROWS_PER_BLOCK, Roundings, SPAN_ALIGN,
-    STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP, Timing,
-    TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
+    MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ROWS_PER_BLOCK, Roundings,
+    SPAN_ALIGN, STAGE, Slice, TILE_COLS, TILE_ROWS, TILE_THREADS, TILED_FROM, TOKENS_PER_WARP,
+    Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture, form_blocks, gpu_of,
     group_blocks, idles, in_order_launch, in_turn, int8_row_bytes, monotonic_ns,
     own_with_stand_ins, packed_lanes, parts_order, reads_once, roomiest_first, row_form_for,
     tile_for, tiles_of, token_blocks,
@@ -2781,7 +2781,9 @@ fn spans_fall_on_the_hosts_clock() {
         for name in [c"first", c"second"] {
             let zeroed = || gpu.stream.zero(&mut buffer.slice_mut(..));
             let called = monotonic_ns();
-            timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
+            timing
+                .time(&gpu.stream, name, Moved::Bytes(BYTES), zeroed)
+                .unwrap();
             let queued = monotonic_ns();
             gpu.stream.synchronize().unwrap();
             host.push((called, queued, monotonic_ns()));
@@ -2794,7 +2796,7 @@ fn spans_fall_on_the_hosts_clock() {
         // are late by that call's time at most.
         let late = host[0].1 - host[0].0;
         for (span, (called, _, done)) in spans.iter().zip(&host) {
-            assert_eq!(span.bytes, BYTES);
+            assert!(matches!(span.moved, Moved::Bytes(BYTES)));
             let shortest = u64::try_from(BYTES / FASTEST).unwrap();
             assert!(span.end - span.start >= shortest, "{span:?} too short");
             assert!(
@@ -2813,7 +2815,9 @@ fn spans_are_reported_once() {
         let mut timing = Timing::default();
         assert!(timing.spans().unwrap().is_empty());
         let zeroed = || gpu.stream.zero(&mut buffer.slice_mut(..));
-        timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
+        timing
+            .time(&gpu.stream, c"zeroed", Moved::Bytes(4), zeroed)
+            .unwrap();
         // The work's own event tells that the device is past it.
         timing.queued[0].end.synchronize().unwrap();
         assert_eq!(timing.spans().unwrap().len(), 1);

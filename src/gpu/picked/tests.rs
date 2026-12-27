@@ -1,4 +1,4 @@
-use super::{Kind, Picked, PickedBy, rounds_of};
+use super::{Kind, Picked, PickedBy, PickedReads, SHARING, rounds_of};
 use crate::backend::PickedTokens;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -314,4 +314,23 @@ proptest! {
         prop_assert!(taken(rounds) <= most.max(picks));
         prop_assert!(rounds == 1 || taken(rounds - 1) > most.max(picks));
     }
+}
+
+/// A read is of the matrix that each run has at the pick's place, 0 bytes of one the kernel leaves out, and up to
+/// `sharing` picks of a matrix share it.
+#[test]
+fn a_matrix_is_read_once_for_the_picks_that_share_it() {
+    let read = |sharing, picks: &[u32]| {
+        let places = vec![10, 0, 300, 4000, 20, 100, 0, 6000];
+        let reads = PickedReads {
+            places,
+            runs: 2,
+            sharing,
+        };
+        reads.bytes(picks.iter().copied())
+    };
+    assert_eq!(read(SHARING, &[0, 3]), 10 + 4000 + 20 + 6000);
+    assert_eq!(read(SHARING, &[0, 1, 0, 2]), 10 + 300 + 20 + 100);
+    assert_eq!(read(1, &[0, 1, 0, 2]), 2 * 10 + 300 + 2 * 20 + 100);
+    assert_eq!(read(SHARING, &[2; SHARING + 1]), 2 * 300);
 }

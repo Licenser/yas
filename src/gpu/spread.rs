@@ -6,7 +6,7 @@ mod tests;
 
 use super::{
     Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
-    TokenPicks, int8_row_bytes,
+    TokenPicks, int8_row_bytes, picked,
 };
 use crate::backend::{Few, Grouped, Levels, SpreadPicked, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
@@ -523,8 +523,12 @@ impl Gpu {
             .arg(&count_arg)
             .arg(&span)
             .arg(&runs_arg);
-        let bytes = runs * count * of.all_bytes() / table.len();
-        self.timed(kernel.name, bytes, || {
+        let reads = || picked::PickedReads {
+            places: of.at_places().collect(),
+            runs,
+            sharing: picked::SHARING,
+        };
+        self.timed_picks(kernel.name, picks.ids, reads, || {
             // SAFETY: the blocks read the matrices the picks name in each run, held by the table, and
             // the picks' rows of `rounded`, and write each pick's `rows` floats of `out` once.
             unsafe { launch.launch(config) }?;

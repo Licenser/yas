@@ -1,7 +1,7 @@
 use super::{Capability, Device, Queue, passes_pool, pooled};
 use crate::gpu::tests::{WHOLE, copied_within, two_matrices};
 use crate::gpu::{
-    self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Ordinal, Slice, Timing,
+    self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Moved, Ordinal, Slice, Timing,
     cuda_in_turn, on_api, own_of_each_cuda_architecture, retrying,
 };
 use crate::matrix::Matrix;
@@ -152,14 +152,18 @@ fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
     let mut buffer = gpu.zeros(1).unwrap();
     let mut timing = Timing::default();
     let mut zeroed = || stream.zero(&mut buffer.slice_mut(..));
-    timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
+    timing
+        .time(&stream, c"done", Moved::Bytes(4), &mut zeroed)
+        .unwrap();
     stream.synchronize().unwrap();
     let running = || {
         let hold = held(stream.cuda().stream());
         zeroed()?;
         Ok(hold)
     };
-    let hold = timing.time(&stream, c"running", 4, running).unwrap();
+    let hold = timing
+        .time(&stream, c"running", Moved::Bytes(4), running)
+        .unwrap();
     let first = timing.spans().unwrap();
     drop(hold);
     stream.synchronize().unwrap();

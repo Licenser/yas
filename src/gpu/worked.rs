@@ -20,7 +20,7 @@ pub struct Worked {
     /// The kernel, or what was copied where.
     pub name: String,
     pub count: usize,
-    /// What they read or wrote, where they tell it.
+    /// What they read or wrote, where they tell it; a matrix that several tokens share a read of counts once.
     pub bytes: Bytes,
     pub milliseconds: Milliseconds,
 }

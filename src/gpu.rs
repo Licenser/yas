@@ -38,7 +38,7 @@ pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
 use launches::Launches;
 pub use launches::{FewTokens, FewWay, Launched};
-use picked::{Picked, PickedBy};
+use picked::{Picked, PickedBy, PickedReads};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
 pub use slots::Slot;
@@ -1039,7 +1039,7 @@ impl Filling<'_> {
 /// Page-locked memory that values land in on their way to the host.
 struct Landing {
     memory: Host<u8>,
-    /// Reached once a GPU has copied the values from there.
+    /// Reached once a GPU has copied the values there or from there.
     taken: Option<Event>,
 }
 
@@ -1050,8 +1050,14 @@ impl Landing {
     }
 }
 
+impl fmt::Debug for Landing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Landing").finish_non_exhaustive()
+    }
+}
+
 impl Drop for Landing {
-    /// Waits for the copy out of the memory before it is freed.
+    /// Waits for the copy into or out of the memory before it is freed.
     fn drop(&mut self) {
         if let Some(taken) = &self.taken {
             taken.synchronize().ok();
@@ -1185,6 +1191,8 @@ struct PickedLaunch<'a> {
     blocks: u32,
     /// What the kernel takes after the arguments of all of them.
     last: Option<i32>,
+    /// How many picks of one matrix share a read of it.
+    sharing: usize,
 }
 
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
@@ -1217,7 +1225,12 @@ struct OfKind {
 impl OfKind {
     /// Bytes of all its matrices, a gap counted as one.
     fn all_bytes(&self) -> usize {
-        self.bytes * self.addresses.iter().filter(|&&at| at != 0).count()
+        self.at_places().sum()
+    }
+
+    /// The bytes of its matrix at each place, 0 where that is of another type.
+    fn at_places(&self) -> impl Iterator<Item = usize> {
+        (self.addresses.iter()).map(|&at| if at == 0 { 0 } else { self.bytes })
     }
 }
 
@@ -2675,6 +2688,7 @@ impl Gpu {
                 by => by,
             };
             let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
+            let sharing = by.sharing();
             let launch = match by {
                 PickedBy::Spread {
                     single,
@@ -2702,12 +2716,14 @@ impl Gpu {
                         kernel,
                         blocks: rows.div_ceil(kernel.threads / lanes),
                         last: Some(lanes.cast_signed()),
+                        sharing,
                     }
                 }
                 PickedBy::Rows => PickedLaunch {
                     kernel: &kernels.picked,
                     blocks: single_blocks(&kernels.picked, rows as usize, cols),
                     last: None,
+                    sharing,
                 },
                 PickedBy::Rounds(rounds) => self
                     .picked_in_rounds(of.kind, (rows as usize, cols), rounds)
@@ -2735,7 +2751,7 @@ impl Gpu {
         };
         let count = picks.ids.len();
         let mut from = MixedPicks::default();
-        let (mut held, mut bytes) = (Vec::new(), 0);
+        let mut held = Vec::new();
         for of in &table.kinds {
             let Some(place) = MIXED.iter().position(|&kind| kind == of.kind) else {
                 continue;
@@ -2754,7 +2770,6 @@ impl Gpu {
                 Rounding::Rotated => from.rotated = x,
             }
             held.extend([read, rows_read]);
-            bytes += runs * count * of.all_bytes() / table.len();
         }
         let [lanes_arg, row_bytes, per_row, count_arg, span] =
             [lanes, stride, picks.per_row, count, table.len() / runs]
@@ -2781,7 +2796,18 @@ impl Gpu {
             .arg(&count_arg)
             .arg(&span)
             .arg(&lanes_arg);
-        self.timed(name, bytes, || {
+        let reads = || {
+            let mut places = vec![0; table.len()];
+            for of in table.kinds.iter().filter(|of| MIXED.contains(&of.kind)) {
+                (places.iter_mut().zip(of.at_places())).for_each(|(place, bytes)| *place += bytes);
+            }
+            PickedReads {
+                places,
+                runs,
+                sharing: picked::SHARING,
+            }
+        };
+        self.timed_picks(name, picks.ids, reads, || {
             // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
             // rows of `cols` values of the type whose table has it, or none where that is of a type not
             // mixed, and the int8 rows of its rounding of the picks it takes, and writes the `rows` floats
@@ -2811,6 +2837,7 @@ impl Gpu {
             kernel,
             blocks: single_blocks(kernel, rows, cols).div_ceil(rounds),
             last: Some(rounds.cast_signed()),
+            sharing: PickedBy::Rounds(rounds).sharing(),
         })
     }
 
@@ -2822,6 +2849,7 @@ impl Gpu {
             kernel,
             blocks,
             last,
+            sharing,
         }: PickedLaunch<'_>,
         (table, of): (&MatrixTable, &OfKind),
         picks: TokenPicks,
@@ -2857,8 +2885,12 @@ impl Gpu {
         if let Some(last) = &last {
             launch.arg(last);
         }
-        let bytes = runs * count * of.all_bytes() / table.len();
-        self.timed(kernel.name, bytes, || {
+        let reads = || PickedReads {
+            places: of.at_places().collect(),
+            runs,
+            sharing,
+        };
+        self.timed_picks(kernel.name, picks.ids, reads, || {
             // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
             // rows of `cols` values of the kernel's type, or none where that is of another, and the
             // int8 rows of `rounded` of the picks it takes, and writes the `rows` floats of `out` of
@@ -4693,6 +4725,40 @@ impl Gpu {
         timed_on(&self.timing, &self.stream, name, bytes, work)
     }
 
+    /// As [`Gpu::timed`], of a kernel that reads what `reads` tells of the matrices that `picks` name.
+    fn timed_picks(
+        &self,
+        name: &'static CStr,
+        picks: &Slice<u32>,
+        reads: impl FnOnce() -> PickedReads,
+        work: impl FnOnce() -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        if !self.times_work() {
+            return work();
+        }
+        let bytes = picks.num_bytes();
+        let mut landing = self.landing(bytes)?;
+        let to = &mut landing.memory.as_mut_slice()?[..bytes];
+        // A copy among the work would hold up the start of the kernel; this queue idles while nothing is captured.
+        let beside = &self.capture.allocating;
+        beside.join(&self.stream)?;
+        let (from, read) = picks.device_ptr(beside);
+        // SAFETY: `to` holds the picks' bytes, and the landing holds it until the GPU reaches `taken`; the work queued
+        // after the kernel waits for the copy, so the picks stay as they are.
+        unsafe { beside.download_raw(to, from) }?;
+        landing.taken = Some(beside.record(LANDED)?);
+        drop(read);
+        let moved = Moved::Picked {
+            picks: landing,
+            count: picks.len(),
+            reads: reads(),
+        };
+        let mut timing = (self.timing.timing.lock()).unwrap_or_else(PoisonError::into_inner);
+        let done = timing.time(&self.stream, name, moved, work);
+        self.stream.join(beside)?;
+        done
+    }
+
     /// Whether the work queued now is timed piece by piece, one after the other.
     pub(crate) fn times_work(&self) -> bool {
         self.timing.on()
@@ -4734,10 +4800,11 @@ impl Gpu {
             for span in spans {
                 let Span {
                     name,
-                    bytes,
+                    moved,
                     start,
                     end,
                 } = span;
+                let bytes = self.moved(moved)?;
                 probes::gpu_span(self.ordinal.0, stream, name, start, end, bytes);
                 if wanted {
                     let mut sums = (timings.sums.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -4746,6 +4813,28 @@ impl Gpu {
             }
         }
         Ok(())
+    }
+
+    /// The bytes that work the GPU has done moved.
+    fn moved(&self, moved: Moved) -> Result<usize, GpuError> {
+        Ok(match moved {
+            Moved::Bytes(bytes) => bytes,
+            Moved::Picked {
+                picks,
+                count,
+                reads,
+            } => {
+                if let Some(landed) = &picks.taken {
+                    landed.synchronize()?;
+                }
+                let (ids, _) = picks.memory.as_slice()?.as_chunks::<{ size_of::<u32>() }>();
+                let bytes = reads.bytes(ids[..count].iter().map(|&id| u32::from_ne_bytes(id)));
+                (self.landings.lock())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(picks);
+                bytes
+            }
+        })
     }
 }
 
@@ -4782,7 +4871,7 @@ fn timed_on<R>(
         return work();
     }
     let mut timing = (timings.timing.lock()).unwrap_or_else(PoisonError::into_inner);
-    timing.time(stream, name, bytes, work)
+    timing.time(stream, name, Moved::Bytes(bytes), work)
 }
 
 /// An amount of memory, in bytes.
@@ -4822,10 +4911,22 @@ struct Timing {
     queued: Vec<Timed>,
 }
 
+/// What a piece of work moves.
+#[derive(Debug)]
+enum Moved {
+    Bytes(usize),
+    /// What `reads` tells for the first `count` ids in `picks`, which land beside the work.
+    Picked {
+        picks: Landing,
+        count: usize,
+        reads: PickedReads,
+    },
+}
+
 /// A piece of work between two events on the stream.
 struct Timed {
     name: &'static CStr,
-    bytes: usize,
+    moved: Moved,
     start: Event,
     end: Event,
 }
@@ -4834,18 +4935,18 @@ struct Timed {
 #[derive(Debug)]
 struct Span {
     name: &'static CStr,
-    bytes: usize,
+    moved: Moved,
     start: u64,
     end: u64,
 }
 
 impl Timing {
-    /// Queues `work`, which moves `bytes` bytes, on `stream` between two events.
+    /// Queues `work`, which moves what `moved` tells, on `stream` between two events.
     fn time<R>(
         &mut self,
         stream: &Queue,
         name: &'static CStr,
-        bytes: usize,
+        moved: Moved,
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         if self.anchor.is_none() {
@@ -4858,7 +4959,7 @@ impl Timing {
         let end = stream.record(TIMED)?;
         self.queued.push(Timed {
             name,
-            bytes,
+            moved,
             start,
             end,
         });
@@ -4886,7 +4987,7 @@ impl Timing {
             .map(|work| {
                 Ok(Span {
                     name: work.name,
-                    bytes: work.bytes,
+                    moved: work.moved,
                     start: host(&work.start)?,
                     end: host(&work.end)?,
                 })

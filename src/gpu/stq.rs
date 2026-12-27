@@ -11,7 +11,7 @@ mod tests;
 use super::handles::{Access, Dependent, Function};
 use super::{
     Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, MatrixTable, Slice,
-    TokenPicks, View,
+    TokenPicks, View, picked::PickedReads,
 };
 use super::{TileCount, TileShape};
 use crate::backend::{Stq, TileForm};
@@ -143,6 +143,14 @@ impl Listed {
     /// [`GpuError::Driver`] when the GPU cannot take them.
     pub(super) fn send(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         gpu.upload_into(&self.pieces, &mut self.on_gpu.slice_mut(..))
+    }
+
+    /// The bytes of the matrix of `rows` rows of `cols` columns at each place, 0 for a gap.
+    fn at_places(&self, rows: usize, cols: usize) -> impl Iterator<Item = usize> {
+        (self.pieces.iter()).map(move |piece| match piece.count {
+            0 => 0,
+            _ => piece.bytes([rows, cols]),
+        })
     }
 
     /// The bytes of its matrices of `rows` rows of `cols` columns, a gap counted as one of mean size.
@@ -592,7 +600,11 @@ impl<'g> StqKernels<'g> {
         let parts = parts.unwrap_or_else(|| self.parts(count * rows / ROWS, cols));
         let few = by_piece(count, rows, parts);
         let [by_input, by_output] = [cols, rows].map(|width| by_row(count, width));
-        let bytes = count * listed.all_bytes(rows, cols) / table.len();
+        let reads = || PickedReads {
+            places: listed.at_places(rows, cols).collect(),
+            runs,
+            sharing: 1,
+        };
         let stride = (count * rows) as u64;
         // SAFETY: `stq_prepare_picked` writes the row of each pick of a matrix, and no work reads another.
         let mut tokens = unsafe { self.gpu.unwritten::<f16>(count * cols) }?;
@@ -628,7 +640,7 @@ impl<'g> StqKernels<'g> {
             .arg(&each)
             .arg(&span)
             .arg(&ahead);
-        self.gpu.timed(c"stq_few_picked", bytes, || {
+        self.gpu.timed_picks(c"stq_few_picked", ids, reads, || {
             // SAFETY: the blocks read the matrix their pick names, held by the table, and its token, and write its
             // sums of a part once, which `sums` holds; they wait for the kernels before them ahead of both.
             unsafe { launch.launch(few) }?;

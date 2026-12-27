@@ -6,6 +6,7 @@ mod tests;
 use super::spread::{POSITIVE, Sums, THREADS};
 use super::{idles, packed_lanes, single_lanes};
 use crate::backend::{PickedTokens, TWICE_COLS};
+use std::collections::BTreeMap;
 
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
@@ -33,6 +34,9 @@ const WIDE: usize = 4096;
 /// Fewest columns that the spread kernels take, timed at 768, 1536, 2048 and 2560.
 // TODO: time 1,024 and 1,280 columns.
 const NARROW: usize = 768;
+
+/// Picks of one matrix that share a read of it in the kernels that share reads, their `PACKED_TOKENS`.
+pub(super) const SHARING: usize = 4;
 
 /// Matrices of one shape that tokens pick from a table, by what the choice of their kernel goes by.
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +79,41 @@ pub(super) enum PickedBy {
     Rows,
     /// Blocks that each take the rows of as many blocks of [`PickedBy::Rows`] in turn.
     Rounds(u32),
+}
+
+impl PickedBy {
+    /// How many picks of one matrix share a read of it.
+    pub(super) fn sharing(self) -> usize {
+        match self {
+            Self::Spread { .. } | Self::Packed { .. } => SHARING,
+            Self::Rows | Self::Rounds(_) => 1,
+        }
+    }
+}
+
+/// What a kernel reads of the matrices that picks name in each of `runs` equal runs of a table.
+#[derive(Debug)]
+pub(super) struct PickedReads {
+    /// Bytes of the matrix at each place of the table, 0 where the kernel leaves it out.
+    pub(super) places: Vec<usize>,
+    pub(super) runs: usize,
+    /// How many picks of one matrix share a read of it.
+    pub(super) sharing: usize,
+}
+
+impl PickedReads {
+    /// The bytes read for `picks`, each a place in a run.
+    pub(super) fn bytes(&self, picks: impl IntoIterator<Item = u32>) -> usize {
+        let mut naming = BTreeMap::<usize, usize>::new();
+        for pick in picks {
+            *naming.entry(pick as usize).or_default() += 1;
+        }
+        let runs = self.places.chunks_exact(self.places.len() / self.runs);
+        runs.flat_map(|run| {
+            (naming.iter()).map(|(&pick, &count)| run[pick] * count.div_ceil(self.sharing))
+        })
+        .sum()
+    }
 }
 
 impl Picked {
