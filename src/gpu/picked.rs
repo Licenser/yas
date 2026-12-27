@@ -7,13 +7,22 @@ use super::spread::{POSITIVE, Sums, THREADS};
 use super::{idles, packed_lanes, single_lanes};
 use crate::backend::{PickedTokens, TWICE_COLS};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Most picks of a run that the spread kernels take, the kernels' `PICKED_MOST`.
 const MOST: usize = 128;
 
 /// Columns below which the spread kernels take rows of four lanes; timed at 768 and 2304.
 // TODO: take 2,304 columns on Turing, where 5,120 rows of IQ2_S come 38% sooner than packed on a 2080 Ti.
-const FOUR_LANES: usize = 1536;
+pub(super) const FOUR_LANES: usize = 1536;
+
+/// Columns of the rows that take four lanes in the kernels of the mixed types up to so many tokens, timed there.
+// TODO: time 512 and 2,048 columns, and there against a launch for each type.
+pub(super) const FOUR_LANES_MIXED: (usize, usize) = (768, 2);
+
+/// Columns of one token's packed rows that the kernel for several tokens takes too; timed at 2304.
+// TODO: take few-bit rows of 2,304 columns in the kernel for one token on Ampere, 1 to 8% sooner on an A40.
+pub(super) const AS_SEVERAL: Range<usize> = 1024..WIDE;
 
 /// Bytes of shared memory a block of the spread kernels takes past its tables and staged rows, the
 /// size of the kernels' `PickedRun`.
@@ -26,14 +35,14 @@ const ADDRESS: usize = size_of::<u64>();
 const WARPS: usize = 8;
 
 /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
-const BLOCKS_BESIDE: u32 = 3;
+pub(super) const BLOCKS_BESIDE: u32 = 3;
 
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
-const WIDE: usize = 4096;
+pub(super) const WIDE: usize = 4096;
 
 /// Fewest columns that the spread kernels take, timed at 768, 1536, 2048 and 2560.
 // TODO: time 1,024 and 1,280 columns.
-const NARROW: usize = 768;
+pub(super) const NARROW: usize = 768;
 
 /// Picks of one matrix that share a read of it in the kernels that share reads, their `PACKED_TOKENS`.
 pub(super) const SHARING: usize = 4;
@@ -136,12 +145,13 @@ impl Picked {
         self.packed(of)
     }
 
-    /// Threads a row takes in the kernels of the mixed types: four to 768 columns up to two tokens, timed there.
-    // TODO: time 512 and 2,048 columns, and there against a launch for each type.
+    /// Threads a row takes in the kernels of the mixed types.
     pub(super) fn mixed_lanes(self) -> usize {
-        match (self.cols, self.tokens) {
-            (768, ..=2) => 4,
-            _ => packed_lanes(self.cols),
+        let (cols, most) = FOUR_LANES_MIXED;
+        if self.cols == cols && self.tokens <= most {
+            4
+        } else {
+            packed_lanes(self.cols)
         }
     }
 
@@ -149,9 +159,8 @@ impl Picked {
     pub(super) fn packed(self, of: Kind) -> PickedBy {
         let lanes = self.lanes(of);
         // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
-        // launches would come before the products that wait for these. Timed slower at 2304 columns.
-        // TODO: take few-bit rows of 2,304 columns so on Ampere, 1 to 8% sooner on an A40.
-        let single = self.tokens == 1 && !self.awaited && !(1024..WIDE).contains(&self.cols);
+        // launches would come before the products that wait for these.
+        let single = self.tokens == 1 && !self.awaited && !AS_SEVERAL.contains(&self.cols);
         PickedBy::Packed { single, lanes }
     }
 

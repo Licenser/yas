@@ -8,7 +8,7 @@ use super::{
     float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
     wider, write_reads,
 };
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows, stq};
 use crate::quant::WeightType;
@@ -559,5 +559,31 @@ impl Backend for Turing {
                 reads!(qwen4, BF16 BF16, 4 2560 320, few, Some(float_reads_shared)),
             ]
         }
+    }
+
+    fn timed_on(
+        &self,
+        setting: Setting,
+        kind: Option<WeightType>,
+        case: Option<Case>,
+    ) -> Option<TimedOn> {
+        let timed = match (setting, case) {
+            (Setting::DecodeAMatrixToF16Once, _) => matches!(
+                kind,
+                Some(
+                    WeightType::Q2_K
+                        | WeightType::Q3_K
+                        | WeightType::Q4_K
+                        | WeightType::Q5_K
+                        | WeightType::Q6_K
+                        | WeightType::Q8_0
+                )
+            ),
+            (Setting::ReadStreamsInOneLaunch, Some(Case::Streams { up, .. })) => {
+                up != WeightType::BF16
+            }
+            _ => !setting.is_taken_over(kind),
+        };
+        timed.then_some(TimedOn::Rtx2080Ti)
     }
 }

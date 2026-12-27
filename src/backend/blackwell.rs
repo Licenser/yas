@@ -10,7 +10,7 @@ use super::{
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -180,5 +180,14 @@ impl Backend for Blackwell {
         // TODO: time Ampere's reads on a Blackwell card.
         // TODO: read a stream a block in a cluster of blocks, as Aether's `hc8_gr.cu` does.
         Forms.reads()
+    }
+
+    fn timed_on(
+        &self,
+        setting: Setting,
+        kind: Option<WeightType>,
+        case: Option<Case>,
+    ) -> Option<TimedOn> {
+        Forms.timed_on(setting, kind, case)
     }
 }

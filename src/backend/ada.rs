@@ -10,7 +10,7 @@ use super::{
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
 };
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::kernels::ada::{deepseek, matrix, stq};
 use crate::quant::WeightType;
@@ -195,5 +195,14 @@ impl Backend for Ada {
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         // TODO: time Ampere's reads on an Ada card.
         Ampere.reads()
+    }
+
+    fn timed_on(
+        &self,
+        setting: Setting,
+        kind: Option<WeightType>,
+        case: Option<Case>,
+    ) -> Option<TimedOn> {
+        Ampere.timed_on(setting, kind, case)
     }
 }

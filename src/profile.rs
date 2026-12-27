@@ -15,7 +15,7 @@ mod text;
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, FewTokens, FewWay, Gpu, GpuError, Limits, Ordinal, Tiled, Watch};
+use crate::gpu::{Bytes, FewTokens, FewWay, Fixed, Gpu, GpuError, Limits, Ordinal, Tiled, Watch};
 use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
 use crate::model::load::{LoadError, Opened};
@@ -52,13 +52,13 @@ const FORMAT: u32 = 2;
 
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
-                     processor and the GPUs are, the sizes and types of the model's weights, the options given that \
-                     change its speed, how long work took and each kernel of it, the clocks, power and \
-                     temperature of the GPUs meanwhile and what held the clocks down, and how the model answered \
-                     questions that yas asked it: the tokens, and how often it picked each expert. The texts it read \
-                     to be timed come with yas. It holds no prompts or answers of yours, and no paths, file names or \
-                     names of users. With an expert profile, where the experts lie follows it. yas sends the file \
-                     nowhere.";
+                     processor and the GPUs are, what yas's code sets for the GPUs, the sizes and types of the model's \
+                     weights, the options given that change its speed, how long work took and each kernel of it, the \
+                     clocks, power and temperature of the GPUs meanwhile and what held the clocks down, and how the \
+                     model answered questions that yas asked it: the tokens, and how often it picked each expert. The \
+                     texts it read to be timed come with yas. It holds no prompts or answers of yours, and no paths, \
+                     file names or names of users. With an expert profile, where the experts lie follows it. yas sends \
+                     the file nowhere.";
 
 /// Why there is no profile.
 #[derive(Debug, thiserror::Error)]
@@ -424,6 +424,8 @@ struct Card {
     shapes_without_room: usize,
     /// What the ways took to multiply a few tokens.
     few_tokens: Vec<Compared<FewTokens, FewWay>>,
+    /// The choices that yas does not time, with the cards that each was timed on.
+    fixed_settings: Vec<Fixed>,
 }
 
 impl Card {
@@ -444,6 +446,7 @@ impl Card {
             tiles: gpu.compared_tiles(),
             shapes_without_room: gpu.roomless_tiles(),
             few_tokens: gpu.compared_products(),
+            fixed_settings: gpu.fixed_settings(),
         })
     }
 }

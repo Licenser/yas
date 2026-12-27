@@ -25,7 +25,7 @@ pub(crate) use opencl::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;
 
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -152,6 +152,14 @@ pub(crate) trait Backend: Sync {
     /// How `Qwen4` reads hyper-connections in one launch, by their shape and the type of their up
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
+
+    /// The card that the value of `setting` was timed on, for `kind` and in `case` where it depends on those.
+    fn timed_on(
+        &self,
+        setting: Setting,
+        kind: Option<WeightType>,
+        case: Option<Case>,
+    ) -> Option<TimedOn>;
 }
 
 /// A count of warps, of 32 threads each.
@@ -1204,6 +1212,11 @@ pub(crate) struct Int8<K = Entry> {
 }
 
 impl Int8 {
+    /// Whether the kernel of packed picks loads their levels 16 bytes at a time.
+    pub(crate) fn loads_picks_by_16_bytes(&self) -> bool {
+        (self.picked_packed.name.to_bytes()).starts_with(b"int8_picked_quads_")
+    }
+
     /// The kernels with what `load` makes of each.
     pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Int8<L>, E> {
         Ok(Int8 {

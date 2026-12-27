@@ -8,7 +8,7 @@ use super::{
     few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
     row_and_tiles, wider, write_reads,
 };
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -544,6 +544,22 @@ macro_rules! forms {
                         reads!(qwen4, BF16 BF16, 4 2560 320, one few, Some(float_reads_shared)),
                     ]
                 }
+            }
+
+            fn timed_on(
+                &self,
+                setting: Setting,
+                kind: Option<WeightType>,
+                _case: Option<Case>,
+            ) -> Option<TimedOn> {
+                let timed = match setting {
+                    Setting::DecodeAMatrixToF16Once => matches!(
+                        kind,
+                        Some(WeightType::Q5_K | WeightType::Q6_K | WeightType::Q8_0)
+                    ),
+                    _ => !setting.is_taken_over(kind),
+                };
+                timed.then_some(TimedOn::A40)
             }
         }
     };

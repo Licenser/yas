@@ -8,7 +8,7 @@ use super::{
     ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
     Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
 };
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
@@ -308,6 +308,30 @@ macro_rules! opencl_backend {
                         reads!(qwen4, BF16 BF16, 4 2048 256, one few, None),
                         reads!(qwen4, BF16 BF16, 4 2560 320, one few, None),
                     ]
+                }
+            }
+
+            fn timed_on(
+                &self,
+                setting: Setting,
+                kind: Option<WeightType>,
+                case: Option<Case>,
+            ) -> Option<TimedOn> {
+                match (setting, case) {
+                    (
+                        Setting::IndexScoresABlock | Setting::WriteOneTokensPartsAsStreamsAreRead,
+                        _,
+                    ) => None,
+                    (_, Some(Case::Streams { shape, .. }))
+                        if matches!(shape.down, WeightType::Q4_K | WeightType::Q6_K) =>
+                    {
+                        None
+                    }
+                    (
+                        Setting::WriteASummedOutputAsStreamsAreRead,
+                        Some(Case::Streams { shape, .. }),
+                    ) if shape.dim == 2048 => Some(TimedOn::Rtx2080Ti),
+                    _ => (!setting.is_taken_over(kind)).then_some(TimedOn::A40),
                 }
             }
         }
