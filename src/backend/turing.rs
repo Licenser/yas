@@ -98,13 +98,15 @@ const FEW_256: FewBlocks = FewBlocks {
     ..FEW_128
 };
 
-/// The product of `$kind`, whose rows spread one to a warp for a few tokens.
+/// The product of `$kind`, whose rows spread one to a warp for a few tokens; with `$floats` in place of the
+/// type's kernel of tokens in floats.
 macro_rules! by_row {
-    ($kind:ident) => {
+    ($kind:ident $(, $floats:expr)?) => {
         pastey::paste! {
             levels!(
                 matrix,
                 $kind,
+                $($floats,)?
                 decoded!($kind),
                 Grouped::Tiles,
                 // TODO: time `SPREAD_TILES` kernels for these types' grouped products of a few tokens.
@@ -168,18 +170,7 @@ impl Backend for Turing {
             WeightType::Q5_K => by_row!(Q5_K),
             WeightType::Q6_K => packed_by(by_row!(Q6_K), matrix::INT8_PICKED_QUADS_Q6_K_8),
             WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
-            WeightType::Q8_F32 => levels!(
-                matrix,
-                Q8_F32,
-                None,
-                decoded!(Q8_F32),
-                Grouped::Tiles,
-                Few::Row {
-                    row: matrix::INT8_SPREAD_Q8_F32,
-                    one_row: matrix::INT8_SPREAD_ONE_ROW_Q8_F32,
-                    streams: matrix::INT8_SPREAD_STREAMS_Q8_F32,
-                }
-            ),
+            WeightType::Q8_F32 => by_row!(Q8_F32, None),
             WeightType::MXFP4 => levels!(
                 matrix,
                 MXFP4,
