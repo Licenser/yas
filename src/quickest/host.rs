@@ -4,10 +4,11 @@
 mod tests;
 
 use super::{Compared, Race, WayTimes};
-use crate::ops::time_dots;
+use crate::ops::{gelu_by_tanh, time_dots};
 use crate::quant::{TURNED, WeightType, decoder, int8, packed, rotate, stq};
 use crate::sampler::{Sampler, Settings};
 use crate::tokens::TokenCount;
+use crate::vision::attention;
 use serde::Serialize;
 use std::fmt::{self, Display};
 use std::sync::{Mutex, PoisonError};
@@ -36,6 +37,10 @@ pub enum HostKernel {
     UnpackRows,
     /// Unpacking columns of packed experts.
     UnpackColumns,
+    /// Putting values on the curve of GELU.
+    Gelu,
+    /// Attention among the patches of a picture.
+    AttendPatches,
     /// Turning logits into the weights that tokens are drawn by.
     WeighTokens,
 }
@@ -53,6 +58,8 @@ impl Display for HostKernel {
             Self::DotProducts { vectors } => write!(f, "dot products with {vectors} vectors"),
             Self::UnpackRows => f.write_str("unpacking rows of experts"),
             Self::UnpackColumns => f.write_str("unpacking columns of experts"),
+            Self::Gelu => f.write_str("GELU"),
+            Self::AttendPatches => f.write_str("attention among patches"),
             Self::WeighTokens => f.write_str("weights of tokens"),
         }
     }
@@ -105,6 +112,8 @@ pub(crate) fn time_all() {
     rotate(&mut [0.0; TURNED]);
     stq::time_kernels();
     time_dots();
+    gelu_by_tanh(&mut [0.0]);
+    attention::time_kernels();
     packed::time_kernels();
     Sampler::new(Settings::default(), &[]).sample(&mut [0.0; 1000]);
 }

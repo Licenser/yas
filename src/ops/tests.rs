@@ -1,5 +1,6 @@
-use super::{dot, rms_norm};
+use super::{dot, layer_norm, rms_norm};
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::fixture;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -62,4 +63,23 @@ proptest! {
         let count = f64::from(u32::try_from(out.len()).unwrap());
         prop_assert!((squares / count - 1.0).abs() < 1e-5);
     }
+}
+
+#[test]
+fn layer_norm_matches_one_in_double_precision() {
+    // Whole lanes and a rest, far from a mean of zero.
+    let width = 37;
+    let input: Vec<f32> = (fixture::values(1, 3 * width, 4.0).iter())
+        .map(|value| value + 9.0)
+        .collect();
+    let (scale, shift) = (
+        fixture::values(2, width, 2.0),
+        fixture::values(3, width, 2.0),
+    );
+    let want: Vec<f32> = (input.chunks(width))
+        .flat_map(|x| fixture::layer_norm(x, &scale, &shift, 1e-6))
+        .collect();
+    let mut got = input;
+    layer_norm(&mut got, &scale, &shift, 1e-6);
+    assert_close(&got, &want, 1e-5, "normed");
 }

@@ -1,6 +1,8 @@
 //! The image encoder beside a model, which makes the rows that a picture's tokens enter the model as.
 
+pub(crate) mod attention;
 pub mod config;
+mod cpu;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod patches;
@@ -12,7 +14,8 @@ mod tests;
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::tensors::{TensorError, Tensors};
-use crate::weights::Weights;
+use crate::weights::plan::ReadError;
+use crate::weights::{Weights, read_in};
 use config::{Config, ConfigError};
 
 /// Why an image encoder cannot be read.
@@ -88,6 +91,24 @@ impl<'a> Encoder<'a> {
             ],
             config,
         })
+    }
+
+    /// Reads the matrices from `files`, those of [`Encoder::open`], into memory, for the CPU to multiply.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError`] when they cannot be read.
+    pub fn read(&mut self, files: &'a ModelFiles) -> Result<(), ReadError> {
+        let blocks = self.blocks.iter_mut().flat_map(|block| {
+            [
+                &mut block.qkv,
+                &mut block.out,
+                &mut block.up,
+                &mut block.down,
+            ]
+        });
+        let products = blocks.chain(&mut self.join);
+        read_in(files, products.map(|product| &mut product.weights))
     }
 }
 
