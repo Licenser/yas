@@ -142,7 +142,7 @@ fn launches(reads: &[Reads], tokens: usize) -> Vec<Launch> {
                 && match reads {
                     Reads::Int8(_) => one_row_takes(matrices, tokens),
                     Reads::Halves => matrices <= HALF_MATRICES,
-                    // TODO: one launch for the float matrices of a few tokens: 0.4 to 0.9 us a step less on an A40.
+                    // TODO: time one launch for a few tokens: 43 us a one-token pass less on a 2080 Ti, 18 more on an A40 (Mistral 5 Nano).
                     Reads::Floats => false,
                 }
         };

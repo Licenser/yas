@@ -1235,7 +1235,7 @@ impl<'g> RowKernels<'g> {
         assert_eq!(len, rows * hidden, "a row per weight");
         assert!(hidden.is_multiple_of(ACTIVATED_AT_ONCE), "whole threads");
         let threads = hidden / ACTIVATED_AT_ONCE;
-        // TODO: activate in the launch of the product before it where a pass has few tokens.
+        // TODO: time it in the launch of the product after it at one token: 0.02 ms a pass less (Qwen4-35B, A40, calculated), more from 4 on.
         let launched = named.map_or(rows, View::len);
         // TODO: time blocks of 128 threads: a row of 4,096 0.16 us less on an A40 and a 2080 Ti, there 2,048 rows 5% more.
         let config = blocks((launched, threads.div_ceil(THREADS as usize)));
