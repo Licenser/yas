@@ -1,4 +1,4 @@
-use super::{ChatTemplate, QWEN4, tojson};
+use super::{ChatTemplate, MISTRAL5, QWEN4, tojson};
 use crate::openai::{Author, Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
@@ -14,7 +14,7 @@ const DEEPSEEK: &str = include_str!("testdata/deepseek-v4.1.jinja");
 static DEEPSEEK_TEMPLATE: LazyLock<ChatTemplate> =
     LazyLock::new(|| ChatTemplate::new(DEEPSEEK.to_owned(), BOS, EOS).unwrap());
 
-/// A conversation, and how transformers renders it, written by `testdata/generate.py`.
+/// A conversation, and how transformers or Mistral's encoder renders it, written by `testdata/generate.py`.
 #[derive(Deserialize)]
 struct Case {
     template: String,
@@ -30,17 +30,18 @@ fn source(name: &str) -> &'static str {
     match name {
         "deepseek-v4.1.jinja" => DEEPSEEK,
         "features.jinja" => include_str!("testdata/features.jinja"),
+        "mistral5.jinja" => MISTRAL5,
         "qwen4.jinja" => QWEN4,
         other => panic!("no template {other}"),
     }
 }
 
 #[test]
-fn conversations_render_as_transformers_renders_them() {
+fn conversations_render_as_their_references_render_them() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/rendered.json")).unwrap();
     for case in cases {
         let template = ChatTemplate::new(source(&case.template).to_owned(), BOS, EOS).unwrap();
-        // transformers rendered the cases with each template's own default.
+        // The references rendered the cases with each template's own default.
         let rendered = template.render(
             &case.messages,
             &case.tools,
@@ -193,6 +194,12 @@ fn levels_are_the_efforts_the_template_tells_apart() {
     ];
     assert_eq!(of(refusing), expected);
     assert_eq!(of("{{ messages[0].content }}"), []);
+    let mistral = [
+        (Low, vec![Low, Minimal]),
+        (High, vec![High, Medium]),
+        (Max, vec![Max, Xhigh]),
+    ];
+    assert_eq!(of(MISTRAL5), mistral);
 }
 
 /// What a template does where a request asks nothing is told by the effort that asks for the same:
@@ -211,6 +218,7 @@ fn a_template_tells_what_it_does_by_itself() {
     for (source, own) in [
         (DEEPSEEK, high),
         (QWEN4, high),
+        (MISTRAL5, high),
         (&switched("true"), high),
         (&switched("false"), none),
         ("{{ reasoning_effort | default('high') }}", high),
@@ -238,6 +246,7 @@ fn a_template_that_ignores_the_switch_cannot_turn_thinking_off() {
     for (source, turns_off) in [
         (DEEPSEEK, true),
         (QWEN4, true),
+        (MISTRAL5, false),
         ("{{ reasoning_effort | default('high') }}", false),
         ("{{ messages[0].content }}", false),
     ] {

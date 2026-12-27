@@ -5,7 +5,7 @@ mod deepseek41;
 
 use super::gguf::IDS;
 use super::{Header, NumberFormat, Order, Parsed, Shape, Value};
-use crate::chat::QWEN4;
+use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
@@ -173,7 +173,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
 }
 
 /// The chat template of a file whose `settings` hold none: the one in its section, or else the one of the
-/// chat format that it names.
+/// chat format that it names, or of its model where it names none.
 fn template<'a>(
     sections: &Sections<'a>,
     settings: &Map<String, Json>,
@@ -185,10 +185,13 @@ fn template<'a>(
     if sections.find(lies).is_some() {
         return sections.text(lies).map(Some);
     }
-    let format = settings
-        .get("tokenizer.chat_protocol")
-        .and_then(Json::as_str);
-    Ok((format == Some("qwen4")).then_some(QWEN4))
+    let named = |setting| settings.get(setting).and_then(Json::as_str);
+    let format = named("tokenizer.chat_protocol").or_else(|| named("general.architecture"));
+    Ok(match format {
+        Some("qwen4") => Some(QWEN4),
+        Some("mistral5") => Some(MISTRAL5),
+        _ => None,
+    })
 }
 
 /// Says in the log which sections besides those in `read` the file has.

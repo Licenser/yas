@@ -2,15 +2,18 @@
 renders from them with each template in this directory and the one above.
 
 deepseek-v4.1.jinja is DeepSeek-V4.1's chat_template.jinja, under DeepSeek's MIT licence in
-third_party/deepseek/LICENSE. qwen4.jinja above is the one yas ships.
+third_party/deepseek/LICENSE. qwen4.jinja and mistral5.jinja above are those yas ships; what the latter should
+render is also written by Mistral's own encoder, mistral-common, with the tekken.json of a Mistral 5 model.
 
-Run with transformers installed: python generate.py <this directory>
+Run with transformers and mistral-common installed: python generate.py <this directory> <tekken.json>
 """
 
 import json
 import sys
 from pathlib import Path
 
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from transformers.utils.chat_template_utils import render_jinja_template
 
 BOS, EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
@@ -91,6 +94,41 @@ CONVERSATIONS_WITH_TOOLS = [
 ]
 
 
+# Turns of several messages, and results in another order than their calls.
+MISTRAL_CONVERSATIONS = [
+    [
+        {"role": "system", "content": "Be brief."},
+        {"role": "system", "content": [{"type": "text", "text": "Be "}, {"type": "text", "text": "kind."}]},
+        {"role": "user", "content": "One"},
+        {"role": "user", "content": [{"type": "text", "text": "Two"}, {"type": "text", "text": " parts"}]},
+        {"role": "assistant", "content": "First  "},
+        {"role": "assistant", "content": "second  "},
+        {"role": "user", "content": "On"},
+        {"role": "system", "content": "Now be long."},
+        {"role": "user", "content": "And on"},
+    ],
+    [
+        {"role": "user", "content": "Read three"},
+        {"role": "assistant", "content": "I look. ", "reasoning_content": "Hm."},
+        {
+            "role": "assistant",
+            "content": "Now ",
+            "reasoning_content": "Three files.",
+            "tool_calls": [
+                call("c", "read_file", {"path": "ü.txt"}),
+                call("a", "read_file", {"path": "1"}),
+                call("b", "list", {}),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "of a"},
+        {"role": "tool", "tool_call_id": "b", "content": "of b"},
+        {"role": "tool", "tool_call_id": "c", "content": "of c"},
+        {"role": "assistant", "content": "Read."},
+        {"role": "user", "content": "Thanks"},
+    ],
+]
+
+
 def as_templates_read(messages):
     """The messages with their calls' arguments as dicts, which chat templates ask for."""
     messages = json.loads(json.dumps(messages))
@@ -98,6 +136,12 @@ def as_templates_read(messages):
         for made in message.get("tool_calls", []):
             made["function"]["arguments"] = json.loads(made["function"]["arguments"])
     return messages
+
+
+def encoded(tokenizer, messages, tools):
+    """The prompt that Mistral's encoder writes for the messages."""
+    request = ChatCompletionRequest.from_openai(as_templates_read(messages), tools)
+    return tokenizer.encode_chat_completion(request).text.replace("<s>", BOS).replace("</s>", EOS)
 
 
 here = Path(sys.argv[1])
@@ -124,5 +168,14 @@ for template in sorted(here.glob("*.jinja")) + sorted(here.resolve().parent.glob
             except Exception as error:
                 case["error"] = str(error)
             cases.append(case)
+mistral = MistralTokenizer.from_file(sys.argv[2])
+conversations = [(messages, None) for messages in CONVERSATIONS + MISTRAL_CONVERSATIONS[:1]]
+conversations += [(messages, TOOLS) for messages in CONVERSATIONS_WITH_TOOLS + MISTRAL_CONVERSATIONS]
+for messages, tools in conversations:
+    # The encoder takes only what the model is to answer.
+    if messages and messages[-1]["role"] != "assistant":
+        case = {"template": "mistral5.jinja", "messages": messages, "add_generation_prompt": True}
+        case |= {"tools": tools} if tools else {}
+        cases.append(case | {"prompt": encoded(mistral, messages, tools)})
 (here / "rendered.json").write_text(json.dumps(cases, ensure_ascii=False, indent=1) + "\n")
 print(f"{len(cases)} cases, {sum('error' in c for c in cases)} raising")

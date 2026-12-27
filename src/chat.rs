@@ -15,6 +15,9 @@ const NAME: &str = "chat";
 /// `third_party/qwen/LICENSE`.
 pub(crate) const QWEN4: &str = include_str!("chat/qwen4.jinja");
 
+/// A chat template for Mistral 5, which writes what Mistral's own encoder does.
+pub(crate) const MISTRAL5: &str = include_str!("chat/mistral5.jinja");
+
 /// Why a chat template could not be read or rendered.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]

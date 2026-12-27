@@ -1,6 +1,6 @@
 use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
-use crate::chat::QWEN4;
+use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
@@ -168,7 +168,8 @@ fn a_file_gives_its_settings_and_tensors() {
     );
 }
 
-/// A file that names Qwen4's chat format is given that format's template, unless it holds one of its own.
+/// A file is given the template of the chat format that it names, or of its model where it names none, unless it holds
+/// one of its own.
 #[test]
 fn a_file_that_names_its_chat_format_is_given_the_template() {
     let (sections, _) = model();
@@ -193,6 +194,18 @@ fn a_file_that_names_its_chat_format_is_given_the_template() {
     };
     assert_eq!(bare("qwen4").as_deref(), Some(QWEN4));
     assert_eq!(bare("other"), None);
+    let of_mistral = [
+        ("\"made\"", "\"mistral5\""),
+        ("\"made.embedding_length", "\"mistral5.embedding_length"),
+        ("\"made.expert_feed", "\"mistral5.expert_feed"),
+    ];
+    let mut sections = of_mistral
+        .into_iter()
+        .fold(sections, |sections, (from, to)| {
+            edited(&sections, "meta", from, to)
+        });
+    sections.retain(|(name, _)| !name.starts_with("tokenizer/"));
+    assert_eq!(template(&sections).as_deref(), Some(MISTRAL5));
 }
 
 /// A file whose head is rows of 8-bit `levels` and, from `apart` bytes on, the `scales` of its rows, as `head`

@@ -1,0 +1,92 @@
+{#- The text of a message: a string, or the text of its parts. -#}
+{%- macro text(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content -%}
+        {%- for part in content if part.type == 'text' %}{{ part.text }}{% endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set effort = reasoning_effort | default('high') -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
+    {{- raise_exception('reasoning_effort is one of low, high and max, not ' ~ effort) -}}
+{%- endif -%}
+
+{{- bos_token -}}
+{#- Neighbouring messages of one role are one turn of a user or the assistant, their texts a blank line apart. -#}
+{%- set turn = namespace(text='', calls=[], results=[], settings=false) -%}
+{%- for message in messages -%}
+    {%- set begins = loop.first or loop.previtem.role != message.role -%}
+    {%- set ends = loop.last or loop.nextitem.role != message.role -%}
+    {%- set content = text(message.content) -%}
+    {%- if begins -%}
+        {%- set turn.text = '' -%}
+    {%- endif -%}
+
+    {%- if message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' ~ content ~ '[/SYSTEM_PROMPT]' -}}
+
+    {%- elif message.role == 'user' -%}
+        {%- if not turn.settings -%}
+            {%- if tools -%}
+                {%- set functions = namespace(all=[]) -%}
+                {%- for tool in tools -%}
+                    {%- set function = {
+                        'name': tool.function.name,
+                        'description': tool.function.description or '',
+                        'parameters': tool.function.parameters or {},
+                    } -%}
+                    {%- set functions.all = functions.all + [{'type': 'function', 'function': function}] -%}
+                {%- endfor -%}
+                {{- '[AVAILABLE_TOOLS]' ~ (functions.all | tojson) ~ '[/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' ~ ({'reasoning_effort': effort} | tojson) ~ '[/MODEL_SETTINGS]' -}}
+            {%- set turn.settings = true -%}
+        {%- endif -%}
+        {%- set turn.text = turn.text ~ ('\n\n' if turn.text and content else '') ~ content -%}
+        {%- if ends -%}
+            {{- '[INST]' ~ turn.text ~ '[/INST]' -}}
+        {%- endif -%}
+
+    {%- elif message.role == 'assistant' -%}
+        {%- if begins -%}
+            {%- set turn.calls = [] -%}
+            {%- set turn.thought = false -%}
+        {%- endif -%}
+        {%- if message.reasoning_content -%}
+            {{- turn.text ~ '[THINK]' ~ message.reasoning_content ~ '[/THINK]' -}}
+            {%- set turn.text = '' -%}
+            {%- set turn.thought = true -%}
+        {%- endif -%}
+        {%- set turn.text = turn.text ~ ('\n\n' if turn.text and content else '') ~ content -%}
+        {%- set turn.calls = turn.calls + (message.tool_calls or []) -%}
+        {%- if ends -%}
+            {{- turn.text if turn.thought else turn.text.rstrip(' ') -}}
+            {%- for call in turn.calls -%}
+                {{- '[TOOL_CALLS]' ~ call.function.name ~ '[ARGS]' ~ (call.function.arguments | tojson) -}}
+            {%- endfor -%}
+            {{- eos_token -}}
+        {%- endif -%}
+
+    {%- elif message.role == 'tool' -%}
+        {%- if begins -%}
+            {%- set turn.results = [] -%}
+        {%- endif -%}
+        {%- set turn.results = turn.results + [{'id': message.tool_call_id, 'text': content}] -%}
+        {%- if ends -%}
+            {#- The results come in the order of their calls, and those of no call behind them. -#}
+            {%- set called = turn.calls | map(attribute='id') | unique | list -%}
+            {%- for id in called -%}
+                {%- for result in turn.results if result.id == id -%}
+                    {{- '[TOOL_RESULTS]' ~ result.text ~ '[/TOOL_RESULTS]' -}}
+                {%- endfor -%}
+            {%- endfor -%}
+            {%- for result in turn.results if result.id not in called -%}
+                {{- '[TOOL_RESULTS]' ~ result.text ~ '[/TOOL_RESULTS]' -}}
+            {%- endfor -%}
+        {%- endif -%}
+
+    {%- else -%}
+        {{- raise_exception('a message is of the system, a user, the assistant or a tool, not of ' ~ message.role) -}}
+    {%- endif -%}
+{%- endfor -%}
