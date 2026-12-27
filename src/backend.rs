@@ -607,7 +607,7 @@ pub(crate) struct Reads<K = Entry> {
     pub(crate) begins: TokenCount,
     /// The same by columns.
     pub(crate) columns: Option<ByColumns<K>>,
-    /// A single token and its route.
+    /// Tokens and their route.
     pub(crate) routed: Option<RoutedReads<K>>,
     /// The bytes of shared memory a launch of `one` or `few` for so many tokens gives a block, where the
     /// kernels leave that to it.
@@ -626,7 +626,10 @@ impl Reads {
             few: few(self.few)?,
             begins: self.begins,
             columns: self.columns.map(|columns| columns.load(&few)).transpose()?,
-            routed: self.routed.map(|routed| routed.load(&one)).transpose()?,
+            routed: self
+                .routed
+                .map(|routed| routed.load(&one, &few))
+                .transpose()?,
             shared: self.shared,
         })
     }
@@ -690,31 +693,62 @@ impl WriteReads {
     }
 }
 
-/// The kernels of [`Reads`] that route their token, by the type of the router.
+/// The kernels of [`Reads`] that route their tokens: a single one by the type of the router, and a few.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoutedReads<K = Entry> {
     pub(crate) f32: K,
     pub(crate) bf16: K,
+    pub(crate) few: Option<RoutedFew<K>>,
 }
 
 impl RoutedReads {
-    /// The kernels with what `load` makes of each.
-    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<RoutedReads<L>, E> {
+    /// The kernels with what `one` makes of those for a single token, and `few` of that for a few.
+    fn load<L, E>(
+        self,
+        one: impl Fn(Entry) -> Result<L, E>,
+        few: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<RoutedReads<L>, E> {
         Ok(RoutedReads {
-            f32: load(self.f32)?,
-            bf16: load(self.bf16)?,
+            f32: one(self.f32)?,
+            bf16: one(self.bf16)?,
+            few: self.few.map(|routed| routed.load(few)).transpose()?,
         })
     }
 }
 
 impl<K> RoutedReads<K> {
-    /// The kernel for a router of type `router`, where there is one.
-    pub(crate) fn by(&self, router: WeightType) -> Option<&K> {
-        match router {
-            WeightType::F32 => Some(&self.f32),
-            WeightType::BF16 => Some(&self.bf16),
+    /// The kernel for `tokens` tokens and a router of type `router`, where there is one.
+    pub(crate) fn by(&self, router: WeightType, tokens: TokenCount) -> Option<&K> {
+        match (router, tokens) {
+            (WeightType::F32, TokenCount(1)) => Some(&self.f32),
+            (WeightType::BF16, TokenCount(1)) => Some(&self.bf16),
+            (WeightType::BF16, _) => {
+                let few = self.few.as_ref()?;
+                (few.from..=few.to).contains(&tokens).then_some(&few.kernel)
+            }
             _ => None,
         }
+    }
+}
+
+/// A kernel of [`RoutedReads`] for a few tokens and a router of `BF16`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoutedFew<K = Entry> {
+    pub(crate) kernel: K,
+    /// The fewest tokens whose passes it speeds up.
+    pub(crate) from: TokenCount,
+    /// The most that it takes: the kernels' `ROUTED_TOKENS`.
+    pub(crate) to: TokenCount,
+}
+
+impl RoutedFew {
+    /// The kernel with what `load` makes of it.
+    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<RoutedFew<L>, E> {
+        Ok(RoutedFew {
+            kernel: load(self.kernel)?,
+            from: self.from,
+            to: self.to,
+        })
     }
 }
 
@@ -776,9 +810,10 @@ macro_rules! write_reads {
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
 /// by a down projection of `$down` and an up projection of `$up` in the module `$qwen4`, with the forms
 /// named and, for `BF16`, the `shared` given, beside that shape and the type of up; they begin with the
-/// tokens said, or the fewest that they take, and the kernel by columns with those said, where there is one.
+/// tokens said, or the fewest that they take, and the kernel by columns with those said, where there is one;
+/// `$few` routes a few tokens.
 macro_rules! reads {
-    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)? $(; from $begins:literal)? $(; columns from $from:literal)?) => {
+    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $($form:ident)+ $(, $shared:expr)? $(; from $begins:literal)? $(; columns from $from:literal)? $(; few routed by $few:expr)?) => {
         (
             crate::backend::ReadShape {
                 down: crate::quant::WeightType::$down,
@@ -792,7 +827,7 @@ macro_rules! reads {
                 columns: crate::backend::by_columns!($qwen4 HYPER_READ_COLUMNS, $down $up, $copies $dim $rank $($apart)?; $($from)?),
                 shared: crate::backend::reads!(@ shared $up $(, $shared)?),
                 $(begins: crate::tokens::TokenCount($begins),)?
-                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, $($form)+)
+                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, $($form)+ $(, $few)?)
             },
         )
     };
@@ -810,6 +845,12 @@ macro_rules! reads {
     };
     (@ apart) => {
         true
+    };
+    (@ few) => {
+        None
+    };
+    (@ few $few:expr) => {
+        $few
     };
     (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, few) => {
         pastey::paste! {
@@ -832,12 +873,13 @@ macro_rules! reads {
             }
         }
     };
-    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal, one few routed) => {
+    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal, one few routed $(, $few:expr)?) => {
         pastey::paste! {
             crate::backend::Reads {
                 routed: Some(crate::backend::RoutedReads {
                     f32: $qwen4::[<HYPER_READ_ROUTED_ $down _ $up _ $copies _ $dim _ $rank _256_8_F32>],
                     bf16: $qwen4::[<HYPER_READ_ROUTED_ $down _ $up _ $copies _ $dim _ $rank _256_8_BF16>],
+                    few: crate::backend::reads!(@ few $($few)?),
                 }),
                 ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank, one few)
             }

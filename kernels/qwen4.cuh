@@ -1686,6 +1686,17 @@ __device__ __forceinline__ void route_sync() { asm volatile("bar.sync 1, %0;" ::
 __device__ __forceinline__ float router_value(float value) { return value; }
 __device__ __forceinline__ float router_value(uint16_t value) { return from_bf16(value); }
 
+// A spare block of a routed read warms the router after the read's weights, which leaves the read no spare block.
+template <typename Down, typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS>
+__device__ __forceinline__ void warm_routed(const typename Down::Block* down, const typename Up::Block* up,
+                                            const Router* router, int down_rows, int blocks, unsigned* arrived) {
+    const uint4* regions[3] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up),
+                               reinterpret_cast<const uint4*>(router)};
+    const size_t quads[3] = {quads_of<Down, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
+                             static_cast<size_t>(EXPERTS) * DIM * sizeof(Router) / 16};
+    warm_l2<WARM_LOADS>(regions, quads, blocks, arrived + 1);
+}
+
 // A token's hyper_read_persistent, then its route over the rows of `router`, of float for f32 or uint16_t for bf16: the
 // bits of matrix_f32 or matrix_bf16 and route.
 template <typename Down, typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
@@ -1702,13 +1713,8 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     static_assert(EXPERTS <= ROUTE_THREADS && ROUTE_THREADS <= WAITER && USED <= 32,
                   "a thread an expert, a lane a pick");
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    // The spare blocks warm the router after the read's weights; the read then finds no spare block.
     if (b >= blocks) {
-        const uint4* regions[3] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up),
-                                   reinterpret_cast<const uint4*>(router)};
-        const size_t quads[3] = {quads_of<Down, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
-                                 static_cast<size_t>(EXPERTS) * DIM * sizeof(Router) / 16};
-        warm_l2<WARM_LOADS>(regions, quads, blocks, arrived + 1);
+        warm_routed<Down, Up, Router, COPIES, DIM, RANK, EXPERTS>(down, up, router, down_rows, blocks, arrived);
         return;
     }
     __shared__ __align__(16) ReadShared<Down, COPIES, DIM, RANK, 1> shared;
@@ -1765,6 +1771,108 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
                     SCORE_SOFTMAX,                    ROUTE_THREADS, route_sync);
     }
 }
+
+// Most tokens of a routed read of a few: their mixes fit the shared memory of a block that also routes one.
+constexpr int ROUTED_TOKENS = 4;
+
+// The shared memory of a routed read of a few tokens: the read's, then the mixes that the router multiplies.
+template <typename Down, int COPIES, int DIM, int RANK>
+union RoutedShared {
+    ReadShared<Down, COPIES, DIM, RANK, ROUTED_TOKENS> read;
+    float mixes[ROUTED_TOKENS][DIM];
+};
+
+// hyper_read_routed of up to ROUTED_TOKENS tokens, each with the bits of its own: a block a token picks its experts.
+template <typename Down, typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
+__device__ __forceinline__ void hyper_read_routed_few(
+    const float* __restrict__ streams, const float* __restrict__ weight, const typename Down::Block* __restrict__ down,
+    const typename Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows,
+    uint8_t* x_row, float* sums, unsigned* arrived, const Router* __restrict__ router, const float* __restrict__ bias,
+    float* logits, unsigned* ids, float* weights, int down_rows, int blocks, float eps, int tokens) {
+    constexpr int ROUTERS = EXPERTS / ROUTE_ROWS, WARPS = persist_warps(COPIES, RANK), WAITER = 32 * WARPS;
+    constexpr int THREADS = WAITER + 32;
+    static_assert(EXPERTS % ROUTE_ROWS == 0 && ROUTERS <= DIM / 32, "the router's rows in the mixing blocks");
+    static_assert(EXPERTS <= ROUTE_THREADS && ROUTE_THREADS <= WAITER && USED <= 32,
+                  "a thread an expert, a lane a pick");
+    static_assert(ROUTED_TOKENS <= ROUTERS, "a block a token's picks");
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (b >= blocks) {
+        warm_routed<Down, Up, Router, COPIES, DIM, RANK, EXPERTS>(down, up, router, down_rows, blocks, arrived);
+        return;
+    }
+    __shared__ __align__(16) RoutedShared<Down, COPIES, DIM, RANK> shared;
+    unsigned sense = hyper_read_persistent<Down, Up, COPIES, DIM, RANK, false, ROUTED_TOKENS>(
+        streams, weight, down, up, nullptr, projected, mixed, rows, nullptr, x_row, sums, arrived, down_rows, blocks,
+        eps, shared.read, tokens);
+    if (b >= ROUTERS) {
+        return;
+    }
+    // Warp w < ROUTE_ROWS of block b loads router row ROUTE_ROWS b + w while the blocks wait for all mixes.
+    const bool routes = warp < ROUTE_ROWS;
+    const Router* row = router + static_cast<size_t>(ROUTE_ROWS * b + warp) * DIM;
+    float w[DIM / 32];
+    if (routes) {
+#pragma unroll
+        for (int k = 0; k < DIM / 32; ++k) {
+            w[k] = router_value(row[lane + 32 * k]);
+        }
+    }
+    grid_barrier(arrived, sense, ROUTERS, WAITER);
+    // The mixes, staged once a block, each block starting at its own place to spread the loads over the L2.
+    constexpr int LOADS = (ROUTED_TOKENS * DIM / 4 + THREADS - 1) / THREADS;
+    const int quads = tokens * DIM / 4;
+    float4 got[LOADS];
+    int to[LOADS];
+#pragma unroll
+    for (int k = 0; k < LOADS; ++k) {
+        const int slot = threadIdx.x + k * THREADS;
+        to[k] = slot < quads ? (slot + 37 * b) % quads : -1;
+        if (to[k] >= 0) {
+            got[k] = __ldcg(reinterpret_cast<const float4*>(mixed) + to[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < LOADS; ++k) {
+        if (to[k] >= 0) {
+            reinterpret_cast<float4*>(shared.mixes)[to[k]] = got[k];
+        }
+    }
+    __syncthreads();
+    if (routes) {
+        for (int t = 0; t < tokens; ++t) {
+            // A lane sums its columns in order, as the matrix kernels sum each token.
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < DIM / 32; ++k) {
+                sum += w[k] * shared.mixes[t][lane + 32 * k];
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) {
+                logits[t * EXPERTS + ROUTE_ROWS * b + warp] = sum;
+            }
+        }
+    }
+    grid_barrier(arrived, sense, ROUTERS, WAITER);
+    if (b < tokens && threadIdx.x < ROUTE_THREADS) {
+        const float* own = logits + b * EXPERTS;
+        route_token<EXPERTS>([=](int e) { return __ldcg(own + e); }, bias, ids + b * USED, weights + b * USED, EXPERTS,
+                             USED, 1, 1.0f, SCORE_SOFTMAX, ROUTE_THREADS, route_sync);
+    }
+}
+
+// HYPER_READ_ROUTED of up to ROUTED_TOKENS tokens.
+#define HYPER_READ_ROUTED_FEW(down_name, Down, up_name, Up, copies, dim, rank, experts, used, kind, Router)            \
+    extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
+        hyper_read_routed_##down_name##_##up_name##_##copies##_##dim##_##rank##_##experts##_##used##_##kind##_few(     \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Down::Block* __restrict__ down, \
+            const Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows, \
+            uint8_t* x_row, float* sums, unsigned* arrived, const Router* __restrict__ router,                         \
+            const float* __restrict__ bias, float* logits, unsigned* ids, float* weights, int down_rows, int blocks,   \
+            float eps, int tokens) {                                                                                   \
+        hyper_read_routed_few<Down, Up, Router, copies, dim, rank, experts, used>(                                     \
+            streams, weight, down, up, projected, mixed, rows, x_row, sums, arrived, router, bias, logits, ids,        \
+            weights, down_rows, blocks, eps, tokens);                                                                  \
+    }
 
 #define HYPER_READ_ROUTED(down_name, Down, up_name, Up, copies, dim, rank, experts, used, router_name, Router)         \
     extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \

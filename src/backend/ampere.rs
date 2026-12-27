@@ -4,9 +4,9 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
     IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps, WriteReads,
-    by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
-    levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
+    Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps,
+    WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order,
+    kib, levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -543,7 +543,8 @@ macro_rules! forms {
                     &[
                         reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed; columns from 4),
                         reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed; columns from 4),
-                        reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed; columns from 4),
+                        // TODO: route a few tokens in the reads through the other types too.
+                        reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed; columns from 4; few routed by $architecture::ROUTED_FEW),
                         reads!(qwen4, Q4_K Q4_K, 4 2048 256, one few routed; columns from 3),
                         reads!(qwen4, Q6_K Q4_K, 4 2048 256, one few routed; columns from 4),
                         reads!(qwen4, Q6_K Q6_K, 4 2048 256, one few routed; columns from 5),
@@ -578,11 +579,27 @@ macro_rules! forms {
 
 pub(crate) struct Ampere;
 
+impl Ampere {
+    /// Timed in passes of Qwen4-35B-A3B on an A40.
+    const ROUTED_FEW: Option<RoutedFew> = Some(RoutedFew {
+        kernel:
+            crate::kernels::ampere::qwen4::HYPER_READ_ROUTED_Q8_0_Q8_0_4_2048_256_256_8_BF16_FEW,
+        from: TokenCount(3),
+        to: TokenCount(4),
+    });
+}
+
 forms!(Ampere, ampere, AMPERE, false);
 
 /// These forms over the kernels of `kernels/blackwell/`.
 #[cfg(feature = "blackwell")]
 pub(super) struct OnBlackwell;
+
+#[cfg(feature = "blackwell")]
+impl OnBlackwell {
+    // TODO: route a few tokens in the read here and on Arc too, once their passes are timed.
+    const ROUTED_FEW: Option<RoutedFew> = None;
+}
 
 #[cfg(feature = "blackwell")]
 forms!(OnBlackwell, blackwell, BLACKWELL, true);

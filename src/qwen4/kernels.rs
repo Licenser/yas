@@ -340,7 +340,7 @@ pub struct Route {
     pub weights: Buffer<f32>,
 }
 
-/// A single token's hyper read and its route over the experts after it.
+/// Tokens' hyper reads and their routes over the experts after them.
 pub struct RoutedRead {
     pub read: HyperRead,
     pub route: Route,
@@ -1211,8 +1211,8 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Whether [`Kernels::hyper_read_routed`] takes the read through `by` and a `router` of `used`
-    /// picks.
+    /// Whether [`Kernels::hyper_read_routed`] takes the read of `tokens` tokens through `by` and a
+    /// `router` of `used` picks.
     #[must_use]
     pub fn routes_in_read(
         &self,
@@ -1220,6 +1220,7 @@ impl<'g> Kernels<'g> {
         router: &GpuMatrix,
         dim: usize,
         copies: usize,
+        tokens: usize,
         used: usize,
     ) -> bool {
         let Some(read) = ReadShape::through(by, dim, copies) else {
@@ -1230,9 +1231,9 @@ impl<'g> Kernels<'g> {
             experts: router.rows(),
             used,
         };
-        self.reads_persistent(by, dim, copies, 1)
+        self.reads_persistent(by, dim, copies, tokens)
             && router.cols() == dim
-            && (self.routed_read(by.up.kind(), router.kind(), shape))
+            && (self.routed_read(by.up.kind(), router.kind(), tokens, shape))
                 .is_some_and(|read| read.blocks(by.down.rows()) <= self.resident(read))
     }
 
@@ -1264,25 +1265,26 @@ impl<'g> Kernels<'g> {
         let (dim, experts, kind) = (router.cols(), router.rows(), router.format());
         let begins = Reading::of(by, dim, copies, ReadWith::default())
             .is_some_and(|reading| self.begun_way(by, reading, 1) != Way::Apart);
-        let apart = begins && !self.routes_in_read(by, router, dim, copies, used);
+        let apart = begins && !self.routes_in_read(by, router, dim, copies, 1, used);
         apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
     }
 
-    /// The routed read's kernel for `shape` through an up projection of type `up` and a router of
-    /// type `router`, where it has one.
+    /// The routed read's kernel for `tokens` tokens of `shape` through an up projection of type `up`
+    /// and a router of type `router`, where it has one.
     fn routed_read(
         &self,
         up: Option<WeightType>,
         router: Option<WeightType>,
+        tokens: usize,
         shape: RouteShape,
     ) -> Option<Persistent<'_>> {
         let reads = self.reads_through(up?, shape.read)?;
-        (reads.routed.as_ref()?.by(router?))
+        (reads.routed.as_ref()?.by(router?, TokenCount::of(tokens)))
             .filter(|_| (shape.experts, shape.used) == (ROUTE_SHAPE.experts, ROUTE_SHAPE.used))
             .map(|function| Persistent::by_rows(function, shape.read))
     }
 
-    /// A token's persistent read, then the bits of its mix's product with `router` and its route.
+    /// Tokens' persistent read, then the bits of their mixes' products with `router` and their routes.
     ///
     /// # Errors
     ///
@@ -1290,8 +1292,8 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When [`Kernels::routes_in_read`] refuses the matrices, `norm` is not a weight a value of
-    /// `streams`, `bias` not a value an expert, or `rows` not the mix's int8 row.
+    /// When [`Kernels::routes_in_read`] refuses the matrices or the tokens, `norm` is not a weight a value
+    /// of each token's `streams`, `bias` not a value an expert, or `rows` not the mixes' int8 rows.
     #[expect(
         clippy::too_many_arguments,
         reason = "the streams, the read's and the route's weights, and the outputs"
@@ -1308,12 +1310,12 @@ impl<'g> Kernels<'g> {
         rows: Option<&mut Slice<u8>>,
     ) -> Result<RoutedRead, GpuError> {
         let dim = router.cols();
-        let copies = streams.len() / dim;
+        let (copies, tokens) = (norm.len() / dim, streams.len() / norm.len());
         assert!(
-            self.routes_in_read(by, router, dim, copies, used),
-            "a shape and type the blocks read and route"
+            self.routes_in_read(by, router, dim, copies, tokens, used),
+            "a shape, type and count of tokens the blocks read and route"
         );
-        assert_eq!(norm.len(), streams.len(), "a weight a value");
+        assert_eq!(tokens * norm.len(), streams.len(), "a weight a value");
         assert_eq!(bias.len(), router.rows(), "a bias an expert");
         let Projections { down, up, .. } = by;
         let down_rows = down.rows();
@@ -1322,24 +1324,26 @@ impl<'g> Kernels<'g> {
             experts: router.rows(),
             used,
         };
-        let read = (self.routed_read(up.kind(), router.kind(), shape))
+        let read = (self.routed_read(up.kind(), router.kind(), tokens, shape))
             .expect("a kernel for the shape routes_in_read takes");
         let blocks = read.blocks(down_rows);
-        let row_bytes = shape.read.rows(1);
+        let row_bytes = shape.read.rows(tokens);
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums, mut logits, mut ids, mut weights) = unsafe {
             (
-                self.gpu.unwritten::<f32>(dim)?,
-                self.gpu.unwritten::<f32>(down_rows)?,
+                self.gpu.unwritten::<f32>(tokens * dim)?,
+                self.gpu.unwritten::<f32>(tokens * down_rows)?,
                 self.gpu.unwritten::<u8>(row_bytes)?,
-                self.gpu.unwritten::<f32>(shape.read.sums(1, down_rows))?,
-                self.gpu.unwritten::<f32>(router.rows())?,
-                self.gpu.unwritten::<u32>(used)?,
-                self.gpu.unwritten::<f32>(used)?,
+                self.gpu
+                    .unwritten::<f32>(shape.read.sums(tokens, down_rows))?,
+                self.gpu.unwritten::<f32>(tokens * router.rows())?,
+                self.gpu.unwritten::<u32>(tokens * used)?,
+                self.gpu.unwritten::<f32>(tokens * used)?,
             )
         };
         let matrices = [down.bytes(), up.bytes(), router.bytes()];
         let sizes = [down_rows, blocks].map(int);
+        let count = int(tokens);
         let mut launch = self.gpu.launcher(read.function);
         launch
             .arg(streams)
@@ -1349,7 +1353,7 @@ impl<'g> Kernels<'g> {
         launch.arg(&mut projected).arg(&mut mixed);
         let null: u64 = 0;
         match rows {
-            Some(rows) => launch.arg(int8_rows(rows, dim, dim)),
+            Some(rows) => launch.arg(int8_rows(rows, tokens * dim, dim)),
             None => launch.arg(&null),
         };
         // Each launch leaves the counts ready for the next, so all launches share them.
@@ -1364,6 +1368,9 @@ impl<'g> Kernels<'g> {
             launch.arg(size);
         }
         launch.arg(&eps);
+        if tokens > 1 {
+            launch.arg(&count);
+        }
         let config = self.cooperative(read, 0);
         let bytes = matrices.iter().map(View::len).sum();
         self.gpu.timed(c"hyper_read_routed", bytes, || {

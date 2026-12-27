@@ -1454,7 +1454,12 @@ impl<'a> Model<'a> {
         // A few tokens' write goes with their products, unless the experts' read adds it.
         let write = Some(gpu::Written::Summed);
         streams.begun = self.begin_read(&layer.before_moe, count, write, router)?;
-        let added = (streams.begun.as_ref()).is_some_and(|begun| begun.way != Way::Apart);
+        let added = (streams.begun.as_ref()).is_some_and(|begun| match begun.way {
+            Way::Apart => false,
+            // TODO: write a single token's with its products too.
+            Way::Routed => count == 1,
+            _ => true,
+        });
         let Injections { rows, from } = &injections;
         match out.matrix_on(gpu).filter(|_| !added) {
             Some(matrix) if count == 1 && k.writes_out(matrix, copies) => {
@@ -1619,7 +1624,7 @@ impl<'a> Model<'a> {
     }
 
     /// The tokens' read of the streams, in `forms` in a long pass, else in f32 and plain int8 rows, and what weighs
-    /// the write after it; a single token's read routes it by `router` where one launch can, and a read that is timed
+    /// the write after it; a few tokens' read routes them by `router` where one launch can, and a read that is timed
     /// ends once `router` has routed the tokens.
     fn read_on(
         &self,
@@ -1757,7 +1762,7 @@ impl<'a> Model<'a> {
         Ok(Zeros::Ran)
     }
 
-    /// [`Model::read_on`] of a token in one launch with its route by `router`.
+    /// [`Model::read_on`] of a few tokens in one launch with their route by `router`.
     fn read_routed(
         &self,
         streams: &Slice<f32>,
@@ -1767,8 +1772,9 @@ impl<'a> Model<'a> {
         router: &Router,
     ) -> Result<Read<TokenFloats>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
+        let tokens = streams.len() / norm.len();
         // SAFETY: the kernel given them writes every group of every row.
-        let mut rounded = unsafe { products::int8_room(gpu, 1, config.dim, int8) }?;
+        let mut rounded = unsafe { products::int8_room(gpu, tokens, config.dim, int8) }?;
         let RoutedRead { read, route } = (self.kernels).hyper_read_routed(
             streams,
             norm,

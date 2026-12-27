@@ -2,7 +2,8 @@
 use super::NORM_WARPS;
 use super::{
     BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Persistent, Projections, ROUTE_SHAPE,
-    ReadShape, Reading, Route, RouteShape, SharedGates, Sharing, Source, Write, Written,
+    ReadShape, Reading, Route, RouteShape, RoutedRead, SharedGates, Sharing, Source, Write,
+    Written,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -17,6 +18,7 @@ use crate::quant::{self, Rounding, WeightType};
 #[cfg(feature = "arc")]
 use crate::rows::int;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
+use crate::tokens::TokenCount;
 use half::{bf16, f16};
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
@@ -1092,12 +1094,15 @@ fn runs_at_once(kernels: &Kernels, shape: ReadShape, down_rows: usize) -> bool {
     let reads = kernels.reads.iter().filter(|(read, ..)| *read == shape);
     reads
         .flat_map(|(_, up, reads)| {
-            let routed = ROUTERS.map(|kind| reads.routed.as_ref()?.by(kind));
-            let routed = routed.map(|function| Some(Persistent::by_rows(function?, shape)));
+            let routed = move |tokens| {
+                let by = |kind| reads.routed.as_ref()?.by(kind, TokenCount::of(tokens));
+                (ROUTERS.map(by).into_iter().flatten())
+                    .map(move |function| Persistent::by_rows(function, shape))
+            };
             let up = up.format();
-            (1..=PERSIST_TOKENS)
-                .flat_map(move |tokens| at_once(kernels, shape, up, None, tokens))
-                .chain(routed.into_iter().flatten())
+            (1..=PERSIST_TOKENS).flat_map(move |tokens| {
+                at_once(kernels, shape, up, None, tokens).chain(routed(tokens))
+            })
         })
         .all(|read| fits(kernels, read, down_rows))
 }
@@ -1124,6 +1129,23 @@ fn router_matrix(gpu: &'static Gpu, kind: WeightType, values: &[f32], rows: usiz
         .unwrap()
 }
 
+/// The values of a router of `shape` and its biases, all zero unless `biased`: the last `twins` experts copy the first
+/// ones, so their logits tie across warps.
+fn tied_router(shape: RouteShape, twins: usize, biased: bool, seed: u64) -> (Vec<f32>, Vec<f32>) {
+    let (dim, experts) = (shape.read.dim, shape.experts);
+    let mut router = values(seed, experts * dim, 0.05);
+    let mut bias = if biased {
+        values(seed ^ 1, experts, 0.01)
+    } else {
+        vec![0.0; experts]
+    };
+    for twin in 0..twins.min(experts / 2) {
+        router.copy_within(twin * dim..(twin + 1) * dim, (experts - 1 - twin) * dim);
+        bias[experts - 1 - twin] = bias[twin];
+    }
+    (router, bias)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
@@ -1146,13 +1168,7 @@ proptest! {
         let down = drawn(gpu, down.format(), rank + copies, width, seed);
         let streams = gpu.upload(&values(seed ^ 2, width, 3.0)).unwrap();
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
-        let mut router = values(seed ^ 4, experts * dim, 0.05);
-        let mut bias = if biased { values(seed ^ 5, experts, 0.01) } else { vec![0.0; experts] };
-        // The last `twins` experts copy the first ones, so their logits tie across warps.
-        for twin in 0..twins.min(experts / 2) {
-            router.copy_within(twin * dim..(twin + 1) * dim, (experts - 1 - twin) * dim);
-            bias[experts - 1 - twin] = bias[twin];
-        }
+        let (router, bias) = tied_router(shape, twins, biased, seed ^ 4);
         let routers = ROUTERS.map(|kind| router_matrix(gpu, kind, &router, experts));
         let bias = gpu.upload(&bias).unwrap();
         if !runs_at_once(kernels, shape.read, down.rows()) {
@@ -1161,10 +1177,10 @@ proptest! {
         for (&kind, router) in ups.iter().flat_map(|up| routers.iter().map(move |router| (up, router))) {
             let up = drawn(gpu, kind, width, rank, seed ^ 1);
             let by = (kind, router.kind());
-            if kernels.routed_read(up.kind(), router.kind(), shape).is_none() {
+            if kernels.routed_read(up.kind(), router.kind(), 1, shape).is_none() {
                 continue;
             }
-            prop_assert!(kernels.routes_in_read(through(&down, &up), router, dim, copies, used));
+            prop_assert!(kernels.routes_in_read(through(&down, &up), router, dim, copies, 1, used));
             let mut want_rows = int8_rows(gpu, dim, dim);
             let want = kernels
                 .hyper_read_persistent(Source::Settled(&streams), &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows), Way::ByRows)
@@ -1186,6 +1202,66 @@ proptest! {
             prop_assert_eq!(bits(got_weights), bits(&weights), "weights of {:?}", by);
         }
     }
+
+    /// The routed read of a few tokens gives each the bits of its own, ties included, through all types of
+    /// projections and router and for all counts of tokens that it has a kernel for.
+    #[test]
+    fn a_few_tokens_routed_read_gives_each_what_its_own_does(
+        architecture in architecture(),
+        twins in 0..=128_usize,
+        biased in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let RouteShape { read: ReadShape { copies, dim, rank, .. }, experts, used } = ROUTE_SHAPE;
+        let width = copies * dim;
+        let all = values(seed ^ 2, PERSIST_TOKENS * width, 3.0);
+        let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
+        let (router, bias) = tied_router(ROUTE_SHAPE, twins, biased, seed ^ 4);
+        let bias = gpu.upload(&bias).unwrap();
+        let types = DOWNS.into_iter().flat_map(|(down, ups)| {
+            ups.iter().flat_map(move |&up| ROUTERS.map(|router| (down, up, router)))
+        });
+        for by in types {
+            let (down, up, kind) = by;
+            let shape = RouteShape { read: through_down(down), ..ROUTE_SHAPE };
+            let counts = (2..=PERSIST_TOKENS).filter(|&tokens| {
+                (kernels.routed_read(WeightType::of(up), Some(kind), tokens, shape)).is_some()
+            });
+            let counts: Vec<_> = counts.collect();
+            let down = drawn(gpu, down.format(), rank + copies, width, seed);
+            let Some(&most) = counts.last().filter(|_| runs_at_once(kernels, shape.read, down.rows())) else {
+                continue;
+            };
+            let up = drawn(gpu, up, width, rank, seed ^ 1);
+            let router = router_matrix(gpu, kind, &router, experts);
+            // The projections, mixes, picks and weights of the tokens with the streams `of`, and their int8 rows.
+            let read = |of: &[f32]| {
+                let streams = gpu.upload(of).unwrap();
+                let mut rows = int8_rows(gpu, of.len() / copies, dim);
+                let RoutedRead { read, route } = kernels
+                    .hyper_read_routed(&streams, &weight, through(&down, &up), &router, &bias, used, 1e-6, Some(&mut *rows))
+                    .unwrap();
+                let ids = gpu.download(&route.ids).unwrap();
+                let floats = [&read.projected, &read.mixed, &route.weights].map(|floats| bits_of(gpu, floats));
+                (floats, ids, gpu.download(&rows).unwrap())
+            };
+            let own: Vec<_> = all.chunks_exact(width).take(most).map(read).collect();
+            for tokens in counts {
+                let (floats, ids, rows) = read(&all[..tokens * width]);
+                let own = &own[..tokens];
+                for (at, of) in ["projected", "mixed", "weights"].into_iter().enumerate() {
+                    let want: Vec<_> = own.iter().flat_map(|own| own.0[at].clone()).collect();
+                    prop_assert_eq!(&floats[at], &want, "{} of {} tokens by {:?}", of, tokens, by);
+                }
+                let want: Vec<_> = own.iter().flat_map(|own| own.1.clone()).collect();
+                prop_assert_eq!(ids, want, "ids of {} tokens by {:?}", tokens, by);
+                let want: Vec<_> = own.iter().flat_map(|own| own.2.clone()).collect();
+                prop_assert_eq!(rows, want, "int8 rows of {} tokens by {:?}", tokens, by);
+            }
+        }
+    }
 }
 
 /// The routed read takes a read the persistent read takes and a router it has a kernel for, f32 or BF16,
@@ -1201,7 +1277,7 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let at_once = runs_at_once(kernels, ROUTE_SHAPE.read, down.rows());
         let fits = at_once
             && kernels
-                .routed_read(up.kind(), router.kind(), ROUTE_SHAPE)
+                .routed_read(up.kind(), router.kind(), 1, ROUTE_SHAPE)
                 .is_some();
         let alone = up
             .kind()
@@ -1209,7 +1285,7 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let alone = at_once && alone.is_some_and(|reads| reads.one.is_some());
         for router in [&router, &halved] {
             assert_eq!(
-                kernels.routes_in_read(through(&down, &up), router, 2048, 4, 8),
+                kernels.routes_in_read(through(&down, &up), router, 2048, 4, 1, 8),
                 fits
             );
         }
@@ -1222,12 +1298,13 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
                 .general_route(through(&down, &up), &router, 4, 8)
                 .is_none()
         );
-        assert!(!kernels.routes_in_read(through(&down, &up), &router, 2048, 4, 6));
+        assert!(!kernels.routes_in_read(through(&down, &up), &router, 2048, 4, 1, 6));
+        assert!(!kernels.routes_in_read(through(&down, &up), &router, 2048, 4, 3, 8));
         let fewer = router_matrix(gpu, WeightType::F32, &scores[..128 * 2048], 128);
-        assert!(!kernels.routes_in_read(through(&down, &up), &fewer, 2048, 4, 8));
-        assert!(!kernels.routes_in_read(through(&down, &up), &q8(256, 2048, 5), 2048, 4, 8));
+        assert!(!kernels.routes_in_read(through(&down, &up), &fewer, 2048, 4, 1, 8));
+        assert!(!kernels.routes_in_read(through(&down, &up), &q8(256, 2048, 5), 2048, 4, 1, 8));
         let q5_up = drawn(gpu, NumberFormat::Q5_K, 8192, 256, 6);
-        assert!(!kernels.routes_in_read(through(&down, &q5_up), &router, 2048, 4, 8));
+        assert!(!kernels.routes_in_read(through(&down, &q5_up), &router, 2048, 4, 1, 8));
     }
 }
 

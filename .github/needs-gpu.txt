@@ -60,6 +60,7 @@ products::tests::matrices_reading_the_same_tokens_give_what_each_gives_alone
 qwen4::kernels::tests::a_few_tokens_out_products_write_the_streams_as_hyper_write
 qwen4::kernels::tests::a_few_tokens_read_in_one_persistent_launch_as_in_three
 qwen4::kernels::tests::a_few_tokens_read_through_floats_in_one_launch_as_in_five
+qwen4::kernels::tests::a_few_tokens_routed_read_gives_each_what_its_own_does
 qwen4::kernels::tests::a_read_adds_the_write_before_it_as_the_write_by_itself
 qwen4::kernels::tests::a_tokens_out_products_write_the_streams_as_hyper_write
 qwen4::kernels::tests::a_tokens_read_through_up_in_one_launch_as_in_three

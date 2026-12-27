@@ -56,3 +56,6 @@ HYPER_READ_ROUTED(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, 256, 8, 
 HYPER_READ_ROUTED(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, 256, 8, bf16, uint16_t)
 HYPER_READ_ROUTED(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, 256, 8, f32, float)
 HYPER_READ_ROUTED(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, 256, 8, bf16, uint16_t)
+
+// The same of a few tokens, through the types of the files with the largest matrices.
+HYPER_READ_ROUTED_FEW(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, 256, 8, bf16, uint16_t)

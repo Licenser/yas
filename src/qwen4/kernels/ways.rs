@@ -172,9 +172,9 @@ impl Kernels<'_> {
             return Ok(None);
         };
         let begun = self.begun_way(by, reading, tokens);
-        let routes = tokens == 1
-            && (with.router)
-                .is_some_and(|(router, used)| self.routes_in_read(by, router, dim, copies, used));
+        let routes = (with.router).is_some_and(|(router, used)| {
+            self.routes_in_read(by, router, dim, copies, tokens, used)
+        });
         let begun = match begun {
             Way::Apart if routes => Way::Routed,
             Way::Apart => begun,
