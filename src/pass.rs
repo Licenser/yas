@@ -131,6 +131,7 @@ pub fn run<'a, L: Layers<'a>>(
     // TODO: time it captured too: up to 0.35% less of Qwen4-35B's passes without drafts, 0.4% more of those with (A40).
     let mut graphs = graphs.into_iter().flatten().skip(1);
     let mut captured = None;
+    // TODO: a layer in at most 3 launches, the next weights loading across their ends: at most 0.9 ms of Mistral 5 Nano's 9.79 a token (A40, calculated).
     for layer in 0..layers.count() {
         let reach = layers.reach(layer);
         if reach.tokens == 0 {
