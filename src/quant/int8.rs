@@ -1,7 +1,7 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{E8P_GRID, IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
-use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, u16_at};
+use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, trellis, u16_at};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -241,6 +241,11 @@ trait Simd {
     /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
     /// first byte's lowest first.
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
+    /// Per value of a sub-block, the byte of `table` that its number names, as [`trellis::numbers`] gives them.
+    unsafe fn named<const T: usize>(
+        table: &[[u8; 16]; T],
+        numbers: [u32; trellis::BITS],
+    ) -> Self::Bytes;
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -1810,6 +1815,74 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
+/// Products of rows of blocks of `B` bytes whose values name one of `LEVELS` levels, `T` times 16, by a trellis; per
+/// 32, a scale and a minimum under the levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn trellis_coded<S: Simd, const B: usize, const LEVELS: usize, const T: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+) {
+    // TODO: take the numbers of all 256 values at once: one token's rows take 4 to 5 times as long as Q4_K's.
+    let scales = |[block]: &[[u8; B]; 1]| trellis::scales::<LEVELS>(block);
+    let levels = |[block]: &[[u8; B]; 1], ib: usize| {
+        let table = block
+            .as_chunks()
+            .0
+            .first_chunk()
+            .expect("a table of levels");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::named::<T>(table, trellis::numbers::<LEVELS>(block, ib)) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, B, 1, 127>(row, tokens, out, scales, levels) }
+    for (b, block) in row.as_chunks::<B>().0.iter().enumerate() {
+        let minimums = trellis::minimums::<LEVELS>(block, &trellis::scales::<LEVELS>(block));
+        for (out, token) in out.iter_mut().zip(tokens) {
+            let sums = token.sums.as_chunks::<8>().0[b].map(i32::from);
+            *out -= token.scales[b] * scaled_total(sums, &minimums);
+        }
+    }
+}
+
+/// Products of `T4_K` rows, by [`trellis_coded`].
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn t4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { trellis_coded::<S, 176, 32, 2>(row, tokens, out) }
+}
+
+/// Products of `T5_K` rows, by [`trellis_coded`].
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn t5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { trellis_coded::<S, 240, 64, 4>(row, tokens, out) }
+}
+
 /// `$product` in `$simd`'s operations: one token compiled apart, so its constants stay in registers.
 macro_rules! integers {
     (#[$features:meta] $simd:ty, $product:ident) => {{
@@ -1840,7 +1913,8 @@ use integers;
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         products_in!(#[$features] $simd: IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K IQ3_XXS IQ1_S IQ3_S
-            IQ2_S IQ4_XS Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32);
+            IQ2_S IQ4_XS Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32
+            T4_K T5_K);
     };
     (#[$features:meta] $simd:ident: $($kind:ident)*) => {
         pastey::paste! {

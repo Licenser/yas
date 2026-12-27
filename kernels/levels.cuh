@@ -35,6 +35,29 @@ struct BlockQ8_F32 {
 };
 static_assert(sizeof(BlockQ8_F32) == 260, "a Q8_F32 block is 260 bytes");
 
+// 256 values whose numbers name one of 32 levels, the matrix's in each of its blocks: per 32 values a scale, and a word
+// of the trellis's path and of each upper bit of their numbers.
+// TODO: one table of levels a matrix: it takes 40 of the 176 bytes of each T4_K block and 72 of the 240 of T5_K's.
+struct BlockT4_K {
+    static constexpr int BITS = 4;
+    uint8_t levels[32];
+    float middle, unit;
+    uint8_t scales[8];
+    uint32_t words[8][4];
+};
+static_assert(sizeof(BlockT4_K) == 176, "a T4_K block is 176 bytes");
+
+// As T4_K with 64 levels: the words of the path apart from those of the upper bits.
+struct BlockT5_K {
+    static constexpr int BITS = 5;
+    uint8_t levels[64];
+    float middle, unit;
+    uint8_t scales[8];
+    uint32_t path[8];
+    uint32_t uppers[8][4];
+};
+static_assert(sizeof(BlockT5_K) == 240, "a T5_K block is 240 bytes");
+
 // 256 values in 8 sub-blocks of 32: scales, mins, and each value's low 4 bits and fifth bit.
 struct BlockQ5_K {
     __half d;
@@ -516,12 +539,121 @@ struct Q8F32Levels {
     }
 };
 
-// `__byte_perm` for selectors with no nibble past 7, which it masks at the cost of an instruction.
+// `__byte_perm` without its mask, an instruction less: a nibble of `selectors` past 7 gives a byte's sign in all bits.
 __device__ __forceinline__ uint32_t pick_bytes(uint32_t low, uint32_t high, uint32_t selectors) {
     uint32_t picked;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(picked) : "r"(low), "r"(high), "r"(selectors));
     return picked;
 }
+
+// The levels of trellis-coded matrices. The code, and its numbers taken apart in nibbles for byte lookups, derive from
+// Aether's `packed_dense.cu`, Basalt's file, under the two projects' MIT licences in `third_party/`.
+
+// The levels, 0 to 127, of the 32 values of a word of the `path`, which follows the word `before`, and of a word of
+// each of their numbers' upper bits.
+template <int BITS>
+__device__ __forceinline__ void trellis_levels(const uint32_t (&table)[1 << (BITS - 1)], uint32_t before,
+                                               uint32_t path, const uint32_t (&uppers)[BITS - 1], int* q) {
+    const uint32_t first = __funnelshift_l(before, path, 2) ^ __funnelshift_l(before, path, 4);
+    const uint32_t second = path ^ __funnelshift_l(before, path, 5) ^ __funnelshift_l(before, path, 6);
+    constexpr uint32_t LOWEST = 0x11111111u, TOP = 0x88888888u;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        // Per value a nibble, its place among eight levels; the bits above name the eight.
+        const uint32_t place =
+            ((first >> g) & LOWEST) | (((second >> g) & LOWEST) << 1) | (((uppers[0] >> g) & LOWEST) << 2);
+        uint32_t above[BITS - 2], low = 0, high = 0;
+#pragma unroll
+        for (int j = 0; j < BITS - 2; ++j) {
+            above[j] = uppers[j + 1] >> g << 3;
+        }
+#pragma unroll
+        for (int k = 0; k < 1 << (BITS - 2); ++k) {
+            uint32_t others = 0;
+#pragma unroll
+            for (int j = 0; j < BITS - 2; ++j) {
+                others |= k >> j & 1 ? ~above[j] : above[j];
+            }
+            // The values of other eights take a level's sign, 0.
+            const uint32_t selectors = place | (others & TOP);
+            low |= pick_bytes(table[2 * k], table[2 * k + 1], selectors);
+            high |= pick_bytes(table[2 * k], table[2 * k + 1], selectors >> 16);
+        }
+        q[2 * g] = static_cast<int>(low);
+        q[2 * g + 1] = static_cast<int>(high);
+    }
+}
+
+// T4_K's and T5_K's levels: a row's from the table of its `FIRST` block, which all lanes share, or of each block; the
+// words of the values are loaded `AHEAD` of the path's word before them, or after it.
+template <typename B, bool FIRST, bool AHEAD>
+struct TrellisLevels {
+    using Block = B;
+    static constexpr int VALUES = 256, SCALE = 32, ROWS = 4;
+    static constexpr bool MINIMUMS = true;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        constexpr int BITS = Block::BITS;
+        const Block& block = blocks[col / 256];
+        const Block& head = FIRST ? blocks[0] : block;
+        const int sub = col % 256 / 32;
+        uint32_t table[1 << (BITS - 1)];
+#pragma unroll
+        for (int k = 0; k < 1 << (BITS - 3); ++k) {
+            const uint4 four = reinterpret_cast<const uint4*>(head.levels)[k];
+            table[4 * k] = four.x;
+            table[4 * k + 1] = four.y;
+            table[4 * k + 2] = four.z;
+            table[4 * k + 3] = four.w;
+        }
+        // A scale's byte is the top of an f32: three bits of its mantissa under an exponent from 2^-25 on.
+        const uint32_t scales = *reinterpret_cast<const uint16_t*>(block.scales + sub);
+        d[0] = __uint_as_float(((scales & 0xFF) << 20) + 0x33000000u) * head.unit;
+        d[1] = __uint_as_float((scales >> 8 << 20) + 0x33000000u) * head.unit;
+        m[0] = d[0] * head.middle;
+        m[1] = d[1] * head.middle;
+        // Per 32 values, a word of the path and those of the upper bits.
+        uint32_t path[3], uppers[2][BITS - 1];
+        const auto load = [&](int i) {
+            if constexpr (BITS == 4) {
+                const uint4 four = *reinterpret_cast<const uint4*>(block.words[sub + i]);
+                path[1 + i] = four.x;
+                uppers[i][0] = four.y, uppers[i][1] = four.z, uppers[i][2] = four.w;
+            } else {
+                const uint4 four = *reinterpret_cast<const uint4*>(block.uppers[sub + i]);
+                uppers[i][0] = four.x, uppers[i][1] = four.y, uppers[i][2] = four.z, uppers[i][3] = four.w;
+            }
+        };
+        if constexpr (BITS == 5) {
+            const uint2 own = *reinterpret_cast<const uint2*>(block.path + sub);
+            path[1] = own.x, path[2] = own.y;
+        }
+        if (AHEAD) {
+            load(0);
+            load(1);
+        }
+        if constexpr (BITS == 4) {
+            path[0] = sub == 0 ? 0 : block.words[sub - 1][0];
+        } else {
+            path[0] = sub == 0 ? 0 : block.path[sub - 1];
+        }
+        if (!AHEAD) {
+            load(0);
+            load(1);
+        }
+        trellis_levels<BITS>(table, path[0], path[1], uppers[0], q);
+        trellis_levels<BITS>(table, path[1], path[2], uppers[1], q + 8);
+    }
+};
+using T4KLevels = TrellisLevels<BlockT4_K, false, false>;
+using T5KLevels = TrellisLevels<BlockT5_K, false, false>;
+
+// T4_K with its words loaded ahead, which tiles of 32 tokens run up to 19% sooner with on an A40.
+using T4KAheadLevels = TrellisLevels<BlockT4_K, false, true>;
+
+// The table of a row's first block serves a single token's products, that of each block all others, as timed on an A40.
+// TODO: build both for each of them, for yas to time on its card.
+using T4KRowLevels = TrellisLevels<BlockT4_K, true, true>;
+using T5KRowLevels = TrellisLevels<BlockT5_K, true, false>;
 
 // As `aligned_words` for bytes that may end their allocation: no word past them is read.
 template <int N>

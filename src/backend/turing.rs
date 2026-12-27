@@ -171,6 +171,8 @@ impl Backend for Turing {
             WeightType::Q6_K => packed_by(by_row!(Q6_K), matrix::INT8_PICKED_QUADS_Q6_K_8),
             WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
             WeightType::Q8_F32 => by_row!(Q8_F32, None),
+            WeightType::T4_K => by_row!(T4_K, None),
+            WeightType::T5_K => by_row!(T5_K, None),
             WeightType::MXFP4 => levels!(
                 matrix,
                 MXFP4,
@@ -272,7 +274,7 @@ impl Backend for Turing {
 
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
         // Timed on a 2080 Ti in the shapes and for the tokens of [`PickedTokens::on_a40`].
-        // TODO: time Q4_1, Q5_1 and Q8_F32, which take the counts of Q4_0, Q5_0 and Q8_0.
+        // TODO: time Q4_1, Q5_1, Q8_F32, T4_K and T5_K, which take the counts of Q4_0, Q5_0, Q8_0 and Q5_K.
         match kind {
             WeightType::IQ2_XXS => PickedTokens::of([8, 8], [2, 2, 0, 8, 0]),
             WeightType::IQ3_XXS => PickedTokens::of([4, 4], [8, 8, 0, 8, 0]),
@@ -287,7 +289,9 @@ impl Backend for Turing {
             }
             WeightType::Q5_0 | WeightType::Q5_1 => PickedTokens::of([1, 1], [8, 8, 8, 8, 4]),
             WeightType::S8_K => PickedTokens::of([1, 1], [8, 8, 8, 4, 8]),
-            WeightType::Q5_K => PickedTokens::of([1, 1], [8, 8, 8, 2, 8]),
+            WeightType::Q5_K | WeightType::T4_K | WeightType::T5_K => {
+                PickedTokens::of([1, 1], [8, 8, 8, 2, 8])
+            }
             WeightType::Q4_0 | WeightType::Q4_1 => PickedTokens::of([1, 1], [8, 8, 4, 8, 2]),
             WeightType::IQ4_NL => PickedTokens::of([1, 1], [8, 8, 4, 2, 8]),
             WeightType::MXFP4 => PickedTokens::of([1, 1], [4, 8, 4, 4, 4]),
@@ -348,6 +352,9 @@ impl Backend for Turing {
             | WeightType::F16
             | WeightType::BF16
             | WeightType::MXFP8
+            // TODO: decode these two types here too, once a file holds experts of them.
+            | WeightType::T4_K
+            | WeightType::T5_K
             | WeightType::IQ2_XXS
             | WeightType::IQ2_XS
             | WeightType::IQ1_M

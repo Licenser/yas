@@ -149,6 +149,8 @@ macro_rules! forms {
                     WeightType::Q6_K => by_row!(Q6_K),
                     WeightType::Q8_0 => by_row!(Q8_0).in_order(in_order!(matrix, Q8_0)),
                     WeightType::Q8_F32 => by_row!(Q8_F32, None),
+                    WeightType::T4_K => by_row!(T4_K, None),
+                    WeightType::T5_K => by_row!(T5_K, None),
                     WeightType::MXFP4 => levels!(
                         matrix,
                         MXFP4,
@@ -302,6 +304,9 @@ macro_rules! forms {
                     | WeightType::F16
                     | WeightType::BF16
                     | WeightType::MXFP8
+                    // TODO: decode these two types here too, once a file holds experts of them.
+                    | WeightType::T4_K
+                    | WeightType::T5_K
                     | WeightType::IQ2_XXS
                     | WeightType::IQ2_XS
                     | WeightType::IQ1_M

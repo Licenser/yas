@@ -1,7 +1,7 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
 use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
-use crate::quant::WeightType;
+use crate::quant::{WeightType, trellis};
 use half::f16;
 
 /// Scalar arithmetic, a sub-block's bytes in an array.
@@ -222,6 +222,18 @@ impl Simd for Native {
 
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
         std::array::from_fn(|k| u16::from(low[k]) | u16::from((high[k / 8] >> (k % 8)) & 1) << 8)
+    }
+
+    unsafe fn named<const T: usize>(
+        table: &[[u8; 16]; T],
+        numbers: [u32; trellis::BITS],
+    ) -> [i8; SUB] {
+        std::array::from_fn(|i| {
+            let t = 4 * (i % 8) + i / 8;
+            let bit = |(j, word): (usize, &u32)| usize::from(word >> t & 1 == 1) << j;
+            let number: usize = numbers.iter().enumerate().map(bit).sum();
+            table.as_flattened()[number].cast_signed()
+        })
     }
 }
 

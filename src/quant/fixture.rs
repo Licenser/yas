@@ -54,6 +54,8 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
         | NumberFormat::MXFP4
         | NumberFormat::MXFP8
         | NumberFormat::Q8_F32
+        | NumberFormat::T4_K
+        | NumberFormat::T5_K
         | NumberFormat::STQ(_) => &[],
         other => panic!("no scales known for {other:?}"),
     }
@@ -125,7 +127,35 @@ pub fn drawn_within(
             }
         }
     }
+    if let NumberFormat::T4_K | NumberFormat::T5_K = kind {
+        let (middle, unit) = (
+            rng.random_range(50.0..80.0),
+            rng.random_range(-bound..bound),
+        );
+        let mut table = None;
+        for block in bytes.chunks_exact_mut(layout.bytes) {
+            let levels = head_of_trellis(kind, block, middle, unit);
+            // A matrix's blocks all hold its one table.
+            levels.copy_from_slice(table.get_or_insert_with(|| levels.to_vec()));
+        }
+    }
     bytes
+}
+
+/// Gives `block`, random bytes of `T4_K` or `T5_K`, levels up to 127, their `middle` and `unit`, and scales up to 1;
+/// returns the levels.
+pub fn head_of_trellis(kind: NumberFormat, block: &mut [u8], middle: f32, unit: f32) -> &mut [u8] {
+    let (levels, rest) = block.split_at_mut(if kind == NumberFormat::T4_K { 32 } else { 64 });
+    for level in &mut *levels {
+        *level &= 0x7F;
+    }
+    rest[..4].copy_from_slice(&middle.to_le_bytes());
+    rest[4..8].copy_from_slice(&unit.to_le_bytes());
+    for scale in &mut rest[8..16] {
+        // The byte 200 stands for 1, eight less for half of it.
+        *scale = 136 + *scale % 65;
+    }
+    levels
 }
 
 /// The tiles of a matrix of `rows` rows of `cols` weights in STQ at `rate`, drawn from `rng`, and the scales

@@ -972,7 +972,7 @@ macro_rules! by_ldmatrix {
         crate::backend::by_ldmatrix!(
             $matrix, $kind,
             IQ2_XXS Q4_K Q5_K Q8_0 Q8_F32 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1
-            Q2_0 S8_K S6_K S3_K S2_E8P
+            Q2_0 S8_K S6_K S3_K S2_E8P T4_K T5_K
         )
     };
     ($matrix:ident, $kind:expr, $($type:ident)+) => {
@@ -1409,7 +1409,7 @@ impl PickedTokens {
     }
 
     /// As timed on an A40 at 1, 2, 4 and 8 tokens, wide rows at 4,096, 5,120 and 7,168 columns.
-    // TODO: time Q4_1, Q5_1 and Q8_F32, which take the counts of Q4_0, Q5_0 and Q8_0.
+    // TODO: time Q4_1, Q5_1, Q8_F32, T4_K and T5_K, which take the counts of Q4_0, Q5_0, Q8_0 and Q5_K.
     pub(crate) const fn on_a40(kind: WeightType) -> Self {
         match kind {
             WeightType::IQ1_S => Self::of([8, 8], [0, 0, 0, 1, 0]),
@@ -1420,7 +1420,9 @@ impl PickedTokens {
             WeightType::S8_K | WeightType::Q8_0 | WeightType::Q8_F32 => {
                 Self::of([1, 1], [8, 8, 8, 8, 8])
             }
-            WeightType::Q5_K | WeightType::S6_K => Self::of([1, 1], [8, 8, 8, 4, 8]),
+            WeightType::Q5_K | WeightType::S6_K | WeightType::T4_K | WeightType::T5_K => {
+                Self::of([1, 1], [8, 8, 8, 4, 8])
+            }
             WeightType::Q5_0 | WeightType::Q5_1 => Self::of([1, 1], [8, 8, 2, 4, 8]),
             WeightType::Q6_K => Self::of([1, 1], [4, 8, 8, 2, 8]),
             WeightType::MXFP4 | WeightType::Q4_0 | WeightType::Q4_1 => {

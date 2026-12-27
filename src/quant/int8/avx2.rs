@@ -1,20 +1,21 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
 use super::{GROUP, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
-use crate::quant::WeightType;
+use crate::quant::{WeightType, trellis};
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepi8_epi16,
     _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
-    _mm_cvtss_f32, _mm_loadu_si128, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi64x,
-    _mm_shuffle_epi32, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16, _mm_unpackhi_epi8,
-    _mm_unpacklo_epi8, _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
-    _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32,
-    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32,
-    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
-    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x,
-    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm_cvtss_f32, _mm_loadu_si128, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8, _mm_set1_epi16,
+    _mm_set1_epi32, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_slli_epi16, _mm_slli_epi32,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16,
+    _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32, _mm256_loadu_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256,
+    _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi16,
-    _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16,
+    _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16, _mm256_xor_si256,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -467,6 +468,41 @@ impl Simd for Avx2 {
         }
         // SAFETY: an array of integers of the same size holds any bits.
         unsafe { std::mem::transmute::<[__m256i; 4], [u16; 64]>(quarters) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn named<const T: usize>(
+        table: &[[u8; 16]; T],
+        numbers: [u32; trellis::BITS],
+    ) -> __m256i {
+        // Bit `t` belongs to value `8 * (t % 4) + t / 4`: four shifts each put the bits of eight values, in order, in
+        // the nibbles of a word.
+        let fourths = _mm_set_epi32(3, 2, 1, 0);
+        let lowest = |word: u32| {
+            let words = _mm_srlv_epi32(_mm_set1_epi32(word.cast_signed()), fourths);
+            _mm_and_si128(words, _mm_set1_epi32(0x1111_1111))
+        };
+        let bytes = |nibbles: __m128i| {
+            let low = _mm_and_si128(nibbles, _mm_set1_epi8(0x0F));
+            let high = _mm_and_si128(_mm_srli_epi16::<4>(nibbles), _mm_set1_epi8(0x0F));
+            _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high))
+        };
+        let bits = numbers.map(lowest);
+        let pair = |j: usize| _mm_or_si128(bits[j], _mm_slli_epi32::<1>(bits[j + 1]));
+        let (lower, upper) = (_mm_or_si128(pair(0), _mm_slli_epi32::<2>(pair(2))), pair(4));
+        let numbers = _mm256_or_si256(bytes(lower), _mm256_slli_epi16::<4>(bytes(upper)));
+        let mut named = _mm256_setzero_si256();
+        for (k, sixteen) in (0_i8..).step_by(16).zip(table) {
+            // SAFETY: the table's part holds the 16 bytes read.
+            let sixteen = unsafe { _mm_loadu_si128(sixteen.as_ptr().cast()) };
+            // Numbers outside of this part get their top bit set, for which a shuffle gives 0.
+            let within = _mm256_xor_si256(numbers, _mm256_set1_epi8(k));
+            let within = _mm256_add_epi8(within, _mm256_set1_epi8(0x70));
+            let levels = _mm256_shuffle_epi8(_mm256_set_m128i(sixteen, sixteen), within);
+            named = _mm256_or_si256(named, levels);
+        }
+        named
     }
 }
 

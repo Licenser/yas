@@ -2920,6 +2920,8 @@ FEW_PRODUCTS(q5_k, Q5KLevels)
 FEW_PRODUCTS(q6_k, Q6KLevels)
 FEW_PRODUCTS(q8_0, Q8_0Levels)
 FEW_PRODUCTS(q8_f32, Q8F32Levels)
+FEW_PRODUCTS(t4_k, T4KLevels)
+FEW_PRODUCTS(t5_k, T5KLevels)
 FEW_PRODUCTS(mxfp4, Mxfp4Levels)
 FEW_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 FEW_PRODUCTS(iq1_s, Iq1SLevels)
@@ -2947,6 +2949,8 @@ SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
 SINGLE_PRODUCTS(q8_0, Q8_0Levels)
 SINGLE_PRODUCTS(q8_f32, Q8F32Levels)
+SINGLE_PRODUCTS(t4_k, T4KRowLevels)
+SINGLE_PRODUCTS(t5_k, T5KRowLevels)
 SINGLE_PRODUCTS(mxfp4, Mxfp4Levels)
 SINGLE_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 SINGLE_PRODUCTS(iq1_s, Iq1SLevels)
@@ -3087,6 +3091,8 @@ struct ManyLevels {
     INT8_LDMATRIX_PRODUCTS(Arch, q5_k, Q5KLevels)       \
     INT8_LDMATRIX_PRODUCTS(Arch, q8_0, Q8_0Levels)      \
     INT8_LDMATRIX_PRODUCTS(Arch, q8_f32, Q8F32Levels)   \
+    INT8_LDMATRIX_PRODUCTS(Arch, t4_k, T4KLevels)       \
+    INT8_LDMATRIX_PRODUCTS(Arch, t5_k, T5KLevels)       \
     INT8_LDMATRIX_PRODUCTS(Arch, mxfp4, Mxfp4Levels)    \
     INT8_LDMATRIX_PRODUCTS(Arch, iq3_xxs, Iq3XxsLevels) \
     INT8_LDMATRIX_PRODUCTS(Arch, iq1_s, Iq1SLevels)     \

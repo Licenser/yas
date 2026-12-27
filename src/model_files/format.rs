@@ -94,6 +94,8 @@ number_formats! {
     S6_K 256 198,
     S3_K 256 102,
     S2_E8P 256 70,
+    T4_K 256 176,
+    T5_K 256 240,
 }
 
 /// By its name.

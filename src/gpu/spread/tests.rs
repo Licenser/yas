@@ -201,7 +201,7 @@ const FEW_BIT: [NumberFormat; 7] = [
 ];
 
 /// The other types with kernels that spread.
-const DENSE: [NumberFormat; 19] = [
+const DENSE: [NumberFormat; 21] = [
     NumberFormat::Q2_K,
     NumberFormat::Q3_K,
     NumberFormat::Q4_K,
@@ -209,6 +209,8 @@ const DENSE: [NumberFormat; 19] = [
     NumberFormat::Q6_K,
     NumberFormat::Q8_0,
     NumberFormat::Q8_F32,
+    NumberFormat::T4_K,
+    NumberFormat::T5_K,
     NumberFormat::IQ4_XS,
     NumberFormat::Q4_0,
     NumberFormat::Q4_1,

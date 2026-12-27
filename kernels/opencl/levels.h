@@ -26,6 +26,24 @@ typedef struct {
     char qs[256];
 } Block_q8_f32;
 
+// 256 values whose numbers name one of 32 levels: per 32 values a scale, and a word of the trellis's path and of each
+// upper bit of their numbers.
+typedef struct {
+    uchar levels[32];
+    float middle, unit;
+    uchar scales[8];
+    uint words[8][4];
+} Block_t4_k;
+
+// As T4_K with 64 levels: the words of the path apart from those of the upper bits.
+typedef struct {
+    uchar levels[64];
+    float middle, unit;
+    uchar scales[8];
+    uint path[8];
+    uint uppers[8][4];
+} Block_t5_k;
+
 typedef struct {
     ushort d;
     uchar qs[16];
@@ -513,6 +531,91 @@ inline void decode_q8_f32(__global const Block_q8_f32* blocks, int col, int* q, 
     }
 }
 
+// The levels of trellis-coded matrices. The code, and its numbers taken apart in nibbles for byte lookups, derive from
+// Aether's `packed_dense.cu`, Basalt's file, under the two projects' MIT licences in `third_party/`.
+
+// The levels of the 32 values of a word of the `path`, which follows the word `before`, whose numbers have the bits
+// `uppers` atop: of a table of `eights` times eight levels.
+inline void trellis_levels(const uint* table, int eights, uint before, uint path, uint4 uppers, int* q) {
+    const uint first = (path << 2 | before >> 30) ^ (path << 4 | before >> 28);
+    const uint second = path ^ (path << 5 | before >> 27) ^ (path << 6 | before >> 26);
+    // Unrolled, so that the levels stay in registers.
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        // Per value a nibble, its place among eight levels; the bits above name the eight.
+        const uint place = ((first >> g) & 0x11111111u) | ((second >> g) & 0x11111111u) << 1 |
+                           ((uppers.x >> g) & 0x11111111u) << 2;
+        const uint3 above = (uppers.yzw >> (uint3)(g)) & (uint3)(0x11111111u);
+        uint low = 0, high = 0;
+        #pragma unroll
+        for (int k = 0; k < eights; ++k) {
+            const uint named = (above.x ^ (k & 1 ? 0u : 0x11111111u)) & (above.y ^ (k & 2 ? 0u : 0x11111111u)) &
+                               (above.z ^ (k & 4 ? 0u : 0x11111111u));
+            // A lowest bit in each of four bytes for the nibbles of the word's halves.
+            const uint2 halves = (uint2)(named & 0xFFFFu, named >> 16);
+            const uint2 pairs = (halves | halves << 8) & (uint2)(0x00110011u);
+            const uint2 bytes = (pairs | pairs << 4) & (uint2)(0x01010101u);
+            low |= byte_perm(table[2 * k], table[2 * k + 1], place & 0xFFFFu) & (bytes.x * 0xFFu);
+            high |= byte_perm(table[2 * k], table[2 * k + 1], place >> 16) & (bytes.y * 0xFFu);
+        }
+        q[2 * g] = (int)low;
+        q[2 * g + 1] = (int)high;
+    }
+}
+
+// The scale of a byte, the top of an f32: three bits of its mantissa under an exponent from 2^-25 on.
+inline float trellis_scale(uchar scale) { return as_float(((uint)scale << 20) + 0x33000000u); }
+
+#define T4_K_VALUES 256
+#define T4_K_SCALE 32
+#define T4_K_MINIMUMS 1
+#define T4_K_ROWS 4
+#define T4_K_DOTS 0
+inline void decode_t4_k(__global const Block_t4_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_t4_k* block = blocks + col / 256;
+    const int sub = col % 256 / 32;
+    __global const uint* levels = (__global const uint*)block->levels;
+    uint table[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        table[k] = levels[k];
+    }
+    uint before = sub == 0 ? 0 : block->words[sub - 1][0];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        d[i] = trellis_scale(block->scales[sub + i]) * block->unit;
+        m[i] = d[i] * block->middle;
+        const uint4 four = *(__global const uint4*)block->words[sub + i];
+        trellis_levels(table, 4, before, four.x, (uint4)(four.yzw, 0), q + 8 * i);
+        before = four.x;
+    }
+}
+
+#define T5_K_VALUES 256
+#define T5_K_SCALE 32
+#define T5_K_MINIMUMS 1
+#define T5_K_ROWS 4
+#define T5_K_DOTS 0
+inline void decode_t5_k(__global const Block_t5_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_t5_k* block = blocks + col / 256;
+    const int sub = col % 256 / 32;
+    __global const uint* levels = (__global const uint*)block->levels;
+    uint table[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        table[k] = levels[k];
+    }
+    uint before = sub == 0 ? 0 : block->path[sub - 1];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        d[i] = trellis_scale(block->scales[sub + i]) * block->unit;
+        m[i] = d[i] * block->middle;
+        const uint path = block->path[sub + i];
+        trellis_levels(table, 8, before, path, *(__global const uint4*)block->uppers[sub + i], q + 8 * i);
+        before = path;
+    }
+}
+
 // The `n` words of bytes from `at`, 2-byte aligned, which may end their allocation: no word past them is read.
 inline void closing_words(__global const uchar* at, uint* out, int n) {
     const uint misaligned = (uint)((size_t)at & 2);
@@ -881,6 +984,8 @@ inline int reversed(int n, int count) {
 #define DOTS_Q6_K dots_by_decode_q6_k
 #define DOTS_Q8_0 dots_by_decode_q8_0
 #define DOTS_Q8_F32 dots_by_decode_q8_f32
+#define DOTS_T4_K dots_by_decode_t4_k
+#define DOTS_T5_K dots_by_decode_t5_k
 #define DOTS_Q4_0 dots_by_decode_q4_0
 #define DOTS_Q4_1 dots_by_decode_q4_1
 #define DOTS_Q5_0 dots_by_decode_q5_0
@@ -897,6 +1002,8 @@ LEVEL_PRODUCTS(q5_k, Q5_K)
 LEVEL_PRODUCTS(q6_k, Q6_K)
 LEVEL_PRODUCTS(q8_0, Q8_0)
 LEVEL_PRODUCTS(q8_f32, Q8_F32)
+LEVEL_PRODUCTS(t4_k, T4_K)
+LEVEL_PRODUCTS(t5_k, T5_K)
 LEVEL_PRODUCTS(q4_0, Q4_0)
 LEVEL_PRODUCTS(q4_1, Q4_1)
 LEVEL_PRODUCTS(q5_0, Q5_0)
