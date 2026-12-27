@@ -348,11 +348,11 @@ KERNEL void add_picks(__global const float* from, __global const uint* picks, __
 
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
 // silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
-// place of the gate where `in_place`.
+// place of the gate where `in_place`. Unless `named` is null, the rows are those it names.
 KERNEL void activate(__global float* gate, __global const float* up, __global const float* weights, int hidden,
                      float limit, int in_place, __global ushort* halves, __global uchar* plain,
-                     __global uchar* rotated, __global const uint* taken) {
-    const size_t row = blockIdx_x;
+                     __global uchar* rotated, __global const uint* taken, __global const uint* named) {
+    const size_t row = named != 0 ? named[blockIdx_x] : blockIdx_x;
     const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
     const float4 gates = load_neighbours(gate + row * hidden, hidden, at);
     const float4 ups = load_neighbours(up + row * hidden, hidden, at);
@@ -364,8 +364,8 @@ KERNEL void activate(__global float* gate, __global const float* up, __global co
 // positive, else zero.
 KERNEL void activate_squared(__global float* x, __global const float* weights, int hidden, float limit,
                              int in_place, __global ushort* halves, __global uchar* plain,
-                             __global uchar* rotated, __global const uint* taken) {
-    const size_t row = blockIdx_x;
+                             __global uchar* rotated, __global const uint* taken, __global const uint* named) {
+    const size_t row = named != 0 ? named[blockIdx_x] : blockIdx_x;
     const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
     const float weight = weights[row];
     float values[NEIGHBOURS];

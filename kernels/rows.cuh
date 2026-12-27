@@ -423,11 +423,11 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
 
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
 // silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
-// place of the gate where `in_place`.
+// place of the gate where `in_place`. Unless `named` is null, the rows are those it names.
 extern "C" __global__ void __launch_bounds__(256)
     activate(float* gate, const float* up, const float* weights, int hidden, float limit, int in_place,
-             __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
-    const size_t row = blockIdx.x;
+             __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken, const unsigned* named) {
+    const size_t row = named != nullptr ? named[blockIdx.x] : blockIdx.x;
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
     float gates[NEIGHBOURS], values[NEIGHBOURS];
     load_neighbours(gate + row * hidden, hidden, at, gates);
@@ -440,8 +440,8 @@ extern "C" __global__ void __launch_bounds__(256)
 // positive, else zero.
 extern "C" __global__ void __launch_bounds__(256)
     activate_squared(float* x, const float* weights, int hidden, float limit, int in_place, __half* halves,
-                     uint8_t* plain, uint8_t* rotated, const unsigned* taken) {
-    const size_t row = blockIdx.x;
+                     uint8_t* plain, uint8_t* rotated, const unsigned* taken, const unsigned* named) {
+    const size_t row = named != nullptr ? named[blockIdx.x] : blockIdx.x;
     const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
     float values[NEIGHBOURS];
     load_neighbours(x + row * hidden, hidden, at, values);

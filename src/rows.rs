@@ -1179,13 +1179,35 @@ impl<'g> RowKernels<'g> {
         activation: Activation,
         to: Activated,
     ) -> Result<(), GpuError> {
+        self.activate_named(first, up, weights, None, activation, to)
+    }
+
+    /// [`RowKernels::activate`] for the rows alone that `named` names, where given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`RowKernels::activate`].
+    pub(crate) fn activate_named(
+        &self,
+        first: &mut ViewMut<f32>,
+        up: Option<&View<f32>>,
+        weights: &View<f32>,
+        named: Option<&View<u32>>,
+        activation: Activation,
+        to: Activated,
+    ) -> Result<(), GpuError> {
         let (rows, len) = (weights.len(), first.len());
         let hidden = len / rows;
         assert_eq!(len, rows * hidden, "a row per weight");
         assert!(hidden.is_multiple_of(ACTIVATED_AT_ONCE), "whole threads");
         let threads = hidden / ACTIVATED_AT_ONCE;
         // TODO: activate in the launch of the product before it where a pass has few tokens.
-        let config = blocks((rows, threads.div_ceil(THREADS as usize)));
+        let launched = named.map_or(rows, View::len);
+        let config = blocks((launched, threads.div_ceil(THREADS as usize)));
         let (function, limit) = match activation {
             Activation::SwiGlu { limit } => (&self.functions.activate, limit),
             Activation::SquaredRelu { limit } => (&self.functions.activate_squared, limit),
@@ -1242,9 +1264,13 @@ impl<'g> RowKernels<'g> {
                 launch.arg(&null);
             }
         }
+        match named {
+            Some(named) => launch.arg(named),
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"activate", 0, || {
             // SAFETY: a thread reads its values of `first` and `up` before it writes the same places of
-            // those that `to` names, each of which holds a row for each weight.
+            // those that `to` names, each of which holds a row for each weight; `named` names such rows.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

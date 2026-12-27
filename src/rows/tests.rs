@@ -597,6 +597,22 @@ proptest! {
             };
             prop_assert_eq!(&got[at.clone()], &want[at], "row {}", row);
         }
+
+        let mut rows = both.each(|_| room()).unwrap();
+        let named: Vec<u32> = (0_u32..).zip(&taken).filter(|&(_, &named)| named != 0).map(|(row, _)| row).collect();
+        if !named.is_empty() {
+            let mut first = gpu.upload(&gate).unwrap();
+            let (up, weights, to) = (up.slice(..), weights.slice(..), Activated::Int8(&mut rows, None));
+            let named = gpu.upload(&named).unwrap();
+            let named = Some(named.slice(..));
+            kernels.activate_named(&mut first.slice_mut(..), Some(&up), &weights, named.as_ref(), activation, to).unwrap();
+        }
+        for (rounding, want) in [(Rounding::Plain, &plain), (Rounding::Rotated, &rotated)] {
+            let got = gpu.download(rows.get(rounding)).unwrap();
+            for ((got, want), &named) in got.chunks(bytes).zip(want.chunks(bytes)).zip(&taken) {
+                prop_assert!(if named != 0 { got == want } else { got.iter().all(|&byte| byte == 0) }, "named rows");
+            }
+        }
     }
 
     /// Sums add element by element in place.
