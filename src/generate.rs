@@ -11,6 +11,7 @@ use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
 use crate::payoff::Phase;
 use crate::probes;
+use crate::prompt::Prompt;
 use crate::prompt::form::{Form, Stage};
 use crate::sampler::{Sampler, Settings};
 use crate::stats::Stretch;
@@ -50,7 +51,9 @@ pub fn answer(
 ) -> Answered {
     let Job {
         mut request,
-        mut prompt,
+        prompt: Prompt {
+            tokens: mut prompt, ..
+        },
         form,
         reply,
         ..

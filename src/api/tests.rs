@@ -15,7 +15,7 @@ use crate::openai::{
     ModelId, Temperature, Timings, TokenLogprob, TopK, TopP,
 };
 use crate::progress::{LoadProgress, Phase};
-use crate::prompt::Prompter;
+use crate::prompt::{Prompt, Prompter};
 use crate::sampler::Recommended;
 use crate::server::runtime;
 use crate::stats::Stretch;
@@ -103,13 +103,12 @@ fn engine(
     thread::spawn(move || {
         while let Some(Job {
             request,
-            text,
-            prompt,
+            prompt: Prompt { text, tokens, .. },
             reply,
             ..
         }) = jobs.recv()
         {
-            seen.send((request, text, prompt)).unwrap();
+            seen.send((request, text, tokens)).unwrap();
             for event in &events {
                 if !reply.send(event.clone()) {
                     break;

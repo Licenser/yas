@@ -23,7 +23,9 @@ use crate::model::fixture::{
 use crate::model::{Drafting, Model};
 use crate::openai::Timings;
 use crate::payoff::{Chooser, Phase, Plan};
+use crate::prompt::Prompt;
 use crate::prompt::form::Form;
+use crate::prompt::pictures::PictureId;
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::replay::greedy;
@@ -97,6 +99,15 @@ static ROLES: LazyLock<Arc<Form>> = LazyLock::new(|| {
     turns_as(str::from_utf8(role).unwrap())
 });
 
+/// The prompt of `tokens` whose user turns start at `users`.
+fn prompt_of(tokens: &[TokenId], users: &[Position]) -> Prompt {
+    Prompt {
+        tokens: tokens.to_vec(),
+        users: users.to_vec(),
+        ..Prompt::default()
+    }
+}
+
 /// A job that asks for up to `most` tokens after `prompt`, and the receiver of its events.
 fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
     asking_for(prompt, most, &json!({}))
@@ -114,9 +125,10 @@ fn asking_for(prompt: Vec<TokenId>, most: u32, extra: &Value) -> (Job, Unbounded
     let (reply, events) = unbounded_channel();
     let job = Job {
         request: serde_json::from_value(request).unwrap(),
-        text: String::new(),
-        prompt,
-        users: Vec::new(),
+        prompt: Prompt {
+            tokens: prompt,
+            ..Prompt::default()
+        },
         form: Arc::clone(&FORM),
         reply: Reply(reply),
     };
@@ -237,8 +249,8 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         let second = [first.clone(), fed.clone(), (7..10).map(TokenId).collect()].concat();
         let (mut opening, _events) = asking(first, 2);
         let (mut turn, _more) = asking(second, 1);
-        opening.text = "the first prompt".into();
-        turn.text = "the second prompt".into();
+        opening.prompt.text = "the first prompt".into();
+        turn.prompt.text = "the second prompt".into();
         let queue = queued(vec![opening, turn]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("calls.jsonl");
@@ -528,8 +540,9 @@ fn conversations_that_open_alike_each_go_on_in_their_own() {
                         (prompt, at(&[1, turn]))
                     }))
                     .map(|(prompt, users)| {
-                        let (job, events) = asking(prompt.clone(), 2);
-                        (Job { users, ..job }, events)
+                        let (mut job, events) = asking(prompt.clone(), 2);
+                        job.prompt.users = users;
+                        (job, events)
                     })
                     .unzip();
             answered(tiny, jobs, false, holding);
@@ -552,14 +565,9 @@ fn instructions_that_several_conversations_share_are_read_twice() {
         let (jobs, events): (Vec<Job>, Vec<_>) = [30, 31, 32, 33]
             .map(|word| {
                 let prompt = [&instructions[..], &[2, word, 1, 2, 3]].concat();
-                let (job, events) = asking(ids(&prompt), 2);
-                (
-                    Job {
-                        users: at(&[turn]),
-                        ..job
-                    },
-                    events,
-                )
+                let (mut job, events) = asking(ids(&prompt), 2);
+                job.prompt.users = at(&[turn]);
+                (job, events)
             })
             .into_iter()
             .unzip();
@@ -614,8 +622,9 @@ fn prompts_with_a_long_trailer_go_on_in_their_conversation() {
                 let (second, third) = (prompts[1].2, prompts[2].2);
                 let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.into_iter())
                     .map(|(prompt, users, _)| {
-                        let (job, events) = asking(prompt, 2);
-                        (Job { users, ..job }, events)
+                        let (mut job, events) = asking(prompt, 2);
+                        job.prompt.users = users;
+                        (job, events)
                     })
                     .unzip();
                 answered(tiny, jobs, false, holding);
@@ -655,7 +664,7 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         ] {
             let mut conversation = Conversation::new(model, None);
             conversation.spacing = CLOSE;
-            let (_, marks) = conversation.resume(&ids(read), users, model, &FORM);
+            let (_, marks) = conversation.resume(&prompt_of(&ids(read), users), model, &FORM);
             conversation
                 .feed(&ids(read), Phase::Answer, Needs::All, model, &marks)
                 .unwrap();
@@ -664,7 +673,7 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
                 .unwrap();
             let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
             idle.put(conversation, model);
-            let taken = idle.take(&ids(prompt), model, slot, &FORM);
+            let taken = idle.take(&prompt_of(&ids(prompt), &[]), model, slot, &FORM);
             assert!(taken.is_some(), "the one slot");
             assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
         }
@@ -675,7 +684,7 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
 fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'static, 'static> {
     let mut conversation = Conversation::new(model, None);
     conversation.spacing = CLOSE;
-    let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &FORM);
+    let (_, marks) = conversation.resume(&prompt_of(&ids(tokens), &at(users)), model, &FORM);
     conversation
         .feed(&ids(tokens), Phase::Answer, Needs::All, model, &marks)
         .unwrap();
@@ -832,7 +841,7 @@ fn a_copy_is_made_at_once_where_a_prompt_waits_for_it() {
         );
         let slot = Slots(NonZeroUsize::MIN);
         desk.idle
-            .take(&ids(&[0, 20, 21]), desk.model, slot, &FORM)
+            .take(&prompt_of(&ids(&[0, 20, 21]), &[]), desk.model, slot, &FORM)
             .unwrap();
         let Steps { pieces, wholes } = steps();
         assert_eq!(pieces, 0, "a prompt waits");
@@ -984,7 +993,9 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
 
         let on = [&read[..], &[40, 1, 2, 12]].concat();
         let slot = Slots(NonZeroUsize::MIN);
-        let taken = desk.idle.take(&ids(&on), desk.model, slot, &FORM);
+        let taken = desk
+            .idle
+            .take(&prompt_of(&ids(&on), &[]), desk.model, slot, &FORM);
         let mut conversation = taken.unwrap();
         assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
         assert_eq!(desk.idle.taken(), copied, "counted while it answers");
@@ -1183,8 +1194,9 @@ fn follows_marking(
         if prompt.is_empty() {
             continue;
         }
-        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence), &FORM);
-        let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &FORM);
+        let asked = prompt_of(&prompt, &users(&prompt));
+        let offered = conversation.offer(&asked, &model.marks(&conversation.sequence), &FORM);
+        let (held, marks) = conversation.resume(&asked, model, &FORM);
         let held = held.0 as usize;
         prop_assert_eq!(
             offered.keeps,
@@ -1339,7 +1351,7 @@ fn held(tiny: &Tiny, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
     conversation.spacing = spacing;
     let mut helds = Vec::new();
     for (prompt, users, answer) in asked {
-        let (held, marks) = conversation.resume(prompt, users, model, &ROLES);
+        let (held, marks) = conversation.resume(&prompt_of(prompt, users), model, &ROLES);
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation
@@ -1474,12 +1486,12 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
         let model = &mut tiny.model;
         let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
         let mut conversation = Conversation::new(model, None);
-        let (_, marks) = conversation.resume(&prompt, &[], model, &FORM);
+        let (_, marks) = conversation.resume(&prompt_of(&prompt, &[]), model, &FORM);
         let first = conversation
             .feed(&prompt, Phase::Answer, Needs::All, model, &marks)
             .unwrap();
         conversation.marked.clear();
-        let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
+        let (held, marks) = conversation.resume(&prompt_of(&prompt, &[]), model, &FORM);
         let held = held.0 as usize;
         assert!(held < prompt.len(), "{held}");
         let again = conversation
@@ -1505,7 +1517,7 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
         ];
         let [first, second] = turns.map(|(message, answer)| {
             let prompt = [&conversation.read[..], &message[..]].concat();
-            let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
+            let (held, marks) = conversation.resume(&prompt_of(&prompt, &[]), model, &FORM);
             let before = conversation.counts();
             conversation
                 .feed(
@@ -1629,7 +1641,7 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
             let shared = (read.iter().zip(prompt))
                 .take_while(|(read, token)| read == token)
                 .count();
-            conversation.notice(shared, prompt, &FORM);
+            conversation.notice(shared, &prompt_of(prompt, &[]), &FORM);
             conversation.trailer
         };
         let (found, other) = (Some(Trailer(1)), Some(Trailer(2)));
@@ -1641,6 +1653,85 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
         assert_eq!(shown(found, &after(&read, &[1, 2, 12, 2])), None);
         assert_eq!(shown(found, &after(&first, &[31, 1, 2, 12, 2])), None);
         assert_eq!(shown(found, &ids(&[2, 11, 2, 20, 2])), None);
+    });
+}
+
+/// A prompt whose second user turn holds `picture`, where one is given, as tokens that are alike for every
+/// picture; a third user turn follows where it is `later`.
+fn showing(picture: Option<u8>, later: bool) -> Prompt {
+    let tokens = [
+        0, 5, 2, 10, 1, 2, 4, 4, 4, 11, 1, 2, 3, 40, 1, 2, 12, 1, 2, 3,
+    ];
+    let (tokens, users) = if later {
+        (&tokens[..], &[2, 5, 15][..])
+    } else {
+        (&tokens[..13], &[2, 5][..])
+    };
+    let mut prompt = prompt_of(&ids(tokens), &at(users));
+    if let Some(picture) = picture {
+        prompt
+            .pictures
+            .put(Position(6)..Position(9), PictureId([picture; 32]));
+    }
+    prompt
+}
+
+/// A conversation of `model` that has read `prompt` with marks at its user turns.
+fn having_seen(model: &Model, prompt: &Prompt) -> Conversation<'static, 'static> {
+    let mut conversation = Conversation::new(model, None);
+    conversation.spacing = CLOSE;
+    let (_, marks) = conversation.resume(prompt, model, &FORM);
+    (conversation.feed(&prompt.tokens, Phase::Answer, Needs::All, model, &marks)).unwrap();
+    conversation
+}
+
+/// A conversation is read again from the turn of a picture that the prompt holds another of, or none, though
+/// their tokens are the same, on the GPU as in host memory; and no trailer is seen in that.
+#[test]
+fn a_prompt_with_another_picture_is_read_from_in_front_of_it() {
+    on_each(|tiny| {
+        let model = &tiny.model;
+        for (seen, asked, same) in [
+            (Some(1), Some(1), true),
+            (Some(1), Some(2), false),
+            (Some(1), None, false),
+            (None, Some(1), false),
+        ] {
+            for later in [false, true] {
+                let mut conversation = having_seen(model, &showing(seen, false));
+                let prompt = showing(asked, later);
+                let saved = conversation.save(model).unwrap();
+                let offered = saved.offer(&prompt, &saved.sequence.marks(), &FORM).keeps;
+                let (held, _) = conversation.resume(&prompt, model, &FORM);
+                let what = format!("{asked:?} after {seen:?}, later: {later}");
+                assert_eq!(held, TokenCount(if same { 13 } else { 5 }), "{what}");
+                assert_eq!(offered, held.0 as usize, "{what}");
+                assert_eq!(conversation.trailer, None, "{what}");
+            }
+        }
+    });
+}
+
+/// Of conversations alike but for a picture, a prompt goes on in the one that shows its own, and only a prompt
+/// with a picture they show opens as one of them.
+#[test]
+fn a_prompt_goes_on_in_the_conversation_that_shows_its_picture() {
+    on_each(|tiny| {
+        let model = &tiny.model;
+        let mut idle = Idle::new(holding(2));
+        for picture in [1, 2] {
+            idle.put(having_seen(model, &showing(Some(picture), true)), model);
+        }
+        let opens =
+            [Some(1), Some(2), Some(3), None].map(|shown| idle.opens_as(&showing(shown, true)));
+        assert_eq!(opens, [true, true, false, false]);
+        let slots = Slots(NonZeroUsize::new(2).unwrap());
+        for picture in [1, 2, 1] {
+            let prompt = showing(Some(picture), true);
+            let taken = idle.take(&prompt, model, slots, &FORM).unwrap();
+            assert_eq!(taken.shared(&prompt), prompt.tokens.len(), "{picture}");
+            idle.put(taken, model);
+        }
     });
 }
 
@@ -2124,7 +2215,7 @@ fn a_conversation_reads_its_answer_again_after_a_read_that_gave_up() {
             let [(mut whole, marks), (mut conversation, _)] = [(); 2].map(|()| {
                 let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), with_drafts);
                 let mut conversation = Conversation::new(&tiny.model, drafts);
-                let (_, marks) = conversation.resume(&prompt, &[], &tiny.model, &FORM);
+                let (_, marks) = conversation.resume(&prompt_of(&prompt, &[]), &tiny.model, &FORM);
                 let read =
                     conversation.feed(&prompt, Phase::Answer, Needs::All, &tiny.model, &marks);
                 read.unwrap();

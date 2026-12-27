@@ -168,7 +168,7 @@ pub fn replay_with(
         after()
     };
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
-    let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    let (_, marks) = conversation.resume(prompt, model, form);
     model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     let mut gave = None;
@@ -246,7 +246,7 @@ pub fn draft_everywhere(
     answer: &[TokenId],
 ) -> Result<DraftCounts, GpuError> {
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
-    let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    let (_, marks) = conversation.resume(prompt, model, form);
     model.places().answers();
     let mut stage = form.start(&prompt.tokens);
     probes::answer_start(TokenCount::of(prompt.tokens.len()));

@@ -35,7 +35,8 @@ use crate::openai::{
 use crate::payoff::Phase;
 use crate::probes;
 use crate::prompt::form::{Answer, Form};
-use crate::prompt::{PromptError, Prompter};
+use crate::prompt::pictures::Pictures;
+use crate::prompt::{Prompt, PromptError, Prompter};
 use crate::sampler::Recommended;
 use crate::sequence::MARKS;
 use crate::stats::glados::{Glados, Watch};
@@ -114,12 +115,8 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Job {
     pub request: ChatCompletionRequest,
-    /// The conversation as the chat template wrote it, which `prompt` encodes.
-    pub text: String,
-    /// The conversation's tokens, ending where the answer begins.
-    pub prompt: Vec<TokenId>,
-    /// Where the prompt's user turns start, earliest first.
-    pub users: Vec<Position>,
+    /// The conversation, ending where the answer begins.
+    pub prompt: Prompt,
     /// How the model writes its answer.
     pub form: Arc<Form>,
     pub reply: Reply,
@@ -283,9 +280,7 @@ impl Engine {
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
-            text: prompt.text,
-            prompt: prompt.tokens,
-            users: prompt.users,
+            prompt,
             form: Arc::clone(form),
             reply: Reply(reply),
         };
@@ -435,6 +430,8 @@ pub(crate) struct Held<S, D> {
     drafts: Option<D>,
     /// The tokens the sequence has read.
     read: Vec<TokenId>,
+    /// The pictures of the last prompt, those that the tokens read stand for among them.
+    pictures: Pictures,
     /// The logits at the ends of the latest prompts the sequence holds, by their positions,
     /// earliest first.
     marked: Vec<(Position, Vec<f32>)>,
@@ -460,6 +457,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             sequence: model.sequence(),
             drafts,
             read: Vec::new(),
+            pictures: Pictures::default(),
             marked: Vec::new(),
             trailer: None,
             last_user: None,
@@ -469,10 +467,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
         }
     }
 
-    /// Starts a new sequence of `model` for the conversation, whose ways stay known.
+    /// Starts a new sequence of `model` for the conversation, whose ways and pictures stay known.
     fn restart(&mut self, model: &Model) {
         let drafts = self.drafts.as_ref().map(Drafting::fresh);
         *self = Self {
+            pictures: mem::take(&mut self.pictures),
             trailer: self.trailer,
             last_user: self.last_user,
             several: self.several,
@@ -486,7 +485,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// conversation's prompts hold a trailer or replace their last user turn: where it parts
     /// within the prompt before it shows the trailer it went on without, or else whether it parts
     /// within that prompt's last user turn; going on after that prompt shows that they do neither.
-    fn notice(&mut self, shared: usize, prompt: &[TokenId], form: &Form) {
+    fn notice(&mut self, shared: usize, prompt: &Prompt, form: &Form) {
         let Some(before) = self.before() else {
             return;
         };
@@ -494,21 +493,19 @@ impl<'d, 'a> Conversation<'d, 'a> {
             self.trailer = self.shown(shared, prompt, form);
             let within = (self.last_user).is_some_and(|start| start.0 as usize <= shared);
             self.replaces = self.trailer.is_none() && within;
-        } else if prompt.len() > before {
+        } else if prompt.tokens.len() > before {
             self.trailer = None;
             self.replaces = false;
         }
     }
 
-    /// Readies the sequence for `prompt`, whose user turns start at `users`, and gives how many of
-    /// its tokens the sequence has read, and where the read of the others marks it. It has read
-    /// all it holds when the prompt goes on after them; else those up to its last mark among the
-    /// tokens the prompt shares, all of the prompt only at a mark whose logits are kept; or none,
-    /// in a new sequence of `model`.
+    /// Readies the sequence for `prompt`, and gives how many of its tokens the sequence has read, and
+    /// where the read of the others marks it. It has read all it holds when the prompt goes on after
+    /// them; else those up to its last mark among the tokens the prompt shares, all of the prompt only
+    /// at a mark whose logits are kept; or none, in a new sequence of `model`.
     pub(crate) fn resume(
         &mut self,
-        prompt: &[TokenId],
-        users: &[Position],
+        prompt: &Prompt,
         model: &Model,
         form: &Form,
     ) -> (TokenCount, Marks) {
@@ -517,9 +514,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
         if let Some(to) = self.reach(prompt, shared) {
             self.go_back(model, to);
         }
+        self.pictures.clone_from(&prompt.pictures);
         let read = self.read.len();
-        let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, form));
-        let end = prompt.len();
+        let trailer = (self.trailer).and_then(|trailer| trailer.start(&prompt.tokens, form));
+        let (users, end) = (&prompt.users, prompt.tokens.len());
         let marks = Marks {
             trailer: trailer.map(Position::after),
             users: (self.spacing).marks(users, read, end, self.replaces, SPARE_MARKS),
@@ -695,6 +693,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             sequence,
             drafts,
             read: self.read.clone(),
+            pictures: self.pictures.clone(),
             marked: self.marked.clone(),
             trailer: self.trailer,
             last_user: self.last_user,
@@ -716,6 +715,7 @@ impl<'d, 'a> SavedConversation<'d, 'a> {
             sequence: model.restore(self.sequence)?,
             drafts: drafts.transpose()?,
             read: self.read,
+            pictures: self.pictures,
             marked: self.marked,
             trailer: self.trailer,
             last_user: self.last_user,
@@ -740,11 +740,13 @@ impl<S, D> Held<S, D> {
         Bytes(held.0 + read + logits * size_of::<f32>())
     }
 
-    /// How many tokens the sequence has read as `prompt` starts.
-    fn shared(&self, prompt: &[TokenId]) -> usize {
-        (self.read.iter().zip(prompt))
+    /// How many tokens the sequence has read as `prompt` starts, those of a picture only where the prompt
+    /// holds the same.
+    fn shared(&self, prompt: &Prompt) -> usize {
+        let tokens = (self.read.iter().zip(&prompt.tokens))
             .take_while(|(read, token)| read == token)
-            .count()
+            .count();
+        self.pictures.shared(&prompt.pictures, tokens)
     }
 
     /// Where the prompt before ends, whose logits are the latest kept.
@@ -754,20 +756,25 @@ impl<S, D> Held<S, D> {
 
     /// The trailer of the prompt before that `prompt`, which shares `shared` tokens with the
     /// sequence, went on without, when it parts within that prompt and shows one.
-    fn shown(&self, shared: usize, prompt: &[TokenId], form: &Form) -> Option<Trailer> {
+    fn shown(&self, shared: usize, prompt: &Prompt, form: &Form) -> Option<Trailer> {
         let before = self.before().filter(|&before| shared < before)?;
-        Trailer::taken(&self.read[..before], shared, prompt, form)
+        // A prompt that goes on with the same token holds another picture there.
+        if prompt.tokens.get(shared) == Some(&self.read[shared]) {
+            return None;
+        }
+        Trailer::taken(&self.read[..before], shared, &prompt.tokens, form)
     }
 
     /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
     /// prompt's end where its logits are kept, else the last token it shares short of its end;
     /// `None` when the prompt goes on after all it has read.
-    fn reach(&self, prompt: &[TokenId], shared: usize) -> Option<Position> {
-        if shared < self.read.len() || shared == prompt.len() {
-            let end = Position::after(prompt.len());
-            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
+    fn reach(&self, prompt: &Prompt, shared: usize) -> Option<Position> {
+        let length = prompt.tokens.len();
+        if shared < self.read.len() || shared == length {
+            let end = Position::after(length);
+            let whole = shared == length && self.marked.iter().any(|(at, _)| *at == end);
             // A prompt whose end has no logits kept leaves a token to read.
-            let last = Position::after(shared.min(prompt.len().saturating_sub(1)));
+            let last = Position::after(shared.min(length.saturating_sub(1)));
             Some(if whole { end } else { last })
         } else {
             None
@@ -778,7 +785,7 @@ impl<S, D> Held<S, D> {
     /// [`Conversation::resume`] would keep of it, those it holds, whether the prompt shows a trailer
     /// it went on without, and whether the prompt goes on in it: sharing the prompt before, all in
     /// front of its last user turn and that turn's start, or all in front of a later turn's trailer.
-    fn offer(&self, prompt: &[TokenId], marks: &[Position], form: &Form) -> Offer {
+    fn offer(&self, prompt: &Prompt, marks: &[Position], form: &Form) -> Offer {
         let shared = self.shared(prompt);
         let keeps = match self.reach(prompt, shared) {
             None => self.read.len(),
@@ -900,7 +907,7 @@ impl<'d, 'a> Idle<'d, 'a> {
     /// does not go on in it, or `None` for a new one in a free slot.
     fn take(
         &mut self,
-        prompt: &[TokenId],
+        prompt: &Prompt,
         model: &Model,
         slots: Slots,
         form: &Form,
@@ -950,16 +957,14 @@ impl<'d, 'a> Idle<'d, 'a> {
         Some(conversation)
     }
 
-    /// Whether a kept conversation opens with all that `prompt` holds in front of the last of its user turns,
-    /// which start at `users`.
-    fn opens_as(&self, prompt: &[TokenId], users: &[Position]) -> bool {
-        let Some(last) = users.last() else {
+    /// Whether a kept conversation opens with all that `prompt` holds in front of the last of its user turns.
+    fn opens_as(&self, prompt: &Prompt) -> bool {
+        let Some(last) = prompt.users.last() else {
             return false;
         };
-        let opening = &prompt[..last.0 as usize];
-        let on_gpu = self.gpu.iter().map(|resting| &resting.conversation.read);
-        let in_host = self.host.iter().map(|(conversation, _)| &conversation.read);
-        (on_gpu.chain(in_host)).any(|read| read.starts_with(opening))
+        let on_gpu = (self.gpu.iter()).map(|resting| resting.conversation.shared(prompt));
+        let in_host = (self.host.iter()).map(|(conversation, _)| conversation.shared(prompt));
+        (on_gpu.chain(in_host)).any(|shared| last.0 as usize <= shared)
     }
 
     /// Keeps `conversation` of `model` on the GPU as the most recently used.
@@ -1121,12 +1126,12 @@ pub fn serve(
         let Desk { model, idle } = &mut desk;
         let (at, prompt, length) = (
             SystemTime::now(),
-            mem::take(&mut job.text),
-            job.prompt.len(),
+            mem::take(&mut job.prompt.text),
+            job.prompt.tokens.len(),
         );
         let mut conversation = (idle.take(&job.prompt, model, holding.slots, &job.form))
             .unwrap_or_else(|| Conversation {
-                replaces: idle.opens_as(&job.prompt, &job.users),
+                replaces: idle.opens_as(&job.prompt),
                 ..Conversation::new(model, drafts.map(Drafting::fresh))
             });
         let answered = answer(
@@ -1196,7 +1201,7 @@ fn answer<'d, 'a>(
     tokenizer: &Tokenizer,
     context: TokenCount,
 ) -> Answered {
-    let (read, marks) = conversation.resume(&job.prompt, &job.users, model, &job.form);
+    let (read, marks) = conversation.resume(&job.prompt, model, &job.form);
     (model.places()).answers();
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;

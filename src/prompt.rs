@@ -1,6 +1,7 @@
 //! Turns a conversation into the tokens the model reads.
 
 pub mod form;
+pub mod pictures;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
 use form::Form;
+use pictures::Pictures;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
@@ -51,13 +53,15 @@ pub enum PrompterError {
 }
 
 /// A conversation as the model reads it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Prompt {
     /// The conversation as the chat template wrote it, which `tokens` encodes.
     pub text: String,
     pub tokens: Vec<TokenId>,
     /// Where the prompt's user turns start, earliest first.
     pub users: Vec<Position>,
+    /// The pictures that some of `tokens` stand for.
+    pub pictures: Pictures,
 }
 
 /// Renders conversations with the model's chat template, and tokenizes them.
@@ -245,6 +249,7 @@ impl Prompter {
             text,
             tokens,
             users,
+            pictures: Pictures::default(),
         })
     }
 }

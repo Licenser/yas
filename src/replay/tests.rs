@@ -28,9 +28,8 @@ static FORM: LazyLock<Form> = LazyLock::new(|| {
 /// A prompt of the ids `raw`.
 fn prompt(raw: &[u32]) -> Prompt {
     Prompt {
-        text: String::new(),
         tokens: ids(raw),
-        users: Vec::new(),
+        ..Prompt::default()
     }
 }
 

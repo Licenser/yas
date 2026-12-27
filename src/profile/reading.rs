@@ -67,9 +67,8 @@ pub(super) fn next(tokens: TokenCount, took: Duration, most: TokenCount) -> Opti
 pub(super) fn prompt(text: &[TokenId], tokens: TokenCount) -> (Prompt, Vec<TokenId>) {
     let mut text = text.iter().copied().cycle();
     let prompt = Prompt {
-        text: String::new(),
         tokens: text.by_ref().take(tokens.0 as usize).collect(),
-        users: Vec::new(),
+        ..Prompt::default()
     };
     (prompt, text.take(STEPS).collect())
 }
