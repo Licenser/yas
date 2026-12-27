@@ -5,7 +5,7 @@
 mod tests;
 
 use super::copied::Text;
-use super::{DraftCounts, DraftTimes, DraftTook};
+use super::{DraftCounts, DraftTimes, DraftTook, Pass};
 use crate::experts::STEP_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::logits::{Logits, Needs};
@@ -258,6 +258,21 @@ impl<D: Drafts> Drafting<D> {
     #[must_use]
     pub const fn counts(&self) -> DraftCounts {
         self.counts
+    }
+
+    /// The pass that gave the logits after the latest token, where the sampler picked that token.
+    #[must_use]
+    pub fn pass(&self) -> Option<Pass> {
+        let ahead = self.ahead.as_ref()?;
+        Some(Pass {
+            chances: ahead.chances.clone().unwrap_or_default(),
+            read: ahead.fed.len() - 1,
+            copied: ahead.copied.map_or(0, |copied| copied.drafts),
+            kept: ahead.taken - 1,
+            time: ahead.time,
+            first: ahead.first,
+            further: ahead.further,
+        })
     }
 
     /// What making its drafts took of late, once there were a few.

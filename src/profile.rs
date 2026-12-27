@@ -30,7 +30,7 @@ use crate::stats::Milliseconds;
 use crate::tensors::of_experts;
 use crate::tokenizer::TokenizerError;
 use crate::tokens::TokenCount;
-use decoding::Decoding;
+use decoding::{Decoding, Question};
 use glados::Glados;
 use kernels::Passes;
 use machine::{Machine, Words};
@@ -46,13 +46,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// The version of the file's format, which goes up once a name in it changes its meaning.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
                      processor and the GPUs are, the sizes and types of the model's weights, the options given that \
-                     change its speed, how long work took and each kernel of it, and how the model answered a \
-                     question that yas asked it: the tokens, and how often it picked each expert. The texts it read \
+                     change its speed, how long work took and each kernel of it, and how the model answered \
+                     questions that yas asked it: the tokens, and how often it picked each expert. The texts it read \
                      to be timed come with yas. It holds no prompts or answers of yours, and no paths, file names or \
                      names of users. With an expert profile, where the experts lie follows it. yas sends the file \
                      nowhere.";
@@ -90,7 +90,8 @@ pub struct Profile {
     host_kernels: HostKernels,
     /// The ways of the model's own parts, where it has several.
     model_ways: Option<Ways>,
-    decoding: Decoding,
+    /// The answers to each question that fits the context.
+    decoding: Vec<Decoding>,
     /// The reads of prompts, the shortest first.
     reading: Vec<Reads>,
     /// What each kernel took of passes, which this holds up.
@@ -130,7 +131,9 @@ impl Profile {
         let options = Options::of(&asked);
         let opening = Opening::open(path, asked.clone(), template)?;
         let machine = Machine::here();
-        let prompt = decoding::question(opening.prompter())?;
+        let ask = |question: Question| Ok((question, question.prompt(opening.prompter())?));
+        let questions = Question::ALL.map(ask);
+        let questions: Vec<_> = questions.into_iter().collect::<Result<_, PromptError>>()?;
         let text = reading::text(opening.tokenizer())?;
         let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
         let (model, drafter) = Weights::apart(opened.files(), opened.next_layer().as_deref())?;
@@ -152,17 +155,23 @@ impl Profile {
                 milliseconds: began.elapsed().into(),
                 reads: progress.reads(),
             };
-            let told = Decoding::of(ready, &prompt)?;
-            // The setup is of the answer alone, before the reads pick other experts.
+            let ((question, prompt), others) = questions.split_first().expect("a question");
+            let told = Decoding::of(ready, *question, prompt)?;
+            // The setup is of the first answer alone, before the other prompts pick other experts.
             let mut glados = Glados::of(ready.model.places(), told.sampling, told.drafting);
+            let mut decoding = vec![told.decoding];
+            for (question, prompt) in others {
+                if Decoding::fits(prompt, ready.model.context()) {
+                    decoding.push(Decoding::of(ready, *question, prompt)?.decoding);
+                }
+            }
             let reading = Reads::of(ready, &text)?;
             glados.lanes = ready.model.places().lanes();
             let ways = ready.model.compared();
-            let decoding = told.decoding;
             let mut lengths: Vec<TokenCount> = reading.iter().map(|reads| reads.tokens).collect();
             lengths.dedup();
             // Last, as timing kernels holds passes up, which the other times would show.
-            let kernels = kernels::passes(ready, (&prompt, &decoding.answer), &text, &lengths)?;
+            let kernels = kernels::passes(ready, (prompt, &decoding[0].answer), &text, &lengths)?;
             Ok::<_, GpuError>((load, decoding, reading, kernels, glados, ways))
         })?;
         let (load, decoding, reading, kernels, glados, model_ways) = measured?;

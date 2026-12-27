@@ -1,6 +1,6 @@
-//! How the model decodes its answer to a question that every profile asks.
+//! How the model decodes its answers to questions that every profile asks.
 
-use crate::drafting::DraftTook;
+use crate::drafting::{DraftTook, Pass};
 use crate::experts::Planning;
 use crate::gpu::GpuError;
 use crate::logits::Needs;
@@ -8,14 +8,52 @@ use crate::model::Drafting;
 use crate::openai::{Content, Message, Thinking};
 use crate::prompt::{Prompt, PromptError, Prompter};
 use crate::replay::ready::Ready;
-use crate::replay::{Logits, Replay, greedy, replay};
+use crate::replay::{Logits, Replay, Step, greedy, replay};
 use crate::stats::{Milliseconds, Took};
 use crate::tokens::{TokenCount, TokenId};
 use serde::Serialize;
 
-/// The question, which takes any model more than [`ANSWER`] tokens to answer.
-const QUESTION: &str = "Explain in detail how the memory of a computer is organised, from registers and caches to main \
-                        memory and disks, and what makes a program use each of them well.";
+/// A question by what its answer is like, as drafts hit differently in each. Any model takes more than [`ANSWER`] tokens
+/// to answer it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Question {
+    /// Prose behind a short prompt.
+    Prose,
+    /// A program behind a short prompt.
+    Code,
+    /// Quotes from the long text in its prompt, with prose between them.
+    Quotes,
+}
+
+impl Question {
+    pub(super) const ALL: [Self; 3] = [Self::Prose, Self::Code, Self::Quotes];
+
+    fn text(self) -> String {
+        match self {
+            Self::Prose => "Explain in detail how the memory of a computer is organised, from registers and caches to \
+                            main memory and disks, and what makes a program use each of them well."
+                .to_owned(),
+            Self::Code => "Write a program in Rust that reads a text file and prints its twenty most frequent words \
+                           with how often each occurs, with unit tests. Answer with the code alone."
+                .to_owned(),
+            Self::Quotes => format!(
+                "Go through this licence section by section: quote each section word for word, then say in one \
+                 sentence what it means.\n\n{}",
+                include_str!("../../LICENSE-APACHE")
+            ),
+        }
+    }
+
+    /// The question as `prompter` writes it.
+    pub(super) fn prompt(self, prompter: &Prompter) -> Result<Prompt, PromptError> {
+        let asking = Message::User {
+            name: None,
+            content: Content::Text(self.text()),
+        };
+        prompter.prompt(&[asking], &[], Thinking::Off)
+    }
+}
 
 /// The tokens of the answer, enough for experts to settle where an answer's steps have them.
 const ANSWER: TokenCount = TokenCount(128);
@@ -26,6 +64,7 @@ pub(super) const REPLAYS: usize = 2;
 /// The answer and the times of its replays.
 #[derive(Debug, Serialize)]
 pub(super) struct Decoding {
+    question: Question,
     prompt_tokens: TokenCount,
     /// The model's greedy answer, which every replay goes on with, to have the same picks elsewhere.
     pub(super) answer: Vec<TokenId>,
@@ -62,6 +101,46 @@ struct Replayed {
     draft_steps: usize,
     drafted: usize,
     drafts_kept: usize,
+    passes: Vec<Drafted>,
+}
+
+/// A pass with drafts.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct Drafted {
+    /// All of its step, with taking back the drafts passed over before it.
+    pub(super) milliseconds: Milliseconds,
+    first_draft_milliseconds: Milliseconds,
+    further_drafts_milliseconds: Milliseconds,
+    /// The model reading the token and the drafts.
+    model_milliseconds: Milliseconds,
+    /// The chance of each draft that the drafter scored, that it and all before it hit.
+    chances: Vec<f32>,
+    /// The drafts read, those of them that were copied from the text, and those that were the answer's.
+    read: usize,
+    copied: usize,
+    pub(super) kept: usize,
+}
+
+impl Drafted {
+    /// The `passes` that `steps` fell into.
+    pub(super) fn all(passes: &[Pass], steps: &[Step]) -> Vec<Self> {
+        let mut at = 0;
+        let told = |pass: &Pass| {
+            let step = steps[at].time;
+            at += 1 + pass.kept;
+            Self {
+                milliseconds: step.into(),
+                first_draft_milliseconds: pass.first.into(),
+                further_drafts_milliseconds: pass.further.into(),
+                model_milliseconds: pass.time.saturating_sub(pass.first + pass.further).into(),
+                chances: pass.chances.clone(),
+                read: pass.read,
+                copied: pass.copied,
+                kept: pass.kept,
+            }
+        };
+        passes.iter().map(told).collect()
+    }
 }
 
 impl From<&Replay> for Replayed {
@@ -73,22 +152,20 @@ impl From<&Replay> for Replayed {
             draft_steps: replay.drafts.steps,
             drafted: replay.drafts.drafted,
             drafts_kept: replay.drafts.kept,
+            passes: Drafted::all(&replay.passes, &replay.steps),
         }
     }
 }
 
-/// The question as `prompter` writes it.
-pub(super) fn question(prompter: &Prompter) -> Result<Prompt, PromptError> {
-    let asking = Message::User {
-        name: None,
-        content: Content::Text(QUESTION.to_owned()),
-    };
-    prompter.prompt(&[asking], &[], Thinking::Off)
-}
-
 impl Decoding {
-    /// The model that is `ready` answering `prompt`, [`REPLAYS`] times without drafts and then as often with its own.
-    pub(super) fn of(ready: Ready, prompt: &Prompt) -> Result<Told, GpuError> {
+    /// Whether a conversation of `context` tokens holds `prompt` and its answer.
+    pub(super) fn fits(prompt: &Prompt, context: TokenCount) -> bool {
+        TokenCount::of(prompt.tokens.len()).0 + ANSWER.0 <= context.0
+    }
+
+    /// The model that is `ready` answering `question`, whose prompt is `prompt`, [`REPLAYS`] times without drafts and
+    /// then as often with its own.
+    pub(super) fn of(ready: Ready, question: Question, prompt: &Prompt) -> Result<Told, GpuError> {
         let (model, places) = (ready.model, ready.model.places());
         places.answers();
         let answer = greedy(model, &prompt.tokens, ANSWER);
@@ -116,6 +193,7 @@ impl Decoding {
         ready.time_ways()?;
         Ok(Told {
             decoding: Self {
+                question,
                 prompt_tokens: TokenCount::of(prompt.tokens.len()),
                 answer,
                 runs: [alone].into_iter().chain(drafted).collect(),

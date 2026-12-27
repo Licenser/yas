@@ -23,7 +23,7 @@ pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
 use crate::config::Kept;
-use crate::drafting::{DraftCounts, DraftTook};
+use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
@@ -671,6 +671,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
             drafted: now.drafted - before.drafted,
             kept: now.kept - before.kept,
         })
+    }
+
+    /// The pass that gave the logits after the latest token of an answer with drafts.
+    pub(crate) fn pass(&self) -> Option<Pass> {
+        self.drafts.as_ref().and_then(Drafting::pass)
     }
 
     /// What making its drafts took of late, where there were a few.

@@ -5,7 +5,7 @@ pub mod ready;
 #[cfg(test)]
 mod tests;
 
-use crate::drafting::{DraftCounts, DraftTook};
+use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::engine::Conversation;
 use crate::gpu::{Gpu, GpuError};
 use crate::logits::{self, Needs};
@@ -41,6 +41,8 @@ pub struct Replay {
     pub greedy: TokenCount,
     /// The drafts read and kept.
     pub drafts: DraftCounts,
+    /// The passes of an answer with drafts, each of a step's token and of the drafts kept after it.
+    pub passes: Vec<Pass>,
     /// What making the drafts took, where there were a few.
     pub drafting: Option<DraftTook>,
     /// When the replay hashed them, a hash of the logits after the prompt, then after each step.
@@ -179,6 +181,7 @@ pub fn replay_with(
     let (mut last, read) = feed(&mut conversation, &prompt.tokens, stage.phase())?;
     note(&last)?;
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
+    let mut passes: Vec<Pass> = Vec::new();
     let mut greedy = None;
     for &token in answer {
         if last.greedy() == token {
@@ -191,6 +194,13 @@ pub fn replay_with(
         let (logits, time) = feed(&mut conversation, &[token], phase)?;
         last = logits;
         steps.push(Step { phase, time });
+        if let Some(pass) = conversation.pass() {
+            // A draft kept is of the pass before, which is told anew with it.
+            if pass.kept > 0 {
+                passes.pop();
+            }
+            passes.push(pass);
+        }
         note(&last)?;
     }
     let drafts = conversation.settle(model, DraftCounts::default())?;
@@ -201,6 +211,7 @@ pub fn replay_with(
         agreed: TokenCount(agreed),
         greedy: TokenCount(greedy),
         drafts,
+        passes,
         drafting: conversation.drafting(),
         hashes,
     })

@@ -268,6 +268,10 @@ fn decoding_with_drafts_is_decoding_without() {
                         left += drafting.ahead().len();
                     }
                     prop_assert_eq!((counts.read, counts.drafted), (read_by, left));
+                    let pass = drafting.pass().unwrap();
+                    prop_assert_eq!(pass.read, pass.kept + drafting.ahead().len());
+                    prop_assert_eq!(pass.kept == 0, counts.steps > before.steps);
+                    prop_assert!(pass.copied <= pass.read && pass.first + pass.further <= pass.time);
                     let ends = read.len() + drafting.ahead().len();
                     prop_assert_eq!(sequence.next(), end(ends));
                     prop_assert!(ends <= CONTEXT.0 as usize);

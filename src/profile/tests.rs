@@ -1,8 +1,10 @@
+use super::decoding::Drafted;
 use super::glados::setup;
 use super::kernels::Part as PassPart;
 use super::machine::{Machine, Words};
 use super::reading::next;
 use super::{Options, Part, Weights, text};
+use crate::drafting::Pass;
 use crate::engine::Slots;
 use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal};
@@ -11,7 +13,9 @@ use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model_files;
 use crate::model_files::fixture::{model, spec};
 use crate::model_files::{ModelFiles, NumberFormat};
-use crate::stats::Board;
+use crate::payoff::Phase;
+use crate::replay::Step;
+use crate::stats::{Board, Milliseconds};
 use crate::tokens::TokenCount;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
@@ -257,6 +261,25 @@ fn a_drafter_is_told_apart_from_the_model() {
     assert_eq!((within.0, &within.1), (3, &layout));
     assert_eq!(within.2.as_ref().map(|of| of.0), Some(2));
     assert_eq!(within, apart(&alone, Some(&beside), None));
+}
+
+/// A pass with drafts is told with the time of the step that it began, past the steps of the drafts kept before it.
+#[test]
+fn a_pass_has_the_time_of_its_own_step() {
+    let steps = [10, 0, 0, 20, 30, 0].map(|time| Step {
+        phase: Phase::Answer,
+        time: Duration::from_millis(time),
+    });
+    let passes = [2, 0, 1].map(|kept| Pass {
+        kept,
+        ..Pass::default()
+    });
+    let told = Drafted::all(&passes, &steps);
+    let told: Vec<_> = (told.iter())
+        .map(|pass| (pass.milliseconds, pass.kept))
+        .collect();
+    let took = [(10.0, 2), (20.0, 0), (30.0, 1)];
+    assert_eq!(told, took.map(|(time, kept)| (Milliseconds(time), kept)));
 }
 
 /// The passes of an answer of any length fall into the prompt's read, the first step and the rest, none left over.

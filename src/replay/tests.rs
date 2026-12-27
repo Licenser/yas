@@ -1,5 +1,6 @@
 use super::{Hash, Logits, Replay, draft_everywhere, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
+use crate::drafting::Pass;
 use crate::gpu::own_of_each_architecture;
 use crate::logits::Needs;
 use crate::model::fixture::{
@@ -150,6 +151,15 @@ fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
         let drafted = hashed(model, drafts.as_ref(), &answer);
         assert!(drafted.drafts.read > 0, "{:?}", drafted.drafts);
         assert_eq!(drafted.hashes, first.hashes);
+        assert_eq!(first.passes, []);
+        let (drafts, passes) = (drafted.drafts, &drafted.passes);
+        let sum = |of: fn(&Pass) -> usize| passes.iter().map(of).sum::<usize>();
+        assert_eq!(passes.len(), drafts.steps);
+        assert_eq!(
+            (sum(|pass| pass.read), sum(|pass| pass.kept)),
+            (drafts.drafted, drafts.kept)
+        );
+        assert_eq!(passes.len() + drafts.kept, answer.len());
         let mut elsewhere = answer.clone();
         elsewhere[3] = another(answer[3]);
         let other = hashed(model, plain, &elsewhere);
