@@ -8,6 +8,7 @@
 #include "architecture.cuh"
 
 struct Turing {
+    using E4m3 = E4m3InSteps;
     static constexpr int ROWS = 128;
     // A copy lands as it is issued, so the ring holds the tile in use and the next.
     static constexpr int STAGES = 2;

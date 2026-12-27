@@ -5,6 +5,8 @@
 #include <concepts>
 #include <cstdint>
 
+#include "fp8.cuh"
+
 // An architecture: the shape of a block's tiles, how a block copies tiles into shared memory, how it loads
 // fragments of them and multiplies those on the tensor cores, and how a kernel stands to the one queued before it.
 template <typename Arch>
@@ -40,4 +42,6 @@ concept Architecture = requires(void* to, const void* from, int bytes, uint32_t 
     Arch::wait_for_previous();
     // Asking the L2 for the 128 bytes of weights around an address.
     Arch::prefetch(from);
+    // The conversions of 8-bit floats.
+    requires E4m3Conversions<typename Arch::E4m3>;
 };

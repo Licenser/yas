@@ -3,4 +3,5 @@
 #include "../ada.cuh"
 #include "../deepseek.cuh"
 
+FP8_KERNELS(Ada)
 ATTEND_TILES(Ada)

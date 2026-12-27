@@ -13,6 +13,7 @@
 // TODO: copy a tile into shared memory with one bulk copy (`cp.async.bulk`), as Aether's `dec_moe.cuh` does.
 // TODO: behind a flag, as it changes the numbers: sum in f16 on the tensor cores, as Aether's `stq_pair_common.cuh`.
 // TODO: behind that flag, multiply tokens rounded to FP8 with block scales, as Aether's `stq_prompt_mxfp8.cu` does.
+// TODO: take `E4m3InHardware`, which 9.0 has too, once Ada's tests of it have passed on a card.
 struct Blackwell : Ampere {
     // Lets the kernels launched as dependents of this one start once each of its blocks has asked for it or ended.
     __device__ __forceinline__ static void start_dependents() {

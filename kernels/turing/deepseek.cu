@@ -3,4 +3,5 @@
 #include "../turing.cuh"
 #include "../deepseek.cuh"
 
+FP8_KERNELS(Turing)
 ATTEND_TILES(Turing)

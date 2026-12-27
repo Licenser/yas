@@ -312,35 +312,13 @@ extern "C" __global__ void rope_rows(float* x, const float* rotations, int rows,
     at[1] = turned.y;
 }
 
-constexpr float FP8_MAX = 448.0f;
-
-// 2 to the power of the ceiling of the logarithm of a positive normal `x`, read off its bits.
-__device__ __forceinline__ float pow2_ceil(float x) {
-    const unsigned bits = __float_as_uint(x);
-    const unsigned up = (bits & 0x7fffffu) != 0 ? 1u : 0u;
-    return __uint_as_float((((bits >> 23) & 0xffu) + up) << 23);
-}
-
-// The e4m3 value nearest `x`, ties to even; magnitudes past 448 saturate. Each case is computed and one picked,
-// so that a warp does not diverge.
-__device__ __forceinline__ float e4m3(float x) {
-    const float magnitude = fabsf(x);
-    const unsigned bits = __float_as_uint(magnitude);
-    const float normal = __uint_as_float((bits + 0x7ffffu + ((bits >> 20) & 1u)) & ~0xfffffu);
-    // Below 2^-6 the steps are 2^-9, the spacing of floats from 2^14.
-    const float subnormal = (magnitude + 16384.0f) - 16384.0f;
-    const float rounded = magnitude >= FP8_MAX ? FP8_MAX : magnitude < 1.0f / 64.0f ? subnormal : normal;
-    return copysignf(rounded, x);
-}
-
-// One over a power of two `x`, read off its bits.
-__device__ __forceinline__ float pow2_inverse(float x) { return __uint_as_float((254u << 23) - __float_as_uint(x)); }
-
 // `value`, one of a block of 32 held one a lane, rounded to e4m3 by the power of two that fits the
 // block's largest magnitude under 448.
+// TODO: multiply by the scale's inverse, as the tiles do, and time that on each architecture.
+template <E4m3Conversions E4m3>
 __device__ __forceinline__ float fp8(float value) {
     const float scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), 1e-4f) * (1.0f / FP8_MAX));
-    return e4m3(fminf(fmaxf(value / scale, -FP8_MAX), FP8_MAX)) * scale;
+    return E4m3::nearest(E4m3::within(value / scale)) * scale;
 }
 
 // Keys' floats a thread of `finish_keys` holds.
@@ -349,9 +327,10 @@ constexpr int KEYS_HELD = 2;
 // Block (token): finishes the token's key row of `n` floats, at most KEYS_HELD a thread and a multiple of 32, in
 // `keys`: normed by `weight` as `norm_rows` does, its last `rope` floats turned by the token's row of `rotations` as
 // `rope_rows` does, rounded as `fp8_rows` does; also in f16 into the token's row of `halves`, unless null.
-extern "C" __global__ void __launch_bounds__(256)
-    finish_keys(float* __restrict__ keys, const float* __restrict__ weight, const float* __restrict__ rotations,
-                uint16_t* __restrict__ halves, int n, int rope, float eps) {
+template <Architecture Arch>
+__device__ __forceinline__ void finish_keys_block(float* __restrict__ keys, const float* __restrict__ weight,
+                                                  const float* __restrict__ rotations, uint16_t* __restrict__ halves,
+                                                  int n, int rope, float eps) {
     const int tail = n - rope;
     const size_t token = blockIdx.x;
     float* row = keys + token * n;
@@ -385,7 +364,7 @@ extern "C" __global__ void __launch_bounds__(256)
                                         : turn(partner, key, rotation[k].x, rotation[k].y, 1.0f);
             key = first ? turned.x : turned.y;
         }
-        key = fp8(key);
+        key = fp8<typename Arch::E4m3>(key);
         if (d < n) {
             row[d] = key;
             if (halves != nullptr) {
@@ -396,10 +375,11 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 // Rounds each block of 32 floats of `x`, `n` in all, to e4m3 as the host does. A warp a block.
-extern "C" __global__ void fp8_rows(float* x, size_t n) {
+template <Architecture Arch>
+__device__ __forceinline__ void fp8_rows_block(float* x, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
-        x[i] = fp8(x[i]);
+        x[i] = fp8<typename Arch::E4m3>(x[i]);
     }
 }
 
@@ -417,11 +397,6 @@ extern "C" __global__ void copy_columns(const float* from, int from_width, int f
 // The bytes of a row of `dim` values in 4 bits: `attention::fours` tells how they lie.
 __device__ __forceinline__ size_t fours_bytes(int dim) { return (dim / 2 + dim / 16 + 3) & ~3; }
 
-// The value of an e4m3 `code`.
-__device__ __forceinline__ float scale_of(unsigned code) {
-    return code < 8 ? static_cast<float>(code) / 512.0f : __uint_as_float((code << 20) + (120u << 23));
-}
-
 // The value of the lowest 4 bits of `code` times `scale`.
 __device__ __forceinline__ float four_of(unsigned code, float scale) {
     // Twice each magnitude, 4 bits each.
@@ -431,6 +406,7 @@ __device__ __forceinline__ float four_of(unsigned code, float scale) {
 
 // Values 4j .. 4j + 3 of row `row` of the keys a token attends to, numbered across `window` slots of a ring, then
 // the chunk's `tokens` rows, then the compressed rows.
+template <E4m3Conversions E4m3>
 __device__ __forceinline__ float4 key_values(const float* ring, const float* chunk, const uint8_t* compressed,
                                              unsigned window, unsigned tokens, unsigned row, int head_dim, int j) {
     if (row < window + tokens) {
@@ -440,7 +416,7 @@ __device__ __forceinline__ float4 key_values(const float* ring, const float* chu
     }
     const uint8_t* from = compressed + (row - window - tokens) * fours_bytes(head_dim);
     const unsigned codes = reinterpret_cast<const uint16_t*>(from)[j];
-    const float scale = scale_of(from[head_dim / 2 + j / 4]);
+    const float scale = E4m3::value(from[head_dim / 2 + j / 4]);
     return make_float4(four_of(codes, scale), four_of(codes >> 4, scale), four_of(codes >> 8, scale),
                        four_of(codes >> 12, scale));
 }
@@ -459,10 +435,11 @@ __device__ __forceinline__ size_t part_floats(int head_dim) { return static_cast
 // weight and weighted sum in `parts`, `most_parts` slots a token's head. A lane holds the dims 32
 // apart from its own.
 // TODO: turn the queries while they load, as attend_tiles does, in place of a launch of rope_rows before it.
-extern "C" __global__ void __launch_bounds__(256)
-    attend_part(float* parts, const float* queries, const float* ring, const float* chunk, const uint8_t* compressed,
-                int window, int tokens, const unsigned* lists, const int* counts, int stride, int part,
-                int most_parts, int heads, int head_dim, float scale) {
+template <Architecture Arch>
+__device__ __forceinline__ void attend_part_block(float* parts, const float* queries, const float* ring,
+                                                  const float* chunk, const uint8_t* compressed, int window,
+                                                  int tokens, const unsigned* lists, const int* counts, int stride,
+                                                  int part, int most_parts, int heads, int head_dim, float scale) {
     __shared__ __align__(16) float tile[TILE * MOST_DIMS];
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int begin = blockIdx.z * part, end = min(counts[token], begin + part);
@@ -486,7 +463,7 @@ extern "C" __global__ void __launch_bounds__(256)
         for (int i = threadIdx.x; i < here * head_dim / 4; i += blockDim.x) {
             const int k = i / (head_dim / 4), j = i % (head_dim / 4);
             reinterpret_cast<float4*>(tile)[k * (head_dim / 4) + j] =
-                key_values(ring, chunk, compressed, window, tokens, list[first + k], head_dim, j);
+                key_values<typename Arch::E4m3>(ring, chunk, compressed, window, tokens, list[first + k], head_dim, j);
         }
         __syncthreads();
         float scores[TILE];
@@ -571,10 +548,11 @@ struct HeadGroups {
 // Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, turned
 // back and, when `round`, rounded to e4m3, into `out` or, given `rows`, into plain int8 rows of `cols` values.
 // TODO: let merge_groups in attention.cuh write int8 rows too, in place of a launch that rounds after it.
-extern "C" __global__ void __launch_bounds__(256)
-    attend_merge(const __grid_constant__ HeadGroups out, const float* parts, const int* counts, int part,
-                 int most_parts, const float* sinks, const float* rotations, int heads, int head_dim, int rope,
-                 int round, uint8_t* rows, int cols) {
+template <Architecture Arch>
+__device__ __forceinline__ void attend_merge_block(const HeadGroups& out, const float* parts, const int* counts,
+                                                   int part, int most_parts, const float* sinks,
+                                                   const float* rotations, int heads, int head_dim, int rope,
+                                                   int round, uint8_t* rows, int cols) {
     constexpr int AHEAD = 16;
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int head = blockIdx.y * 8 + warp, d = 32 * blockIdx.z + lane;
@@ -631,7 +609,7 @@ extern "C" __global__ void __launch_bounds__(256)
         value = lane % 2 == 0 ? turned.x : turned.y;
     }
     if (round) {
-        value = fp8(value);
+        value = fp8<typename Arch::E4m3>(value);
     }
     if (rows == nullptr) {
         out.put(token, head, head_dim, d, value);
@@ -700,11 +678,12 @@ extern "C" __global__ void fp4_rows(float* x, size_t n) {
 
 // Rounds the rows of `x`, `width` floats each and `n` in all, into rows of `out` in 4 bits, as `attention::fours`
 // writes them: a scale for each 16 values. A thread a float.
-extern "C" __global__ void write_fours(uint8_t* out, const float* x, size_t n, int width) {
+template <Architecture Arch>
+__device__ __forceinline__ void write_fours_block(uint8_t* out, const float* x, size_t n, int width) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool inside = i < n;
     const float value = inside ? x[i] : 0.0f;
-    const float scale = e4m3(fmaxf(half_warp_max(fabsf(value)), FP4_MAX / 512.0f) / FP4_MAX);
+    const float scale = Arch::E4m3::nearest(fmaxf(half_warp_max(fabsf(value)), FP4_MAX / 512.0f) / FP4_MAX);
     const float rounded = e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX));
     const unsigned bits = __float_as_uint(rounded), magnitude = bits & 0x7fffffffu;
     // From 1 on the exponent and the first bit of the mantissa count up as the codes do.
@@ -721,8 +700,7 @@ extern "C" __global__ void write_fours(uint8_t* out, const float* x, size_t n, i
         row[d / 2] = static_cast<uint8_t>(four | next << 4);
     }
     if (d % 16 == 0) {
-        row[width / 2 + d / 16] = static_cast<uint8_t>(
-            scale < 1.0f / 64.0f ? static_cast<unsigned>(512.0f * scale) : (__float_as_uint(scale) >> 20) - (120 << 3));
+        row[width / 2 + d / 16] = static_cast<uint8_t>(Arch::E4m3::code(scale));
     }
 }
 
@@ -1011,9 +989,7 @@ struct TileAttention {
                 for (int k = 0; k < 4; k++) {
                     const int chunk = (4 * half + k) ^ u;
                     const uint32_t word = k == 0 ? words.x : k == 1 ? words.y : k == 2 ? words.z : words.w;
-                    // An e4m3 code after an f16's sign is 2^-8 of its value.
-                    const __half code = __ushort_as_half(((fours.scales[e] >> (8 * (chunk / 2))) & 0xff) << 7);
-                    const __half2 scale = __half2half2(__hmul(code, __ushort_as_half(0x5C00)));
+                    const __half2 scale = __half2half2(Arch::E4m3::half((fours.scales[e] >> (8 * (chunk / 2))) & 0xff));
                     const uint2 low = four_fours(word, scale), high = four_fours(word >> 16, scale);
                     *reinterpret_cast<uint4*>(to + at(j, 8 * u + chunk)) = make_uint4(low.x, low.y, high.x, high.y);
                 }
@@ -1176,12 +1152,7 @@ struct TileAttention {
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
                         // A power of two, so that multiplying by its inverse divides exactly.
                         const float scale = pow2_ceil(fmaxf(amax, 1e-4f) * (1.0f / FP8_MAX));
-                        const float inverse = pow2_inverse(scale);
-#pragma unroll
-                        for (int k = 0; k < 8; k++) {
-                            float& value = o[k / 2][k % 2];
-                            value = e4m3(fminf(fmaxf(value * inverse, -FP8_MAX), FP8_MAX)) * scale;
-                        }
+                        Arch::E4m3::round_eight(o, scale, pow2_inverse(scale));
                     }
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
@@ -1626,12 +1597,7 @@ __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t
         }
         if (round) {
             const float scale = pow2_ceil(fmaxf(largest(o), 1e-4f) * (1.0f / FP8_MAX));
-            const float inverse = pow2_inverse(scale);
-#pragma unroll
-            for (int k = 0; k < 8; k++) {
-                float& value = o[k / 2][k % 2];
-                value = e4m3(fminf(fmaxf(value * inverse, -FP8_MAX), FP8_MAX)) * scale;
-            }
+            Arch::E4m3::round_eight(o, scale, pow2_inverse(scale));
         }
         if (rows == nullptr) {
 #pragma unroll
@@ -1691,4 +1657,31 @@ __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t
              float* parts, int part, int most_parts) {                                                           \
         attend_tiles_block<Arch, HEADS>(out, queries, keys, compressed, own, lists, counts, stride, sinks,       \
                                         rotations, rope, heads, scale, round, parts, part, most_parts);          \
+    }
+
+// The kernels of every architecture that convert 8-bit floats, by the conversions of `Arch`.
+#define FP8_KERNELS(Arch)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        finish_keys(float* __restrict__ keys, const float* __restrict__ weight,                                  \
+                    const float* __restrict__ rotations, uint16_t* __restrict__ halves, int n, int rope,         \
+                    float eps) {                                                                                 \
+        finish_keys_block<Arch>(keys, weight, rotations, halves, n, rope, eps);                                  \
+    }                                                                                                            \
+    extern "C" __global__ void fp8_rows(float* x, size_t n) { fp8_rows_block<Arch>(x, n); }                      \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        attend_part(float* parts, const float* queries, const float* ring, const float* chunk,                   \
+                    const uint8_t* compressed, int window, int tokens, const unsigned* lists, const int* counts, \
+                    int stride, int part, int most_parts, int heads, int head_dim, float scale) {                \
+        attend_part_block<Arch>(parts, queries, ring, chunk, compressed, window, tokens, lists, counts, stride,  \
+                                part, most_parts, heads, head_dim, scale);                                       \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        attend_merge(const __grid_constant__ HeadGroups out, const float* parts, const int* counts, int part,    \
+                     int most_parts, const float* sinks, const float* rotations, int heads, int head_dim,        \
+                     int rope, int round, uint8_t* rows, int cols) {                                             \
+        attend_merge_block<Arch>(out, parts, counts, part, most_parts, sinks, rotations, heads, head_dim, rope,  \
+                                 round, rows, cols);                                                             \
+    }                                                                                                            \
+    extern "C" __global__ void write_fours(uint8_t* out, const float* x, size_t n, int width) {                  \
+        write_fours_block<Arch>(out, x, n, width);                                                               \
     }

@@ -3,4 +3,5 @@
 #include "../ampere.cuh"
 #include "../deepseek.cuh"
 
+FP8_KERNELS(Ampere)
 ATTEND_TILES(Ampere)

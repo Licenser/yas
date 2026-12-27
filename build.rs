@@ -369,13 +369,19 @@ fn kernels_in(binary: &Path, cuobjdump: &Path) -> BTreeSet<String> {
 }
 
 /// A Rust module named as the kernel source at `source`, with the module `module` made of it and
-/// a constant for each of `kernels` in it.
+/// a constant for each of `kernels` in it; one named `tests` is there for the tests alone.
 fn listed(source: &Path, module: &str, kernels: &BTreeSet<String>) -> String {
-    let name = source.file_stem().expect("a named kernel source").display();
+    let name = source.file_stem().expect("a named kernel source");
+    let only = if name == "tests" {
+        "#[cfg(test)]\n"
+    } else {
+        ""
+    };
     let mut module = format!(
-        "/// The kernels of `{}`.\npub mod {name} {{\nuse crate::kernels::{{Entry, Made, Module}};\n\
+        "/// The kernels of `{}`.\n{only}pub mod {} {{\nuse crate::kernels::{{Entry, Made, Module}};\n\
          static MODULE: Module = {module};\n",
-        source.display()
+        source.display(),
+        name.display()
     );
     for kernel in kernels {
         let constant = kernel.to_uppercase();

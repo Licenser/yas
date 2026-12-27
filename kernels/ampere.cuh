@@ -7,6 +7,7 @@
 #include "architecture.cuh"
 
 struct Ampere {
+    using E4m3 = E4m3InSteps;
     static constexpr int ROWS = 128;
     static constexpr int STAGES = 3;
     static constexpr bool CHUNKED_LEVELS = true;

@@ -1,3 +1,4 @@
+backend::ada::tests::every_float_converts_to_e4m3_as_in_steps
 deepseek41::attention::gpu::tests::lists_name_the_keys_the_window_holds
 deepseek41::attention::tests::chunks_attend_on_the_gpu_as_single_tokens
 deepseek41::hyper::tests::expansions_and_collapses_on_the_gpu_match_the_host

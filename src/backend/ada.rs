@@ -1,6 +1,9 @@
 //! Compute capability 8.9: Ampere's machine code, with the token counts measured on Ampere, and where asked for the
 //! kernels of its own module.
 
+#[cfg(test)]
+mod tests;
+
 use super::ampere::ATTEND_SHARED;
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
