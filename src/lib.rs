@@ -70,4 +70,5 @@ pub mod tokenizer;
 pub mod tokens;
 pub mod tools;
 pub mod variant;
+pub mod vision;
 pub mod weights;

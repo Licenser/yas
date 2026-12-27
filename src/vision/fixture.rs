@@ -1,0 +1,72 @@
+//! An image encoder made up for the tests: the parts of Qwen's, few and small, with random weights.
+
+use crate::model_files::fixture::{Drawing, model};
+use crate::model_files::{ModelFiles, NumberFormat, Value};
+use crate::vision::config::{ARCHITECTURE, Config};
+
+/// The settings of the made encoder. Counts and widths that mean different things are different numbers.
+fn metadata() -> Vec<(String, Value)> {
+    let colours = Value::Array(vec![Value::F32(0.5); 3]);
+    let settings = [
+        ("projector_type", Value::String("qwen3vl_merger".into())),
+        ("vision.projection_dim", Value::U32(128)),
+        ("vision.image_size", Value::U32(24)),
+        ("vision.patch_size", Value::U32(4)),
+        ("vision.embedding_length", Value::U32(64)),
+        ("vision.feed_forward_length", Value::U32(96)),
+        ("vision.block_count", Value::U32(3)),
+        ("vision.attention.head_count", Value::U32(8)),
+        ("vision.attention.layer_norm_epsilon", Value::F32(1e-6)),
+        ("vision.image_mean", colours.clone()),
+        ("vision.image_std", colours),
+        ("vision.spatial_merge_size", Value::U32(2)),
+    ];
+    let settings = settings.map(|(key, value)| (format!("{ARCHITECTURE}.{key}"), value));
+    let architecture = Value::String(ARCHITECTURE.into());
+    [("general.architecture".into(), architecture)]
+        .into_iter()
+        .chain(settings)
+        .collect()
+}
+
+/// The made encoder, the same every time.
+pub fn tiny() -> ModelFiles {
+    let metadata = metadata();
+    let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
+    let mut draw = Drawing::new(7);
+    let (dim, patch, joined) = (
+        config.dim,
+        config.patch,
+        config.dim * config.merge * config.merge,
+    );
+    for name in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+        draw.floats(name, &[patch, patch, 3, dim], -0.1..0.1);
+    }
+    draw.floats("v.patch_embd.bias", &[dim], -0.1..0.1);
+    draw.floats(
+        "v.position_embd.weight",
+        &[dim, config.grid * config.grid],
+        -1.0..1.0,
+    );
+    let norm = |draw: &mut Drawing, name: &str| {
+        draw.floats(&format!("{name}.weight"), &[dim], 0.5..1.5);
+        draw.floats(&format!("{name}.bias"), &[dim], -0.1..0.1);
+    };
+    let linear = |draw: &mut Drawing, name: &str, [cols, rows]: [usize; 2]| {
+        draw.matrix(&format!("{name}.weight"), NumberFormat::BF16, [cols, rows]);
+        draw.floats(&format!("{name}.bias"), &[rows], -0.1..0.1);
+    };
+    for l in 0..config.blocks {
+        let name = |part: &str| format!("v.blk.{l}.{part}");
+        norm(&mut draw, &name("ln1"));
+        linear(&mut draw, &name("attn_qkv"), [dim, 3 * dim]);
+        linear(&mut draw, &name("attn_out"), [dim, dim]);
+        norm(&mut draw, &name("ln2"));
+        linear(&mut draw, &name("ffn_up"), [dim, config.hidden]);
+        linear(&mut draw, &name("ffn_down"), [config.hidden, dim]);
+    }
+    norm(&mut draw, "v.post_ln");
+    linear(&mut draw, "mm.0", [joined, joined]);
+    linear(&mut draw, "mm.2", [joined, config.out]);
+    model(&metadata, &draw.tensors)
+}
