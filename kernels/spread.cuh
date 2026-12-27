@@ -44,13 +44,6 @@ __device__ __forceinline__ T global_at(const uint8_t* from, uint32_t at) {
     return *reinterpret_cast<const T*>(from + at);
 }
 
-// `__byte_perm` for selectors with no nibble past 7, which it masks at the cost of an instruction.
-__device__ __forceinline__ uint32_t pick_bytes(uint32_t low, uint32_t high, uint32_t selectors) {
-    uint32_t picked;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(picked) : "r"(low), "r"(high), "r"(selectors));
-    return picked;
-}
-
 // Eight ranks of two bits, a nibble each.
 __device__ __forceinline__ uint32_t to_nibbles(uint32_t ranks) {
     ranks = (ranks | ranks << 8) & 0x00FF00FF;

@@ -516,6 +516,13 @@ struct Q8F32Levels {
     }
 };
 
+// `__byte_perm` for selectors with no nibble past 7, which it masks at the cost of an instruction.
+__device__ __forceinline__ uint32_t pick_bytes(uint32_t low, uint32_t high, uint32_t selectors) {
+    uint32_t picked;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(picked) : "r"(low), "r"(high), "r"(selectors));
+    return picked;
+}
+
 // As `aligned_words` for bytes that may end their allocation: no word past them is read.
 template <int N>
 __device__ __forceinline__ void closing_words(const uint8_t* at, uint32_t (&out)[N]) {
