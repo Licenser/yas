@@ -195,6 +195,7 @@ impl Measured {
     }
 
     fn measure_anew(&mut self) {
+        // TODO: let new times push the old out: 0.5% less of DeepSeek's thinking time, 0.8% more after a sudden change (replay).
         self.plain = Timings::default();
         self.drafted.clear();
         self.measuring = Measuring::default();

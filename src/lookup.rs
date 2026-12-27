@@ -429,6 +429,7 @@ pub fn reading_ahead<R>(lookups: &[Lookup], work: impl FnOnce() -> R) -> R {
     {
         return work();
     }
+    // TODO: wake no reader while the page cache holds the rows: 0.1 to 0.2 ms a token less on DeepSeek; `mincore` takes 0.12.
     READ_AHEAD.in_place_scope_fifo(|scope| {
         // One job queues the reads, as waking the threads takes longer than a layer waits.
         scope.spawn_fifo(move |scope| match known {

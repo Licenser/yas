@@ -56,6 +56,7 @@ __device__ __forceinline__ uint32_t to_nibbles(uint32_t ranks) {
 // and the factor of those scales.
 
 // The N words of 2-byte aligned bytes at `at`, as the aligned words they lie in.
+// TODO: a form that loads 8 bytes at a time, for yas to time: 3 to 8% less on an RTX 2080 Ti, up to 14% more on an A40.
 template <int N>
 struct Words {
     uint32_t w[N];
@@ -946,6 +947,7 @@ __device__ __forceinline__ void spread_same_tokens(RowAt row_at, const uint8_t* 
     const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) * NoTables<Levels>::BYTES / 256,
                             0, 1};
     const uint32_t all = all_rows, staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
+    // TODO: time a row's first chunk decoded before this: up to 1.5 us a launch less or 4.7 more, by weight type and card.
     spread_stage<NoTables<Levels>, Int8Tokens>(InOrder{}, tokens, x, cols, staged_bytes);
     __syncthreads();
     typename Rows::Ahead ahead;
@@ -1020,6 +1022,7 @@ struct SpreadRowToStreams : SpreadRow<Levels> {
 SPREAD_ROW(q2_k, Q2KLevels)
 SPREAD_ROW(q3_k, Q3KLevels)
 SPREAD_ROW(q4_k, Q4KLevels)
+// TODO: a form by `Q5KPlainLevels`, for yas to time: up to 1.2 us less a launch of a few tokens on an A40 (DeepSeek).
 SPREAD_ROW(q5_k, Q5KLevels)
 SPREAD_ROW(q6_k, Q6KLevels)
 SPREAD_ROW(q8_0, Q8_0Levels)

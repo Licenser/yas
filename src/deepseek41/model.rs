@@ -382,6 +382,7 @@ pub(crate) fn room(config: &Config, most: TokenCount) -> Bytes {
 }
 
 /// The most tokens a pass through the model's blocks takes, as the server runs it.
+// TODO: longer where the card has room: 23,303 tokens 4% sooner in two than in three, short prompts 1.6% later by that room (A40).
 pub const PASS: TokenCount = TokenCount(8192);
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each

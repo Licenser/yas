@@ -15,6 +15,7 @@ __device__ __forceinline__ unsigned ordered(float value) {
 }
 
 // Values of a thread of `highest` that load at once.
+// TODO: time 16, and 4,096 values held in registers: 3,350 in 9.43 us for 10.68 on an A40, 1,000 tokens' 9% more on an RTX 2080 Ti.
 constexpr int HIGHEST_AHEAD = 8;
 
 // The values `values[place(i)]` as `ordered` gives them, for HIGHEST_AHEAD i from `from` on, `step` apart; `in` whether

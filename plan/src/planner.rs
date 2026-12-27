@@ -675,6 +675,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         let of = self.of;
         let Card { pool, up, .. } = of.cards[c];
         let before = |draft: &Self, expert| draft.card(expert).is_some_and(|card| card < c);
+        // TODO: move the card's own experts to better places too: at most 1.2% more picks on it on DeepSeek, none on Flash-Next.
         let wanted = (of.model.every()).filter(|&expert| {
             self.in_memory(expert) && !self.after.holds(pool, expert) && !before(self, expert)
         });

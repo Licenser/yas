@@ -249,6 +249,7 @@ impl<'a> Indexer<'a> {
         let gpu = kernels.gpu;
         let weights = self.weights.keys.as_ref().expect("a layer that compresses");
         let mut keys = weights.project.apply_on_gpu(gpu, latents)?;
+        // TODO: norm, turn and round these in one launch, and the queries and compressor's: 0.02 ms a token less (A40, calculated).
         let norm = (self.norm_on_gpu).get(gpu.ordinal(), || gpu.upload(&weights.norm))?;
         let norm = Norm::as_host(norm, self.norm_eps);
         kernels.rows.norm_rows(&mut keys, &norm)?;

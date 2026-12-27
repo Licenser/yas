@@ -160,6 +160,7 @@ impl Table {
         let gpu = kernels.gpu;
         let (count, hidden) = (picks.ids.len(), self.inner.rows());
         let steps = self.activation.inner();
+        // TODO: time both products and the activation in one launch: 0.1 ms a token less on Mistral 5 Nano by plain reads (A40).
         // SAFETY: the products write every float before the activation reads it.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(steps * count * hidden) }?;
         rows.picked(gpu, &self.inner, picks, steps, &mut hiddens)?;

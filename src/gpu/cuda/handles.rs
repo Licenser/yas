@@ -225,6 +225,7 @@ impl Queue {
 
     /// Has the work queued from now on run aside, after the work queued so far, unless the queue has
     /// yet to wait for work aside; whether it does.
+    // TODO: time a third stream for work forked beside work aside, which runs in turn.
     pub(crate) fn step_aside(&self) -> Result<bool, DriverError> {
         let Some(side) = self.1.as_deref().filter(|_| self.apart().is_none()) else {
             return Ok(false);

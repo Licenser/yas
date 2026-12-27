@@ -224,6 +224,7 @@ pub struct Drafting {
     /// How often copied drafts hit where all before them did, by the span of their match.
     copied: [Average; MATCHES.len()],
     /// The hits of each span of chances, and those the drafter said.
+    // TODO: keep first and later drafts apart where that foretells better: +2.4% tok/s on Qwen4-35B, others -0.1 to -5.2% (replay).
     trust: [Average; SPANS],
     /// The seconds that further drafts saved beyond their reading, by the span of the chance before.
     gains: [Average; SPANS],

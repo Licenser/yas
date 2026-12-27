@@ -18,6 +18,7 @@ constexpr int SCORE_TOKENS = 32, SCORE_KEYS = 128, SCORE_HEADS = 4, SCORE_DEPTH 
 // `heads` heads, the head's product with the key, below zero taken as zero, times the head's weight times
 // `scale`. Block (SCORE_KEYS keys, SCORE_TOKENS tokens) of 16 x 16 threads, a thread 2 tokens' heads by 8 keys, the next
 // columns copied while it multiplies; heads are whole blocks of SCORE_DEPTH values.
+// TODO: time f16 scores, those near the cut anew in f32: 7,000 keys 0.66 ms for 0.70, 14,183 keys 1.61 for 1.57 (A40).
 template <Architecture Arch>
 __device__ __forceinline__ void index_scores_block(float* scores, int stride, const float* queries,
                                                    const float* weights, const float* keys, int key_count, int tokens,

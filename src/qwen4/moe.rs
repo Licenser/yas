@@ -158,6 +158,7 @@ impl<'a> Moe<'a> {
         let shared = || self.shared.weighed_on_gpu(rows, read(), &ones);
         let gates = || kernels.shared_gates(x.floats(), &self.shared_gate);
         let router = self.routed.router();
+        // TODO: time all gates and ups in one launch, all downs in one: 0.033 ms less at most at one token, more at 4 (Qwen4-35B, A40).
         let (shared, gates, picking) = if order == Way::WithRoute && route.is_none() {
             let gates = gpu.fork(gates)?;
             let scores = router.scores_on_gpu(gpu, x.floats().into())?;
@@ -170,6 +171,7 @@ impl<'a> Moe<'a> {
             // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
             let ((shared, gates), picking) = gpu.beside(
                 || {
+                    // TODO: fork the gates at one token: 0.05 to 0.07 ms less on an A40, 0.1 to 0.12 on a 2080 Ti, more at 2 to 8.
                     let shared = shared()?;
                     // Queued, not beside the experts, the launch takes an A40 longer than the write takes to make them.
                     // TODO: queue it from 4 tokens on, for the read to add the write: 0.9 to 1.5 us a layer less by an A40's sums.

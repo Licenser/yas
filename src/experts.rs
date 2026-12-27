@@ -1266,6 +1266,7 @@ impl Weighed {
         let rounded = values.len() > picks;
         assert!(values.len() == picks << u32::from(rounded), "one a pick");
         values.extend(order);
+        // TODO: give one token's as launch parameters instead: at most 0.09 ms a token less on DeepSeek (A40).
         // TODO: copy a long pass's beside the work, about 460 KB at 7,172 tokens of 8 picks.
         let sent = gpu.upload(&values)?;
         Ok(Self {
@@ -1952,6 +1953,7 @@ impl<'a> Moe<'a> {
             }
             Ok::<_, GpuError>(())
         };
+        // TODO: queue the routed experts beside the shared one, as Qwen4 does: under 0.1 ms a token less (DeepSeek, calculated).
         let mut out = match (shared, &self.shared) {
             (Some(out), _) => out,
             (None, Some(shared)) => shared.alone_on_gpu(kernels, x)?,
@@ -2117,6 +2119,7 @@ impl<'a> Moe<'a> {
         let out_rows = &mut products.slice_mut(..);
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
+        // TODO: let DeepSeek's next `hyper_post_parts` add them: 0.12 ms a token less, 0.06 with drafts (A40, calculated).
         kernels.add_picks(&products, &sent.picks(), out, count)
     }
 
@@ -2190,6 +2193,7 @@ impl<'a> Moe<'a> {
         for _ in &steps {
             inner_rows.extend_from_slice(&picks.rows);
         }
+        // TODO: ask for these before the routes are back: the calls take 17 ms of Flash-Next's read of 7,161 tokens (A40, traced).
         // Buffers of one size whatever the count, so the pool takes back the same blocks, each
         // let go once read.
         // SAFETY: the products write the first `count` rows of each step; only those are read.
@@ -2281,6 +2285,7 @@ impl<'a> Moe<'a> {
             .map(|group| (*group, in_memory(group[0].0)))
             .collect();
         // With every expert on the host the crew adds up their products too.
+        // TODO: let the crew add another card's sums too: 0.2 ms less of a drafted DeepSeek pass of 30 (calculated).
         let whole = !held.is_empty() && held.len() == groups.len();
         let (out, fresh) = match out {
             Sums::Onto(out) => (out, false),
@@ -2422,6 +2427,7 @@ impl<'a> Moe<'a> {
         if held.is_empty() {
             return Ok(InMemory::none(beside()));
         }
+        // TODO: read the next layer's likely ones ahead: 0.4 ms a token less on long DeepSeek prompts with drafts, 0.3 more on short.
         let landed = Landed::of(x);
         let added = !adds.is_empty();
         let mut steps = steps_of(held);
@@ -2985,6 +2991,7 @@ fn by_token(by_row: &[f32], rows: usize, tokens: usize) -> Vec<f32> {
 }
 
 /// An expert, a token that picked it, and the weight of its output for the token.
+// TODO: hold both numbers in 32 bits, half the bytes to sort: at most 3 ms less of Qwen4-35B's read of 7,172 tokens.
 type Pick = (ExpertId, usize, f32);
 
 /// Every token's picks of `routes`, a token's together, the tokens in order.

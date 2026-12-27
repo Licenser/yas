@@ -247,6 +247,7 @@ impl Picked {
     }
 
     /// The rounds of a block: one, but for one token's last picks so many that longer work starts beside them.
+    // TODO: time several for 2 to 4 tokens' downs: a layer 2.1 us less at 2, 10 at 4 on an A40, 3.4 to 3.9 at 2 on an RTX 2080 Ti.
     fn rounds(self) -> u32 {
         let last = self.tokens == 1 && !self.awaited;
         let Some(multiprocessors) = self.aside.filter(|_| last) else {
@@ -282,6 +283,7 @@ impl Picked {
             RUN
         };
         let shared = tables + count / self.per_row * Sums::Single.staged_bytes(cols) + noted;
+        // TODO: time two lanes for 640 columns: Flash-Next's downs 0.06 ms a pass less without drafts, 0.2 more with three (A40).
         let narrow = !cols.is_multiple_of(64 * 8);
         let lanes = if narrow { 4 } else { 8 };
         (cols.is_multiple_of(64 * lanes)

@@ -31,6 +31,7 @@ pub struct Tuners {
 impl Tuners {
     /// The rule of `phase`.
     pub fn of(&mut self, phase: Phase) -> &mut Payoff {
+        // TODO: start the answer's from how the reply's thinking drafted: 0.1% less time a token at most on DeepSeek (A40, replay).
         match phase {
             Phase::Thinking => &mut self.thinking,
             Phase::Answer => &mut self.answer,
@@ -206,6 +207,8 @@ impl Payoff {
     /// What steps of up to `most` drafts take, as `foreseen` or else as measured, and what the drafter does.
     fn costs(&self, most: usize, foreseen: Option<&StepCosts>) -> Option<(StepCosts, Drafter)> {
         let measured = &self.measured;
+        // TODO: correct each by its steps' times: Flash-Next 1% sooner behind a long prompt, 2% later behind a short one (A40).
+        // TODO: go by the drafted steps' times once known: 1.1 to 1.7% more tok/s on Flash-Next, -0.1 to 1.2% on DeepSeek (replay).
         if let Some(foreseen) = foreseen {
             return Some((foreseen.up_to(most), measured.drafter()?));
         }

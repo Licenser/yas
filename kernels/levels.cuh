@@ -443,6 +443,7 @@ struct Q6KLevels {
 // Q6_K for steps whose 64 columns lie in a warp's neighbouring lanes, an even step first: of the bytes that hold both
 // steps' levels, each lane loads one half and gives its neighbour the levels it needs.
 // TODO: pair the lanes of Q6_K's one-token products too, and those of Q5_K, Q3_K and Q2_K, whose steps share bytes.
+// TODO: time them in a few tokens' products: 417 MB at 4 tokens in 64 us less of 936 on an RTX 2080 Ti, 512 columns in 1.7 more.
 struct Q6KPairedLevels : Q6KLevels {
     // The scales' halfwords, then what `load_around` gives of two runs of low bits and one of high bits.
     using Words = uint32_t[21];
@@ -697,6 +698,7 @@ __device__ __forceinline__ int doubled_less(uint32_t levels, uint32_t less) {
 }
 
 // S8_K's levels are its bytes, with a scale to each 64.
+// TODO: time them at multiples of 16 bytes, 3.8% more memory: 8.38 ms for 8.78 on an A40, 19.36 for 18.77 on an RTX 2080 Ti.
 struct S8KLevels {
     using Block = BlockS8_K;
     static constexpr int VALUES = 256;

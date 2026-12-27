@@ -320,6 +320,7 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot order the work, and the closures' own errors.
+    // TODO: time launches of 42 or more blocks in at most 224 threads: larger ones hold up what runs beside, a mixer 7.6 us (A40).
     pub fn beside<S, M>(
         &self,
         side: impl FnOnce() -> Result<S, GpuError>,

@@ -929,6 +929,7 @@ impl<'a> Drafter<'a> {
             output: None,
             coefficients: gpu.upload(&first_alone(tokens, COEFFICIENTS))?,
         };
+        // TODO: capture each stage's launches into a graph: at most 0.09 ms a token less before the capturing (A40, calculated).
         for stage in &self.stages {
             let vectors = &on_gpu.attention[stage.layer];
             let attend = |x: Tokens| {
@@ -1236,6 +1237,7 @@ fn markov_on_gpu(
         if !reads_last(plan, &confidence) {
             break;
         }
+        // TODO: look the row up on the card, to wait for it once a draft: 0.05 ms a token less for 66 MB there (A40, calculated).
         let embedded = gpu.upload(&joined[dim..])?;
         previous = if let Some(exact) = &mut exact {
             exact.likeliest(kernels, &logits, i, &embedded)?

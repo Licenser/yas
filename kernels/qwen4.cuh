@@ -1165,6 +1165,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});                               \
     }
 
+// TODO: kernels for at most 2 tokens, for yas to time: a read of 2 in 13.81 us for 14.27 on an A40 (Qwen4-35B).
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
@@ -1890,6 +1891,7 @@ __device__ __forceinline__ void hyper_read_routed_few(
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
 // with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds
 // a block's output, weighted by 2 sigmoid of the stream's injection, from `rank` on in `projected`, over `copies`.
+// TODO: a stream a lane: 0.02 ms a token less on Qwen4-35B in Q8_0, in Q5_K 0.18 and in Q4_K 0.1 on an RTX 2080 Ti (calculated).
 template <typename Levels>
 __device__ __forceinline__ void hyper_write_out(float* __restrict__ streams, const typename Levels::Block* w,
                                                 const uint8_t* x, const float* __restrict__ projected, int rows,

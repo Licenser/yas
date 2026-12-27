@@ -292,6 +292,7 @@ fn even_warps(rows: usize, blocks: u32, most: Warps) -> Warps {
 /// The launches that give `pieces` with up to `most_rows` rows staged by a block: one, where it
 /// holds them all in as few groups as that takes, or several filled in turn.
 fn launches(pieces: &[Piece], most_rows: usize) -> Vec<Launch> {
+    // TODO: time more groups, each staging its own tokens: 0.08 ms less a drafted step for DeepSeek's `out_a` (A40, calculated).
     let groups = (1..=pieces.len()).filter(|&groups| pieces.len().is_multiple_of(groups));
     if let Some(launch) = { groups }.find_map(|g| Launch::grouped(pieces, g, most_rows)) {
         return vec![launch];
@@ -334,6 +335,7 @@ impl Gpu {
     /// tokens in all: from two on, and one where two rows fill a warp's lanes.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
         // TODO: have yas time these launches both ways, as `Gpu::choose` does one matrix's.
+        // TODO: one token too where a row takes a warp: DeepSeek's shared gate and up in 30.4 us for 32.6 on an A40.
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
@@ -505,6 +507,7 @@ impl Gpu {
         runs: usize,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
+        // TODO: time blocks of as many warps as fill each round evenly, as `in_even_warps` gives other matrices.
         let config = LaunchConfig {
             grid_dim: (self.multiprocessors, 1, 1),
             block_dim: (THREADS, 1, 1),

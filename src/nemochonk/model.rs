@@ -809,6 +809,7 @@ impl<'a> Model<'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, rows, width) = (self.gpu, &self.kernels.rows, next.head.width());
+        // TODO: time it captured into graphs, and Qwen4's: 138.2 us a draft for 149.5 on an A40, 160.7 for 159.5 on an RTX 2080 Ti.
         let streams = self.next_streams(next, given, read, kept)?;
         // TODO: read the tokens before the last in the last one's launches.
         let (before, last) = next_token::split_last(gpu, streams, width)?;

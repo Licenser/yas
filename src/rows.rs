@@ -1237,6 +1237,7 @@ impl<'g> RowKernels<'g> {
         let threads = hidden / ACTIVATED_AT_ONCE;
         // TODO: activate in the launch of the product before it where a pass has few tokens.
         let launched = named.map_or(rows, View::len);
+        // TODO: time blocks of 128 threads: a row of 4,096 0.16 us less on an A40 and a 2080 Ti, there 2,048 rows 5% more.
         let config = blocks((launched, threads.div_ceil(THREADS as usize)));
         let (function, limit) = match activation {
             Activation::SwiGlu { limit } => (&self.functions.activate, limit),

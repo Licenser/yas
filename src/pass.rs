@@ -128,6 +128,7 @@ pub fn run<'a, L: Layers<'a>>(
     graphs: Option<&mut Vec<Graph>>,
 ) -> Result<(), GpuError> {
     // The first layer is queued as it is, so that the GPU starts at once.
+    // TODO: time it captured too: up to 0.35% less of Qwen4-35B's passes without drafts, 0.4% more of those with (A40).
     let mut graphs = graphs.into_iter().flatten().skip(1);
     let mut captured = None;
     for layer in 0..layers.count() {
@@ -144,6 +145,7 @@ pub fn run<'a, L: Layers<'a>>(
             return layers.keep(layer);
         }
         let started = match captured.take() {
+            // TODO: launch it early, behind a word the host sets: 0.2 ms less of a drafted DeepSeek pass of 30 (A40, calculated).
             Some((started, graph)) => {
                 gpu.launch(graph)?;
                 started

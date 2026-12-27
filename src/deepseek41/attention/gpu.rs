@@ -236,6 +236,7 @@ impl Attention<'_> {
             let picked = reach.and(picks).map(GpuLists::picked);
             kernels.key_lists(picked, start, tokens, ring)
         };
+        // TODO: time both first products in one launch: 0.1 ms a token less at one (calculated), 2.2 us at 2, more from 3 on (A40).
         // The low-rank queries start first: the pass waits for the queries the longest.
         let low_rank = gpu.fork(|| self.low_rank_on_gpu(kernels, vectors, x))?;
         let keys = gpu.fork(|| {

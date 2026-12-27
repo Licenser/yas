@@ -1570,6 +1570,7 @@ __device__ __forceinline__ uint32_t last_posted(Posted* sums, int head, int valu
 
 // Stages the `ROWS` rows of `WIDTH` f16 at `from` to rows `APART` bytes apart at `to`, a thread of the `THREADS`
 // 16 bytes of every row that many threads stage at once.
+// TODO: time a loop over the rows: Qwen4-35B's 7,168 tokens in 1,499 us for 1,519 on an A40, 3,261 for 3,019 on an RTX 2080 Ti.
 template <Architecture Arch, int ROWS, int WIDTH, int APART, int THREADS>
 __device__ __forceinline__ void stage_rows(unsigned char* to, const __half* from) {
     constexpr int PIECES = WIDTH / 8, AT_ONCE = THREADS / PIECES;
@@ -1801,6 +1802,7 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
                 }
             }
         }
+        // TODO: load it into registers meanwhile, here and in `delta_chunks`: 1,024 tokens in 535 us for 578 (Qwen4-35B, 2080 Ti).
         if (STAGES == 1 && c + 1 < chunks) {
             __syncthreads();
             stage(c + 1);

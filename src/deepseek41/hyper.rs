@@ -312,6 +312,7 @@ pub fn expand_and_collapse(
 
 /// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread of its
 /// `PART_WARPS` warps.
+// TODO: time fewer for one token, for more blocks: at most 0.02 ms a token less on an A40.
 const PART_COLUMNS: usize = 128;
 
 /// Most tokens a block of `hyper_post_parts` takes, the kernels' `PART_RUN`.
@@ -356,6 +357,7 @@ impl Step<'_> {
     /// As [`expand_and_collapse`] does, when `next`'s projection is not on the kernels' GPU, and
     /// when rows to round are not whole groups of 32.
     // TODO: take so many of a long pass's tokens at once, as Qwen4's reads do, for yas to time.
+    // TODO: time a token's launches as one with grid barriers, as Qwen4's read is, where that took 7.11 ms a token for 7.26 (A40).
     pub fn mix_beside<T>(
         &self,
         output: Option<&Slice<f32>>,

@@ -144,6 +144,8 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
 // Steps of 32 columns a lane loads at once in a warp of `N` tokens, so that a row waits for its loads once a batch.
 // TODO: time the batches on Ada and Blackwell cards: timed with `matrix_bf16_few` on an A40 and a 2080 Ti.
 // TODO: time batches of their own for f32: `matrix_f32_few` is up to 8% (A40), 20% (2080 Ti) behind `matrix_f32`.
+// TODO: time BF16 rows copied ahead to shared memory at 1 and 2 tokens: 256 x 5,120 in 6.78 us for 7.40 (Mistral 5 Nano, A40).
+// TODO: have yas time 32 for one token: BF16 33 us a pass less on an RTX 2080 Ti, 5 on an A40 (Mistral 5 Nano).
 template <int N>
 constexpr int BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
 // Tokens of a warp of `N` whose inputs a lane loads before their products, timed with the batches.
@@ -1956,6 +1958,7 @@ struct Q4_1Levels {
     static constexpr bool MINIMUMS = true;
     static constexpr int ROWS = 2;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        // TODO: time two loads of 16 bytes and one of 8: experts 2 to 4% sooner on an A40, 1 to 11% later on an RTX 2080 Ti.
         // Two blocks are 40 bytes and a row holds whole pairs, so the pair is 8-aligned.
         const uint2* words = reinterpret_cast<const uint2*>(blocks + col / 32);
         uint2 w[5];
@@ -2526,11 +2529,13 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     // The tokens and rows of this warp's outputs.
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
     const size_t row_bytes = int8_row_bytes(cols);
+    // TODO: time rows looked up once a block: 1 to 15% less for a prompt's experts on an A40, of which `copy_16` gives a part.
     auto x_row = [&](int token) { return x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * row_bytes; };
     const int decoded_row = threadIdx.x / 2, half = threadIdx.x % 2;
     const typename Levels::Block* blocks =
         w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / Levels::VALUES);
     float acc[M_TILES][N_TILES][4] = {};
+    // TODO: time a step loaded while the last multiplies: downs in Q5_K, IQ4_NL and Q2_0 12 to 17% less, in Q6_K 11% more (A40).
     for (int step = first_step; step < last_step; ++step) {
         for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
             const int r = i / 8, chunk = i % 8;
@@ -2791,6 +2796,7 @@ struct OneRow {
 
 // Which of the `count` picks name the matrix that pick `pick` does, in order, into `same`, and how many do, at most
 // `FEW_TOKENS`; none where one before `pick` does.
+// TODO: find them by two votes: with one table of addresses, 0.14 to 0.2 ms a pass less at 2 to 4 tokens (Mistral 5 Nano, A40).
 __device__ __forceinline__ int same_picks(const unsigned* picks, int count, int pick, int (&same)[FEW_TOKENS]) {
     const unsigned named = picks[pick];
     int found = 0;
@@ -2822,6 +2828,8 @@ constexpr int PACKED_TOKENS = 4;
 
 // The products of the block's rows of `w` with the int8 rows of the first `count` of `picks`, each into its pick's
 // `rows` floats of `out`.
+// TODO: skip the turns that a row leaves empty: at most 0.01 ms a token less for Mistral 5 Nano's picks on an A40.
+// TODO: time a walk made for the rows' lengths: Mistral 5 Nano's picks 0.014 ms a token less beside its mixer, 0.04 alone (A40).
 template <typename Levels, int TOKENS>
 __device__ __forceinline__ void packed_products(const typename Levels::Block* w, const int (&picks)[PACKED_TOKENS],
                                                 int count, const uint8_t* x, float* out, int rows, int cols,

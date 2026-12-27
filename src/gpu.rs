@@ -223,6 +223,7 @@ fn runs<'m, 'a>(matrices: &'m [&'a GpuMatrix]) -> impl Iterator<Item = &'m [&'a 
 }
 
 /// Blocks that `kernel`, a single-token int8 kernel, takes for `rows` rows of `cols` columns.
+// TODO: time few blocks of several rounds: DeepSeek's `out_b` 52.8 us for 57.7, `q_b` 1.4 more alone, 4.3 less beside others (A40).
 fn single_blocks(kernel: &Kernel, rows: usize, cols: usize) -> u32 {
     let rows = u32::try_from(rows).expect("rows fit in u32");
     rows.div_ceil(single_block_rows(kernel, cols))
@@ -236,6 +237,7 @@ fn single_block_rows(kernel: &Kernel, cols: usize) -> u32 {
 
 /// Lanes a row of `cols` columns takes in the single-token int8 kernels, as `single_lanes` in
 /// `kernels/levels.cuh` gives them.
+// TODO: time two rows a warp where its last step idles: 0.05 ms a token less for DeepSeek's Q8_0 downs (A40, calculated).
 fn single_lanes(cols: usize) -> usize {
     let steps = cols / 64;
     if steps < 32 && steps.is_power_of_two() {
@@ -337,6 +339,7 @@ const LANDED: Waits = Waits::Awake;
 const LANDING: usize = 4 << 10;
 
 /// Rows a block of a matrix kernel computes, a warp each.
+// TODO: have yas time 4 in one-token passes: BF16 36 us a pass less on an A40, 15 more on an RTX 2080 Ti (Mistral 5 Nano).
 const ROWS_PER_BLOCK: u32 = 8;
 
 /// Tokens a warp of a matrix kernel multiplies at once, the kernels' `TOKENS` and `FLOAT_TOKENS`.
@@ -5424,6 +5427,7 @@ fn tiles_of(each: u32, rows: usize, tokens: usize) -> usize {
 
 /// Index in [`TILE_TOKENS`] of the smallest tile whose tiles number at most `multiprocessors`, else of the largest.
 // TODO: time the tiles' sizes on Ada, Blackwell and OpenCL cards: this is timed on an A40 and a 2080 Ti.
+// TODO: have yas time them: a router's 256 tokens by 64 180 us for 188 on a 2080 Ti, `down`'s 192 187 for 146 on an A40.
 fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
     (TILE_TOKENS.iter())
         .rposition(|&each| tiles_of(each, rows, tokens) <= multiprocessors)
