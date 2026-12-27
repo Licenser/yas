@@ -172,7 +172,7 @@ fn a_machine_is_told_by_its_kinds_of_cores() {
     write("proc/sys/kernel/osrelease", "7.0.0-48-built-by-me\n");
     write(
         "proc/cpuinfo",
-        "processor\t: 0\nmodel name\t: A CPU @ 3 GHz\nflags\t\t: fpu avx2 f16c\n",
+        "processor\t: 0\nmodel name\t: A CPU @ 3 GHz\nflags\t\t: fpu avx2 f16c avx512vbmi avx512_vbmi2\n",
     );
     write("proc/meminfo", "MemTotal:       1024 kB\n");
     fs::create_dir_all(root.path().join("sys/devices/system/node/node0")).unwrap();
@@ -195,7 +195,10 @@ fn a_machine_is_told_by_its_kinds_of_cores() {
     assert_eq!(told["system_version"], "26.04");
     assert_eq!(told["kernel"], "7.0.0");
     assert_eq!(told["cpu"], "A CPU @ 3 GHz");
-    assert_eq!(told["instruction_sets"], json!(["avx2", "f16c"]));
+    assert_eq!(
+        told["instruction_sets"],
+        json!(["avx2", "f16c", "avx512vbmi"])
+    );
     assert_eq!(told["memory_nodes"], 1);
     assert_eq!(told["memory_bytes"], 1 << 20);
     let cores = |count, khz, threads, sharing| json!({"count": count, "most_khz": khz, "threads": threads, "cache_bytes": 16 << 20, "cores_a_cache": sharing});

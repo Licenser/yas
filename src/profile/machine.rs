@@ -24,7 +24,7 @@ const SETS: [&str; 17] = [
     "avx512_vnni",
     "avx512_bf16",
     "avx512_fp16",
-    "avx512_vbmi",
+    "avx512vbmi",
     "amx_int8",
     "amx_bf16",
     "asimddp",
