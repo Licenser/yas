@@ -54,6 +54,8 @@ struct Told {
 struct Cpus {
     engine: Cpu,
     crew: Vec<Cpu>,
+    /// All that the process may use but those of the engine thread's core.
+    elsewhere: Vec<Cpu>,
 }
 
 impl Cpus {
@@ -83,9 +85,16 @@ impl Cpus {
         cores.sort_by_key(|core| (Reverse(core.speed), core.cpu));
         let mut cpus = cores.into_iter().map(|core| core.cpu).take(most.max(1));
         let engine = cpus.next()?;
+        let core = |cpu| {
+            told.iter()
+                .find(|told| told.cpu == cpu)
+                .map(|told| told.core)
+        };
+        let elsewhere = told.iter().filter(|told| Some(told.core) != core(engine));
         Some(Self {
             engine,
             crew: cpus.collect(),
+            elsewhere: elsewhere.map(|told| told.cpu).collect(),
         })
     }
 }
@@ -114,6 +123,8 @@ struct Engine {
     crew: Crew,
     /// The crew's CPUs.
     others: Vec<Cpu>,
+    /// [`Cpus::elsewhere`].
+    elsewhere: Vec<Cpu>,
 }
 
 impl Engine {
@@ -122,6 +133,7 @@ impl Engine {
             cpu: Some(cpus.engine),
             crew: Crew::new(&cpus.crew),
             others: cpus.crew.clone(),
+            elsewhere: cpus.elsewhere.clone(),
         }
     }
 }
@@ -138,6 +150,7 @@ fn engine() -> &'static Engine {
                 cpu: None,
                 crew: Crew::new(&[]),
                 others: Vec::new(),
+                elsewhere: Vec::new(),
             }
         }
     })
@@ -173,14 +186,24 @@ pub fn keep_engine_core() {
 /// Has the calling thread run on the crew's cores, where there are any, so that the engine thread, which
 /// may have started it, goes on beside it.
 pub fn leave_engine_core() {
-    let others = &engine().others;
-    if others.is_empty() {
+    run_on(&engine().others);
+}
+
+/// As [`leave_engine_core`], also on the CPUs that the crew's cores have beside its threads: the system finds one
+/// that no thread of the crew works on, so that jobs go on too.
+pub fn leave_engine_threads() {
+    run_on(&engine().elsewhere);
+}
+
+/// Has the calling thread run on `cpus`, where there are any.
+fn run_on(cpus: &[Cpu]) {
+    if cpus.is_empty() {
         return;
     }
     // SAFETY: a set of no CPUs is all zeros, and the call only reads it.
     let left = unsafe {
         let mut set: libc::cpu_set_t = mem::zeroed();
-        for cpu in others {
+        for cpu in cpus {
             libc::CPU_SET(cpu.0, &mut set);
         }
         libc::sched_setaffinity(0, size_of_val(&set), &raw const set)

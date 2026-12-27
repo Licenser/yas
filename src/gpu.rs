@@ -5,6 +5,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+mod clocks;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
 mod experts_few;
@@ -27,6 +28,7 @@ mod tiles;
 mod values;
 mod worked;
 
+pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watch, Watts};
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
 pub use formed::Formed;
@@ -3506,6 +3508,15 @@ impl Gpu {
             driver,
             build: self.backend().product(WeightType::Q8_0).build().to_owned(),
         })
+    }
+
+    /// What tells of the GPU's clocks and power, where something does.
+    fn teller(&self) -> Option<clocks::Teller> {
+        on_api!(Api = &self.api =>
+            Cuda(device) { device.managed().map(clocks::Teller::Nvml) }
+            // TODO: ask Intel's GPUs through Level Zero's Sysman, once there is a card to test it on.
+            OpenCl(_card) { None }
+        )
     }
 
     /// How many GPUs the machine has.

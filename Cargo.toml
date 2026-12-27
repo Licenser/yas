@@ -21,6 +21,7 @@ libc = "0.2.191"
 memmap2 = "0.9.12"
 minijinja = { version = "3.1.0", features = ["serde", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+nvml-wrapper = { version = "0.13.0", optional = true }
 pastey = "0.2.3"
 probe = { version = "0.5.2", optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
@@ -45,7 +46,7 @@ yas-plan = { path = "plan", default-features = false }
 [features]
 default = ["cuda"]
 # NVIDIA's GPUs through CUDA; building its kernels takes nvcc.
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:nvml-wrapper"]
 # Intel's GPUs through OpenCL; building its kernels takes a C compiler.
 arc = []
 # Kernels of their own for NVIDIA's GPUs of compute capability 12, the 50 series.

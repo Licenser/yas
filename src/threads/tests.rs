@@ -1,4 +1,6 @@
-use super::{Cpu, Cpus, Crew, Told, engine, keep_engine_core, leave_engine_core};
+use super::{
+    Cpu, Cpus, Crew, Told, engine, keep_engine_core, leave_engine_core, leave_engine_threads,
+};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -37,7 +39,7 @@ fn the_engine_thread_keeps_the_fastest_core() {
 /// This machine tells its CPUs, and the engine's are among those the process may use.
 #[test]
 fn the_machine_tells_its_cpus() {
-    let Cpus { engine, crew } = Cpus::of_machine().unwrap();
+    let Cpus { engine, crew, .. } = Cpus::of_machine().unwrap();
     let allowed: Vec<usize> = (core_affinity::get_core_ids().unwrap().iter())
         .map(|core| core.id)
         .collect();
@@ -45,25 +47,30 @@ fn the_machine_tells_its_cpus() {
 }
 
 /// A thread that the engine thread starts runs on the crew's cores once it has left the engine's, where
-/// there are any.
+/// there are any, and on all of their CPUs where it asks for them.
 #[test]
 fn a_thread_the_engine_starts_leaves_its_core() {
     let allowed = || cpus_of(&core_affinity::get_core_ids().unwrap());
     let started = thread::spawn(move || {
         keep_engine_core();
-        let left = thread::spawn(move || {
-            leave_engine_core();
-            allowed()
+        let left = [leave_engine_core, leave_engine_threads].map(|leave| {
+            let left = thread::spawn(move || {
+                leave();
+                allowed()
+            });
+            left.join().unwrap()
         });
-        (allowed(), left.join().unwrap())
+        (allowed(), left)
     });
-    let (kept, mut left) = started.join().unwrap();
+    let (kept, left) = started.join().unwrap();
     let engine = engine();
     assert_eq!(kept, engine.cpu.into_iter().collect::<Vec<_>>());
-    let mut others = engine.others.clone();
-    left.sort();
-    others.sort();
-    assert!(others.is_empty() || left == others);
+    for (mut left, of) in left.into_iter().zip([&engine.others, &engine.elsewhere]) {
+        let mut of = of.clone();
+        left.sort();
+        of.sort();
+        assert!(of.is_empty() || left == of);
+    }
 }
 
 /// The CPUs of up to 16 cores of one or two siblings, numbered together or apart, some of them
@@ -93,7 +100,12 @@ proptest! {
     #[test]
     fn one_cpu_per_core_the_process_may_use(told in topology(), most in 1_usize..20) {
         let cores: BTreeSet<Cpu> = told.iter().map(|told| told.core).collect();
-        let Some(Cpus { engine, crew }) = Cpus::among(&told, most) else {
+        let Some(Cpus {
+            engine,
+            crew,
+            elsewhere,
+        }) = Cpus::among(&told, most)
+        else {
             prop_assert!(told.is_empty());
             return Ok(());
         };
@@ -108,6 +120,8 @@ proptest! {
         }
         let lowest = |told: &&Told| told.core == taken[0].core;
         prop_assert_eq!(told.iter().filter(lowest).map(|told| told.cpu).min(), Some(engine));
+        let apart = told.iter().filter(|told| !lowest(told)).map(|told| told.cpu);
+        prop_assert_eq!(elsewhere, apart.collect::<Vec<_>>(), "all but the engine's core");
     }
 }
 

@@ -3,6 +3,7 @@
 mod graph;
 mod handles;
 mod loader;
+pub(super) mod nvml;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ use super::{Api, Architecture, Described, Finder, GpuError, Opened, Ordinal};
 use crate::kernels;
 use cudarc::driver::sys::{self, CUdevice_attribute};
 use cudarc::driver::{CudaContext, CudaStream, result};
+use std::ffi::CStr;
 use std::sync::Arc;
 use std::{fmt, fs, mem, ptr};
 
@@ -186,6 +188,20 @@ impl Device {
     /// The GPU's name.
     pub(super) fn name(&self) -> Result<String, DriverError> {
         self.context.name()
+    }
+
+    /// The GPU as NVIDIA's management library knows it, where the library is there and does.
+    pub(super) fn managed(&self) -> Option<nvml::Device> {
+        let mut address = [0; 32];
+        let length = i32::try_from(address.len()).expect("a short address");
+        // SAFETY: CUDA writes a string of at most `length` bytes, its end among them.
+        let told = unsafe {
+            sys::cuDeviceGetPCIBusId(address.as_mut_ptr(), length, self.context.cu_device())
+        };
+        told.result().ok()?;
+        // SAFETY: CUDA ended the string that it wrote.
+        let address = unsafe { CStr::from_ptr(address.as_ptr()) };
+        nvml::Device::at(address.to_str().ok()?.to_owned())
     }
 
     /// The bytes still free of the GPU's memory, and all there are. A thread in a CUDA context
