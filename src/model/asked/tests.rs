@@ -21,7 +21,11 @@ pub fn nothing() -> Asked {
         expert_ram: None,
         free_memory: None,
         expert_bonus: None,
-        drafts: None,
+        drafts: Some(Drafts {
+            from: DraftSource::Own,
+            full_precision: false,
+            card: None,
+        }),
         slots: Slots(NonZeroUsize::MIN),
         max_context: None,
         cache_ram: None,
@@ -35,15 +39,6 @@ pub fn nothing() -> Asked {
 
 /// The most tokens of a conversation that a model reads.
 const CONTEXT: TokenCount = TokenCount(100);
-
-/// The drafts of `from`, with every option beside them.
-fn drafts(from: DraftSource) -> Drafts {
-    Drafts {
-        from,
-        full_precision: true,
-        card: Some(Ordinal(2)),
-    }
-}
 
 /// A GPU is named by its number, or with the others by `all`.
 #[test]
@@ -76,12 +71,12 @@ proptest! {
     }
 
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
-    /// what it acts on is kept as given.
+    /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision.
     #[test]
-    fn each_option_is_acted_on_or_told(acts in any::<[bool; 5]>(), own in any::<bool>()) {
+    fn each_option_is_acted_on_or_told(acts in any::<[bool; 5]>(), own in any::<bool>(), full in any::<bool>()) {
         let from = if own { DraftSource::Own } else { DraftSource::File("drafter".into()) };
         let asked = Asked {
-            drafts: Some(drafts(from)),
+            drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
             ..nothing()
@@ -99,9 +94,9 @@ proptest! {
         prop_assert_eq!(kept.drafts, drafts);
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
-        let source = if own { "--own-drafts" } else { "--drafter" };
+        let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
-            (drafting, source),
+            (drafting || (own && !full), source),
             (card || !drafting, "--draft-card"),
             (products, "--f16-products"),
             (precision, "--cache-precision"),

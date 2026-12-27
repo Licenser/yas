@@ -36,12 +36,23 @@ fn fault(text: &str) -> Fault {
     }
 }
 
-/// Every field of the catalog that yas is built with is one that yas reads, each file is the same wherever it is
-/// named, and no model or LoRA claims a yas later than this one.
+/// Every field of the catalog that yas is built with is one that yas reads, but for that by which yas 0.3.7, which gets
+/// this catalog too, drafts with a model's own layer. Each file is the same wherever it is named, and no model or LoRA
+/// claims a yas later than this one.
 #[test]
 fn the_built_in_catalog_is_sound() {
     let catalog = Catalog::built_in().unwrap();
-    let written: Table = super::BUILT_IN.parse().unwrap();
+    let mut written: Table = super::BUILT_IN.parse().unwrap();
+    let mut own = Vec::new();
+    for (_, family) in &mut written {
+        for (key, model) in family["model"].as_table_mut().unwrap() {
+            let asked = model.as_table_mut().unwrap().remove("own-drafts");
+            own.extend(asked.map(|asked| (key.clone(), asked)));
+        }
+    }
+    let mistral =
+        ["maya-l", "maya-m", "maya-s"].map(|key| (key.to_owned(), toml::Value::from(true)));
+    assert_eq!(own, mistral);
     assert_eq!(Table::try_from(&catalog).unwrap(), written);
     let yas = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let mut known = HashMap::<String, &File>::new();
@@ -71,7 +82,6 @@ fn the_built_in_catalog_is_sound() {
 fn a_model_comes_with_what_it_names() {
     for (more, bytes) in [
         ("", 1000),
-        ("own-drafts = true", 1000),
         ("drafter = \"d\"", 1100),
         ("tables = \"t\"", 1010),
         ("drafter = \"d\"\ntables = \"t\"", 1110),
@@ -192,8 +202,6 @@ fn what_does_not_hold_together_is_refused() {
     for more in ["drafter = \"l\"", "tables = \"d\""] {
         assert!(matches!(wrong(more), Fault::Absent { .. }), "{more}");
     }
-    let two = wrong("drafter = \"d\"\nown-drafts = true");
-    assert!(matches!(two, Fault::TwoDrafters(_)));
     let twice = one_of_each("").replace("m.lora.l", "m.lora.small");
     assert!(matches!(fault(&twice), Fault::Twice(_)));
     let start = one_of_each("");

@@ -2,7 +2,7 @@
 
 use crate::engine::trial;
 use crate::gpu::{Gpu, GpuError};
-use crate::model::asked::Asked;
+use crate::model::asked::{Asked, Drafts};
 use crate::model::load::{Cards, LoadError, Loaded, Opened};
 use crate::model::{Drafting, Model};
 use crate::payoff::Chooser;
@@ -84,6 +84,12 @@ impl Opening {
             first,
             progress,
         })
+    }
+
+    /// What drafts for the model and how, if anything does.
+    #[must_use]
+    pub fn drafts(&self) -> Option<&Drafts> {
+        self.opened.drafts()
     }
 
     /// The model's tokenizer.

@@ -268,7 +268,9 @@ impl Architecture {
                 Answers {
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
-                    own_drafts: Answer::Cannot("the model has no next-token layer"),
+                    own_drafts: Answer::Cannot(
+                        "the model drafts only with a `--drafter`, and none is given",
+                    ),
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                     f16_products,
                 }
@@ -573,7 +575,11 @@ impl Opened {
                 }),
                 Some(drafter),
             ) => architecture.join(&mut files, path, drafter)?,
-            _ => None,
+            (Some(_), _) => {
+                tracing::info!("drafting with the model's own next-token layer");
+                None
+            }
+            (None, _) => None,
         };
         architecture = architecture.stored_as(&files);
         if let Some(loras) = &loras {
@@ -604,10 +610,10 @@ impl Opened {
         Ok((opened, learned))
     }
 
-    /// Whether a network drafts for it, as was asked and as it can.
+    /// What drafts for it and how, if anything does.
     #[must_use]
-    pub fn drafts(&self) -> bool {
-        self.asked.drafts.is_some()
+    pub fn drafts(&self) -> Option<&Drafts> {
+        self.asked.drafts.as_ref()
     }
 
     /// What its files lack for it to run, if anything.

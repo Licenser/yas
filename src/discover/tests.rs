@@ -80,12 +80,12 @@ impl Place {
         };
         let Discovered { models, unused, .. } = found;
         let models = models.into_iter().map(|model| {
-            let entry = model.entry;
+            let (entry, itself) = (model.entry, model.itself);
             let files = [entry.model]
                 .into_iter()
                 .chain(entry.drafter)
                 .chain(entry.tables);
-            let itself = entry.own_drafts.then(|| "itself".to_owned());
+            let itself = itself.then(|| "itself".to_owned());
             let files: Vec<_> = files.map(|path| within(&path)).chain(itself).collect();
             format!("{}: {}", model.name, files.join(" + "))
         });
@@ -200,8 +200,44 @@ fn a_model_drafts_by_itself_without_a_drafter_beside_it() {
     assert_eq!(place.found().0, ["q: a/q.gguf + itself"], "as good");
 }
 
+/// A model that a catalog has without a drafter drafts with its own layer, whatever drafter is around it.
+#[test]
+fn a_model_of_a_catalog_drafts_by_itself_as_there() {
+    let place = Place::new();
+    let [_, layer, table] = qwen4();
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let (settings, mut tensors) = parts(&whole);
+    tensors.retain(|tensor| tensor.name != qwen4::model::TABLE);
+    place.write("a/q.gguf", &model(&settings, &tensors));
+    place.write("a/d.gguf", &layer);
+    place.write("a/t.gguf", &table);
+    let text = place.catalog(["a/q.gguf", "a/d.gguf", "a/t.gguf"]);
+    let found = |text: &str| place.found_by(&catalogs(&[(None, text)])).0;
+    assert_eq!(found(&text), ["m.small: a/q.gguf + a/d.gguf + a/t.gguf"]);
+    let without = text.replace("drafter = \"d\"\n", "");
+    assert_eq!(found(&without), ["m.small: a/q.gguf + a/t.gguf + itself"]);
+}
+
+/// An installed model that drafts with its own layer stays as it is, whatever drafter is around it.
+#[test]
+fn an_installed_model_that_drafts_by_itself_stays() {
+    let place = Place::new();
+    let [_, layer, _] = qwen4();
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    place.write("a/q.gguf", &whole);
+    place.write("a/d.gguf", &layer);
+    let entry = Entry {
+        model: place.path("a/q.gguf"),
+        ..Entry::default()
+    };
+    place.installed.add(&"q".parse().unwrap(), entry).unwrap();
+    let none = Catalogs::default();
+    let found = discover(place.dir.path(), &place.installed, &none).unwrap();
+    assert!(found.drafted.is_empty() && found.there.len() == 1);
+}
+
 /// An installed model that nothing drafts for gets what does, by the path it has; one that has a drafter keeps it, and
-/// one that is installed with drafts too is left without.
+/// one that is installed with a drafter too is left without.
 #[test]
 fn an_installed_model_gets_a_drafter() {
     let place = Place::new();

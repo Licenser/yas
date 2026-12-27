@@ -5,7 +5,7 @@ use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
-use crate::model::asked::{DraftSource, Named};
+use crate::model::asked::{DraftSource, Drafts, Named};
 use crate::tokens::TokenCount;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -50,10 +50,11 @@ fn tuning_is_for_one_model_or_all_installed() {
     let installed = Installed(dir.path().to_owned());
     let file = dir.path().join("model.gguf");
     std::fs::write(&file, "").unwrap();
+    let drafter = PathBuf::from("/d.gguf");
     for name in ["one", "two"] {
         let entry = Entry {
             model: file.clone(),
-            own_drafts: name == "two",
+            drafter: (name == "two").then(|| drafter.clone()),
             ..Entry::default()
         };
         installed.add(&name.parse().unwrap(), entry).unwrap();
@@ -68,7 +69,8 @@ fn tuning_is_for_one_model_or_all_installed() {
             let of = |chosen: Chosen| {
                 let asked = chosen.options.asked();
                 let name = chosen.name.map(|name| name.to_string());
-                (name, asked.drafts.is_some(), asked.f16_products)
+                let from = asked.drafts.unwrap().from;
+                (name, from, asked.f16_products)
             };
             chosen.into_iter().map(of).collect::<Vec<_>>()
         })
@@ -76,14 +78,17 @@ fn tuning_is_for_one_model_or_all_installed() {
     let [one, two] = ["one", "two"].map(|name| Some(name.to_owned()));
     assert_eq!(
         chosen(&["--f16-products"]).unwrap(),
-        [(one.clone(), false, true), (two, true, true)]
+        [
+            (one.clone(), DraftSource::Own, true),
+            (two, DraftSource::File(drafter.clone()), true)
+        ]
     );
     assert_eq!(
-        chosen(&["one", "--own-drafts"]).unwrap(),
-        [(one, true, false)]
+        chosen(&["one", "--drafter", "/d.gguf"]).unwrap(),
+        [(one, DraftSource::File(drafter), false)]
     );
-    let alone = chosen(&["--own-drafts"]).unwrap_err();
-    assert_eq!(alone.to_string(), "--own-drafts needs a model");
+    let alone = chosen(&["--drafter", "/d.gguf"]).unwrap_err();
+    assert_eq!(alone.to_string(), "--drafter needs a model");
 }
 
 /// Data goes where the user's applications keep theirs, by a path that does not depend on where yas starts.
@@ -103,24 +108,18 @@ fn data_is_kept_in_the_users_folder() {
     assert_eq!(folder(None, None), None);
 }
 
-/// A server drafts with the model's own next-token layer only when asked, and never beside a drafter, whose
-/// drafts a step would read in their place.
+/// A model drafts with its own next-token layer unless it is given a drafter, and no option asks for that.
 #[test]
-fn own_drafts_are_asked_for_and_stand_without_a_drafter() {
+fn a_model_drafts_with_its_own_layer_without_a_drafter() {
     let from = |args: &[&str]| {
         let drafts = options(Cli::try_parse_from(args).unwrap()).asked().drafts;
-        drafts.map(|drafts| drafts.from)
+        drafts.unwrap().from
     };
-    assert_eq!(from(&["yas", "run"]), None);
-    assert_eq!(
-        from(&["yas", "run", "--own-drafts"]),
-        Some(DraftSource::Own)
-    );
+    assert_eq!(from(&["yas", "run"]), DraftSource::Own);
     let file = DraftSource::File("d.gguf".into());
-    assert_eq!(from(&["yas", "run", "--drafter", "d.gguf"]), Some(file));
-    let both = ["yas", "run", "--own-drafts", "--drafter", "d.gguf"];
-    let kind = Cli::try_parse_from(both).unwrap_err().kind();
-    assert_eq!(kind, ErrorKind::ArgumentConflict);
+    assert_eq!(from(&["yas", "run", "--drafter", "d.gguf"]), file);
+    let kind = Cli::try_parse_from(["yas", "run", "--own-drafts"]).map_err(|err| err.kind());
+    assert_eq!(kind.unwrap_err(), ErrorKind::UnknownArgument);
 }
 
 /// What `args` choose among `installed`.
@@ -130,10 +129,10 @@ fn choose(args: &[&str], installed: &Installed) -> Result<Chosen, String> {
     chosen.map_err(|err| err.to_string())
 }
 
-/// The network that drafts, whichever it is, keeps its file's precision only when asked, and the options of a
-/// drafter are turned down where nothing drafts.
+/// The network that drafts, whichever it is, keeps its file's precision only when asked, and only a drafter has a GPU
+/// of its own.
 #[test]
-fn a_drafters_options_need_a_drafter() {
+fn a_drafters_gpu_needs_a_drafter() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("m.gguf").display().to_string();
     let drafts = |args: &[&str]| {
@@ -142,14 +141,13 @@ fn a_drafters_options_need_a_drafter() {
         chosen.map(|chosen| chosen.options.asked().drafts)
     };
     let full = "--full-drafter-precision";
-    for source in [&["--own-drafts"][..], &["--drafter", "d.gguf"]] {
+    for source in [&[][..], &["--drafter", "d.gguf"]] {
         assert!(!drafts(source).unwrap().unwrap().full_precision);
         let asked = [source, &[full]].concat();
         assert!(drafts(&asked).unwrap().unwrap().full_precision);
     }
-    assert!(drafts(&[full]).unwrap_err().starts_with(full));
-    let card = ["--own-drafts", "--draft-card", "1"];
-    assert!(drafts(&card).unwrap_err().starts_with("--draft-card"));
+    let card = drafts(&["--draft-card", "1"]);
+    assert!(card.unwrap_err().starts_with("--draft-card"));
 }
 
 /// A model starts by its name with the files it was installed with, but for those the command line gives.
@@ -185,12 +183,12 @@ fn a_model_is_chosen_by_its_name() {
         assert_eq!(chosen.name, Some(name.clone()));
         assert_eq!(chosen.path, Path::new("/m.gguf"));
         let asked = chosen.options.asked();
-        (asked.drafts.map(|drafts| drafts.from), asked.tables)
+        (asked.drafts.unwrap().from, asked.tables)
     };
     let (drafter, tables) = (DraftSource::File("/d.gguf".into()), vec!["/t.gguf".into()]);
-    assert_eq!(by_name(&[]), (Some(drafter), tables.clone()));
-    let own = by_name(&["--own-drafts"]);
-    assert_eq!(own, (Some(DraftSource::Own), tables));
+    assert_eq!(by_name(&[]), (drafter, tables.clone()));
+    let other = DraftSource::File("/e.gguf".into());
+    assert_eq!(by_name(&["--drafter", "/e.gguf"]), (other, tables));
     let full = ["yas", "run", "tiny", "--full-drafter-precision"];
     assert!(choose(&full, &installed).is_ok());
 
@@ -219,7 +217,7 @@ fn a_lora_is_chosen_by_its_name() {
         &[][..],
         &["--lora", "/a.gguf,/b.gguf"],
         &["--lora", "/a.gguf", "--model", "/m.gguf"],
-        &["--lora", "/a.gguf", "--own-drafts"],
+        &["--lora", "/a.gguf", "--drafter", "/d.gguf"],
     ] {
         assert!(add(wrong).is_err(), "{wrong:?}");
     }
@@ -336,10 +334,13 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
         Ok::<_, ChosenError>(chosen.options.asked())
     };
     let plain = next("plain").unwrap();
-    assert_eq!(
-        (plain.cards, plain.drafts),
-        (vec![Named::One(Ordinal(2))], None)
-    );
+    assert_eq!(plain.cards, [Named::One(Ordinal(2))]);
+    let own = Drafts {
+        from: DraftSource::Own,
+        full_precision: true,
+        card: None,
+    };
+    assert_eq!(plain.drafts, Some(own));
     assert_eq!((plain.tables, plain.expert_profile), (vec![], None));
     assert_eq!(
         plain.max_context.map(TokenCount::from),

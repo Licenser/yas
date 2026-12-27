@@ -128,8 +128,8 @@ impl Profile {
     ///
     /// When a GPU cannot run a pass of the answer.
     pub fn take(path: &Path, asked: Asked, template: Option<&Path>) -> Result<Self, ProfileError> {
-        let options = Options::of(&asked);
         let opening = Opening::open(path, asked.clone(), template)?;
+        let options = Options::of(&asked, opening.drafts());
         let machine = Machine::here();
         let ask = |question: Question| Ok((question, question.prompt(opening.prompter())?));
         let questions = Question::ALL.map(ask);
@@ -211,7 +211,7 @@ impl Profile {
     }
 }
 
-/// What was asked of the model that changes its speed.
+/// What was asked of the model that changes its speed, and what drafts for it.
 #[derive(Debug, PartialEq, Serialize)]
 struct Options {
     tables: usize,
@@ -220,7 +220,7 @@ struct Options {
     expert_ram_bytes: Option<Bytes>,
     free_memory_bytes: Option<Bytes>,
     expert_bonus: Option<ExpertBonus>,
-    drafts: Option<DraftsAsked>,
+    drafts: Option<DraftsTold>,
     slots: usize,
     max_context: Option<TokenCount>,
     cache_ram_bytes: Option<Bytes>,
@@ -229,9 +229,9 @@ struct Options {
     rounded_connections: bool,
 }
 
-/// The drafts asked for.
+/// The drafts the model decodes with.
 #[derive(Debug, PartialEq, Serialize)]
-struct DraftsAsked {
+struct DraftsTold {
     from: DraftsFrom,
     full_precision: bool,
     gpu: Option<Ordinal>,
@@ -246,8 +246,9 @@ enum DraftsFrom {
 }
 
 impl Options {
-    /// Those of `asked`, each named here so that one that yas gets is told or left out on purpose.
-    fn of(asked: &Asked) -> Self {
+    /// Those of `asked`, each named here so that one that yas gets is told or left out on purpose, of a model with
+    /// these `drafts`.
+    fn of(asked: &Asked, drafts: Option<&Drafts>) -> Self {
         let Asked {
             tables,
             loras,
@@ -257,7 +258,7 @@ impl Options {
             expert_ram,
             free_memory,
             expert_bonus,
-            drafts,
+            drafts: _,
             slots,
             max_context,
             cache_ram,
@@ -267,13 +268,13 @@ impl Options {
             #[cfg(feature = "share-weights")]
                 shared_weights: _,
         } = asked;
-        let drafts = drafts.as_ref().map(|drafts| {
+        let drafts = drafts.map(|drafts| {
             let Drafts {
                 from,
                 full_precision,
                 card,
             } = drafts;
-            DraftsAsked {
+            DraftsTold {
                 from: match from {
                     DraftSource::File(_) => DraftsFrom::Drafter,
                     DraftSource::Own => DraftsFrom::OwnLayer,

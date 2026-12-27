@@ -91,7 +91,6 @@ fn wrong_settings_are_refused() {
         ("config = \"x\"", "no setting `config`"),
         ("help = true", "no setting `help`"),
         ("drafter = \"d.gguf\"", "`drafter` belongs to one model"),
-        ("own-drafts = true", "`own-drafts` belongs to one model"),
         ("model = \"m\"", "`model` belongs to one model"),
         ("port = 99999", "`port`: invalid value '99999'"),
         ("port = [1]", "`port`: takes one value"),

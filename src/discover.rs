@@ -51,6 +51,8 @@ pub enum Unused {
 pub struct Found<'a> {
     pub name: ModelName,
     pub entry: Entry,
+    /// Whether it drafts with the next-token layer in its own file.
+    pub itself: bool,
     /// What a catalog has it as.
     pub offer: Option<Offer<'a>>,
 }
@@ -125,7 +127,7 @@ pub fn discover<'a>(
     let entries: Vec<_> = (models.into_par_iter())
         .map(|path| {
             let offer = catalogs.of(&path).next();
-            (around.entry(&path, offer.as_ref()), offer, path)
+            (around.found(&path, offer.as_ref()), offer, path)
         })
         .collect();
     let its = |entry: &Entry| {
@@ -133,8 +135,8 @@ pub fn discover<'a>(
         files.cloned().collect::<Vec<_>>()
     };
     let mut used: HashSet<_> = there.iter().flat_map(|(_, entry)| its(entry)).collect();
-    // A model that is installed twice, once with drafts, is meant to have none the other time.
-    let drafting = there.iter().filter(|(_, entry)| has_drafts(entry));
+    // A model that is installed twice, once with a drafter, is meant to have none the other time.
+    let drafting = there.iter().filter(|(_, entry)| entry.drafter.is_some());
     let drafting: HashSet<_> = drafting.map(|(_, entry)| real(&entry.model)).collect();
     let there: Vec<_> = (there.into_par_iter())
         .filter_map(|(name, entry)| {
@@ -161,9 +163,14 @@ pub fn discover<'a>(
         let named =
             entry.and_then(|entry| Ok((known.name(&path, offer.as_ref(), installed)?, entry)));
         match named {
-            Ok((name, entry)) => {
+            Ok((name, (entry, itself))) => {
                 used.extend(its(&entry));
-                discovered.models.push(Found { name, entry, offer });
+                discovered.models.push(Found {
+                    name,
+                    entry,
+                    itself,
+                    offer,
+                });
             }
             Err(why) => discovered.unused.push((path, why)),
         }
@@ -362,22 +369,9 @@ fn runs(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.into_lack().is_none())
 }
 
-/// Whether the model of `entry` runs with the drafts asked for there.
+/// Whether the model of `entry` runs with drafts: those of the drafter there, or else of its own next-token layer.
 fn drafts(entry: &Entry) -> bool {
-    open(entry).is_ok_and(|opened| opened.drafts() && opened.into_lack().is_none())
-}
-
-/// Whether `entry` says what drafts for its model.
-fn has_drafts(entry: &Entry) -> bool {
-    entry.own_drafts || entry.drafter.is_some()
-}
-
-/// `entry` with its model's own next-token layer to draft with.
-fn by_itself(entry: &Entry) -> Entry {
-    Entry {
-        own_drafts: true,
-        ..entry.clone()
-    }
+    open(entry).is_ok_and(|opened| opened.drafts().is_some() && opened.into_lack().is_none())
 }
 
 /// `entry` with the drafter at `path`.
@@ -389,6 +383,13 @@ fn with_drafter(entry: &Entry, path: &Path) -> Entry {
 }
 
 impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
+    /// The model at `path` as [`Around::entry`] gives it, and whether it drafts with its own next-token layer.
+    fn found(&self, path: &Path, offer: Option<&Offer>) -> Result<(Entry, bool), Unused> {
+        let entry = self.entry(path, offer)?;
+        let itself = entry.drafter.is_none() && drafts(&entry);
+        Ok((entry, itself))
+    }
+
     /// The model at `path`, which a catalog has as `offer`, with the tables and the drafter it runs with.
     fn entry(&self, path: &Path, offer: Option<&Offer>) -> Result<Entry, Unused> {
         let mut entry = Entry {
@@ -414,30 +415,31 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         Ok(self.drafted(entry, offer))
     }
 
-    /// `entry`, installed for the model at `path`, with what drafts for it, if anything does.
+    /// `entry`, installed for the model at `path`, with a drafter, if nothing drafts for the model and one here does.
     fn completed(&self, entry: &Entry, path: &Path, offer: Option<&Offer>) -> Option<Entry> {
         let found = Entry {
             model: path.to_owned(),
             ..entry.clone()
         };
-        let drafted = Some(self.drafted(found, offer)).filter(has_drafts)?;
-        Some(Entry {
+        if drafts(&found) {
+            return None;
+        }
+        let drafted = self.drafted(found, offer);
+        drafted.drafter.is_some().then(|| Entry {
             model: entry.model.clone(),
             ..drafted
         })
     }
 
-    /// `entry` with what `offer` has to draft for its model, if that is here.
+    /// `entry` with what drafts for its model in `offer`, if that is here: the drafter there, or without one the model.
     fn as_offered(&self, entry: &Entry, offer: Option<&Offer>) -> Option<Entry> {
         let offer = offer?;
         let Item::Model(model) = offer.item else {
             return None;
         };
-        let offered = if model.own_drafts {
-            by_itself(entry)
-        } else {
-            let files = self.all(offer.family.drafter(model)?)?;
-            with_drafter(entry, files.first()?)
+        let offered = match offer.family.drafter(model) {
+            Some(files) => with_drafter(entry, self.all(files)?.first()?),
+            None => entry.clone(),
         };
         Some(offered).filter(drafts)
     }
@@ -490,9 +492,8 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         if let [path] = near[..] {
             return with_drafter(&entry, path);
         }
-        let itself = by_itself(&entry);
-        if drafts(&itself) {
-            return itself;
+        if drafts(&entry) {
+            return entry;
         }
         if near.is_empty()
             && let [path] = self.best(&entry, false)[..]

@@ -194,9 +194,6 @@ pub struct Model {
     /// The drafter of the family that it was tested with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drafter: Option<Key>,
-    /// Whether it drafts with its own next-token layer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub own_drafts: bool,
     /// The tables of the family that it runs with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tables: Option<Key>,
@@ -263,9 +260,6 @@ impl Family {
                     let (model, named) = (key.clone(), named.clone());
                     return Err(Fault::Absent { model, named });
                 }
-            }
-            if model.own_drafts && model.drafter.is_some() {
-                return Err(Fault::TwoDrafters(key.clone()));
             }
             if self.loras.contains_key(key) {
                 return Err(Fault::Twice(key.clone()));
@@ -364,8 +358,6 @@ pub fn size<'a>(files: impl IntoIterator<Item = &'a Files>) -> Bytes {
 pub enum Fault {
     #[error("its model {model} names {named}, which it does not have")]
     Absent { model: Key, named: Key },
-    #[error("its model {0} has `own-drafts` and a `drafter`")]
-    TwoDrafters(Key),
     #[error("{0} is both a model and a LoRA of it")]
     Twice(Key),
     #[error("its {0} has no files")]

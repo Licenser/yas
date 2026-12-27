@@ -9,11 +9,15 @@ use crate::engine::Slots;
 use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal};
 use crate::lora::Source;
+use crate::model::asked::tests::nothing;
 use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::load::Opened;
+use crate::model::load::tests::split;
 use crate::model_files;
 use crate::model_files::fixture::{model, spec};
 use crate::model_files::{ModelFiles, NumberFormat};
 use crate::payoff::Phase;
+use crate::qwen4;
 use crate::replay::Step;
 use crate::stats::{Board, Milliseconds};
 use crate::tokens::TokenCount;
@@ -23,6 +27,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// JSON of any shape, its numbers with few digits.
@@ -124,7 +129,7 @@ fn options_tell_no_paths() {
         #[cfg(feature = "share-weights")]
         shared_weights: Some(secret.into()),
     };
-    let told = serde_json::to_value(Options::of(&asked)).unwrap();
+    let told = serde_json::to_value(Options::of(&asked, asked.drafts.as_ref())).unwrap();
     assert!(!told.to_string().contains("secret"), "{told}");
     assert_eq!(told["tables"], 1);
     assert_eq!(told["loras"], 1);
@@ -132,6 +137,22 @@ fn options_tell_no_paths() {
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
     let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
     assert_eq!(told["drafts"], drafts);
+}
+
+/// The next-token layer in a model's file is told as what drafts though no option asks for it, and nothing is where the
+/// file has none.
+#[test]
+fn options_tell_what_drafts_unasked() {
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let [trunk, _] = split(&whole);
+    let told = |files: &ModelFiles| {
+        let path = files.paths().next().unwrap();
+        let (opened, _) = Opened::open(path, nothing(), &Arc::default()).unwrap();
+        serde_json::to_value(Options::of(&nothing(), opened.drafts())).unwrap()["drafts"].take()
+    };
+    let own = json!({"from": "own_layer", "full_precision": false, "gpu": null});
+    assert_eq!(told(&whole), own);
+    assert_eq!(told(&trunk), Value::Null);
 }
 
 /// A machine with two fast cores of two threads that share a cache, and a slow one of one thread with its own, is

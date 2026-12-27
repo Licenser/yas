@@ -1,6 +1,6 @@
 use super::{
-    Answer, Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, all_fit,
-    f16_products, room_for_weights,
+    Answer, Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, Routed, all_fit,
+    f16_products, name, room_for_weights,
 };
 use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
@@ -17,6 +17,7 @@ use crate::progress::LoadProgress;
 use crate::quant::stq::Rate;
 use crate::tokens::{TokenCount, TokenId};
 use crate::{nemochonk, qwen4};
+use serde_json::json;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -187,14 +188,15 @@ fn a_profile_of_another_model_is_refused() {
             card: None,
         })
     };
+    let none = || nothing().drafts;
     // The tiny model has 8 layers of 8 experts and its drafter 3 stages.
     let cases = [
-        (8, 8, None, true),
-        (11, 8, None, true),
-        (16, 8, None, false),
-        (7, 8, None, false),
-        (0, 8, None, false),
-        (8, 5, None, false),
+        (8, 8, none(), true),
+        (11, 8, none(), true),
+        (16, 8, none(), false),
+        (7, 8, none(), false),
+        (0, 8, none(), false),
+        (8, 5, none(), false),
         (8, 8, drafter(), true),
         (11, 8, drafter(), true),
         (10, 8, drafter(), false),
@@ -235,6 +237,29 @@ fn a_model_is_learned_in_its_own_file() {
     fs::write(&path, "{").unwrap();
     assert!(!learns(None));
     assert_eq!(fs::read(&path).unwrap(), b"{");
+}
+
+/// What yas has learned of the picks of a model's own layer is found by the name that it is kept under.
+#[test]
+fn what_an_own_layer_picked_is_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let path = whole.paths().next().unwrap();
+    let asked = Asked {
+        profiles: Some(dir.path().to_owned()),
+        ..nothing()
+    };
+    let open = || {
+        Opened::open(path, asked.clone(), &Arc::default())
+            .unwrap()
+            .0
+    };
+    let Routed { layers, widest, .. } = open().architecture.routed(None).unwrap();
+    let rows = |count| vec![vec![1; widest]; count];
+    let picks = json!({"version": 1, "model": rows(layers), "drafters": {"own": rows(1)}});
+    let file = format!("{}-{layers}x{widest}.json", name(path));
+    fs::write(dir.path().join(file), json!({ "picks": picks }).to_string()).unwrap();
+    assert_eq!(open().profile.unwrap().layers(), layers + 1);
 }
 
 /// The load of a model with a drafter counts the bytes of both, each once it is in its place.
@@ -382,8 +407,8 @@ fn another_models_drafter_is_refused() {
     }
 }
 
-/// A model whose settings count a next-token layer that its files do not hold opens as one without the layer, until a
-/// drafter's file brings it.
+/// A model drafts with its own next-token layer where its files hold one, unless it is given a drafter. One whose
+/// settings count a layer that its files do not hold opens as one without it, until a drafter's file brings it.
 #[test]
 fn a_next_token_layer_is_known_by_its_tensors() {
     let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
@@ -391,22 +416,26 @@ fn a_next_token_layer_is_known_by_its_tensors() {
         let [trunk, layer] = split(whole);
         let counted = model(&parts(whole).0, &parts(&trunk).1);
         let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();
-        let drafts = |its: &ModelFiles, from: DraftSource| {
-            let drafts = Drafts {
-                from,
+        let drafts = |its: &ModelFiles, asked: Asked| {
+            let (opened, _) = Opened::open(&path(its), asked, &Arc::default()).unwrap();
+            opened.drafts().map(|drafts| drafts.from.clone())
+        };
+        assert_eq!(drafts(whole, nothing()), Some(DraftSource::Own));
+        assert_eq!(drafts(&trunk, nothing()), None);
+        assert_eq!(drafts(&counted, nothing()), None);
+        let file = DraftSource::File(path(&layer));
+        for its in [whole, &trunk, &counted] {
+            let drafter = Drafts {
+                from: file.clone(),
                 full_precision: false,
                 card: None,
             };
             let asked = Asked {
-                drafts: Some(drafts),
+                drafts: Some(drafter),
                 ..nothing()
             };
-            let (opened, _) = Opened::open(&path(its), asked, &Arc::default()).unwrap();
-            opened.drafts()
-        };
-        assert!(drafts(whole, DraftSource::Own));
-        assert!(!drafts(&counted, DraftSource::Own));
-        assert!(drafts(&counted, DraftSource::File(path(&layer))));
+            assert_eq!(drafts(its, asked), Some(file.clone()));
+        }
     }
 }
 

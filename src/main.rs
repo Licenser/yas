@@ -427,8 +427,8 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
             .display()
             .to_string()
     };
-    let told = |entry: &Entry| {
-        let own = (entry.own_drafts).then(|| "\n    drafts by itself".to_owned());
+    let told = |entry: &Entry, itself: bool| {
+        let own = itself.then(|| "\n    drafts by itself".to_owned());
         let drafter = entry.drafter.iter();
         let drafter = drafter.map(|path| format!("\n    drafter {}", within(path)));
         let tables = entry.tables.iter();
@@ -438,11 +438,12 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
     };
     let (mut new, mut drafted, mut unused) = (Vec::new(), Vec::new(), Vec::new());
     for (name, entry) in found.drafted {
-        drafted.push((name.to_string(), told(&entry)));
+        drafted.push((name.to_string(), told(&entry, false)));
         silently(|| complete(installed, &name, entry))?;
     }
     let added = found.models.into_par_iter().map(|model| {
-        let (path, told) = (within(&model.entry.model), told(&model.entry));
+        let told = told(&model.entry, model.itself);
+        let path = within(&model.entry.model);
         let offer = model.offer.as_ref();
         match silently(|| add(installed, &model.name, model.entry, None, offer)) {
             Ok(_) => Ok((model.name.to_string(), told)),
@@ -492,7 +493,6 @@ fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, S
             let entry = Entry {
                 model: place(&model.own),
                 drafter: family.drafter(model).map(place),
-                own_drafts: model.own_drafts,
                 tables: tables.collect(),
                 ..Entry::default()
             };

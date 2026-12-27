@@ -1,7 +1,7 @@
 //! Everything the command line asks of a model, in one value, and what a model answers to it.
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
@@ -93,6 +93,7 @@ pub struct Asked {
     pub free_memory: Option<Bytes>,
     /// What steers an answer's picks toward the experts on the cards.
     pub expert_bonus: Option<ExpertBonus>,
+    /// What drafts for the model and how, none once it is known that nothing can.
     pub drafts: Option<Drafts>,
     /// How many conversations the cards keep at once.
     pub slots: Slots,
@@ -111,7 +112,7 @@ pub struct Asked {
     pub shared_weights: Option<PathBuf>,
 }
 
-/// The drafts a model is asked to decode with.
+/// The drafts a model decodes with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drafts {
     pub from: DraftSource,
@@ -127,7 +128,7 @@ pub struct Drafts {
 pub enum DraftSource {
     /// A drafter's file.
     File(PathBuf),
-    /// The model's own file.
+    /// The next-token layer in the model's own file, where that holds one.
     Own,
 }
 
@@ -182,11 +183,17 @@ impl Asked {
     pub(super) fn within(self, answers: Answers, context: TokenCount) -> (Self, Vec<Note>) {
         let mut notes = Vec::new();
         let drafts = self.drafts.and_then(|drafts| {
-            let (answer, option) = match &drafts.from {
-                DraftSource::File(_) => (answers.drafter, "--drafter"),
-                DraftSource::Own => (answers.own_drafts, "--own-drafts"),
+            let (answer, option, given) = match &drafts.from {
+                DraftSource::File(_) => (answers.drafter, "--drafter", true),
+                DraftSource::Own => {
+                    let option = "--full-drafter-precision";
+                    (answers.own_drafts, option, drafts.full_precision)
+                }
             };
-            let drafts = answer.keep(option, Some(drafts), &mut notes)?;
+            if let Answer::Cannot(why) = answer {
+                notes.extend(given.then_some(Note { option, why }));
+                return None;
+            }
             let card = (answers.draft_card).keep("--draft-card", drafts.card, &mut notes);
             Some(Drafts { card, ..drafts })
         });

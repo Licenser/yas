@@ -1,5 +1,6 @@
 use super::{About, AskedLora, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora::Source;
+use serde::de::IgnoredAny;
 use std::fs;
 use std::path::Path;
 
@@ -17,7 +18,7 @@ fn whole(root: &Path) -> Entry {
             ..About::default()
         },
         drafter: Some(root.join("d.gguf")),
-        own_drafts: false,
+        own_drafts: IgnoredAny,
         tables: vec![root.join("t1.gguf"), root.join("t2.gguf")],
         lora: vec![Source {
             path: root.join("l.gguf"),
@@ -58,17 +59,32 @@ fn a_model_may_be_written_by_hand() {
     let folder = dir.path().join("models");
     fs::create_dir(&folder).unwrap();
     let write = |text: &str| fs::write(installed.path(&name("mine")), text).unwrap();
-    write(
-        "# the small one\nmodel = \"m.gguf\"\nown-drafts = true\n[[lora]]\npath = \"l.gguf\"\nscale = 2\n",
-    );
+    write("# the small one\nmodel = \"m.gguf\"\n[[lora]]\npath = \"l.gguf\"\nscale = 2\n");
     let found = installed.find(&name("mine")).unwrap().unwrap();
     assert_eq!(found.model, folder.join("m.gguf"));
-    assert!(found.own_drafts);
     let lora = &found.lora[0];
     assert_eq!((&lora.path, lora.scale), (&folder.join("l.gguf"), 2.0));
     write("model = \"m.gguf\"\ndraftr = \"d.gguf\"\n");
     let error = installed.find(&name("mine")).unwrap_err().to_string();
     assert!(error.contains("draftr"), "{error}");
+}
+
+/// A file of yas 0.3.7 that has its model draft with the model's own layer loads as one that does not say so, and what is
+/// written of it does not either.
+#[test]
+fn a_file_may_ask_for_own_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    fs::create_dir(dir.path().join("models")).unwrap();
+    let find = |more: &str| {
+        let text = format!("model = \"/m.gguf\"\n{more}");
+        fs::write(installed.path(&name("mine")), text).unwrap();
+        installed.find(&name("mine")).unwrap().unwrap()
+    };
+    let (asking, plain) = (find("own-drafts = true\n"), find(""));
+    assert_eq!(asking, plain);
+    let path = installed.add(&name("new"), asking).unwrap();
+    assert!(!fs::read_to_string(path).unwrap().contains("own-drafts"));
 }
 
 /// A model that gets a drafter keeps the rest of its file as it was written, but for the bytes that are told there.

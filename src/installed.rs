@@ -8,7 +8,7 @@ use crate::engine::learned::file::replace;
 use crate::lora;
 use crate::model_files::Metadata;
 use crate::tokens::TokenCount;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -189,8 +189,9 @@ pub struct Entry {
     pub family: Option<Family>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drafter: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub own_drafts: bool,
+    /// A key without effect, which the files that yas 0.3.7 wrote may have.
+    #[serde(default, skip_serializing)]
+    pub own_drafts: IgnoredAny,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -603,10 +604,8 @@ impl Installed {
         };
         let from = read(&toml::to_string(&entry)?)?;
         let mut into = read(&fs::read_to_string(&path).map_err(failed)?)?;
-        for key in ["drafter", "own-drafts"] {
-            if let Some(its) = from.get(key) {
-                into.insert(key, its.clone());
-            }
+        if let Some(its) = from.get("drafter") {
+            into.insert("drafter", its.clone());
         }
         let bytes = |file: &DocumentMut| file.get("about")?.get("bytes").cloned();
         if let (Some(its), Some(_)) = (bytes(&from), bytes(&into)) {

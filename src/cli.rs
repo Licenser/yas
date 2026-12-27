@@ -11,7 +11,7 @@ use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
-use crate::installed::{About, Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
+use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
 use clap::{ArgAction, Args, Parser, Subcommand};
@@ -189,7 +189,7 @@ pub enum Manage {
             long = "for",
             value_name = "FAMILY",
             requires = "lora",
-            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "own_drafts", "family"]
+            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "family"]
         )]
         lora_family: Option<Family>,
     },
@@ -199,7 +199,7 @@ pub enum Manage {
     Models,
     /// Installs the models found in a folder and those within it, each with the drafter and tables there that go with
     /// it. A model of the catalog goes by its name there, any other by its file's. One that is installed already stays
-    /// as it is, but gets a drafter if it has none.
+    /// as it is, but gets a drafter if nothing drafts for it.
     Discover {
         /// The folder to look in; by default that of --model-folder.
         folder: Option<PathBuf>,
@@ -250,13 +250,10 @@ pub struct Parts {
     chat_template: Option<PathBuf>,
 
     /// A drafter's file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
-    /// Mistral 5 one with the model's next-token layer, read in place of the model's own.
+    /// Mistral 5 one with the model's next-token layer. Without one, these draft with the layer in
+    /// the model's own file, where it holds one.
     #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
-
-    /// Drafts with the model's own next-token layer (Qwen4, Mistral 5), which takes room on the GPU.
-    #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
-    own_drafts: bool,
 }
 
 /// A LoRA on the command line.
@@ -486,13 +483,11 @@ impl Parts {
     pub fn entry(self, model: PathBuf) -> Entry {
         Entry {
             model,
-            family: None,
-            about: About::default(),
             lora: self.loras(),
             drafter: self.drafter,
-            own_drafts: self.own_drafts,
             tables: self.tables,
             chat_template: self.chat_template,
+            ..Entry::default()
         }
     }
 
@@ -539,7 +534,7 @@ impl Parts {
             expert_ram: None,
             free_memory: None,
             expert_bonus: None,
-            drafts: self.drafts(false, None),
+            drafts: Some(self.drafts(false, None)),
             slots: Slots(SLOTS),
             max_context: None,
             cache_ram: None,
@@ -551,17 +546,14 @@ impl Parts {
         }
     }
 
-    /// The drafts these ask for, in `full_precision` or not and on `card`.
-    fn drafts(&self, full_precision: bool, card: Option<Ordinal>) -> Option<Drafts> {
-        let from = match &self.drafter {
-            Some(path) => Some(DraftSource::File(path.clone())),
-            None => self.own_drafts.then_some(DraftSource::Own),
-        };
-        from.map(|from| Drafts {
-            from,
+    /// The drafts of the drafter, or without one of the model's own layer, in `full_precision` or not and on `card`.
+    fn drafts(&self, full_precision: bool, card: Option<Ordinal>) -> Drafts {
+        let drafter = self.drafter.clone();
+        Drafts {
+            from: drafter.map_or(DraftSource::Own, DraftSource::File),
             full_precision,
             card,
-        })
+        }
     }
 
     /// These, and those of `entry` for the options that are not given.
@@ -569,18 +561,11 @@ impl Parts {
         fn given<T>(own: Vec<T>, other: Vec<T>) -> Vec<T> {
             if own.is_empty() { other } else { own }
         }
-        let drafts = self.drafter.is_some() || self.own_drafts;
-        let (drafter, own_drafts) = if drafts {
-            (self.drafter, self.own_drafts)
-        } else {
-            (entry.drafter, entry.own_drafts)
-        };
         Self {
             tables: given(self.tables, entry.tables),
             lora: given(self.lora, args(entry.lora)),
             chat_template: self.chat_template.or(entry.chat_template),
-            drafter,
-            own_drafts,
+            drafter: self.drafter.or(entry.drafter),
         }
     }
 }
@@ -596,8 +581,6 @@ impl From<Entry> for Parts {
 pub enum ChosenError {
     #[error(transparent)]
     Installed(#[from] InstalledError),
-    #[error("--own-drafts and --drafter exclude each other, and {0} has both")]
-    Both(ModelName),
     #[error("--for installs one LoRA, and --lora gives several")]
     OneLora,
     #[error("{option} needs {needs}")]
@@ -624,21 +607,19 @@ impl ModelOptions {
             lora,
             chat_template,
             drafter,
-            own_drafts,
         } = &self.parts;
         let given = [
             (!tables.is_empty(), "--tables"),
             (!lora.is_empty(), "--lora"),
             (chat_template.is_some(), "--chat-template"),
             (drafter.is_some(), "--drafter"),
-            (*own_drafts, "--own-drafts"),
             (self.expert_profile.is_some(), "--expert-profile"),
         ];
         let mut given = given.into_iter().filter(|(given, _)| *given);
         given.next().map(|(_, option)| option)
     }
 
-    /// The installed model `name`, with these options but those of the files of another model, and those of a drafter
+    /// The installed model `name`, with these options but those of the files of another model, and the GPU of a drafter
     /// where it has none.
     ///
     /// # Errors
@@ -646,11 +627,9 @@ impl ModelOptions {
     /// [`ChosenError`] when it is not installed, or cannot be loaded as asked.
     pub fn switched(&self, name: &ModelName, installed: &Installed) -> Result<Chosen, ChosenError> {
         let entry = (installed.find(name)?).ok_or_else(|| InstalledError::Unknown(name.clone()))?;
-        let drafts = entry.own_drafts || entry.drafter.is_some();
         let options = Self {
             parts: Parts::default(),
             expert_profile: None,
-            full_drafter_precision: self.full_drafter_precision && drafts,
             draft_card: self.draft_card.filter(|_| entry.drafter.is_some()),
             #[cfg(feature = "share-weights")]
             shared_weights: None,
@@ -664,7 +643,7 @@ impl ModelOptions {
     ///
     /// # Errors
     ///
-    /// [`ChosenError`] when `model` is neither, or an option needs a drafter and there is none.
+    /// [`ChosenError`] when `model` is neither, or `--draft-card` is given and there is no drafter.
     pub fn choose(
         &self,
         model: &Path,
@@ -678,9 +657,6 @@ impl ModelOptions {
         let mut options = self.clone();
         let (name, path) = match (named, found) {
             (Some(name), Some(entry)) => {
-                if entry.own_drafts && entry.drafter.is_some() {
-                    return Err(ChosenError::Both(name));
-                }
                 let path = entry.model.clone();
                 options.parts = options.parts.or(entry);
                 (Some(name), path)
@@ -692,13 +668,6 @@ impl ModelOptions {
         };
         if let Some(installed) = installed {
             options.parts = options.parts.found(installed, name.as_ref())?;
-        }
-        let drafts = options.parts.drafter.is_some() || options.parts.own_drafts;
-        if options.full_drafter_precision && !drafts {
-            return Err(ChosenError::Alone {
-                option: "--full-drafter-precision",
-                needs: "--drafter or --own-drafts",
-            });
         }
         if options.draft_card.is_some() && options.parts.drafter.is_none() {
             return Err(ChosenError::Alone {
@@ -725,7 +694,7 @@ impl ModelOptions {
             expert_ram: self.expert_ram.map(|ram| ram.0),
             free_memory: self.free_memory.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
-            drafts: (self.parts).drafts(self.full_drafter_precision, self.draft_card),
+            drafts: Some((self.parts).drafts(self.full_drafter_precision, self.draft_card)),
             slots: Slots(self.slots),
             max_context: self.max_context.map(MaxContext),
             cache_ram: self.cache_ram.map(|ram| ram.0),
