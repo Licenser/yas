@@ -213,7 +213,7 @@ struct ColumnRoom {
 // The steps of a read by columns. In the first, every token's streams are normed; block b < COLUMN_BLOCKS then rounds
 // the columns that lane b % 32 of `single_product` multiplies and sends their products with its share of down's rows;
 // block RANK / 32 t + g joins rows 32g on of token t; and block b < PARTS mixes columns 32b on.
-template <typename Arch, typename Up, int COPIES, int DIM, int RANK, bool APART>
+template <typename Arch, typename Down, typename Up, int COPIES, int DIM, int RANK, bool APART>
 struct ColumnRead {
     static constexpr int WIDTH = COPIES * DIM, WARPS = COLUMN_WARPS, THREADS = 32 * WARPS, PARTS = DIM / 32;
     static constexpr int STEPS = WIDTH / DOWN_STEP, GROUPS = 2 * STEPS, LOWS = RANK / 32, PAIRS = RANK / 64;
@@ -222,7 +222,7 @@ struct ColumnRead {
     static constexpr int NORMS = (PERSIST_TOKENS * COPIES + WARPS - 1) / WARPS;
     using Shared = ColumnShared<COPIES, DIM, RANK>;
     using Room = ColumnRoom<RANK, APART>;
-    using Down = RowFragments<Q8_0Levels, STEPS>;
+    using DownRows = RowFragments<Down, STEPS>;
     using Rows = RowFragments<Up, PAIRS>;
     static_assert(WIDTH % DOWN_STEP == 0 && RANK % 64 == 0, "whole steps of both projections");
     static_assert(COLUMN_BLOCKS <= PARTS && PERSIST_TOKENS * LOWS <= PARTS, "every step's blocks among those that mix");
@@ -251,14 +251,16 @@ struct ColumnRead {
         return blockIdx.x < COLUMN_BLOCKS && row < down_rows;
     }
 
-    __device__ __forceinline__ static void load_down(const BlockQ8_0* __restrict__ down, int down_rows,
-                                                     Down (&rows)[2]) {
+    __device__ __forceinline__ static void load_down(const typename Down::Block* __restrict__ down, int down_rows,
+                                                     DownRows (&rows)[2]) {
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            const BlockQ8_0* row = down + static_cast<size_t>(down_row(e)) * (WIDTH / 32) + 2 * (blockIdx.x % 32);
+            const auto* row = down + static_cast<size_t>(down_row(e)) * (WIDTH / Down::VALUES) +
+                              64 * (blockIdx.x % 32) / Down::VALUES;
             if (multiplies(down_row(e), down_rows)) {
-                rows[e].load([&](int p) { return reinterpret_cast<const uint8_t*>(row + DOWN_STEP / 32 * p); },
-                             threadIdx.x % 4);
+                rows[e].load(
+                    [&](int p) { return reinterpret_cast<const uint8_t*>(row + DOWN_STEP / Down::VALUES * p); },
+                    threadIdx.x % 4);
             }
         }
     }
@@ -334,7 +336,7 @@ struct ColumnRead {
     }
 
     // The sums of the rows' products with the columns in `shared`, for each token, a lane of `single_product` a block.
-    __device__ __forceinline__ static void multiply(const Down (&rows)[2], int down_rows, int tokens,
+    __device__ __forceinline__ static void multiply(const DownRows (&rows)[2], int down_rows, int tokens,
                                                     const Shared& shared, const Room& room) {
         // The whole warp takes part where its first row is one.
         if (!multiplies(down_row(0) - threadIdx.x % 32 / 4, down_rows)) {
@@ -444,21 +446,22 @@ struct ColumnRead {
 
 // Up to PERSIST_TOKENS tokens' hyper reads after the `write` that waits, by columns, with the bits, the arguments and the
 // outputs of hyper_read_persistent; `room` is what ColumnRoom shares out.
-template <typename Arch, typename Up, int COPIES, int DIM, int RANK, bool APART, typename Write = NoWrite>
+template <typename Arch, typename Down, typename Up, int COPIES, int DIM, int RANK, bool APART,
+          typename Write = NoWrite>
 __device__ __forceinline__ void hyper_read_columns(const float* streams, const float* __restrict__ weight,
-                                                   const BlockQ8_0* __restrict__ down,
+                                                   const typename Down::Block* __restrict__ down,
                                                    const typename Up::Block* __restrict__ up,
                                                    const uint16_t* __restrict__ inject, float* projected,
                                                    float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                    float* __restrict__ injected, uint8_t* room_bytes, float* sums,
                                                    unsigned* arrived, int down_rows, int blocks, float eps, int tokens,
                                                    const Write& write = {}) {
-    using Read = ColumnRead<Arch, Up, COPIES, DIM, RANK, APART>;
+    using Read = ColumnRead<Arch, Down, Up, COPIES, DIM, RANK, APART>;
     constexpr int WIDTH = Read::WIDTH, WARPS = Read::WARPS, PARTS = Read::PARTS, WAITER = 0;
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
-        const size_t quads[2] = {quads_of<Q8_0Levels, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
+        const size_t quads[2] = {quads_of<Down, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
         warm_l2<WARM_LOADS>(weights, quads, blocks, arrived + 1);
         return;
     }
@@ -499,7 +502,7 @@ __device__ __forceinline__ void hyper_read_columns(const float* streams, const f
             own_scales[k] = weight[group.column];
         }
     }
-    typename Read::Down down_held[2];
+    typename Read::DownRows down_held[2];
     typename Read::Rows up_held[2];
     if constexpr (Write::ADDS) {
         Read::write_sums(write, sums, tokens, holds, values, shared.fresh, room.output());
@@ -624,30 +627,30 @@ __device__ __forceinline__ void hyper_read_columns(const float* streams, const f
     }
 }
 
-#define HYPER_READ_COLUMNS(Arch, name, Up, copies, dim, rank, apart, suffix)                                           \
+#define HYPER_READ_COLUMNS(Arch, down_name, Down, up_name, Up, copies, dim, rank, apart, suffix)                       \
     extern "C" __global__ void __launch_bounds__(32 * COLUMN_WARPS, 1)                                                 \
-        hyper_read_columns_##name##_##copies##_##dim##_##rank##suffix(                                                 \
-            const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
+        hyper_read_columns_##down_name##_##up_name##_##copies##_##dim##_##rank##suffix(                                \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Down::Block* __restrict__ down, \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* room,        \
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens) {                        \
-        hyper_read_columns<Arch, Up, copies, dim, rank, apart>(streams, weight, down, up, inject, projected, mixed,    \
-                                                               rows, injected, room, sums, arrived, down_rows, blocks, \
-                                                               eps, tokens);                                           \
+        hyper_read_columns<Arch, Down, Up, copies, dim, rank, apart>(streams, weight, down, up, inject, projected,     \
+                                                                     mixed, rows, injected, room, sums, arrived,       \
+                                                                     down_rows, blocks, eps, tokens);                  \
     }
 
 // The read of HYPER_READ_COLUMNS that adds the write that waits for it first: `out`, or its parts with `picks` picked
 // experts a token.
-#define HYPER_WRITE_READ_COLUMNS(Arch, name, Up, copies, dim, rank, apart, picks, suffix)                              \
+#define HYPER_WRITE_READ_COLUMNS(Arch, down_name, Down, up_name, Up, copies, dim, rank, apart, picks, suffix)          \
     extern "C" __global__ void __launch_bounds__(32 * COLUMN_WARPS, 1)                                                 \
-        hyper_write_read_columns_##name##_##copies##_##dim##_##rank##suffix(                                           \
-            float* streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,                      \
+        hyper_write_read_columns_##down_name##_##up_name##_##copies##_##dim##_##rank##suffix(                          \
+            float* streams, const float* __restrict__ weight, const Down::Block* __restrict__ down,                    \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* room,        \
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens,                          \
             const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
             const float* __restrict__ injections, int stride, int from) {                                              \
-        hyper_read_columns<Arch, Up, copies, dim, rank, apart>(                                                        \
+        hyper_read_columns<Arch, Down, Up, copies, dim, rank, apart>(                                                  \
             streams, weight, down, up, inject, projected, mixed, rows, injected, room, sums, arrived, down_rows,       \
             blocks, eps, tokens, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});          \
     }

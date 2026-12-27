@@ -401,12 +401,17 @@ __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ stre
     }
 }
 
+// Whether the reads in one launch multiply a down projection of `Levels`: a scale to each 32 columns, and no minimums.
+template <typename Levels>
+constexpr bool READS_DOWN = Levels::SCALE == 32 && !Levels::MINIMUMS;
+
 // The block's rows of the down projection, a warp's step of DOWN_STEP columns each, as `single_product` sums them: the
 // int8 row `x_row` staged in shared memory, the rows' weights loading behind it, and each row's steps summed in order,
 // into `projected` and, where the read has more than one, the `PROJECTED` `copies` of it.
-template <int WARPS, int WIDTH, int PROJECTED>
-__device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down, const uint8_t* x_row, float* projected,
-                                             float* copies, int down_rows) {
+template <typename Down, int WARPS, int WIDTH, int PROJECTED>
+__device__ __forceinline__ void persist_down(const typename Down::Block* __restrict__ down, const uint8_t* x_row,
+                                             float* projected, float* copies, int down_rows) {
+    static_assert(READS_DOWN<Down>, "a type whose dots this sums");
     __shared__ int4 staged[WIDTH / 16];
     __shared__ __align__(16) float x_scales[WIDTH / 32];
     __shared__ float4 steps_of[WARPS][32];
@@ -426,9 +431,9 @@ __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down,
             got[i] = __ldcg(reinterpret_cast<const int4*>(x_row) + at[i]);
         }
     }
-    Q8_0Levels::Words w;
+    typename Down::Words w;
     if (works) {
-        Q8_0Levels::load(down + static_cast<size_t>(row) * (WIDTH / 32), col, w);
+        Down::load(down + static_cast<size_t>(row) * (WIDTH / Down::VALUES), col, w);
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -443,7 +448,7 @@ __device__ __forceinline__ void persist_down(const BlockQ8_0* __restrict__ down,
         int levels[16], q[16];
         float d[2], m[2];
         token_levels(nullptr, staged, true, col, levels);
-        Q8_0Levels::unpack(w, col, q, d, m);
+        Down::unpack(w, col, q, d, m);
         int dots[2] = {0, 0};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -600,17 +605,18 @@ struct FewShared {
 
 // The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of `x_row`,
 // ROUND at a time, into its row of `projected` and of each copy: the rows' weights load once and stay in registers.
-template <int ROUND, int WARPS, int WIDTH, int PROJECTED, typename Shared>
-__device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ down, const uint8_t* x_row,
+template <typename Down, int ROUND, int WARPS, int WIDTH, int PROJECTED, typename Shared>
+__device__ __forceinline__ void persist_down_few(const typename Down::Block* __restrict__ down, const uint8_t* x_row,
                                                  float* projected, float* copies, int down_rows, int tokens,
                                                  Shared& shared) {
+    static_assert(READS_DOWN<Down>, "a type whose dots this sums");
     constexpr int STEPS = WIDTH / DOWN_STEP, LEVELS = Shared::LEVELS, CHUNKS = Shared::CHUNKS, THREADS = 32 * WARPS;
     constexpr int LOADS = (ROUND * CHUNKS + THREADS - 1) / THREADS;
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row = WARPS / STEPS * b + warp / STEPS, step = warp % STEPS;
     const int col = 64 * lane + DOWN_STEP * step;
     const bool works = warp < WARPS && row < down_rows;
-    Q8_0Levels::Words w;
+    typename Down::Words w;
     for (int first = 0; first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first), chunks = count * CHUNKS;
         // Each block starts at its own chunk of the rows, spreading the blocks' first reads over the L2.
@@ -630,7 +636,7 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
             }
         }
         if (works && first == 0) {
-            Q8_0Levels::load(down + static_cast<size_t>(row) * (WIDTH / 32), col, w);
+            Down::load(down + static_cast<size_t>(row) * (WIDTH / Down::VALUES), col, w);
         }
         // The tokens before's steps are summed before these tokens' rows take their memory.
         if (first > 0) {
@@ -648,7 +654,7 @@ __device__ __forceinline__ void persist_down_few(const BlockQ8_0* __restrict__ d
         if (works) {
             int q[16];
             float d[2], m[2];
-            Q8_0Levels::unpack(w, col, q, d, m);
+            Down::unpack(w, col, q, d, m);
             scaled[ROUND] = make_float2(d[0], d[1]);
 #pragma unroll
             for (int p = 0; p < ROUND; ++p) {
@@ -866,10 +872,10 @@ __device__ __forceinline__ void persist_write_sums(const auto& write, float* sum
 // `tokens` tokens' hyper reads after the `write` that waits, the bits of norm_rows, single_product and hyper_read_up;
 // with APART their products with `inject` go to `injected`, summed behind the norms' `sums`, and the copies of the
 // projections lie last there. Returns the sense.
-template <typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
+template <typename Down, typename Up, int COPIES, int DIM, int RANK, bool APART, int MOST, typename Write = NoWrite>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
                                                           const float* __restrict__ weight,
-                                                          const BlockQ8_0* __restrict__ down,
+                                                          const typename Down::Block* __restrict__ down,
                                                           const typename Up::Block* __restrict__ up,
                                                           const uint16_t* __restrict__ inject, float* projected,
                                                           float* __restrict__ mixed, uint8_t* __restrict__ rows,
@@ -887,7 +893,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
-        const size_t quads[2] = {quads_of<Q8_0Levels, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
+        const size_t quads[2] = {quads_of<Down, WIDTH>(down_rows), quads_of<Up, RANK>(WIDTH)};
         // More loads than 12 a thread would end after a single token's read.
         // TODO: find out why 12 loads are slower than 14 that load the same, with 3 to 6 spare blocks.
         warm_l2<MOST == 1 ? 12 : WARM_LOADS>(weights, quads, blocks, arrived + 1);
@@ -995,13 +1001,14 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     constexpr int PROJECTED = HANDING.projected;
     const uint8_t* own_rows = x_row + b % HANDING.rows * tokens * row_bytes;
     if constexpr (MOST == 1) {
-        persist_down<WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows);
+        persist_down<Down, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows);
     } else {
         if (tokens <= 2) {
-            persist_down_few<2, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows, tokens, shared);
+            persist_down_few<Down, 2, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows, tokens,
+                                                               shared);
         } else {
-            persist_down_few<PERSIST_ROUND, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies, down_rows,
-                                                                     tokens, shared);
+            persist_down_few<Down, PERSIST_ROUND, WARPS, WIDTH, PROJECTED>(down, own_rows, projected, copies,
+                                                                           down_rows, tokens, shared);
         }
     }
     // The waiting warp of a block an injection joins its parts.
@@ -1042,51 +1049,52 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     return sense;
 }
 
-#define HYPER_READ_PERSISTENT(name, Up, copies, dim, rank, apart, most, suffix)                                        \
+// The read through a down projection of `Down` and an up projection of `Up`, in this order in the kernel's name.
+#define HYPER_READ_PERSISTENT(down_name, Down, up_name, Up, copies, dim, rank, apart, most, suffix)                    \
     extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
-        hyper_read_persistent_##name##_##copies##_##dim##_##rank##suffix(                                              \
-            const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
+        hyper_read_persistent_##down_name##_##up_name##_##copies##_##dim##_##rank##suffix(                             \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Down::Block* __restrict__ down, \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens) {                        \
-        hyper_read_persistent<Up, copies, dim, rank, apart, most>(streams, weight, down, up, inject, projected, mixed, \
-                                                                  rows, injected, x_row, sums, arrived, down_rows,     \
-                                                                  blocks, eps, tokens);                                \
+        hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(streams, weight, down, up, inject, projected,  \
+                                                                        mixed, rows, injected, x_row, sums, arrived,   \
+                                                                        down_rows, blocks, eps, tokens);               \
     }
 
 // The read of HYPER_READ_PERSISTENT that adds the write that waits for it first: `out`, or its parts with `picks`
 // picked experts a token.
-#define HYPER_WRITE_READ(name, Up, copies, dim, rank, apart, most, picks, suffix)                                      \
+#define HYPER_WRITE_READ(down_name, Down, up_name, Up, copies, dim, rank, apart, most, picks, suffix)                  \
     extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
-        hyper_write_read_##name##_##copies##_##dim##_##rank##suffix(                                                   \
-            float* streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,                      \
+        hyper_write_read_##down_name##_##up_name##_##copies##_##dim##_##rank##suffix(                                  \
+            float* streams, const float* __restrict__ weight, const Down::Block* __restrict__ down,                    \
             const Up::Block* __restrict__ up, const uint16_t* __restrict__ inject, float* projected,                   \
             float* __restrict__ mixed, uint8_t* __restrict__ rows, float* __restrict__ injected, uint8_t* x_row,       \
             float* sums, unsigned* arrived, int down_rows, int blocks, float eps, int tokens,                          \
             const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
             const float* __restrict__ injections, int stride, int from) {                                              \
-        hyper_read_persistent<Up, copies, dim, rank, apart, most>(                                                     \
+        hyper_read_persistent<Down, Up, copies, dim, rank, apart, most>(                                               \
             streams, weight, down, up, inject, projected, mixed, rows, injected, x_row, sums, arrived, down_rows,      \
             blocks, eps, tokens, WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});          \
     }
 
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
-HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
-HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
-HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
 
 // The reads of one token and of a few that add a write first: Qwen4-35B-A3B's, 8 experts a token.
 // TODO: build them in kernels/turing/qwen4.cu alone, as Ampere's backend never picks them.
-HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
-HYPER_WRITE_READ(q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
-HYPER_WRITE_READ(q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
-HYPER_WRITE_READ(q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
-HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
-HYPER_WRITE_READ(q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
 // The most shared memory a block of a token's read through bf16 matrices takes, in bytes, and what one of a few tokens'
 // takes, with that for each token.
@@ -1551,7 +1559,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
 // HYPER_READ_PERSISTENT of a token through bf16 `down`, which holds the injections too, and `up`.
 #define HYPER_READ_FLOATS(Arch, copies, dim, rank)                                                                     \
     extern "C" __global__ void __launch_bounds__(FloatRead<Arch, copies, dim, rank>::THREADS + 32, 1)                  \
-        hyper_read_persistent_bf16_##copies##_##dim##_##rank(                                                          \
+        hyper_read_persistent_bf16_bf16_##copies##_##dim##_##rank(                                                     \
             const float* __restrict__ streams, const float* __restrict__ weight, const uint16_t* __restrict__ down,    \
             const uint16_t* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,             \
             uint8_t* __restrict__ rows, float*, uint8_t*, float*, unsigned* arrived, int down_rows, int blocks,        \
@@ -1563,7 +1571,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
 // HYPER_READ_FLOATS of up to PERSIST_TOKENS tokens.
 #define HYPER_READ_FLOATS_FEW(Arch, copies, dim, rank)                                                                 \
     extern "C" __global__ void __launch_bounds__(FloatRead<Arch, copies, dim, rank>::THREADS + 32, 1)                  \
-        hyper_read_persistent_bf16_##copies##_##dim##_##rank##_few(                                                    \
+        hyper_read_persistent_bf16_bf16_##copies##_##dim##_##rank##_few(                                               \
             const float* __restrict__ streams, const float* __restrict__ weight, const uint16_t* __restrict__ down,    \
             const uint16_t* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,             \
             uint8_t* __restrict__ rows, float*, uint8_t* x, float* sums, unsigned* arrived, int down_rows, int blocks, \
@@ -1585,9 +1593,9 @@ __device__ __forceinline__ float router_value(uint16_t value) { return from_bf16
 
 // A token's hyper_read_persistent, then its route over the rows of `router`, of float for f32 or uint16_t for bf16: the
 // bits of matrix_f32 or matrix_bf16 and route.
-template <typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
+template <typename Down, typename Up, typename Router, int COPIES, int DIM, int RANK, int EXPERTS, int USED>
 __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ streams, const float* __restrict__ weight,
-                                                  const BlockQ8_0* __restrict__ down,
+                                                  const typename Down::Block* __restrict__ down,
                                                   const typename Up::Block* __restrict__ up, float* projected,
                                                   float* __restrict__ mixed, uint8_t* __restrict__ rows,
                                                   uint8_t* x_row, float* sums, unsigned* arrived,
@@ -1603,12 +1611,12 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     if (b >= blocks) {
         const uint4* regions[3] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up),
                                    reinterpret_cast<const uint4*>(router)};
-        const size_t quads[3] = {quads_of<Q8_0Levels, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
+        const size_t quads[3] = {quads_of<Down, COPIES * DIM>(down_rows), quads_of<Up, RANK>(COPIES * DIM),
                                  static_cast<size_t>(EXPERTS) * DIM * sizeof(Router) / 16};
         warm_l2<WARM_LOADS>(regions, quads, blocks, arrived + 1);
         return;
     }
-    unsigned sense = hyper_read_persistent<Up, COPIES, DIM, RANK, false, 1>(
+    unsigned sense = hyper_read_persistent<Down, Up, COPIES, DIM, RANK, false, 1>(
         streams, weight, down, up, nullptr, projected, mixed, rows, nullptr, x_row, sums, arrived, down_rows, blocks,
         eps, 1);
     if (b >= ROUTERS) {
@@ -1662,17 +1670,17 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     }
 }
 
-#define HYPER_READ_ROUTED(name, Up, copies, dim, rank, experts, used, router_name, Router)                             \
+#define HYPER_READ_ROUTED(down_name, Down, up_name, Up, copies, dim, rank, experts, used, router_name, Router)         \
     extern "C" __global__ void __launch_bounds__(persist_threads(copies, rank), 1)                                     \
-        hyper_read_routed_##name##_##copies##_##dim##_##rank##_##experts##_##used##_##router_name(                     \
-            const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
+        hyper_read_routed_##down_name##_##up_name##_##copies##_##dim##_##rank##_##experts##_##used##_##router_name(    \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Down::Block* __restrict__ down, \
             const Up::Block* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows, \
             uint8_t* x_row, float* sums, unsigned* arrived, const Router* __restrict__ router,                         \
             const float* __restrict__ bias, float* logits, unsigned* ids, float* weights, int down_rows, int blocks,   \
             float eps) {                                                                                               \
-        hyper_read_routed<Up, Router, copies, dim, rank, experts, used>(streams, weight, down, up, projected, mixed,   \
-                                                                        rows, x_row, sums, arrived, router, bias,      \
-                                                                        logits, ids, weights, down_rows, blocks, eps); \
+        hyper_read_routed<Down, Up, Router, copies, dim, rank, experts, used>(                                         \
+            streams, weight, down, up, projected, mixed, rows, x_row, sums, arrived, router, bias, logits, ids,        \
+            weights, down_rows, blocks, eps);                                                                          \
     }
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`

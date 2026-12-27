@@ -268,11 +268,11 @@ macro_rules! opencl_backend {
                         // Parts come without gates, which only a launch beside the experts makes ahead.
                         // TODO: time them on an Arc card: the counts are a 2080 Ti's for Qwen4-35B-A3B, whose write and read
                         // took an A40 less apart, and an A40's for Flash-Next.
-                        write_reads!(qwen4, Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
-                        write_reads!(qwen4, Q6_K, 4 2048 256, 8, Some(TokenCount(2)), None),
-                        write_reads!(qwen4, Q8_0, 4 2048 256, 8, Some(TokenCount(2)), None),
-                        write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(TokenCount(2)), None),
-                        write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320, 10, Some(TokenCount(2)), None),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), None),
                     ]
                 }
             }
@@ -289,13 +289,13 @@ macro_rules! opencl_backend {
                     &[
                         // TODO: time these on an Arc card.
                         // TODO: port the reads by columns of `kernels/columns.cuh`, which multiply on Xe2's matrix engine.
-                        reads!(qwen4, Q4_K, 4 2048 256, one few routed),
-                        reads!(qwen4, Q6_K, 4 2048 256, one few routed),
-                        reads!(qwen4, Q8_0, 4 2048 256, one few routed),
-                        reads!(qwen4, Q8_0, 4 2560 320, one few),
-                        reads!(qwen4, Q8_0, 4 2560 320 apart, one few),
-                        reads!(qwen4, BF16, 4 2048 256, one few, None),
-                        reads!(qwen4, BF16, 4 2560 320, one few, None),
+                        reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2560 320, one few),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one few),
+                        reads!(qwen4, BF16 BF16, 4 2048 256, one few, None),
+                        reads!(qwen4, BF16 BF16, 4 2560 320, one few, None),
                     ]
                 }
             }

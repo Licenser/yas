@@ -495,11 +495,11 @@ macro_rules! forms {
                 const {
                     &[
                         // Qwen4-35B-A3B's write and read take no longer in two launches, by an A40's timings.
-                        write_reads!(qwen4, Q4_K, 4 2048 256, 8, None, None),
-                        write_reads!(qwen4, Q6_K, 4 2048 256, 8, None, None),
-                        write_reads!(qwen4, Q8_0, 4 2048 256, 8, None, None),
-                        write_reads!(qwen4, Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 1),
-                        write_reads!(qwen4, Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 2),
+                        write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, None, None),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 1),
+                        write_reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, 10, Some(TokenCount(2)), Some(TokenCount(1)); columns from 2),
                     ]
                 }
             }
@@ -523,14 +523,14 @@ macro_rules! forms {
                 use crate::kernels::$kernels::qwen4;
                 const {
                     &[
-                        reads!(qwen4, Q4_K, 4 2048 256, one few routed; columns from 4),
-                        reads!(qwen4, Q6_K, 4 2048 256, one few routed; columns from 4),
-                        reads!(qwen4, Q8_0, 4 2048 256, one few routed; columns from 4),
-                        reads!(qwen4, Q8_0, 4 2560 320, one few; columns from 1),
-                        reads!(qwen4, Q8_0, 4 2560 320 apart, one few; columns from 2),
+                        reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed; columns from 4),
+                        reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed; columns from 4),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed; columns from 4),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2560 320, one few; columns from 1),
+                        reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one few; columns from 2),
                         // TODO: route in the read through BF16, as through int8 projections.
-                        reads!(qwen4, BF16, 4 2048 256, one few, Some(float_reads_shared)),
-                        reads!(qwen4, BF16, 4 2560 320, one few, Some(float_reads_shared)),
+                        reads!(qwen4, BF16 BF16, 4 2048 256, one few, Some(float_reads_shared)),
+                        reads!(qwen4, BF16 BF16, 4 2560 320, one few, Some(float_reads_shared)),
                     ]
                 }
             }
