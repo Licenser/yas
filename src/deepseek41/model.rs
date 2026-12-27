@@ -685,6 +685,11 @@ impl<'a> Model<'a> {
         lengths.lacks((gpu, &self.places), sequence, reads, next)
     }
 
+    /// What its passes of a few tokens captured, where a GPU runs them.
+    pub(crate) fn captured(&self) -> Option<&Graphs> {
+        self.on_gpu.as_ref().map(|on_gpu| &on_gpu.graphs)
+    }
+
     /// The GPU that runs the blocks, when one does.
     pub(crate) fn gpu(&self) -> Option<&Gpu> {
         self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)

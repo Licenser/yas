@@ -5,6 +5,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+mod choices;
 mod clocks;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
@@ -30,6 +31,9 @@ mod tiles;
 mod values;
 mod worked;
 
+pub(crate) use choices::Begun;
+use choices::Choices;
+pub use choices::{Changed, Choice, ChoiceFor, Ranked, TimedChoice, Way, Written};
 pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watch, Watts};
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
@@ -41,8 +45,7 @@ pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};
-use launches::Launches;
-pub use launches::{FewTokens, FewWay, Launched};
+pub use launches::Launched;
 use picked::{Picked, PickedBy, PickedReads};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
@@ -180,6 +183,7 @@ const TILE_ALIGN: usize = 16;
 
 /// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
 /// tiled kernels takes for a tile, full or not.
+// TODO: have yas time it where products may differ slightly, as tiles add them in another order.
 const TILED_FROM: usize = 1536;
 
 /// Threads in a block of the [`InOrder`] kernels.
@@ -190,7 +194,6 @@ const IN_ORDER_TILES: [(usize, usize); 2] = [(16, 128), (32, 64)];
 
 /// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
 /// [`InOrder`] kernels takes for a tile, full or not.
-// TODO: time the types other than Q8_0, and Ada and Blackwell.
 const IN_ORDER_FROM: usize = 768;
 
 /// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
@@ -297,7 +300,6 @@ const INT8_BLOCKS: u32 = 2;
 
 /// The most parts of a split matrix that take launches in turn: each launch after the first reads
 /// its outputs back, which with more parts costs more than the kernel that adds them.
-// TODO: time this and `IN_TURN_ROUNDS` on a 2080 Ti.
 const IN_TURN_PARTS: u32 = 4;
 
 /// Launches in turn may run one more round of blocks for each this many of a launch of all parts:
@@ -471,7 +473,7 @@ pub struct Gpu {
     /// The GPU's multiprocessors.
     multiprocessors: u32,
     /// What is known of the launches that several kernels can do.
-    launches: Mutex<Launches>,
+    choices: Mutex<Choices>,
     /// What is known of the forms of its kernels' tiles.
     tiles: Mutex<Tiles>,
     /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
@@ -1846,7 +1848,7 @@ impl Gpu {
             spread_shared: shared as usize,
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors,
-            launches: Mutex::default(),
+            choices: Mutex::default(),
             tiles: Mutex::default(),
             f16_products: false,
             fp8_products: false,
@@ -1925,23 +1927,101 @@ impl Gpu {
 
     /// The even-share row kernel for `kind`'s floats: up to a warp's tokens, or less work than the first form takes.
     fn few_kernel(&self, kind: WeightType, rows: usize, tokens: usize) -> Option<&Kernel> {
-        // TODO: time 1,001 rows of 1,000 columns: up to 13% (A40), 18% (2080 Ti) behind `matrix_bf16` at 2 to 7 tokens.
         let floats = self.floats_of(kind)?;
         let forms = floats.warp_rows.as_ref();
         let little = forms.is_some_and(|forms| rows * tokens < forms.from[0]);
         (tokens <= TOKENS_PER_WARP as usize || little).then_some(&floats.few)
     }
 
-    /// The kernel of several rows a warp for `tokens` tokens of a matrix of `kind` with `rows` rows, and its form.
-    fn warp_rows_kernel(
+    /// The place in [`ROW_FORMS`] of the form for `tokens` tokens of a matrix of `kind` with `rows` rows, where one of
+    /// several rows a warp outran the others.
+    fn warp_rows_at(&self, kind: WeightType, rows: usize, tokens: usize) -> Option<usize> {
+        let warp_rows = self.floats_of(kind)?.warp_rows.as_ref()?;
+        row_form_for(warp_rows.from, warp_rows.tokens, rows, tokens)
+    }
+
+    /// How matrices of `kind` multiply many tokens.
+    fn many_of(&self, kind: WeightType) -> &Many<Kernel> {
+        self.products[kind as usize].many()
+    }
+
+    /// Whether products may round to FP8, and the GPU has kernels for it.
+    fn takes_fp8(&self) -> bool {
+        self.fp8_products && self.backend().fp8().is_some()
+    }
+
+    /// The way that `tokens` tokens in f32 multiply with `rows` rows of `kind` in rows until the ways are timed, and how
+    /// the blocks of [`Way::FewTokensAWarp`] share them.
+    fn begun_rows(&self, kind: WeightType, rows: usize, tokens: usize) -> (Way, RowShare) {
+        let way = if self.in_order_kernel(kind, rows, tokens).is_some() {
+            Way::TilesInOrder
+        } else if let Some(at) = self.warp_rows_at(kind, rows, tokens) {
+            FORM_WAYS[at]
+        } else if self.few_kernel(kind, rows, tokens).is_some() {
+            Way::FewTokensAWarp
+        } else {
+            Way::WarpARow
+        };
+        (way, self.backend().row_share())
+    }
+
+    /// The kernel and launch that multiply `tokens` tokens in f32 with `rows` rows of `kind` in `way`, where there is one;
+    /// `share` is that of [`Way::FewTokensAWarp`].
+    fn rows_in_way(
         &self,
+        way: Way,
         kind: WeightType,
         rows: usize,
         tokens: usize,
-    ) -> Option<(&Kernel, RowForm)> {
-        let warp_rows = self.floats_of(kind)?.warp_rows.as_ref()?;
-        let at = row_form_for(warp_rows.from, warp_rows.tokens, rows, tokens)?;
-        Some((&warp_rows.kernels[at], ROW_FORMS[at]))
+        share: RowShare,
+    ) -> Option<(&Kernel, LaunchConfig)> {
+        let (rows_in, tokens_in) = (u32::try_from(rows).ok()?, u32::try_from(tokens).ok()?);
+        let multiprocessors = self.multiprocessors;
+        let launch = |kernel, row_blocks, token_blocks| {
+            let config = LaunchConfig {
+                grid_dim: (row_blocks, token_blocks, 1),
+                block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (kernel, config)
+        };
+        let row_blocks = rows_in.div_ceil(ROWS_PER_BLOCK);
+        if let Some(at) = FORM_WAYS.iter().position(|of| *of == way) {
+            let (kernels, form) = (self.floats_of(kind)?.warp_rows.as_ref()?, ROW_FORMS[at]);
+            let row_blocks = rows_in.div_ceil(ROWS_PER_BLOCK * form.rows);
+            let blocks = form_blocks(form, row_blocks, tokens_in, multiprocessors);
+            return Some(launch(&kernels.kernels[at], row_blocks, blocks));
+        }
+        // TODO: count only the multiprocessors a spread launch beside leaves free, once `launch_spread` tells.
+        let shared = |share| token_blocks(row_blocks, tokens_in, multiprocessors, share);
+        let few = |share| {
+            let kernel = &self.floats_of(kind)?.few;
+            Some(launch(kernel, row_blocks, shared(share)))
+        };
+        let alone = RowShare {
+            alone: BLOCKS_PER_MULTIPROCESSOR,
+            ..share
+        };
+        let four = RowShare {
+            alone: 0,
+            tokens: 4,
+        };
+        match way {
+            Way::FewTokensAWarp => few(share),
+            Way::ATokenABlock if shared(alone) != shared(share) => few(alone),
+            Way::FourTokensABlock if ![alone, share].map(shared).contains(&shared(four)) => {
+                few(four)
+            }
+            Way::WarpARow => {
+                let blocks = group_blocks(row_blocks, tokens_in, self.resident_blocks);
+                Some(launch(self.matrix_kernel(kind), row_blocks, blocks))
+            }
+            Way::TilesInOrder => {
+                let tiles = self.levels_of(kind)?.in_order.as_ref()?;
+                Some(in_order_launch(tiles, rows, tokens))
+            }
+            _ => None,
+        }
     }
 
     /// The kernel that multiplies any tokens, in f32, with matrices of `kind`.
@@ -2199,27 +2279,31 @@ impl Gpu {
         );
         let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
         let (sums, all) = (Sums::Grouped, (matrices, spans));
-        let (matrices, spans) = self.multiply_experts_few(sums, all, &rows, listed, out)?;
-        // A tile takes as long for one token as for a whole tile of them.
-        let (matrices, spans) = self.spread_few(sums, (&matrices, &spans), &rows, listed, out)?;
-        self.grouped_with(&matrices, &spans, &rows, listed, out, |kind| {
-            let levels = self
-                .levels_of(kind)
-                .expect("an int8 kernel for each expert");
-            match &levels.grouped {
-                Grouped::Whole { kernel, shared } => GroupedKernels {
-                    kernels: [kernel; 2],
-                    wide: WHOLE_TOKENS,
-                    rows: INT8_ROWS,
-                    threads: INT8_THREADS,
-                    shared: *shared,
-                },
-                Grouped::Halves { .. } | Grouped::Tiles => {
-                    let int8 = &levels.int8;
-                    let form = self.form_of_many(&matrices, &spans, kind);
-                    GroupedKernels::tiles([int8.grouped_wide.in_form(form), &int8.grouped])
+        self.for_few_tokens(sums, matrices, spans, |way| {
+            let (matrices, spans) =
+                self.multiply_experts_few(sums, way, all, &rows, listed, out)?;
+            // A tile takes as long for one token as for a whole tile of them.
+            let (matrices, spans) =
+                self.spread_few(sums, (&matrices, &spans), &rows, listed, out)?;
+            self.grouped_with(&matrices, &spans, &rows, listed, out, |kind| {
+                let levels = self
+                    .levels_of(kind)
+                    .expect("an int8 kernel for each expert");
+                match &levels.grouped {
+                    Grouped::Whole { kernel, shared } => GroupedKernels {
+                        kernels: [kernel; 2],
+                        wide: WHOLE_TOKENS,
+                        rows: INT8_ROWS,
+                        threads: INT8_THREADS,
+                        shared: *shared,
+                    },
+                    Grouped::Halves { .. } | Grouped::Tiles => {
+                        let int8 = &levels.int8;
+                        let form = self.form_of_many(&matrices, &spans, kind);
+                        GroupedKernels::tiles([int8.grouped_wide.in_form(form), &int8.grouped])
+                    }
                 }
-            }
+            })
         })
     }
 
@@ -2478,14 +2562,17 @@ impl Gpu {
         tokens: usize,
         outs: &mut [&mut Slice<f32>],
     ) -> Result<(), GpuError> {
-        let spreads = self.spreads_together(matrices, tokens);
-        self.one_row_products_by(spreads, matrices, rounded, tokens, outs)
+        let few = self.few_together(matrices, tokens);
+        let runs = |way| few.runs(way);
+        self.choose(few.choice, tokens, few.begun, runs, |way| {
+            self.one_row_products_by(way, matrices, rounded, tokens, outs)
+        })
     }
 
-    /// [`Gpu::one_row_int8_products`] with the rows spread where it `spreads` and a kernel does so.
+    /// [`Gpu::one_row_int8_products`] in `way`.
     fn one_row_products_by(
         &self,
-        spreads: bool,
+        way: Way,
         matrices: &[&GpuMatrix],
         rounded: &Slice<u8>,
         tokens: usize,
@@ -2509,7 +2596,7 @@ impl Gpu {
             first: [i32::MAX; MOST_MATRICES],
         };
         let kernels = self.int8_of(first).expect("checked above");
-        let spread = (self.one_row_spread(matrices, tokens)).filter(|_| spreads);
+        let spread = (self.one_row_spread(matrices, tokens)).filter(|_| way == Way::Spread);
         let kernel = match spread {
             Some((kernel, _)) => kernel,
             None if tokens == 1 => &kernels.one_row,
@@ -2532,14 +2619,6 @@ impl Gpu {
             };
             held.push(written);
         }
-        let config = match spread {
-            Some((_, shared)) => self.one_row_blocks(first, each as usize, shared),
-            None => LaunchConfig {
-                grid_dim: (each, 1, 1),
-                block_dim: (kernel.threads, 1, 1),
-                shared_mem_bytes: 0,
-            },
-        };
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
         let all_rows = i32::try_from(each).expect("blocks and rows fit in i32");
         let mut launch = self.launcher(&kernel.function);
@@ -2551,13 +2630,25 @@ impl Gpu {
             launch.arg(&all_rows);
         }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
-        self.timed(kernel.name, bytes, || {
-            // SAFETY: the blocks read each matrix, `rows` rows of `cols` values of their type, and
-            // the tokens' int8 rows of `rounded`, and write each row of a matrix's output for
-            // each token, which holds the matrix's rows a token.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
+        let mut run = |config| {
+            self.timed(kernel.name, bytes, || {
+                // SAFETY: the blocks read each matrix, `rows` rows of `cols` values of their type, and
+                // the tokens' int8 rows of `rounded`, and write each row of a matrix's output for
+                // each token, which holds the matrix's rows a token.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
+        };
+        match spread {
+            Some((_, shared)) => {
+                self.in_one_row_blocks(first, (each as usize, shared), tokens, run)?;
+            }
+            None => run(LaunchConfig {
+                grid_dim: (each, 1, 1),
+                block_dim: (kernel.threads, 1, 1),
+                shared_mem_bytes: 0,
+            })?,
+        }
         drop((read, held));
         Ok(())
     }
@@ -2723,10 +2814,21 @@ impl Gpu {
             awaited,
             aside: self.is_aside().then_some(self.multiprocessors),
         };
+        let of_all = |n: usize| u32::try_from(n).expect("fits in u32");
+        let (a_token, runs_of) = (of_all(count / tokens), of_all(runs));
         let mixed = table.is_mixed();
         if mixed {
-            let lanes = picked.mixed_lanes();
-            self.picked_mixed(table, picks, lanes, (rounded, stride), runs, out)?;
+            let choice = Choice::MixedPicks {
+                rows,
+                columns: table.cols.unsigned_abs(),
+                picks: a_token,
+                runs: runs_of,
+            };
+            let runs_in = |way| picked.mixed_lanes(way).is_some();
+            self.choose(choice, tokens, picked.begun_mixed(), runs_in, |way| {
+                let lanes = picked.mixed_lanes(way).expect("a way it runs in");
+                self.picked_mixed(table, picks, lanes, (rounded, stride), runs, out)
+            })?;
         }
         let apart = |of: &&OfKind| !(mixed && MIXED.contains(&of.kind));
         for of in table.kinds.iter().filter(apart) {
@@ -2743,56 +2845,91 @@ impl Gpu {
                 tokens: self.backend().picked_tokens(of.kind),
                 tables: spreads.map(|spreads| spreads.tables),
             };
-            let by = match picked.by(kind, self.spread_shared) {
+            let room = self.spread_shared;
+            let begun = match picked.begun(kind, room) {
                 // Packed rows also share a read among up to four picks of their matrix.
-                PickedBy::Rows | PickedBy::Rounds(_) if once(Bytes(bytes)) => picked.packed(kind),
-                by => by,
+                Way::WarpARow if once(Bytes(bytes)) => picked.packed(kind),
+                way => way,
             };
-            let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
-            let sharing = by.sharing();
-            let launch = match by {
-                PickedBy::Spread {
-                    single,
-                    narrow,
-                    shared,
-                } => {
-                    let spreads = spreads.expect("a type with kernels that spread");
-                    let kernels = if narrow { spreads.narrow } else { spreads.wide };
-                    let kernel = if single {
-                        &kernels.single
-                    } else {
-                        &kernels.few
-                    };
-                    self.spread_picked((kernel, shared), (table, of), picks, rounded, runs, out)?;
-                    continue;
-                }
-                PickedBy::Packed { single, lanes } => {
-                    let lanes = u32::try_from(lanes).expect("at most 32 lanes");
-                    let kernel = if single {
-                        &kernels.picked_packed_single
-                    } else {
-                        &kernels.picked_packed
-                    };
-                    PickedLaunch {
-                        kernel,
-                        blocks: rows.div_ceil(kernel.threads / lanes),
-                        last: Some(lanes.cast_signed()),
-                        sharing,
-                    }
-                }
-                PickedBy::Rows => PickedLaunch {
-                    kernel: &kernels.picked,
-                    blocks: single_blocks(&kernels.picked, rows as usize, cols),
-                    last: None,
-                    sharing,
-                },
-                PickedBy::Rounds(rounds) => self
-                    .picked_in_rounds(of.kind, (rows as usize, cols), rounds)
-                    .expect("a type with the kernel of several rounds"),
+            let choice = Choice::PickedRows {
+                kind: Kind::Rows(of.kind),
+                rows,
+                columns: table.cols.unsigned_abs(),
+                picks: a_token,
+                runs: runs_of,
+                awaited,
             };
-            self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)?;
+            let runs_in = |way| picked.in_way(way, kind, room).is_some();
+            self.choose(choice, tokens, begun, runs_in, |way| {
+                let by = (picked.in_way(way, kind, room)).expect("a way it runs in");
+                self.launch_picked_by(by, (table, of), picks, (rounded, stride), runs, out)
+            })?;
         }
         Ok(())
+    }
+
+    /// Queues the products of the picks of one type `of` a table, as [`Gpu::picked_int8_products`] orders them, by the
+    /// kernel that `by` names.
+    fn launch_picked_by(
+        &self,
+        by: PickedBy,
+        (table, of): (&MatrixTable, &OfKind),
+        picks: TokenPicks,
+        (rounded, stride): (&Slice<u8>, usize),
+        runs: usize,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (table.rows.unsigned_abs(), table.cols());
+        let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
+        let sharing = by.sharing();
+        let launch = match by {
+            PickedBy::Spread {
+                single,
+                narrow,
+                shared,
+            } => {
+                let spreads =
+                    (self.spreads_picked(of.kind)).expect("a type with kernels that spread");
+                let kernels = if narrow { spreads.narrow } else { spreads.wide };
+                let kernel = if single {
+                    &kernels.single
+                } else {
+                    &kernels.few
+                };
+                return self.spread_picked(
+                    (kernel, shared),
+                    (table, of),
+                    picks,
+                    rounded,
+                    runs,
+                    out,
+                );
+            }
+            PickedBy::Packed { single, lanes } => {
+                let lanes = u32::try_from(lanes).expect("at most 32 lanes");
+                let kernel = if single {
+                    &kernels.picked_packed_single
+                } else {
+                    &kernels.picked_packed
+                };
+                PickedLaunch {
+                    kernel,
+                    blocks: rows.div_ceil(kernel.threads / lanes),
+                    last: Some(lanes.cast_signed()),
+                    sharing,
+                }
+            }
+            PickedBy::Rows => PickedLaunch {
+                kernel: &kernels.picked,
+                blocks: single_blocks(&kernels.picked, rows as usize, cols),
+                last: None,
+                sharing,
+            },
+            PickedBy::Rounds(rounds) => self
+                .picked_in_rounds(of.kind, (rows as usize, cols), rounds)
+                .expect("a type with the kernel of several rounds"),
+        };
+        self.launch_picked(launch, (table, of), picks, (rounded, stride), runs, out)
     }
 
     /// [`Gpu::picked_int8_products`] of the [`MIXED`] types, in one launch with `lanes` threads to a row.
@@ -3380,14 +3517,18 @@ impl Gpu {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let (sums, all) = (Sums::Halves, (matrices, spans));
-        let (matrices, spans) = self.multiply_experts_few(sums, all, &|_| x, listed, out)?;
-        let (matrices, spans) = self.spread_few(sums, (&matrices, &spans), &|_| x, listed, out)?;
-        self.grouped_with(&matrices, &spans, &|_| x, listed, out, |kind| {
-            let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
-            let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {
-                panic!("an f16 kernel for each expert");
-            };
-            GroupedKernels::tiles([wide, narrow])
+        self.for_few_tokens(sums, matrices, spans, |way| {
+            let (matrices, spans) =
+                self.multiply_experts_few(sums, way, all, &|_| x, listed, out)?;
+            let (matrices, spans) =
+                self.spread_few(sums, (&matrices, &spans), &|_| x, listed, out)?;
+            self.grouped_with(&matrices, &spans, &|_| x, listed, out, |kind| {
+                let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
+                let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {
+                    panic!("an f16 kernel for each expert");
+                };
+                GroupedKernels::tiles([wide, narrow])
+            })
         })
     }
 
@@ -3575,7 +3716,7 @@ impl Gpu {
         Ok(Identity {
             name: self.name()?,
             driver,
-            build: tiles::build_of(self.backend(), self.fp8_products),
+            build: tiles::build_of(self.backend()),
         })
     }
 
@@ -5202,6 +5343,41 @@ fn token_blocks(row_blocks: u32, tokens: u32, multiprocessors: u32, share: RowSh
     tokens.div_ceil(each).max(1)
 }
 
+/// The way of each of [`ROW_FORMS`].
+const FORM_WAYS: [Way; ROW_FORMS.len()] = [
+    Way::TwoRowsTwoTokens,
+    Way::TwoRowsFourTokens,
+    Way::FourRowsEightTokens,
+];
+
+/// The ways of a matrix's products that options allow beside tiles, or beside f16.
+struct LongWays {
+    begun: Way,
+    tiles: bool,
+    fp8: bool,
+}
+
+impl LongWays {
+    fn runs(&self, way: Way) -> bool {
+        match way {
+            Way::Tiles => self.tiles,
+            Way::DecodedToF16 => true,
+            Way::DecodedToFp8 => self.fp8,
+            _ => false,
+        }
+    }
+}
+
+/// The tiles of tokens that a group of `way` has.
+const fn tile_group(way: Way) -> Option<NonZeroU32> {
+    match way {
+        Way::GroupsOf2 => NonZeroU32::new(2),
+        Way::GroupsOf8 => Some(INT8_TOKEN_GROUP),
+        Way::GroupsOf32 => NonZeroU32::new(32),
+        _ => None,
+    }
+}
+
 /// How the parts of a matrix split by its columns add up; either way gives the same floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Parts {
@@ -5366,12 +5542,15 @@ impl GpuMatrix {
         self.kind().and_then(kernels).is_some()
     }
 
-    /// Whether [`GpuMatrix::apply`] multiplies `tokens` tokens on `gpu` in f16: as [`GpuMatrix::takes_halves`], and
-    /// where the GPU may, fewer tokens that would take tiles.
+    /// Whether [`GpuMatrix::apply`] multiplies `tokens` tokens on `gpu` in f16 until yas timed the ways: as
+    /// [`GpuMatrix::takes_halves`], and where the GPU may, fewer tokens that would take tiles.
     pub(crate) fn multiplies_in_half(&self, gpu: &Gpu, tokens: usize) -> bool {
-        let kernels = |kind| gpu.decode_half_at(kind, tokens, self.cols());
-        self.takes_halves(gpu, tokens)
-            || (self.takes_tiles(gpu, tokens) && self.kind().and_then(kernels).is_some())
+        (self.long_ways(gpu, tokens)).is_some_and(|ways| ways.begun != Way::Tiles)
+    }
+
+    /// Whether `tokens` tokens' products leave the tiles on `gpu` where that is quicker, as options allow it.
+    pub(crate) fn may_leave_tiles(&self, gpu: &Gpu, tokens: usize) -> bool {
+        (self.long_ways(gpu, tokens)).is_some_and(|ways| ways.tiles)
     }
 
     /// The forms in which [`GpuMatrix::apply`] reads `tokens` tokens on `gpu`.
@@ -5428,57 +5607,90 @@ impl GpuMatrix {
             return gpu.stq_products(&[(self, (0, tokens))], x, None, out);
         };
         let in_full = matches!(x, Tokens::Full(_)) && self.holds_floats(gpu);
-        if !in_full && self.multiplies_in_half(gpu, tokens) {
-            return self.apply_in_half(gpu, x, out);
+        if !in_full && let Some(ways) = self.long_ways(gpu, tokens) {
+            let runs = |way| ways.runs(way);
+            let choice = Self::long_products(Launched::Alone, &[self]);
+            return gpu.choose(choice, tokens, ways.begun, runs, |way| match way {
+                Way::Tiles => self.apply_in_f32(gpu, x, out),
+                way => self.apply_in_half(gpu, x, way, out),
+            });
         }
         if let Some(kernels) = gpu.int8_for(kind, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
+        self.apply_in_f32(gpu, x, out)
+    }
+
+    /// [`GpuMatrix::apply`] in f32: in tiles, or by the kernels whose products are those of one row after another.
+    fn apply_in_f32(&self, gpu: &Gpu, x: Tokens, out: &mut Slice<f32>) -> Result<(), GpuError> {
+        let (kind, rows, cols) = (self.row_type(), self.rows(), self.cols());
         let x = x.floats().expect("tokens in f32 for products outside f16");
-        let tiled = gpu.tiled_kernel(kind, rows, cols, tokens, self.at.start);
-        let warp_rows = gpu.warp_rows_kernel(kind, rows, tokens);
-        let few = gpu.few_kernel(kind, rows, tokens);
-        let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
-        let (kernel, config) = if let Some((kernel, each)) = tiled {
+        let tokens = x.len() / cols;
+        let count = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
+        if let Some((kernel, each)) = gpu.tiled_kernel(kind, rows, cols, tokens, self.at.start) {
             let config = LaunchConfig {
                 grid_dim: (
                     rows.div_ceil(TILE_ROWS)
                         .try_into()
                         .expect("row tiles fit in u32"),
-                    tokens.unsigned_abs().div_ceil(each),
+                    count.unsigned_abs().div_ceil(each),
                     1,
                 ),
                 block_dim: (TILE_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            (kernel, config)
-        } else if let Some(in_order) = gpu.in_order_kernel(kind, rows, x.len() / cols) {
-            in_order
-        } else {
-            let warp = warp_rows.map_or(1, |(_, form)| form.rows);
-            let row_blocks = (self.rows.unsigned_abs()).div_ceil(ROWS_PER_BLOCK * warp);
-            let (tokens_in, multiprocessors) = (tokens.unsigned_abs(), gpu.multiprocessors);
-            let (kernel, token_blocks) = if let Some((kernel, form)) = warp_rows {
-                let blocks = form_blocks(form, row_blocks, tokens_in, multiprocessors);
-                (kernel, blocks)
-            } else if let Some(kernel) = few {
-                // TODO: count only the multiprocessors a spread launch beside leaves free, once `launch_spread` tells.
-                let share = gpu.backend().row_share();
-                let blocks = token_blocks(row_blocks, tokens_in, multiprocessors, share);
-                (kernel, blocks)
-            } else {
-                // TODO: time the level types' rows with the floats' split of the tokens.
-                let blocks = group_blocks(row_blocks, tokens_in, gpu.resident_blocks);
-                (gpu.matrix_kernel(kind), blocks)
-            };
-            let config = LaunchConfig {
-                grid_dim: (row_blocks, token_blocks, 1),
-                block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            (kernel, config)
+            return self.multiply_floats(gpu, (kernel, config), x, out, count);
+        }
+        let choice = Choice::FloatRows {
+            kind: self.kind,
+            rows: self.rows.unsigned_abs(),
+            columns: self.cols.unsigned_abs(),
         };
-        self.multiply_floats(gpu, (kernel, config), x, out, tokens)
+        let (begun, share) = gpu.begun_rows(kind, rows, tokens);
+        let runs = |way| gpu.rows_in_way(way, kind, rows, tokens, share).is_some();
+        gpu.choose(choice, tokens, begun, runs, |way| {
+            let launch = gpu.rows_in_way(way, kind, rows, tokens, share);
+            let launch = launch.expect("a way it runs in");
+            self.multiply_floats(gpu, launch, x, out, count)
+        })
+    }
+
+    /// The choice of how many tokens multiply with `matrices`, all of one width: one or the rows of all as of one, or
+    /// several that leave the tiles together.
+    pub(crate) fn long_products(launched: Launched, matrices: &[&Self]) -> Choice {
+        Choice::LongProducts {
+            launched,
+            kind: matrices[0].kind,
+            rows: matrices
+                .iter()
+                .map(|matrix| matrix.rows.unsigned_abs())
+                .sum(),
+            columns: matrices[0].cols.unsigned_abs(),
+        }
+    }
+
+    /// The ways of products of `tokens` tokens in f16, or in tiles where options allow others; none where they are
+    /// not multiplied so.
+    fn long_ways(&self, gpu: &Gpu, tokens: usize) -> Option<LongWays> {
+        let (kind, cols) = (self.kind()?, self.cols());
+        let halves = self.takes_halves(gpu, tokens);
+        let tiles = !halves && self.takes_tiles(gpu, tokens);
+        let allowed = tiles && gpu.f16_products && gpu.many_of(kind).decodes_tiled(cols);
+        if !halves && !allowed {
+            return None;
+        }
+        let fp8 = gpu.takes_fp8();
+        let decoded = if fp8 {
+            Way::DecodedToFp8
+        } else {
+            Way::DecodedToF16
+        };
+        let begun = if halves || gpu.decode_half_at(kind, tokens, cols).is_some() {
+            decoded
+        } else {
+            Way::Tiles
+        };
+        Some(LongWays { begun, tiles, fp8 })
     }
 
     /// Queues on `gpu` the products of the `tokens` tokens in f32 of `x` in the blocks of `config`, by a `kernel`
@@ -5511,7 +5723,13 @@ impl GpuMatrix {
 
     /// Queues on `gpu` the products of the matrix in f16 on the tensor cores with `x`'s tokens in f16,
     /// converted first where given in f32 alone, into `out` a token's outputs after another's.
-    fn apply_in_half(&self, gpu: &Gpu, x: Tokens, out: &mut Slice<f32>) -> Result<(), GpuError> {
+    fn apply_in_half(
+        &self,
+        gpu: &Gpu,
+        x: Tokens,
+        way: Way,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
         let converted;
         let half = if let Some(halves) = x.halves() {
             halves
@@ -5520,7 +5738,8 @@ impl GpuMatrix {
             converted = gpu.halved(&floats.slice(..), floats.len())?;
             &converted
         };
-        Self::products_from_half(gpu, &[self], half, &mut [out])
+        let fp8 = gpu.fp8()?.filter(|_| way == Way::DecodedToFp8);
+        Self::products_by(gpu, fp8, &[self], half, &mut [out])
     }
 
     /// The products in f16 of the tokens `x` with each of `matrices` into its own of `outs`, a token's
@@ -5545,9 +5764,9 @@ impl GpuMatrix {
         let (kind, cols) = (matrices[0].row_type(), matrices[0].cols());
         assert!(matrices.iter().all(|m| m.cols() == cols), "one width");
         let tokens = x.len() / cols;
-        let weights = Self::decoded(gpu, matrices, tokens, HALF_GEMM_TILE as usize)?;
+        let weights = Self::decoded(gpu, matrices, HALF_GEMM_TILE as usize)?;
         let (_, multiply, shared) =
-            (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
+            (gpu.many_of(kind).decoding(kind, cols)).expect("a matrix that multiplies in f16");
         let rows = LongRows::Halves {
             weights: &weights,
             x,
@@ -5555,8 +5774,7 @@ impl GpuMatrix {
         gpu.rows_products((multiply, shared), &rows, outs, [cols, tokens])
     }
 
-    /// The rows of `matrices` in f16, as `tokens` tokens multiply them: each matrix's from a multiple
-    /// of `tile` rows on, after those of the one before.
+    /// The rows of `matrices` in f16: each matrix's from a multiple of `tile` rows on, after those of the one before.
     ///
     /// # Errors
     ///
@@ -5564,11 +5782,10 @@ impl GpuMatrix {
     ///
     /// # Panics
     ///
-    /// When a matrix multiplies as many tokens in another type.
+    /// When no kernel decodes a matrix.
     pub(crate) fn decoded(
         gpu: &Gpu,
         matrices: &[&Self],
-        tokens: usize,
         tile: usize,
     ) -> Result<Buffer<f16>, GpuError> {
         let end = |from: usize, matrix: &&Self| from.next_multiple_of(tile) + matrix.rows();
@@ -5578,7 +5795,8 @@ impl GpuMatrix {
         let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
         let mut done = 0;
         for matrix in matrices {
-            let (decode, ..) = (gpu.decode_half_at(matrix.row_type(), tokens, matrix.cols()))
+            let kind = matrix.row_type();
+            let (decode, ..) = (gpu.many_of(kind).decoding(kind, matrix.cols()))
                 .expect("a matrix that multiplies in f16");
             let to = end(done, matrix);
             let at = (to - matrix.rows()) * cols..to * cols;
@@ -5610,19 +5828,20 @@ impl GpuMatrix {
         );
         // SAFETY: the products below write every value.
         let mut out = unsafe { gpu.unwritten(tokens * rows) }?;
-        if let Some(kernels) = gpu.fp8()? {
-            let of = (matrices, 1);
-            gpu.products_in_fp8(kernels, of, x, &mut [&mut out], [cols, tokens])?;
-            return Ok(out);
-        }
-        let weights = Self::decoded(gpu, matrices, tokens, 1)?;
-        let (_, multiply, shared) =
-            (gpu.decode_half_at(kind, tokens, cols)).expect("a matrix that multiplies in f16");
-        let all = LongRows::Halves {
-            weights: &weights,
-            x,
-        };
-        gpu.rows_products((multiply, shared), &all, &mut [&mut out], [cols, tokens])?;
+        gpu.decoded_products(matrices, tokens, |fp8| {
+            if let Some(kernels) = fp8 {
+                let of = (matrices, 1);
+                return gpu.products_in_fp8(kernels, of, x, &mut [&mut out], [cols, tokens]);
+            }
+            let weights = Self::decoded(gpu, matrices, 1)?;
+            let (_, multiply, shared) =
+                (gpu.many_of(kind).decoding(kind, cols)).expect("a matrix that multiplies in f16");
+            let all = LongRows::Halves {
+                weights: &weights,
+                x,
+            };
+            gpu.rows_products((multiply, shared), &all, &mut [&mut out], [cols, tokens])
+        })?;
         Ok(out)
     }
 
@@ -5659,17 +5878,16 @@ impl GpuMatrix {
     }
 
     /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens as
-    /// given beside them, up to [`FEW_TOKENS`], into `out` a token's outputs after another's: spread
-    /// over the GPU where it `spreads`, else with a warp to each row, which gives the same floats.
+    /// given beside them, up to [`FEW_TOKENS`], into `out` a token's outputs after another's, in `way`.
     fn few_in_int8(
         &self,
         gpu: &Gpu,
         kernels: &Int8<Kernel>,
         (rounded, tokens): (&Slice<u8>, usize),
-        spreads: bool,
+        way: Way,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        if spreads {
+        if way == Way::Spread {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
             return gpu.spread_products(Sums::Single, &[self], spans, |t| t, &|_| rounded, out);
         }
@@ -5725,14 +5943,68 @@ impl GpuMatrix {
         let rows_of_x = x.int8_rows(gpu, cols, self.row_type().rounding())?;
         let rounded = &*rows_of_x;
         if tokens <= FEW_TOKENS {
-            let spreads = gpu.spreads_alone(self, tokens);
-            return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
+            let few = gpu.few_alone(self, tokens);
+            let runs = |way| few.runs(way);
+            return gpu.choose(few.choice, tokens, few.begun, runs, |way| {
+                self.few_in_int8(gpu, kernels, (rounded, tokens), way, out)
+            });
         }
         let form = match TileShape::of(Launched::Alone, self) {
             Some(shape) if count > INT8_NARROW => gpu.tile_form(shape, TileCount::holding(count)),
             _ => TileForm::Words,
         };
-        self.in_tiles(gpu, kernels, form, (rounded, tokens), out)
+        let (kind, rows, columns) = (
+            self.kind,
+            self.rows.unsigned_abs(),
+            self.cols.unsigned_abs(),
+        );
+        let tile = gpu.int8_tile(kernels, self.row_type(), form, count);
+        let order = Choice::PartsOrder {
+            kind,
+            rows,
+            columns,
+            parts: self.column_parts,
+        };
+        let groups = Choice::TileGroups {
+            kind,
+            rows,
+            columns,
+        };
+        let begun = match self.parts_order(gpu, &tile, count) {
+            Parts::Apart => Way::PartsApart,
+            Parts::InTurn => Way::PartsInTurn,
+        };
+        let token_tiles = count.div_ceil(tile.tokens.0);
+        // Groups of all tiles are one way, however many more they would hold.
+        let in_groups = |way| {
+            let fewest = if way == Way::GroupsOf2 {
+                way
+            } else {
+                Way::GroupsOf8
+            };
+            tile_group(fewest).is_some_and(|group| group.get() < token_tiles)
+        };
+        let in_order = |_| self.column_parts > 1;
+        gpu.choose(order, tokens, begun, in_order, |order| {
+            let parts = match order {
+                Way::PartsInTurn => Parts::InTurn,
+                _ => Parts::Apart,
+            };
+            gpu.choose(groups, tokens, Way::GroupsOf8, in_groups, |way| {
+                let group = tile_group(way).expect("a way of groups");
+                self.tiled_with(gpu, tile, (rounded, tokens), parts, group, out)
+            })
+        })
+    }
+
+    /// The order in which its parts add up over `tokens` tokens in tiles like `tile` until both are timed.
+    fn parts_order(&self, gpu: &Gpu, tile: &Int8Tile, tokens: u32) -> Parts {
+        let blocks = self.rows.unsigned_abs().div_ceil(INT8_ROWS) * tokens.div_ceil(tile.tokens.0);
+        parts_order(
+            self.column_parts,
+            blocks,
+            tile.at_once * gpu.multiprocessors(),
+        )
     }
 
     /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens as given
@@ -5749,9 +6021,7 @@ impl GpuMatrix {
         let (rows, cols) = (self.rows(), self.cols());
         let count = u32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let tile = gpu.int8_tile(kernels, self.row_type(), form, count);
-        let blocks = self.rows.unsigned_abs().div_ceil(INT8_ROWS) * count.div_ceil(tile.tokens.0);
-        let at_once = tile.at_once * gpu.multiprocessors();
-        let parts = parts_order(self.column_parts, blocks, at_once);
+        let parts = self.parts_order(gpu, &tile, count);
         self.tiled_with(gpu, tile, (rounded, tokens), parts, INT8_TOKEN_GROUP, out)
     }
 

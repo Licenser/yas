@@ -5,11 +5,11 @@ use super::{
 use crate::backend::Warps;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Backend, Blackwell, Turing};
-use crate::gpu::picked::{Kind, Picked, PickedBy};
+use crate::gpu::picked::{Kind, Picked};
 use crate::gpu::tests::{assert_picked_as_alone, rows_for};
 use crate::gpu::{
     Buffer, FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, Slice, TokenPicks,
-    TokenRows, each_architecture, gpu_of, spreading, spreads_all,
+    TokenRows, Way, each_architecture, gpu_of, spreading, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -268,17 +268,11 @@ fn each(kinds: &[NumberFormat], tokens: usize) -> impl Strategy<Value = (NumberF
 
 /// Whether `gpu` spreads the `picked` matrices of `kind`.
 fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
-    let tables = gpu.spreads_picked(kind).map(|spreads| spreads.tables);
-    matches!(
-        picked.by(
-            Kind {
-                tokens: gpu.backend().picked_tokens(kind),
-                tables
-            },
-            gpu.spread_shared
-        ),
-        PickedBy::Spread { .. }
-    )
+    let kind = Kind {
+        tokens: gpu.backend().picked_tokens(kind),
+        tables: gpu.spreads_picked(kind).map(|spreads| spreads.tables),
+    };
+    picked.begun(kind, gpu.spread_shared) == Way::Spread
 }
 
 proptest! {
@@ -574,23 +568,22 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
                     .collect();
                 let kernels = gpu.int8_of(on[0]).unwrap();
                 for count in counts {
-                    for spreads in [false, true] {
+                    for way in [Way::WarpARow, Way::Spread] {
                         let mut outs: Vec<Buffer<f32>> = (on.iter().chain(&on[..1]))
                             .map(|matrix| gpu.zeros(count * matrix.rows()).unwrap())
                             .collect();
                         let (own, together) = outs.split_last_mut().unwrap();
                         let mut each: Vec<&mut Slice<f32>> =
                             together.iter_mut().map(|out| &mut **out).collect();
-                        (gpu.one_row_products_by(spreads, &on, &rounded, count, &mut each))
-                            .unwrap();
-                        (on[0].few_in_int8(gpu, kernels, (&rounded, count), spreads, own)).unwrap();
+                        (gpu.one_row_products_by(way, &on, &rounded, count, &mut each)).unwrap();
+                        (on[0].few_in_int8(gpu, kernels, (&rounded, count), way, own)).unwrap();
                         for (launch, got) in outs.iter().enumerate() {
                             let matrix = launch % on.len();
                             let want = &alone[matrix][..count * on[matrix].rows()];
                             assert_eq!(
                                 bits(&gpu.download(got).unwrap()),
                                 want,
-                                "{kind:?}, {cols} columns, {count} tokens, spread {spreads}, output {launch} on {gpu:?}"
+                                "{kind:?}, {cols} columns, {count} tokens, {way:?}, output {launch} on {gpu:?}"
                             );
                         }
                     }

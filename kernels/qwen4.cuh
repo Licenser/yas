@@ -1173,7 +1173,6 @@ HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, P
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
 
 // The reads of one token and of a few that add a write first: Qwen4-35B-A3B's, 8 experts a token.
-// TODO: build them in kernels/turing/qwen4.cu alone, as Ampere's backend never picks them.
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )

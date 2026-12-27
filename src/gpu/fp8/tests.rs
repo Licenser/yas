@@ -171,7 +171,7 @@ proptest! {
         }
         let kernels = gpu.fp8().unwrap().expect("products in FP8");
         let on_gpu = gpu.matrix(&matrix).unwrap();
-        let got = Fp8Rows::of_matrices(gpu, kernels, &[&on_gpu], 1024, 1).unwrap();
+        let got = Fp8Rows::of_matrices(gpu, kernels, &[&on_gpu], 1).unwrap();
         let wide: Vec<f64> = want.iter().copied().map(f64::from).collect();
         check_rows(gpu, &got, &wide, cols)?;
         let codes = gpu.download(&got.codes).unwrap();

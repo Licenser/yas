@@ -8,20 +8,18 @@ use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
 use crate::backend::{ManyReads, Qwen4, ReadShape, Reads, WriteReads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
-    self, Buffer, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
-    LaunchConfig, Slice, View, int8_row_bytes,
+    self, Buffer, Choice, EachRounding, Formed, Forms, Function, Gpu, GpuError, GpuMatrix,
+    INT8_GROUP, LaunchConfig, Slice, View, Way, Written, int8_row_bytes,
 };
 use crate::index::IndexKernels;
 use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::Config;
-use crate::qwen4::moe::order::Orders;
 use crate::rows::{RowKernels, THREADS, blocks, int, spread};
 use half::f16;
 use serde::Serialize;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use ways::{Reading, Ways, Written};
-pub use ways::{StreamRead, Way};
+pub(crate) use ways::ReadWith;
+use ways::Reading;
 
 /// The most rows `ple_history` keeps.
 const MOST_HELD: usize = 16;
@@ -39,8 +37,6 @@ pub struct Kernels<'g> {
     reads: Vec<(ReadShape, WeightType, Reads<Function>)>,
     /// The same that add a write to the streams first.
     write_reads: Vec<(ReadShape, WeightType, WriteReads<Function>)>,
-    /// Which of those is the soonest, as timed between answers.
-    ways: Mutex<Ways>,
     /// The reads of many tokens in f16, by how many streams a token has.
     many: Vec<ManyReads<Function>>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
@@ -51,8 +47,6 @@ pub struct Kernels<'g> {
     unchecked: AtomicBool,
     /// Whether blocks gave up, so that no read is persistent any more.
     gave_up: AtomicBool,
-    /// In which order a few tokens' experts are queued.
-    pub(crate) orders: Orders,
 }
 
 /// The word of [`Kernels::arrived`] that is set once a block gave up waiting: the kernel's
@@ -454,11 +448,9 @@ impl<'g> Kernels<'g> {
             attention: AttentionKernels::new(gpu)?,
             reads,
             write_reads,
-            ways: Mutex::default(),
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
-            orders: Orders::default(),
             gave_up: AtomicBool::new(false),
         })
     }
@@ -483,12 +475,6 @@ impl<'g> Kernels<'g> {
         if self.gpu.holds_back_blocks() {
             self.unchecked.store(true, Ordering::Relaxed);
         }
-    }
-
-    /// Leaves the writes that wait for a read to launches of their own.
-    #[cfg(test)]
-    pub(crate) fn write_apart(&mut self) {
-        self.write_reads.clear();
     }
 
     /// Leaves the kernels as a persistent read does whose blocks gave up.
@@ -712,8 +698,8 @@ impl<'g> Kernels<'g> {
         copies: usize,
         tokens: usize,
     ) -> bool {
-        Reading::of(by, dim, copies, None)
-            .is_some_and(|reading| self.way(by, reading, tokens).is_some())
+        Reading::of(by, dim, copies, ReadWith::default())
+            .is_some_and(|reading| self.begun_way(by, reading, tokens).is_some())
     }
 
     /// Whether the persistent kernel `read` reads streams through `by`, all its blocks at once.
@@ -812,13 +798,25 @@ impl<'g> Kernels<'g> {
         drop(normed);
         let many = self.many_of(copies).expect("kernels for as many streams");
         let low = self.low_in_half(many, &projected, [tokens, rank, copies])?;
-        let up = GpuMatrix::decoded(gpu, &[by.up], tokens, 1)?;
+        let up = GpuMatrix::decoded(gpu, &[by.up], 1)?;
         let both = Forms::FLOATS | Forms::HALVES;
-        let (mix, written) = match &many.up_mix_rounded {
-            // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
-            Some(rounded) if forms.plain() && dim.is_multiple_of(2 * INT8_GROUP) => {
-                (rounded, both | Forms::int8(Rounding::Plain))
-            }
+        // The kernel stores 16 bytes at once, to which rows of an even count of groups are aligned.
+        let rounds = |_| {
+            many.up_mix_rounded.is_some() && forms.plain() && dim.is_multiple_of(2 * INT8_GROUP)
+        };
+        let begun = if rounds(Way::RoundedWithRows) {
+            Way::RoundedWithRows
+        } else {
+            Way::RoundedAfter
+        };
+        let choice = Choice::ReadOfMany {
+            streams: int(copies).cast_unsigned(),
+            columns: int(dim).cast_unsigned(),
+        };
+        let begun = gpu.begin(choice, tokens, begun, rounds)?;
+        let rounded = (many.up_mix_rounded.as_ref()).filter(|_| begun.way == Way::RoundedWithRows);
+        let (mix, written) = match rounded {
+            Some(rounded) => (rounded, both | Forms::int8(Rounding::Plain)),
             _ if forms == Forms::HALVES => (&many.up_mix_half, forms),
             _ => (&many.up_mix, both),
         };
@@ -854,6 +852,7 @@ impl<'g> Kernels<'g> {
             let rows = gpu.rounded_to_int8(mixed.floats(), dim)?;
             mixed.int8 = EachRounding::plain(Some(rows));
         }
+        gpu.end(begun)?;
         Ok(ManyRead { mixed, projected })
     }
 
@@ -951,29 +950,9 @@ impl<'g> Kernels<'g> {
         held.map(|(.., reads)| reads)
     }
 
-    /// Whether [`Kernels::hyper_read_persistent`] adds the write of a block's output to the streams of
-    /// `tokens` tokens before it reads them through `by`, in less time than the two take as timed between
-    /// answers, or until then by the backend's timings: a summed output's, or one's in parts with `picks`
-    /// picked experts a token.
-    #[must_use]
-    pub fn adds_write(
-        &self,
-        by: Projections,
-        dim: usize,
-        copies: usize,
-        tokens: usize,
-        picks: Option<usize>,
-    ) -> bool {
-        // TODO: add the write in the reads through BF16 too, which have no kernels for it.
-        let write = picks.map_or(Written::Summed, Written::Parts);
-        Reading::of(by, dim, copies, Some(write))
-            .and_then(|reading| self.way(by, reading, tokens))
-            .is_some_and(|way| way != Way::Apart)
-    }
-
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels
     /// of each step, after the write that waits for the read as [`Kernels::hyper_write`] or
-    /// [`Kernels::hyper_write_parts`] adds it.
+    /// [`Kernels::hyper_write_parts`] adds it, which goes as [`Kernels::begin_read`] began it in `way`.
     ///
     /// # Errors
     ///
@@ -997,6 +976,7 @@ impl<'g> Kernels<'g> {
         copies: usize,
         eps: f32,
         rows: Option<&mut Slice<u8>>,
+        way: Way,
     ) -> Result<HyperRead, GpuError> {
         let tokens = streams.len() / (copies * dim);
         let write = match &streams {
@@ -1006,13 +986,13 @@ impl<'g> Kernels<'g> {
                 BlockOutput::Parts(parts) => Written::Parts(parts.picked.len() / (tokens * dim)),
             }),
         };
-        let reading = Reading::of(by, dim, copies, write).expect("projections in rows");
-        let sharing = match self.way(by, reading, tokens) {
-            Some(Way::AtOnce(sharing)) => sharing,
-            _ => Sharing::Rows,
+        let with = ReadWith {
+            write,
+            router: None,
         };
-        let read = (self.at_once(reading, tokens, sharing))
-            .expect("a kernel for the shape, types and tokens");
+        let reading = Reading::of(by, dim, copies, with).expect("projections in rows");
+        let read = ways::sharing(way).and_then(|sharing| self.at_once(reading, tokens, sharing));
+        let read = read.expect("a kernel for the shape, types and tokens");
         self.read_by(read, streams, norm, by, eps, rows)
     }
 
@@ -1429,8 +1409,8 @@ impl<'g> Kernels<'g> {
             "an int8 row a token"
         );
         assert_eq!(streams.len(), tokens * copies * rows, "a stream a copy");
-        let spread = (self.gpu.spreads_to_streams(out, tokens)).expect("checked above");
-        let (kernel, config) = self.gpu.streams_spread(out, spread)?;
+        let (entry, shared) = (self.gpu.spreads_to_streams(out, tokens)).expect("checked above");
+        let kernel = self.gpu.streams_spread(out, entry)?;
         let weights = out.bytes();
         let sizes = [rows, cols, copies, rank, tokens].map(int);
         let mut launch = self.gpu.launcher(&kernel.function);
@@ -1438,11 +1418,13 @@ impl<'g> Kernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
-        self.gpu.timed(kernel.name, weights.len(), || {
-            // SAFETY: a warp reads its row of `out`, the tokens' int8 rows and injections, and adds to
-            // its row of each token's streams.
-            unsafe { launch.launch(config) }?;
-            Ok(())
+        (self.gpu).in_one_row_blocks(out, (rows, shared), tokens, |config| {
+            self.gpu.timed(kernel.name, weights.len(), || {
+                // SAFETY: a warp reads its row of `out`, the tokens' int8 rows and injections, and adds to
+                // its row of each token's streams.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
         })
     }
 

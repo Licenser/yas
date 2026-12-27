@@ -67,7 +67,7 @@ fn taken_at(gpu: &Gpu, sums: Sums, cols: usize) -> Vec<NumberFormat> {
 /// The most tokens of its own that these launches give `matrix`.
 fn most(gpu: &Gpu, sums: Sums, matrix: &GpuMatrix) -> usize {
     (1..TILED)
-        .rfind(|&tokens| gpu.few_of(sums, matrix, tokens).is_some())
+        .rfind(|&tokens| gpu.few_of(sums, matrix, tokens, None).is_some())
         .unwrap_or(0)
 }
 

@@ -2,8 +2,10 @@
 
 use super::Desk;
 use super::between::Work;
-use crate::config::Kept;
+use super::choices::Done;
+use crate::config::{Kept, New, TimedModel};
 use crate::gpu::{Gpu, GpuError};
+use crate::replay::ready::Ready;
 use std::slice;
 use std::time::{Duration, Instant};
 
@@ -11,10 +13,17 @@ use std::time::{Duration, Instant};
 pub(super) struct Tiles<'g> {
     cards: Vec<Timing<'g>>,
     /// Where they go for the next start.
-    kept: Option<Kept>,
-    /// How often a GPU had nothing left to time after some, and how often `kept` could not hold what it timed.
+    store: Option<Store>,
+    /// How often a GPU had nothing left to time after some, and how often `store` could not hold what it timed.
     ended: usize,
     unkept: usize,
+}
+
+/// Where what the GPUs time goes for the next start, and the model that they time it with.
+#[derive(Clone, Debug)]
+pub struct Store {
+    pub kept: Kept,
+    pub model: TimedModel,
 }
 
 struct Timing<'g> {
@@ -24,8 +33,8 @@ struct Timing<'g> {
 }
 
 impl<'g> Tiles<'g> {
-    /// Has each of `cards` time its tiles, and `kept` hold what they find.
-    pub(super) fn new(cards: &'g [Gpu], kept: Option<Kept>) -> Self {
+    /// Has each of `cards` time its tiles, and `store` hold what they find.
+    pub(super) fn new(cards: &'g [Gpu], store: Option<Store>) -> Self {
         let timing = |gpu| Timing {
             gpu,
             slices: 0,
@@ -34,7 +43,7 @@ impl<'g> Tiles<'g> {
         let cards = cards.iter().map(timing).collect();
         Self {
             cards,
-            kept,
+            store,
             ended: 0,
             unkept: 0,
         }
@@ -60,12 +69,17 @@ impl<'g> Tiles<'g> {
             true
         });
         self.ended += usize::from(ended.is_some());
-        if let (Some(gpu), Some(kept)) = (ended, &mut self.kept) {
-            self.unkept += usize::from(!keep(kept, gpu));
+        if let (Some(gpu), Some(store)) = (ended, &mut self.store) {
+            let tiles = gpu.known_tiles();
+            let new = New {
+                tiles,
+                ..New::default()
+            };
+            self.unkept += usize::from(!store.keep(gpu, new));
             // Another card of the same kind takes them too.
             self.cards
                 .iter()
-                .for_each(|timing| know(slice::from_ref(timing.gpu), kept));
+                .for_each(|timing| know(slice::from_ref(timing.gpu), &store.kept));
         }
         timed || ended.is_some()
     }
@@ -103,11 +117,52 @@ impl Timing<'_> {
     }
 }
 
+impl Store {
+    /// Whether all choices of the model's passes were timed on each of `cards`.
+    pub(crate) fn has_timed(&self, cards: &[Gpu]) -> bool {
+        let timed = |gpu: &Gpu| {
+            let of = gpu.identity();
+            of.is_ok_and(|of| self.kept.has_timed(&of, &self.model))
+        };
+        cards.iter().all(timed)
+    }
+
+    /// Has the settings hold all that each of `cards` knows once passes of the model were `done`, and gives whether they
+    /// do. The next start runs none only where all of them ran.
+    pub(crate) fn keep_all(&mut self, cards: &[Gpu], done: &Done) -> bool {
+        let new = |gpu: &Gpu| New {
+            tiles: gpu.known_tiles(),
+            choices: gpu.known_choices(),
+            model: done.all_ran().then(|| self.model.clone()),
+        };
+        let new: Vec<_> = cards.iter().map(new).collect();
+        let kept = cards.iter().zip(new).map(|(gpu, new)| self.keep(gpu, new));
+        kept.fold(true, |all, kept| all & kept)
+    }
+
+    /// Has the settings hold what is `new` of `gpu`, and gives whether they do.
+    fn keep(&mut self, gpu: &Gpu, new: New) -> bool {
+        let path = self.kept.path().display().to_string();
+        let done = (gpu.identity().map_err(|err| err.to_string()))
+            .and_then(|of| self.kept.keep(&of, new).map_err(|err| err.to_string()));
+        match &done {
+            Ok(()) => tracing::info!("kept what GPU {} timed in {path}", gpu.ordinal()),
+            Err(err) => tracing::warn!(
+                "{path}: the kernels will be timed anew, as this cannot keep them: {err}"
+            ),
+        }
+        done.is_ok()
+    }
+}
+
 /// Lets each of `cards` launch by what `kept` has of it.
 pub fn know(cards: &[Gpu], kept: &Kept) {
     for gpu in cards {
         match gpu.identity() {
-            Ok(identity) => gpu.know_tiles(kept.of(&identity)),
+            Ok(identity) => {
+                gpu.know_tiles(kept.tiles_of(&identity));
+                gpu.know_choices(kept.choices_of(&identity));
+            }
             Err(err) => tracing::warn!("GPU {} cannot tell what it is: {err}", gpu.ordinal()),
         }
     }
@@ -124,10 +179,10 @@ pub struct Tuned {
     pub kept: bool,
 }
 
-/// Times all forms that each of `cards` is yet to time, and has `kept` hold the soonest.
+/// Times all forms that each of `cards` is yet to time, and has `store` hold the soonest.
 #[must_use]
-pub fn tune(cards: &[Gpu], kept: Kept) -> Tuned {
-    let mut tiles = Tiles::new(cards, Some(kept));
+pub fn tune(cards: &[Gpu], store: Store) -> Tuned {
+    let mut tiles = Tiles::new(cards, Some(store));
     while tiles.step() {}
     Tuned {
         cards: tiles.ended,
@@ -136,20 +191,16 @@ pub fn tune(cards: &[Gpu], kept: Kept) -> Tuned {
     }
 }
 
-/// Has `kept` hold what `gpu` timed, and gives whether it does.
-fn keep(kept: &mut Kept, gpu: &Gpu) -> bool {
-    let path = kept.path().display().to_string();
-    let done = (gpu.identity().map_err(|err| err.to_string())).and_then(|of| {
-        kept.keep(&of, gpu.known_tiles())
-            .map_err(|err| err.to_string())
-    });
-    match &done {
-        Ok(()) => tracing::info!("kept the soonest forms of GPU {} in {path}", gpu.ordinal()),
-        Err(err) => tracing::warn!(
-            "{path}: the kernels will be timed anew, as this cannot keep them: {err}"
-        ),
-    }
-    done.is_ok()
+/// Times all choices of the GPUs in the passes of the model that is `ready`, and has `store` hold them; gives what the
+/// passes came to, and whether it does.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot do the work.
+pub fn tune_passes(ready: Ready, mut store: Store) -> Result<(Done, bool), GpuError> {
+    let done = ready.time_passes()?;
+    let kept = store.keep_all(ready.gpus, &done);
+    Ok((done, kept))
 }
 
 impl Work<Desk<'_, '_, '_, '_>> for Tiles<'_> {

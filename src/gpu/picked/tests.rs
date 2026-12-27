@@ -2,11 +2,14 @@ use super::{Kind, Picked, PickedBy, PickedReads, SHARING, rounds_of};
 use crate::backend::PickedTokens;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
+use crate::gpu::Choice;
+use crate::gpu::Kind::Rows;
 use crate::gpu::in_turn;
 use crate::gpu::tests::assert_picked_as_alone;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use proptest::prelude::*;
+use proptest::sample::select;
 
 /// Bytes of shared memory a block may take.
 const ROOM: usize = 64 << 10;
@@ -104,6 +107,12 @@ const DEEPSEEK_DOWNS: Picked = Picked {
     ..FLASH_NEXT_DOWNS
 };
 
+/// What multiplies `picked` matrices of `kind` until its ways are timed.
+fn by(picked: Picked, kind: Kind, room: usize) -> PickedBy {
+    let way = picked.begun(kind, room);
+    (picked.in_way(way, kind, room)).expect("a way that runs")
+}
+
 /// `picked` by one token, as `tokens` tokens pick them.
 fn of(tokens: usize, picked: Picked) -> Picked {
     let count = tokens * picked.count;
@@ -129,7 +138,7 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         awaited: true,
         ..FLASH_NEXT_DOWNS
     };
-    for (picked, kind, by) in [
+    for (picked, kind, want) in [
         (FLASH_NEXT_DOWNS, IQ4_NL, alone(2)),
         (FLASH_NEXT_DOWNS, IQ2_S, alone(2)),
         (FLASH_NEXT_DOWNS, Q8_0, alone(4)),
@@ -159,7 +168,7 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (of(8, NANO_DOWNS), IQ2_S, PickedBy::Rows),
         (of(8, NANO_DOWNS), IQ3_XXS, packed(16)),
     ] {
-        assert_eq!(picked.by(kind, ROOM), by, "{picked:?} of {kind:?}");
+        assert_eq!(by(picked, kind, ROOM), want, "{picked:?} of {kind:?}");
     }
     for (picked, one, four_lanes) in [
         (FLASH_NEXT_GATES, true, false),
@@ -169,7 +178,7 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (NANO_UPS, true, true),
         (of(3, NANO_UPS), false, true),
     ] {
-        let by = picked.by(IQ2_S, ROOM);
+        let by = by(picked, IQ2_S, ROOM);
         assert!(
             matches!(by, PickedBy::Spread { single, narrow, .. } if (single, narrow) == (one, four_lanes)),
             "{picked:?} by {by:?}"
@@ -182,18 +191,18 @@ fn experts_take_the_kernels_that_suit_their_layer() {
 #[cfg(feature = "cuda")]
 #[test]
 fn each_card_takes_its_own_forms() {
-    let by = |backend: &dyn Backend, kind, tables, picked: Picked| {
+    let on = |backend: &dyn Backend, kind, tables, picked: Picked| {
         let tokens = backend.picked_tokens(kind);
-        picked.by(Kind { tokens, tables }, ROOM)
+        by(picked, Kind { tokens, tables }, ROOM)
     };
     let packed = |lanes| PickedBy::Packed {
         single: false,
         lanes,
     };
     let cards: [&dyn Backend; 2] = [&Ampere, &Turing];
-    let downs = cards.map(|card| by(card, WeightType::IQ4_NL, None, of(8, FLASH_NEXT_DOWNS)));
+    let downs = cards.map(|card| on(card, WeightType::IQ4_NL, None, of(8, FLASH_NEXT_DOWNS)));
     assert_eq!(downs, [packed(2), packed(4)]);
-    let downs = cards.map(|card| by(card, WeightType::IQ2_XS, Some(5120), of(4, FLASH_DOWNS)));
+    let downs = cards.map(|card| on(card, WeightType::IQ2_XS, Some(5120), of(4, FLASH_DOWNS)));
     assert_eq!(downs, [PickedBy::Rows, packed(16)]);
 }
 
@@ -209,7 +218,7 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
         awaited: true,
         ..NANO_DOWNS
     };
-    for (picked, kind, by) in [
+    for (picked, kind, want) in [
         (aside(84, NANO_DOWNS), IQ2_S, PickedBy::Rounds(4)),
         (aside(68, NANO_DOWNS), IQ2_S, PickedBy::Rounds(5)),
         // As many multiprocessors as start all blocks of one round with room left.
@@ -219,10 +228,10 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
         (aside(84, of(2, NANO_DOWNS)), IQ2_S, PickedBy::Rows),
         (aside(84, NANO_DOWNS), IQ4_NL, PickedBy::Rows),
     ] {
-        assert_eq!(picked.by(kind, ROOM), by, "{picked:?}");
+        assert_eq!(by(picked, kind, ROOM), want, "{picked:?}");
     }
     for picked in [NANO_UPS, FLASH_NEXT_GATES, FLASH_NEXT_DOWNS] {
-        let [alone, beside] = [picked, aside(84, picked)].map(|picked| picked.by(IQ2_S, ROOM));
+        let [alone, beside] = [picked, aside(84, picked)].map(|picked| by(picked, IQ2_S, ROOM));
         assert_eq!(beside, alone, "{picked:?}");
     }
 }
@@ -235,7 +244,7 @@ fn rows_spread_by_their_width() {
             cols,
             ..FLASH_NEXT_GATES
         };
-        matches!(picked.by(IQ2_S, ROOM), PickedBy::Spread { .. })
+        matches!(by(picked, IQ2_S, ROOM), PickedBy::Spread { .. })
     };
     let widths: Vec<usize> = (256..=8192)
         .step_by(256)
@@ -251,10 +260,10 @@ fn rows_spread_by_their_width() {
 /// Matrices spread where a block has the shared memory for it, to the byte, and warps take whole rows.
 #[test]
 fn matrices_spread_where_a_block_holds_what_they_need() {
-    let PickedBy::Spread { shared, .. } = FLASH_NEXT_GATES.by(IQ2_S, ROOM) else {
+    let PickedBy::Spread { shared, .. } = by(FLASH_NEXT_GATES, IQ2_S, ROOM) else {
         panic!("Flash-Next's gates spread");
     };
-    let spreads = |picked: Picked, room| matches!(picked.by(IQ2_S, room), PickedBy::Spread { .. });
+    let spreads = |picked: Picked, room| matches!(by(picked, IQ2_S, room), PickedBy::Spread { .. });
     assert!(spreads(FLASH_NEXT_GATES, shared));
     assert!(!spreads(FLASH_NEXT_GATES, shared - 1));
     // Eight lanes make four rows of a warp, four lanes eight.
@@ -264,6 +273,34 @@ fn matrices_spread_where_a_block_holds_what_they_need() {
             ..picked
         };
         assert!(!spreads(uneven, ROOM), "{uneven:?}");
+    }
+}
+
+proptest! {
+    /// The way that picks begin with has a kernel, and each way that has one gives it rows and lanes that it takes.
+    #[test]
+    fn every_way_of_picks_takes_rows_as_its_kernel_does(
+        (rows, cols) in (1_usize..400, 1_usize..64).prop_map(|(rows, blocks)| (rows * 32, blocks * 256)),
+        (tokens, per_token) in (1_usize..9, 1_usize..10),
+        (awaited, kind) in (any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
+        room in 0_usize..=ROOM,
+    ) {
+        let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, ..FLASH_NEXT_DOWNS };
+        prop_assert!(picked.in_way(picked.begun(kind, room), kind, room).is_some());
+        let choice = Choice::PickedRows { kind: Rows(WeightType::IQ2_S), rows: 1, columns: 1, picks: 1, runs: 1, awaited };
+        for &way in choice.ways() {
+            match picked.in_way(way, kind, room) {
+                Some(PickedBy::Packed { single, lanes }) => {
+                    prop_assert!((2..=32).contains(&lanes) && lanes.is_power_of_two());
+                    prop_assert!(!single || tokens == 1 && !awaited);
+                }
+                Some(PickedBy::Spread { narrow, shared, .. }) => {
+                    let lanes = if narrow { 4 } else { 8 };
+                    prop_assert!(cols.is_multiple_of(64 * lanes) && shared <= room);
+                }
+                Some(PickedBy::Rows | PickedBy::Rounds(_)) | None => {}
+            }
+        }
     }
 }
 

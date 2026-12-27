@@ -103,6 +103,7 @@ pub(crate) trait Backend: Sync {
     fn attend_eight(&self) -> Option<[Entry; 2]>;
 
     /// [`Attention::attend_groups`] with two blocks beside each other on a multiprocessor.
+    // TODO: have yas time it and `attend_eight` in conversations of more rows than its passes have.
     fn attend_held(&self) -> Option<AttendHeld>;
 
     /// The delta net a token at a time.
@@ -112,6 +113,7 @@ pub(crate) trait Backend: Sync {
     fn delta_many(&self, net: DeltaNet) -> DeltaMany;
 
     /// Most tokens kept of a call through which the next scan takes `net` in less time than a launch ahead of it.
+    // TODO: have yas time it, in passes after refused drafts.
     fn delta_scans_back(&self, net: DeltaNet) -> TokenCount;
 
     /// The kernels only `DeepSeek` runs.
@@ -246,7 +248,7 @@ pub(crate) struct ExpertsFew<K = Entry> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FewBlocks<K = Entry> {
     pub(crate) kernel: K,
-    /// The tokens of a matrix up to which it outruns the type's other kernels.
+    /// The most tokens of a matrix that the kernel takes, up to which it outran the type's other kernels.
     pub(crate) most: TokenCount,
     /// The warps of a block, each of 16 rows.
     pub(crate) warps: Warps,
@@ -646,7 +648,7 @@ impl<K> RoutedReads<K> {
 /// A shape of streams that `Qwen4`'s reads in one launch have kernels for: `copies` streams of `dim`
 /// values, projected through a bottleneck of `rank` by a matrix of the type `down`, the injections by a
 /// matrix of their own where `apart`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReadShape {
     pub(crate) down: WeightType,
     pub(crate) copies: usize,
@@ -1104,7 +1106,7 @@ pub(crate) struct Levels<K = Entry> {
 
 /// How the kernels of a type's tiles multiply, with the same bits in each form but [`TileForm::Halves`] and
 /// [`TileForm::Fp8`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileForm {
     /// In tiles of 128 tokens, or of 32 for a matrix in STQ, a lane loading the words of its fragments.
@@ -1278,13 +1280,13 @@ pub(crate) enum Many<K = Entry> {
     /// From `from` tokens on, `decode` writes the matrix in f16 once and `multiply` takes that on
     /// the tensor cores, a block with `shared` bytes of shared memory.
     // TODO: `TokenCount` for `from`, and `Bytes` for `shared` as `Wider` has, through `load`'s `sharing`.
+    // TODO: have yas time `from` where products may differ slightly, as those in f16 do from the tiles'.
     Decoded {
         decode: K,
         multiply: K,
         from: usize,
         /// Tokens from which a launch of floats that would take tiles may take this too: sooner, its products
         /// slightly different.
-        // TODO: decide between f16 and tiles by timing both on the card, once yas times the forms of its kernels.
         tiled_from: Option<usize>,
         shared: u32,
     },
@@ -1348,6 +1350,14 @@ impl<K> Many<K> {
         tokens: usize,
         cols: usize,
     ) -> Option<(&K, &K, u32)> {
+        match self {
+            Many::Decoded { from, .. } if tokens >= *from => self.decoding(kind, cols),
+            Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
+        }
+    }
+
+    /// The kernels of [`Many::in_half`] for any count of tokens, where they take the rows.
+    pub(crate) fn decoding(&self, kind: WeightType, cols: usize) -> Option<(&K, &K, u32)> {
         // TODO: decode Q2_0 rows of an odd count of blocks, which end within the words that its decoding reads.
         let layout = kind.format().layout();
         let on_words = cols.is_multiple_of(128)
@@ -1356,14 +1366,22 @@ impl<K> Many<K> {
             Many::Decoded {
                 decode,
                 multiply,
-                from,
                 shared,
                 ..
-            } if tokens >= *from && cols.is_multiple_of(64) && on_words => {
-                Some((decode, multiply, *shared))
-            }
+            } if cols.is_multiple_of(64) && on_words => Some((decode, multiply, *shared)),
             Many::Decoded { .. } | Many::Tiles | Many::Wider { .. } => None,
         }
+    }
+
+    /// Whether [`Many::in_half_over_tiles`] leaves the tiles for matrices of `cols` columns from some count of tokens on.
+    pub(crate) const fn decodes_tiled(&self, cols: usize) -> bool {
+        matches!(
+            self,
+            Many::Decoded {
+                tiled_from: Some(_),
+                ..
+            }
+        ) && cols.is_multiple_of(64)
     }
 
     /// [`Many::in_half`] of a launch that would take tiles, from fewer tokens on where that is `allowed`.
@@ -1458,7 +1476,6 @@ pub(crate) struct PickedTokens {
 }
 
 /// Columns of the packed rows that were timed with twice their threads.
-// TODO: time 512, 1,280 and 2,560 columns for every type.
 pub(crate) const TWICE_COLS: [usize; 5] = [640, 768, 1536, 2048, 2304];
 
 impl PickedTokens {
@@ -1471,7 +1488,6 @@ impl PickedTokens {
     }
 
     /// As timed on an A40 at 1, 2, 4 and 8 tokens, wide rows at 4,096, 5,120 and 7,168 columns.
-    // TODO: time Q4_1, Q5_1, Q8_F32, T4_K and T5_K, which take the counts of Q4_0, Q5_0, Q8_0 and Q5_K.
     pub(crate) const fn on_a40(kind: WeightType) -> Self {
         match kind {
             WeightType::IQ1_S => Self::of([8, 8], [0, 0, 0, 1, 0]),

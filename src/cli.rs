@@ -155,9 +155,10 @@ pub struct Serving {
 pub enum Command {
     /// Serves a model.
     Run(Box<Serving>),
-    /// Times the forms of the kernels that a model runs on its GPUs and keeps the soonest in the settings, so that
-    /// `yas run`, which otherwise times them between a model's first answers, starts with them. Takes the options of
-    /// `yas run` that change which kernels run. Best with nothing else on the GPUs.
+    /// Times the ways that a model's work can take on its GPUs, in kernels alone and in passes of the model, and keeps
+    /// the soonest in the settings, so that `yas run`, which otherwise times them once between a model's first answers,
+    /// starts with them. Takes the options of `yas run` that change which kernels run. Best with nothing else on the
+    /// GPUs.
     Tune(Box<Tuning>),
     /// Measures this machine with a model on it and writes what it finds to a file, which helps to make yas faster on
     /// machines like it: hardware, sizes, options, times, the GPUs' clocks, power and temperature, and the answers to

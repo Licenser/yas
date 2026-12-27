@@ -15,7 +15,7 @@ mod text;
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, FewTokens, FewWay, Fixed, Gpu, GpuError, Limits, Ordinal, Tiled, Watch};
+use crate::gpu::{Bytes, Fixed, Gpu, GpuError, Limits, Ordinal, Tiled, TimedChoice, Watch};
 use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
 use crate::model::load::{LoadError, Opened};
@@ -26,7 +26,6 @@ use crate::prompt::PromptError;
 use crate::quant::stq::{self, TilesTimed, Windows};
 use crate::quickest::Compared;
 use crate::quickest::host::{self, Taken};
-use crate::qwen4::model::Ways;
 use crate::replay::ready::{Opening, OpeningError};
 use crate::stats::Milliseconds;
 use crate::tensors::of_experts;
@@ -48,12 +47,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// The version of the file's format, which goes up once a name in it changes its meaning.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// What the file says of itself.
 const ABOUT: &str = "Written by `yas profile`, to make yas faster on machines like this one. It holds what the \
-                     processor and the GPUs are, what yas's code sets for the GPUs, the sizes and types of the model's \
-                     weights, the options given that change its speed, how long work took and each kernel of it, the \
+                     processor and the GPUs are, what yas's code sets for the GPUs, how long each way of \
+                     their work took, the sizes and types of the model's weights, the options given that change its \
+                     speed, how long work took and each kernel of it, the \
                      clocks, power and temperature of the GPUs meanwhile and what held the clocks down, and how the \
                      model answered questions that yas asked it: the tokens, and how often it picked each expert. The \
                      texts it read to be timed come with yas. It holds no prompts or answers of yours, and no paths, \
@@ -91,8 +91,6 @@ pub struct Profile {
     load: Load,
     gpus: Vec<Card>,
     host_kernels: HostKernels,
-    /// The ways of the model's own parts, where it has several.
-    model_ways: Option<Ways>,
     /// The answers to each question that fits the context.
     decoding: Vec<Decoding>,
     /// The reads of prompts, the shortest first.
@@ -174,15 +172,14 @@ impl Profile {
             }
             let reading = Reads::of(ready, &watch, &text)?;
             glados.lanes = ready.model.places().lanes();
-            let ways = ready.model.compared();
             let mut lengths: Vec<TokenCount> = reading.iter().map(|reads| reads.tokens).collect();
             lengths.dedup();
             // Last, as timing kernels holds passes up, which the other times would show.
             let answered = (prompt, &*decoding[0].answer);
             let kernels = kernels::passes(ready, &watch, answered, &text, &lengths)?;
-            Ok::<_, GpuError>((load, decoding, reading, kernels, glados, ways))
+            Ok::<_, GpuError>((load, decoding, reading, kernels, glados))
         })?;
-        let (load, decoding, reading, kernels, glados, model_ways) = measured?;
+        let (load, decoding, reading, kernels, glados) = measured?;
         let gpus = cards.0.iter().zip(free);
         Ok(Self {
             about: ABOUT,
@@ -201,7 +198,6 @@ impl Profile {
                 stq: stq::compared(),
                 forms: host::compared(),
             },
-            model_ways,
             decoding,
             reading,
             kernels,
@@ -422,9 +418,9 @@ struct Card {
     tiles: Vec<Compared<Tiled, TileForm>>,
     /// The shapes of matrices that it had no room to time.
     shapes_without_room: usize,
-    /// What the ways took to multiply a few tokens.
-    few_tokens: Vec<Compared<FewTokens, FewWay>>,
-    /// The choices that yas does not time, with the cards that each was timed on.
+    /// What the ways of its launches took in passes of the model, and those they take since.
+    choices: Vec<TimedChoice>,
+    /// What yas's code sets, with the cards that each value was timed on and whether it holds only until yas timed it.
     fixed_settings: Vec<Fixed>,
 }
 
@@ -445,7 +441,7 @@ impl Card {
             limits,
             tiles: gpu.compared_tiles(),
             shapes_without_room: gpu.roomless_tiles(),
-            few_tokens: gpu.compared_products(),
+            choices: gpu.compared_choices(),
             fixed_settings: gpu.fixed_settings(),
         })
     }

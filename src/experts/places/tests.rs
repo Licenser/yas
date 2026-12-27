@@ -7,7 +7,7 @@ use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, drawn_packed, layer_in, layer_of,
-    on, read_dense, stq_decoded, wait_for_copies,
+    on, read_dense, step, stq_decoded, wait_for_copies,
 };
 use crate::experts::heat::Heat;
 use crate::experts::limits::AHEAD_SHARE;
@@ -35,7 +35,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{fs, iter};
+use std::{fs, iter, slice};
 use yas_plan::model::LayerType;
 use yas_plan::units::StepTokens;
 
@@ -1511,7 +1511,8 @@ fn a_load_times_the_copies_of_experts_to_the_cards() {
     }
 }
 
-/// Steps on trial leave every expert where it is and as hot as it was; those of answers do not.
+/// Steps on trial leave every expert where it is and as hot as it was, and unnoticed ones teach nothing of what the parts
+/// of a step take either; those of answers do not.
 #[test]
 fn steps_on_trial_move_no_expert_and_heat_none() {
     let file = layer(60);
@@ -1526,6 +1527,11 @@ fn steps_on_trial_move_no_expert_and_heat_none() {
         let mut steps = || {
             for _ in 0..16 {
                 laid.run(&tokens(1, &mut rng));
+                step(
+                    &laid.places,
+                    slice::from_ref(&laid.moe),
+                    &tokens(1, &mut rng),
+                );
                 wait_for_copies(gpu);
             }
         };
@@ -1533,9 +1539,13 @@ fn steps_on_trial_move_no_expert_and_heat_none() {
             let heats = format!("{:?}", laid.places.state().heats);
             (laid.places.places(), heats)
         };
-        let before = lie();
+        let taught = || format!("{:?}", laid.places.state().besides);
+        let (before, knew) = (lie(), taught());
+        laid.places.unnoticed(&mut steps);
+        assert_eq!((&lie(), &taught()), (&before, &knew));
         laid.places.on_trial(&mut steps);
         assert_eq!(lie(), before);
+        assert_ne!(taught(), knew);
         steps();
         let after = lie();
         assert!(after.0 != before.0 && after.1 != before.1);

@@ -3,6 +3,7 @@
 pub(crate) mod host;
 #[cfg(test)]
 mod tests;
+pub(crate) mod turns;
 
 use crate::instructions::Runnable;
 use crate::stats::Milliseconds;

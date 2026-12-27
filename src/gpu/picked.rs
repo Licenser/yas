@@ -4,7 +4,7 @@
 mod tests;
 
 use super::spread::{POSITIVE, Sums, THREADS};
-use super::{idles, packed_lanes, single_lanes};
+use super::{Way, idles, packed_lanes, single_lanes};
 use crate::backend::{PickedTokens, TWICE_COLS};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -13,15 +13,13 @@ use std::ops::Range;
 const MOST: usize = 128;
 
 /// Columns below which the spread kernels take rows of four lanes; timed at 768 and 2304.
-// TODO: take 2,304 columns on Turing, where 5,120 rows of IQ2_S come 38% sooner than packed on a 2080 Ti.
 pub(super) const FOUR_LANES: usize = 1536;
 
 /// Columns of the rows that take four lanes in the kernels of the mixed types up to so many tokens, timed there.
-// TODO: time 512 and 2,048 columns, and there against a launch for each type.
+// TODO: time this one launch against a launch for each type.
 pub(super) const FOUR_LANES_MIXED: (usize, usize) = (768, 2);
 
 /// Columns of one token's packed rows that the kernel for several tokens takes too; timed at 2304.
-// TODO: take few-bit rows of 2,304 columns in the kernel for one token on Ampere, 1 to 8% sooner on an A40.
 pub(super) const AS_SEVERAL: Range<usize> = 1024..WIDE;
 
 /// Bytes of shared memory a block of the spread kernels takes past its tables and staged rows, the
@@ -35,14 +33,17 @@ const ADDRESS: usize = size_of::<u64>();
 const WARPS: usize = 8;
 
 /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
+// TODO: have yas time it by whole passes, as it shortens the launches beside the picks.
 pub(super) const BLOCKS_BESIDE: u32 = 3;
 
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 pub(super) const WIDE: usize = 4096;
 
 /// Fewest columns that the spread kernels take, timed at 768, 1536, 2048 and 2560.
-// TODO: time 1,024 and 1,280 columns.
 pub(super) const NARROW: usize = 768;
+
+/// The most threads of a row.
+const MOST_LANES: usize = 32;
 
 /// Picks of one matrix that share a read of it in the kernels that share reads, their `PACKED_TOKENS`.
 pub(super) const SHARING: usize = 4;
@@ -126,56 +127,94 @@ impl PickedReads {
 }
 
 impl Picked {
-    /// What multiplies them, of the type `of`, whose spread kernels take at most `room` bytes of shared memory
-    /// a block.
-    pub(super) fn by(self, of: Kind, room: usize) -> PickedBy {
-        if let Some(spread) = of.tables.and_then(|tables| self.spread(tables, room)) {
-            return spread;
-        }
-        if self.takes_warps(of) {
-            // The types with spread kernels have the one of several rounds too.
-            // TODO: time several rounds where a warp's last step idles, as in Mistral 5 Flash's downs.
-            let rounds = (of.tables.filter(|_| !idles(self.cols))).map_or(1, |_| self.rounds());
-            return if rounds > 1 {
-                PickedBy::Rounds(rounds)
-            } else {
-                PickedBy::Rows
-            };
-        }
-        self.packed(of)
-    }
-
-    /// Threads a row takes in the kernels of the mixed types.
-    pub(super) fn mixed_lanes(self) -> usize {
-        let (cols, most) = FOUR_LANES_MIXED;
-        if self.cols == cols && self.tokens <= most {
-            4
+    /// The way they are multiplied until the ways are timed, of the type `of`, whose spread kernels take at most `room`
+    /// bytes of shared memory a block.
+    pub(super) fn begun(self, of: Kind, room: usize) -> Way {
+        if self.spreads_soon() && self.in_way(Way::Spread, of, room).is_some() {
+            Way::Spread
+        } else if self.takes_warps(of) {
+            Way::WarpARow
         } else {
-            packed_lanes(self.cols)
+            self.packed(of)
         }
     }
 
-    /// Packed rows of the type `of`.
-    pub(super) fn packed(self, of: Kind) -> PickedBy {
-        let lanes = self.lanes(of);
+    /// What multiplies them in `way`, as in [`Picked::begun`]; none where no kernel does.
+    pub(super) fn in_way(self, way: Way, of: Kind, room: usize) -> Option<PickedBy> {
         // A token picks no matrix twice. Its kernel's blocks all start at once, so that other streams'
         // launches would come before the products that wait for these.
-        let single = self.tokens == 1 && !self.awaited && !AS_SEVERAL.contains(&self.cols);
-        PickedBy::Packed { single, lanes }
+        let single = self.tokens == 1 && !self.awaited;
+        let lanes = packed_lanes(self.cols);
+        match way {
+            Way::Spread => self.spread(of.tables?, room),
+            Way::WarpARow => {
+                // The types with spread kernels have the one of several rounds too.
+                // TODO: time several rounds where a warp's last step idles, as in Mistral 5 Flash's downs.
+                let rounds = (of.tables.filter(|_| !idles(self.cols))).map_or(1, |_| self.rounds());
+                Some(if rounds > 1 {
+                    PickedBy::Rounds(rounds)
+                } else {
+                    PickedBy::Rows
+                })
+            }
+            Way::Packed => Some(PickedBy::Packed { single, lanes }),
+            Way::PackedTwice | Way::PackedTwiceAsSeveral if 2 * lanes > MOST_LANES => None,
+            Way::PackedTwice => Some(PickedBy::Packed {
+                single,
+                lanes: 2 * lanes,
+            }),
+            Way::PackedAsSeveral => single.then_some(PickedBy::Packed {
+                single: false,
+                lanes,
+            }),
+            Way::PackedTwiceAsSeveral => single.then_some(PickedBy::Packed {
+                single: false,
+                lanes: 2 * lanes,
+            }),
+            _ => None,
+        }
     }
 
-    /// Threads a packed row of the type `of` takes: those of [`packed_lanes`], or twice as many.
-    fn lanes(self, of: Kind) -> usize {
+    /// The way that the picks of several types take in their one launch until its ways are timed.
+    pub(super) fn begun_mixed(self) -> Way {
+        let (cols, most) = FOUR_LANES_MIXED;
+        if self.cols == cols && self.tokens <= most {
+            Way::PackedTwice
+        } else {
+            Way::Packed
+        }
+    }
+
+    /// Threads a row takes in the kernels of the mixed types in `way`, whose lanes all have as many steps.
+    pub(super) fn mixed_lanes(self, way: Way) -> Option<usize> {
+        let lanes = packed_lanes(self.cols);
+        match way {
+            Way::Packed => Some(lanes),
+            Way::PackedTwice => {
+                let even = self.cols.is_multiple_of(64 * 2 * lanes);
+                (even && 2 * lanes <= MOST_LANES).then_some(2 * lanes)
+            }
+            _ => None,
+        }
+    }
+
+    /// The way of packed rows of the type `of`.
+    pub(super) fn packed(self, of: Kind) -> Way {
         let timed = TWICE_COLS.iter().zip(of.tokens.twice);
         let twice = timed.filter(|&(&cols, _)| cols == self.cols);
         let doubled = twice
             .map(|(_, tokens)| tokens)
             .any(|tokens| self.tokens <= tokens);
-        packed_lanes(self.cols) << u32::from(doubled)
+        let several = self.tokens == 1 && !self.awaited && AS_SEVERAL.contains(&self.cols);
+        match (doubled, several) {
+            (false, false) => Way::Packed,
+            (false, true) => Way::PackedAsSeveral,
+            (true, false) => Way::PackedTwice,
+            (true, true) => Way::PackedTwiceAsSeveral,
+        }
     }
 
     /// Whether a warp a row outruns packed rows, which leave no lanes idle and are read once for several tokens.
-    // TODO: pack 512 and 2,048 columns from the tokens on that each type gains from, IQ4_NL at 2 by 8% on both cards.
     fn takes_warps(self, of: Kind) -> bool {
         match (self.cols, idles(self.cols)) {
             (..WIDE, idles) => !idles,
@@ -196,7 +235,18 @@ impl Picked {
         rounds_of(blocks, picks, multiprocessors * BLOCKS_BESIDE)
     }
 
-    /// The spread kernels, as in [`Picked::by`]; none where they do not take the shape or lack room.
+    /// Whether the spread kernels outran the others at as many columns on the cards timed.
+    fn spreads_soon(self) -> bool {
+        let narrow = !self.cols.is_multiple_of(64 * 8);
+        self.cols >= NARROW
+            && if narrow {
+                self.cols < FOUR_LANES
+            } else {
+                self.cols < WIDE || packed_lanes(self.cols) == 8
+            }
+    }
+
+    /// The spread kernels, as in [`Picked::in_way`]; none where they do not take the shape or lack room.
     fn spread(self, tables: usize, room: usize) -> Option<PickedBy> {
         let Self {
             rows, cols, count, ..
@@ -210,14 +260,8 @@ impl Picked {
         };
         let shared = tables + count / self.per_row * Sums::Single.staged_bytes(cols) + noted;
         let narrow = !cols.is_multiple_of(64 * 8);
-        let (lanes, takes) = if narrow {
-            (4, cols < FOUR_LANES)
-        } else {
-            (8, cols < WIDE || packed_lanes(cols) == 8)
-        };
-        (takes
-            && cols >= NARROW
-            && cols.is_multiple_of(64 * lanes)
+        let lanes = if narrow { 4 } else { 8 };
+        (cols.is_multiple_of(64 * lanes)
             && rows.is_multiple_of(32 / lanes)
             && count <= MOST
             && shared <= room)

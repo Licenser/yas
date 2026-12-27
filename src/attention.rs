@@ -67,6 +67,7 @@ struct SharedBlocks {
 
 /// The parts that a token's rows are split in at most to fill the multiprocessors: where the units
 /// of `attend_shared` need no more, their fewer rows beat the splits of `attend_groups`.
+// TODO: have yas time it where products may differ slightly, as parts add up in another order.
 pub(crate) const SPLITS: usize = 3;
 
 /// The most tokens of a unit, a bit each in an entry of its list.

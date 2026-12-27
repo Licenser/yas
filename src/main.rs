@@ -26,7 +26,8 @@ use yas::console::Console;
 use yas::discover::{self, DiscoverError, silently};
 use yas::download::{DownloadError, Hub};
 use yas::downloads::{self, Downloads, Unfit};
-use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller, Tuned};
+use yas::engine::choices::Done;
+use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Store, Teller, Tuned};
 use yas::gpu::Bytes;
 use yas::gui::{self, Files, NoPage};
 use yas::installed::{
@@ -41,6 +42,7 @@ use yas::payoff::Chooser;
 use yas::profile::{Profile, ProfileError};
 use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
+use yas::replay::ready::{Opening, OpeningError};
 use yas::sampler::Recommended;
 use yas::server::{self, ServeError};
 use yas::stats::Board;
@@ -134,6 +136,8 @@ enum StartError {
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error(transparent)]
+    Opening(#[from] OpeningError),
+    #[error(transparent)]
     Profile(#[from] Box<ProfileError>),
     #[error("cannot write {}: {source}", path.display())]
     Output { path: PathBuf, source: io::Error },
@@ -151,7 +155,9 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
     let models = tuning.chosen(cli::installed().as_ref())?;
     if models.is_empty() {
         println!("no model is installed; `yas tune <file>` tunes for a model's file");
+        return Ok(());
     }
+    threads::start()?;
     for model in models {
         let name = match &model.name {
             Some(name) => name.to_string(),
@@ -159,19 +165,21 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
         };
         let kept = tuning.kept().ok_or(StartError::NoHome)?;
         match tune_for(&model, kept) {
-            Ok(Tuned { kept: false, .. }) => return Err(StartError::Unkept),
-            Ok(Tuned {
-                cards, roomless, ..
-            }) => {
-                let told = if cards > 0 {
-                    "tuned"
-                } else {
-                    "nothing left to time"
-                };
-                println!("{name}: {told}");
+            Ok((Tuned { kept: false, .. }, _)) => return Err(StartError::Unkept),
+            Ok((Tuned { roomless, .. }, done)) => {
+                let Done { timed, changed, .. } = done;
+                println!(
+                    "{name}: tuned, {changed} of {timed} choices go another way than yas begins with"
+                );
                 if roomless > 0 {
                     println!(
                         "  the GPUs had no room to time {roomless} shapes of its matrices: free some and tune again"
+                    );
+                }
+                if done.roomless > 0 {
+                    println!(
+                        "  the GPUs had no room to time its passes of {} counts of tokens: free some and tune again",
+                        done.roomless
                     );
                 }
             }
@@ -182,13 +190,26 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Times what `model` runs on its GPUs, but what `kept` holds already.
-fn tune_for(model: &Chosen, kept: Kept) -> Result<Tuned, LoadError> {
-    let (mut opened, _) = Opened::open(&model.path, model.options.asked(), &Arc::default())?;
+/// Times anew what `model` runs on its GPUs, and has `kept` hold it.
+fn tune_for(model: &Chosen, kept: Kept) -> Result<(Tuned, Done), OpeningError> {
+    let options = &model.options;
+    let (mut opened, _) = Opened::open(&model.path, options.asked(), &Arc::default())?;
+    let store = Store {
+        kept,
+        model: opened.timed_model(),
+    };
     let cards = opened.cards()?;
-    engine::know_tiles(&cards.0, &kept);
+    // The tiles before the weights take the room that the largest launches need.
     opened.expect(&cards)?;
-    Ok(engine::tune(&cards.0, kept))
+    let mut tuned = engine::tune(&cards.0, store.clone());
+    drop(opened);
+    let opening = Opening::on_threads(&model.path, options.asked(), options.chat_template())?;
+    let passes = opening.on(&cards, Chooser::default(), |ready| {
+        engine::tune_passes(ready, store)
+    });
+    let (done, kept) = passes?.map_err(LoadError::Gpu)?;
+    tuned.kept &= kept;
+    Ok((tuned, done))
 }
 
 /// Measures this machine with the model of `profiling`, and writes what it finds to a new file.
@@ -800,6 +821,8 @@ impl Host {
         });
         let (engine, queue) =
             Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);
+        let model = opened.timed_model();
+        let store = (self.serving.kept()).map(|kept| Store { kept, model });
         let loading = Loading {
             board: Arc::clone(engine.board()),
             watch: Arc::clone(engine.watch()),
@@ -807,7 +830,7 @@ impl Host {
             opened,
             learned,
             log,
-            kept: self.serving.kept(),
+            store,
             tokenizer,
         };
         Ok(Fit {
@@ -973,7 +996,7 @@ struct Loading {
     /// Where the engine thread logs each answered request.
     log: Option<CallLog>,
     /// Where it keeps what it timed on the cards.
-    kept: Option<Kept>,
+    store: Option<Store>,
     tokenizer: Arc<Tokenizer>,
 }
 
@@ -994,8 +1017,8 @@ impl Loading {
                 return;
             }
         };
-        if let Some(kept) = &self.kept {
-            engine::know_tiles(&cards.0, kept);
+        if let Some(store) = &self.store {
+            engine::know_kernels(&cards.0, &store.kept);
         }
         let Loaded {
             mut model,
@@ -1031,7 +1054,7 @@ impl Loading {
             drafts.as_ref(),
             teller,
             &cards.0,
-            self.kept,
+            self.store,
         );
     }
 }

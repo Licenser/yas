@@ -2,10 +2,9 @@
 
 mod ahead;
 mod between;
+pub mod choices;
 mod following;
 pub(crate) mod learned;
-mod orders;
-mod products;
 mod queue;
 mod readying;
 mod remembered;
@@ -22,7 +21,6 @@ pub use queue::Queue;
 pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
-use crate::config::Kept;
 use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Span};
@@ -46,9 +44,8 @@ use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use ahead::{Copying, Resting};
 use between::{Work, next};
+use choices::Choices;
 use following::{After, Following};
-use orders::Orders;
-use products::Products;
 use queue::{Entry, queue};
 use readying::Readying;
 use scores::Scores;
@@ -59,7 +56,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant, SystemTime};
 use tiles::Tiles;
-pub use tiles::{Tuned, know as know_tiles, tune};
+pub use tiles::{Store, Tuned, know as know_kernels, tune, tune_passes};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unused::Unused;
 
@@ -1077,8 +1074,8 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// the answers. While no job waits it does the work between answers, in the order of its list: it
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
 /// host memory, reads the rows of the n-grams `remembered`, and times the forms of the GPUs' tiles,
-/// the products that the answers made, the orders their experts were queued in and the ways experts
-/// go that the last one left unused. What it timed of the tiles goes to `kept`.
+/// the ways of their launches in passes of the model, and the ways experts go that the last answer
+/// left unused. What it timed of the GPUs' kernels goes to `store`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -1094,11 +1091,10 @@ pub fn serve(
     drafts: Option<&Drafting>,
     mut teller: Teller,
     cards: &[Gpu],
-    kept: Option<Kept>,
+    store: Option<Store>,
 ) {
-    let mut tiles = Tiles::new(cards, kept);
-    let mut products = Products::new(cards);
-    let mut orders = Orders::new();
+    let mut tiles = Tiles::new(cards, store.clone());
+    let mut choices = Choices::new(cards, tokenizer, model.context(), store);
     let mut unused = Unused::new();
     let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
@@ -1115,8 +1111,7 @@ pub fn serve(
             &mut copying,
             &mut remembered,
             &mut tiles,
-            &mut products,
-            &mut orders,
+            &mut choices,
             &mut unused,
         ];
         let Some(mut job) = next(&queue, works, &mut desk) else {

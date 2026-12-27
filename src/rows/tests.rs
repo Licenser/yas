@@ -1,6 +1,7 @@
 use super::{
     Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm,
-    RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS, candidates, fewest_parts, token,
+    READ_AT_ONCE, RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS, candidates,
+    fewest_parts, token,
 };
 #[cfg(feature = "cuda")]
 use super::{joined_parts, touched};
@@ -340,11 +341,13 @@ proptest! {
         n in select(vec![4_usize, 128, 300, 3072, 5120, 5632]),
         tokens in prop_oneof![3 => 1_usize..9, 1 => select(vec![30_usize, 96])],
         (forms, besides) in ([forms(), forms()], any::<bool>()),
+        parts in 1_usize..=6,
         seed in any::<u64>(),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let drawn = |nth: u64, len, scale| gpu.upload(&values(seed.wrapping_add(nth), len, scale)).unwrap();
+        let parts = parts.min((n / READ_AT_ONCE).div_ceil(THREADS as usize));
         let streams = || drawn(0, tokens * count * n, 3.0);
         let mut update = drawn(1, tokens * n, 3.0);
         let beside = besides.then(|| drawn(2, tokens * n, 3.0));
@@ -357,8 +360,8 @@ proptest! {
         let reads = || [read(0, 1e-5), read(1, 1e-2)];
         let (mut apart, mut at_once, mut once) = (streams(), streams(), streams());
         let write = StreamWrite { update: &update, beside: beside.as_deref(), weights: &turns };
-        let got = kernels.write_and_read_streams(&mut at_once, &write, reads()).unwrap();
-        let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)]).unwrap();
+        let got = kernels.write_and_read_streams(&mut at_once, &write, reads(), parts).unwrap();
+        let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)], parts).unwrap();
         if let Some(beside) = &beside {
             kernels.add(&mut update, beside).unwrap();
         }

@@ -1,7 +1,9 @@
-use super::Kept;
-use crate::gpu::{Identity, Kind, Launched, Soonest, TileShape};
+use super::{Kept, New, TimedModel};
+use crate::backend::ReadShape;
+use crate::gpu::{Choice, Identity, Kind, Launched, Ranked, Soonest, TileShape, Way, Written};
 use crate::quant::WeightType;
 use crate::quant::stq::Rate;
+use crate::tokens::TokenCount;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +40,8 @@ fn timed(rows: &[u32]) -> BTreeMap<TileShape, Soonest> {
             Kind::Stq(_) => "halves",
             Kind::Rows(_) => "ldmatrix",
         };
-        let forms = toml::Value::try_from([(1, "words"), (4, other)]).unwrap();
+        let forms = [(1, vec!["words"]), (4, vec![other, "words"])];
+        let forms = toml::Value::try_from(forms).unwrap();
         (shape, forms.try_into().unwrap())
     };
     let in_stq = Kind::Stq(Rate::new(42).unwrap());
@@ -50,9 +53,17 @@ fn timed(rows: &[u32]) -> BTreeMap<TileShape, Soonest> {
     rows.iter().flat_map(of_all).collect()
 }
 
+/// [`timed`] as a card gives it.
+fn tiles(rows: &[u32]) -> New {
+    New {
+        tiles: timed(rows),
+        ..New::default()
+    }
+}
+
 /// What the settings at `path` keep of `card`.
 fn kept(path: &Path, card: &Identity) -> BTreeMap<TileShape, Soonest> {
-    Kept::open(path.to_owned()).of(card).collect()
+    Kept::open(path.to_owned()).tiles_of(card).collect()
 }
 
 /// What was timed is there at the next start, for that card with that driver and those kernels alone, and is
@@ -62,9 +73,9 @@ fn what_was_timed_holds_for_the_same_card_driver_and_kernels() {
     let (_dir, path) = settings("");
     let card_now = card("NVIDIA A40", "620.73.04", "0a");
     let mut file = Kept::open(path.clone());
-    file.keep(&card_now, timed(&[9216, 3072])).unwrap();
+    file.keep(&card_now, tiles(&[9216, 3072])).unwrap();
     assert_eq!(
-        file.of(&card_now).collect::<BTreeMap<_, _>>(),
+        file.tiles_of(&card_now).collect::<BTreeMap<_, _>>(),
         timed(&[9216, 3072])
     );
     assert_eq!(kept(&path, &card_now), timed(&[9216, 3072]));
@@ -76,7 +87,7 @@ fn what_was_timed_holds_for_the_same_card_driver_and_kernels() {
     for other in &changed {
         assert_eq!(kept(&path, other), BTreeMap::new(), "{other:?}");
     }
-    file.keep(&changed[2], timed(&[512])).unwrap();
+    file.keep(&changed[2], tiles(&[512])).unwrap();
     assert_eq!(kept(&path, &changed[2]), timed(&[512]));
     assert_eq!(kept(&path, &card_now), BTreeMap::new());
 }
@@ -89,9 +100,9 @@ fn missing_shapes_go_beside_those_there() {
     let [first, second] =
         ["NVIDIA A40", "NVIDIA GeForce RTX 2080 Ti"].map(|name| card(name, "1", "0a"));
     let mut files = [(); 2].map(|()| Kept::open(path.clone()));
-    files[0].keep(&first, timed(&[9216])).unwrap();
-    files[1].keep(&first, timed(&[3072])).unwrap();
-    files[1].keep(&second, timed(&[512])).unwrap();
+    files[0].keep(&first, tiles(&[9216])).unwrap();
+    files[1].keep(&first, tiles(&[3072])).unwrap();
+    files[1].keep(&second, tiles(&[512])).unwrap();
     assert_eq!(kept(&path, &first), timed(&[9216, 3072]));
     assert_eq!(kept(&path, &second), timed(&[512]));
 }
@@ -106,7 +117,7 @@ fn the_rest_of_the_settings_stays() {
         let before = fs::read_to_string(&path).unwrap_or_default();
         let mut file = Kept::open(path.clone());
         for rows in [[9216], [3072]] {
-            file.keep(&a40, timed(&rows)).unwrap();
+            file.keep(&a40, tiles(&rows)).unwrap();
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(&before), "{text}");
@@ -130,7 +141,7 @@ fn a_part_that_cannot_be_read_is_written_anew() {
     ] {
         let (_dir, path) = settings(&format!("port = 8083\n{part}"));
         assert_eq!(kept(&path, &a40), BTreeMap::new(), "{part}");
-        Kept::open(path.clone()).keep(&a40, timed(&[9216])).unwrap();
+        Kept::open(path.clone()).keep(&a40, tiles(&[9216])).unwrap();
         assert_eq!(kept(&path, &a40), timed(&[9216]), "{part}");
         assert!(
             fs::read_to_string(&path)
@@ -141,7 +152,98 @@ fn a_part_that_cannot_be_read_is_written_anew() {
     let (_dir, path) = settings("[kernels.\"NVIDIA A40\"]\ndriver = 1\n");
     let other = card("NVIDIA L40", "1", "0a");
     Kept::open(path.clone())
-        .keep(&other, timed(&[512]))
+        .keep(&other, tiles(&[512]))
         .unwrap();
     assert_eq!(kept(&path, &other), timed(&[512]));
+}
+
+/// The choices of every kind are there at the next start beside the tiles, those timed with further counts of tokens go
+/// beside the others, and a model counts as timed with the options that it was timed with alone.
+#[test]
+fn choices_go_beside_those_there() {
+    let kind = Kind::Rows(WeightType::Q4_K);
+    let (rows, columns) = (2048, 2048);
+    let read = |write| Choice::StreamRead {
+        shape: ReadShape {
+            down: WeightType::Q4_K,
+            copies: 4,
+            dim: 2048,
+            rank: 256,
+            apart: true,
+        },
+        up: WeightType::Q5_K,
+        write,
+        router: write.map(|_| WeightType::Q8_0),
+    };
+    let choices = [
+        Choice::FewTokens {
+            launched: Launched::Together,
+            kind,
+            rows,
+            columns,
+        },
+        Choice::SpreadBlocks {
+            kind,
+            rows,
+            columns,
+        },
+        read(None),
+        read(Some(Written::Summed)),
+        read(Some(Written::Parts(8))),
+        Choice::SharedExpert {
+            kind,
+            rows,
+            columns,
+            experts: 128,
+            picks: 8,
+        },
+    ];
+    let ranked = |tokens: u32| Ranked {
+        tokens: TokenCount(tokens),
+        ways: vec![Way::UpTo12Warps, Way::ByColumns],
+        begun: Way::ByColumns,
+    };
+    let model = |fp8_products| TimedModel {
+        model: "Qwen4".to_owned(),
+        context: TokenCount(4096),
+        f16_products: false,
+        fp8_products,
+    };
+    let new = |tokens: &[u32], fp8_products| New {
+        choices: choices
+            .iter()
+            .map(|&choice| (choice, tokens.iter().map(|&count| ranked(count)).collect()))
+            .collect(),
+        model: Some(model(fp8_products)),
+        ..New::default()
+    };
+    let (_dir, path) = settings("");
+    let a40 = card("NVIDIA A40", "1", "0a");
+    let mut file = Kept::open(path.clone());
+    file.keep(&a40, tiles(&[9216])).unwrap();
+    // What passes timed before others had no room.
+    let part = New {
+        model: None,
+        ..new(&[1], false)
+    };
+    file.keep(&a40, part).unwrap();
+    let there = Kept::open(path.clone());
+    assert_eq!(there.choices_of(&a40).count(), choices.len());
+    assert!(!there.has_timed(&a40, &model(false)));
+    file.keep(&a40, new(&[1, 16], false)).unwrap();
+    assert!(!Kept::open(path.clone()).has_timed(&a40, &model(true)));
+    file.keep(&a40, new(&[2, 16], true)).unwrap();
+    let there = Kept::open(path.clone());
+    let want = [1, 2, 16].map(ranked).to_vec();
+    assert_eq!(
+        there.choices_of(&a40).collect::<Vec<_>>(),
+        choices.map(|choice| (choice, want.clone()))
+    );
+    assert_eq!(kept(&path, &a40), timed(&[9216]));
+    assert!(
+        [false, true]
+            .iter()
+            .all(|&fp8| there.has_timed(&a40, &model(fp8)))
+    );
+    assert!(!there.has_timed(&card("NVIDIA A40", "2", "0a"), &model(true)));
 }

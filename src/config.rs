@@ -11,7 +11,7 @@ use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts};
 use crate::model::asked::Named;
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
-pub use kept::{KeepError, Kept};
+pub use kept::{KeepError, Kept, New, TimedModel};
 use std::any::TypeId;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};

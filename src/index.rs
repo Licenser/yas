@@ -35,6 +35,7 @@ const INDEX_FEW_HEADS: usize = 32;
 
 /// The longest pass `index_tiles_few` scores: past a quarter of the tokens `index_tiles` always
 /// multiplies, reading each token's heads apart costs more than the empty rows.
+// TODO: have yas time it, in conversations of more keys than its passes have.
 pub(crate) const INDEX_FEW_TOKENS: usize = INDEX_TILE_TOKENS / 4;
 
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.

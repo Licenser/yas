@@ -39,6 +39,13 @@ pub struct Routed<'a> {
     taken: [Vec<AtomicU64>; 2],
 }
 
+/// Picks counted of each expert, in steps and then in longer passes: those since they were last taken, and those taken.
+#[derive(Clone, Debug)]
+pub(super) struct Counts {
+    picked: Vec<u32>,
+    taken: Vec<u64>,
+}
+
 impl<'a> Routed<'a> {
     /// `experts`, none of them in memory yet.
     ///
@@ -253,6 +260,26 @@ impl<'a> Routed<'a> {
             Picks(steps.saturating_mul(DECODED.0).saturating_add(passes))
         };
         steps.into_iter().zip(passes).map(weighed).collect()
+    }
+
+    /// What is counted of each expert's picks, for [`Routed::count_as`].
+    pub(super) fn counts(&self) -> Counts {
+        let picked = self.picked.iter().flatten();
+        let taken = self.taken.iter().flatten();
+        Counts {
+            picked: picked.map(|picks| picks.load(Ordering::Relaxed)).collect(),
+            taken: taken.map(|picks| picks.load(Ordering::Relaxed)).collect(),
+        }
+    }
+
+    /// Counts as many picks of each expert as `counts` holds, and no others.
+    pub(super) fn count_as(&self, counts: &Counts) {
+        for (picked, &count) in self.picked.iter().flatten().zip(&counts.picked) {
+            picked.store(count, Ordering::Relaxed);
+        }
+        for (taken, &count) in self.taken.iter().flatten().zip(&counts.taken) {
+            taken.store(count, Ordering::Relaxed);
+        }
     }
 
     /// Forgets every pick counted so far.

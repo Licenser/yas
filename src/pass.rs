@@ -81,6 +81,16 @@ impl Graphs {
         Self((0..STEP_TOKENS).map(|_| each()).collect())
     }
 
+    /// Drops all of them.
+    pub fn clear(&self) {
+        for of in &self.0 {
+            let mut graphs = of.lock().unwrap_or_else(PoisonError::into_inner);
+            graphs
+                .iter_mut()
+                .for_each(|graph| *graph = Graph::default());
+        }
+    }
+
     /// Each layer's for a pass of `tokens` tokens.
     ///
     /// # Panics

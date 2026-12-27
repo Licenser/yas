@@ -1,5 +1,6 @@
 //! What yas's code fixes of how work runs on a GPU: the counts from which one kernel takes over from another, the
-//! blocks of launches and the picks between kernels that yas does not time, each with the cards that it was timed on.
+//! blocks of launches and the picks between kernels, each with the cards that it was timed on. Those that yas times
+//! itself hold until it has.
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,8 @@ pub struct Fixed {
     /// The cards that the value was timed on for these types; none where it was taken over from another type or
     /// calculated.
     pub timed_on: Vec<TimedOn>,
+    /// Whether it holds only until yas has timed the ways on the card itself.
+    pub until_timed: bool,
 }
 
 /// A card that settings were timed on, as its driver names it.
@@ -257,6 +260,7 @@ fn of(backend: &dyn Backend) -> Vec<Fixed> {
                     case,
                     value,
                     timed_on,
+                    until_timed: setting.is_timed_by_yas(),
                 });
             }
         }
@@ -284,6 +288,43 @@ impl Setting {
             }
             _ => false,
         }
+    }
+
+    /// Whether yas times its ways on each card, as a [`Choice`](super::Choice) of the launches it is for.
+    const fn is_timed_by_yas(self) -> bool {
+        matches!(
+            self,
+            Self::MultiplyFloatTilesInF16WhereAllowed
+                | Self::MultiplyInFp8WhereAllowed
+                | Self::MultiplyFloatTilesInFp8WhereAllowed
+                | Self::MultiplyLevelsInF32Tiles
+                | Self::SeveralFloatRowsAWarp
+                | Self::FloatRowsWithATokenABlock
+                | Self::FloatRowsTokensABlock
+                | Self::PartsOfASplitMatrixInTurn
+                | Self::TokenTilesAGroup
+                | Self::MostWarpsOfSpreadRows
+                | Self::ReadARepeatedPickOnce
+                | Self::PickedRowsAWarpEach
+                | Self::PickedRowsAWarpEachWithIdleLanes
+                | Self::PackedPickedRowsOfTwiceTheThreads
+                | Self::PackedPickedRowsOfOneTokenAsOfSeveral
+                | Self::SpreadPickedRows
+                | Self::SpreadPickedRowsOfFourLanes
+                | Self::MixedPickedRowsOfFourLanes
+                | Self::ExpertsOfFewTokensInInt8
+                | Self::ExpertsOfFewTokensInF16
+                | Self::ExpertsOfFewTokensBeforeSpreadRows
+                | Self::WriteStreamsBeforeTheirOneRead
+                | Self::ShareATokensStreamsAmongBlocks
+                | Self::ReadStreamsInOneLaunch
+                | Self::ReadStreamsByColumns
+                | Self::RouteAsStreamsAreRead
+                | Self::WriteASummedOutputAsStreamsAreRead
+                | Self::WriteOneTokensPartsAsStreamsAreRead
+                | Self::RoundManyTokensStreamsAsTheyAreRead
+                | Self::RouteManyTokensFromF16Logits
+        )
     }
 
     /// The cards that its value for `kind` in `case` was timed on.

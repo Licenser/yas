@@ -31,9 +31,9 @@ use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
+    self, Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
     GpuMatrix, Int8Rows, Lane, PickedInStq, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
-    int8_row_bytes, stq_product_bytes,
+    Way, int8_row_bytes, stq_product_bytes,
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
@@ -353,7 +353,7 @@ impl<'a> Router<'a> {
         let norms = if let Some(norms) = self.norms_on_gpu.get() {
             norms
         } else {
-            let rows = GpuMatrix::decoded(gpu, &[router], tokens, 1)?;
+            let rows = GpuMatrix::decoded(gpu, &[router], 1)?;
             let norms = kernels.row_norms(&rows, cols)?;
             self.norms_on_gpu.get_or_init(|| norms)
         };
@@ -376,10 +376,39 @@ impl<'a> Router<'a> {
         Ok(Some(Routes { chosen, used }))
     }
 
-    /// Whether [`Router::near_routes_on_gpu`] routes `tokens` tokens on the GPU of `kernels`.
+    /// The logits that `tokens` tokens are routed from soonest on the GPU of `kernels`, as far as known.
+    fn quicker_logits(&self, kernels: &RowKernels, tokens: usize) -> Way {
+        match self.matrix_on(kernels.gpu) {
+            Some(router) if self.routes_near(kernels, tokens) => {
+                let choice = gpu::Choice::many_routes(router);
+                (kernels.gpu).way(choice, tokens, Way::FromF16, |_| true)
+            }
+            _ => Way::FromF32,
+        }
+    }
+
+    /// Whether [`Router::near_routes_on_gpu`] can route `tokens` tokens on the GPU of `kernels`.
     fn routes_near(&self, kernels: &RowKernels, tokens: usize) -> bool {
         let router = self.matrix_on(kernels.gpu);
         router.is_some_and(|router| kernels.routes_near(router, tokens, self.picking.score))
+    }
+
+    /// Runs `route`, which routes `tokens` tokens on the GPU of `kernels` and has the routes sent, from the logits that
+    /// are the quicker ones to route by.
+    fn by_quicker_logits<T>(
+        &self,
+        kernels: &RowKernels,
+        tokens: usize,
+        route: impl FnOnce(Way) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        match self.matrix_on(kernels.gpu) {
+            Some(router) if self.routes_near(kernels, tokens) => {
+                let either = |_| true;
+                let choice = gpu::Choice::many_routes(router);
+                (kernels.gpu).choose(choice, tokens, Way::FromF16, either, route)
+            }
+            _ => route(Way::FromF32),
+        }
     }
 
     /// The bias on `gpu`, which routes the tokens.
@@ -587,6 +616,11 @@ impl<'a> Expert<'a> {
     /// The width of the rows it runs.
     fn width(&self) -> usize {
         self.matrices.down.rows()
+    }
+
+    /// The matrix that gives its outputs.
+    pub(crate) fn down(&self) -> &Weights<'a> {
+        &self.matrices.down
     }
 
     /// How many activations a token has in it.
@@ -1311,6 +1345,12 @@ impl<'a> Moe<'a> {
         }
     }
 
+    /// How many experts it picks from.
+    #[must_use]
+    pub(crate) fn count(&self) -> usize {
+        self.routed.count()
+    }
+
     pub(crate) fn router(&self) -> &Router<'a> {
         &self.router
     }
@@ -1454,12 +1494,16 @@ impl<'a> Moe<'a> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = || self.router.scores_on_gpu(gpu, by);
         if tokens > EARLY_TOKENS {
-            let near = self.router.near_routes_on_gpu(kernels, by)?;
-            let routing = if let Some(routes) = near {
-                Routing::Picked(routes)
-            } else {
-                self.routing(kernels, &*logits()?, tokens, whole)?
-            };
+            let routing = self.router.by_quicker_logits(kernels, tokens, |way| {
+                let near = match way {
+                    Way::FromF16 => self.router.near_routes_on_gpu(kernels, by)?,
+                    _ => None,
+                };
+                match near {
+                    Some(routes) => Ok(Routing::Picked(routes)),
+                    None => self.routing(kernels, &*logits()?, tokens, whole),
+                }
+            })?;
             return Ok(Early {
                 routing,
                 row: None,
@@ -1876,8 +1920,10 @@ impl<'a> Moe<'a> {
     /// what their matrices and the router read, and f32, which the routed experts' launches take beside them.
     pub(crate) fn reads(&self, kernels: &RowKernels, tokens: usize) -> Forms {
         let gpu = kernels.gpu;
-        let near = self.router.routes_near(kernels, tokens);
-        let halves = if near { Forms::HALVES } else { Forms::NONE };
+        let halves = match self.router.quicker_logits(kernels, tokens) {
+            Way::FromF16 => Forms::HALVES,
+            _ => Forms::NONE,
+        };
         let routing = Forms::FLOATS | halves | self.router.reads(gpu, tokens);
         let shared = self.shared.iter().map(|expert| expert.reads(gpu, tokens));
         let grouped = |&(kind, cols): &_| gpu.grouped_reads(kind, cols, tokens);

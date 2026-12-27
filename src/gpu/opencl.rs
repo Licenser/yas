@@ -865,12 +865,14 @@ impl Event {
         Ok(status == 0)
     }
 
-    /// When the device reached it, in nanoseconds of its own clock, on a queue that times.
+    /// When the device reached it, in nanoseconds of its own clock, on a queue that times; waits until it does.
     ///
     /// # Errors
     ///
-    /// [`ClError::Call`] when the queue does not time its work.
+    /// [`ClError::Call`] when the work before it failed or the queue does not time its work.
     pub fn reached_ns(&self) -> Result<u64, ClError> {
+        // A queue may be done a little before its events are said to be.
+        self.synchronize()?;
         let api = api()?;
         let mut at = 0_u64;
         // SAFETY: OpenCL writes the time to `at`.

@@ -5,8 +5,8 @@
 mod tests;
 
 use crate::gpu::{
-    Access, Beside, Buffer, DeviceRepr, Forms, Gpu, GpuError, GpuMatrix, HALF_MATRICES, Queue,
-    Roundings, Slice, Tokens, int8_row_bytes, one_row_takes,
+    Access, Beside, Buffer, DeviceRepr, Forms, Gpu, GpuError, GpuMatrix, HALF_MATRICES, Launched,
+    Queue, Roundings, Slice, Tokens, Way, int8_row_bytes, one_row_takes,
 };
 use crate::quant::{Rounding, WeightType};
 use crate::weights::{LowRank, Weights};
@@ -227,12 +227,34 @@ pub(crate) fn of_all(
     let (matrices, changes): (Vec<&Weights>, Vec<Option<&LowRank>>) =
         matrices.iter().map(|w| w.change_on(gpu)).unzip();
     let in_full = matches!(x, Tokens::Full(_));
+    // Several matrices that may leave the tiles do so in one launch, which is quicker than each's own.
+    let on = matrices.iter().filter_map(|matrix| matrix.matrix_on(gpu));
+    let leaving: Vec<&GpuMatrix> = on.filter(|on| on.may_leave_tiles(gpu, tokens)).collect();
+    let leaves = if leaving.len() > 1 && !in_full && x.floats().is_some() {
+        let begun = if leaving.iter().all(|on| on.multiplies_in_half(gpu, tokens)) {
+            Way::DecodedToF16
+        } else {
+            Way::Tiles
+        };
+        let choice = GpuMatrix::long_products(Launched::Together, &leaving);
+        let runs = |way| way != Way::DecodedToFp8;
+        Some(gpu.begin(choice, tokens, begun, runs)?)
+    } else {
+        None
+    };
+    let in_tiles = leaves
+        .as_ref()
+        .is_some_and(|leaves| leaves.way == Way::Tiles);
     let reads = |matrix: &&Weights| {
         let Some(on) = matrix.matrix_on(gpu) else {
             return Reads::Floats;
         };
         let int8 = |kind| gpu.rounding_of(kind, on.cols(), tokens).map(|_| kind);
-        if on.multiplies_in_half(gpu, tokens) && !(in_full && on.holds_floats(gpu)) {
+        let halves = match &leaves {
+            Some(_) if on.may_leave_tiles(gpu, tokens) => !in_tiles,
+            _ => on.multiplies_in_half(gpu, tokens),
+        };
+        if halves && !(in_full && on.holds_floats(gpu)) {
             Reads::Halves
         } else {
             on.kind().and_then(int8).map_or(Reads::Floats, Reads::Int8)
@@ -251,6 +273,7 @@ pub(crate) fn of_all(
         let rows = (launch.rounding()).and_then(|by| Some((by, rounded.find(by)?)));
         match (rows, x.floats()) {
             (Some((by, rows)), Some(floats)) => Tokens::with_rows(floats, rows, by),
+            (None, Some(floats)) if in_tiles => Tokens::Full(floats),
             _ => x,
         }
     };
@@ -285,6 +308,7 @@ pub(crate) fn of_all(
     for add in adds {
         add.join()?;
     }
+    leaves.map_or(Ok(()), |leaves| gpu.end(leaves))?;
     Ok(outs)
 }
 

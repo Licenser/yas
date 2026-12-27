@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::backend::Backend;
-use crate::gpu::{Buffer, Bytes, Formed, Forms, GpuError, Slice};
+use crate::gpu::{Buffer, Bytes, Choice, Formed, Forms, GpuError, Slice, Way};
 use crate::rows::{RowKernels, StreamRead, StreamWrite};
 
 /// A read of the streams: their weighted sum, normed.
@@ -57,17 +57,6 @@ pub(super) struct Writes<W> {
     at_once: bool,
 }
 
-/// What the reads of a pass's streams do about the write that waits for them.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Waited<W> {
-    /// No write waits.
-    Nothing,
-    /// Their launch makes it.
-    Joined(W),
-    /// A launch of its own makes it before theirs.
-    First(W),
-}
-
 impl<W> Default for Writes<W> {
     fn default() -> Self {
         Self {
@@ -101,24 +90,15 @@ impl<W> Writes<W> {
         self.waiting.replace(write)
     }
 
-    /// Hands the write that waits to the reads after it: theirs to make where `joins`.
-    pub fn before_reads(&mut self, joins: bool) -> Waited<W> {
-        match self.waiting.take() {
-            None => Waited::Nothing,
-            Some(write) if joins => Waited::Joined(write),
-            Some(write) => Waited::First(write),
-        }
-    }
-
     /// The write that waits, to make now.
     pub fn settle(&mut self) -> Option<W> {
         self.waiting.take()
     }
 }
 
-/// Whether a write to `floats` floats of a pass's streams runs in the launch of the `reads` reads after it.
+/// Whether a write to `floats` floats of a pass's streams runs in the launch of the `reads` reads after it until both
+/// ways are timed.
 fn joins(backend: &dyn Backend, floats: usize, reads: usize) -> bool {
-    // TODO: time a write with rows beside it before its one read: the sizes are those of a write alone.
     let apart = backend.streams_apart();
     reads > 1 || !apart.contains(&Bytes(floats * size_of::<f32>()))
 }
@@ -211,45 +191,59 @@ impl<'w> TokenStreams<'w> {
         read: &Read,
         forms: Forms,
     ) -> Result<Formed, GpuError> {
-        let Some(write) = self.joined_write(kernels, 1)? else {
-            return read.of(kernels, &self.values, forms);
-        };
-        let write = write.as_kernels_take_it();
-        let reads = [(read.as_kernels_take_it(), forms)];
-        let [rows] = kernels.write_and_read_streams(&mut self.values, &write, reads)?;
+        let [rows] = self.each_read(kernels, [(read, forms)])?;
         Ok(rows)
     }
 
-    /// The rows each of `reads` reads from them, in the forms given with it.
+    /// The rows each of `reads` reads from them, in the forms given with it, after the write that waits for them: in
+    /// their launch or in its own, whichever is quicker.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn read_twice(
+    pub fn each_read<const READS: usize>(
         &mut self,
         kernels: &RowKernels,
-        reads: [(&Read, Forms); 2],
-    ) -> Result<[Formed; 2], GpuError> {
-        let Some(write) = self.joined_write(kernels, 2)? else {
-            let [first, second] = reads.map(|(read, forms)| read.of(kernels, &self.values, forms));
-            return Ok([first?, second?]);
+        reads: [(&Read, Forms); READS],
+    ) -> Result<[Formed; READS], GpuError> {
+        let alone = |values: &Slice<f32>| {
+            let rows = reads.map(|(read, forms)| read.of(kernels, values, forms));
+            let rows: Vec<_> = rows.into_iter().collect::<Result<_, _>>()?;
+            Ok(rows
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("rows for each read")))
         };
-        let reads = reads.map(|(read, forms)| (read.as_kernels_take_it(), forms));
-        kernels.write_and_read_streams(&mut self.values, &write.as_kernels_take_it(), reads)
-    }
-
-    /// The write that waits, for the `reads` reads after it to make in their launch; else it is made first.
-    fn joined_write(
-        &mut self,
-        kernels: &RowKernels,
-        reads: usize,
-    ) -> Result<Option<Pending<'w>>, GpuError> {
-        let joins = joins(kernels.gpu.backend(), self.values.len(), reads);
-        match self.writes.before_reads(joins) {
-            Waited::Joined(write) => Ok(Some(write)),
-            Waited::First(write) => self.make(kernels, write).map(|()| None),
-            Waited::Nothing => Ok(None),
-        }
+        let Some(pending) = self.writes.settle() else {
+            return alone(&self.values);
+        };
+        let gpu = kernels.gpu;
+        let (floats, tokens) = (self.values.len(), self.tokens());
+        let of = reads.map(|(read, forms)| (read.as_kernels_take_it(), forms));
+        let [begun, most] = kernels.parts_of_write(floats, &pending.as_kernels_take_it(), &of);
+        let count = |n: usize| u32::try_from(n).expect("counts fit in u32");
+        let choice = Choice::StreamWrite {
+            streams: count(reads[0].0.weights.len()),
+            columns: count(reads[0].0.norm.len()),
+            reads: count(READS),
+            beside: pending.beside.is_some(),
+        };
+        let begun = if !joins(gpu.backend(), floats, READS) {
+            Way::Apart
+        } else if begun > 1 {
+            Way::TogetherInParts
+        } else {
+            Way::Together
+        };
+        let runs = |way| way != Way::TogetherInParts || most > 1;
+        gpu.choose(choice, tokens, begun, runs, |way| {
+            if way == Way::Apart {
+                self.make(kernels, pending)?;
+                return alone(&self.values);
+            }
+            let parts = if way == Way::TogetherInParts { most } else { 1 };
+            let write = pending.as_kernels_take_it();
+            kernels.write_and_read_streams(&mut self.values, &write, of, parts)
+        })
     }
 
     /// Makes `write` in launches of its own.

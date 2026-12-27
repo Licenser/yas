@@ -11,6 +11,7 @@ use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
 use yas::cli::{self, ChosenError, ModelOptions};
+use yas::config::Kept;
 use yas::gpu::{Gpu, GpuError};
 use yas::logits::Needs;
 use yas::model::load::LoadError;
@@ -56,6 +57,12 @@ struct Cli {
     /// compare builds by: a differing hash counts only where one card holds every expert.
     #[arg(long)]
     hash: bool,
+    /// Keeps what it times of the GPUs' kernels in this file, as the settings do, and starts with what is there.
+    #[arg(long)]
+    times: Option<PathBuf>,
+    /// Runs the GPUs' kernels as before any was timed, and times none.
+    #[arg(long, conflicts_with = "times")]
+    as_begun: bool,
     /// Decodes the answer once, drafting from every token as far as the drafter goes, for
     /// `tools/trace/picks.bt` to record what each choice of drafts would have met.
     #[arg(long, conflicts_with = "ab")]
@@ -107,10 +114,12 @@ fn main() -> ExitCode {
 }
 
 /// What the replays share: the model, the GPUs it runs on, the prompt and the answer.
-struct Bench<'m, 'a> {
+struct Bench<'m, 'r, 'a> {
+    ready: Ready<'r, 'a>,
     model: &'m Model<'a>,
     gpus: &'m [Gpu],
     prompter: &'m Prompter,
+    as_begun: bool,
     prompt: &'m Prompt,
     answer: &'m [TokenId],
     needs: Needs,
@@ -121,7 +130,10 @@ struct Bench<'m, 'a> {
 fn run(cli: &Cli) -> Result<(), BenchError> {
     let chosen = (cli.options).choose(&cli.model, cli::installed().as_ref())?;
     let (asked, template) = (chosen.options.asked(), chosen.options.chat_template());
-    let opening = Opening::open(&chosen.path, asked, template)?;
+    let mut opening = Opening::open(&chosen.path, asked, template)?;
+    if let Some(times) = &cli.times {
+        opening = opening.keeping(Kept::open(times.clone()));
+    }
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
     let asking = Message::User {
         name: None,
@@ -144,9 +156,12 @@ fn bench(cli: &Cli, ready: Ready, prompt: &Prompt) -> Result<(), BenchError> {
         gpus,
         prompter,
         drafting,
+        ..
     } = ready;
     let answer = answer(cli, model, &prompt.tokens)?;
     let bench = Bench {
+        ready,
+        as_begun: cli.as_begun,
         model,
         gpus,
         prompter,
@@ -209,11 +224,13 @@ fn answer(cli: &Cli, model: &Model, prompt: &[TokenId]) -> Result<Vec<TokenId>, 
     }
 }
 
-impl Bench<'_, '_> {
+impl Bench<'_, '_, '_> {
     /// The answer decoded with the drafts of `drafting`, if any, its logits hashed or not, after what the engine
     /// times of the model between answers.
     fn replay(&self, drafting: Option<&Drafting>, logits: Logits) -> Result<Replay, BenchError> {
-        while self.model.time_order()? || self.model.time_reads()? {}
+        if !self.as_begun {
+            self.ready.time_ways()?;
+        }
         let form = self.prompter.form();
         Ok(replay(
             self.model,

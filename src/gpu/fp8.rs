@@ -5,8 +5,8 @@
 pub(super) mod tests;
 
 use super::{
-    Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Slice,
-    ViewMut,
+    Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Launched,
+    Slice, ViewMut, Way,
 };
 use crate::backend::Fp8;
 use crate::quant::WeightType;
@@ -75,13 +75,12 @@ impl Fp8Rows {
         Ok(rows)
     }
 
-    /// The rows of `matrices` for `tokens` tokens, each matrix's from a multiple of `tile` rows on, after those of the
+    /// The rows of `matrices`, each matrix's from a multiple of `tile` rows on, after those of the
     /// one before: the values of MXFP8 as they are, those of the other types rounded from f16.
     fn of_matrices(
         gpu: &Gpu,
         kernels: &Fp8<Kernel>,
         matrices: &[&GpuMatrix],
-        tokens: usize,
         tile: usize,
     ) -> Result<Self, GpuError> {
         let end = |from: usize, matrix: &&GpuMatrix| from.next_multiple_of(tile) + matrix.rows();
@@ -108,7 +107,7 @@ impl Fp8Rows {
                     Ok(())
                 })?;
             } else {
-                let halves = GpuMatrix::decoded(gpu, &[matrix], tokens, 1)?;
+                let halves = GpuMatrix::decoded(gpu, &[matrix], 1)?;
                 round_halves(gpu, kernels, &halves, codes, scales)?;
             }
             done = to;
@@ -177,6 +176,27 @@ impl Gpu {
         Ok(self.fp8.get_or_init(|| kernels).as_ref())
     }
 
+    /// Runs `launch`, the products of `tokens` tokens with the rows of `matrices`, all of one width and decoded once, by
+    /// the kernels of FP8 it gives where those may round so and are the quicker ones, else in f16.
+    pub(super) fn decoded_products<T>(
+        &self,
+        matrices: &[&GpuMatrix],
+        tokens: usize,
+        launch: impl FnOnce(Option<&Fp8<Kernel>>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let fp8 = self.fp8()?;
+        let begun = if fp8.is_some() {
+            Way::DecodedToFp8
+        } else {
+            Way::DecodedToF16
+        };
+        let runs = |way| way == Way::DecodedToF16 || (way == Way::DecodedToFp8 && fp8.is_some());
+        let choice = GpuMatrix::long_products(Launched::Alone, matrices);
+        self.choose(choice, tokens, begun, runs, |way| {
+            launch(fp8.filter(|_| way == Way::DecodedToFp8))
+        })
+    }
+
     /// Queues the products of the f16 tokens `x` with `matrices`, all of `cols` columns and each one's rows from a multiple
     /// of `tile` on, into `outs` as [`Gpu::rows_products`] does, both rounded to FP8.
     // TODO: keep the tokens' FP8 rows for the next matrices that read the same tokens.
@@ -189,7 +209,7 @@ impl Gpu {
         [cols, tokens]: [usize; 2],
     ) -> Result<(), GpuError> {
         let rows = LongRows::Fp8 {
-            weights: &Fp8Rows::of_matrices(self, kernels, matrices, tokens, tile)?,
+            weights: &Fp8Rows::of_matrices(self, kernels, matrices, tile)?,
             x: &Fp8Rows::of_halves(self, kernels, x, cols)?,
         };
         let multiply = (&kernels.multiply, kernels.shared);
@@ -213,7 +233,20 @@ impl GpuMatrix {
         x: &Slice<f16>,
         outs: &mut [&mut Slice<f32>],
     ) -> Result<(), GpuError> {
-        let Some(kernels) = gpu.fp8()? else {
+        gpu.decoded_products(matrices, x.len() / matrices[0].cols(), |fp8| {
+            Self::products_by(gpu, fp8, matrices, x, outs)
+        })
+    }
+
+    /// [`GpuMatrix::products_in_half`], by the kernels of `fp8` where given.
+    pub(super) fn products_by(
+        gpu: &Gpu,
+        fp8: Option<&Fp8<Kernel>>,
+        matrices: &[&Self],
+        x: &Slice<f16>,
+        outs: &mut [&mut Slice<f32>],
+    ) -> Result<(), GpuError> {
+        let Some(kernels) = fp8 else {
             return Self::products_in_half(gpu, matrices, x, outs);
         };
         assert_eq!(matrices.len(), outs.len(), "an output for each matrix");

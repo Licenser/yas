@@ -1,12 +1,14 @@
 use super::{FEW, Injections, Model, Sequence, Streams, Waiting};
 use crate::attention::kept::Precision;
+use crate::backend::ReadShape;
 use crate::drafting::Drafting;
 use crate::drafting::next_token::FIRST_IDS;
 use crate::experts::Picks;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::{assert_close, sigmoid, values};
 use crate::gpu::{
-    Bytes, Forms, Gpu, GpuError, Graph, Own, own_of_each_architecture, several_of_each_architecture,
+    Bytes, Choice, Forms, Gpu, GpuError, GpuMatrix, Graph, Own, Ranked, Way, Written,
+    own_of_each_architecture, several_of_each_architecture,
 };
 use crate::logits::{Logits, Needs};
 use crate::lora::Loras;
@@ -26,7 +28,7 @@ use crate::qwen4::moe::{Gates, Output};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::sequence::fixture::parts;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -230,14 +232,15 @@ fn reads_that_add_the_write_before_them_give_the_logits_of_both_apart() {
     let (tokens, chunks) = (text(14), [1, FEW, 2, 3]);
     for gpu in own_of_each_architecture() {
         for (gguf, picks) in joining(&gpu) {
-            let mut model = among(&gguf, slice::from_ref(&gpu), false, 3 * (picks + 1), 0);
+            let model = among(&gguf, slice::from_ref(&gpu), false, 3 * (picks + 1), 0);
             let on = gpu.architecture();
             let by = model.layers[2].before_mix.matrices_on(&gpu).unwrap();
             let (dim, copies) = (model.config.dim, model.config.hyper.copies);
-            if !(model.kernels).adds_write(by, dim, copies, FEW, Some(picks)) {
+            if !(model.kernels).reads_persistent(by, dim, copies, FEW) {
                 println!("{on:?} runs too few blocks at once for streams of {dim}");
                 continue;
             }
+            write_in(&model, picks, Way::ByRows);
             for tokens in [2, FEW] {
                 for picks in [None, Some(picks)] {
                     writes_as_the_host(&model, tokens, picks);
@@ -248,11 +251,54 @@ fn reads_that_add_the_write_before_them_give_the_logits_of_both_apart() {
                 bits(&each(&model, &tokens, &chunks))
             };
             let joined = [true, false].map(&mut logits);
-            model.kernels.write_apart();
+            write_in(&model, picks, Way::Apart);
             gpu.set_captures(true);
             let apart = bits(&each(&model, &tokens, &chunks));
             assert!(joined[0] == apart, "{on:?} {dim}: captured");
             assert!(joined[1] == apart, "{on:?} {dim}: queued");
+        }
+    }
+}
+
+/// Has the reads of `model` that a write of an output waits for, one in parts with `picks` picked experts a token too,
+/// go `way`.
+fn write_in(model: &Model, picks: usize, way: Way) {
+    let (dim, copies) = (model.config.dim, model.config.hyper.copies);
+    let begun = if way == Way::Apart {
+        Way::ByRows
+    } else {
+        Way::Apart
+    };
+    for layer in &model.layers {
+        for hyper in [&layer.before_mix, &layer.before_moe] {
+            let by = hyper.matrices_on(model.gpu).unwrap();
+            let shape = ReadShape {
+                down: by.down.kind().unwrap(),
+                copies,
+                dim,
+                rank: by.up.cols(),
+                apart: by.inject.is_some(),
+            };
+            let up = by.up.kind().unwrap();
+            for write in [Written::Summed, Written::Parts(picks)] {
+                let write = Some(write);
+                let ranked = (1..=FEW).map(|tokens| Ranked {
+                    tokens: TokenCount::of(tokens),
+                    ways: vec![way],
+                    begun,
+                });
+                let ranked: Vec<_> = ranked.collect();
+                let router = layer.moe.routed.router().matrix_on(model.gpu);
+                for router in [None, router.and_then(GpuMatrix::kind)] {
+                    let choice = Choice::StreamRead {
+                        shape,
+                        up,
+                        write,
+                        router,
+                    };
+                    model.gpu.know_choices([(choice, ranked.clone())]);
+                }
+            }
         }
     }
 }
@@ -303,6 +349,7 @@ fn writes_as_the_host(model: &Model, tokens: usize, picks: Option<usize>) {
             out: waiting,
             injections: Injections::after(rank, up(&projected)),
         }),
+        begun: None,
     };
     let read = |streams: &mut Streams| {
         let read = model.read_on(streams, hyper, forms, None).unwrap();

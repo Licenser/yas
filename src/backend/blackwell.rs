@@ -20,9 +20,7 @@ pub(crate) struct Blackwell;
 
 impl Backend for Blackwell {
     fn product(&self, kind: WeightType) -> Product {
-        // TODO: time Ampere's forms and its token count for decoded matrices on a Blackwell card.
-        // TODO: time the float rows' forms on a Blackwell card: their work is Ampere's, timed on an A40.
-        // TODO: time f16 in place of the float tiles on a Blackwell card: its count is Ampere's, timed on an A40.
+        // TODO: time Ampere's token count for decoded matrices on a Blackwell card: another count changes bits.
         Forms.product(kind)
     }
 
@@ -31,48 +29,38 @@ impl Backend for Blackwell {
     }
 
     fn kept_tokens(&self) -> usize {
-        // TODO: time a matrix alone and several in a launch on a Blackwell card.
-        // TODO: time Ampere's kept tokens on a Blackwell card.
         Forms.kept_tokens()
     }
 
     fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
-        // TODO: time the warps of a block on a Blackwell card.
         Forms.spread_warps(kind, cols)
     }
 
     fn read_once_from(&self) -> Bytes {
-        // TODO: time Ampere's bytes for reading an expert once on a Blackwell card.
         Forms.read_once_from()
     }
 
     fn streams_apart(&self) -> Range<Bytes> {
-        // TODO: time Ampere's sizes on a Blackwell card.
         Forms.streams_apart()
     }
 
     fn row_share(&self) -> RowShare {
-        // TODO: Ampere's, timed on an A40; time it on a Blackwell card.
         Forms.row_share()
     }
 
     fn joined_in_parts(&self) -> Bytes {
-        // TODO: time Ampere's size on a Blackwell card.
         Forms.joined_in_parts()
     }
 
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
-        // TODO: time them on a card of this architecture.
         Forms.picked_tokens(kind)
     }
 
     fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
-        // TODO: time them on a card of this architecture.
         Forms.experts_few(kind)
     }
 
     fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
-        // TODO: time them on a card of this architecture.
         Forms.experts_few_halves(kind)
     }
 
@@ -161,23 +149,19 @@ impl Backend for Blackwell {
     }
 
     fn many_routes(&self) -> ManyRoutes {
-        // TODO: time Ampere's routes of many tokens on a Blackwell card.
         Forms.many_routes()
     }
 
     fn many_reads(&self) -> &'static [ManyReads] {
-        // TODO: time Ampere's reads of many tokens' streams on a Blackwell card.
         Forms.many_reads()
     }
 
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
-        // TODO: time them on this architecture, and the rounds of 2 and of 4 tokens that these and the reads by
-        // themselves take in kernels/qwen4.cuh; the counts are an A40's.
+        // TODO: time the rounds of 2 and of 4 tokens that these and the reads by themselves take in kernels/qwen4.cuh.
         Forms.write_reads()
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
-        // TODO: time Ampere's reads on a Blackwell card.
         // TODO: read a stream a block in a cluster of blocks, as Aether's `hc8_gr.cu` does.
         Forms.reads()
     }

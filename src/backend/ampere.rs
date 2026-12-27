@@ -27,7 +27,7 @@ const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
 const WARP_ROWS_TOKENS: [usize; 3] = [3, 8, 8];
 
 /// Tokens from which f16 outruns a float launch's tiles, the tokens' conversion counted: timed on an A40 with BF16.
-// TODO: time it for f16 and f32 matrices: f16 ones take BF16's count, f32 ones keep their tiles.
+// TODO: offer f16 in place of the tiles for f32 matrices too, for yas to time.
 const DECODED_TILED_FROM: usize = 96;
 
 /// [`Many::Decoded`] of `$kind`, from `$tiled` tokens on for launches of floats that would take tiles too.
@@ -137,7 +137,6 @@ macro_rules! forms {
                     WeightType::F32 => floats!(matrix, F32, decoded!(F32)),
                     WeightType::F16 => floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
-                    // TODO: time MXFP8's own counts: 4 tokens of 3,072 rows are sooner by `4x2`.
                     WeightType::MXFP8 => floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
                     WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
@@ -199,15 +198,12 @@ macro_rules! forms {
             }
 
             fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
-                // TODO: time blocks of 12 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
-                // TODO: blocks of 12 warps for Q8_0 and S8_K from 8,192 rows on: up to 5 us sooner on an A40.
                 // Timed on an A40 in seven types against blocks of 12, 8 and 4 warps.
                 Warps(24)
             }
 
             fn read_once_from(&self) -> Bytes {
                 // Timed on an A40 with a third of four tokens' picks repeated.
-                // TODO: give S2_E8P a bound of its own: two tokens' gates and ups come sooner read once.
                 Bytes::mib(17)
             }
 
@@ -218,7 +214,6 @@ macro_rules! forms {
 
             fn row_share(&self) -> RowShare {
                 // Timed on an A40 with `matrix_bf16_few` of 128 to 3,072 rows.
-                // TODO: time 3 blocks with a token each: 768 rows at 2 tokens are 2% behind a block a token with 2.
                 RowShare {
                     alone: 2,
                     tokens: 4,
@@ -520,7 +515,6 @@ macro_rules! forms {
                     low: qwen4::HYPER_LOW_HALF,
                     up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
                     up_mix: qwen4::HYPER_UP_MIX_4,
-                    // TODO: time this on Ada and Blackwell, which take it from here.
                     up_mix_rounded: Some(qwen4::HYPER_UP_MIX_ROUNDED_4),
                     shared: DECODED_SHARED,
                 }]

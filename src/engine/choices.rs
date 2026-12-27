@@ -1,0 +1,564 @@
+//! Times the ways that the GPUs' launches have to choose from in passes of the model, between answers. Every choice of
+//! a pass takes turns with its ways at once, and then whole passes are run both ways: only what makes them clearly
+//! quicker stays.
+
+#[cfg(test)]
+mod tests;
+
+use super::Desk;
+use super::between::Work;
+use super::tiles::Store;
+use crate::experts::limits::STEP_TOKENS;
+use crate::gpu::{Changed, Gpu, GpuError};
+use crate::model::{Model, Sequence};
+use crate::quickest::turns::{MOST_TURNS, TURNS, Turns};
+use crate::tokenizer::Tokenizer;
+use crate::tokens::{Position, TokenCount, TokenId};
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+use std::mem;
+use std::time::{Duration, Instant};
+
+/// What the passes read: text of which the first tokens stay the same between versions of yas.
+const TEXT: &str = include_str!("../../LICENSE-APACHE");
+
+/// The tokens of the shortest read; each one after it has twice as many.
+const SHORTEST: usize = 16;
+
+/// The tokens that a conversation has read before its steps are timed.
+const BEFORE: usize = 256;
+
+/// The longest that a pass may take, by the one before: a prompt that comes meanwhile waits for it.
+const LONGEST: Duration = Duration::from_millis(300);
+
+/// The most passes of one count of tokens: what they leave untimed, as launches that few passes have, stays as it is.
+const MOST: usize = 96;
+
+/// The part of a pass that a choice must save by its launches' own times for whole passes to tell: less is lost in what
+/// they stray by.
+const TELLS: u32 = 1_000;
+
+/// About how long whole passes run for the same choices: short ones, which stray more, take more turns.
+const WHOLE: Duration = Duration::from_millis(400);
+
+/// Times the choices of some GPUs in passes of a model.
+pub struct Passes<'g> {
+    cards: &'g [Gpu],
+    tokenizer: &'g Tokenizer,
+    text: Vec<TokenId>,
+    /// The counts of tokens yet to run, the next one last.
+    left: Vec<usize>,
+    trial: Option<Trial>,
+    /// What came of the passes since they were last told of.
+    done: Done,
+}
+
+/// What passes came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    pub passes: usize,
+    pub took: Duration,
+    /// The choices timed, and those whose launches take another way since.
+    pub timed: usize,
+    pub changed: usize,
+    /// The counts of tokens for whose passes a GPU had no room.
+    pub roomless: usize,
+}
+
+impl Done {
+    /// Whether there was room for the passes of every count of tokens.
+    pub(super) const fn all_ran(&self) -> bool {
+        self.roomless == 0
+    }
+}
+
+/// Passes of one count of tokens.
+struct Trial {
+    tokens: usize,
+    passes: usize,
+    /// The conversation of a few tokens' passes, and the tokens it has read.
+    sequence: Option<(Sequence, usize)>,
+    stage: Stage,
+}
+
+/// What came of a pass of a trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Came {
+    GoesOn,
+    /// It was the last.
+    Ended,
+    /// A GPU had no room for it.
+    NoRoom,
+}
+
+/// What the next pass of a trial is for.
+enum Stage {
+    /// It finds the choices, and has each launch's memory and work at hand for the next ones.
+    First,
+    /// Its launches are timed.
+    Race,
+    /// It is timed as a whole, with the ways that launches began with or those timed.
+    Whole(Whole),
+}
+
+/// Choices that the ways timed change, each with its GPU's place, the one that saves the most first.
+type OnCards = Vec<(usize, Changed)>;
+
+/// Whole passes by the ways timed, in turn with ones by the ways before: for all choices that they change, and where
+/// that makes passes no quicker, though it would show, for each half of them, down to those that do.
+struct Whole {
+    /// The choices that the passes under way are for, and those after them, whose launches go as before meanwhile.
+    of: OnCards,
+    left: Vec<OnCards>,
+    /// Passes of both that go ahead of those timed.
+    before: usize,
+    turns: Turns,
+    /// How many turns the choices have.
+    most: usize,
+}
+
+/// The places of the two among the [`Turns`] of whole passes: the ways before stay unless those timed are clearly
+/// quicker.
+const BEGUN: usize = 0;
+const TIMED: usize = 1;
+
+/// What becomes of choices once whole passes were timed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Judged {
+    Stay(OnCards),
+    TakenBack(OnCards),
+    /// Some of them slow passes down, so their halves are timed apart.
+    Halved,
+}
+
+impl Whole {
+    /// For what is `changed`, in passes that each take `pass`.
+    fn new(mut changed: OnCards, pass: Duration) -> Self {
+        changed.sort_by_key(|(_, changed)| Reverse(changed.saves));
+        let pairs = WHOLE.as_nanos() / (2 * pass.as_nanos()).max(1);
+        let most =
+            usize::try_from(pairs).map_or(MOST_TURNS, |pairs| pairs.clamp(TURNS, MOST_TURNS));
+        Self {
+            turns: Turns::of(2, most, changed.len() as u64),
+            of: changed,
+            left: Vec::new(),
+            before: 2,
+            most,
+        }
+    }
+
+    /// Whether the next pass takes the ways before any was timed, none once all ran.
+    fn next(&self) -> Option<bool> {
+        match self.before {
+            0 => self.turns.next().map(|place| place == BEGUN),
+            before => Some(before % 2 == 0),
+        }
+    }
+
+    /// Whether the next pass is to read the tokens of the one before again, by the other ways: what they pick decides how
+    /// long it takes too.
+    fn reads_again(&self) -> bool {
+        self.before == 1 || (self.before == 0 && self.turns.goes_on())
+    }
+
+    /// The choices whose launches take the ways before any was timed in the next pass.
+    fn held_back(&self) -> impl Iterator<Item = &(usize, Changed)> {
+        let began = self.next().unwrap_or(false);
+        let of = self.of.iter().filter(move |_| began);
+        of.chain(self.left.iter().flatten())
+    }
+
+    /// Learns what the next pass took.
+    fn learn(&mut self, took: Duration) {
+        match self.before {
+            0 => self.turns.learn(took),
+            _ => self.before -= 1,
+        }
+    }
+
+    /// What the choices save in a pass by their launches' own times.
+    fn saves(&self) -> Duration {
+        self.of.iter().map(|(_, changed)| changed.saves).sum()
+    }
+
+    /// Whether passes stray by so little that a gain as large as the launches' times tell would show: twice what the
+    /// typical difference between the two passes of a turn is off by.
+    fn would_show(&self) -> bool {
+        let pairs = (self.turns.times(BEGUN)).zip(self.turns.times(TIMED));
+        let gains: Vec<f64> = pairs.map(|(begun, timed)| begun.0 - timed.0).collect();
+        let middle = |mut of: Vec<f64>| {
+            of.sort_by(f64::total_cmp);
+            of[of.len() / 2]
+        };
+        let typical = middle(gains.clone());
+        let strays = middle(gains.iter().map(|gain| (gain - typical).abs()).collect());
+        // The median of `n` normal values is off by 1.25 deviations over the root of `n`, each 1.48 of their typical ones.
+        let off = 1.25 * 1.48 * strays / f64::from(u32::try_from(gains.len()).unwrap_or(1)).sqrt();
+        self.saves().as_secs_f64() * 1e3 > 2.0 * off
+    }
+
+    /// What becomes of the choices whose passes all ran, and has the next ones follow.
+    fn judge(&mut self) -> Judged {
+        let halves = self.would_show();
+        let mut of = mem::take(&mut self.of);
+        let judged = if self.turns.ranked()[0] == TIMED {
+            Judged::Stay(of)
+        } else if of.len() == 1 || !halves {
+            Judged::TakenBack(of)
+        } else {
+            self.left.push(of.split_off(of.len() / 2));
+            self.left.push(of);
+            Judged::Halved
+        };
+        self.of = self.left.pop().unwrap_or_default();
+        self.turns = Turns::of(2, self.most, self.of.len() as u64);
+        self.before = 2;
+        judged
+    }
+
+    /// The choices that no passes confirmed yet, nor told to go as before.
+    fn unconfirmed(self) -> impl Iterator<Item = (usize, Changed)> {
+        self.of.into_iter().chain(self.left.into_iter().flatten())
+    }
+
+    /// Whether choices are left to run passes for.
+    fn goes_on(&self) -> bool {
+        !self.of.is_empty()
+    }
+}
+
+/// The counts of tokens that a model of `context` tokens is timed with, the first one last: each of a step's, the most
+/// common first, and reads of more and more.
+fn counts(context: usize) -> Vec<usize> {
+    let reads = (0..usize::BITS - SHORTEST.ilog2() - 1).map(|n| SHORTEST << n);
+    let reads = reads.take_while(|&tokens| tokens < context);
+    let mut counts: Vec<usize> = (1..=STEP_TOKENS).chain(reads).collect();
+    counts.reverse();
+    counts
+}
+
+impl<'g> Passes<'g> {
+    /// On `cards`, of text that `tokenizer` tells apart, with every count of tokens that a model of `context` tokens
+    /// has, or none where all is `known`.
+    #[must_use]
+    pub fn new(
+        cards: &'g [Gpu],
+        tokenizer: &'g Tokenizer,
+        context: TokenCount,
+        known: bool,
+    ) -> Self {
+        let left = if known {
+            Vec::new()
+        } else {
+            counts(context.0 as usize)
+        };
+        Self {
+            cards,
+            tokenizer,
+            text: Vec::new(),
+            left,
+            trial: None,
+            done: Done::default(),
+        }
+    }
+
+    /// Runs the next pass on `model`, where launches have ways yet to be timed, and gives whether it did. One that fails
+    /// is the last.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn step(&mut self, model: &Model) -> Result<bool, GpuError> {
+        let began = Instant::now();
+        let Some(mut trial) = self.trial.take().or_else(|| self.next_trial()) else {
+            return Ok(false);
+        };
+        if self.text.is_empty() {
+            self.text = self.tokenizer.encode(TEXT).unwrap_or_default();
+            let start = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
+            self.text.insert(0, start);
+        }
+        let came = (model.places()).unnoticed(|| self.pass(model, &mut trial));
+        if self.follow(trial, &came) {
+            // The driver keeps the memory of dropped graphs for new ones alone, which the next count's then take.
+            model.drop_captures();
+            if self.left.is_empty()
+                && let Err(err) = model.fill_unused()
+            {
+                tracing::warn!("cannot fill the memory that passes took from experts again: {err}");
+            }
+        }
+        came?;
+        self.done.passes += 1;
+        self.done.took += began.elapsed();
+        Ok(true)
+    }
+
+    /// Has `trial` go on or end by what `came` of its latest pass, and gives whether it ended.
+    fn follow(&mut self, trial: Trial, came: &Result<Came, GpuError>) -> bool {
+        match came {
+            Ok(Came::GoesOn) => {
+                self.trial = Some(trial);
+                return false;
+            }
+            Ok(Came::Ended) => {}
+            Ok(Came::NoRoom) => {
+                self.done.roomless += 1;
+                self.cut_short(trial);
+            }
+            Err(_) => {
+                self.cut_short(trial);
+                self.left.clear();
+                self.done = Done::default();
+            }
+        }
+        true
+    }
+
+    /// Ends `trial` early: its launches go as before, for the next start to time, also those that whole passes had yet to
+    /// confirm.
+    fn cut_short(&self, trial: Trial) {
+        self.cards.iter().for_each(Gpu::drop_trial);
+        if let Stage::Whole(whole) = trial.stage {
+            for (at, Changed { of, .. }) in whole.unconfirmed() {
+                self.cards[at].leave_untimed(of);
+            }
+        }
+    }
+
+    /// Lets go of what the passes hold of the GPUs' memory; those under way go on later.
+    pub fn give_way(&mut self) {
+        if let Some(trial) = &mut self.trial {
+            trial.sequence = None;
+        }
+    }
+
+    /// What came of the passes since the last call.
+    pub fn take_done(&mut self) -> Done {
+        mem::take(&mut self.done)
+    }
+
+    /// Passes of the next count of tokens left.
+    fn next_trial(&mut self) -> Option<Trial> {
+        Some(Trial {
+            tokens: self.left.pop()?,
+            passes: 0,
+            sequence: None,
+            stage: Stage::First,
+        })
+    }
+
+    /// Runs the next pass of `trial` on `model`, where there is room for it.
+    fn pass(&mut self, model: &Model, trial: &mut Trial) -> Result<Came, GpuError> {
+        let tokens = trial.tokens;
+        let context = model.context().0 as usize;
+        let going_on = (trial.sequence.take()).filter(|(_, start)| start + tokens < context);
+        let (mut sequence, mut start) = going_on.unwrap_or_else(|| (model.sequence(), 0));
+        let step = tokens <= STEP_TOKENS;
+        let whole = match &trial.stage {
+            Stage::Whole(whole) if step => Some(whole),
+            _ => None,
+        };
+        if start > 0
+            && whole.is_some_and(Whole::reads_again)
+            && let Some(back) = model.rewind(&mut sequence, Position::after(start - tokens))?
+        {
+            start = back.0 as usize;
+        }
+        let ahead = if step && start == 0 {
+            BEFORE.min(context / 2)
+        } else {
+            0
+        };
+        let reads = Position::after(start)..Position::after(start + ahead + tokens);
+        if model.lacks(&mut sequence, &reads)?.0 > 0 {
+            tracing::debug!("no room to time passes of {tokens} tokens");
+            return Ok(Came::NoRoom);
+        }
+        let text = self
+            .text
+            .iter()
+            .copied()
+            .cycle()
+            .skip(start % self.text.len());
+        let text: Vec<TokenId> = text.take(ahead + tokens).collect();
+        let (ahead, text) = text.split_at(ahead);
+        if !ahead.is_empty() {
+            model.forward(ahead, &mut sequence)?;
+        }
+        if whole.is_some_and(|whole| !whole.reads_again()) {
+            model.mark(&mut sequence)?;
+        }
+        for (at, gpu) in self.cards.iter().enumerate() {
+            gpu.synchronize()?;
+            match &trial.stage {
+                Stage::Whole(whole) => {
+                    let of = whole.held_back().filter(|(card, _)| *card == at);
+                    gpu.hold_back(of.map(|(_, changed)| changed.of).collect());
+                }
+                Stage::First | Stage::Race => gpu.begin_pass(),
+            }
+        }
+        let started = Instant::now();
+        // TODO: draft after steps too, so that a drafter's launches of shapes of its own are timed.
+        let ran = model.forward(text, &mut sequence);
+        for gpu in self.cards {
+            gpu.hold_back(BTreeSet::new());
+        }
+        ran?;
+        self.cards.iter().try_for_each(Gpu::synchronize)?;
+        let took = started.elapsed();
+        trial.passes += 1;
+        if step {
+            trial.sequence = Some((sequence, start + ahead.len() + tokens));
+        } else if took * 2 > LONGEST {
+            self.left.retain(|&left| left < tokens);
+        }
+        self.learn(trial, took)
+    }
+
+    /// Takes what the pass of `trial` that `took` so long told, and gives whether more follow.
+    fn learn(&mut self, trial: &mut Trial, took: Duration) -> Result<Came, GpuError> {
+        if let Stage::Whole(whole) = &mut trial.stage {
+            whole.learn(took);
+            if whole.next().is_none() {
+                self.judge(trial.tokens, whole);
+            }
+            return Ok(if whole.goes_on() {
+                Came::GoesOn
+            } else {
+                Came::Ended
+            });
+        }
+        let first = matches!(trial.stage, Stage::First);
+        let left = self.cards.iter().map(|gpu| gpu.end_pass(!first));
+        let left = left.sum::<Result<usize, _>>()?;
+        if left > 0 && trial.passes < MOST {
+            trial.stage = Stage::Race;
+            return Ok(Came::GoesOn);
+        }
+        let mut changed = Vec::new();
+        for (at, gpu) in self.cards.iter().enumerate() {
+            let found = gpu.end_trial();
+            self.done.timed += found.timed;
+            let (tell, too_little): (Vec<_>, _) =
+                (found.changed.into_iter()).partition(|changed| changed.saves * TELLS >= took);
+            self.take_back(too_little.into_iter().map(|changed| (at, changed)));
+            changed.extend(tell.into_iter().map(|changed| (at, changed)));
+        }
+        let came = if changed.is_empty() {
+            Came::Ended
+        } else {
+            Came::GoesOn
+        };
+        trial.stage = Stage::Whole(Whole::new(changed, took));
+        Ok(came)
+    }
+
+    /// Has the launches of the choices `of` go the ways they went before.
+    fn take_back(&self, of: impl IntoIterator<Item = (usize, Changed)>) {
+        for (at, Changed { of, saves }) in of {
+            tracing::debug!("{of:?} would save {saves:?} in a pass, and goes as before");
+            self.cards[at].take_back(of);
+        }
+    }
+
+    /// Judges the choices whose passes of `tokens` tokens all ran as a `whole`: ways that made them no quicker are taken
+    /// back.
+    fn judge(&mut self, tokens: usize, whole: &mut Whole) {
+        let [begun, timed] = [BEGUN, TIMED].map(|place| whole.turns.typical(place).0);
+        let (turns, won) = whole.turns.won(TIMED);
+        let saves = whole.saves();
+        let of = whole.of.len();
+        let become_of = match whole.judge() {
+            Judged::Stay(of) => {
+                self.done.changed += of.len();
+                "stay"
+            }
+            Judged::TakenBack(of) => {
+                self.take_back(of);
+                "are taken back"
+            }
+            Judged::Halved => "are timed in halves",
+        };
+        tracing::info!(
+            "passes of {tokens} tokens took {begun:.3} ms, and {timed:.3} ms with {of} choices by their launches' times, \
+             which save {saves:?} there; quicker in {won} of {turns} turns, so they {become_of}"
+        );
+    }
+}
+
+/// The passes between answers, and where what they find goes.
+pub(super) struct Choices<'g> {
+    /// None once one failed: launches then keep to the ways they know.
+    passes: Option<Passes<'g>>,
+    store: Option<Store>,
+}
+
+impl<'g> Choices<'g> {
+    /// Has each of `cards` time the choices of a model of `context` tokens whose text `tokenizer` tells apart, and
+    /// `store` hold what they find.
+    pub(super) fn new(
+        cards: &'g [Gpu],
+        tokenizer: &'g Tokenizer,
+        context: TokenCount,
+        store: Option<Store>,
+    ) -> Self {
+        let known = store.as_ref().is_some_and(|store| store.has_timed(cards));
+        Self {
+            passes: Some(Passes::new(cards, tokenizer, context, known)),
+            store,
+        }
+    }
+}
+
+impl Work<Desk<'_, '_, '_, '_>> for Choices<'_> {
+    fn slice(&mut self, desk: &mut Desk) -> bool {
+        let Some(passes) = &mut self.passes else {
+            return false;
+        };
+        match passes.step(desk.model) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!("cannot time the ways of the GPUs' launches between answers: {err}");
+                self.passes = None;
+                return false;
+            }
+        }
+        let done = passes.take_done();
+        if done.passes > 0 {
+            tell(&done);
+            if let Some(store) = &mut self.store {
+                store.keep_all(passes.cards, &done);
+            }
+        }
+        false
+    }
+
+    fn give_way(&mut self) {
+        if let Some(passes) = &mut self.passes {
+            passes.give_way();
+        }
+    }
+}
+
+/// Logs what passes came to.
+fn tell(done: &Done) {
+    let &Done {
+        passes,
+        took,
+        timed,
+        changed,
+        roomless,
+    } = done;
+    let took = took.as_millis();
+    tracing::info!(
+        "timed {timed} choices of the GPUs' launches in {passes} passes, {took} ms, and changed {changed}"
+    );
+    if roomless > 0 {
+        tracing::info!(
+            "the GPUs had no room for the passes of {roomless} counts of tokens, which the next start times"
+        );
+    }
+}

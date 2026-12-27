@@ -1,15 +1,12 @@
 //! Qwen4's feed-forward layer: its routed experts, where they lie, and beside them its shared expert
 //! on the GPU that runs the layer.
 
-pub mod order;
-
-use crate::experts::places::{Held, Timing};
+use crate::experts::places::Held;
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
-use crate::gpu::{Buffer, Formed, Forms, GpuError, Slice, Tokens};
+use crate::gpu::{Buffer, Choice, Formed, Forms, GpuError, Slice, Tokens, Way};
 use crate::quant::Rounding;
 use crate::qwen4::kernels::{Kernels, Route, SharedGates};
-use crate::qwen4::moe::order::Order;
 use crate::weights::Weights;
 use std::sync::Arc;
 
@@ -121,13 +118,14 @@ impl<'a> Moe<'a> {
     ) -> Result<Started<'a>, GpuError> {
         let tokens = x.tokens().len() / self.routed.width();
         if held.picks_here(&self.routed, tokens) {
-            let order = if route.is_none() && kernels.gpu.is_capturing() {
-                kernels.orders.of(tokens)
-            } else {
-                Order::WithRouter
-            };
+            // Outside a capture the work beside other work goes in the order it is queued.
+            let orders = route.is_none() && kernels.gpu.is_capturing();
+            let runs = |way| way == Way::WithRouter || (way == Way::WithRoute && orders);
+            let (choice, begun) = (self.shared_expert(kernels), Way::WithRouter);
             let picks = |x: Tokens, chosen: Chosen| held.start_picks(&self.routed, x, chosen);
-            return self.start_few(kernels, x, route, order, picks);
+            return (kernels.gpu).choose(choice, tokens, begun, runs, |order| {
+                self.start_few(kernels, x, route, order, picks)
+            });
         }
         let mut early = held.start(&self.routed, x.tokens(), x.tokens())?;
         // The shared expert runs while the host waits for the routes.
@@ -135,21 +133,11 @@ impl<'a> Moe<'a> {
         Ok(Started::Routed(early))
     }
 
-    /// Queues what [`Moe::start`] does for a few tokens in `order`, for its time alone, the experts where
-    /// `timing` has them.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub(crate) fn start_timed(
-        &self,
-        kernels: &Kernels,
-        timing: &Timing<'_, 'a>,
-        x: &Formed,
-        order: Order,
-    ) -> Result<Started<'a>, GpuError> {
-        let picks = |x: Tokens, chosen: Chosen| timing.start_picks(&self.routed, x, chosen);
-        self.start_few(kernels, x, None, order, picks)
+    /// The choice of when the shared expert starts beside the routing.
+    fn shared_expert(&self, kernels: &Kernels) -> Choice {
+        let down = (self.shared.down().matrix_on(kernels.gpu))
+            .expect("a shared expert on the GPU of its layer");
+        Choice::shared_expert(down, self.routed.count(), self.routed.router().used())
     }
 
     /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself, as `start_picks` starts them, the
@@ -159,7 +147,7 @@ impl<'a> Moe<'a> {
         kernels: &Kernels,
         x: &Formed,
         route: Option<Route>,
-        order: Order,
+        order: Way,
         start_picks: impl FnOnce(Tokens, Chosen) -> Result<Picking<'a>, GpuError>,
     ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
@@ -170,7 +158,7 @@ impl<'a> Moe<'a> {
         let shared = || self.shared.weighed_on_gpu(rows, read(), &ones);
         let gates = || kernels.shared_gates(x.floats(), &self.shared_gate);
         let router = self.routed.router();
-        let (shared, gates, picking) = if order == Order::WithRoute && route.is_none() {
+        let (shared, gates, picking) = if order == Way::WithRoute && route.is_none() {
             let gates = gpu.fork(gates)?;
             let scores = router.scores_on_gpu(gpu, x.floats().into())?;
             let routing = gpu.fork_point()?;

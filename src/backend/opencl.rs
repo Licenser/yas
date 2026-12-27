@@ -123,23 +123,19 @@ macro_rules! opencl_backend {
             }
 
             fn spread_warps(&self, _kind: WeightType, _cols: usize) -> Warps {
-                // TODO: time the warps of a block once OpenCL has kernels that spread a few tokens' rows.
                 Warps(24)
             }
 
             fn read_once_from(&self) -> Bytes {
                 // Ampere's, timed on an A40.
-                // TODO: time it on an Intel card.
                 Bytes::mib(17)
             }
 
             fn streams_apart(&self) -> Range<Bytes> {
-                // TODO: time Ampere's sizes on an Arc card.
                 kib(4352)..kib(6656)
             }
 
             fn row_share(&self) -> RowShare {
-                // TODO: Ampere's, timed on an A40; time it on an OpenCL card.
                 RowShare {
                     alone: 2,
                     tokens: 4,
@@ -147,12 +143,10 @@ macro_rules! opencl_backend {
             }
 
             fn joined_in_parts(&self) -> Bytes {
-                // TODO: time Ampere's size on an Arc card.
                 Bytes::mib(6)
             }
 
             fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
-                // TODO: time them on an Intel card.
                 PickedTokens::on_a40(kind)
             }
 
@@ -270,8 +264,6 @@ macro_rules! opencl_backend {
                 const {
                     &[
                         // Parts come without gates, which only a launch beside the experts makes ahead.
-                        // TODO: time them on an Arc card: the counts are a 2080 Ti's for Qwen4-35B-A3B, whose write and read
-                        // took an A40 less apart, and an A40's for Flash-Next.
                         write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), None),
                         write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), None),
@@ -294,7 +286,6 @@ macro_rules! opencl_backend {
                 use crate::kernels::$variant::qwen4;
                 const {
                     &[
-                        // TODO: time these on an Arc card.
                         // TODO: port the reads by columns of `kernels/columns.cuh`, which multiply on Xe2's matrix engine.
                         reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed),

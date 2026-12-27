@@ -15,8 +15,8 @@ use crate::backend::{Backend, Grouped, Levels, Many, TileForm};
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::stq::Rate;
+use crate::quickest::turns::Turns;
 use crate::quickest::{Compared, WayTimes};
-use crate::timings::Timings;
 use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -24,13 +24,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, MutexGuard, PoisonError};
 use std::time::Duration;
-
-/// How often each form is timed with a count of tiles, in turn with the others.
-const TURNS: usize = 7;
-
-/// The turns in which a form took less time than the one launches begin with, for it to replace that one: all
-/// but one, as something else on the GPU or its host may lengthen a time.
-const LESS: usize = TURNS - 1;
 
 /// The most rounds of blocks that a timed launch fills the GPU with: a longer one is more rounds of the same.
 const ROUNDS: u32 = 16;
@@ -145,29 +138,30 @@ pub struct Tiled {
     pub tiles: TileCount,
 }
 
-/// The form that launches of a shape take from each count of tiles on, the fewest first.
+/// The forms of launches of a shape that were timed, the soonest first, from each count of tiles on, the fewest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Soonest(Vec<(TileCount, TileForm)>);
+pub struct Soonest(Vec<(TileCount, Vec<TileForm>)>);
 
 impl Soonest {
-    /// The form of a launch of `tiles` tiles: that of the nearest fewer ones, or of the fewest.
-    fn at(&self, tiles: TileCount) -> Option<TileForm> {
+    /// Those of a launch of `tiles` tiles: of the nearest fewer ones, or of the fewest.
+    fn at(&self, tiles: TileCount) -> &[TileForm] {
         let reached = self.0.iter().rev().find(|(from, _)| *from <= tiles);
-        reached.or(self.0.first()).map(|(_, form)| *form)
+        reached.or(self.0.first()).map_or(&[], |(_, forms)| forms)
     }
 
-    /// Adds that launches take `form` from `tiles` tiles on, more than those known.
-    fn push(&mut self, tiles: TileCount, form: TileForm) {
-        if self.0.last().is_none_or(|(_, last)| *last != form) {
-            self.0.push((tiles, form));
+    /// Adds that launches of `tiles` tiles, more than those known, ran in `forms`.
+    fn push(&mut self, tiles: TileCount, forms: Vec<TileForm>) {
+        let all = |of: &[TileForm]| of.iter().copied().collect::<BTreeSet<_>>();
+        let last = self.0.last().map(|(_, last)| (last.first(), all(last)));
+        if last != Some((forms.first(), all(&forms))) {
+            self.0.push((tiles, forms));
         }
     }
 
-    /// Its forms, once each stands after fewer tiles than the next.
-    fn forms(&self) -> Option<impl Iterator<Item = TileForm>> {
-        let ordered = self.0.is_sorted_by(|(a, _), (b, _)| a < b);
-        (ordered && !self.0.is_empty()).then(|| self.0.iter().map(|(_, form)| *form))
+    /// Whether each of its forms stands after fewer tiles than the next.
+    fn is_ordered(&self) -> bool {
+        !self.0.is_empty() && self.0.is_sorted_by(|(a, _), (b, _)| a < b)
     }
 }
 
@@ -185,13 +179,19 @@ pub(super) struct Tiles {
 }
 
 impl Tiles {
-    /// The soonest form of a launch of `tiles` tiles of `shape`, which is to be timed where it is not known.
-    fn soonest(&mut self, shape: TileShape, tiles: TileCount) -> Option<TileForm> {
-        if let Some(known) = self.soonest.get(&shape) {
-            return known.at(tiles);
-        }
-        self.expect(shape);
-        None
+    /// The soonest form of a launch of `tiles` tiles of `shape` of those that `runs` tells of; `shape` is to be timed
+    /// where it is not known.
+    fn soonest(
+        &mut self,
+        shape: TileShape,
+        tiles: TileCount,
+        runs: impl Fn(TileForm) -> bool,
+    ) -> Option<TileForm> {
+        let Some(known) = self.soonest.get(&shape) else {
+            self.expect(shape);
+            return None;
+        };
+        known.at(tiles).iter().copied().find(|&form| runs(form))
     }
 
     /// Has `shape` timed, unless it was or is.
@@ -219,16 +219,6 @@ impl Tiles {
     }
 }
 
-/// What was timed of a form with a count of tiles.
-#[derive(Clone, Debug, Default)]
-struct Timed {
-    times: Timings<TURNS, TURNS>,
-    /// Its time in the turn under way.
-    last: Duration,
-    /// The turns in which it took less than the first form.
-    less: usize,
-}
-
 /// The forms of one shape as they are timed, a launch after another.
 #[derive(Clone, Debug)]
 struct Timing {
@@ -236,9 +226,8 @@ struct Timing {
     /// The counts of tiles yet to time, the next one last, each with the forms of its launches, the one that
     /// they begin with first.
     left: Vec<(TileCount, Vec<TileForm>)>,
-    /// What was timed of each form with the next of them.
-    timed: Vec<Timed>,
-    runs: usize,
+    /// The forms of the next of them in turn.
+    turns: Turns,
     soonest: Soonest,
     /// What was timed of the counts before.
     compared: Vec<Compared<Tiled, TileForm>>,
@@ -251,8 +240,7 @@ impl Timing {
         let mut timing = Self {
             shape,
             left: counts,
-            timed: Vec::new(),
-            runs: 0,
+            turns: Turns::new(0, 0),
             soonest: Soonest::default(),
             compared: Vec::new(),
         };
@@ -263,62 +251,41 @@ impl Timing {
     /// Passes over the counts whose launches have one form, up to the next one to time.
     fn settle(&mut self) {
         while let Some((tiles, forms)) = self.left.pop_if(|(_, forms)| forms.len() == 1) {
-            self.soonest.push(tiles, forms[0]);
+            self.soonest.push(tiles, forms);
         }
-        let forms = self.left.last().map_or(0, |(_, forms)| forms.len());
-        (self.timed, self.runs) = (vec![Timed::default(); forms], 0);
+        let next = self.left.last();
+        let (tiles, forms) = next.map_or((0, 0), |(tiles, forms)| (tiles.0, forms.len()));
+        self.turns = Turns::new(forms, u64::from(tiles));
     }
 
-    /// The next launch to time: its tiles, and its form by its place among those of the count.
-    fn next(&self) -> Option<(TileCount, usize, TileForm)> {
+    /// The next launch to time: its tiles and its form.
+    fn next(&self) -> Option<(TileCount, TileForm)> {
         let (tiles, forms) = self.left.last()?;
-        let (turn, place) = (self.runs / forms.len(), self.runs % forms.len());
-        // Every other turn goes backwards, so that a GPU whose clock changes favours no form.
-        let place = if turn.is_multiple_of(2) {
-            place
-        } else {
-            forms.len() - 1 - place
-        };
-        Some((*tiles, place, forms[place]))
+        Some((*tiles, forms[self.turns.next()?]))
     }
 
-    /// Learns that the next launch took `time`, its form at `place`.
-    fn learn(&mut self, place: usize, time: Duration) {
-        let timed = &mut self.timed[place];
-        timed.times.push(time.as_secs_f64());
-        timed.last = time;
-        self.runs += 1;
-        if !self.runs.is_multiple_of(self.timed.len()) {
+    /// Learns that the next launch took `time`.
+    fn learn(&mut self, time: Duration) {
+        self.turns.learn(time);
+        if self.turns.next().is_some() {
             return;
         }
-        let first = self.timed[0].last;
-        (self.timed.iter_mut()).for_each(|timed| timed.less += usize::from(timed.last < first));
-        if self.runs == TURNS * self.timed.len()
-            && let Some((tiles, forms)) = self.left.pop()
-        {
-            self.soonest.push(tiles, forms[quickest(&self.timed)]);
-            let told = |(way, of): (TileForm, &Timed)| WayTimes {
-                way,
-                milliseconds: of.times.each().collect(),
-            };
-            let shape = self.shape;
-            self.compared.push(Compared {
-                of: Tiled { shape, tiles },
-                ways: forms.into_iter().zip(&self.timed).map(told).collect(),
-            });
-            self.settle();
-        }
+        let Some((tiles, forms)) = self.left.pop() else {
+            return;
+        };
+        let ranked = self.turns.ranked().into_iter().map(|place| forms[place]);
+        self.soonest.push(tiles, ranked.collect());
+        let told = |(place, way): (usize, TileForm)| WayTimes {
+            way,
+            milliseconds: self.turns.times(place).collect(),
+        };
+        let shape = self.shape;
+        self.compared.push(Compared {
+            of: Tiled { shape, tiles },
+            ways: forms.into_iter().enumerate().map(told).collect(),
+        });
+        self.settle();
     }
-}
-
-/// The place of the form that typically took the least time among those that took less than the first in
-/// [`LESS`] turns, and the first where none did.
-fn quickest(timed: &[Timed]) -> usize {
-    let typical = |place: &usize| timed[*place].times.typical().unwrap_or(f64::INFINITY);
-    (0..timed.len())
-        .filter(|&place| timed[place].less >= LESS)
-        .min_by(|a, b| typical(a).total_cmp(&typical(b)))
-        .unwrap_or(0)
 }
 
 /// Whether a launch of `tiles` tiles of a matrix of `rows` rows begins in tiles of 256 tokens: where it has more
@@ -343,10 +310,19 @@ const fn stq_takes(form: TileForm, in_half: bool, in_fp8: bool) -> bool {
     }
 }
 
-/// The mark of the kernels of `backend` that forms are timed of, with those of products in FP8 where they are allowed.
-pub(super) fn build_of(backend: &dyn Backend, in_fp8: bool) -> String {
+/// Whether all forms of `counts` were timed, as `soonest` tells.
+fn holds(soonest: &Soonest, counts: &[(TileCount, Vec<TileForm>)]) -> bool {
+    let timed = |(tiles, forms): &(TileCount, Vec<TileForm>)| {
+        let known = soonest.at(*tiles);
+        forms.iter().all(|form| known.contains(form))
+    };
+    soonest.is_ordered() && counts.iter().all(timed)
+}
+
+/// The mark of the kernels of `backend` that forms are timed of.
+pub(super) fn build_of(backend: &dyn Backend) -> String {
     let build = backend.product(WeightType::Q8_0).build();
-    match backend.fp8().filter(|_| in_fp8) {
+    match backend.fp8() {
         Some(fp8) => format!("{build} {}", fp8.stq_many.module.build()),
         None => build.to_owned(),
     }
@@ -370,7 +346,8 @@ impl Gpu {
         if !self.has_forms(&shape) {
             return begun;
         }
-        self.tiles().soonest(shape, tiles).unwrap_or(begun)
+        let runs = |form| self.has_form(&shape, form);
+        self.tiles().soonest(shape, tiles, runs).unwrap_or(begun)
     }
 
     /// The form that a launch of `tiles` tiles of `shape` takes before any is timed.
@@ -406,22 +383,26 @@ impl Gpu {
 
     /// The forms that the GPU has kernels of for launches of `shape`.
     fn forms_of(&self, shape: &TileShape) -> impl Iterator<Item = TileForm> {
-        let has = |form: &TileForm| {
-            let Kind::Rows(kind) = shape.kind else {
-                let in_half = self.f16_products && self.backend().stq_many_in_half().is_some();
-                let in_fp8 = self.fp8_products && self.backend().fp8().is_some();
-                return stq_takes(*form, in_half, in_fp8);
-            };
-            let Some(int8) = self.levels_of(kind).map(|levels| &levels.int8) else {
-                return false;
-            };
-            match shape.launched {
-                Launched::Alone if *form == TileForm::Wider => self.wider_of(kind).is_some(),
-                Launched::Alone => int8.wide.of(*form).is_some(),
-                Launched::Together => int8.grouped_wide.of(*form).is_some(),
-            }
+        TileForm::ALL
+            .into_iter()
+            .filter(|&form| self.has_form(shape, form))
+    }
+
+    /// Whether the GPU has a kernel for launches of `shape` in `form`, which it may take.
+    fn has_form(&self, shape: &TileShape, form: TileForm) -> bool {
+        let Kind::Rows(kind) = shape.kind else {
+            let in_half = self.f16_products && self.backend().stq_many_in_half().is_some();
+            let in_fp8 = self.fp8_products && self.backend().fp8().is_some();
+            return stq_takes(form, in_half, in_fp8);
         };
-        TileForm::ALL.into_iter().filter(has)
+        let Some(int8) = self.levels_of(kind).map(|levels| &levels.int8) else {
+            return false;
+        };
+        match shape.launched {
+            Launched::Alone if form == TileForm::Wider => self.wider_of(kind).is_some(),
+            Launched::Alone => int8.wide.of(form).is_some(),
+            Launched::Together => int8.grouped_wide.of(form).is_some(),
+        }
     }
 
     /// What multiplies matrices of `shape` in levels, where their rows are of a type that has them.
@@ -461,12 +442,11 @@ impl Gpu {
         }
     }
 
-    /// Takes what was timed on a GPU like this one before; what does not fit its kernels is timed anew.
-    // TODO: keep which forms were timed: a shape known from a start without --f16-products never times sums in f16.
+    /// Takes what was timed on a GPU like this one before; a shape with a form that was not is timed anew.
     pub fn know_tiles(&self, known: impl IntoIterator<Item = (TileShape, Soonest)>) {
         for (shape, soonest) in known {
-            let has: Vec<TileForm> = self.forms_of(&shape).collect();
-            if (soonest.forms()).is_some_and(|mut forms| forms.all(|form| has.contains(&form))) {
+            let counts = self.tile_counts(&shape);
+            if holds(&soonest, &counts) {
                 self.tiles().know(shape, soonest);
             }
         }
@@ -504,9 +484,9 @@ impl Gpu {
         let Some(mut timing) = begun else {
             return Ok(false);
         };
-        if let Some((tiles, place, form)) = timing.next() {
+        if let Some((tiles, form)) = timing.next() {
             match self.time_tile(&timing.shape, tiles, form)? {
-                Some(time) => timing.learn(place, time),
+                Some(time) => timing.learn(time),
                 // More tiles take more room still.
                 None => timing.left.clear(),
             }

@@ -11,6 +11,7 @@ pub use lack::{Kind, Lack};
 use super::Model;
 use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note, OnAda};
 use crate::attention::kept::Precision;
+use crate::config::TimedModel;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
@@ -664,6 +665,18 @@ impl Opened {
     pub(crate) fn next_layer(&self) -> Option<String> {
         let layer = self.architecture.next_layer()?;
         Some(format!("blk.{layer}."))
+    }
+
+    /// What names the passes in which its kernels are timed: its file, its context, and the options that allow more of
+    /// them.
+    #[must_use]
+    pub fn timed_model(&self) -> TimedModel {
+        TimedModel {
+            model: self.paths().next().map_or_default(name),
+            context: self.context(),
+            f16_products: self.asked.f16_products,
+            fp8_products: self.asked.on_ada.fp8_products,
+        }
     }
 
     /// The files the model is read from, its own first.

@@ -1,13 +1,14 @@
-//! The part of the settings that yas writes itself: which forms of its kernels ran the soonest on each card, as
-//! timed once.
+//! The part of the settings that yas writes itself: which forms of its kernels and which ways of its launches ran the
+//! soonest on each card, as timed once.
 
 #[cfg(test)]
 mod tests;
 
 use crate::engine::learned::file::replace;
-use crate::gpu::{Identity, Soonest, TileShape};
+use crate::gpu::{Choice, Identity, Ranked, Soonest, TileShape};
+use crate::tokens::TokenCount;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,8 @@ use toml_edit::{DocumentMut, Item, Table as Section};
 pub(super) const KERNELS: &str = "kernels";
 
 /// What stands above each card.
-const ABOUT: &str = "\n# Written by yas: the forms of its kernels that ran the soonest on this card, by a launch's tiles.\n";
+const ABOUT: &str =
+    "\n# Written by yas: what it timed of its kernels on this card, the soonest first.\n";
 
 /// Why what was timed is not kept.
 #[derive(Debug, thiserror::Error)]
@@ -36,7 +38,39 @@ pub enum KeepError {
 struct Timed {
     driver: String,
     build: String,
+    #[serde(default)]
     tiles: Vec<ShapeForms>,
+    #[serde(default)]
+    choices: Vec<ChoiceWays>,
+    /// The models in whose passes all choices were timed.
+    #[serde(default)]
+    models: BTreeSet<TimedModel>,
+}
+
+/// A model in whose passes choices were timed, with what sets how long these are, and the options that add ways to them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TimedModel {
+    pub model: String,
+    pub context: TokenCount,
+    pub f16_products: bool,
+    pub fp8_products: bool,
+}
+
+/// The ways of a choice, the soonest first, for each count of tokens that they were timed with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ChoiceWays {
+    #[serde(flatten)]
+    choice: Choice,
+    timed: Vec<Ranked>,
+}
+
+/// What a card timed.
+#[derive(Clone, Debug, Default)]
+pub struct New {
+    pub tiles: BTreeMap<TileShape, Soonest>,
+    pub choices: BTreeMap<Choice, Vec<Ranked>>,
+    /// The model in whose passes it timed all choices.
+    pub model: Option<TimedModel>,
 }
 
 impl Timed {
@@ -77,24 +111,37 @@ impl Kept {
     }
 
     /// What was timed on `card` with the driver and the kernels it has now.
-    pub fn of(&self, card: &Identity) -> impl Iterator<Item = (TileShape, Soonest)> {
+    fn of(&self, card: &Identity) -> Option<&Timed> {
         let timed = self.cards.get(&card.name);
-        let tiles = timed.filter(|timed| timed.holds_for(card));
-        let tiles = tiles.into_iter().flat_map(|timed| &timed.tiles);
+        timed.filter(|timed| timed.holds_for(card))
+    }
+
+    /// The forms of tiles that were timed on `card`.
+    pub fn tiles_of(&self, card: &Identity) -> impl Iterator<Item = (TileShape, Soonest)> {
+        let tiles = self.of(card).into_iter().flat_map(|timed| &timed.tiles);
         tiles.map(|of| (of.shape, of.forms.clone()))
     }
 
-    /// Writes `tiles`, timed on `card`, beside what the file has of the same card, driver and kernels, and in
+    /// The choices that were timed on `card`.
+    pub fn choices_of(&self, card: &Identity) -> impl Iterator<Item = (Choice, Vec<Ranked>)> {
+        let choices = self.of(card).into_iter().flat_map(|timed| &timed.choices);
+        choices.map(|of| (of.choice, of.timed.clone()))
+    }
+
+    /// Whether all choices of the passes of `model` were timed on `card`.
+    #[must_use]
+    pub fn has_timed(&self, card: &Identity, model: &TimedModel) -> bool {
+        self.of(card)
+            .is_some_and(|timed| timed.models.contains(model))
+    }
+
+    /// Writes what is `new`, timed on `card`, beside what the file has of the same card, driver and kernels, and in
     /// place of what it has of others; the rest of the file stays as it was written.
     ///
     /// # Errors
     ///
     /// [`KeepError`] when the file cannot be read or written.
-    pub fn keep(
-        &mut self,
-        card: &Identity,
-        tiles: BTreeMap<TileShape, Soonest>,
-    ) -> Result<(), KeepError> {
+    pub fn keep(&mut self, card: &Identity, new: New) -> Result<(), KeepError> {
         // A link stays one, to the file with the new text.
         let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let text = match fs::read_to_string(&path) {
@@ -104,15 +151,26 @@ impl Kept {
         };
         let mut file: DocumentMut = text.parse()?;
         self.cards = cards(&text, &path);
-        let mut all: BTreeMap<_, _> = self.of(card).collect();
-        all.extend(tiles);
-        let shapes = all.into_iter();
+        let mut tiles: BTreeMap<_, _> = self.tiles_of(card).collect();
+        tiles.extend(new.tiles);
+        let mut choices: BTreeMap<_, _> = self.choices_of(card).collect();
+        for (choice, ranked) in new.choices {
+            let before = choices.remove(&choice).unwrap_or_default().into_iter();
+            let all = before.chain(ranked).map(|ranked| (ranked.tokens, ranked));
+            let by_tokens: BTreeMap<_, _> = all.collect();
+            choices.insert(choice, by_tokens.into_values().collect());
+        }
+        let models = self.of(card).map(|timed| timed.models.clone());
         let timed = Timed {
             driver: card.driver.clone(),
             build: card.build.clone(),
-            tiles: shapes
+            tiles: (tiles.into_iter())
                 .map(|(shape, forms)| ShapeForms { shape, forms })
                 .collect(),
+            choices: (choices.into_iter())
+                .map(|(choice, timed)| ChoiceWays { choice, timed })
+                .collect(),
+            models: models.into_iter().flatten().chain(new.model).collect(),
         };
         let entry = section(&timed)?;
         self.cards.insert(card.name.clone(), timed);
@@ -158,17 +216,22 @@ fn cards(text: &str, path: &Path) -> BTreeMap<String, Timed> {
     cards.into_iter().filter_map(read).collect()
 }
 
-/// `timed` as a section of the file, a line for each shape.
+/// `timed` as a section of the file, a line for each shape, choice and model.
 fn section(timed: &Timed) -> Result<Section, KeepError> {
     let mut entry: DocumentMut = toml::to_string(timed)?.parse()?;
-    entry["tiles"].make_value();
+    for part in ["tiles", "choices", "models"] {
+        entry[part].make_value();
+    }
     entry.fmt();
-    if let Some(lines) = entry["tiles"].as_array_mut() {
-        lines
-            .iter_mut()
-            .for_each(|line| line.decor_mut().set_prefix("\n    "));
-        lines.set_trailing("\n");
-        lines.set_trailing_comma(true);
+    for part in ["tiles", "choices", "models"] {
+        if let Some(lines) = entry[part].as_array_mut()
+            && !lines.is_empty()
+        {
+            let each = lines.iter_mut();
+            each.for_each(|line| line.decor_mut().set_prefix("\n    "));
+            lines.set_trailing("\n");
+            lines.set_trailing_comma(true);
+        }
     }
     let mut section = entry.as_table().clone();
     section.decor_mut().set_prefix(ABOUT);

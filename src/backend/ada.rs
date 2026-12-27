@@ -26,8 +26,6 @@ pub(crate) struct Ada {
 
 impl Backend for Ada {
     fn product(&self, kind: WeightType) -> Product {
-        // TODO: time the float rows' forms on an Ada card: their work is Ampere's, timed on an A40.
-        // TODO: time f16 in place of the float tiles on an Ada card: its count is Ampere's, timed on an A40.
         Ampere.product(kind)
     }
 
@@ -36,12 +34,10 @@ impl Backend for Ada {
     }
 
     fn kept_tokens(&self) -> usize {
-        // TODO: time a matrix alone and several in a launch on an Ada card.
         Ampere.kept_tokens()
     }
 
     fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
-        // TODO: time the warps of a block on an Ada card.
         Ampere.spread_warps(kind, cols)
     }
 
@@ -50,32 +46,26 @@ impl Backend for Ada {
     }
 
     fn streams_apart(&self) -> Range<Bytes> {
-        // TODO: time Ampere's sizes on an Ada card.
         Ampere.streams_apart()
     }
 
     fn row_share(&self) -> RowShare {
-        // TODO: Ampere's, timed on an A40; time it on an Ada card.
         Ampere.row_share()
     }
 
     fn joined_in_parts(&self) -> Bytes {
-        // TODO: time Ampere's size on an Ada card.
         Ampere.joined_in_parts()
     }
 
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
-        // TODO: time them on a card of this architecture.
         Ampere.picked_tokens(kind)
     }
 
     fn experts_few(&self, kind: WeightType) -> Option<ExpertsFew> {
-        // TODO: time them on a card of this architecture.
         Ampere.experts_few(kind)
     }
 
     fn experts_few_halves(&self, kind: WeightType) -> Option<ExpertsFew> {
-        // TODO: time them on a card of this architecture.
         Ampere.experts_few_halves(kind)
     }
 
@@ -154,8 +144,7 @@ impl Backend for Ada {
     }
 
     fn fp8(&self) -> Option<Fp8> {
-        // TODO: time FP8 against f16 on an Ada card by type and tokens, and against the int8 tiles of the types that
-        // have no products in f16.
+        // TODO: offer FP8 in place of the int8 tiles of the types that have no products in f16, for yas to time.
         // TODO: multiply Qwen4's projections of long passes in FP8 too, which `kernels/qwen4.cuh` sums from f16.
         self.own.then_some(Fp8 {
             from_half: matrix::HALF_TO_FP8,
@@ -187,13 +176,11 @@ impl Backend for Ada {
     }
 
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
-        // TODO: time them on this architecture, and the rounds of 2 and of 4 tokens that these and the reads by
-        // themselves take in kernels/qwen4.cuh; the counts are an A40's.
+        // TODO: time the rounds of 2 and of 4 tokens that these and the reads by themselves take in kernels/qwen4.cuh.
         Ampere.write_reads()
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
-        // TODO: time Ampere's reads on an Ada card.
         Ampere.reads()
     }
 

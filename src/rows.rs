@@ -605,8 +605,30 @@ impl<'g> RowKernels<'g> {
         })
     }
 
+    /// The blocks that share a token in [`RowKernels::write_and_read_streams`] until those are timed, and the most that
+    /// it helps: `floats` floats of streams, and rows of `write` and `reads`.
+    pub(crate) fn parts_of_write(
+        &self,
+        floats: usize,
+        write: &StreamWrite,
+        reads: &[(StreamRead, Forms)],
+    ) -> [usize; 2] {
+        let n = reads[0].0.norm.len();
+        let tokens = write.update.len() / n;
+        let steps = (n / READ_AT_ONCE).div_ceil(THREADS as usize);
+        let idle = self.gpu.multiprocessors() as usize / tokens.max(1);
+        let read = reads.iter().map(|&(_, forms)| forms.bytes(tokens, n).0);
+        let added = write.update.len() + write.beside.map_or(0, Slice::len);
+        let touched = touched(floats, added, Bytes(read.sum()));
+        let most = self.gpu.backend().joined_in_parts();
+        [
+            joined_parts(idle, steps, touched, most),
+            fewest_parts(idle, steps),
+        ]
+    }
+
     /// [`RowKernels::write_streams`] of `write`, then [`RowKernels::read_streams`] for each of `reads`, in one
-    /// launch. Where it shares a token among several blocks, `streams` holds other memory afterwards.
+    /// launch, `parts` blocks sharing a token. Where those are several, `streams` holds other memory afterwards.
     ///
     /// # Errors
     ///
@@ -620,6 +642,7 @@ impl<'g> RowKernels<'g> {
         streams: &mut Buffer<f32>,
         write: &StreamWrite,
         reads: [(StreamRead, Forms); READS],
+        parts: usize,
     ) -> Result<[Formed; READS], GpuError> {
         const { assert!(READS == 1 || READS == 2, "as many as the kernel takes") };
         let (gpu, (first, _)) = (self.gpu, &reads[0]);
@@ -646,12 +669,6 @@ impl<'g> RowKernels<'g> {
         // SAFETY: write_and_read_streams writes every value of the rows in each form.
         let room = |&(_, forms): &_| unsafe { Formed::unwritten(gpu, tokens, n, forms) };
         let mut rows = reads.iter().map(room).collect::<Result<Vec<_>, _>>()?;
-        let steps = (n / READ_AT_ONCE).div_ceil(THREADS as usize);
-        let idle = gpu.multiprocessors() as usize / tokens.max(1);
-        let read = reads.iter().map(|&(_, forms)| forms.bytes(tokens, n).0);
-        let added = update.len() + beside.map_or(0, Slice::len);
-        let touched = touched(streams.len(), added, Bytes(read.sum()));
-        let parts = joined_parts(idle, steps, touched, gpu.backend().joined_in_parts());
         // Blocks that share a token read the streams that the others write, so those go elsewhere.
         // SAFETY: write_and_read_streams writes every value of every stream.
         let apart = || unsafe { gpu.unwritten::<f32>(streams.len()) };

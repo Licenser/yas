@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use super::choices::{Choice, Way};
 use super::{
     Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
     TokenPicks, int8_row_bytes, picked,
@@ -331,7 +332,7 @@ impl Gpu {
     /// Whether [`Gpu::spread_products`] is to give `sums` of matrices like `matrix` with `tokens`
     /// tokens in all: from two on, and one where two rows fill a warp's lanes.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
-        // TODO: time these launches both ways between answers, as `Gpu::spreads_alone` does one matrix.
+        // TODO: have yas time these launches both ways, as `Gpu::choose` does one matrix's.
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
@@ -536,10 +537,55 @@ impl Gpu {
         })
     }
 
-    /// [`even_warps`] of `blocks` blocks that deal `rows` rows like `like`'s, up to the architecture's most.
-    fn block_warps(&self, like: &GpuMatrix, rows: usize, blocks: u32) -> Warps {
-        let most = (self.backend()).spread_warps(like.row_type(), like.cols());
-        even_warps(rows, blocks, most)
+    /// The architecture's most warps of a block for rows like `like`'s.
+    fn most_warps(&self, like: &GpuMatrix) -> Warps {
+        (self.backend()).spread_warps(like.row_type(), like.cols())
+    }
+
+    /// Runs `launch` with the warps of each multiprocessor's block that deal `rows` rows like `like`'s for `tokens`
+    /// tokens: [`even_warps`] up to the most that ran the soonest, and until that is timed up to the architecture's.
+    fn in_even_warps<T>(
+        &self,
+        like: &GpuMatrix,
+        rows: usize,
+        tokens: usize,
+        launch: impl FnOnce(Warps) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let most = self.most_warps(like);
+        let warps =
+            |way: Way| even_warps(rows, self.multiprocessors, way.most_warps().unwrap_or(most));
+        let begun = Way::of_most_warps(most);
+        let choice = Choice::SpreadBlocks {
+            kind: like.kind,
+            rows: u32::try_from(rows).expect("rows fit in u32"),
+            columns: like.cols.unsigned_abs(),
+        };
+        // Ways with as many warps are one, that of the more.
+        let differs = |way: Way| {
+            let more = Way::MOST_WARPS.iter().take_while(|of| **of != way);
+            warps(way) != warps(begun) && !more.clone().any(|&of| warps(of) == warps(way))
+        };
+        self.choose(choice, tokens, begun, differs, |way| launch(warps(way)))
+    }
+
+    /// Runs `launch` with [`Gpu::one_row_spread`]'s blocks for `rows` rows like `like`'s with `tokens` tokens, each
+    /// with `shared` memory.
+    pub(crate) fn in_one_row_blocks<T>(
+        &self,
+        like: &GpuMatrix,
+        (rows, shared): (usize, Bytes),
+        tokens: usize,
+        launch: impl FnOnce(LaunchConfig) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        self.in_even_warps(like, rows, tokens, |warps| {
+            launch(LaunchConfig {
+                // TODO: time a pass with four multiprocessors left to its small kernels on Ampere.
+                grid_dim: (self.multiprocessors, 1, 1),
+                block_dim: (warps.threads(), 1, 1),
+                shared_mem_bytes: u32::try_from(shared.0)
+                    .expect("a block's shared memory fits in u32"),
+            })
+        })
     }
 
     /// How [`Gpu::streams_spread`] adds `matrix`'s products with `tokens` tokens to their streams: its kernel and
@@ -557,7 +603,7 @@ impl Gpu {
     }
 
     /// The kernel that adds `matrix`'s products to their tokens' streams as [`Gpu::spreads_to_streams`] gave it,
-    /// loaded when first asked for, and its blocks.
+    /// loaded when first asked for.
     ///
     /// # Errors
     ///
@@ -565,34 +611,15 @@ impl Gpu {
     pub(crate) fn streams_spread(
         &self,
         matrix: &GpuMatrix,
-        (entry, shared): (Entry, Bytes),
-    ) -> Result<(&Kernel, LaunchConfig), GpuError> {
+        entry: Entry,
+    ) -> Result<&Kernel, GpuError> {
         let slot = &self.streams[matrix.row_type() as usize];
-        let kernel = if let Some(kernel) = slot.get() {
-            kernel
-        } else {
-            let most =
-                u32::try_from(self.spread_shared).expect("a block's shared memory fits in u32");
-            let kernel = self.kernels.kernel_sharing(entry, most)?;
-            slot.get_or_init(|| kernel)
-        };
-        Ok((kernel, self.one_row_blocks(matrix, matrix.rows(), shared)))
-    }
-
-    /// [`Gpu::one_row_spread`]'s blocks for `rows` rows like `like`'s, each with `shared` memory.
-    pub(super) fn one_row_blocks(
-        &self,
-        like: &GpuMatrix,
-        rows: usize,
-        shared: Bytes,
-    ) -> LaunchConfig {
-        let warps = self.block_warps(like, rows, self.multiprocessors);
-        LaunchConfig {
-            // TODO: time a pass with four multiprocessors left to its small kernels on Ampere.
-            grid_dim: (self.multiprocessors, 1, 1),
-            block_dim: (warps.threads(), 1, 1),
-            shared_mem_bytes: u32::try_from(shared.0).expect("a block's shared memory fits in u32"),
+        if let Some(kernel) = slot.get() {
+            return Ok(kernel);
         }
+        let most = u32::try_from(self.spread_shared).expect("a block's shared memory fits in u32");
+        let kernel = self.kernels.kernel_sharing(entry, most)?;
+        Ok(slot.get_or_init(|| kernel))
     }
 
     /// Runs [`Gpu::one_row_spread`]'s `kernel` for `pieces` like `like` that read one run of rows of `x`.
@@ -628,18 +655,21 @@ impl Gpu {
             .arg(&like.cols)
             .arg(&count)
             .arg(&all_rows);
-        self.timed(kernel.name, pieces.len() * like.at.len(), || {
-            // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
-            // each piece's products of its tokens, which `out` holds.
-            unsafe { launch.launch(self.one_row_blocks(like, pieces.len() * rows, shared)) }?;
-            Ok(())
+        let of = (pieces.len() * rows, shared);
+        self.in_one_row_blocks(like, of, tokens.len(), |config| {
+            self.timed(kernel.name, pieces.len() * like.at.len(), || {
+                // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
+                // each piece's products of its tokens, which `out` holds.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
         })?;
         drop(written);
         Ok(())
     }
 
     /// Runs `launch` of matrices like `like`, a matrix's products `step` rows apart, in blocks with
-    /// `shared` bytes of shared memory and [`THREADS`] threads, or where `even` [`Gpu::block_warps`].
+    /// `shared` bytes of shared memory and [`THREADS`] threads, or where `even` those of [`even_warps`] up to the architecture's most.
     fn launch_spread<T: DeviceRepr>(
         &self,
         Kernel { name, function, .. }: &Kernel,
@@ -652,7 +682,8 @@ impl Gpu {
         let groups = u32::try_from(launch.groups).expect("at most MATRICES");
         let blocks = (self.multiprocessors / groups).max(1);
         let dealt = like.rows() * launch.matrices / launch.groups;
-        let warps = even.then(|| self.block_warps(like, dealt, blocks));
+        // TODO: time these warps as `Gpu::in_even_warps` does, by sizes that stay the same whatever is picked.
+        let warps = even.then(|| even_warps(dealt, blocks, self.most_warps(like)));
         let threads = warps.map_or(THREADS, Warps::threads);
         let config = LaunchConfig {
             grid_dim: (blocks, groups, 1),

@@ -368,6 +368,15 @@ enum Moves {
     Plans,
     /// Nothing, as a trial only times its steps: their picks count for none.
     Nothing,
+    /// Nothing, and what the parts of a pass take is not learned either, as launches go other ways than in answers.
+    Unnoticed,
+}
+
+impl Moves {
+    /// Whether experts stay where they are.
+    const fn nothing(self) -> bool {
+        matches!(self, Self::Nothing | Self::Unnoticed)
+    }
 }
 
 /// The places [`Places::place`] chose for experts, each expert's matrices still to be read there.
@@ -471,18 +480,6 @@ impl<'a> Places<'a> {
     /// [`GpuError::Driver`] when a GPU cannot copy an expert.
     pub fn ready_slice(&self) -> Result<bool, GpuError> {
         self.state().ready_slice()
-    }
-
-    /// Holds every place for layers to run on `gpu` for their time alone.
-    ///
-    /// # Panics
-    ///
-    /// When `gpu` is none of the places.
-    #[must_use]
-    pub fn timing(&self, gpu: &Gpu) -> Timing<'_, 'a> {
-        let state = self.state();
-        let here = state.card_of(gpu);
-        Timing { state, here }
     }
 
     fn state(&self) -> MutexGuard<'_, State<'a>> {
@@ -770,7 +767,8 @@ impl<'a> Places<'a> {
                 on_host: Bytes(0),
             });
         }
-        let mut turn = (gpu.filter(|_| step && !looped_alone))
+        let learns = state.moves != Moves::Unnoticed;
+        let mut turn = (gpu.filter(|_| step && !looped_alone && learns))
             .and_then(|gpu| Some((gpu, state.besides.turn(TokenCount::of(tokens), &rows)?)));
         if let Some((gpu, turn)) = &mut turn
             && turn.times(Part::Begin)
@@ -778,7 +776,7 @@ impl<'a> Places<'a> {
             turn.begin(Part::Begin, gpu.reached()?, state.waited());
         }
         state.arrive()?;
-        if state.moves != Moves::Nothing {
+        if !state.moves.nothing() {
             state.score_read(step);
             state.make_room(tokens, lending)?;
             state.long.pass(tokens);
@@ -802,7 +800,7 @@ impl<'a> Places<'a> {
         }
         // A step's layers ask the crew for their host experts in quick succession.
         let awake = step && !settled && rows.clone().any(|row| !state.on_cards(row));
-        let trades = step && !settled && !by_plan && state.moves != Moves::Nothing;
+        let trades = step && !settled && !by_plan && !state.moves.nothing();
         Ok(Held {
             here,
             state,
@@ -844,6 +842,28 @@ impl<'a> Places<'a> {
         let tried = trial();
         self.try_out(Moves::default());
         tried
+    }
+
+    /// Runs `passes` for the times of their launches alone: they move no experts, their picks count for none, and what
+    /// their parts take teaches nothing.
+    pub fn unnoticed<T>(&self, passes: impl FnOnce() -> T) -> T {
+        let (moves, picks) = {
+            let mut state = self.state();
+            let picks = state
+                .layers
+                .iter()
+                .flatten()
+                .map(|layer| layer.routed.counts());
+            let picks: Vec<_> = picks.collect();
+            (mem::replace(&mut state.moves, Moves::Unnoticed), picks)
+        };
+        let ran = passes();
+        let mut state = self.state();
+        state.moves = moves;
+        for (layer, picks) in state.layers.iter().flatten().zip(picks) {
+            layer.routed.count_as(&picks);
+        }
+        ran
     }
 
     /// Begins a trial or ends it, with `moves` for the steps to come.
@@ -1646,6 +1666,7 @@ impl<'a> State<'a> {
     fn passes_once_run(&mut self, step: bool) {
         if let AfterHead::Since(gave) = mem::take(&mut self.after_head)
             && step
+            && self.moves != Moves::Unnoticed
         {
             self.sampling.push(gave.elapsed().as_secs_f64());
         }
@@ -2139,7 +2160,7 @@ impl<'a> State<'a> {
     /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
     /// wants those it lacks, unless copies fill a memory or the pass goes `by_plan`. A trial teaches nothing.
     fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>, by_plan: bool) {
-        if self.moves == Moves::Nothing {
+        if self.moves.nothing() {
             return;
         }
         probes::layer_picked(row, tokens);
@@ -2210,41 +2231,6 @@ pub struct Held<'p, 'a> {
     /// The layer under way in a long pass.
     long: Option<UnderWay>,
     _awake: Option<Awake<'static>>,
-}
-
-/// A hold on every expert's place in which layers of a card run for their time alone: none moves, and nothing is
-/// learned.
-pub struct Timing<'p, 'a> {
-    state: MutexGuard<'p, State<'a>>,
-    here: usize,
-}
-
-impl<'a> Timing<'_, 'a> {
-    /// Whether the card picks among the experts of `moe` by itself and runs them all.
-    #[must_use]
-    pub fn holds(&self, moe: &Moe) -> bool {
-        let card = &self.state.cards[self.here];
-        card.table(moe.row).is_some() && card.copies(moe.row).count() == moe.routed.count()
-    }
-
-    /// [`Held::start_picks`] of a layer that it [`holds`](Timing::holds).
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// Unless it holds the layer.
-    pub fn start_picks(
-        &self,
-        moe: &Moe<'a>,
-        x: Tokens,
-        chosen: (&Slice<u32>, &Slice<f32>),
-    ) -> Result<Picking<'a>, GpuError> {
-        assert!(self.holds(moe), "a layer the card runs whole");
-        moe.start_picks(&self.state.cards[self.here], x, chosen, false, true)
-    }
 }
 
 impl<'a> Held<'_, 'a> {
@@ -2689,6 +2675,7 @@ impl<'a> Held<'_, 'a> {
             turn.begin(to, gpu.reached()?, self.state.waited());
         }
         if self.tokens >= PREFETCH_TOKENS
+            && self.state.moves != Moves::Unnoticed
             && let Some(card) = self.state.cards.get(self.here)
         {
             let gpu = card.gpu;

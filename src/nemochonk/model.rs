@@ -304,6 +304,11 @@ impl<'a> Model<'a> {
         &self.config
     }
 
+    /// What its passes of a few tokens captured.
+    pub(crate) const fn captured(&self) -> &Graphs {
+        &self.graphs
+    }
+
     /// The GPU that runs it.
     pub(crate) const fn gpu(&self) -> &Gpu {
         self.gpu
@@ -933,7 +938,7 @@ impl<'p, 'a> Pass<'p, 'a> {
                 // The launch that makes the write reads for the mixer too.
                 let next = mixed.reads(rows.gpu, &model.config, self.start, tokens);
                 let reads = [(read, forms), (&mixed.read, next)];
-                let [x, next] = self.streams.read_twice(rows, reads)?;
+                let [x, next] = self.streams.each_read(rows, reads)?;
                 (x, Some(next))
             } else {
                 // The mixer's read is a launch of its own, which runs beside the experts' first product.

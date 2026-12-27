@@ -1,9 +1,7 @@
 use super::{
-    Kind, Launched, Soonest, TURNS, TileCount, TileShape, Tiles, Timing, begins_wider, stq_takes,
+    Kind, Launched, Soonest, TileCount, TileShape, Tiles, Timing, begins_wider, stq_takes,
 };
 use crate::backend::TileForm;
-#[cfg(feature = "cuda")]
-use crate::backend::{Ada, Ampere};
 use crate::quant::WeightType;
 use crate::stats::Milliseconds;
 use proptest::collection::{btree_set, vec};
@@ -26,8 +24,8 @@ fn shape(rows: u32) -> TileShape {
 /// `timing` run to its end, launch `n` of `tiles` tiles in `form` taking `took(n, tiles, form)` microseconds.
 fn timed(mut timing: Timing, took: impl Fn(usize, u32, TileForm) -> u64) -> Soonest {
     let mut launches = 0;
-    while let Some((tiles, place, form)) = timing.next() {
-        timing.learn(place, Duration::from_micros(took(launches, tiles.0, form)));
+    while let Some((tiles, form)) = timing.next() {
+        timing.learn(Duration::from_micros(took(launches, tiles.0, form)));
         launches += 1;
     }
     assert_eq!(timing.left, []);
@@ -59,7 +57,7 @@ proptest! {
         });
         for &tiles in &counts {
             let least = TileForm::ALL.into_iter().map(|form| took(tiles, form)).min().unwrap();
-            let chosen = soonest.at(TileCount(tiles)).unwrap();
+            let chosen = soonest.at(TileCount(tiles))[0];
             prop_assert!(took(tiles, chosen) <= least + 20, "{tiles} tiles in {chosen:?}");
         }
         let fewer = counts.range(..=more).next_back().or(counts.first()).unwrap();
@@ -77,32 +75,12 @@ proptest! {
             10_000_u64.strict_add_signed(drift * i64::try_from(n).unwrap())
         });
         for tiles in counts {
-            prop_assert_eq!(soonest.at(TileCount(tiles)), Some(TileForm::ALL[0]));
+            prop_assert_eq!(soonest.at(TileCount(tiles))[0], TileForm::ALL[0]);
         }
     }
 }
 
-/// A form that takes less in most turns, but not in all but one, is not chosen; one long time keeps no form that
-/// is sooner in every other turn from it.
-#[test]
-fn a_gain_within_the_scatter_changes_nothing() {
-    let forms = vec![TileForm::Words, TileForm::Ldmatrix];
-    let one = || Timing::new(shape(9216), vec![(TileCount(4), forms.clone())]);
-    let scattered = [100, 98, 101, 99, 104, 100, 97, 103, 102, 99];
-    let near = timed(one(), |n, _, form| {
-        scattered[n % 10] - u64::from(form == TileForm::Ldmatrix)
-    });
-    assert_eq!(near.at(TileCount(4)), Some(TileForm::Words));
-    let ahead = timed(one(), |n, _, form| match (n, form) {
-        (1, TileForm::Ldmatrix) => 500,
-        (_, TileForm::Ldmatrix) => 90,
-        _ => scattered[n % 10],
-    });
-    assert_eq!(ahead.at(TileCount(4)), Some(TileForm::Ldmatrix));
-}
-
-/// Counts whose launches have one form take no launches, and every other form is timed as often as the first and told
-/// with its times.
+/// Counts whose launches have one form take no launches, and the times of the others are told.
 #[test]
 fn only_counts_with_a_choice_are_timed() {
     let counts = vec![
@@ -111,24 +89,26 @@ fn only_counts_with_a_choice_are_timed() {
         (TileCount(4), vec![TileForm::Wider]),
     ];
     let mut timing = Timing::new(shape(9216), counts);
-    let mut launched = [0; 2];
-    while let Some((tiles, place, _)) = timing.next() {
+    let mut launched = Vec::new();
+    while let Some((tiles, form)) = timing.next() {
         assert_eq!(tiles, TileCount(2));
-        launched[place] += 1;
-        timing.learn(place, Duration::from_micros(10));
+        launched.push(form);
+        timing.learn(Duration::from_micros(10));
     }
-    assert_eq!(launched, [TURNS; 2]);
     let [compared] = &timing.compared[..] else {
         panic!("one count had a choice");
     };
     assert_eq!(compared.of.tiles, TileCount(2));
     let told = (compared.ways.iter()).map(|times| (times.way, times.milliseconds.clone()));
-    let taken = |form| (form, vec![Milliseconds(0.01); TURNS]);
+    let taken = |form| {
+        let times = launched.iter().filter(|of| **of == form).count();
+        (form, vec![Milliseconds(0.01); times])
+    };
     assert_eq!(
         told.collect::<Vec<_>>(),
         [TileForm::Words, TileForm::Wider].map(taken)
     );
-    let form = |tiles| timing.soonest.at(TileCount(tiles)).unwrap();
+    let form = |tiles| timing.soonest.at(TileCount(tiles))[0];
     assert_eq!(
         [1, 2, 4].map(form),
         [TileForm::Words, TileForm::Words, TileForm::Wider]
@@ -142,11 +122,14 @@ fn a_shape_is_timed_once() {
     let mut tiles = Tiles::default();
     let [timed, known, roomless] = [128, 256, 384].map(shape);
     for shape in [timed, known, roomless] {
-        assert_eq!(tiles.soonest(shape, TileCount(1)), None);
+        assert_eq!(tiles.soonest(shape, TileCount(1), |_| true), None);
         tiles.expect(shape);
     }
     assert_eq!(tiles.lacking, BTreeSet::from([timed, known, roomless]));
-    tiles.know(known, Soonest(vec![(TileCount(1), TileForm::Ldmatrix)]));
+    tiles.know(
+        known,
+        Soonest(vec![(TileCount(1), vec![TileForm::Ldmatrix])]),
+    );
     assert_eq!(tiles.lacking.pop_first(), Some(timed));
     let mut timing = Timing::new(timed, vec![(TileCount(1), vec![TileForm::Words])]);
     tiles.timing = Some(timing.clone());
@@ -156,7 +139,7 @@ fn a_shape_is_timed_once() {
     tiles.end(timing.clone());
     (timing.shape, timing.soonest) = (roomless, Soonest::default());
     tiles.end(timing);
-    let forms = [timed, known, roomless].map(|shape| tiles.soonest(shape, TileCount(9)));
+    let forms = [timed, known, roomless].map(|shape| tiles.soonest(shape, TileCount(9), |_| true));
     assert_eq!(
         forms,
         [Some(TileForm::Words), Some(TileForm::Ldmatrix), None]
@@ -181,15 +164,32 @@ fn stq_changes_its_products_only_where_allowed() {
     }
 }
 
-/// A start that allows products in FP8 takes no times of one that did not, and other cards' times hold for both.
-#[cfg(feature = "cuda")]
+/// A shape is timed anew once a form is allowed that it was not timed in, and not where one of those timed no longer is,
+/// whose place the next takes.
 #[test]
-fn times_without_products_in_fp8_do_not_hold_with_them() {
-    let ada = Ada { own: true };
-    assert_ne!(super::build_of(&ada, false), super::build_of(&ada, true));
+fn a_shape_lacks_only_forms_it_was_not_timed_in() {
+    let timed = |forms: &[TileForm]| Soonest(vec![(TileCount(1), forms.to_vec())]);
+    let (words, halves, fp8) = (TileForm::Words, TileForm::Halves, TileForm::Fp8);
+    for (known, allowed, holds) in [
+        (&[words][..], &[words][..], true),
+        (&[words], &[words, fp8], false),
+        (&[fp8, words], &[words, fp8], true),
+        (&[fp8, words], &[words], true),
+        (&[fp8, words], &[words, halves], false),
+    ] {
+        let counts = [1, 2].map(|tiles| (TileCount(tiles), allowed.to_vec()));
+        assert_eq!(
+            super::holds(&timed(known), &counts),
+            holds,
+            "{known:?} for {allowed:?}"
+        );
+    }
+    let mut tiles = Tiles::default();
+    tiles.know(shape(128), timed(&[fp8, words]));
+    let without = |form| form != fp8;
     assert_eq!(
-        super::build_of(&Ampere, false),
-        super::build_of(&Ampere, true)
+        tiles.soonest(shape(128), TileCount(1), without),
+        Some(words)
     );
 }
 

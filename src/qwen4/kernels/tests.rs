@@ -8,8 +8,8 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
-    Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
-    spreads_all,
+    Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, Way, architecture,
+    int8_row_bytes, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -513,7 +513,12 @@ fn at_once<'k>(
     write: Option<Written>,
     tokens: usize,
 ) -> impl Iterator<Item = Persistent<'k>> {
-    let reading = WeightType::of(kind).map(|up| Reading { shape, up, write });
+    let reading = WeightType::of(kind).map(|up| Reading {
+        shape,
+        up,
+        write,
+        router: None,
+    });
     ([Sharing::Rows, Sharing::Columns].into_iter())
         .filter_map(move |sharing| kernels.at_once(reading?, tokens, sharing))
 }
@@ -810,7 +815,7 @@ proptest! {
 
             let rows = rounds.then_some(&mut *got_rows);
             let got = kernels
-                .hyper_read_persistent(Source::Settled(&streams), &weight, by, dim, copies, 1e-6, rows)
+                .hyper_read_persistent(Source::Settled(&streams), &weight, by, dim, copies, 1e-6, rows, Way::ByRows)
                 .unwrap();
             prop_assert!(bits(&got.projected) == bits(&projected), "projected of {tokens}");
             prop_assert!(bits(&got.mixed) == bits(&mixed), "mixed of {tokens}");
@@ -1015,6 +1020,7 @@ fn a_read_short_of_a_block_gives_up_waiting() {
                     copies,
                     1e-6,
                     None,
+                    Way::ByRows,
                 )
                 .unwrap();
         }
@@ -1144,7 +1150,7 @@ proptest! {
             prop_assert!(kernels.routes_in_read(through(&down, &up), router, dim, copies, used));
             let mut want_rows = int8_rows(gpu, dim, dim);
             let want = kernels
-                .hyper_read_persistent(Source::Settled(&streams), &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows))
+                .hyper_read_persistent(Source::Settled(&streams), &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *want_rows), Way::ByRows)
                 .unwrap();
             let mut logits = gpu.zeros(experts).unwrap();
             router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();

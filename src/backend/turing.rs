@@ -35,7 +35,7 @@ const WARP_ROWS_FROM: [usize; 3] = [2_304, 6_144, 16_384];
 const WARP_ROWS_TOKENS: [usize; 3] = [6, 8, 6];
 
 /// Tokens from which f16 outruns a float launch's tiles, the tokens' conversion counted: timed on a 2080 Ti with BF16.
-// TODO: time it for f16 and f32 matrices: f16 ones take BF16's count, f32 ones keep their tiles.
+// TODO: offer f16 in place of the tiles for f32 matrices too, for yas to time.
 const DECODED_TILED_FROM: usize = 96;
 
 /// [`Many::Decoded`] of `$kind`, from `$tiled` tokens on for launches of floats that would take tiles too.
@@ -151,7 +151,6 @@ impl Backend for Turing {
             WeightType::BF16 => {
                 floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
-            // TODO: time MXFP8's own counts: 4 tokens of 3,072 rows are sooner by `4x2`.
             WeightType::MXFP8 => {
                 floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
@@ -237,9 +236,6 @@ impl Backend for Turing {
     }
 
     fn spread_warps(&self, kind: WeightType, cols: usize) -> Warps {
-        // TODO: time blocks of 24 warps for the 12 types besides Q4_K, Q5_K, Q6_K, Q8_0, S8_K, Q4_1 and Q5_1.
-        // TODO: blocks of 8 warps for Q8_0 and S8_K from 1,280 columns on: up to 10 us sooner on a 2080 Ti.
-        // TODO: time Q4_1, Q5_1 and Q6_K on more shapes: Q4_1 of 12,288 x 3,072 spreads up to 2.3 us sooner in blocks of 24 warps.
         // Timed on a 2080 Ti in seven types in blocks of 24, 12, 8 and 4 warps.
         match kind {
             WeightType::Q4_K if cols <= Q4_K_NARROW => Warps(24),
@@ -255,7 +251,6 @@ impl Backend for Turing {
 
     fn streams_apart(&self) -> Range<Bytes> {
         // Timed on a 2080 Ti with 3 streams of 3,072 and of 5,632 floats at 1 to 2,048 tokens.
-        // TODO: by a stream's width too: before one read of 5,632 floats a write takes less apart at 1 and 8 tokens.
         kib(3840)..kib(6656)
     }
 
@@ -274,7 +269,6 @@ impl Backend for Turing {
 
     fn picked_tokens(&self, kind: WeightType) -> PickedTokens {
         // Timed on a 2080 Ti in the shapes and for the tokens of [`PickedTokens::on_a40`].
-        // TODO: time Q4_1, Q5_1, Q8_F32, T4_K and T5_K, which take the counts of Q4_0, Q5_0, Q8_0 and Q5_K.
         match kind {
             WeightType::IQ2_XXS => PickedTokens::of([8, 8], [2, 2, 0, 8, 0]),
             WeightType::IQ3_XXS => PickedTokens::of([4, 4], [8, 8, 0, 8, 0]),
@@ -344,7 +338,6 @@ impl Backend for Turing {
             | WeightType::S6_K
             | WeightType::S3_K
             | WeightType::S2_E8P => Some(ExpertsFew {
-                // TODO: time all but IQ4_NL where the spread kernels take no rows, as of 640 columns.
                 outruns_spread: false,
                 ..blocks(FEW_128, FEW_128)
             }),
@@ -517,8 +510,6 @@ impl Backend for Turing {
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
         const {
             &[
-                // TODO: start Qwen4-35B-A3B untraced on a 2080 Ti with the parts from 1 token and from 2: their write and
-                // read took a token 14.88 us in one launch, 20.99 apart, but a5b2d2ad's bench 28.7 and 19.4 for the read.
                 write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
                 write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
                 write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 2),
@@ -554,7 +545,6 @@ impl Backend for Turing {
                 // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320, few),
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, few),
-                // TODO: time reads through BF16 in one launch, for one token and for a few.
                 reads!(qwen4, BF16 BF16, 4 2048 256, few, Some(float_reads_shared)),
                 reads!(qwen4, BF16 BF16, 4 2560 320, few, Some(float_reads_shared)),
             ]

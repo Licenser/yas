@@ -1,6 +1,8 @@
 //! A model loaded and readied as the server does, for replays outside of one.
 
-use crate::engine::trial;
+use crate::config::{Kept, TimedModel};
+use crate::engine::choices::{Done, Passes};
+use crate::engine::{self, Store, trial};
 use crate::gpu::{Gpu, GpuError};
 use crate::model::asked::{Asked, Drafts};
 use crate::model::load::{Cards, LoadError, Loaded, Opened};
@@ -11,6 +13,7 @@ use crate::prompt::{Prompter, PrompterError};
 use crate::threads::{self, ThreadsError};
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::TokenId;
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +25,8 @@ pub struct Opening {
     /// The token that the steps timed after the load go on from.
     first: TokenId,
     progress: Arc<LoadProgress>,
+    /// What the GPUs know of their kernels from before, and where what they time goes.
+    kept: Option<Kept>,
 }
 
 /// Why a model was not opened for replays.
@@ -44,6 +49,8 @@ pub struct Ready<'m, 'a> {
     pub gpus: &'m [Gpu],
     pub prompter: &'m Prompter,
     pub drafting: Option<&'m Drafting<'m, 'a>>,
+    /// The passes that time the GPUs' launches, and where what they find goes.
+    timing: &'m RefCell<(Passes<'m>, Option<Store>)>,
 }
 
 impl Ready<'_, '_> {
@@ -54,10 +61,26 @@ impl Ready<'_, '_> {
     /// [`GpuError::Driver`] when a GPU cannot do the work.
     pub fn time_ways(&self) -> Result<(), GpuError> {
         for gpu in self.gpus {
-            while gpu.time_tiles()? || gpu.time_products()? {}
+            while gpu.time_tiles()? {}
         }
-        while self.model.time_order()? || self.model.time_reads()? {}
+        let done = self.time_passes()?;
+        let mut timing = self.timing.borrow_mut();
+        if let Some(store) = timing.1.as_mut().filter(|_| done.passes > 0) {
+            store.keep_all(self.gpus, &done);
+        }
         Ok(())
+    }
+
+    /// Times all ways of the GPUs' launches that are yet to be timed in passes of the model, and gives what these came
+    /// to.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn time_passes(&self) -> Result<Done, GpuError> {
+        let (passes, _) = &mut *self.timing.borrow_mut();
+        while passes.step(self.model)? {}
+        Ok(passes.take_done())
     }
 }
 
@@ -70,6 +93,19 @@ impl Opening {
     /// [`OpeningError`] when the threads have already started, or a file cannot be read or used.
     pub fn open(path: &Path, asked: Asked, template: Option<&Path>) -> Result<Self, OpeningError> {
         threads::start()?;
+        Self::on_threads(path, asked, template)
+    }
+
+    /// As [`Opening::open`], where the engine's threads have started.
+    ///
+    /// # Errors
+    ///
+    /// [`OpeningError`] when a file cannot be read or used.
+    pub fn on_threads(
+        path: &Path,
+        asked: Asked,
+        template: Option<&Path>,
+    ) -> Result<Self, OpeningError> {
         let progress = Arc::new(LoadProgress::default());
         let (opened, _) = Opened::open(path, asked, &progress)?;
         let metadata = opened.metadata();
@@ -83,7 +119,21 @@ impl Opening {
             prompter,
             first,
             progress,
+            kept: None,
         })
+    }
+
+    /// Has the GPUs know what `kept` holds of their kernels, and it hold what they time.
+    #[must_use]
+    pub fn keeping(mut self, kept: Kept) -> Self {
+        self.kept = Some(kept);
+        self
+    }
+
+    /// What names the passes in which the model's kernels are timed.
+    #[must_use]
+    pub fn timed_model(&self) -> TimedModel {
+        self.opened.timed_model()
     }
 
     /// What drafts for the model and how, if anything does.
@@ -121,6 +171,9 @@ impl Opening {
         work: impl FnOnce(Ready<'_, '_>) -> R,
     ) -> Result<R, LoadError> {
         let cards = self.opened.cards()?;
+        if let Some(kept) = &self.kept {
+            engine::know_kernels(&cards.0, kept);
+        }
         self.on(&cards, chooser, work)
     }
 
@@ -135,20 +188,30 @@ impl Opening {
         chooser: Chooser,
         work: impl FnOnce(Ready<'_, '_>) -> R,
     ) -> Result<R, LoadError> {
+        let store;
         let Loaded {
             model,
             drafter,
             holding,
             ..
-        } = self.opened.load(cards)?;
+        } = {
+            let model = self.opened.timed_model();
+            store = self.kept.take().map(|kept| Store { kept, model });
+            self.opened.load(cards)?
+        };
         threads::keep_engine_core();
         let drafting = Drafting::of(&model, drafter.as_ref(), chooser, holding.context);
         trial::after_load(&model, drafting.is_some(), self.first, &self.progress);
+        let known = store
+            .as_ref()
+            .is_some_and(|store| store.has_timed(&cards.0));
+        let passes = Passes::new(&cards.0, &self.tokenizer, model.context(), known);
         Ok(work(Ready {
             model: &model,
             gpus: &cards.0,
             prompter: &self.prompter,
             drafting: drafting.as_ref(),
+            timing: &RefCell::new((passes, store)),
         }))
     }
 }

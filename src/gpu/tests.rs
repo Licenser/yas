@@ -44,7 +44,7 @@ fn the_roomiest_gpu_comes_first() {
 }
 
 /// The types that hold floats, and those that hold int8 levels.
-static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
+pub(super) static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
     let all = WeightType::ALL.iter().copied();
     let (levels, floats): (Vec<_>, Vec<_>) = all.partition(|&kind| int8::product(kind).is_some());
     [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::format).collect())

@@ -86,6 +86,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
             "types": ["Q5_K", "Q6_K", "Q8_0"],
             "from_tokens": 1024,
             "timed_on": ["NVIDIA A40"],
+            "until_timed": false,
         })
     );
     assert_eq!(
@@ -94,6 +95,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
             "setting": "float_rows_with_a_token_a_block",
             "up_to_blocks_a_multiprocessor": 2,
             "timed_on": ["NVIDIA A40"],
+            "until_timed": true,
         })]
     );
     assert_eq!(
@@ -105,6 +107,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
             },
             "used": false,
             "timed_on": ["NVIDIA A40"],
+            "until_timed": true,
         })
     );
     assert_eq!(
@@ -116,6 +119,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
             },
             "from_tokens": 3,
             "timed_on": ["NVIDIA A40"],
+            "until_timed": true,
         })
     );
     let turing = of(&Turing);
@@ -128,6 +132,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
                 "columns_from": 64,
                 "warps": 24,
                 "timed_on": ["NVIDIA GeForce RTX 2080 Ti"],
+                "until_timed": true,
             }),
             json!({
                 "setting": "most_warps_of_spread_rows",
@@ -135,6 +140,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
                 "columns_from": 2368,
                 "warps": 12,
                 "timed_on": ["NVIDIA GeForce RTX 2080 Ti"],
+                "until_timed": true,
             }),
         ]
     );
@@ -145,6 +151,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
             "delta_net": {"keys": 128, "values": 64, "updates": 3},
             "up_to_tokens": 2,
             "timed_on": ["NVIDIA GeForce RTX 2080 Ti"],
+            "until_timed": false,
         })
     );
 }
@@ -177,6 +184,7 @@ fn an_intel_card_runs_by_other_cards_timings() {
                 "setting": "index_scores_a_block",
                 "block": {"keys": 64, "tokens": 64},
                 "timed_on": [],
+                "until_timed": false,
             })]
         );
         let summed = told(&all, Setting::WriteASummedOutputAsStreamsAreRead);

@@ -5,7 +5,7 @@
 mod tests;
 
 use super::spread::{Spans, Sums};
-use super::{Bytes, DeviceRepr, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
+use super::{Bytes, Choice, DeviceRepr, Gpu, GpuError, GpuMatrix, Kind, LaunchConfig, Slice, Way};
 use crate::backend::{Backend, ExpertsFew, FewBlocks};
 use crate::kernels::{Kernel, Loader};
 use crate::quant::WeightType;
@@ -101,6 +101,16 @@ impl Launch {
     }
 }
 
+/// The most tokens of a matrix that takes blocks of a few tokens first in `way`.
+const fn most_tokens(way: Way) -> Option<TokenCount> {
+    match way {
+        Way::UpTo8Tokens => Some(TokenCount(8)),
+        Way::UpTo16Tokens => Some(TokenCount(16)),
+        Way::UpTo32Tokens => Some(TokenCount(32)),
+        _ => None,
+    }
+}
+
 /// Bytes between rows of tokens of `cols` values in a block's shared memory, the kernels' `few_stride`.
 fn staged_bytes(sums: Sums, kind: WeightType, cols: usize) -> usize {
     // Q2_K's minimums each multiply the sum of 16 levels, which a block keeps beside them.
@@ -134,31 +144,83 @@ fn shared_bytes<K>(
 }
 
 impl Gpu {
-    /// The blocks that multiply `matrix` with `tokens` tokens of its own, for `sums`, where they outrun
-    /// the other kernels.
-    fn few_of(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> Option<&FewBlocks<Kernel>> {
-        let (kind, cols) = (matrix.kind()?, matrix.cols());
+    /// Runs `launch`, the products of `matrices`, all of one shape, with their `spans` of tokens for `sums`, by the way
+    /// that those of few tokens go, none where that is the backend's own for each type.
+    pub(super) fn for_few_tokens<T>(
+        &self,
+        sums: Sums,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        launch: impl FnOnce(Option<Way>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let largest = matrices.iter().max_by_key(|matrix| matrix.at.len());
+        let few = largest.and_then(|largest| self.blocks_of_few(sums, largest));
+        let (Some(largest), Some((few, blocks))) = (largest, few) else {
+            return launch(None);
+        };
+        let choice = Choice::PromptExperts {
+            kind: Kind::Rows(largest.row_type()),
+            rows: largest.rows.unsigned_abs(),
+            columns: largest.cols.unsigned_abs(),
+            halves: matches!(sums, Sums::Halves),
+        };
+        let spreads = self.takes_spread(sums, largest);
+        let begun = match blocks.most {
+            TokenCount(8) if few.outruns_spread => Way::UpTo8Tokens,
+            TokenCount(16) if few.outruns_spread => Way::UpTo16Tokens,
+            TokenCount(32) if few.outruns_spread => Way::UpTo32Tokens,
+            _ => Way::SpreadFirst,
+        };
+        // How many experts share the tokens changes with the picks.
+        let tokens = spans.iter().map(|(_, tokens)| tokens).sum::<usize>().max(1);
+        let runs = |way| most_tokens(way).map_or(spreads, |most| most <= blocks.most);
+        self.choose(choice, 1 << tokens.ilog2(), begun, runs, |way| {
+            launch((way != begun).then_some(way))
+        })
+    }
+
+    /// The kernels of a few tokens' blocks for matrices of the type of `matrix`, and those of its width.
+    fn blocks_of_few(
+        &self,
+        sums: Sums,
+        matrix: &GpuMatrix,
+    ) -> Option<(&ExpertsFew<Kernel>, &FewBlocks<Kernel>)> {
         let kernels = match sums {
             Sums::Halves => &self.experts_few.halves,
             Sums::Single | Sums::Grouped => &self.experts_few.int8,
         };
-        let few = kernels[kind as usize].as_ref()?;
-        let blocks = if cols < few.wide_from {
+        let few = kernels[matrix.kind()? as usize].as_ref()?;
+        let blocks = if matrix.cols() < few.wide_from {
             &few.narrow
         } else {
             &few.wide
         };
+        Some((few, blocks))
+    }
+
+    /// The blocks that multiply `matrix` with `tokens` tokens of its own, for `sums`, where those take as many `way`, or
+    /// as the backend says.
+    fn few_of(
+        &self,
+        sums: Sums,
+        matrix: &GpuMatrix,
+        tokens: usize,
+        way: Option<Way>,
+    ) -> Option<&FewBlocks<Kernel>> {
+        let (kind, cols) = (matrix.kind()?, matrix.cols());
+        let (few, blocks) = self.blocks_of_few(sums, matrix)?;
+        let first = way.map_or(few.outruns_spread, |way| way != Way::SpreadFirst);
         let room = blocks.shared.min(Bytes(self.spread_shared));
         let takes = tokens > 0
-            && TokenCount::of(tokens) <= blocks.most
+            && TokenCount::of(tokens) <= way.and_then(most_tokens).unwrap_or(blocks.most)
             && cols.is_multiple_of(COLUMNS)
             && shared_bytes(blocks, (sums, kind, cols), tokens) <= room
-            && (few.outruns_spread || !self.takes_spread(sums, matrix));
+            && (first || !self.takes_spread(sums, matrix));
         takes.then_some(blocks)
     }
 
-    /// Multiplies those of `matrices`, all of one shape, that few tokens read, as [`Gpu::spread_few`]
-    /// does, a launch for each kernel, and gives the other matrices with their spans.
+    /// Multiplies those of `matrices`, all of one shape, that few tokens read, as many as [`Gpu::few_of`]
+    /// takes in `way`, as [`Gpu::spread_few`] does, a launch for each kernel, and gives the other matrices with their spans.
     ///
     /// # Errors
     ///
@@ -166,6 +228,7 @@ impl Gpu {
     pub(super) fn multiply_experts_few<'m, 'x, T: DeviceRepr + 'x>(
         &self,
         sums: Sums,
+        way: Option<Way>,
         (matrices, spans): (&[&'m GpuMatrix], &[(usize, usize)]),
         x: &impl Fn(WeightType) -> &'x Slice<T>,
         listed: Option<&[u32]>,
@@ -176,7 +239,7 @@ impl Gpu {
         let mut read = Vec::new();
         let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
         for (&matrix, &(first, tokens)) in matrices.iter().zip(spans) {
-            let Some(blocks) = self.few_of(sums, matrix, tokens) else {
+            let Some(blocks) = self.few_of(sums, matrix, tokens, way) else {
                 others.0.push(matrix);
                 others.1.push((first, tokens));
                 continue;

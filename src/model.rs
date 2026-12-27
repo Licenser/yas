@@ -150,17 +150,16 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Times one way to read the streams of a few tokens that passes took, where the model has streams and the times
-    /// known do not tell the soonest; gives whether there was one to time.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn time_reads(&self) -> Result<bool, GpuError> {
+    /// Drops the work that passes of a few tokens captured, which the next ones capture anew.
+    pub fn drop_captures(&self) {
         match self {
-            Self::Qwen4(model) => model.time_reads(),
-            // TODO: time the forms of their streams' kernels, once there is more than one.
-            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(false),
+            Self::DeepSeek(model) => {
+                if let Some(captured) = model.captured() {
+                    captured.clear();
+                }
+            }
+            Self::Qwen4(model) => model.captured().clear(),
+            Self::NemoChonk(model) => model.captured().clear(),
         }
     }
 
@@ -417,28 +416,6 @@ impl<'a> Model<'a> {
             Self::DeepSeek(model) => model.lookups(),
             Self::Qwen4(model) => Some(model.lookups()),
             Self::NemoChonk(_) => None,
-        }
-    }
-
-    /// What the ways took that were timed of the model's own parts, where it has several.
-    #[must_use]
-    pub fn compared(&self) -> Option<qwen4::model::Ways> {
-        match self {
-            Self::Qwen4(model) => Some(model.compared()),
-            Self::DeepSeek(_) | Self::NemoChonk(_) => None,
-        }
-    }
-
-    /// Times one more order in which a few tokens' experts are queued, where the model has several, and gives
-    /// whether one was left to time.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn time_order(&self) -> Result<bool, GpuError> {
-        match self {
-            Self::Qwen4(model) => model.time_order(),
-            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(false),
         }
     }
 }
