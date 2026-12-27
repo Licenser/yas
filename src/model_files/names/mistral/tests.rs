@@ -336,3 +336,28 @@ fn merges_are_the_cuts_of_each_token_lowest_ranks_first() {
     let merges = tekken::merges(&texts, |rank| rank > 0);
     assert_eq!(merges, ["a b", "b a", "a ba", "ab a"]);
 }
+
+/// Merges are listed for the tokens that are text, whichever integers a file gives the types of its tokens in.
+#[test]
+fn types_of_tokens_are_read_at_any_width() {
+    let texts = ["<s>", "a", "b", "ab", "<s>a"].map(|text| Value::String(text.into()));
+    let kinds = [3, 1, 1, 1, 3];
+    for types in [
+        kinds.map(|kind| Value::I32(kind.into())),
+        kinds.map(|kind| Value::U32(kind.into())),
+        kinds.map(|kind| Value::U64(kind.into())),
+        kinds.map(Value::U8),
+    ] {
+        let settings = [
+            (super::PARAMETERS, Value::String(parameters())),
+            ("tokenizer.ggml.tokens", Value::Array(texts.to_vec())),
+            ("tokenizer.ggml.token_type", Value::Array(types.to_vec())),
+        ];
+        let settings = settings.map(|(key, value)| (key.to_owned(), value));
+        let tokens = spec("tok_embeddings.weight", NumberFormat::F32, &[1], vec![0; 4]);
+        let model = crate::model_files::fixture::model(&settings, &[tokens]);
+        let merges = model.metadata().get("tokenizer.ggml.merges");
+        let want = Value::Array(vec![Value::String("a b".into())]);
+        assert_eq!(merges, Some(&want), "{:?}", types[0]);
+    }
+}

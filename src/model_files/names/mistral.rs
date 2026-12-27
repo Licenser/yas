@@ -2,6 +2,7 @@
 //! half-layers, a mixer or what follows it each counting as one. Experts go by the number of their mixer.
 
 use super::{NamesError, tekken};
+use crate::model_files::metadata::integer;
 use crate::model_files::{Listing, MakeError, Metadata, Value};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -149,7 +150,7 @@ fn vocabulary(settings: &mut HashMap<String, Value>) {
             _ => "",
         })
         .collect();
-    let plain = |rank: usize| matches!(types.get(rank), Some(Value::I32(1) | Value::U32(1)));
+    let plain = |rank: usize| types.get(rank).and_then(integer) == Some(1);
     let merges = tekken::merges(&texts, plain)
         .into_iter()
         .map(Value::String)
