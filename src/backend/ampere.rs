@@ -167,6 +167,7 @@ macro_rules! forms {
                     }
                     WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, IQ1_S_HALVES), TILES),
                     WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
+                    // TODO: offer int8 whole blocks where products may differ: Flash-Next's gates and ups, 128 tokens in 332 us a layer for 780 (A40).
                     WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, IQ2_S_HALVES), TILES),
                     WeightType::IQ4_NL => levels!(
                         matrix,

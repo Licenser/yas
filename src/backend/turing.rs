@@ -193,7 +193,6 @@ impl Backend for Turing {
             }
             WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
             WeightType::IQ2_S => {
-                // TODO: time f16 for a lone expert's gates where products may differ: 32 tokens in 111 us for 120 (RTX 2080 Ti).
                 few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES)
             }
             WeightType::IQ4_NL => levels!(

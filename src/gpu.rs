@@ -3771,6 +3771,10 @@ impl Gpu {
                     into.extend([index, at, i32::try_from(take).expect("a tile fits in i32")]);
                 }
             }
+            // One launch of a kernel's long tiles and the others leaves no multiprocessor waiting between them.
+            if wide.name == narrow.name {
+                wide_tiles.append(&mut tiles);
+            }
             let pointers = self.upload(&pointers)?;
             for (tiles, Kernel { name, function, .. }) in [(wide_tiles, wide), (tiles, narrow)] {
                 if tiles.is_empty() {
