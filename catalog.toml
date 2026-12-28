@@ -60,6 +60,7 @@ name = "Compact"
 made-by = "Strata"
 yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "dmtp5"
+mmproj = "strata"
 repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
 files = [
@@ -74,6 +75,7 @@ name = "Ultra"
 made-by = "Strata"
 yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "dmtp5"
+mmproj = "strata"
 repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
 files = [
@@ -88,6 +90,7 @@ name = "Maya-S IQ2_M"
 made-by = "Maya"
 yas = { min = "0.3.0", tested = "0.3.0" }
 own-drafts = true
+mmproj = "maya"
 repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
 commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
 files = [
@@ -99,6 +102,7 @@ name = "Maya-M IQ3_S"
 made-by = "Maya"
 yas = { min = "0.3.0", tested = "0.3.0" }
 own-drafts = true
+mmproj = "maya"
 repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
 commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
 files = [
@@ -111,6 +115,7 @@ name = "Maya-L MXFP4"
 made-by = "Maya"
 yas = { min = "0.3.0", tested = "0.3.0" }
 own-drafts = true
+mmproj = "maya"
 repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
 commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
 files = [
@@ -135,6 +140,24 @@ repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
 files = [
   { path = "NemoChonk-Nano-95B-A7B-DMTP5.strata", bytes = 1075544064, sha256 = "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a" },
+]
+
+[mistral-5-nano.mmproj.maya]
+name = "BF16"
+made-by = "Maya"
+repo = "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"
+commit = "89cb2ae0efe74029f0112f2d41bcd91a1a1f5025"
+files = [
+  { path = "vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", bytes = 3339266208, sha256 = "6086fe4e1ac8693e1dcd1f702e3d61e35cddf2646f240ca47c24044270642f98" },
+]
+
+[mistral-5-nano.mmproj.strata]
+name = "S8_K"
+made-by = "Strata"
+repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+commit = "d0bfcb0caf0f74feb6537c84bc82a1efff98fb36"
+files = [
+  { path = "NemoChonk-Nano-95B-A7B-Vision.strata", bytes = 1742110720, sha256 = "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf" },
 ]
 
 [qwen38-flash-next]
