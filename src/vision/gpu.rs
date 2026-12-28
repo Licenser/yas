@@ -5,7 +5,7 @@ mod tests;
 
 use super::config::{self, Config, Feed};
 use super::patches::Patches;
-use super::places::{Turns, nearest};
+use super::places::{Turns, in_tokens, nearest};
 use super::{Block, Encoder, Linear, Norm};
 use crate::backend::Vision;
 use crate::experts::activation::Activation;
@@ -27,6 +27,12 @@ const TURNED_AT_ONCE: usize = 2;
 
 /// The columns that products in f16 take a multiple of.
 const COLUMNS: usize = 64;
+
+/// The patches that a product takes at most, those of whole tokens.
+const fn at_once(config: &Config) -> usize {
+    let together = config.merge * config.merge;
+    AT_ONCE / together * together
+}
 
 /// The curve that values are put on: the kernels' numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,13 +468,15 @@ impl<'g> GpuEncoder<'g> {
     #[must_use]
     pub fn work(config: &Config, patches: usize) -> Bytes {
         let (dim, part) = (config.dim, patches.min(AT_ONCE));
-        // The rows and the heads of all patches, and what the products of a part of them read and write.
+        // The rows and the heads of all patches, and what the products of a part and of its tokens read and write.
         let all = patches * dim * (size_of::<f32>() + 3 * size_of::<f16>());
         let inner = match config.parts.feed {
             Feed::Curved(_) => 2,
             Feed::Gated => 3,
         };
-        Bytes(all + part * (4 * dim + inner * config.hidden) * size_of::<f32>())
+        let tokens = part.div_ceil(config.merge * config.merge);
+        let products = part * (4 * dim + inner * config.hidden) + 2 * tokens * config.out;
+        Bytes(all + products * size_of::<f32>())
     }
 
     /// The rows that the tokens of the picture in `patches` enter the model as, one after another.
@@ -488,10 +496,40 @@ impl<'g> GpuEncoder<'g> {
             block.pass(&self.kernels, &self.config, &lying, &mut parts)?;
         }
         let mut rows = Vec::new();
-        for part in parts {
+        for part in self.whole(parts, patches)? {
             rows.extend(gpu.download(&*self.joined(&part)?)?);
         }
         Ok(rows)
+    }
+
+    /// The rows in `parts`, those of `patches`, parted between tokens, with rows of zeros, which an RMS norm leaves so,
+    /// for the patches that tokens lack.
+    fn whole(
+        &self,
+        parts: Vec<Buffer<f32>>,
+        patches: &Patches,
+    ) -> Result<Vec<Buffer<f32>>, GpuError> {
+        let (gpu, dim) = (self.kernels.gpu, self.config.dim);
+        let Some(held) = in_tokens(patches, self.config.merge) else {
+            return Ok(parts);
+        };
+        let count = patches.rows * patches.columns;
+        let mut rows = gpu.zeros((count + 1) * dim)?;
+        let mut end = 0;
+        for part in parts {
+            let start = end;
+            end += part.len();
+            gpu.copy_into(&part.slice(..), &mut rows.slice_mut(start..end))?;
+        }
+        // The row behind those of the patches is of zeros.
+        let row = |patch: Option<usize>| patch.unwrap_or(count);
+        let row = |patch| u32::try_from(row(patch)).expect("patches fit in u32");
+        let held: Vec<u32> = held.into_iter().map(row).collect();
+        let part = |held| {
+            let held = gpu.upload(held)?;
+            (self.kernels.rows).gather_rows(&rows, &held.slice(..), dim)
+        };
+        held.chunks(at_once(&self.config)).map(part).collect()
     }
 
     /// The rows that the patches enter the first block as, in parts of as many as a product takes.
@@ -499,8 +537,7 @@ impl<'g> GpuEncoder<'g> {
         let config = &self.config;
         let values = patches.values(config);
         let nearest = config.grid.map(|grid| nearest(patches, config, grid));
-        let together = config.merge * config.merge;
-        let each = AT_ONCE / together * together;
+        let each = at_once(config);
         let parts = values.chunks(each * values.len() / (patches.rows * patches.columns));
         let parts = parts.enumerate().map(|(part, values)| {
             let gpu = self.kernels.gpu;
