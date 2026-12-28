@@ -1658,6 +1658,7 @@ impl<'a> State<'a> {
         );
         let empty = each.into_iter().flat_map(|(memory, experts)| {
             let sizes = experts.into_iter().map(span);
+            // TODO: find why a memory is smaller here than `Lent` counts, perhaps by `Gpu::lay_within` : DeepSeek 1214 cut to 3 or 4 layers panics in its second answer (2080 Ti).
             streaming.memory(memory).slots(sizes)
         });
         let empty: Vec<Place> = empty.map(Place::lent).collect();

@@ -2268,7 +2268,6 @@ impl<'a> Moe<'a> {
         let out_rows = &mut products.slice_mut(..);
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
-        // TODO: let DeepSeek's next `hyper_post_parts` add them: 0.12 ms a token less, 0.06 with drafts (A40, calculated).
         out.add(kernels, products, weighed, count)
     }
 
