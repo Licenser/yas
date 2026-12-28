@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <utility>
 
+#include "given.cuh"
 #include "int8.cuh"
 #include "reduce.cuh"
 #include "route.cuh"
@@ -507,9 +508,10 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
 // Picks a thread of `add_picks` loads at once.
 constexpr int PICKS_AHEAD = 8;
 
-// Adds a token's `picks` rows of `from` in order to its row of `to`, `from_zero` to zeros; one past `count` ends them.
-extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
-                                     int width, int tokens, int from_zero) {
+// Adds a token's rows of `from` in order to its row of `to`, `from_zero` to zeros: those that `pick` gives for each of
+// `per_token` places a token; one past `count` ends them.
+__device__ __forceinline__ void add_picked(const float* from, const auto& pick, float* to, int per_token, int count,
+                                           int width, int tokens, int from_zero) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(tokens) * width) {
         return;
@@ -522,7 +524,7 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
         float ahead[PICKS_AHEAD];
 #pragma unroll
         for (int k = 0; k < PICKS_AHEAD; ++k) {
-            rows[k] = first + k < per_token ? picks[token * per_token + first + k] : ~0u;
+            rows[k] = first + k < per_token ? pick(token * per_token + first + k) : ~0u;
         }
 #pragma unroll
         for (int k = 0; k < PICKS_AHEAD; ++k) {
@@ -540,6 +542,33 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
     to[i] = sum;
 }
 
+// add_picked by `picks`, which lie in memory.
+extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
+                                     int width, int tokens, int from_zero) {
+    add_picked(from, [=](size_t at) { return picks[at]; }, to, per_token, count, width, tokens, from_zero);
+}
+
+// add_picked by the picks of `given`.
+extern "C" __global__ void add_given_picks(const float* from, const __grid_constant__ GivenOrder given, float* to,
+                                           int per_token, int count, int width, int tokens, int from_zero) {
+    const auto pick = [&](size_t at) -> unsigned { return given.picks[at] == NO_PICK ? ~0u : given.picks[at]; };
+    add_picked(from, pick, to, per_token, count, width, tokens, from_zero);
+}
+
+// The first of its four values that a thread of an activation takes of its row.
+__device__ __forceinline__ int activated_at() {
+    return (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
+}
+
+// A thread's `values` of `row`: `weight` times silu(gate) * up, the two clamped to `limit` when it is positive.
+__device__ __forceinline__ void gated_values(const float* gate, const float* up, size_t row, float weight, int hidden,
+                                             float limit, float (&values)[NEIGHBOURS]) {
+    float gates[NEIGHBOURS];
+    load_neighbours(gate + row * hidden, hidden, activated_at(), gates);
+    load_neighbours(up + row * hidden, hidden, activated_at(), values);
+    gate_neighbours(gates, values, weight, limit);
+}
+
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
 // silu(gate) * up, the two clamped to `limit` when it is positive, written as write_row does, the floats in
 // place of the gate where `in_place`. Unless `named` is null, the rows are those it names.
@@ -547,12 +576,20 @@ extern "C" __global__ void __launch_bounds__(256)
     activate(float* gate, const float* up, const float* weights, int hidden, float limit, int in_place,
              __half* halves, uint8_t* plain, uint8_t* rotated, const unsigned* taken, const unsigned* named) {
     const size_t row = named != nullptr ? named[blockIdx.x] : blockIdx.x;
-    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
-    float gates[NEIGHBOURS], values[NEIGHBOURS];
-    load_neighbours(gate + row * hidden, hidden, at, gates);
-    load_neighbours(up + row * hidden, hidden, at, values);
-    gate_neighbours(gates, values, weights[row], limit);
-    write_row(values, row, at, hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
+    float values[NEIGHBOURS];
+    gated_values(gate, up, row, weights[row], hidden, limit, values);
+    write_row(values, row, activated_at(), hidden, in_place ? gate : nullptr, halves, plain, rotated, taken);
+}
+
+// As activate, each row's weight and Rounding those of `given`.
+extern "C" __global__ void __launch_bounds__(256)
+    activate_given(float* gate, const float* up, const __grid_constant__ GivenRows given, int hidden, float limit,
+                   int in_place, __half* halves, uint8_t* plain, uint8_t* rotated) {
+    const unsigned row = blockIdx.x, taken = given.taken[row];
+    float values[NEIGHBOURS];
+    gated_values(gate, up, row, given.weights[row], hidden, limit, values);
+    write_row(values, row, activated_at(), hidden, in_place ? gate : nullptr, halves,
+              taken == ROTATED ? nullptr : plain, taken == PLAIN ? nullptr : rotated, nullptr);
 }
 
 // As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
@@ -561,11 +598,22 @@ extern "C" __global__ void __launch_bounds__(256)
     activate_squared(float* x, const float* weights, int hidden, float limit, int in_place, __half* halves,
                      uint8_t* plain, uint8_t* rotated, const unsigned* taken, const unsigned* named) {
     const size_t row = named != nullptr ? named[blockIdx.x] : blockIdx.x;
-    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
     float values[NEIGHBOURS];
-    load_neighbours(x + row * hidden, hidden, at, values);
+    load_neighbours(x + row * hidden, hidden, activated_at(), values);
     square_values(values, weights[row], Divisor(limit));
-    write_row(values, row, at, hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
+    write_row(values, row, activated_at(), hidden, in_place ? x : nullptr, halves, plain, rotated, taken);
+}
+
+// As activate_squared, each row's weight and Rounding those of `given`.
+extern "C" __global__ void __launch_bounds__(256)
+    activate_squared_given(float* x, const __grid_constant__ GivenRows given, int hidden, float limit, int in_place,
+                           __half* halves, uint8_t* plain, uint8_t* rotated) {
+    const unsigned row = blockIdx.x, taken = given.taken[row];
+    float values[NEIGHBOURS];
+    load_neighbours(x + static_cast<size_t>(row) * hidden, hidden, activated_at(), values);
+    square_values(values, given.weights[row], Divisor(limit));
+    write_row(values, row, activated_at(), hidden, in_place ? x : nullptr, halves,
+              taken == ROTATED ? nullptr : plain, taken == PLAIN ? nullptr : rotated, nullptr);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

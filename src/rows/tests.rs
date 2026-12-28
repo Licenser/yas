@@ -1,3 +1,4 @@
+use super::given::{GivenOrder, GivenRows, PickOrder, RowWeights};
 use super::{
     Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_SHARES, MOST_STREAMS, Match,
     Ngrams, Norm, READ_AT_ONCE, RoutedBy, RowKernels, SHARE_SPAN, Score, SharedToken, Squares,
@@ -590,6 +591,8 @@ proptest! {
             let value = prop_oneof![3 => -1e3_f32..1e3, 1 => Just(-0.0)];
             (Just(width), Just(to), Just(list), vec(value, len), owners)
         }),
+        // Rows past the picks, which a pass leaves unwritten where the CPU runs some of its picks.
+        spare in select(vec![0, 300]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
@@ -609,14 +612,22 @@ proptest! {
             to
         };
         let most = picks.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let padded: Vec<u32> = (picks.iter())
+        let order: Vec<u32> = (picks.iter())
             .flat_map(|p| p.iter().copied().chain(std::iter::repeat(u32::MAX)).take(most))
             .collect();
         if !from.is_empty() {
-            let (from, padded) = (gpu.upload(&from).unwrap(), gpu.upload(&padded).unwrap());
+            let room = [&from[..], &vec![f32::NAN; spare * width]].concat();
+            let (from, padded) = (gpu.upload(&room).unwrap(), gpu.upload(&order).unwrap());
             let mut got = gpu.upload(&to).unwrap();
             kernels.add_picks(&from, &padded.slice(..), &mut got, most).unwrap();
-            prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&summed(to.clone())));
+            let want = bits(&summed(to.clone()));
+            prop_assert_eq!(&bits(&gpu.download(&got).unwrap()), &want);
+            if let Some(given) = GivenOrder::of(order.iter().copied()) {
+                let mut got = gpu.upload(&to).unwrap();
+                let given = PickOrder::Given(&given, order.len());
+                kernels.add_picks(&from, given, &mut got, most).unwrap();
+                prop_assert_eq!(&bits(&gpu.download(&got).unwrap()), &want, "given picks");
+            }
             let got = kernels.sum_picks(&from, &padded.slice(..), most, width).unwrap();
             let want = summed(vec![0.0; to.len()]);
             prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
@@ -683,7 +694,8 @@ proptest! {
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
-        let (up, weights) = (gpu.upload(&up).unwrap(), gpu.upload(&weights).unwrap());
+        let (up, weights_given) = (gpu.upload(&up).unwrap(), weights);
+        let weights = gpu.upload(&weights_given).unwrap();
         let activated = |to: Activated| {
             let mut first = gpu.upload(&gate).unwrap();
             let up = up.slice(..);
@@ -736,6 +748,27 @@ proptest! {
                 (&own_rotated, &rotated)
             };
             prop_assert_eq!(&got[at.clone()], &want[at], "row {}", row);
+        }
+
+        // Given among the launch's arguments, the weights and roundings give those bits, and as many as it takes.
+        let given = |roundings: &[Rounding]| {
+            GivenRows::of(weights_given.iter().copied(), roundings.iter().copied()).unwrap()
+        };
+        let named = taken.iter().map(|&by| if by == 0 { Rounding::Plain } else { Rounding::Rotated });
+        for roundings in [Vec::new(), named.collect::<Vec<_>>()] {
+            let given = given(&roundings);
+            let mut rows = both.each(|_| room()).unwrap();
+            let mut first = gpu.upload(&gate).unwrap();
+            let (weights, to) = (RowWeights::Given(&given, taken.len()), Activated::Int8(&mut rows, None));
+            kernels.activate(&mut first.slice_mut(..), Some(&up.slice(..)), weights, activation, to).unwrap();
+            for (rounding, every, own) in [
+                (Rounding::Plain, &plain, &own_plain),
+                (Rounding::Rotated, &rotated, &own_rotated),
+            ] {
+                let want = if roundings.is_empty() { every } else { own };
+                let got = gpu.download(rows.get(rounding)).unwrap();
+                prop_assert_eq!(&got, want, "given, {:?} of {:?}", rounding, roundings);
+            }
         }
 
         let mut rows = both.each(|_| room()).unwrap();

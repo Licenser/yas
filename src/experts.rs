@@ -48,6 +48,7 @@ use crate::products;
 use crate::program;
 use crate::quant::int8::{BLOCK, Q8Blocks};
 use crate::quant::{Rounding, WeightType};
+use crate::rows::given::{GivenOrder, GivenRows, PickOrder, RowWeights};
 use crate::rows::{Activated, Biased, NearLogits, RoutedBy, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -895,14 +896,15 @@ impl<'a> Expert<'a> {
 
 /// [`RowKernels::activate`] on the products of `hidden` wide rows, a row for each of `weights`, that
 /// lie in `hiddens` by inner matrix, one's after another's.
-fn activate_steps(
+fn activate_steps<'w>(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
     hidden: usize,
-    weights: &View<f32>,
+    weights: impl Into<RowWeights<'w>>,
     activation: Activation,
     to: Activated,
 ) -> Result<(), GpuError> {
+    let weights = weights.into();
     let len = weights.len() * hidden;
     let (mut first, rest) = hiddens.split_at_mut(len);
     let up = (activation.inner() > 1).then(|| rest.slice(..len));
@@ -915,11 +917,11 @@ fn activate_steps(
     clippy::too_many_arguments,
     reason = "the products and how they are read"
 )]
-fn activated_to_int8(
+fn activated_to_int8<'w>(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
     hidden: usize,
-    weights: &View<f32>,
+    weights: impl Into<RowWeights<'w>>,
     activation: Activation,
     roundings: Roundings,
     taken: Option<&View<u32>>,
@@ -933,18 +935,19 @@ fn activated_to_int8(
     Ok(rows.map(Int8Rows::Own))
 }
 
-/// As [`activated_to_int8`] with the weights and roundings of `sent`, the rows in `form`.
+/// As [`activated_to_int8`] with the weights and roundings of `weighed`, the rows in `form`.
 fn activated_rows(
     kernels: &RowKernels,
     hiddens: &mut Slice<f32>,
     hidden: usize,
-    sent: &Weighed,
+    weighed: &WeighedPicks,
     activation: Activation,
     form: Form,
     capacity: usize,
 ) -> Result<TokenRows<'static>, GpuError> {
     let gpu = kernels.gpu;
-    let (weights, taken) = (&sent.weights(), sent.roundings());
+    let (weights, taken) = (weighed.weights(), weighed.roundings());
+    let len = weights.len() * hidden;
     match form {
         Form::Int8(roundings) => activated_to_int8(
             kernels,
@@ -966,7 +969,7 @@ fn activated_rows(
                 return Ok(TokenRows::Half(halves));
             }
             // TODO: round to FP8 in the activation's launch, as Aether's `swiglu_clamped_mxfp8_kernel` does.
-            let activated = halves.slice(..weights.len() * hidden);
+            let activated = halves.slice(..len);
             Ok(TokenRows::Fp8(
                 gpu.rows_in_fp8(&activated, hidden, capacity)?,
             ))
@@ -974,7 +977,7 @@ fn activated_rows(
         Form::Floats => {
             let to = Activated::InPlace;
             activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
-            let activated = hiddens.slice(..weights.len() * hidden);
+            let activated = hiddens.slice(..len);
             gpu.token_rows(&activated, hidden, capacity, form)
         }
     }
@@ -1225,6 +1228,7 @@ impl PicksByExpert {
         let tokens = x.len() / matrices[0].down.rows();
         let (order, per_token) = self.by_token(TokenCount::of(tokens));
         let weights = self.weights.iter().copied();
+        // TODO: give a few picks' as launch arguments: an upload less, 2.3 us of a layer (A40).
         let sent = Weighed::sent(gpu, weights, [], order.iter().copied())?;
         let experts = (matrices.iter()).map(|m| [m.inner()[0], m.inner()[1], m.down]);
         let picks = PickedInStq {
@@ -1274,7 +1278,6 @@ impl Weighed {
         let rounded = values.len() > picks;
         assert!(values.len() == picks << u32::from(rounded), "one a pick");
         values.extend(order);
-        // TODO: give one token's as launch parameters instead: at most 0.09 ms a token less on DeepSeek (A40).
         // TODO: copy a long pass's beside the work, about 460 KB at 7,172 tokens of 8 picks.
         let sent = gpu.upload(&values)?;
         Ok(Self {
@@ -1299,6 +1302,61 @@ impl Weighed {
     /// Each token's picks in the order they add up, as [`crate::rows::Rows::add_picks`] reads them.
     fn picks(&self) -> View<'_, u32> {
         self.sent.slice(self.picks << u32::from(self.rounded)..)
+    }
+}
+
+/// The weights of a pass's picks and the order their outputs add up in, as the launches that read them take them.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a layer has one, which its launches copy from"
+)]
+enum WeighedPicks {
+    /// Among a launch's arguments: those of so many picks, in an order of so many places.
+    Given(GivenRows, usize, GivenOrder, usize),
+    Sent(Weighed),
+}
+
+impl WeighedPicks {
+    /// Those of [`Weighed::sent`], which a few picks' launches take among their arguments.
+    fn of(
+        gpu: &Gpu,
+        weights: impl IntoIterator<Item = f32, IntoIter: ExactSizeIterator> + Clone,
+        roundings: impl IntoIterator<Item = Rounding> + Clone,
+        order: impl IntoIterator<Item = u32, IntoIter: ExactSizeIterator> + Clone,
+    ) -> Result<Self, GpuError> {
+        let (picks, places) = (
+            weights.clone().into_iter().len(),
+            order.clone().into_iter().len(),
+        );
+        let given = GivenRows::of(weights.clone(), roundings.clone());
+        if let (Some(rows), Some(order)) = (given, GivenOrder::of(order.clone())) {
+            return Ok(Self::Given(rows, picks, order, places));
+        }
+        Weighed::sent(gpu, weights, roundings, order).map(Self::Sent)
+    }
+
+    /// The weight of each pick, and its rounding where they are given.
+    fn weights(&self) -> RowWeights<'_> {
+        match self {
+            Self::Given(rows, picks, ..) => RowWeights::Given(rows, *picks),
+            Self::Sent(sent) => RowWeights::Sent(sent.weights()),
+        }
+    }
+
+    /// The rounding of the activated row of each pick, where they were sent.
+    fn roundings(&self) -> Option<View<'_, u32>> {
+        match self {
+            Self::Given(..) => None,
+            Self::Sent(sent) => sent.roundings(),
+        }
+    }
+
+    /// Each token's picks in the order they add up.
+    fn picks(&self) -> PickOrder<'_> {
+        match self {
+            Self::Given(.., order, places) => PickOrder::Given(order, *places),
+            Self::Sent(sent) => PickOrder::Sent(sent.picks()),
+        }
     }
 }
 
@@ -2103,7 +2161,7 @@ impl<'a> Moe<'a> {
         let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
         let taken = Roundings::taken_by(downs.iter().copied());
         let by_pick = (downs.iter().filter(|_| taken.several())).filter_map(|down| down.rounding());
-        let sent = Weighed::sent(gpu, weights, by_pick, in_order)?;
+        let weighed = WeighedPicks::of(gpu, weights, by_pick, in_order)?;
         let roundings = Roundings::taken_by(inner.iter().copied());
         let rounded = roundings.each(|rounding| x.int8_rows(gpu, dim, rounding))?;
         // SAFETY: the products write every float before the activation reads it.
@@ -2115,10 +2173,10 @@ impl<'a> Moe<'a> {
             kernels,
             &mut hiddens,
             hidden,
-            &sent.weights(),
+            weighed.weights(),
             activation,
             taken,
-            sent.roundings().as_ref(),
+            weighed.roundings().as_ref(),
             count,
         )?;
         drop(hiddens);
@@ -2128,7 +2186,7 @@ impl<'a> Moe<'a> {
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
         // TODO: let DeepSeek's next `hyper_post_parts` add them: 0.12 ms a token less, 0.06 with drafts (A40, calculated).
-        kernels.add_picks(&products, &sent.picks(), out, count)
+        kernels.add_picks(&products, weighed.picks(), out, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -2234,22 +2292,24 @@ impl<'a> Moe<'a> {
         // The GPU runs the products above while the host lists what is read after them.
         let (order, per_token) = picks.by_token(TokenCount::of(tokens));
         let order = order.iter().copied();
-        let (activated, sent) = if let Some(squared) = squared {
+        let (activated, weighed) = if let Some(squared) = squared {
             let activated = squared.finish(kernels, &mut hiddens, hidden)?;
-            (activated, Weighed::sent(gpu, [], [], order)?)
+            (activated, WeighedPicks::of(gpu, [], [], order)?)
         } else {
-            let sent = Weighed::sent(gpu, picks.weights.iter().copied(), by_pick, order)?;
+            let weights = picks.weights.iter().copied();
+            let weighed = WeighedPicks::of(gpu, weights, by_pick, order)?;
             let hiddens = &mut hiddens;
-            let activated =
-                activated_rows(kernels, hiddens, hidden, &sent, activation, form, capacity)?;
-            (activated, sent)
+            let activated = activated_rows(
+                kernels, hiddens, hidden, &weighed, activation, form, capacity,
+            )?;
+            (activated, weighed)
         };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
         gpu.grouped(&downs, spans, &activated, None, &mut products)?;
         drop(activated);
-        kernels.add_picks(&products, &sent.picks(), out, per_token)
+        kernels.add_picks(&products, weighed.picks(), out, per_token)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
@@ -2391,6 +2451,7 @@ impl<'a> Moe<'a> {
             );
         }
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        // TODO: sum the first picks from zero in their launch: a fill less, 2.6 us of a layer with experts there (A40, calculated).
         let mut sums = card.gpu.zeros(inputs.len())?;
         let here = Spread::on(card, row);
         let dim = self.width();

@@ -2,6 +2,7 @@
 // and activation of experts.
 
 #include "common.h"
+#include "given.h"
 #include "route.h"
 
 // A work-item's sum of the squares of its share of the `n` floats at `from`, each once, in order.
@@ -423,34 +424,74 @@ KERNEL void route(__global const float* logits, __global const float* bias, __gl
 // Picks a thread of `add_picks` loads at once.
 #define PICKS_AHEAD 8
 
-// Adds a token's `picks` rows of `from` in order to its row of `to`, `from_zero` to zeros; one past `count` ends them.
+// Adds a token's rows of `from` in order to its row of `to`, `from_zero` to zeros: those that `PICK` gives for each of
+// `per_token` places a token; one past `count` ends them.
+#define ADD_PICKED(PICK)                                                                                           \
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;                                                \
+    if (i >= (size_t)tokens * width) {                                                                             \
+        return;                                                                                                    \
+    }                                                                                                              \
+    const size_t token = i / width, column = i % width;                                                            \
+    float sum = from_zero ? 0.0f : to[i];                                                                          \
+    bool more = true;                                                                                              \
+    for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {                                         \
+        uint rows[PICKS_AHEAD];                                                                                    \
+        float ahead[PICKS_AHEAD];                                                                                  \
+        for (int k = 0; k < PICKS_AHEAD; ++k) {                                                                    \
+            rows[k] = first + k < per_token ? PICK(token * per_token + first + k) : ~0u;                           \
+        }                                                                                                          \
+        for (int k = 0; k < PICKS_AHEAD; ++k) {                                                                    \
+            const bool in = rows[k] < (uint)count;                                                                 \
+            ahead[k] = in ? from[(size_t)rows[k] * width + column] : 0.0f;                                         \
+        }                                                                                                          \
+        for (int k = 0; k < PICKS_AHEAD; ++k) {                                                                    \
+            more = more && rows[k] < (uint)count;                                                                  \
+            if (more) {                                                                                            \
+                sum = fadd_rn(sum, ahead[k]);                                                                      \
+            }                                                                                                      \
+        }                                                                                                          \
+    }                                                                                                              \
+    to[i] = sum;
+
+// ADD_PICKED by `picks`, which lie in memory.
 KERNEL void add_picks(__global const float* from, __global const uint* picks, __global float* to,
                       int per_token, int count, int width, int tokens, int from_zero) {
-    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
-    if (i >= (size_t)tokens * width) {
-        return;
+#define SENT_PICK(at) picks[at]
+    ADD_PICKED(SENT_PICK)
+#undef SENT_PICK
+}
+
+// ADD_PICKED by the picks of `given`.
+KERNEL void add_given_picks(__global const float* from, GivenOrder given, __global float* to, int per_token,
+                            int count, int width, int tokens, int from_zero) {
+#define GIVEN_PICK(at) (given.picks[at] == NO_PICK ? ~0u : (uint)given.picks[at])
+    ADD_PICKED(GIVEN_PICK)
+#undef GIVEN_PICK
+}
+#undef ADD_PICKED
+
+// The first of its four values that a thread of an activation takes of its row.
+inline int activated_at(void) {
+    return (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
+}
+
+// A thread's values of `row`: `weight` times silu(gate) * up, the two clamped to `limit` when it is positive.
+inline float4 gated_values(__global const float* gate, __global const float* up, size_t row, float weight, int hidden,
+                           float limit) {
+    const float4 gates = load_neighbours(gate + row * hidden, hidden, activated_at());
+    const float4 ups = load_neighbours(up + row * hidden, hidden, activated_at());
+    return gate_neighbours(gates, ups, weight, limit);
+}
+
+// A thread's values of `row`: `weight` times the square of `limit * tanh(x / limit)` where it is positive, else zero.
+inline float4 squared_values(__global const float* x, size_t row, float weight, int hidden, float limit) {
+    float values[NEIGHBOURS];
+    vstore4(load_neighbours(x + row * hidden, hidden, activated_at()), 0, values);
+    for (int k = 0; k < NEIGHBOURS; ++k) {
+        const float kept = values[k] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(values[k], limit))) : 0.0f;
+        values[k] = fmul_rn(weight, fmul_rn(kept, kept));
     }
-    const size_t token = i / width, column = i % width;
-    float sum = from_zero ? 0.0f : to[i];
-    bool more = true;
-    for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
-        uint rows[PICKS_AHEAD];
-        float ahead[PICKS_AHEAD];
-        for (int k = 0; k < PICKS_AHEAD; ++k) {
-            rows[k] = first + k < per_token ? picks[token * per_token + first + k] : ~0u;
-        }
-        for (int k = 0; k < PICKS_AHEAD; ++k) {
-            const bool in = rows[k] < (uint)count;
-            ahead[k] = in ? from[(size_t)rows[k] * width + column] : 0.0f;
-        }
-        for (int k = 0; k < PICKS_AHEAD; ++k) {
-            more = more && rows[k] < (uint)count;
-            if (more) {
-                sum = fadd_rn(sum, ahead[k]);
-            }
-        }
-    }
-    to[i] = sum;
+    return vload4(0, values);
 }
 
 // Block (row, 1,024 values): each of a row's `hidden` values, a multiple of 4, becomes its row's weight times
@@ -461,11 +502,18 @@ KERNEL void activate(__global float* gate, __global const float* up, __global co
                      float limit, int in_place, __global ushort* halves, __global uchar* plain,
                      __global uchar* rotated, __global const uint* taken, __global const uint* named) {
     const size_t row = named != 0 ? named[blockIdx_x] : blockIdx_x;
-    const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
-    const float4 gates = load_neighbours(gate + row * hidden, hidden, at);
-    const float4 ups = load_neighbours(up + row * hidden, hidden, at);
-    const float4 values = gate_neighbours(gates, ups, weights[row], limit);
-    write_row(values, row, at, hidden, in_place ? gate : 0, halves, plain, rotated, taken);
+    const float4 values = gated_values(gate, up, row, weights[row], hidden, limit);
+    write_row(values, row, activated_at(), hidden, in_place ? gate : 0, halves, plain, rotated, taken);
+}
+
+// As activate, each row's weight and Rounding those of `given`.
+KERNEL void activate_given(__global float* gate, __global const float* up, GivenRows given, int hidden, float limit,
+                           int in_place, __global ushort* halves, __global uchar* plain, __global uchar* rotated) {
+    const size_t row = blockIdx_x;
+    const uint taken = given.taken[row];
+    const float4 values = gated_values(gate, up, row, given.weights[row], hidden, limit);
+    write_row(values, row, activated_at(), hidden, in_place ? gate : 0, halves, taken == ROTATED ? 0 : plain,
+              taken == PLAIN ? 0 : rotated, 0);
 }
 
 // As activate, each value x becoming its row's weight times the square of `limit * tanh(x / limit)` where it is
@@ -474,15 +522,18 @@ KERNEL void activate_squared(__global float* x, __global const float* weights, i
                              int in_place, __global ushort* halves, __global uchar* plain,
                              __global uchar* rotated, __global const uint* taken, __global const uint* named) {
     const size_t row = named != 0 ? named[blockIdx_x] : blockIdx_x;
-    const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
-    const float weight = weights[row];
-    float values[NEIGHBOURS];
-    vstore4(load_neighbours(x + row * hidden, hidden, at), 0, values);
-    for (int k = 0; k < NEIGHBOURS; ++k) {
-        const float kept = values[k] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(values[k], limit))) : 0.0f;
-        values[k] = fmul_rn(weight, fmul_rn(kept, kept));
-    }
-    write_row(vload4(0, values), row, at, hidden, in_place ? x : 0, halves, plain, rotated, taken);
+    const float4 values = squared_values(x, row, weights[row], hidden, limit);
+    write_row(values, row, activated_at(), hidden, in_place ? x : 0, halves, plain, rotated, taken);
+}
+
+// As activate_squared, each row's weight and Rounding those of `given`.
+KERNEL void activate_squared_given(__global float* x, GivenRows given, int hidden, float limit, int in_place,
+                                   __global ushort* halves, __global uchar* plain, __global uchar* rotated) {
+    const size_t row = blockIdx_x;
+    const uint taken = given.taken[row];
+    const float4 values = squared_values(x, row, given.weights[row], hidden, limit);
+    write_row(values, row, activated_at(), hidden, in_place ? x : 0, halves, taken == ROTATED ? 0 : plain,
+              taken == PLAIN ? 0 : rotated, 0);
 }
 
 // Adds `from` to `to`, `n` floats, in place.

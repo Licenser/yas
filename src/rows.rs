@@ -1,6 +1,7 @@
 //! Kernels over rows of floats that any model runs: norms, gathers and sums of rows, and the
 //! routing and activation of experts.
 
+pub(crate) mod given;
 mod ngram;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use crate::gpu::{
 };
 use crate::logits::{Logits, Needs};
 use crate::quant::{Rounding, WeightType};
+use crate::rows::given::{PickOrder, RowWeights};
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
@@ -1243,14 +1245,14 @@ impl<'g> RowKernels<'g> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn add_picks(
+    pub(crate) fn add_picks<'o>(
         &self,
         from: &Slice<f32>,
-        picks: &View<u32>,
+        picks: impl Into<PickOrder<'o>>,
         to: &mut Slice<f32>,
         per_token: usize,
     ) -> Result<(), GpuError> {
-        self.queue_picks(from, picks, to, per_token, false)
+        self.queue_picks(from, &picks.into(), to, per_token, false)
     }
 
     /// The sum of the rows of `from`, `width` floats each, that each token's `per_token` entries of
@@ -1268,7 +1270,7 @@ impl<'g> RowKernels<'g> {
     ) -> Result<Buffer<f32>, GpuError> {
         // SAFETY: the kernel writes every sum, which it begins at zero.
         let mut to = unsafe { self.gpu.unwritten(picks.len() / per_token * width) }?;
-        self.queue_picks(from, picks, &mut to, per_token, true)?;
+        self.queue_picks(from, &picks.into(), &mut to, per_token, true)?;
         Ok(to)
     }
 
@@ -1276,7 +1278,7 @@ impl<'g> RowKernels<'g> {
     fn queue_picks(
         &self,
         from: &Slice<f32>,
-        picks: &View<u32>,
+        picks: &PickOrder,
         to: &mut Slice<f32>,
         per_token: usize,
         from_zero: bool,
@@ -1287,10 +1289,16 @@ impl<'g> RowKernels<'g> {
         let config = spread(to.len());
         let [per_token, count, width, tokens, from_zero] =
             [per_token, count, width, tokens, usize::from(from_zero)].map(int);
-        let mut launch = self.gpu.launcher(&self.functions.add_picks);
+        let mut launch = self.gpu.launcher(match picks {
+            PickOrder::Sent(_) => &self.functions.add_picks,
+            PickOrder::Given(..) => &self.functions.add_given_picks,
+        });
+        launch.arg(from);
+        match picks {
+            PickOrder::Sent(picks) => launch.arg(picks),
+            PickOrder::Given(picks, _) => launch.arg(*picks),
+        };
         launch
-            .arg(from)
-            .arg(picks)
             .arg(to)
             .arg(&per_token)
             .arg(&count)
@@ -1316,11 +1324,11 @@ impl<'g> RowKernels<'g> {
     ///
     /// When `up` is missing for a gate, the products are not a row per weight of whole fours, or `to`
     /// does not hold them, int8 rows in whole groups.
-    pub(crate) fn activate(
+    pub(crate) fn activate<'w>(
         &self,
         first: &mut ViewMut<f32>,
         up: Option<&View<f32>>,
-        weights: &View<f32>,
+        weights: impl Into<RowWeights<'w>>,
         activation: Activation,
         to: Activated,
     ) -> Result<(), GpuError> {
@@ -1335,16 +1343,18 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// As [`RowKernels::activate`].
-    pub(crate) fn activate_named(
+    /// As [`RowKernels::activate`], and when weights or roundings of rows lie on the GPU beside others that are given.
+    pub(crate) fn activate_named<'w>(
         &self,
         first: &mut ViewMut<f32>,
         up: Option<&View<f32>>,
-        weights: &View<f32>,
+        weights: impl Into<RowWeights<'w>>,
         named: Option<&View<u32>>,
         activation: Activation,
         to: Activated,
     ) -> Result<(), GpuError> {
+        let weights = weights.into();
+        let given = matches!(weights, RowWeights::Given(..));
         let (rows, len) = (weights.len(), first.len());
         let hidden = len / rows;
         assert_eq!(len, rows * hidden, "a row per weight");
@@ -1354,9 +1364,12 @@ impl<'g> RowKernels<'g> {
         let launched = named.map_or(rows, View::len);
         // TODO: time blocks of 128 threads: a row of 4,096 0.16 us less on an A40 and a 2080 Ti, there 2,048 rows 5% more.
         let config = blocks((launched, threads.div_ceil(THREADS as usize)));
-        let (function, limit) = match activation {
-            Activation::SwiGlu { limit } => (&self.functions.activate, limit),
-            Activation::SquaredRelu { limit } => (&self.functions.activate_squared, limit),
+        let functions = &self.functions;
+        let (function, limit) = match (activation, given) {
+            (Activation::SwiGlu { limit }, false) => (&functions.activate, limit),
+            (Activation::SwiGlu { limit }, true) => (&functions.activate_given, limit),
+            (Activation::SquaredRelu { limit }, false) => (&functions.activate_squared, limit),
+            (Activation::SquaredRelu { limit }, true) => (&functions.activate_squared_given, limit),
         };
         let mut launch = self.gpu.launcher(function);
         launch.arg(first);
@@ -1366,7 +1379,11 @@ impl<'g> RowKernels<'g> {
             launch.arg(up);
         }
         let int_hidden = int(hidden);
-        launch.arg(weights).arg(&int_hidden).arg(&limit);
+        match &weights {
+            RowWeights::Sent(weights) => launch.arg(weights),
+            RowWeights::Given(rows, _) => launch.arg(*rows),
+        };
+        launch.arg(&int_hidden).arg(&limit);
         let holds = |rounded: &EachRounding<Buffer<u8>>| {
             let bytes = rows * int8_row_bytes(hidden);
             let each = [Rounding::Plain, Rounding::Rotated].map(|by| rounded.find(by));
@@ -1376,30 +1393,21 @@ impl<'g> RowKernels<'g> {
             }
         };
         let (null, yes, no) = (0_u64, 1_i32, 0_i32);
+        let mut by_row = None;
         match to {
             Activated::InPlace => {
-                launch.arg(&yes);
-                for _ in 0..4 {
-                    launch.arg(&null);
-                }
+                launch.arg(&yes).arg(&null).arg(&null).arg(&null);
             }
             Activated::Half(halves) => {
                 assert!(halves.len() >= len, "a half for each value");
-                launch.arg(&no).arg(halves);
-                launch.arg(&null).arg(&null).arg(&null);
+                launch.arg(&no).arg(halves).arg(&null).arg(&null);
             }
             Activated::Int8(rounded, taken) => {
                 holds(rounded);
                 launch.arg(&no).arg(&null);
                 let [plain, rotated] = rounded.both_mut();
                 launch.arg(plain).arg(rotated);
-                match taken {
-                    Some(taken) => {
-                        assert_eq!(taken.len(), rows, "a rounding for each row");
-                        launch.arg(taken)
-                    }
-                    None => launch.arg(&null),
-                };
+                by_row = taken;
             }
             Activated::Formed { to, in_place } => {
                 assert!(to.len() == len && to.floats.is_none(), "as the products");
@@ -1407,13 +1415,23 @@ impl<'g> RowKernels<'g> {
                 launch.arg(if in_place { &yes } else { &no });
                 let [plain, rotated] = to.int8.both_mut();
                 launch.arg(to.halves.as_mut()).arg(plain).arg(rotated);
-                launch.arg(&null);
             }
         }
-        match named {
-            Some(named) => launch.arg(named),
-            None => launch.arg(&null),
-        };
+        if given {
+            assert!(by_row.is_none() && named.is_none(), "all of it given");
+        } else {
+            match by_row {
+                Some(taken) => {
+                    assert_eq!(taken.len(), rows, "a rounding for each row");
+                    launch.arg(taken)
+                }
+                None => launch.arg(&null),
+            };
+            match named {
+                Some(named) => launch.arg(named),
+                None => launch.arg(&null),
+            };
+        }
         self.gpu.timed(c"activate", 0, || {
             // SAFETY: a thread reads its values of `first` and `up` before it writes the same places of
             // those that `to` names, each of which holds a row for each weight; `named` names such rows.
