@@ -47,11 +47,22 @@ inline void put_value(Written out, bool bytes, int dim, int d, float v) {
     }
 }
 
+// Where a head's token stands: at `position`, or where `place` holds its time, its row and its column, which every
+// third pair turns by in turn.
+typedef struct {
+    float position;
+    __global const uint* place;
+} Stand;
+
+inline float stand_of(Stand stand, int pair) {
+    return stand.place == 0 ? stand.position : (float)stand.place[pair % 3];
+}
+
 // A warp: writes the head of `head_dim` values `in` gives to `out`, in 8 bits where `bytes`, else f16 where
-// `is_half`, scaled to a root mean square of one and by `weight` unless it is null, its first `rope_dim` values turned by `position` as halves
-// `rope_dim / 2` apart.
+// `is_half`, scaled to a root mean square of one and by `weight` unless it is null, its first `rope_dim` values turned
+// by `stand` as halves `rope_dim / 2` apart.
 inline void prepare_head(HeadIn in, Written out, bool bytes, __global const float* weight, int head_dim, int rope_dim, float base,
-                         float position, float eps) {
+                         Stand stand, float eps) {
     const int lane = LANE, each = head_dim / 32;
     float scale = 1.0f;
     if (weight != 0) {
@@ -72,7 +83,7 @@ inline void prepare_head(HeadIn in, Written out, bool bytes, __global const floa
         float v, second = 0.0f;
         if (d < rope_dim) {
             const int pair = d % side;
-            const float theta = position * pow(base, -2.0f * pair / rope_dim);
+            const float theta = stand_of(stand, pair) * pow(base, -2.0f * pair / rope_dim);
             float cos_;
             const float sin_ = sincos(theta, &cos_);
             const float a = head_in(in, pair) * scale * (weight != 0 ? weight[pair] : 1.0f);
@@ -91,54 +102,62 @@ inline void prepare_head(HeadIn in, Written out, bool bytes, __global const floa
 
 // Block (token, some of its heads), a warp a head: copies each of the token's `heads` heads of `head_dim` values from
 // `from`, a head every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to`
-// from row `first_row + token` on, prepared as prepare_head says for the position `start + token`.
+// from row `first_row + token` on, prepared as prepare_head says for the token's own of `places`, or where that is null
+// for the position `start + token`.
 inline void prepare_heads_into(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                                __global const float* restrict weight, Written to, bool bytes, int heads, int head_dim,
-                               int rope_dim, float base, int first_row, int start, float eps) {
+                               int rope_dim, float base, int first_row, int start,
+                               __global const uint* restrict places, float eps) {
     const int token = blockIdx_x, warps = blockDim_x / 32;
+    const Stand stand = {(float)(start + token), places == 0 ? 0 : places + 3 * token};
     const size_t width = bytes ? HEAD_BYTES(head_dim) : head_dim * (to.is_half ? 2 : 4);
     for (int head = blockIdx_y * warps + threadIdx_x / 32; head < heads; head += gridDim_y * warps) {
         const HeadIn in = {from + (size_t)token * from_heads * from_stride + head * from_stride + from_offset, 0, 1,
                            head_dim};
         const Written out = {to.at + ((size_t)(first_row + token) * heads + head) * width, to.is_half};
-        prepare_head(in, out, bytes, weight, head_dim, rope_dim, base, (float)(start + token), eps);
+        prepare_head(in, out, bytes, weight, head_dim, rope_dim, base, stand, eps);
     }
 }
 
 KERNEL void prepare_heads(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                           __global const float* restrict weight, __global ushort* restrict to, int heads,
-                          int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
+                          int head_dim, int rope_dim, float base, int first_row, int start,
+                          __global const uint* restrict places, float eps) {
     const Written out = {(ulong)to, 1};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, heads, head_dim, rope_dim, base,
-                       first_row, start, eps);
+                       first_row, start, places, eps);
 }
 
 KERNEL void prepare_heads_f32(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                               __global const float* restrict weight, __global float* restrict to, int heads,
-                              int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
+                              int head_dim, int rope_dim, float base, int first_row, int start,
+                              __global const uint* restrict places, float eps) {
     const Written out = {(ulong)to, 0};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, heads, head_dim, rope_dim, base,
-                       first_row, start, eps);
+                       first_row, start, places, eps);
 }
 
 KERNEL void prepare_heads_bytes(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                                 __global const float* restrict weight, __global uchar* restrict to, int heads,
-                                int head_dim, int rope_dim, float base, int first_row, int start, float eps) {
+                                int head_dim, int rope_dim, float base, int first_row, int start,
+                                __global const uint* restrict places, float eps) {
     const Written out = {(ulong)to, 0};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, true, heads, head_dim, rope_dim, base,
-                       first_row, start, eps);
+                       first_row, start, places, eps);
 }
 
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the
 // mean of its `ratio` rows of `head_dim` f16 in `raw`, which starts with block `first`, prepared as prepare_head
-// says for the block's first position.
+// says for the block's own of `places`, or where that is null for its first position, that of block `first` being
+// `start`.
 KERNEL void pool_blocks(__global const ushort* restrict raw, __global const float* restrict weight,
                         __global float* restrict out, int head_dim, int ratio, int first, int rope_dim, float base,
-                        float eps) {
+                        int start, __global const uint* restrict places, float eps) {
     const int block = first + blockIdx_x;
+    const Stand stand = {(float)(start + (int)blockIdx_x * ratio), places == 0 ? 0 : places + 3 * blockIdx_x};
     const HeadIn in = {0, raw + (size_t)blockIdx_x * ratio * head_dim, ratio, head_dim};
     const Written to = {(ulong)(out + (size_t)block * head_dim), 0};
-    prepare_head(in, to, false, weight, head_dim, rope_dim, base, (float)(block * ratio), eps);
+    prepare_head(in, to, false, weight, head_dim, rope_dim, base, stand, eps);
 }
 
 // The width of the heads attend_groups takes, and a block's keys a tile, warps and queries.

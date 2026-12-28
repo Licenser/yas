@@ -245,6 +245,12 @@ fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
         rope_dim.is_multiple_of(2) && rope_dim <= head_dim,
         "must be even and fit a head",
     )?;
+    // The pairs that turn by a token's time, row and column: every third, as the kernels take them.
+    let thirds: [usize; 3] = std::array::from_fn(|side| (rope_dim / 2 + 2 - side) / 3);
+    read.honoured("rope.dimension_sections", Settings::sizes, |sections| {
+        let (sides, rest) = sections.split_at(sections.len().min(3));
+        sides == thirds && rest.iter().all(|&pairs| pairs == 0)
+    })?;
     Ok(AttentionSizes {
         heads,
         kv_heads,

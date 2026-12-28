@@ -3,6 +3,7 @@
 
 use super::config::Config;
 use super::moe::FEW;
+use crate::attention::at::At;
 use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
 use crate::gpu::{Beside, Buffer, Forms, Gpu, GpuError, Slice, Tokens};
@@ -91,6 +92,7 @@ const fn plain(config: &Config) -> Prepare<'static> {
         norm: None,
         rope_dim: 0,
         rope_base: 1.0,
+        at: At::Line(0),
         eps: config.norm_eps,
     }
 }
@@ -195,7 +197,7 @@ impl<'a> Attention<'a> {
         let lists =
             gpu.fork(|| (self.indexer).lists(kernels, config, asking, &index, indexed, start))?;
         let turned =
-            gpu.fork(|| k.prepare_heads(&q, packed, plain, &mut queries, dim, 0, start, tokens))?;
+            gpu.fork(|| k.prepare_heads(&q, packed, plain, &mut queries, dim, 0, tokens))?;
         let new = [(&*key, plain), (&*value, plain)];
         k.keep(new, &mut rows.kept, start, tokens)?;
         turned.join()?;

@@ -143,7 +143,7 @@ impl KeyValues {
 }
 
 impl AttentionKernels<'_> {
-    /// Writes the keys and, beside them, the values of `tokens` tokens from position `start` on into
+    /// Writes the keys and, beside them, the values of `tokens` tokens from row `start` on into
     /// their rows of `kept`: the heads of `new`, back to back, each prepared as told beside it.
     ///
     /// # Errors
@@ -166,14 +166,14 @@ impl AttentionKernels<'_> {
             Rows::Halves([keys, values]) => {
                 let write = |(from, how), to: &mut Part<f16>| {
                     let to = to.on_gpu_mut();
-                    self.prepare_heads(from, layout, how, to, dim, start, start, tokens)
+                    self.prepare_heads(from, layout, how, to, dim, start, tokens)
                 };
                 (self.gpu).beside(|| write(new_keys, keys), || write(new_values, values))?;
             }
             Rows::Bytes([keys, values]) => {
                 let write = |(from, how), to: &mut Part<u8>| {
                     let to = to.on_gpu_mut();
-                    self.prepare_heads_bytes(from, layout, how, to, dim, start, start, tokens)
+                    self.prepare_heads_bytes(from, layout, how, to, dim, start, tokens)
                 };
                 (self.gpu).beside(|| write(new_keys, keys), || write(new_values, values))?;
             }

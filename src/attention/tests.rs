@@ -1,9 +1,11 @@
+use super::at::Standing;
 use super::{
     AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Split,
     Stored, bytes,
 };
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
 use crate::gpu::{Buffer, Each, Forms, Gpu};
+use crate::lookup::given::Places;
 use crate::products::Written;
 use crate::quant::Rounding;
 use half::f16;
@@ -25,13 +27,14 @@ static HELD: LazyLock<Each<AttentionKernels<'static>>> = LazyLock::new(|| {
 });
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
-/// by `position` with the angles of `base`.
-fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: usize) -> Vec<f32> {
+/// with the angles of `base`, every third pair by the same one of `place`.
+fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, place: [u32; 3]) -> Vec<f32> {
     let mut out = norm(head, weight, 1e-6);
     let half = rope_dim / 2;
     for i in 0..half {
         #[allow(clippy::cast_precision_loss)]
-        let theta = position as f64 * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
+        let theta =
+            f64::from(place[i % 3]) * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
         let (sin, cos) = theta.sin_cos();
         let (a, b) = (f64::from(out[i]), f64::from(out[i + half]));
         #[allow(clippy::cast_possible_truncation)]
@@ -66,33 +69,51 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
-        heads_are_prepared(kernels, 4, 64, 16);
-        heads_are_prepared(kernels, 5, 128, 64);
-        heads_are_prepared(kernels, 16, 256, 0);
+        for places in [Places::Line(7), pictured()] {
+            heads_are_prepared(kernels, 4, 64, 16, &places);
+            heads_are_prepared(kernels, 5, 128, 64, &places);
+            heads_are_prepared(kernels, 16, 256, 0, &places);
+        }
     }
 }
 
-/// `heads` heads a token of `dim` values, normed and `rope_dim` of them turned, or neither where that
-/// is none, against the host's.
+/// Seven tokens that each stand at a time, a row and a column of their own.
+fn pictured() -> Places {
+    let place = |n: u32| [40, 41 + n % 3, 50 + 9 * n];
+    Places::Each((0..7).map(place).collect())
+}
+
+/// Where the `n`th token of `places` stands, those of a line being `apart`.
+fn place(places: &Places, n: usize, apart: usize) -> [u32; 3] {
+    match places {
+        Places::Line(first) => [u32::try_from(first + n * apart).unwrap(); 3],
+        Places::Each(places) => places[n],
+    }
+}
+
+/// `heads` heads a token of `dim` values, normed and `rope_dim` of them turned by `places`, or neither where
+/// that is none, against the host's.
 fn heads_are_prepared(
     kernels: &'static AttentionKernels<'static>,
     heads: usize,
     dim: usize,
     rope_dim: usize,
+    places: &Places,
 ) {
     let gpu = kernels.gpu;
-    let (tokens, start) = (3, 5);
+    let (tokens, first_row) = (3, 5);
+    let standing = Standing::new(gpu, places.clone()).unwrap();
     let from = values(6, tokens * heads * 2 * dim, 2.0);
     let weight = values(7, dim, 1.5);
-    let mut want = vec![0.0; (start + tokens) * heads * dim];
+    let mut want = vec![0.0; (first_row + tokens) * heads * dim];
     for t in 0..tokens {
         for h in 0..heads {
             let head = &from[(t * heads + h) * 2 * dim..][..dim];
             let row = match rope_dim {
                 0 => head.to_vec(),
-                _ => prepared(head, &weight, rope_dim, 1e4, start + t),
+                _ => prepared(head, &weight, rope_dim, 1e4, place(places, t, 1)),
             };
-            want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
+            want[((first_row + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
     }
     let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
@@ -101,6 +122,7 @@ fn heads_are_prepared(
         norm: (rope_dim > 0).then_some(&weight_on),
         rope_dim,
         rope_base: 1e4,
+        at: standing.at(),
         eps: 1e-6,
     };
     let layout = HeadsIn {
@@ -115,8 +137,7 @@ fn heads_are_prepared(
             prepare,
             &mut got,
             dim,
-            start,
-            start,
+            first_row,
             tokens,
         )
         .unwrap();
@@ -132,8 +153,7 @@ fn heads_are_prepared(
             prepare,
             &mut got,
             dim,
-            start,
-            start,
+            first_row,
             tokens,
         )
         .unwrap();
@@ -151,8 +171,7 @@ fn heads_are_prepared(
             prepare,
             &mut got,
             dim,
-            start,
-            start,
+            first_row,
             tokens,
         )
         .unwrap();
@@ -169,11 +188,16 @@ fn heads_are_prepared(
 }
 
 /// The pooled key of each block a pass completes: the mean of its rows' index keys, normed and
-/// turned by the block's first position.
+/// turned by where the block's first token stands.
 #[test]
 fn blocks_pool_their_rows_normed_and_turned() {
-    for kernels in KERNELS.each() {
+    let both = [Places::Line(7), pictured()];
+    for (kernels, places) in KERNELS
+        .each()
+        .flat_map(|k| both.iter().map(move |p| (k, p)))
+    {
         let gpu = kernels.gpu;
+        let standing = Standing::new(gpu, places.clone()).unwrap();
         let (dim, rope_dim, ratio, rows) = (128, 64, 4, 43);
         let raw = rounded(&values(12, rows * dim, 2.0));
         let weight = values(13, dim, 1.5);
@@ -191,7 +215,8 @@ fn blocks_pool_their_rows_normed_and_turned() {
                 let share = *m / ratio as f32;
                 *m = share;
             }
-            let key = prepared(&mean, &weight, rope_dim, 1e4, b * ratio);
+            let stands = place(places, b - first, ratio);
+            let key = prepared(&mean, &weight, rope_dim, 1e4, stands);
             want[b * dim..][..dim].copy_from_slice(&key);
         }
         let weight_on = gpu.upload(&weight).unwrap();
@@ -199,6 +224,7 @@ fn blocks_pool_their_rows_normed_and_turned() {
             norm: Some(&weight_on),
             rope_dim,
             rope_base: 1e4,
+            at: standing.at(),
             eps: 1e-6,
         };
         let mut got = gpu.zeros(want.len()).unwrap();

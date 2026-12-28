@@ -134,13 +134,12 @@ fn the_models_metadata_reads_as_its_shape() {
     assert_eq!((ple.offsets[1], ple.buckets[15]), (10_000_000, 10_000_019));
 }
 
-/// Reading the model's settings leaves unread only what the engine does not act on.
+/// The engine acts on each of the model's settings, so that none is told as unread.
 #[test]
-fn settings_nothing_acts_on_stay_unread() {
+fn every_setting_is_read() {
     let metadata = qwen4(&[]);
     Config::from_metadata(&metadata).unwrap();
-    let unread = metadata.unread("qwen4exp.");
-    assert_eq!(unread, ["qwen4exp.rope.dimension_sections"]);
+    assert_eq!(metadata.unread("qwen4exp."), [""; 0]);
 }
 
 /// The layer after the trunk is the next-token layer, read apart from the trunk's layers; a model
@@ -236,6 +235,7 @@ fn shapes_the_engine_does_not_run_are_named() {
         ("attention.causal", Value::Bool(false)),
         ("rope.scaling.type", named("linear")),
         ("rope.scaling.factor", Value::F32(2.0)),
+        ("rope.dimension_sections", u32s(&[16, 8, 8, 0])),
         ("attention.compress_ratios", u32s(&ratios)),
         ("attention.indexer.top_k", Value::U32(3)),
         ("nextn_predict_layers", Value::String("one".into())),

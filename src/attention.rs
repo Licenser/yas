@@ -1,6 +1,7 @@
 //! Attention over grouped heads that any model runs: its heads made ready, the blocks of rows each
 //! token picks, and the attention of the queries over their keys and values.
 
+pub mod at;
 pub mod bytes;
 pub mod fours;
 pub mod kept;
@@ -14,6 +15,7 @@ use crate::gpu::{
 };
 use crate::products::{Written, WrittenAt};
 use crate::rows::{blocks, int};
+use at::At;
 use half::f16;
 use std::ffi::CStr;
 
@@ -347,6 +349,8 @@ pub struct Prepare<'w> {
     pub norm: Option<&'w Slice<f32>>,
     pub rope_dim: usize,
     pub rope_base: f32,
+    /// Where the tokens stand.
+    pub at: At<'w>,
     pub eps: f32,
 }
 
@@ -409,7 +413,7 @@ impl<'g> AttentionKernels<'g> {
     }
 
     /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, as f16 into `to`
-    /// from row `first_row` on, `heads` a row, prepared as `prepare` says for positions from `start`.
+    /// from row `first_row` on, `heads` a row, prepared as `prepare` says.
     ///
     /// # Errors
     ///
@@ -427,11 +431,10 @@ impl<'g> AttentionKernels<'g> {
         to: &mut Slice<f16>,
         head_dim: usize,
         first_row: usize,
-        start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads;
-        let rows = [head_dim, first_row, start, tokens];
+        let rows = [head_dim, first_row, tokens];
         self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
     }
 
@@ -453,11 +456,10 @@ impl<'g> AttentionKernels<'g> {
         to: &mut Slice<u8>,
         head_dim: usize,
         first_row: usize,
-        start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads_bytes;
-        let rows = [head_dim, first_row, start, tokens];
+        let rows = [head_dim, first_row, tokens];
         let to = (to, bytes::head_bytes(head_dim));
         self.prepare_into(function, from, layout, prepare, to, rows)
     }
@@ -480,16 +482,15 @@ impl<'g> AttentionKernels<'g> {
         to: &mut Slice<f32>,
         head_dim: usize,
         first_row: usize,
-        start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads_f32;
-        let rows = [head_dim, first_row, start, tokens];
+        let rows = [head_dim, first_row, tokens];
         self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
     }
 
-    /// Launches `function`, a kernel of `prepare_heads_into`, with `[head_dim, first_row, start,
-    /// tokens]`, into a buffer in which a head takes `width` elements.
+    /// Launches `function`, a kernel of `prepare_heads_into`, with `[head_dim, first_row, tokens]`,
+    /// into a buffer in which a head takes `width` elements.
     fn prepare_into<T: DeviceRepr>(
         &self,
         function: &Function,
@@ -497,7 +498,7 @@ impl<'g> AttentionKernels<'g> {
         layout: HeadsIn,
         prepare: Prepare,
         (to, width): (&mut Slice<T>, usize),
-        [head_dim, first_row, start, tokens]: [usize; 4],
+        [head_dim, first_row, tokens]: [usize; 3],
     ) -> Result<(), GpuError> {
         assert!(
             head_dim.is_multiple_of(32) && head_dim <= MOST_HEAD,
@@ -516,7 +517,6 @@ impl<'g> AttentionKernels<'g> {
             head_dim,
             rope_dim,
             first_row,
-            start,
         ] = [
             layout.stride,
             layout.offset,
@@ -525,9 +525,9 @@ impl<'g> AttentionKernels<'g> {
             head_dim,
             prepare.rope_dim,
             first_row,
-            start,
         ]
         .map(int);
+        let (start, places) = prepare.at.arguments(tokens);
         let mut launch = self.gpu.launcher(function);
         launch.arg(from).arg(&stride).arg(&offset).arg(&from_heads);
         // A null weight leaves the heads unnormed.
@@ -539,8 +539,9 @@ impl<'g> AttentionKernels<'g> {
             .arg(&rope_dim)
             .arg(&prepare.rope_base)
             .arg(&first_row)
-            .arg(&start)
-            .arg(&prepare.eps);
+            .arg(&start);
+        or_null(&mut launch, places);
+        launch.arg(&prepare.eps);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (dim(tokens), dim(layout.heads.div_ceil(PREPARED)), 1),
@@ -556,7 +557,7 @@ impl<'g> AttentionKernels<'g> {
 
     /// The pooled index keys of the `count` blocks from `first` into their rows of `blocks`: each
     /// the mean of its `ratio` rows of `raw`, which starts with theirs, `head_dim` f16 a row,
-    /// prepared as `prepare` says for the block's first position.
+    /// prepared as `prepare` says for where the block's first token stands.
     ///
     /// # Errors
     ///
@@ -585,15 +586,15 @@ impl<'g> AttentionKernels<'g> {
         }
         let [head_dim, ratio, first, rope_dim] =
             [head_dim, ratio, first, prepare.rope_dim].map(int);
+        let (start, places) = prepare.at.arguments(count);
         let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
         or_null(&mut launch, prepare.norm);
         launch.arg(blocks).arg(&head_dim).arg(&ratio).arg(&first);
-        launch
-            .arg(&rope_dim)
-            .arg(&prepare.rope_base)
-            .arg(&prepare.eps);
+        launch.arg(&rope_dim).arg(&prepare.rope_base).arg(&start);
+        or_null(&mut launch, places);
+        launch.arg(&prepare.eps);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(count).expect("blocks fit in u32"), 1, 1),
             block_dim: (32, 1, 1),
