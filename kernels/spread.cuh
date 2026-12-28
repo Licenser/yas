@@ -1085,8 +1085,10 @@ struct SpreadRowToStreams : SpreadRow<Levels> {
 SPREAD_ROW(q2_k, Q2KLevels)
 SPREAD_ROW(q3_k, Q3KLevels)
 SPREAD_ROW(q4_k, Q4KLevels)
-// TODO: a form by `Q5KPlainLevels`, for yas to time: up to 1.2 us less a launch of a few tokens on an A40 (DeepSeek).
 SPREAD_ROW(q5_k, Q5KLevels)
+// A first chunk ahead by loads that leave it to the L2 how much it fetches, for yas to time.
+// TODO: `SPREAD_ROW` by them too: 0.2 us less of 227 a layer of Flash-Next, 0.6 of 25 for 16 experts of Qwen4-35B (A40).
+SPREAD_SAME_TOKENS(ahead_plain_q5_k, Q5KPlainLevels, true)
 SPREAD_ROW(q6_k, Q6KLevels)
 SPREAD_ROW(q8_0, Q8_0Levels)
 SPREAD_ROW(q8_f32, Q8F32Levels)

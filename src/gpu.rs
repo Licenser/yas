@@ -511,9 +511,9 @@ pub struct Gpu {
     api: Api,
     /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
     products: Vec<Product<Kernel>>,
-    /// What adds a few tokens' products with a matrix of each type to their streams, the tokens staged first or a chunk
-    /// decoded before, each loaded with its first launch.
-    streams: Vec<[OnceLock<Kernel>; 2]>,
+    /// What adds a few tokens' products with a matrix of each type to their streams, by the place of [`Choice::FirstChunk`]'s
+    /// way among its ways, each loaded with its first launch.
+    streams: Vec<[OnceLock<Kernel>; 3]>,
     /// [`Backend::in_bulk`] of each type, at its place in [`WeightType::ALL`].
     bulk: Vec<Option<BulkRows<Kernel>>>,
     /// What multiplies a prompt's experts with a few tokens each.

@@ -654,7 +654,9 @@ impl Gpu {
             .one_row_spread(&[matrix], tokens)
             .expect("a type that spreads");
         let entry = kernels.same_in(way).streams;
-        let slot = &self.streams[matrix.row_type() as usize][usize::from(way == Way::ChunkFirst)];
+        let place = Way::FIRST_CHUNK.iter().position(|&first| first == way);
+        let slot =
+            &self.streams[matrix.row_type() as usize][place.expect("a way of these kernels")];
         if let Some(kernel) = slot.get() {
             return Ok(kernel);
         }

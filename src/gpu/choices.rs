@@ -37,6 +37,7 @@ pub enum Choice {
         columns: u32,
     },
     /// Launches that spread the rows of matrices reading one run of tokens, a warp to a row, `rows` of them all.
+    // TODO: one choice for launches beside each other: Flash-Next's gate or read by another kernel alone costs 4 to 5 us a layer.
     FirstChunk {
         #[serde(rename = "type")]
         kind: Kind,
@@ -229,6 +230,8 @@ pub enum Way {
     /// The tokens staged before the rows decode, or each warp's first chunk decoded before that.
     TokensFirst,
     ChunkFirst,
+    /// The latter by plain loads, of a type whose others load whole lines of the L2.
+    PlainChunkFirst,
     /// A row's words loaded one at a time, or 8 bytes at a time.
     ByWords,
     #[serde(rename = "by_8_bytes")]
@@ -340,6 +343,10 @@ pub enum Way {
 }
 
 impl Way {
+    /// The ways of [`Choice::FirstChunk`].
+    pub(super) const FIRST_CHUNK: [Self; 3] =
+        [Self::TokensFirst, Self::ChunkFirst, Self::PlainChunkFirst];
+
     /// Those of blocks of up to so many warps, the most first.
     // TODO: 16 warps too: Mistral 5 Nano's passes of 2 and 3 tokens 247 and 191 us less on an RTX 2080 Ti, more on an A40.
     pub(super) const MOST_WARPS: [Self; 3] =
@@ -443,7 +450,7 @@ impl Choice {
         match self {
             Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread, Way::InBulk],
             Self::SpreadBlocks { .. } | Self::BlocksBeside { .. } => &Way::MOST_WARPS,
-            Self::FirstChunk { .. } => &[Way::TokensFirst, Way::ChunkFirst],
+            Self::FirstChunk { .. } => &Way::FIRST_CHUNK,
             Self::SpreadLoads { .. } => &[Way::ByWords, Way::By8Bytes],
             Self::StreamRead { .. } => &[
                 Way::ByRows,

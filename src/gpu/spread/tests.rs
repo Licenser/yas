@@ -577,6 +577,7 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
                         (Way::WarpARow, Way::TokensFirst),
                         (Way::Spread, Way::TokensFirst),
                         (Way::Spread, Way::ChunkFirst),
+                        (Way::Spread, Way::PlainChunkFirst),
                     ] {
                         for all in [on[0].rows(), on.iter().map(|matrix| matrix.rows()).sum()] {
                             gpu.first_chunk_in(first, on[0], all, count);

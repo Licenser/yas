@@ -2133,6 +2133,8 @@ pub(crate) struct SpreadRow<K = Entry> {
     pub(crate) same: SameTokens<K>,
     /// The same, each warp's first chunk decoded before its block stages the tokens.
     pub(crate) ahead: SameTokens<K>,
+    /// These by plain loads, of a type whose others load whole lines of the L2.
+    pub(crate) ahead_plain: Option<SameTokens<K>>,
 }
 
 impl SpreadRow {
@@ -2145,6 +2147,7 @@ impl SpreadRow {
             row: load(self.row)?,
             same: self.same.load(&load)?,
             ahead: self.ahead.load(&load)?,
+            ahead_plain: self.ahead_plain.map(|same| same.load(&load)).transpose()?,
         })
     }
 }
@@ -2251,7 +2254,19 @@ use few_bit;
 /// The [`SpreadRow`] of `$kind` in the module `$matrix`.
 #[cfg(feature = "cuda")]
 macro_rules! spread_row {
+    ($matrix:ident, Q5_K) => {
+        crate::backend::SpreadRow {
+            ahead_plain: Some(crate::backend::SameTokens {
+                one_row: $matrix::INT8_SPREAD_ONE_ROW_AHEAD_PLAIN_Q5_K,
+                streams: $matrix::INT8_SPREAD_STREAMS_AHEAD_PLAIN_Q5_K,
+            }),
+            ..crate::backend::spread_row!(all $matrix, Q5_K)
+        }
+    };
     ($matrix:ident, $kind:ident) => {
+        crate::backend::spread_row!(all $matrix, $kind)
+    };
+    (all $matrix:ident, $kind:ident) => {
         pastey::paste! {
             crate::backend::SpreadRow {
                 row: $matrix::[<INT8_SPREAD_ $kind>],
@@ -2263,6 +2278,7 @@ macro_rules! spread_row {
                     one_row: $matrix::[<INT8_SPREAD_ONE_ROW_AHEAD_ $kind>],
                     streams: $matrix::[<INT8_SPREAD_STREAMS_AHEAD_ $kind>],
                 },
+                ahead_plain: None,
             }
         }
     };

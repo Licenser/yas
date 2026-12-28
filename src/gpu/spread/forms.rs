@@ -42,6 +42,7 @@ impl SpreadRow<Kernel> {
     pub(crate) fn same_in(&self, way: Way) -> &SameTokens<Kernel> {
         match way {
             Way::ChunkFirst => &self.ahead,
+            Way::PlainChunkFirst => self.ahead_plain.as_ref().unwrap_or(&self.ahead),
             _ => &self.same,
         }
     }
@@ -57,8 +58,11 @@ impl Gpu {
         tokens: usize,
         launch: impl FnOnce(Way) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
+        let kernels = self.one_row_spread(&[like], tokens);
+        let plain = kernels.is_some_and(|(kernels, _)| kernels.ahead_plain.is_some());
+        let runs = |way| way != Way::PlainChunkFirst || plain;
         let choice = Choice::first_chunk(like, rows);
-        self.choose(choice, tokens, Way::TokensFirst, |_| true, launch)
+        self.choose(choice, tokens, Way::TokensFirst, runs, launch)
     }
 
     /// Has launches of `rows` rows like `like`'s with `tokens` tokens take `way` of [`Gpu::one_row_spread`]'s kernels.

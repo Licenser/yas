@@ -434,7 +434,7 @@ proptest! {
         cols in (1_usize..17).prop_map(|n| 256 * n),
         copies in 1_usize..9,
         rank in 1_usize..40,
-        first in select(vec![Way::TokensFirst, Way::ChunkFirst]),
+        first in select(vec![Way::TokensFirst, Way::ChunkFirst, Way::PlainChunkFirst]),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
