@@ -595,12 +595,36 @@ impl<'g> Kernels<'g> {
         copies: usize,
         rows: Option<&mut Slice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
+        let choice = Choice::StreamMix {
+            streams: int(copies).cast_unsigned(),
+            columns: int(dim).cast_unsigned(),
+        };
+        let (tokens, both) = (normed.len() / (dim * copies), |_| true);
+        (self.gpu).choose(choice, tokens, Way::StreamsAhead, both, |way| {
+            self.hyper_mix_by(way, normed, gates, dim, copies, rows)
+        })
+    }
+
+    /// [`Kernels::hyper_mix`] by the kernel for `way`.
+    fn hyper_mix_by(
+        &self,
+        way: Way,
+        normed: &Slice<f32>,
+        gates: &Slice<f32>,
+        dim: usize,
+        copies: usize,
+        rows: Option<&mut Slice<u8>>,
+    ) -> Result<Buffer<f32>, GpuError> {
         assert_eq!(normed.len(), gates.len(), "a gate a value");
         let tokens = normed.len() / (dim * copies);
+        let kernel = match way {
+            Way::StreamsInTurn => &self.functions.hyper_mix,
+            _ => &self.functions.hyper_mix_ahead,
+        };
         // SAFETY: the kernel writes every value.
         let mut mixed = unsafe { self.gpu.unwritten::<f32>(tokens * dim) }?;
         let sizes = [dim, copies, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.functions.hyper_mix);
+        let mut launch = self.gpu.launcher(kernel);
         launch.arg(normed).arg(gates).arg(&mut mixed);
         for size in &sizes {
             launch.arg(size);

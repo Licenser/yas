@@ -676,6 +676,7 @@ group! {
     Qwen4 in qwen4 {
         hyper_low,
         hyper_mix,
+        hyper_mix_ahead,
         hyper_write,
         hyper_write_parts,
         hyper_write_parts_gating,

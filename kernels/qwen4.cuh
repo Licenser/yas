@@ -43,26 +43,73 @@ extern "C" __global__ void hyper_low_half(const float* __restrict__ projected, _
     }
 }
 
+// The sum over a value's `copies` streams, the first at `at` of `normed` and each `dim` further, of the value gated by the
+// sigmoid of its place in `gates`.
+__device__ __forceinline__ float mix_in_turn(const float* __restrict__ normed, const float* __restrict__ gates,
+                                             size_t at, int dim, int copies) {
+    float sum = 0.0f;
+    for (int c = 0; c < copies; ++c) {
+        const size_t copy = at + static_cast<size_t>(c) * dim;
+        sum += normed[copy] * sigmoid(gates[copy]);
+    }
+    return sum;
+}
+
+// Copies that mix_ahead loads before it sums them.
+constexpr int COPIES_AHEAD = 4;
+
+// mix_in_turn with COPIES_AHEAD copies on their way at once: a load under a condition of its own stays where it stands,
+// ptxas moves others down to their use.
+__device__ __forceinline__ float mix_ahead(const float* __restrict__ normed, const float* __restrict__ gates, size_t at,
+                                           int dim, int copies) {
+    float sum = 0.0f;
+    for (int first = 0; first < copies; first += COPIES_AHEAD) {
+        float values[COPIES_AHEAD], its_gates[COPIES_AHEAD];
+#pragma unroll
+        for (int k = 0; k < COPIES_AHEAD; ++k) {
+            const bool here = first + k < copies;
+            const size_t copy = at + static_cast<size_t>(first + k) * dim;
+            values[k] = here ? normed[copy] : 0.0f;
+            its_gates[k] = here ? gates[copy] : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < COPIES_AHEAD; ++k) {
+            if (first + k < copies) {
+                sum += values[k] * sigmoid(its_gates[k]);
+            }
+        }
+    }
+    return sum;
+}
+
 // The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the normed
-// stream `normed` gated by the sigmoid of `gates`; unless `rows` is null, the token's int8 row goes there, `dim` a
-// multiple of 32. A thread a value.
-// TODO: load the four copies and their gates together: 1.5 to 6% less a launch up to 32 tokens on an A40 and an RTX 2080 Ti.
-extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const float* __restrict__ gates,
-                                     float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows) {
+// stream `normed` gated by the sigmoid of `gates`, whose sum is `sum_of` a value's; unless `rows` is null, the token's
+// int8 row goes there, `dim` a multiple of 32. A thread a value.
+__device__ __forceinline__ void mix_streams(float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows,
+                                            const auto& sum_of) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < static_cast<size_t>(tokens) * dim) {
         const size_t token = i / dim, j = i % dim;
-        float sum = 0.0f;
-        for (int c = 0; c < copies; ++c) {
-            const size_t at = (token * copies + c) * dim + j;
-            sum += normed[at] * sigmoid(gates[at]);
-        }
-        const float value = sum / copies;
+        const float value = sum_of(token * copies * dim + j) / copies;
         mixed[i] = value;
         if (rows != nullptr) {
             round_group(value, rows + token * int8_row_bytes(dim), dim, static_cast<int>(j) / 32, threadIdx.x % 32);
         }
     }
+}
+
+// mix_streams by mix_in_turn, with a body of its own for the 4 copies that the models have.
+extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const float* __restrict__ gates,
+                                     float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows) {
+    mix_streams(mixed, dim, copies, tokens, rows, [&](size_t at) {
+        return copies == 4 ? mix_in_turn(normed, gates, at, dim, 4) : mix_in_turn(normed, gates, at, dim, copies);
+    });
+}
+
+// mix_streams by mix_ahead.
+extern "C" __global__ void hyper_mix_ahead(const float* __restrict__ normed, const float* __restrict__ gates,
+                                           float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows) {
+    mix_streams(mixed, dim, copies, tokens, rows, [&](size_t at) { return mix_ahead(normed, gates, at, dim, copies); });
 }
 
 // A stream's value as norm_rows leaves it, by the `factor` of its norm and its weight `scale`.

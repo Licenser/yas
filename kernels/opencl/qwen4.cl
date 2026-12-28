@@ -24,26 +24,61 @@ KERNEL void hyper_low(__global const float* restrict projected, __global float* 
     }
 }
 
-// The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the
-// normed stream `normed` gated by the sigmoid of `gates`; unless `rows` is null, the token's int8 row goes there,
-// `dim` a multiple of 32. A thread a value.
-KERNEL void hyper_mix(__global const float* restrict normed, __global const float* restrict gates,
-                      __global float* restrict mixed, int dim, int copies, int tokens, __global uchar* rows) {
-    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
-    if (i < (size_t)tokens * dim) {
-        const size_t token = i / dim, j = i % dim;
-        float sum = 0.0f;
-        for (int c = 0; c < copies; ++c) {
-            const size_t at = (token * copies + c) * dim + j;
-            sum += normed[at] * sigmoid(gates[at]);
+// The sum over a value's `copies` streams, the first at `at` of `normed` and each `dim` further, of the value gated by
+// the sigmoid of its place in `gates`.
+inline float mix_in_turn(__global const float* restrict normed, __global const float* restrict gates, size_t at, int dim,
+                         int copies) {
+    float sum = 0.0f;
+    for (int c = 0; c < copies; ++c) {
+        const size_t copy = at + (size_t)c * dim;
+        sum += normed[copy] * sigmoid(gates[copy]);
+    }
+    return sum;
+}
+
+// Copies that mix_ahead loads before it sums them.
+#define COPIES_AHEAD 4
+
+// mix_in_turn with COPIES_AHEAD copies on their way at once.
+inline float mix_ahead(__global const float* restrict normed, __global const float* restrict gates, size_t at, int dim,
+                       int copies) {
+    float sum = 0.0f;
+    for (int first = 0; first < copies; first += COPIES_AHEAD) {
+        float values[COPIES_AHEAD], its_gates[COPIES_AHEAD];
+        for (int k = 0; k < COPIES_AHEAD; ++k) {
+            const bool here = first + k < copies;
+            const size_t copy = at + (size_t)(first + k) * dim;
+            values[k] = here ? normed[copy] : 0.0f;
+            its_gates[k] = here ? gates[copy] : 0.0f;
         }
-        const float value = sum / copies;
-        mixed[i] = value;
-        if (rows != 0) {
-            round_group(value, rows + token * int8_row_bytes(dim), dim, (int)j / 32, LANE);
+        for (int k = 0; k < COPIES_AHEAD; ++k) {
+            if (first + k < copies) {
+                sum += values[k] * sigmoid(its_gates[k]);
+            }
         }
     }
+    return sum;
 }
+
+// The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the
+// normed stream `normed` gated by the sigmoid of `gates`, whose sum is `sum_of` a value's; unless `rows` is null, the
+// token's int8 row goes there, `dim` a multiple of 32. A thread a value.
+#define HYPER_MIX(name, sum_of)                                                                                    \
+    KERNEL void name(__global const float* restrict normed, __global const float* restrict gates,                  \
+                     __global float* restrict mixed, int dim, int copies, int tokens, __global uchar* rows) {      \
+        const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;                                            \
+        if (i < (size_t)tokens * dim) {                                                                            \
+            const size_t token = i / dim, j = i % dim;                                                             \
+            const float value = sum_of(normed, gates, token * copies * dim + j, dim, copies) / copies;             \
+            mixed[i] = value;                                                                                      \
+            if (rows != 0) {                                                                                       \
+                round_group(value, rows + token * int8_row_bytes(dim), dim, (int)j / 32, LANE);                    \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+HYPER_MIX(hyper_mix, mix_in_turn)
+HYPER_MIX(hyper_mix_ahead, mix_ahead)
 
 // The most copies of the streams a single token's read or write in one launch takes.
 #define MOST_COPIES 8

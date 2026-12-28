@@ -28,6 +28,9 @@ use std::sync::LazyLock;
 #[cfg(feature = "arc")]
 use std::sync::atomic::Ordering;
 
+/// The ways of a mix of streams.
+const MIXES: [Way; 2] = [Way::StreamsAhead, Way::StreamsInTurn];
+
 /// The kernels on a GPU of each architecture.
 static KERNELS: LazyLock<Each<Kernels<'static>>> =
     LazyLock::new(|| Each::new(|gpu| Kernels::new(gpu).unwrap()));
@@ -56,9 +59,11 @@ fn floats(gpu: &'static Gpu, buffer: &Slice<f32>) -> Vec<f32> {
 /// output to each stream weighted by twice the sigmoid of the stream's injection over the copies.
 #[test]
 fn hyper_connections_read_and_write_as_on_the_host() {
-    for kernels in KERNELS.each() {
+    for (kernels, copies) in
+        (KERNELS.each()).flat_map(|kernels| [3, 4, 5].map(|copies| (kernels, copies)))
+    {
         let gpu = kernels.gpu;
-        let (tokens, copies, dim, rank) = (3, 4, 64, 8);
+        let (tokens, dim, rank) = (3, 64, 8);
         let stride = rank + copies;
         let streams = values(1, tokens * copies * dim, 3.0);
         let weight = values(2, copies * dim, 1.5);
@@ -105,10 +110,13 @@ fn hyper_connections_read_and_write_as_on_the_host() {
             }
         }
         let normed_on = gpu.upload(&normed).unwrap();
-        let got = kernels
-            .hyper_mix(&normed_on, &gpu.upload(&gates).unwrap(), dim, copies, None)
-            .unwrap();
-        assert_close(&floats(gpu, &got), &mixed, 1e-5, "mixed");
+        let gates_on = gpu.upload(&gates).unwrap();
+        for way in MIXES {
+            let got = kernels
+                .hyper_mix_by(way, &normed_on, &gates_on, dim, copies, None)
+                .unwrap();
+            assert_close(&floats(gpu, &got), &mixed, 1e-5, "mixed");
+        }
 
         let mut written = streams.clone();
         for (i, value) in written.iter_mut().enumerate() {
@@ -243,12 +251,16 @@ proptest! {
         prop_assert_eq!(got, want, "bottleneck rows");
 
         let gates = gpu.upload(&values(seed ^ 3, tokens * copies * dim, 4.0)).unwrap();
-        let mut rows = int8_rows(gpu, tokens * dim, dim);
-        let mixed = kernels.hyper_mix(normed.floats(), &gates, dim, copies, Some(&mut *rows)).unwrap();
-        let alone = kernels.hyper_mix(normed.floats(), &gates, dim, copies, None).unwrap();
-        prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats");
-        let (got, want) = rows_and_rounded(gpu, &mixed, &rows, dim);
-        prop_assert_eq!(got, want, "mixed rows");
+        let mix = |way, rows: Option<&mut Slice<u8>>| kernels.hyper_mix_by(way, normed.floats(), &gates, dim, copies, rows).unwrap();
+        let alone = mix(Way::StreamsInTurn, None);
+        prop_assert_eq!(bits(&mix(Way::StreamsAhead, None)), bits(&alone), "mixed ahead");
+        for way in MIXES {
+            let mut rows = int8_rows(gpu, tokens * dim, dim);
+            let mixed = mix(way, Some(&mut *rows));
+            prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats, {:?}", way);
+            let (got, want) = rows_and_rounded(gpu, &mixed, &rows, dim);
+            prop_assert_eq!(got, want, "mixed rows, {:?}", way);
+        }
     }
 }
 
