@@ -432,6 +432,18 @@ fn an_image_encoder_goes_with_its_model() {
     }
     let (alone, _) = Opened::open(&path(&seeing), nothing(), &Arc::default()).unwrap();
     assert!(alone.sight().is_none());
+
+    // The encoder in the model's own file, which one of the wrong width does not keep from its text.
+    let architecture = Architecture::of(seeing.metadata()).unwrap();
+    let shown = |given: Option<u32>, own: u32| {
+        let given = given.map(|out| path(&tiny_for(out)));
+        let beside = architecture.shown_by(given.as_deref(), Some(tiny_for(own)));
+        beside.map(|beside| beside.map(|beside| beside.files.paths().next().unwrap().to_owned()))
+    };
+    assert!(shown(None, 256).unwrap().is_some());
+    assert_eq!(shown(None, 128).unwrap(), None);
+    assert!(shown(Some(256), 128).unwrap().is_some());
+    assert!(shown(Some(128), 256).is_err());
 }
 
 /// A model drafts with its own next-token layer where its files hold one, unless it is given a drafter. One whose

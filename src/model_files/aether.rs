@@ -4,7 +4,7 @@
 mod deepseek41;
 mod mistral5;
 
-use super::gguf::IDS;
+use super::gguf::{self, IDS};
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
@@ -72,6 +72,9 @@ const COPIES_VERSION: u32 = 1;
 const COPIES_HEADER: usize = 16;
 const COPY: usize = 160;
 const COPY_NAME: usize = 128;
+
+/// The section of an image encoder, a GGUF file as it is.
+const ENCODER: &str = "vision/mmproj";
 
 /// What is wrong with a file of Aether's.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -193,6 +196,10 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if rounded.is_some() {
         read.push(COPIES.to_owned());
     }
+    let encoder = encoder(&sections);
+    if encoder.is_some() {
+        read.push(ENCODER.to_owned());
+    }
     let template = template(&sections, &meta.gguf_kv)?;
     let architecture = meta.gguf_kv.get("general.architecture");
     let architecture = architecture.and_then(Json::as_str).map(str::to_owned);
@@ -216,6 +223,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         metadata: settings.into_iter().collect(),
         tensors,
         rounded: rounded.unwrap_or_default(),
+        encoder: encoder.map(Box::new),
         part: None,
     })
 }
@@ -242,6 +250,19 @@ fn template<'a>(
     })
 }
 
+/// The settings and tensors of the image encoder in `sections`, if one is there that yas can read.
+fn encoder(sections: &Sections) -> Option<Header> {
+    let lies = sections.find(ENCODER)?;
+    let read = gguf::parse(&sections.file[lies.clone()]);
+    let mut header = read
+        .inspect_err(|err| tracing::warn!("cannot read the file's image encoder: {err}"))
+        .ok()?;
+    for tensor in &mut header.tensors {
+        tensor.bytes = lies.start + tensor.bytes.start..lies.start + tensor.bytes.end;
+    }
+    Some(header)
+}
+
 /// Says in the log which sections besides those in `read` the file has.
 fn tell_unread(sections: &Sections, read: &[String]) {
     let names = sections.named.iter().map(|(name, _)| *name);
@@ -251,7 +272,7 @@ fn tell_unread(sections: &Sections, read: &[String]) {
     if !unread.is_empty() {
         // A load opens the file once for its settings and once for its tensors.
         static TOLD: Once = Once::new();
-        // TODO: read those for drafts, vision and the cache's scales.
+        // TODO: read those for drafts and the cache's scales.
         TOLD.call_once(|| tracing::warn!("sections yas does not read: {}", unread.join(", ")));
     }
 }

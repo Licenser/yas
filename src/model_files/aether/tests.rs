@@ -1,12 +1,14 @@
 use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
 use crate::chat::{MISTRAL5, QWEN4};
-use crate::model_files::fixture::{Spec, spec};
+use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
 use crate::quant::dequantize;
 use crate::quant::fixture::{drawn_interleaved, drawn_packed};
 use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
+use crate::vision::config::Config;
+use crate::vision::fixture::tiny;
 use half::f16;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -309,6 +311,40 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
             "{len} bytes: {cut:?}"
         );
     }
+}
+
+/// The image encoder in a file comes with its own settings and tensors, apart from the model's. A file whose encoder is
+/// damaged gives the model alone.
+#[test]
+fn a_file_brings_its_image_encoder() {
+    let encoder = tiny();
+    let (settings, tensors) = parts(&encoder);
+    let written = gguf(&settings, &tensors);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seeing.aether");
+    let open = |section: &[u8]| {
+        let (mut sections, tensors) = model();
+        sections.push(("vision/mmproj".to_owned(), section.to_vec()));
+        fs::write(&path, file(&sections)).unwrap();
+        let model = ModelFiles::open(&path).unwrap();
+        assert!(tensors.iter().all(|own| model.tensor(&own.name).is_some()));
+        assert!(model.tensor("v.patch_embd.weight").is_none());
+        model
+    };
+    let mut model = open(&written);
+    let held = model.take_encoder().unwrap();
+    assert!(model.take_encoder().is_none());
+    let sizes = [&held, &encoder].map(|files| Config::from_metadata(files.metadata()).unwrap());
+    assert_eq!(sizes[0], sizes[1]);
+    for tensor in &tensors {
+        let got = held.tensor(&tensor.name).unwrap();
+        assert_eq!(
+            (got.kind, got.shape.dims()),
+            (tensor.kind, &tensor.dims[..])
+        );
+        assert_eq!(*got.bytes(), tensor.data, "{}", tensor.name);
+    }
+    assert!(open(&written[..written.len() / 2]).take_encoder().is_none());
 }
 
 /// A head of 8-bit rows holds each level times the scale of its row, and is refused where its scales are of

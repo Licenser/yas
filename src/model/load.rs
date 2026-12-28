@@ -104,12 +104,30 @@ enum Architecture {
     NemoChonk(nemochonk::config::Config),
 }
 
-/// The file of an image encoder beside a model, which was looked through as the model was opened.
+/// An image encoder beside a model, which was looked through as the model was opened.
 struct Beside {
     files: ModelFiles,
     config: vision::config::Config,
     /// The token of the model that stands for each row of a picture.
     token: TokenId,
+}
+
+impl Beside {
+    /// The image encoder in `files` for a model whose rows have `dim` values, `token` standing for each of a picture.
+    fn of(files: ModelFiles, dim: usize, token: TokenId) -> Result<Self, LoadError> {
+        let encoder = vision::Encoder::open(&files);
+        let encoder = encoder.map_err(|err| LoadError::weights("image encoder", &files, err))?;
+        let config = encoder.config;
+        if config.out != dim {
+            let out = config.out;
+            return Err(LoadError::EncoderWidth { out, dim });
+        }
+        Ok(Self {
+            files,
+            config,
+            token,
+        })
+    }
 }
 
 /// Reads an architecture's settings.
@@ -308,27 +326,28 @@ impl Architecture {
         })
     }
 
-    /// The image encoder in the file at `path`, if one is given and the model can be shown pictures.
-    fn shown_by(&self, path: Option<&Path>) -> Result<Option<Beside>, LoadError> {
+    /// The image encoder that shows the model pictures, where it can be shown any: the one in the file at `path`, if
+    /// one is given, or else the model's `own`.
+    fn shown_by(
+        &self,
+        path: Option<&Path>,
+        own: Option<ModelFiles>,
+    ) -> Result<Option<Beside>, LoadError> {
         let (dim, token) = match self {
             Self::Qwen4(config) => (config.dim, config.ple.picture),
             Self::DeepSeek(_) | Self::NemoChonk(_) => return Ok(None),
         };
-        let (Some(path), Some(token)) = (path, token) else {
+        let Some(token) = token else {
             return Ok(None);
         };
-        let files = ModelFiles::open(path).map_err(LoadError::EncoderFile)?;
-        let encoder = vision::Encoder::open(&files);
-        let encoder = encoder.map_err(|err| LoadError::weights("image encoder", &files, err))?;
-        let config = encoder.config;
-        if config.out != dim {
-            let out = config.out;
-            return Err(LoadError::EncoderWidth { out, dim });
+        if let Some(path) = path {
+            let files = ModelFiles::open(path).map_err(LoadError::EncoderFile)?;
+            return Beside::of(files, dim, token).map(Some);
         }
-        Ok(Some(Beside {
-            files,
-            config,
-            token,
+        let own = own.map(|files| Beside::of(files, dim, token));
+        Ok(own.and_then(|beside| {
+            let told = |err: &_| tracing::warn!("the model is shown no pictures: {err}");
+            beside.inspect_err(told).ok()
         }))
     }
 
@@ -670,7 +689,7 @@ impl Opened {
             }
             (None, _) => None,
         };
-        let encoder = architecture.shown_by(asked.mmproj.as_deref())?;
+        let encoder = architecture.shown_by(asked.mmproj.as_deref(), files.take_encoder())?;
         architecture = architecture.stored_as(&files);
         if let Some(loras) = &loras {
             loras.fit(&files)?;

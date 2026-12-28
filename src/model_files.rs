@@ -149,6 +149,8 @@ pub struct ModelFiles {
     /// Copies of some of its tensors, rounded to 8 bits, by their names.
     rounded: HashMap<String, Placed>,
     files: Vec<Mapped>,
+    /// The image encoder that lies in its file as a file of its own.
+    encoder: Option<Box<ModelFiles>>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
     /// The bytes of its tensors that loads copied elsewhere.
@@ -212,6 +214,11 @@ impl ModelFiles {
             let mut model = Self::empty(header.metadata);
             let copies = header.rounded.into_iter();
             model.rounded = copies.map(|tensor| tensor.placed(0)).collect();
+            if let Some(header) = header.encoder {
+                let mut encoder = Self::empty(header.metadata);
+                encoder.place(first.again(), header.tensors)?;
+                model.encoder = Some(Box::new(encoder));
+            }
             model.place(first, header.tensors)?;
             return Ok(model);
         };
@@ -266,6 +273,11 @@ impl ModelFiles {
                 Ok(model)
             }
         }
+    }
+
+    /// The image encoder that the model's file holds beside the model, which leaves it there.
+    pub fn take_encoder(&mut self) -> Option<Self> {
+        self.encoder.take().map(|encoder| *encoder)
     }
 
     /// The files, whose reads tell `progress` how far they have come; the reads of several models'
@@ -487,6 +499,7 @@ impl ModelFiles {
             tensors: Listing::default(),
             rounded: HashMap::new(),
             files: Vec::new(),
+            encoder: None,
             absent: None,
             copied: AtomicUsize::new(0),
             progress: Arc::default(),
@@ -557,6 +570,18 @@ impl Mapped {
             #[cfg(feature = "share-weights")]
             rounded_from: None,
         })
+    }
+
+    /// The same file for other tensors that lie in it.
+    fn again(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            map: Arc::clone(&self.map),
+            looked_in: AtomicBool::new(false),
+            _memory: None,
+            #[cfg(feature = "share-weights")]
+            rounded_from: None,
+        }
     }
 
     fn parse(&self) -> Result<Header, FileError> {
@@ -769,6 +794,8 @@ struct Header {
     tensors: Vec<Parsed>,
     /// Copies of some of the tensors, rounded to 8 bits.
     rounded: Vec<Parsed>,
+    /// The header of an image encoder that lies in the file as a file of its own.
+    encoder: Option<Box<Header>>,
     /// Which shard of a split it is, where it is one.
     part: Option<Part>,
 }
