@@ -1896,33 +1896,26 @@ __device__ __forceinline__ void hyper_read_routed_few(
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
 // with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds
-// a block's output, weighted by 2 sigmoid of the stream's injection, from `rank` on in `projected`, over `copies`.
-// TODO: a stream a lane: 0.02 ms a token less on Qwen4-35B in Q8_0, in Q5_K 0.18 and in Q4_K 0.1 on an RTX 2080 Ti (calculated).
+// a block's output, weighted by 2 sigmoid of the stream's injection, from `rank` on in `projected`, over `copies`. The
+// row's lanes, which all hold its sum, share out the streams.
 template <typename Levels>
 __device__ __forceinline__ void hyper_write_out(float* __restrict__ streams, const typename Levels::Block* w,
                                                 const uint8_t* x, const float* __restrict__ projected, int rows,
                                                 int cols, int copies, int rank) {
-    const int lanes = single_lanes(cols);
-    const int first = (blockIdx.x * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
-    const bool writes = threadIdx.x % lanes == 0 && first < rows;
-    // The row's streams and injections load while the product sums; their weights follow it.
-    float before[MOST_COPIES], injections[MOST_COPIES];
-#pragma unroll
-    for (int copy = 0; copy < MOST_COPIES; ++copy) {
-        const bool here = writes && copy < copies;
-        before[copy] = here ? streams[static_cast<size_t>(copy) * rows + first] : 0.0f;
-        injections[copy] = here ? projected[rank + copy] : 0.0f;
-    }
+    const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
+    const int own = (blockIdx.x * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
+    const bool writes = own < rows && lane < copies;
+    // A lane's first stream and injection load while the product sums.
+    float before = writes ? streams[static_cast<size_t>(lane) * rows + own] : 0.0f;
+    float injection = writes ? projected[rank + lane] : 0.0f;
     int row;
     const float sum = single_product<Levels>(w, x, rows, cols, blockIdx.x, row);
-    if (writes) {
-#pragma unroll
-        for (int copy = 0; copy < MOST_COPIES; ++copy) {
-            if (copy < copies) {
-                const float weight = 2.0f * sigmoid(injections[copy] / copies);
-                streams[static_cast<size_t>(copy) * rows + row] = before[copy] + sum * weight;
-            }
+    for (int copy = lane; writes && copy < copies; copy += lanes) {
+        if (copy != lane) {
+            before = streams[static_cast<size_t>(copy) * rows + own];
+            injection = projected[rank + copy];
         }
+        streams[static_cast<size_t>(copy) * rows + own] = before + sum * write_weight(injection, copies);
     }
 }
 

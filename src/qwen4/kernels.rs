@@ -1534,6 +1534,7 @@ impl<'g> Kernels<'g> {
     /// Whether [`Kernels::hyper_write_out`] adds a single token's products with `out` to its
     /// `copies` streams: of a type it has a kernel for, which the GPU multiplies a single token
     /// with in int8.
+    // TODO: have yas time the product and its write apart too: 24.5 us for 25.2 on an RTX 2080 Ti (Q5_K, 2,560 by 6,144).
     #[must_use]
     pub fn writes_out(&self, out: &GpuMatrix, copies: usize) -> bool {
         self.write_out(out.kind()).is_some() && self.gpu.takes_int8(out, 1) && copies <= MOST_COPIES

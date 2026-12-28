@@ -1222,31 +1222,27 @@ HYPER_READ_ROUTED(q6_k, Q6_K, q6_k, Q6_K, bf16, ushort, from_bf16)
 // Block `blockIdx.x` of `NAME_ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of
 // `w` with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as
 // hyper_write adds a block's output, weighted by 2 sigmoid of the stream's injection, from `rank` on in
-// `projected`, over `copies`.
+// `projected`, over `copies`. The row's lanes, which all hold its sum, share out the streams.
 #define HYPER_WRITE_OUT(name, NAME)                                                                                \
     KERNEL void hyper_write_out_##name(__global float* restrict streams, __global const Block_##name* w,           \
                                        __global const uchar* x, __global const float* restrict projected,          \
                                        int rows, int cols, int copies, int rank) {                                 \
         __local int4 staged[1];                                                                                    \
-        const int lanes = single_lanes(cols);                                                                      \
-        const int first = (blockIdx_x * NAME##_ROWS + threadIdx_x / 32) * (32 / lanes) + threadIdx_x % 32 / lanes; \
-        const bool writes = threadIdx_x % lanes == 0 && first < rows;                                              \
-        /* The row's streams and injections load while the product sums; their weights follow it. */              \
-        float before[MOST_COPIES], injections[MOST_COPIES];                                                        \
-        for (int copy = 0; copy < MOST_COPIES; ++copy) {                                                           \
-            const bool here = writes && copy < copies;                                                             \
-            before[copy] = here ? streams[(size_t)copy * rows + first] : 0.0f;                                     \
-            injections[copy] = here ? projected[rank + copy] : 0.0f;                                               \
-        }                                                                                                          \
+        const int lanes = single_lanes(cols), lane = threadIdx_x % lanes;                                          \
+        const int own = (blockIdx_x * NAME##_ROWS + threadIdx_x / 32) * (32 / lanes) + threadIdx_x % 32 / lanes;   \
+        const bool writes = own < rows && lane < copies;                                                           \
+        /* A lane's first stream and injection load while the product sums. */                                     \
+        float before = writes ? streams[(size_t)lane * rows + own] : 0.0f;                                         \
+        float injection = writes ? projected[rank + lane] : 0.0f;                                                  \
         int row;                                                                                                   \
         const float sum = single_product_##name(w, x, rows, cols, blockIdx_x, &row, staged);                       \
-        if (writes) {                                                                                              \
-            for (int copy = 0; copy < MOST_COPIES; ++copy) {                                                       \
-                if (copy < copies) {                                                                               \
-                    const float weight = 2.0f * sigmoid(injections[copy] / copies);                                \
-                    streams[(size_t)copy * rows + row] = before[copy] + sum * weight;                              \
-                }                                                                                                  \
+        for (int copy = lane; writes && copy < copies; copy += lanes) {                                            \
+            if (copy != lane) {                                                                                    \
+                before = streams[(size_t)copy * rows + own];                                                       \
+                injection = projected[rank + copy];                                                                \
             }                                                                                                      \
+            const float weight = 2.0f * sigmoid(injection / copies);                                               \
+            streams[(size_t)copy * rows + own] = before + sum * weight;                                            \
         }                                                                                                          \
     }
 

@@ -1,9 +1,9 @@
 #[cfg(feature = "arc")]
 use super::NORM_WARPS;
 use super::{
-    BlockOutput, Kernels, MoeParts, PERSIST_TOKENS, Persistent, Projections, ROUTE_SHAPE,
-    ReadShape, Reading, Route, RouteShape, RoutedRead, SharedGates, Sharing, Source, Write,
-    Written,
+    BlockOutput, Kernels, MOST_COPIES, MoeParts, PERSIST_TOKENS, Persistent, Projections,
+    ROUTE_SHAPE, ReadShape, Reading, Route, RouteShape, RoutedRead, SharedGates, Sharing, Source,
+    Write, Written,
 };
 use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 #[cfg(feature = "arc")]
@@ -369,10 +369,10 @@ proptest! {
     #[test]
     fn a_tokens_out_products_write_the_streams_as_hyper_write(
         architecture in architecture(),
-        kind in prop_oneof![Just(NumberFormat::Q8_0), Just(NumberFormat::Q4_K)],
+        kind in select(&[NumberFormat::Q8_0, NumberFormat::Q6_K, NumberFormat::Q5_K, NumberFormat::Q4_K][..]),
         dim in 1_usize..300,
         cols in (1_usize..17).prop_map(|n| 256 * n),
-        copies in 1_usize..5,
+        copies in 1..=MOST_COPIES,
         rank in 1_usize..40,
         seed in any::<u64>(),
     ) {
