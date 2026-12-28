@@ -4,11 +4,10 @@
 
 #include "matrix.cuh"
 
-// Each type's matrices by place in the table, and the tokens' int8 rows, rotated and plain; null for what it lacks.
+// Each place's matrix, its address with its type's place in the crate's `MIXED` in the low two bits, 0 for other types;
+// and the tokens' int8 rows, rotated and plain.
 struct MixedPicks {
-    const BlockS2_E8P* const* s2_e8p;
-    const BlockS3_K* const* s3_k;
-    const BlockMXFP4* const* mxfp4;
+    const uint64_t* table;
     const uint8_t* rotated;
     const uint8_t* plain;
 };
@@ -17,18 +16,16 @@ struct MixedPicks {
 template <bool ONE>
 __device__ __forceinline__ void mixed_products(const MixedPicks& from, const unsigned* picks, float* out, int rows,
                                                int cols, int x_stride, int per_row, int count, int span, int lanes) {
-    const int m = blockIdx.y, pick = m % count, place = m / count * span + picks[pick];
+    const int m = blockIdx.y, pick = m % count;
+    const uint64_t matrix = from.table[m / count * span + picks[pick]];
     int same[FEW_TOKENS];
     const int naming = ONE ? 1 : same_picks(picks, count, pick, same);
-    if (naming == 0) {
+    if (matrix == 0 || naming == 0) {
         return;
     }
     float* to = out + static_cast<size_t>(m - pick) * rows;
-    const auto multiplied = [&]<typename Levels>(const typename Levels::Block* const* table, const uint8_t* x) {
-        const typename Levels::Block* w = table == nullptr ? nullptr : table[place];
-        if (w == nullptr) {
-            return false;
-        }
+    const auto multiply = [&]<typename Levels>(const uint8_t* x) {
+        const auto* w = reinterpret_cast<const typename Levels::Block*>(matrix & ~uint64_t{3});
         __builtin_assume(__isGlobal(w));
         if constexpr (ONE) {
             const int one[PACKED_TOKENS] = {pick, pick, pick, pick};
@@ -36,11 +33,15 @@ __device__ __forceinline__ void mixed_products(const MixedPicks& from, const uns
         } else {
             shared_products<Levels>(w, same, naming, x, to, rows, cols, x_stride, per_row, lanes);
         }
-        return true;
     };
-    multiplied.template operator()<S2E8PLevels>(from.s2_e8p, from.rotated) ||
-        multiplied.template operator()<S3KLevels>(from.s3_k, from.rotated) ||
-        multiplied.template operator()<Mxfp4Levels>(from.mxfp4, from.plain);
+    const int type = matrix & 3;
+    if (type == 0) {
+        multiply.template operator()<S2E8PLevels>(from.rotated);
+    } else if (type == 1) {
+        multiply.template operator()<S3KLevels>(from.rotated);
+    } else {
+        multiply.template operator()<Mxfp4Levels>(from.plain);
+    }
 }
 
 #define PICKED_MIXED(tokens, ONE)                                                                                 \

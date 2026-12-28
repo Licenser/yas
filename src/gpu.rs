@@ -1241,8 +1241,10 @@ struct PickedLaunch<'a> {
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
 /// GPU, for a kernel of each type to pick among there, or matrices in STQ of one shape.
 pub(crate) struct MatrixTable {
-    /// The types there are, none for matrices in STQ.
+    /// The types that kernels of their own multiply, none for matrices in STQ.
     kinds: Vec<OfKind>,
+    /// Its matrices of the [`MIXED`] types, where it has several of those.
+    mixed: Option<MixedTable>,
     /// Its matrices where they are in STQ.
     stq: Option<stq::Listed>,
     rows: i32,
@@ -1277,10 +1279,65 @@ impl OfKind {
     }
 }
 
+/// The matrices of a [`MatrixTable`] that are of the [`MIXED`] types, which one launch multiplies.
+struct MixedTable {
+    /// Bytes of each matrix of each type, none for a type it lacks.
+    bytes: [Option<usize>; MIXED.len()],
+    matrices: Vec<MixedMatrix>,
+    /// The same where the kernels read them.
+    on_gpu: Buffer<MixedMatrix>,
+}
+
+impl MixedTable {
+    /// The types it has, with the bytes of a matrix of each.
+    fn types(&self) -> impl Iterator<Item = (WeightType, usize)> {
+        (MIXED.into_iter().zip(self.bytes)).filter_map(|(kind, bytes)| Some((kind, bytes?)))
+    }
+
+    /// The bytes of its matrix at each place, 0 where that is of another type and a gap counted as one.
+    fn at_places(&self) -> impl Iterator<Item = usize> {
+        (self.matrices.iter())
+            .map(|matrix| matrix.place().and_then(|at| self.bytes[at]).unwrap_or(0))
+    }
+}
+
+/// The matrix of a place as the kernels of the [`MIXED`] types read it: its address with its type's place among those
+/// in the low two bits, or 0 where it is of another type.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MixedMatrix(u64);
+
+// SAFETY: a number, for which every bit pattern is a value.
+unsafe impl DeviceRepr for MixedMatrix {}
+
+impl MixedMatrix {
+    /// Of the matrix of `kind` at `address`.
+    fn new(kind: WeightType, address: u64) -> Self {
+        assert!(
+            address.is_multiple_of(MATRIX_ALIGN as u64),
+            "a matrix at a multiple of {MATRIX_ALIGN}"
+        );
+        let place = MIXED.iter().position(|&mixed| mixed == kind);
+        Self(place.map_or(0, |place| address | place as u64))
+    }
+
+    /// The place of its type in [`MIXED`].
+    fn place(self) -> Option<usize> {
+        let place = usize::try_from(self.0 % MATRIX_ALIGN as u64).expect("a place in `MIXED`");
+        (self.0 != 0).then_some(place)
+    }
+}
+
 impl MatrixTable {
+    /// The types there are, with the bytes of a matrix of each, none for matrices in STQ.
+    fn types(&self) -> impl Iterator<Item = (WeightType, usize)> {
+        let own = self.kinds.iter().map(|of| (of.kind, of.bytes));
+        own.chain(self.mixed.iter().flat_map(MixedTable::types))
+    }
+
     /// The roundings of tokens to int8 that its matrices take.
     pub(crate) fn roundings(&self) -> Roundings {
-        Roundings::among(self.kinds.iter().map(|of| of.kind.rounding()))
+        Roundings::among(self.types().map(|(kind, _)| kind.rounding()))
     }
 
     /// Rows of each matrix.
@@ -1298,27 +1355,23 @@ impl MatrixTable {
         self.stq.is_some()
     }
 
-    /// Whether it has matrices of several of the [`MIXED`] types, for one launch to multiply.
-    fn is_mixed(&self) -> bool {
-        let mixed = self.kinds.iter().filter(|of| MIXED.contains(&of.kind));
-        mixed.count() > 1
-    }
-
     /// The zeros that stand for a matrix that is none: as many as one of the smallest type has bytes.
     pub(crate) fn gap_bytes(&self) -> usize {
-        self.kinds.iter().map(|of| of.bytes).min().unwrap_or(0)
+        self.types().map(|(_, bytes)| bytes).min().unwrap_or(0)
     }
 
     /// The bytes of the matrices of all places, a gap's zeros included.
     pub(crate) fn all_bytes(&self) -> usize {
         let in_stq = (self.stq.as_ref()).map_or(0, |stq| stq.all_bytes(self.rows(), self.cols()));
-        self.kinds.iter().map(OfKind::all_bytes).sum::<usize>() + in_stq
+        let own = self.kinds.iter().map(OfKind::all_bytes);
+        let mixed = self.mixed.iter().flat_map(MixedTable::at_places);
+        own.chain(mixed).sum::<usize>() + in_stq
     }
 
     /// Whether `matrix` is of the table's shape and one of its types, or in STQ as the others.
     pub(crate) fn takes(&self, matrix: &GpuMatrix) -> bool {
         let kind = match matrix.kind {
-            Kind::Rows(kind) => self.kinds.iter().any(|of| of.kind == kind),
+            Kind::Rows(kind) => self.types().any(|(of, _)| of == kind),
             Kind::Stq(_) => self.is_in_stq(),
         };
         (matrix.rows, matrix.cols) == (self.rows, self.cols) && kind
@@ -1374,7 +1427,7 @@ impl fmt::Debug for MatrixTable {
         f.debug_struct("MatrixTable")
             .field(
                 "kinds",
-                &self.kinds.iter().map(|of| of.kind).collect::<Vec<_>>(),
+                &self.types().map(|(kind, _)| kind).collect::<Vec<_>>(),
             )
             .field("matrices", &self.held.len())
             .finish_non_exhaustive()
@@ -1392,17 +1445,17 @@ struct Matrices {
 // SAFETY: addresses, which the kernel takes by value.
 unsafe impl DeviceRepr for Matrices {}
 
-/// The types that Strata's files mix in a layer's experts, in the order of [`MixedPicks`].
+/// The types that Strata's files mix in a layer's experts, in the order that [`MixedMatrix`] numbers them.
 const MIXED: [WeightType; 3] = [WeightType::S2_E8P, WeightType::S3_K, WeightType::MXFP4];
 
 /// Threads in a block of the mixed picked kernels.
 const MIXED_THREADS: u32 = 128;
 
-/// The kernels' `MixedPicks`: addresses of each type's matrices and of the int8 rows, 0 for none.
+/// The kernels' `MixedPicks`: addresses of a [`MixedTable`]'s matrices and of the int8 rows, 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct MixedPicks {
-    tables: [u64; MIXED.len()],
+    table: u64,
     rotated: u64,
     plain: u64,
 }
@@ -2773,14 +2826,27 @@ impl Gpu {
         let stq = (first.is_in_stq())
             .then(|| stq::Listed::of(self, matrices.len()))
             .transpose()?;
+        let of_kind = |kind| there.iter().find(|matrix| matrix.kind() == Some(kind));
+        let bytes = MIXED.map(|kind| Some(of_kind(kind)?.at.len()));
+        let mixed = (bytes.iter().flatten().count() > 1)
+            .then(|| {
+                Ok::<_, GpuError>(MixedTable {
+                    bytes,
+                    matrices: vec![MixedMatrix::default(); matrices.len()],
+                    // SAFETY: the table is mended in every place before a kernel picks from it.
+                    on_gpu: unsafe { self.unwritten(matrices.len()) }?,
+                })
+            })
+            .transpose()?;
         let mut kinds: Vec<OfKind> = Vec::new();
         for (matrix, kind) in there.iter().filter_map(|m| Some((m, m.kind()?))) {
-            if kinds.iter().all(|of| of.kind != kind) {
+            let together = mixed.is_some() && MIXED.contains(&kind);
+            if !together && kinds.iter().all(|of| of.kind != kind) {
                 kinds.push(OfKind {
                     kind,
                     bytes: matrix.at.len(),
                     addresses: vec![0; matrices.len()],
-                    // SAFETY: the table is mended in every place before a kernel picks from it.
+                    // SAFETY: as above.
                     on_gpu: unsafe { self.unwritten(matrices.len()) }?,
                 });
             }
@@ -2788,6 +2854,7 @@ impl Gpu {
         kinds.sort_by_key(|of| of.bytes);
         let mut table = MatrixTable {
             kinds,
+            mixed,
             stq,
             rows: first.rows,
             cols: first.cols,
@@ -2816,6 +2883,7 @@ impl Gpu {
         gap: Option<&Arc<Buffer<u8>>>,
     ) -> Result<(), GpuError> {
         let mut read = Reads::new(&self.stream);
+        let smallest = table.types().min_by_key(|&(_, bytes)| bytes);
         for &place in &table.open {
             let matrix = matrix(place);
             table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
@@ -2830,20 +2898,26 @@ impl Gpu {
             let (kind, address) = if let Some(matrix) = matrix {
                 (matrix.row_type(), read.address(matrix))
             } else {
-                let smallest = &table.kinds[0];
+                let (kind, bytes) = smallest.expect("a type of the table");
                 let gap =
                     (table.gap).get_or_insert_with(|| Arc::clone(gap.expect("zeros for the gaps")));
-                assert!(gap.len() >= smallest.bytes, "zeros for a whole matrix");
-                (smallest.kind, gap.device_ptr(&self.stream).0)
+                assert!(gap.len() >= bytes, "zeros for a whole matrix");
+                (kind, gap.device_ptr(&self.stream).0)
             };
             for of in &mut table.kinds {
                 of.addresses[place] = if of.kind == kind { address } else { 0 };
+            }
+            if let Some(mixed) = &mut table.mixed {
+                mixed.matrices[place] = MixedMatrix::new(kind, address);
             }
         }
         drop(read);
         // Small enough to pass the copies of experts that are queued.
         for of in &mut table.kinds {
             self.upload_into(&of.addresses, &mut of.on_gpu.slice_mut(..))?;
+        }
+        if let Some(mixed) = &mut table.mixed {
+            self.upload_into(&mixed.matrices, &mut mixed.on_gpu.slice_mut(..))?;
         }
         if let Some(stq) = &mut table.stq {
             stq.send(self)?;
@@ -2912,8 +2986,7 @@ impl Gpu {
         };
         let of_all = |n: usize| u32::try_from(n).expect("fits in u32");
         let (a_token, runs_of) = (of_all(count / tokens), of_all(runs));
-        let mixed = table.is_mixed();
-        if mixed {
+        if let Some(mixed) = &table.mixed {
             let choice = Choice::MixedPicks {
                 rows,
                 columns: table.cols.unsigned_abs(),
@@ -2923,11 +2996,10 @@ impl Gpu {
             let runs_in = |way| picked.mixed_lanes(way).is_some();
             self.choose(choice, tokens, picked.begun_mixed(), runs_in, |way| {
                 let lanes = picked.mixed_lanes(way).expect("a way it runs in");
-                self.picked_mixed(table, picks, lanes, (rounded, stride), runs, out)
+                self.picked_mixed((table, mixed), picks, lanes, (rounded, stride), runs, out)
             })?;
         }
-        let apart = |of: &&OfKind| !(mixed && MIXED.contains(&of.kind));
-        for of in table.kinds.iter().filter(apart) {
+        for of in &table.kinds {
             let rounded: &Slice<u8> = rounded.get(of.kind.rounding());
             assert!(
                 rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
@@ -3037,7 +3109,7 @@ impl Gpu {
     /// [`Gpu::picked_int8_products`] of the [`MIXED`] types, in one launch with `lanes` threads to a row.
     fn picked_mixed(
         &self,
-        table: &MatrixTable,
+        (table, mixed): (&MatrixTable, &MixedTable),
         picks: TokenPicks,
         lanes: usize,
         (rounded, stride): (&EachRounding<impl Deref<Target = Slice<u8>>>, usize),
@@ -3050,26 +3122,24 @@ impl Gpu {
             (&self.common.int8_picked_mixed_8, c"int8_picked_mixed_8")
         };
         let count = picks.ids.len();
-        let mut from = MixedPicks::default();
-        let mut held = Vec::new();
-        for of in &table.kinds {
-            let Some(place) = MIXED.iter().position(|&kind| kind == of.kind) else {
-                continue;
-            };
-            let rounding = of.kind.rounding();
+        let (at, read) = mixed.on_gpu.device_ptr(&self.stream);
+        let mut from = MixedPicks {
+            table: at,
+            ..MixedPicks::default()
+        };
+        let mut held = vec![read];
+        for rounding in mixed.types().map(|(kind, _)| kind.rounding()) {
             let rows: &Slice<u8> = rounded.get(rounding);
             assert!(
                 rows.len() >= (count - 1) / picks.per_row * stride + int8_row_bytes(table.cols()),
                 "an int8 row for each pick"
             );
-            let (at, read) = of.on_gpu.device_ptr(&self.stream);
-            let (x, rows_read) = rows.device_ptr(&self.stream);
-            from.tables[place] = at;
+            let (x, read) = rows.device_ptr(&self.stream);
             match rounding {
                 Rounding::Plain => from.plain = x,
                 Rounding::Rotated => from.rotated = x,
             }
-            held.extend([read, rows_read]);
+            held.push(read);
         }
         let [lanes_arg, row_bytes, per_row, count_arg, span] =
             [lanes, stride, picks.per_row, count, table.len() / runs]
@@ -3084,6 +3154,7 @@ impl Gpu {
             block_dim: (MIXED_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
+        // TODO: multiply a layer's downs in the launch of its gates: 0.10 ms a pass less for one token on an A40.
         let mut launch = self.launcher(function);
         launch
             .arg(&from)
@@ -3096,20 +3167,14 @@ impl Gpu {
             .arg(&count_arg)
             .arg(&span)
             .arg(&lanes_arg);
-        let reads = || {
-            let mut places = vec![0; table.len()];
-            for of in table.kinds.iter().filter(|of| MIXED.contains(&of.kind)) {
-                (places.iter_mut().zip(of.at_places())).for_each(|(place, bytes)| *place += bytes);
-            }
-            PickedReads {
-                places,
-                runs,
-                sharing: picked::SHARING,
-            }
+        let reads = || PickedReads {
+            places: mixed.at_places().collect(),
+            runs,
+            sharing: picked::SHARING,
         };
         self.timed_picks(name, picks.ids, reads, || {
             // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
-            // rows of `cols` values of the type whose table has it, or none where that is of a type not
+            // rows of `cols` values of the type its number names, or none where that is of a type not
             // mixed, and the int8 rows of its rounding of the picks it takes, and writes the `rows` floats
             // of `out` of each of them, which no other block of any launch takes.
             unsafe { launch.launch(config) }?;

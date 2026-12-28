@@ -900,6 +900,7 @@ proptest! {
         kinds in prop_oneof![
             1 => Just(vec![NumberFormat::IQ4_NL]),
             1 => Just(vec![NumberFormat::S2_E8P, NumberFormat::S3_K, NumberFormat::MXFP4]),
+            1 => Just(vec![NumberFormat::S3_K, NumberFormat::S8_K, NumberFormat::MXFP4]),
             2 => proptest::collection::vec(int8_kind(), 1..4),
         ],
         count in 1..=MOST_MATRICES,
@@ -966,13 +967,17 @@ proptest! {
     #[test]
     fn a_table_mended_is_the_one_made_anew(
         architecture in architecture(),
+        // Types that one launch takes, and some of those beside one with kernels of its own.
+        kinds in select(vec![
+            [NumberFormat::MXFP4, NumberFormat::S2_E8P, NumberFormat::S3_K],
+            [NumberFormat::S8_K, NumberFormat::S2_E8P, NumberFormat::MXFP4],
+        ]),
         places in 1..40_usize,
         rounds in 1..5_usize,
         seed in any::<u64>(),
     ) {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
-        let kinds = [NumberFormat::MXFP4, NumberFormat::S2_E8P, NumberFormat::S3_K];
         let (rows, cols) = (2, 256);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let bytes = kinds.map(|kind| drawn(kind, rows, cols, &mut rng));
@@ -999,7 +1004,8 @@ proptest! {
             prop_assert!(mended.is_whole());
             let [got, want] = [&mended, &table(&there)].map(|table| {
                 let on_gpu = |of: &OfKind| (of.kind, gpu.download(&of.on_gpu).unwrap());
-                table.kinds.iter().map(on_gpu).collect::<Vec<_>>()
+                let mixed = table.mixed.as_ref().map(|mixed| gpu.download(&mixed.on_gpu).unwrap());
+                (table.kinds.iter().map(on_gpu).collect::<Vec<_>>(), mixed)
             });
             prop_assert_eq!(got, want);
         }

@@ -1280,35 +1280,38 @@ ALL_INT8(s6_k, S6_K)
 ALL_INT8(s3_k, S3_K)
 ALL_INT8(s2_e8p, S2_E8P)
 
-// Each type's matrices by place in the table, and the tokens' int8 rows, rotated and plain; 0 for what it lacks.
+// Each place's matrix, its address with its type's place in the crate's `MIXED` in the low two bits, 0 for other types;
+// and the tokens' int8 rows, rotated and plain.
 typedef struct {
-    ulong s2_e8p, s3_k, mxfp4;
-    ulong rotated, plain;
+    ulong table, rotated, plain;
 } MixedPicks;
 
-// The products of the `naming` picks `same` with their matrix, where `table` has it.
-#define MIXED_TYPE(name, table, x)                                                                                 \
-    if (table != 0) {                                                                                              \
-        __global const Block_##name* w = (__global const Block_##name*)((__global const ulong*)table)[place];      \
-        if (w != 0) {                                                                                              \
-            shared_products_##name(w, same, naming, (__global const uchar*)x, to, rows, cols, x_stride, per_row,   \
-                                   lanes);                                                                         \
-            return;                                                                                                \
-        }                                                                                                          \
-    }
+// The products of the `naming` picks `same` with their matrix of the type `name`.
+#define MIXED_TYPE(name, x)                                                                                        \
+    shared_products_##name((__global const Block_##name*)(matrix & ~(ulong)3), same, naming,                       \
+                           (__global const uchar*)x, to, rows, cols, x_stride, per_row, lanes);
 
 // As the packed picked kernels, with the decoder of the type of the block's matrix; `ONE` for a single token.
 #define PICKED_MIXED(tokens, ONE)                                                                                  \
     KERNEL_OF(128)                                                                                                 \
     void int8_picked_mixed_##tokens(MixedPicks from, __global const uint* picks, __global float* out, int rows,    \
                                     int cols, int x_stride, int per_row, int count, int span, int lanes) {         \
-        const int m = blockIdx_y, pick = m % count, place = m / count * span + picks[pick];                        \
+        const int m = blockIdx_y, pick = m % count;                                                                \
+        const ulong matrix = ((__global const ulong*)from.table)[m / count * span + picks[pick]];                  \
+        const int type = (int)(matrix & 3);                                                                        \
         int same[FEW_TOKENS] = {pick};                                                                             \
         const int naming = ONE ? 1 : same_picks(picks, count, pick, same);                                         \
         __global float* to = out + (size_t)(m - pick) * rows;                                                      \
-        MIXED_TYPE(s2_e8p, from.s2_e8p, from.rotated)                                                              \
-        MIXED_TYPE(s3_k, from.s3_k, from.rotated)                                                                  \
-        MIXED_TYPE(mxfp4, from.mxfp4, from.plain)                                                                  \
+        if (matrix == 0) {                                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+        if (type == 0) {                                                                                           \
+            MIXED_TYPE(s2_e8p, from.rotated)                                                                       \
+        } else if (type == 1) {                                                                                    \
+            MIXED_TYPE(s3_k, from.rotated)                                                                         \
+        } else {                                                                                                   \
+            MIXED_TYPE(mxfp4, from.plain)                                                                          \
+        }                                                                                                          \
     }
 
 PICKED_MIXED(1, true)
