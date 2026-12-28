@@ -92,6 +92,7 @@ rows::tests::activations_write_the_form_that_is_read
 rows::tests::candidates_bring_their_rows_and_the_likeliest_wins_by_its_exact_logit
 rows::tests::gates_activate_as_on_the_host
 rows::tests::layer_normed_rows_match_the_host
+rows::tests::means_between_two_floats_round_as_on_the_host
 rows::tests::next_rows_pair_the_normed_embedding_with_each_normed_stream
 rows::tests::routes_pick_the_highest_lower_index_first
 rows::tests::routes_write_each_tokens_picks

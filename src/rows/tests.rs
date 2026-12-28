@@ -10,8 +10,8 @@ use crate::backend::{Ampere, Backend, Turing};
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
-    Architecture, Bytes, Formed, Forms, Gpu, Roundings, architecture, each_architecture, in_turn,
-    int8_row_bytes, own_blackwell,
+    Architecture, Bytes, Formed, Forms, Gpu, Roundings, architecture, cuda_in_turn,
+    each_architecture, in_turn, int8_row_bytes, own_blackwell,
 };
 use crate::logits::{Logits, Needs};
 use crate::matrix::Matrix;
@@ -266,6 +266,49 @@ proptest! {
         prop_assert!((1..=most).contains(&parts), "{parts} of {most}");
         prop_assert_eq!(steps.div_ceil(parts), steps.div_ceil(most));
         prop_assert!(parts == 1 || steps.div_ceil(parts - 1) > steps.div_ceil(parts), "{parts} blocks");
+    }
+}
+
+/// A row whose mean square is the middle of two floats, or beside it by less than two floats hold
+/// of the sum, is scaled by the float that the host's sum in double rounds to.
+#[test]
+fn means_between_two_floats_round_as_on_the_host() {
+    for gpu in cuda_in_turn() {
+        let kernels = kernels_of(gpu.architecture());
+        for (n, root) in [(64_usize, 8.0_f32), (256, 16.0), (1024, 32.0), (4096, 64.0)] {
+            // Beside the two and the ones, whose squares sum to `n`: half a float more of the mean.
+            let half = root * 2.0_f32.powi(-12);
+            let beside = [
+                (half.next_down(), 0.0),
+                (half, 0.0),
+                (half, root * 2.0_f32.powi(-25)),
+            ];
+            let x: Vec<f32> = (beside.iter().enumerate())
+                .flat_map(|(turn, &(half, more))| {
+                    let mut row = vec![1.0; n];
+                    row[..4].copy_from_slice(&[2.0, half, more, 0.0]);
+                    row.rotate_right(turn * 21);
+                    row
+                })
+                .collect();
+            // With it the roots of the two floats differ.
+            let eps = 2.0_f32.powi(-23);
+            let weight = vec![1.0; n];
+            let mut want = vec![0.0; x.len()];
+            for (row, out) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
+                rms_norm(row, &weight, eps, out);
+            }
+            assert_ne!(
+                want[n - 1].to_bits(),
+                want[3 * n - 1].to_bits(),
+                "two floats"
+            );
+            let (x, weight) = (gpu.upload(&x).unwrap(), gpu.upload(&weight).unwrap());
+            let norm = Norm::as_host(&weight, eps);
+            let got = kernels.normed_rows(&x, &norm, false).unwrap();
+            let got = gpu.download(got.floats()).unwrap();
+            assert_eq!(bits(&got), bits(&want), "{n} floats a row");
+        }
     }
 }
 

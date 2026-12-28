@@ -86,8 +86,10 @@ extern "C" __global__ void __launch_bounds__(32 * KEY_WARPS)
         return;
     }
     Blackwell::cluster_wait();
-    const float factor = 1.0f / sqrtf(static_cast<float>(norm_squares<double>(products, n) / n) + eps);
-    float key = d < n ? __fmul_rn(by, __fmul_rn(products[d], factor)) : 0.0f;
+    const float product = d < n ? products[d] : 0.0f;
+    const auto square = [&] { return add_square(0.0, product); };
+    const float factor = host_factor<KEY_WARPS>(add_square(FloatPair{}, product), n, eps, square);
+    float key = __fmul_rn(by, __fmul_rn(product, factor));
     // A rotated pair sits in neighbouring lanes, its first value in the even one.
     const float partner = __shfl_xor_sync(0xffffffffu, key, 1);
     if (d >= tail && d < n) {

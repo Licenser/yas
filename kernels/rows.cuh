@@ -14,28 +14,37 @@
 #include "route_near.cuh"
 
 // Block (row, part): scales the row of `x`, `n` floats, to a root mean square of one, then by its `n` floats of
-// `weight`, which the rows take `groups` parts of in turn, into `out`. Where `as_host` the squares are summed in double
-// and rounded as the host does, else in float. Unless `rows` is null, each `groups` rows also go there as one int8 row,
-// `n` a multiple of 32. A block writes every gridDim.y-th stretch of blockDim.x values from its part on, having summed
-// the whole row, so a row's values are the same in any number of parts; `out` may be `x` where a row is one part.
+// `weight`, which the rows take `groups` parts of in turn, into `out`. Where `as_host` the squares sum to the bits of a
+// sum in double, rounded as the host does, else in float. Unless `rows` is null, each `groups` rows also go there as one
+// int8 row, `n` a multiple of 32. A block writes every gridDim.y-th stretch of blockDim.x values from its part on,
+// having summed the whole row, so a row's values are the same in any number of parts; `out` may be `x` where a row is
+// one part.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     norm_rows(const float* x, float* out, const float* weight, int n, int groups, float eps, int as_host,
               uint8_t* rows) {
     const size_t row = blockIdx.x;
+    const unsigned part = blockIdx.x % groups;
     const float* from = x + row * n;
-    const float* by = weight + (row % groups) * n;
+    const float* by = weight + static_cast<size_t>(part) * n;
     const int first = blockIdx.y * blockDim.x + threadIdx.x;
     float value = 0.0f, scale = 0.0f;
     if (first < n) {
         value = from[first];
         scale = by[first];
     }
-    // TODO: have one warp work out the factor for its block: a row in 4.38 us for 4.99 on an A40, 4.80 for 5.15 on an RTX 2080 Ti.
-    // A float's square is exact in double, so there the sum alone rounds.
-    const float factor = as_host ? 1.0f / sqrtf(static_cast<float>(norm_squares<double>(from, n) / n) + eps)
-                                 : rsqrtf(norm_squares<float>(from, n) / n + eps);
+    const auto at = [&](int j) { return from[j]; };
+    float factor;
+    if (as_host) {
+        const auto in_double = [&] { return own_squares_together<double>(n, at); };
+        factor = host_factor(own_squares_together<FloatPair>(n, at), n, eps, in_double);
+    } else {
+        // Tests for the rows' end pay off from more than 4 MB of them.
+        const bool many = static_cast<size_t>(gridDim.x) * n > 1 << 20;
+        const float own = many ? own_squares_together<float>(n, at) : own_squares_together<float>(n, at, false);
+        factor = rsqrtf(last_sum(own) / n + eps);
+    }
     const int cols = groups * n;
-    uint8_t* int8_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
+    uint8_t* int8_row = rows == nullptr ? nullptr : rows + blockIdx.x / groups * int8_row_bytes(cols);
     for (int j = first; j < n; j += gridDim.y * blockDim.x) {
         if (j > first) {
             value = from[j];
@@ -44,7 +53,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         const float scaled = __fmul_rn(scale, __fmul_rn(value, factor));
         out[row * n + j] = scaled;
         if (int8_row != nullptr) {
-            round_group(scaled, int8_row, cols, (static_cast<int>(row % groups) * n + j) / 32, threadIdx.x % 32);
+            round_group(scaled, int8_row, cols, (static_cast<int>(part) * n + j) / 32, threadIdx.x % 32);
         }
     }
 }
@@ -61,7 +70,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         sum += from[j];
     }
     const float mean = block_sum(sum) / n;
-    const float variance = norm_squares_of<float>(n, [&](int j) { return from[j] - mean; }) / n;
+    const float variance = last_sum(own_squares_of<float>(n, [&](int j) { return from[j] - mean; })) / n;
     const float factor = rsqrtf(variance + eps);
     for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
         const float value = (from[j] - mean) * factor * weight[j] + bias[j];
@@ -820,6 +829,7 @@ extern "C" __global__ void ngram_gate(const float* __restrict__ keys, int key_st
             value_squares += value[j] * value[j];
         }
     }
+    // TODO: join the sums and gate once a block: Qwen4 in 4.3 us for 4.6 on an A40, 6.0 for 6.7 on an RTX 2080 Ti.
     stream_squares = block_sum(stream_squares);
     key_squares = block_sum(key_squares);
     matched = block_sum(matched);
@@ -855,6 +865,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     float values[NEIGHBOURS], scales[NEIGHBOURS];
     load_neighbours(from, dim, first, values);
     load_neighbours(by, dim, first, scales);
+    // TODO: sum long passes without tests for a row's end: 1,024 tokens in 156 us for 164 on an A40, but 64 in 6.1 for 5.7.
     const float factor = rsqrtf(norm_squares<float>(from, dim) / dim + eps);
     uint8_t* int8_row = rows == nullptr ? nullptr : rows + row * int8_row_bytes(cols);
     for (int j = first; j - lane * NEIGHBOURS < dim; j += parts * blockDim.x * NEIGHBOURS) {

@@ -94,6 +94,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                     int copies, float eps) {
     const size_t row = blockIdx.x;
     const float* from = streams + row * dim;
+    // TODO: sum without tests for the row's end on Ampere: 4,096 rows in 127 us for 129 (A40), 130 for 128 (2080 Ti).
     norm_stream_half(from, weight + (row % copies) * dim, norm_squares<float>(from, dim), normed, factors, dim, eps);
 }
 
@@ -103,17 +104,20 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                           const float* __restrict__ projected, const float* __restrict__ weight,
                           __half* __restrict__ normed, float* __restrict__ factors, int dim, int copies, int stride,
                           int rank, float eps) {
-    const size_t row = blockIdx.x, token = row / copies;
-    const int copy = static_cast<int>(row % copies);
-    float* to = streams + row * dim;
+    const size_t token = blockIdx.x / copies;
+    const int copy = static_cast<int>(blockIdx.x % copies);
+    float* to = streams + static_cast<size_t>(blockIdx.x) * dim;
     const float* from = out + token * dim;
     const float by = write_weight(projected[token * stride + rank + copy], copies);
-    const float squares = norm_squares_of<float>(dim, [&](int j) {
+    const auto written = [&](int j) {
         const float value = to[j] + from[j] * by;
         to[j] = value;
         return value;
-    });
-    norm_stream_half(to, weight + copy * dim, squares, normed, factors, dim, eps);
+    };
+    // Tests for the rows' end pay off from more than 4 MB of them.
+    const bool many = static_cast<size_t>(gridDim.x) * dim > 1 << 20;
+    const float own = many ? own_squares_together<float>(dim, written) : own_squares_of<float>(dim, written, false);
+    norm_stream_half(to, weight + copy * dim, last_sum(own), normed, factors, dim, eps);
 }
 
 // The 32 dims of a block's 128 tokens in the shared memory of a product's tiles, four dims of each token together.

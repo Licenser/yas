@@ -809,6 +809,7 @@ impl<'a> Drafter<'a> {
         } = &card.stages;
         let gpu = kernels.gpu;
         let mut x = weights.main.apply_on_gpu(gpu, &hidden.on_gpu(gpu)?)?;
+        // TODO: norm up to 16 tokens in parts, with int8 rows for all stages: 4.1 us for 7.0 (A40), 3.8 for 5.8 (2080 Ti).
         (kernels.rows).norm_rows(&mut x, &Norm::as_host(&card.main_norm, *eps))?;
         let mut rotations = GpuTables::default();
         (self.stages.iter().zip(attention))

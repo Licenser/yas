@@ -185,7 +185,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
                     of_warps[read * NORM_WARPS + threadIdx.x / 32] = squares;
                 }
             }
-            // The warps' sums of both reads join behind one barrier, with the bits of block_sum.
+            // The warps' sums of both reads join behind one barrier, in the steps of last_sum.
             __syncthreads();
             for (int read = 0; read < reads; ++read) {
                 float squares = of_warps[read * NORM_WARPS + lane % NORM_WARPS];

@@ -132,6 +132,21 @@ inline size_t int8_row_bytes(int cols) { return INT8_ROW_BYTES((size_t)cols); }
 #define NORM_LOADS 8
 #define NORM_WARPS 8
 
+// block_sum of a block of NORM_WARPS warps, with its bits, as the last sum of the block: no work-item waits for the
+// others to have read `partial`.
+inline float last_sum(float value, __local float* partial) {
+    value = warp_sum(value);
+    if (LANE == 0) {
+        partial[WARP] = value;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    value = partial[LANE % NORM_WARPS];
+    for (int offset = NORM_WARPS / 2; offset > 0; offset /= 2) {
+        value += shfl_xor_f(value, offset);
+    }
+    return value;
+}
+
 // Loads of what other work-groups of the same launch wrote, past any cache of the work-group's own.
 inline float ldcg_f(__global const float* at) { return *(volatile __global const float*)at; }
 inline float4 ldcg_f4(__global const float4* at) { return *(volatile __global const float4*)at; }

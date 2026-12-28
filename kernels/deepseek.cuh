@@ -344,14 +344,14 @@ __device__ __forceinline__ void finish_keys_block(float* __restrict__ keys, cons
         by[k] = d < n ? weight[d] : 0.0f;
         rotation[k] = d < n && d >= tail ? turns[(d - tail) / 2] : make_float2(1.0f, 0.0f);
     }
-    double squares = 0.0;
+    const auto own = [&](auto squares) {
 #pragma unroll
-    for (int k = 0; k < KEYS_HELD; ++k) {
-        // A float's square is exact in double, so the sum alone rounds.
-        squares = __fma_rn(static_cast<double>(value[k]), static_cast<double>(value[k]), squares);
-    }
-    const float mean = static_cast<float>(block_sum(squares) / n);
-    const float scale = 1.0f / sqrtf(mean + eps);
+        for (int k = 0; k < KEYS_HELD; ++k) {
+            squares = add_square(squares, value[k]);
+        }
+        return squares;
+    };
+    const float scale = host_factor(own(FloatPair{}), n, eps, [&] { return own(0.0); });
 #pragma unroll
     for (int k = 0; k < KEYS_HELD; ++k) {
         const int d = threadIdx.x + k * blockDim.x;

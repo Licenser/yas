@@ -4,6 +4,44 @@
 #include "common.h"
 #include "route.h"
 
+// A work-item's sum of the squares of its share of the `n` floats at `from`, each once, in order.
+inline float own_squares(__global const float* from, int n) {
+    float squares = 0.0f;
+    for (int at = threadIdx_x; at < n; at += NORM_LOADS * blockDim_x) {
+        float ahead[NORM_LOADS];
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            const int j = at + k * blockDim_x;
+            ahead[k] = j < n ? from[j] : 0.0f;
+        }
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            if (at + k * blockDim_x >= n) {
+                break;
+            }
+            squares = fma(ahead[k], ahead[k], squares);
+        }
+    }
+    return squares;
+}
+
+// own_squares in a wide sum, in which a float's square is exact.
+inline wide own_squares_wide(__global const float* from, int n) {
+    wide squares = WIDE_ZERO;
+    for (int at = threadIdx_x; at < n; at += NORM_LOADS * blockDim_x) {
+        float ahead[NORM_LOADS];
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            const int j = at + k * blockDim_x;
+            ahead[k] = j < n ? from[j] : 0.0f;
+        }
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            if (at + k * blockDim_x >= n) {
+                break;
+            }
+            squares = wide_add(squares, ahead[k]);
+        }
+    }
+    return squares;
+}
+
 // Block (row, part): scales the row at `x`, `n` floats, to a root mean square of one, then by its `n`
 // floats of `weight`, which the rows take `groups` parts of in turn, into the rows at `out`. Where
 // `as_host` the squares are summed wider than a float and rounded as the host does. Unless `rows`
@@ -14,6 +52,7 @@ KERNEL void norm_rows(ulong x, ulong out, __global const float* weight, int n, i
                       int as_host, __global uchar* rows) {
     __local float partial[32];
     __local wide wide_partial[32];
+    __local float shared_factor;
     const size_t row = blockIdx_x;
     __global const float* from = (__global const float*)x + row * n;
     __global float* to = (__global float*)out;
@@ -24,30 +63,12 @@ KERNEL void norm_rows(ulong x, ulong out, __global const float* weight, int n, i
         value = from[first];
         scale = by[first];
     }
-    float squares = 0.0f;
-    wide wide_squares = WIDE_ZERO;
-    for (int at = threadIdx_x; at < n; at += NORM_LOADS * blockDim_x) {
-        float ahead[NORM_LOADS];
-        for (int k = 0; k < NORM_LOADS; ++k) {
-            const int j = at + k * blockDim_x;
-            ahead[k] = j < n ? from[j] : 0.0f;
-        }
-        for (int k = 0; k < NORM_LOADS; ++k) {
-            if (at + k * blockDim_x < n) {
-                if (as_host) {
-                    wide_squares = wide_add(wide_squares, ahead[k]);
-                } else {
-                    squares = fma(ahead[k], ahead[k], squares);
-                }
-            }
-        }
-    }
+    // Each kind of sum has a loop without the other's.
     float factor;
     if (as_host) {
-        // A float's square is exact in the wide sum, so there the sum alone rounds.
-        factor = 1.0f / sqrt(wide_float(block_sum_wide(wide_squares, wide_partial), n) + eps);
+        factor = host_factor(own_squares_wide(from, n), n, eps, wide_partial, &shared_factor);
     } else {
-        factor = rsqrt(block_sum(squares, partial) / n + eps);
+        factor = rsqrt(last_sum(own_squares(from, n), partial) / n + eps);
     }
     const int cols = groups * n;
     __global uchar* int8_row = rows == 0 ? 0 : rows + row / groups * int8_row_bytes(cols);

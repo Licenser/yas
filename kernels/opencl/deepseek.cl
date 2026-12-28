@@ -329,6 +329,7 @@ KERNEL void finish_keys(__global float* restrict keys, __global const float* res
                         __global const float* restrict rotations, __global ushort* restrict halves, int n, int rope,
                         float eps) {
     __local wide partial[32];
+    __local float factor;
     const int tail = n - rope;
     const size_t token = blockIdx_x;
     __global float* row = keys + token * n;
@@ -346,8 +347,7 @@ KERNEL void finish_keys(__global float* restrict keys, __global const float* res
         // A float's square is exact in the wide sum, so the sum alone rounds.
         squares = wide_add(squares, value[k]);
     }
-    const float mean = wide_float(block_sum_wide(squares, partial), n);
-    const float scale = 1.0f / sqrt(mean + eps);
+    const float scale = host_factor(squares, n, eps, partial, &factor);
     for (int k = 0; k < KEYS_HELD; ++k) {
         const int d = threadIdx_x + k * blockDim_x;
         float key = fmul_rn(by[k], fmul_rn(value[k], scale));

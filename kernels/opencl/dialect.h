@@ -197,22 +197,29 @@ inline wide wide_shfl_xor(wide value, int mask) {
 }
 #endif
 
-// The sum of `value` over a block of whole warps, in every thread, as `block_sum`.
-inline wide block_sum_wide(wide value, __local wide* partial) {
+// One over the root of `eps` and the mean of a row's `n` squares, `own` a work-item's sum of them: a warp works it out
+// for its work-group, whose warps are a power of two.
+// TODO: time CUDA's sums in pairs of floats on Xe2, whose doubles are slower than its floats: 2.8 us for 4.2 on an A40.
+inline float host_factor(wide own, int n, float eps, __local wide* partial, __local float* factor) {
+    const int warp = (int)get_local_id(0) / 32, lane = (int)get_local_id(0) % 32, warps = (int)get_local_size(0) / 32;
     for (int offset = 16; offset > 0; offset /= 2) {
-        value = wide_plus(value, wide_shfl_xor(value, offset));
+        own = wide_plus(own, wide_shfl_xor(own, offset));
     }
-    if ((int)(get_local_id(0) % 32) == 0) {
-        partial[get_local_id(0) / 32] = value;
+    if (lane == 0) {
+        partial[warp] = own;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const int lane = (int)(get_local_id(0) % 32);
-    value = lane < (int)get_local_size(0) / 32 ? partial[lane] : WIDE_ZERO;
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value = wide_plus(value, wide_shfl_xor(value, offset));
+    if (warp == 0) {
+        wide sum = partial[lane % warps];
+        for (int offset = warps / 2; offset > 0; offset /= 2) {
+            sum = wide_plus(sum, wide_shfl_xor(sum, offset));
+        }
+        if (lane == 0) {
+            *factor = 1.0f / sqrt(wide_float(sum, n) + eps);
+        }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    return value;
+    return *factor;
 }
 
 // `c` plus the dot product of the four signed bytes of `a` and of `b`, as `__dp4a`.
