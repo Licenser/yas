@@ -74,6 +74,7 @@ impl Cpus {
     /// The lowest CPU of each core of `told`, the fastest cores first and at most `most`: the first
     /// is the engine thread's. `None` without a CPU.
     // TODO: have yas time a second thread on each core, which some weight types gain by and others lose by.
+    // TODO: have yas time a launch from each core for the engine thread's: a Threadripper 3960X launches to an A40 in 2.10 us from CPUs 6 to 11 and 2.14 from CPU 0, at most 0.04 ms a token on Flash-Next (calculated).
     // TODO: leave out the cores that serve the GPU's interrupts: under 0.02 ms a token less on DeepSeek (calculated).
     fn among(told: &[Told], most: usize) -> Option<Self> {
         let mut cores: BTreeMap<Cpu, Told> = BTreeMap::new();
@@ -108,7 +109,6 @@ impl Told {
         let list = read("topology/thread_siblings_list").map_err(ThreadsError::Topology)?;
         let siblings = host::list(list.trim()).ok_or(ThreadsError::Siblings(list))?;
         // The kernel's own measure, which not every one tells, else the highest clock.
-        // TODO: go by the firmware's ranking among equals: 0.03 ms a token less on DeepSeek with a Threadripper 3960X (calculated).
         let speed = ["cpu_capacity", "cpufreq/cpuinfo_max_freq"]
             .iter()
             .find_map(|name| read(name).ok()?.trim().parse().ok());
