@@ -3,7 +3,7 @@
 use crate::installed::{About, Family};
 use crate::stats::{Stretch, TokensPerSecond};
 use crate::tokens::{TokenCount, TokenId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -765,6 +765,40 @@ pub enum Content {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
     Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+/// A picture in a message.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ImageUrl {
+    /// Its file, as a `data:` URL. A chat template gets an empty text, as it only writes where the picture stands.
+    #[serde(serialize_with = "nothing")]
+    pub url: String,
+}
+
+/// Writes an empty text for `_url`, which may be of many megabytes.
+fn nothing<S: Serializer>(_url: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str("")
+}
+
+impl Message {
+    /// The pictures it shows, in their order.
+    pub fn pictures(&self) -> impl Iterator<Item = &ImageUrl> {
+        let content = match self {
+            Self::System { content, .. }
+            | Self::User { content, .. }
+            | Self::Tool { content, .. } => Some(content),
+            Self::Assistant { content, .. } => content.as_ref(),
+        };
+        let parts = match content {
+            Some(Content::Parts(parts)) => parts.as_slice(),
+            Some(Content::Text(_)) | None => &[],
+        };
+        parts.iter().filter_map(|part| match part {
+            ContentPart::ImageUrl { image_url } => Some(image_url),
+            ContentPart::Text { .. } => None,
+        })
+    }
 }
 
 /// The body of a completion answered in one piece.

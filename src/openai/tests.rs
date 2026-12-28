@@ -1,8 +1,8 @@
 use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, Level,
-    LogitBias, Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
+    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, ImageUrl,
+    Level, LogitBias, Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
     Reasoning, ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop,
     StreamOptions, Temperature, Thinking, ThinkingMenu, Timings, TokenLogprob, Tool, ToolCall,
     ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
@@ -85,19 +85,30 @@ fn template_kwargs() -> impl Strategy<Value = (Option<Value>, Option<Thinking>)>
 fn content() -> impl Strategy<Value = (Value, Content)> {
     prop_oneof![
         any::<String>().prop_map(|text| (json!(text), Content::Text(text))),
-        vec(any::<String>(), 0..4).prop_map(|texts| (
-            texts
-                .iter()
-                .map(|text| json!({"type": "text", "text": text}))
-                .collect(),
-            Content::Parts(
-                texts
-                    .into_iter()
-                    .map(|text| ContentPart::Text { text })
-                    .collect()
-            ),
-        )),
+        vec(part(), 0..4).prop_map(|parts| {
+            let (sent, read): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            (sent.into(), Content::Parts(read))
+        }),
     ]
+}
+
+/// A part of a message as OpenAI writes it, with the value it must read as.
+fn part() -> impl Strategy<Value = (Value, ContentPart)> {
+    (any::<bool>(), any::<String>()).prop_map(|(picture, text)| {
+        if picture {
+            (
+                json!({"type": "image_url", "image_url": {"url": text}}),
+                ContentPart::ImageUrl {
+                    image_url: ImageUrl { url: text },
+                },
+            )
+        } else {
+            (
+                json!({"type": "text", "text": text}),
+                ContentPart::Text { text },
+            )
+        }
+    })
 }
 
 /// A JSON object without floats, its keys in any order.
@@ -522,7 +533,8 @@ fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
 
 proptest! {
     /// Messages are written for a chat template in the form they were read in, but `developer`
-    /// under its older name and a call's arguments as the object their text holds.
+    /// under its older name, a call's arguments as the object their text holds, and a picture
+    /// without its file, which may be of megabytes.
     #[test]
     fn messages_are_written_as_read((json, message) in message()) {
         let mut expected = json;
@@ -533,6 +545,12 @@ proptest! {
         for call in calls.into_iter().flatten() {
             let arguments = &mut call["function"]["arguments"];
             *arguments = serde_json::from_str(arguments.as_str().unwrap()).unwrap();
+        }
+        let parts = expected.get_mut("content").and_then(Value::as_array_mut);
+        for part in parts.into_iter().flatten() {
+            if let Some(url) = part.pointer_mut("/image_url/url") {
+                *url = json!("");
+            }
         }
         prop_assert_eq!(written(&message), expected);
     }

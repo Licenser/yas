@@ -1,7 +1,9 @@
+use super::pictures::tests::{png, sent, sight};
+use super::pictures::{ShowError, Sight};
 use super::{PromptError, Prompter, PrompterError};
 use crate::chat::ChatTemplate;
 use crate::model_files::Value;
-use crate::openai::{Content, Message, Thinking};
+use crate::openai::{Content, ContentPart, Message, Thinking};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{VOCABULARY, metadata, strings, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -178,11 +180,12 @@ const QWEN: &str = "{{- '<|im_start|>system\nReasoning effort is set to high.<|i
 {%- endfor -%}\
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- endif -%}";
 
-/// The fixture vocabulary with `<|im_end|>` and `<|im_start|>` for two of its control tokens.
+/// The fixture vocabulary with `<|im_end|>`, `<|im_start|>` and `<|image_pad|>` for three of its control tokens.
 fn qwen_tokenizer() -> Tokenizer {
     let mut tokens = VOCABULARY.tokens.clone();
     tokens[1] = "<|im_end|>".into();
     tokens[2] = "<|im_start|>".into();
+    tokens[738] = "<|image_pad|>".into();
     let vocabulary = metadata(|pairs| {
         let listed = pairs
             .iter_mut()
@@ -291,4 +294,63 @@ fn turns_opened_by_text_alone_have_no_starts() {
     let messages = [said(1, "Hi"), said(2, "Hello"), said(1, "Bye")];
     let prompt = prompter.prompt(&messages, &[], Thinking::Off).unwrap();
     assert_eq!(prompt.users, []);
+}
+
+/// A template that writes a picture's token between the texts of a message.
+const PICTURED: &str = "{%- for message in messages -%}\
+{{- '<|im_start|>' + message.role + '\n' -}}\
+{%- if message.content is string -%}{{- message.content -}}\
+{%- else -%}{%- for part in message.content -%}\
+{{- part.text if part.type == 'text' else '<|image_pad|>' -}}{%- endfor -%}{%- endif -%}\
+{{- '<|im_end|>\n' -}}\
+{%- endfor -%}";
+
+/// A picture of a prompt has the tokens of its rows where the template writes it, and the turns after it start that
+/// much later; a model without an encoder is shown none.
+#[test]
+fn a_prompt_holds_the_tokens_of_its_pictures() {
+    let (_, encoder) = sight();
+    let tokenizer = Arc::clone(&QWEN_TOKENIZER);
+    let token = tokenizer.encode("<|image_pad|>").unwrap()[0];
+    let prompter = |sight| {
+        let template = ChatTemplate::new(PICTURED.to_owned(), "", "<|im_end|>").unwrap();
+        Prompter::new(template, Arc::clone(&tokenizer), TokenCount(1000)).with_sight(sight)
+    };
+    let text = |text: &str| ContentPart::Text { text: text.into() };
+    let image_url = sent(&png(40, 24));
+    let parts = vec![
+        text("one "),
+        ContentPart::ImageUrl { image_url },
+        text(" two"),
+    ];
+    let asked = |parts| Message::User {
+        name: None,
+        content: Content::Parts(parts),
+    };
+    let messages = [asked(parts), asked(vec![text("three")])];
+
+    let seeing = prompter(Some(Sight::new(encoder, token)));
+    let prompt = seeing.prompt(&messages, &[], Thinking::Off).unwrap();
+    let [shown] = &prompt.shown[..] else {
+        panic!("one picture: {:?}", prompt.shown);
+    };
+    let at = prompt.pictures.places().next().unwrap();
+    let at = at.start.0 as usize..at.end.0 as usize;
+    assert_eq!(at.len(), shown.grid.rows * shown.grid.columns);
+    assert!(prompt.tokens[at.clone()].iter().all(|&t| t == token));
+    let before = tokenizer.encode("<|im_start|>user\none ").unwrap();
+    assert_eq!(prompt.tokens[..at.start], before);
+    let after = tokenizer.encode(" two<|im_end|>\n").unwrap();
+    let second = at.end + after.len();
+    assert_eq!(prompt.users, [Position(0), Position::after(second)]);
+
+    let refused = prompter(None).prompt(&messages, &[], Thinking::Off);
+    let refused = refused.unwrap_err();
+    assert!(matches!(
+        refused,
+        PromptError::Pictures(ShowError::NoEncoder)
+    ));
+    // Text alone needs no encoder, whatever tokens it writes.
+    let text = [asked(vec![text("<|image_pad|>")])];
+    assert!(prompter(None).prompt(&text, &[], Thinking::Off).is_ok());
 }

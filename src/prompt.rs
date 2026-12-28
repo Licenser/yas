@@ -14,7 +14,7 @@ use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
 use form::Form;
-use pictures::Pictures;
+use pictures::{Pictures, ShowError, Shown, Sight};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
@@ -37,6 +37,8 @@ pub enum PromptError {
     },
     #[error("`tools` cannot be given to this model: yas cannot read how it writes a call")]
     Tools,
+    #[error(transparent)]
+    Pictures(#[from] ShowError),
 }
 
 /// Why a model's metadata gives no prompter.
@@ -62,6 +64,8 @@ pub struct Prompt {
     pub users: Vec<Position>,
     /// The pictures that some of `tokens` stand for.
     pub pictures: Pictures,
+    /// What each of those is, in their order.
+    pub shown: Vec<Shown>,
 }
 
 /// Renders conversations with the model's chat template, and tokenizes them.
@@ -79,6 +83,8 @@ pub struct Prompter {
     /// The effort that asks for what the template does by itself.
     own_effort: Option<ReasoningEffort>,
     form: Arc<Form>,
+    /// How the model is shown pictures, where it is.
+    sight: Option<Sight>,
 }
 
 impl Prompter {
@@ -98,7 +104,15 @@ impl Prompter {
             turns_off,
             own_effort,
             form,
+            sight: None,
         }
+    }
+
+    /// The prompter, for a model that is shown pictures by `sight`, or none without it.
+    #[must_use]
+    pub fn with_sight(mut self, sight: Option<Sight>) -> Self {
+        self.sight = sight;
+        self
     }
 
     /// The prompter of the model whose metadata is `metadata`, with the chat template in the file
@@ -167,8 +181,8 @@ impl Prompter {
     ///
     /// # Errors
     ///
-    /// [`PromptError`] when the template refuses the conversation, its tokens fill the context, or
-    /// there are `tools` and the model writes its calls in no syntax yas reads.
+    /// [`PromptError`] when the template refuses the conversation, its tokens fill the context, the model cannot be
+    /// shown one of its pictures, or there are `tools` and the model writes its calls in no syntax yas reads.
     pub fn prompt(
         &self,
         messages: &[Message],
@@ -233,23 +247,34 @@ impl Prompter {
         self.context = self.context.min(context);
     }
 
-    /// `messages` and `tools` rendered by the template, their tokens, and where their user turns
-    /// start.
+    /// `messages` and `tools` rendered by the template, their tokens, where their user turns start, and the pictures
+    /// among them.
     fn render(
         &self,
         messages: &[Message],
         tools: &[Tool],
         reasoning: Reasoning,
     ) -> Result<Prompt, PromptError> {
+        let look = |image| match &self.sight {
+            Some(sight) => sight.look(image),
+            None => Err(ShowError::NoEncoder),
+        };
+        let shown = messages.iter().flat_map(Message::pictures).map(look);
+        let shown = shown.collect::<Result<Vec<_>, _>>()?;
         let text = self.template.render(messages, tools, true, reasoning)?;
         let tokens = self.tokenizer.encode(&text)?;
+        let (tokens, pictures) = match &self.sight {
+            Some(sight) if !shown.is_empty() => sight.place(&tokens, &shown)?,
+            _ => (tokens, Pictures::default()),
+        };
         let users =
             (self.opening.as_ref()).map_or_default(|opening| opening.starts(&text, &tokens));
         Ok(Prompt {
             text,
             tokens,
             users,
-            pictures: Pictures::default(),
+            pictures,
+            shown,
         })
     }
 }
