@@ -873,7 +873,6 @@ struct ChunkInputs {
         }
     }
     // Starts to copy chunk `c`'s to its stage.
-    // TODO: time a loop over the rows: Qwen4-35B's 7,168 tokens in 1,499 us for 1,519 on an A40, 3,261 for 3,019 on an RTX 2080 Ti.
     __device__ __forceinline__ void copy(int c) const {
         each(
             c,
