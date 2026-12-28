@@ -39,6 +39,8 @@ pub enum Unused {
     Lora,
     #[error("a drafter that no model here was given, which `--drafter` takes")]
     Drafter,
+    #[error("an image encoder that no model here was given, which `--mmproj` takes")]
+    Encoder,
     #[error("a part of a model whose first part is not beside it")]
     Part,
     #[error(
@@ -62,8 +64,8 @@ pub struct Found<'a> {
 #[derive(Debug, Default)]
 pub struct Discovered<'a> {
     pub models: Vec<Found<'a>>,
-    /// The installed models that nothing drafted for, with what does now.
-    pub drafted: Vec<(ModelName, Entry)>,
+    /// The installed models that lacked a drafter or an image encoder and now have one.
+    pub completed: Vec<(ModelName, Entry)>,
     /// The other installed models that were of no family, with the one they are of.
     pub joined: Vec<(ModelName, Entry)>,
     /// The other models that are installed already.
@@ -75,8 +77,8 @@ impl Discovered<'_> {
     /// Gives each model without a family the one that its files show.
     fn join(&mut self, installed: &Installed, catalogs: &Catalogs) -> Result<(), InstalledError> {
         let new = self.models.par_iter_mut().map(|found| &mut found.entry);
-        let drafted = self.drafted.par_iter_mut().map(|(_, entry)| entry);
-        let alone = new.chain(drafted).filter(|entry| entry.family.is_none());
+        let completed = self.completed.par_iter_mut().map(|(_, entry)| entry);
+        let alone = new.chain(completed).filter(|entry| entry.family.is_none());
         alone.try_for_each(|entry| {
             entry.family = family_of(entry, installed, catalogs)?;
             Ok::<_, InstalledError>(())
@@ -126,11 +128,12 @@ pub fn discover<'a>(
         .map(|path| (silently(|| Kind::of(&path)), path))
         .collect();
     let mut discovered = Discovered::default();
-    let (mut models, mut drafters) = (Vec::new(), Vec::new());
+    let (mut models, mut drafters, mut encoders) = (Vec::new(), Vec::new(), Vec::new());
     for (kind, path) in kinds {
         match kind {
             Ok(Kind::Model) => models.push(path),
             Ok(Kind::Drafter) => drafters.push(path),
+            Ok(Kind::Encoder) => encoders.push(path),
             Ok(Kind::Lora) => discovered.unused.push((path, Unused::Lora)),
             Err(err) => discovered.unused.push((path, err.into())),
         }
@@ -145,7 +148,8 @@ pub fn discover<'a>(
     let around = Around {
         files: &files,
         drafters: &drafters,
-        known: known_drafters(catalogs),
+        encoders: &encoders,
+        known: known_beside(catalogs),
         names: LazyLock::new(|| {
             let names = files.par_iter();
             let names = names.map(|path| silently(|| names_in(path)).unwrap_or_default());
@@ -158,11 +162,7 @@ pub fn discover<'a>(
             (around.found(&path, offer.as_ref()), offer, path)
         })
         .collect();
-    let its = |entry: &Entry| {
-        let files = entry.drafter.iter().chain(&entry.tables);
-        files.cloned().collect::<Vec<_>>()
-    };
-    let mut used: HashSet<_> = there.iter().flat_map(|(_, entry)| its(entry)).collect();
+    let mut used: HashSet<_> = there.iter().flat_map(|(_, entry)| beside(entry)).collect();
     // A model that is installed twice, once with a drafter, is meant to have none the other time.
     let drafting = there.iter().filter(|(_, entry)| entry.drafter.is_some());
     let drafting: HashSet<_> = drafting.map(|(_, entry)| real(&entry.model)).collect();
@@ -170,19 +170,17 @@ pub fn discover<'a>(
         .filter_map(|(name, entry)| {
             let model = real(&entry.model);
             let path = found.get(&model)?;
+            let offer = catalogs.of(path).next();
             let lone = !drafting.contains(&model);
-            let drafted = lone.then(|| {
-                let offer = catalogs.of(path).next();
-                around.completed(&entry, path, offer.as_ref())
-            });
-            Some((name, path.clone(), drafted.flatten()))
+            let completed = around.completed(&entry, path, offer.as_ref(), lone);
+            Some((name, path.clone(), completed))
         })
         .collect();
-    for (name, path, drafted) in there {
-        match drafted {
+    for (name, path, completed) in there {
+        match completed {
             Some(entry) => {
-                used.extend(its(&entry));
-                discovered.drafted.push((name, entry));
+                used.extend(beside(&entry));
+                discovered.completed.push((name, entry));
             }
             None => discovered.there.push((name, path)),
         }
@@ -192,7 +190,7 @@ pub fn discover<'a>(
             entry.and_then(|entry| Ok((known.name(&path, offer.as_ref(), installed)?, entry)));
         match named {
             Ok((name, (entry, itself))) => {
-                used.extend(its(&entry));
+                used.extend(beside(&entry));
                 discovered.models.push(Found {
                     name,
                     entry,
@@ -208,7 +206,8 @@ pub fn discover<'a>(
     let parts = parts.into_iter().filter(alone);
     let parts = parts.map(|path| (path, Unused::Part));
     let drafters = drafters.into_iter().map(|path| (path, Unused::Drafter));
-    let rest = parts.chain(drafters);
+    let encoders = encoders.into_iter().map(|path| (path, Unused::Encoder));
+    let rest = parts.chain(drafters).chain(encoders);
     (discovered.unused).extend(rest.filter(|(path, _)| !used.contains(&real(path))));
     discovered.unused.sort_by(|(a, _), (b, _)| a.cmp(b));
     discovered.join(installed, catalogs)?;
@@ -325,11 +324,14 @@ fn print_of(file: &catalog::File) -> Option<Print> {
     Some((path.file_name()?.to_owned(), file.bytes.0 as u64))
 }
 
-/// The first files of the drafters that `catalogs` have.
-fn known_drafters(catalogs: &Catalogs) -> HashSet<Print> {
+/// The first files of the drafters and image encoders that `catalogs` have.
+fn known_beside(catalogs: &Catalogs) -> HashSet<Print> {
     let offers = catalogs.offers().into_iter().flat_map(|(_, offers)| offers);
-    let drafters = offers.flat_map(|offer| offer.family.drafters.values());
-    let files = drafters.filter_map(|drafter| drafter.files.first());
+    let its = offers.flat_map(|offer| {
+        let drafters = offer.family.drafters.values();
+        drafters.chain(offer.family.mmprojs.values())
+    });
+    let files = its.filter_map(|its| its.files.first());
     files.filter_map(print_of).collect()
 }
 
@@ -414,7 +416,8 @@ fn folder_of(path: &Path) -> &Path {
 struct Around<'f, N> {
     files: &'f [PathBuf],
     drafters: &'f [PathBuf],
-    /// The drafters that a catalog has.
+    encoders: &'f [PathBuf],
+    /// The drafters and image encoders that a catalog has.
     known: HashSet<Print>,
     /// The names of the tensors that each file holds.
     names: LazyLock<Vec<Vec<String>>, N>,
@@ -427,6 +430,12 @@ fn open(entry: &Entry) -> Result<Opened, LoadError> {
     opened.map(|(opened, _)| opened)
 }
 
+/// The files that the model of `entry` runs with beside its own.
+fn beside(entry: &Entry) -> Vec<PathBuf> {
+    let files = entry.drafter.iter().chain(&entry.tables);
+    files.chain(&entry.mmproj).cloned().collect()
+}
+
 /// Whether the model of `entry` runs with the files named there.
 fn runs(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.into_lack().is_none())
@@ -435,6 +444,19 @@ fn runs(entry: &Entry) -> bool {
 /// Whether the model of `entry` runs with drafts: those of the drafter there, or else of its own next-token layer.
 fn drafts(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.drafts().is_some() && opened.into_lack().is_none())
+}
+
+/// Whether the model of `entry` can be shown pictures: by the image encoder there, or else by that in its own file.
+fn sees(entry: &Entry) -> bool {
+    open(entry).is_ok_and(|opened| opened.sight().is_some())
+}
+
+/// `entry` with the image encoder at `path`.
+fn with_encoder(entry: &Entry, path: &Path) -> Entry {
+    Entry {
+        mmproj: Some(path.to_owned()),
+        ..entry.clone()
+    }
 }
 
 /// `entry` with the drafter at `path`.
@@ -446,9 +468,10 @@ fn with_drafter(entry: &Entry, path: &Path) -> Entry {
 }
 
 impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
-    /// The model at `path` as [`Around::entry`] gives it, and whether it drafts with its own next-token layer.
+    /// The model at `path` as [`Around::entry`] gives it, with its image encoder, and whether it drafts with its own
+    /// next-token layer.
     fn found(&self, path: &Path, offer: Option<&Offer>) -> Result<(Entry, bool), Unused> {
-        let entry = self.entry(path, offer)?;
+        let entry = self.shown(self.entry(path, offer)?, offer);
         let itself = entry.drafter.is_none() && drafts(&entry);
         Ok((entry, itself))
     }
@@ -478,20 +501,59 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         Ok(self.drafted(entry, offer))
     }
 
-    /// `entry`, installed for the model at `path`, with a drafter, if nothing drafts for the model and one here does.
-    fn completed(&self, entry: &Entry, path: &Path, offer: Option<&Offer>) -> Option<Entry> {
-        let found = Entry {
+    /// `entry`, installed for the model at `path`, with what it lacks and is here: an image encoder, and a drafter
+    /// where it `may` have one and nothing drafts for the model.
+    fn completed(
+        &self,
+        entry: &Entry,
+        path: &Path,
+        offer: Option<&Offer>,
+        may: bool,
+    ) -> Option<Entry> {
+        let mut found = Entry {
             model: path.to_owned(),
             ..entry.clone()
         };
-        if drafts(&found) {
-            return None;
+        if may && !drafts(&found) {
+            found = self.drafted(found, offer);
         }
-        let drafted = self.drafted(found, offer);
-        drafted.drafter.is_some().then(|| Entry {
+        let found = self.shown(found, offer);
+        let gained = (&found.drafter, &found.mmproj) != (&entry.drafter, &entry.mmproj);
+        gained.then(|| Entry {
             model: entry.model.clone(),
-            ..drafted
+            ..found
         })
+    }
+
+    /// `entry` with the image encoder for its model, unless the model's own file holds one: that of its `offer`, the
+    /// best around it, or one from elsewhere that a catalog has. Of several that are as good it gets none.
+    fn shown(&self, entry: Entry, offer: Option<&Offer>) -> Entry {
+        if entry.mmproj.is_some() || sees(&entry) {
+            return entry;
+        }
+        let fits = |path: &Path| sees(&with_encoder(&entry, path));
+        let offered = offer.and_then(|offer| match offer.item {
+            Item::Model(model) => self.all(offer.family.mmproj(model)?)?.into_iter().next(),
+            Item::Lora(_) => None,
+        });
+        if let Some(path) = offered.filter(|path| fits(path)) {
+            return with_encoder(&entry, &path);
+        }
+        // A width alone tells whether an encoder fits, so one from elsewhere has to be known.
+        let mut best = self.best(self.encoders, &entry, true, fits);
+        if best.is_empty() {
+            best = self.best(self.encoders, &entry, false, fits);
+            best.retain(|path| self.knows(path));
+        }
+        match best[..] {
+            [path] => with_encoder(&entry, path),
+            _ => entry,
+        }
+    }
+
+    /// Whether a catalog has the drafter or image encoder at `path`.
+    fn knows(&self, path: &Path) -> bool {
+        print(path).is_some_and(|print| self.known.contains(&print))
     }
 
     /// `entry` with what drafts for its model in `offer`, if that is here: the drafter there, or without one the model.
@@ -551,7 +613,8 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
         if let Some(offered) = self.as_offered(&entry, offer) {
             return offered;
         }
-        let near = self.best(&entry, true);
+        let fits = |path: &Path| drafts(&with_drafter(&entry, path));
+        let near = self.best(self.drafters, &entry, true, fits);
         if let [path] = near[..] {
             return with_drafter(&entry, path);
         }
@@ -559,28 +622,33 @@ impl<N: FnOnce() -> Vec<Vec<String>>> Around<'_, N> {
             return entry;
         }
         if near.is_empty()
-            && let [path] = self.best(&entry, false)[..]
+            && let [path] = self.best(self.drafters, &entry, false, fits)[..]
         {
             return with_drafter(&entry, path);
         }
         entry
     }
 
-    /// The best drafters that fit the model of `entry`, those that a catalog has before others, then the closest: of
-    /// those in its folder, one around it or one within it where `near`, else of the rest.
-    fn best(&self, entry: &Entry, near: bool) -> Vec<&PathBuf> {
+    /// The best `among` those that `fits` says fit the model of `entry`, those that a catalog has before others, then
+    /// the closest: of those in its folder, one around it or one within it where `near`, else of the rest.
+    fn best<'p>(
+        &self,
+        among: &'p [PathBuf],
+        entry: &Entry,
+        near: bool,
+        fits: impl Fn(&Path) -> bool,
+    ) -> Vec<&'p PathBuf> {
         let own = folder_of(&entry.model);
         let mut ranks = BTreeMap::<_, Vec<&PathBuf>>::new();
-        for path in self.drafters {
+        for path in among {
             let folder = folder_of(path);
             if near == (folder.starts_with(own) || own.starts_with(folder)) {
-                let known = print(path).is_some_and(|print| self.known.contains(&print));
-                let rank = (!known, apart(own, folder));
+                let rank = (!self.knows(path), apart(own, folder));
                 ranks.entry(rank).or_default().push(path);
             }
         }
         let mut fitting = ranks.into_values().map(|mut paths| {
-            paths.retain(|path| drafts(&with_drafter(entry, path)));
+            paths.retain(|path| fits(path));
             paths
         });
         fitting.find(|paths| !paths.is_empty()).unwrap_or_default()

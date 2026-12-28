@@ -1,9 +1,9 @@
 # The models and LoRAs tested with yas, as [<family>.model.<name>] and [<family>.lora.<name>]. The first file of a
-# model is the one yas opens, and `drafter` and `tables` name those of its family that it was tested with. A LoRA goes
-# with every model of its family, and `does` tells what for. The `shape` of a family is what the files of its models
-# tell alike, by which yas knows those that are not listed: the width is that of a token's embedding, and `named` is in
-# the files' names where another release has the same shape. `own-drafts` has yas 0.3.7 and older draft with the layer in
-# the model's own file.
+# model is the one yas opens, and `drafter`, `tables` and `mmproj` name those of its family that it was tested with, the
+# last its image encoder. A LoRA goes with every model of its family, and `does` tells what for. The `shape` of a family
+# is what the files of its models tell alike, by which yas knows those that are not listed: the width is that of a
+# token's embedding, and `named` is in the files' names where another release has the same shape. `own-drafts` has yas
+# 0.3.7 and older draft with the layer in the model's own file.
 
 [deepseek-v41-flash-1214]
 name = "DeepSeek V4.1 Flash 1214"
@@ -149,6 +149,7 @@ name = "UD-IQ2_XS"
 made-by = "Unsloth"
 yas = { min = "0.2.0", tested = "0.2.0" }
 drafter = "mtp-q8"
+mmproj = "bf16"
 repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
 commit = "f5d175de2cf7f720d45d6064019a81fcf056e986"
 files = [
@@ -166,6 +167,15 @@ files = [
   { path = "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf", bytes = 4137429120, sha256 = "58a47d6a216307e9b97172d5bfdc3436a8994b632f5e436b9bb6edf8951da8d1" },
 ]
 
+[qwen38-flash-next.mmproj.bf16]
+name = "BF16"
+made-by = "Unsloth"
+repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
+commit = "f5d175de2cf7f720d45d6064019a81fcf056e986"
+files = [
+  { path = "mmproj-BF16.gguf", bytes = 907542944, sha256 = "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355" },
+]
+
 [qwen4-35b]
 name = "Qwen4 35B"
 trained-by = "Qwen"
@@ -178,6 +188,7 @@ name = "UD-Q4_K_XL"
 made-by = "Unsloth"
 yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "mtp-q8"
+mmproj = "bf16"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
 files = [
@@ -239,4 +250,13 @@ repo = "unsloth/Qwen4-35B-A3B-GGUF"
 commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
 files = [
   { path = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", bytes = 2006805984, sha256 = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6" },
+]
+
+[qwen4-35b.mmproj.bf16]
+name = "BF16"
+made-by = "Unsloth"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "d49b0dd682459a960efb39c685a03179c0d7d146"
+files = [
+  { path = "mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
 ]

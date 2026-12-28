@@ -198,6 +198,9 @@ pub struct Model {
     /// The tables of the family that it runs with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tables: Option<Key>,
+    /// The image encoder of the family that it was tested with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<Key>,
 }
 
 /// A LoRA for every version of a family's model.
@@ -267,6 +270,8 @@ pub struct Family {
     pub drafters: BTreeMap<Key, Files>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tables: BTreeMap<Key, Files>,
+    #[serde(default, rename = "mmproj", skip_serializing_if = "BTreeMap::is_empty")]
+    pub mmprojs: BTreeMap<Key, Files>,
 }
 
 impl Family {
@@ -282,12 +287,19 @@ impl Family {
         self.tables.get(model.tables.as_ref()?)
     }
 
+    /// The image encoder of `model`, if it has one.
+    #[must_use]
+    pub fn mmproj(&self, model: &Model) -> Option<&Files> {
+        self.mmprojs.get(model.mmproj.as_ref()?)
+    }
+
     /// Checks that what its models name is there, and that they and its LoRAs can be told apart.
     fn check(&self) -> Result<(), Fault> {
         for (key, model) in &self.models {
             let named = [
                 (&model.drafter, &self.drafters),
                 (&model.tables, &self.tables),
+                (&model.mmproj, &self.mmprojs),
             ];
             for (named, there) in named {
                 if let Some(named) = named.as_ref().filter(|named| !there.contains_key(named)) {
@@ -301,7 +313,8 @@ impl Family {
         }
         let models = (self.models.iter()).map(|(key, model)| (key, &model.own));
         let loras = (self.loras.iter()).map(|(key, lora)| (key, &lora.own));
-        let others = [&self.drafters, &self.tables].into_iter().flatten();
+        let others = [&self.drafters, &self.tables, &self.mmprojs];
+        let others = others.into_iter().flatten();
         let mut all = models.chain(loras).chain(others);
         match all.find(|(_, files)| files.files.is_empty()) {
             Some((key, _)) => Err(Fault::NoFiles(key.clone())),
@@ -340,8 +353,12 @@ impl<'a> Offer<'a> {
     /// All that it runs with, its own files first.
     pub fn parts(&self) -> impl Iterator<Item = &'a Files> + use<'a> {
         let others = match self.item {
-            Item::Model(model) => [self.family.drafter(model), self.family.tables(model)],
-            Item::Lora(_) => [None, None],
+            Item::Model(model) => [
+                self.family.drafter(model),
+                self.family.tables(model),
+                self.family.mmproj(model),
+            ],
+            Item::Lora(_) => [None; 3],
         };
         [self.own()].into_iter().chain(others.into_iter().flatten())
     }

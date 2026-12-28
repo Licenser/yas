@@ -9,6 +9,7 @@ use crate::deepseek41::load::JOINT_TABLE;
 use crate::deepseek41::model::draft;
 use crate::model_files::{Absent, ModelFiles};
 use crate::qwen4;
+use crate::vision;
 use std::path::Path;
 
 /// What a model's files lack for it to run.
@@ -35,6 +36,7 @@ fn drafts_only(files: &ModelFiles) -> bool {
 pub enum Kind {
     Model,
     Drafter,
+    Encoder,
     Lora,
 }
 
@@ -49,6 +51,9 @@ impl Kind {
         let is = |key: &str, text: &str| files.metadata().str(key).is_ok_and(|its| its == text);
         if is("general.type", "adapter") {
             return Ok(Self::Lora);
+        }
+        if is("general.architecture", vision::config::ARCHITECTURE) {
+            return Ok(Self::Encoder);
         }
         if is("general.architecture", draft::ARCHITECTURE) || drafts_only(&files) {
             return Ok(Self::Drafter);

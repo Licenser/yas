@@ -584,8 +584,8 @@ impl Installed {
         Ok(path)
     }
 
-    /// Gives the model `name` the drafter and the family of `entry` where its file has none, and notes the bytes `entry`
-    /// tells of where its file does; the rest of the file stays as it was written.
+    /// Gives the model `name` the drafter, the image encoder and the family of `entry` where its file has none, and notes
+    /// the bytes `entry` tells of where its file does; the rest of the file stays as it was written.
     ///
     /// # Errors
     ///
@@ -608,7 +608,7 @@ impl Installed {
         };
         let from = read(&toml::to_string(&entry)?)?;
         let mut into = read(&fs::read_to_string(&path).map_err(failed)?)?;
-        for key in ["drafter", "family"] {
+        for key in ["drafter", "mmproj", "family"] {
             if let (Some(its), None) = (from.get(key), into.get(key)) {
                 into.insert(key, its.clone());
             }

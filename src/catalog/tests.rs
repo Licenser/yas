@@ -20,14 +20,15 @@ fn one_of_each(more: &str) -> String {
              files = [{{ path = \"a/{bytes}.gguf\", bytes = {bytes}, sha256 = \"{sum}\" }}]\n"
         )
     };
-    let [model, lora, drafter, tables] = [1000, 1, 100, 10].map(files);
+    let [model, lora, drafter, tables, encoder] = [1000, 1, 100, 10, 10_000].map(files);
     format!(
         "[m]\nname = \"Large M\"\ntrained-by = \"M\"\nlicense = \"MIT\"\ncontext = 8\n\
          [m.model.small]\nname = \"S\"\nyas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n{more}\n{model}\
          [m.lora.l]\nname = \"L\"\ndoes = \"rhymes\"\nlicense = \"BSD\"\n\
          yas = {{ min = \"0.2.0\", tested = \"0.3.0\" }}\n{lora}\
          [m.drafter.d]\nname = \"D\"\n{drafter}\
-         [m.tables.t]\nname = \"T\"\n{tables}"
+         [m.tables.t]\nname = \"T\"\n{tables}\
+         [m.mmproj.i]\nname = \"I\"\n{encoder}"
     )
 }
 
@@ -68,7 +69,7 @@ fn the_built_in_catalog_is_sound() {
         }
         let models = family.models.values().map(|model| &model.own);
         let loras = family.loras.values().map(|lora| &lora.own);
-        let others = [&family.drafters, &family.tables];
+        let others = [&family.drafters, &family.tables, &family.mmprojs];
         let others = others.into_iter().flat_map(|files| files.values());
         for files in models.chain(loras).chain(others) {
             for file in &files.files {
@@ -87,6 +88,7 @@ fn a_model_comes_with_what_it_names() {
         ("", 1000),
         ("drafter = \"d\"", 1100),
         ("tables = \"t\"", 1010),
+        ("mmproj = \"i\"", 11_000),
         ("drafter = \"d\"\ntables = \"t\"", 1110),
     ] {
         let catalogs = catalogs(&[(None, &one_of_each(more))]);
@@ -257,7 +259,7 @@ fn catalogs_are_joined_by_family() {
 fn what_does_not_hold_together_is_refused() {
     let wrong = |more: &str| fault(&one_of_each(more));
     // A LoRA and a drafter of one key are of different kinds.
-    for more in ["drafter = \"l\"", "tables = \"d\""] {
+    for more in ["drafter = \"l\"", "tables = \"d\"", "mmproj = \"t\""] {
         assert!(matches!(wrong(more), Fault::Absent { .. }), "{more}");
     }
     let twice = one_of_each("").replace("m.lora.l", "m.lora.small");

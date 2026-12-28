@@ -1,10 +1,11 @@
-use super::{Discovered, Unused, discover, files, name_of, with_drafter};
+use super::{Discovered, Unused, discover, files, name_of, with_drafter, with_encoder};
 use crate::catalog::Catalogs;
 use crate::catalog::tests::catalogs;
-use crate::installed::{Entry, Family, Installed, LoraEntry};
+use crate::installed::{Entry, Family, Installed, LoraEntry, ModelName};
 use crate::model::load::tests::split;
 use crate::model_files::ModelFiles;
 use crate::model_files::fixture::{model, parts};
+use crate::vision::fixture::tiny_for;
 use crate::{lora, nemochonk, qwen4};
 use proptest::prelude::*;
 use std::ffi::OsString;
@@ -71,7 +72,8 @@ impl Place {
         self.found_by(&Catalogs::default())
     }
 
-    /// What is found here: each model as its name, file, drafter and tables, and each other file with why.
+    /// What is found here: each model as its name, file, drafter, tables and image encoder, and each other file with
+    /// why.
     fn found_by(&self, catalogs: &Catalogs) -> (Vec<String>, Vec<String>) {
         let found = discover(self.dir.path(), &self.installed, catalogs).unwrap();
         let within = |path: &Path| {
@@ -84,7 +86,8 @@ impl Place {
             let files = [entry.model]
                 .into_iter()
                 .chain(entry.drafter)
-                .chain(entry.tables);
+                .chain(entry.tables)
+                .chain(entry.mmproj);
             let itself = itself.then(|| "itself".to_owned());
             let files: Vec<_> = files.map(|path| within(&path)).chain(itself).collect();
             format!("{}: {}", model.name, files.join(" + "))
@@ -117,12 +120,14 @@ fn files_are_known_by_what_they_hold() {
     place.write("loose/mtp.gguf", &others);
     let lora = lora::fixture::settings("qwen4exp", None);
     place.write("lora.gguf", &model(&lora, &[]));
+    place.write("eyes.gguf", &tiny_for(256));
     place.write("vision.gguf", &model(&[], &[]));
     fs::write(place.path("notes.gguf"), "no model").unwrap();
     place.write(".hidden/m.gguf", &trunk);
     let (models, unused) = place.found();
     assert_eq!(models, ["Some-Model--v2-: models/Some Model (v2).weights"]);
     let why = [
+        "eyes.gguf: an image encoder that no model here was given, which `--mmproj` takes",
         "loose/mtp.gguf: a drafter that no model here was given, which `--drafter` takes",
         "lora.gguf: a LoRA, which `yas add <name> --lora <file> --for <family>` installs",
         "vision.gguf: unread",
@@ -233,7 +238,7 @@ fn an_installed_model_that_drafts_by_itself_stays() {
     place.installed.add(&"q".parse().unwrap(), entry).unwrap();
     let none = Catalogs::default();
     let found = discover(place.dir.path(), &place.installed, &none).unwrap();
-    assert!(found.drafted.is_empty() && found.there.len() == 1);
+    assert!(found.completed.is_empty() && found.there.len() == 1);
 }
 
 /// An installed model that nothing drafts for gets what does, by the path it has; one that has a drafter keeps it, and
@@ -254,17 +259,75 @@ fn an_installed_model_gets_a_drafter() {
     let none = Catalogs::default();
     let found = || discover(place.dir.path(), &place.installed, &none).unwrap();
     install("bare", entry.clone());
-    assert!(found().drafted.is_empty() && found().there.len() == 1);
+    assert!(found().completed.is_empty() && found().there.len() == 1);
 
     place.write("a/d.gguf", &layer);
     let drafting = with_drafter(&entry, &place.path("a/d.gguf"));
     let gets = found();
-    assert_eq!(gets.drafted, [("bare".parse().unwrap(), drafting.clone())]);
+    assert_eq!(
+        gets.completed,
+        [("bare".parse().unwrap(), drafting.clone())]
+    );
     assert!(gets.models.is_empty() && gets.there.is_empty() && gets.unused.is_empty());
 
     install("drafting", drafting);
     let keeps = found();
-    assert!(keeps.drafted.is_empty() && keeps.there.len() == 2);
+    assert!(keeps.completed.is_empty() && keeps.there.len() == 2);
+}
+
+/// A model that can be shown pictures gets the closest image encoder for rows of its width around it, or one from
+/// elsewhere that a catalog has; of several that are as good it gets none. What it drafts with has no part in that.
+#[test]
+fn a_model_gets_the_image_encoder_that_fits_it() {
+    let place = Place::new();
+    let [trunk, ..] = qwen4();
+    place.write("a/q.gguf", &qwen4::fixture::seeing(&trunk));
+    place.write("a/n.gguf", &split(&nemochonk::fixture::LEVELLED_LOGIT)[0]);
+    place.write("a/narrow.gguf", &tiny_for(128));
+    place.write("far/known.gguf", &tiny_for(256));
+    let found = |catalogs: &Catalogs| {
+        let (models, unused) = place.found_by(catalogs);
+        let its = models.into_iter().find(|told| told.contains("a/q.gguf"));
+        (its.unwrap(), unused.len())
+    };
+    let none = Catalogs::default();
+    assert_eq!(found(&none), ("q: a/q.gguf".into(), 2));
+    let text = place.catalog(["a/n.gguf", "far/known.gguf", "far/known.gguf"]);
+    let known = catalogs(&[(None, &text)]);
+    assert_eq!(found(&known), ("q: a/q.gguf + far/known.gguf".into(), 1));
+    place.write("a/vision/i.gguf", &tiny_for(256));
+    let near = "q: a/q.gguf + a/vision/i.gguf".to_owned();
+    assert_eq!(found(&none), (near.clone(), 2));
+    place.write("a/vision/as-far.gguf", &tiny_for(256));
+    assert_eq!(found(&none), ("q: a/q.gguf".into(), 4));
+    place.write("a/i.gguf", &tiny_for(256));
+    assert_eq!(found(&none), ("q: a/q.gguf + a/i.gguf".into(), 4));
+}
+
+/// An installed model that lacks an image encoder gets one, also where it is to have no drafter.
+#[test]
+fn an_installed_model_gets_an_image_encoder() {
+    let place = Place::new();
+    let [trunk, layer, _] = qwen4();
+    place.write("a/q.gguf", &qwen4::fixture::seeing(&trunk));
+    place.write("a/d.gguf", &layer);
+    place.write("a/i.gguf", &tiny_for(256));
+    let bare = Entry {
+        model: place.path("a/q.gguf"),
+        ..Entry::default()
+    };
+    let drafting = with_drafter(&bare, &place.path("a/d.gguf"));
+    let entries = [("bare", bare), ("drafting", drafting)];
+    let encoder = place.path("a/i.gguf");
+    let given = entries.map(|(name, entry)| {
+        let name: ModelName = name.parse().unwrap();
+        place.installed.add(&name, entry.clone()).unwrap();
+        (name, with_encoder(&entry, &encoder))
+    });
+    let none = Catalogs::default();
+    let found = discover(place.dir.path(), &place.installed, &none).unwrap();
+    assert_eq!(found.completed, given);
+    assert!(found.unused.is_empty());
 }
 
 /// A model that no catalog has gets the family whose shape it has, also once it is installed, unless it has one or a

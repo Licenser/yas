@@ -455,8 +455,7 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Installs the models in `folder`, gives those installed before the drafter and the family they lack, and says what
-/// became of each file there.
+/// Installs the models in `folder`, completes those installed before, and says what became of each file there.
 fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result<(), StartError> {
     tracing::info!("looking for models in {}", folder.display());
     let found = discover::discover(folder, installed, catalogs)?;
@@ -472,16 +471,19 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
         let drafter = drafter.map(|path| format!("\n    drafter {}", within(path)));
         let tables = entry.tables.iter();
         let tables = tables.map(|path| format!("\n    tables {}", within(path)));
+        let encoder = entry.mmproj.iter();
+        let encoder = encoder.map(|path| format!("\n    image encoder {}", within(path)));
         let family = entry.family.iter();
         let family = family.map(|family| format!("\n    family {family}"));
         let rest: String = (own.into_iter().chain(drafter).chain(tables))
+            .chain(encoder)
             .chain(family)
             .collect();
         within(&entry.model) + &rest
     };
-    let (mut new, mut drafted, mut unused) = (Vec::new(), Vec::new(), Vec::new());
-    for (name, entry) in found.drafted {
-        drafted.push((name.to_string(), told(&entry, false)));
+    let (mut new, mut completed, mut unused) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, entry) in found.completed {
+        completed.push((name.to_string(), told(&entry, false)));
         silently(|| complete(installed, &name, entry))?;
     }
     let mut joined = Vec::new();
@@ -516,7 +518,7 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
     println!("new models in {}: {}", folder.display(), new.len());
     for (title, rows) in [
         ("installed", new),
-        ("drafting from now on", drafted),
+        ("installed before, now with more", completed),
         ("of a family from now on", joined),
         ("installed before", there.collect()),
         ("left out", unused),
@@ -543,6 +545,7 @@ fn install(installed: &Installed, offer: &Offer, hub: &Hub) -> Result<PathBuf, S
             let entry = Entry {
                 model: place(&model.own),
                 drafter: family.drafter(model).map(place),
+                mmproj: family.mmproj(model).map(place),
                 tables: tables.collect(),
                 ..Entry::default()
             };
