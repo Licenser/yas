@@ -23,6 +23,9 @@ use std::{fs, io, mem};
 /// Bytes a thread of the crew copies at a time.
 const COPIED: usize = 2 << 20;
 
+/// How long a thread of the crew looks for jobs before it gives way to the other threads on its CPU.
+const TURN: Duration = Duration::from_micros(2);
+
 /// A logical CPU, numbered as the kernel numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cpu(pub usize);
@@ -525,6 +528,7 @@ impl Shared {
         let mut wakes = Timings::<1, 31>::default();
         let mut look_on = Duration::ZERO;
         let mut idle = None;
+        let mut turn = Instant::now();
         loop {
             let latest = self.generation.0.load(Ordering::Acquire);
             if latest != seen {
@@ -542,9 +546,13 @@ impl Shared {
             } else if self.awake.0.load(Ordering::Acquire) > 0
                 || idle.get_or_insert_with(Instant::now).elapsed() < look_on
             {
-                // The engine's other threads on the core run first, as its jobs wait on them.
-                // TODO: spin where no other thread shares the core: 0.01 ms a token less on DeepSeek (calculated).
-                thread::yield_now();
+                // The engine's other threads on the CPU wait no longer than a turn, as its jobs wait on them.
+                if Instant::now() < turn {
+                    spin_loop();
+                } else {
+                    thread::yield_now();
+                    turn = Instant::now() + TURN;
+                }
             } else if let Some(took) = self.sleep(seen) {
                 wakes.push(took.as_secs_f64());
                 look_on = wakes.typical().map_or(look_on, Duration::from_secs_f64);
