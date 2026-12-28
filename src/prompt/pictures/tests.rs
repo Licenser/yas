@@ -1,14 +1,15 @@
 use super::{BASE64, PictureId, Pictures, ShowError, Shown, Sight};
-use crate::lookup::given::Grid;
+use crate::lookup::given::{Breaks, Grid};
 use crate::openai::ImageUrl;
 use crate::tokens::{LineEnds, PictureTokens, Position, TokenId};
 use crate::vision::config::Config;
-use crate::vision::fixture::tiny;
+use crate::vision::fixture::{deepseeks_parts, tiny};
 use crate::vision::picture::PictureError;
 use base64::Engine;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 use std::io::Cursor;
 use std::iter;
 
@@ -30,6 +31,17 @@ pub fn sight() -> (Sight, Config) {
 fn sight_with(ends: Option<LineEnds>) -> (Sight, Config) {
     let encoder = Config::from_metadata(tiny().metadata()).unwrap();
     let tokens = PictureTokens { row: PICTURE, ends };
+    (Sight::new(encoder.clone(), tokens), encoder)
+}
+
+/// As [`sight`], for DeepSeek's encoder, which learned the rows around those of a picture.
+fn sight_of_deepseek() -> (Sight, Config) {
+    let (settings, _) = deepseeks_parts();
+    let encoder = Config::from_metadata(&settings.into_iter().collect()).unwrap();
+    let tokens = PictureTokens {
+        row: PICTURE,
+        ends: None,
+    };
     (Sight::new(encoder.clone(), tokens), encoder)
 }
 
@@ -64,6 +76,33 @@ fn a_picture_seen_before_is_decoded_only_when_asked_for() {
     assert_eq!(patches, again.patches(&encoder));
     let other = sight.look(&sent(&png(24, 40))).unwrap();
     assert_ne!(first.id, other.id);
+}
+
+/// The last tokens of a picture may lack patches; each row of the picture's tokens, and what stands around them, gets
+/// a token.
+#[test]
+fn a_picture_that_ends_within_a_token_gets_that_token_too() {
+    let (sight, encoder) = sight_of_deepseek();
+    let mut within = [false; 2];
+    for (width, height) in [(300, 200), (640, 480), (90, 700), (1000, 90)] {
+        let shown = sight.look(&sent(&png(width, height))).unwrap();
+        let patches = shown.patches(&encoder);
+        let sides = [patches.rows, patches.columns];
+        let [rows, columns] = sides.map(|side| side.div_ceil(encoder.merge));
+        let breaks = Breaks::Given;
+        let grid = Grid {
+            rows,
+            columns,
+            breaks,
+        };
+        assert_eq!(shown.grid, grid);
+        let (tokens, _) = sight.place(&[PICTURE], &[shown]).unwrap();
+        assert_eq!(tokens, vec![PICTURE; rows * (columns + 1) + 2]);
+        for (within, side) in within.iter_mut().zip(sides) {
+            *within |= side % encoder.merge != 0;
+        }
+    }
+    assert_eq!(within, [true; 2], "pictures that end within a token");
 }
 
 /// Pictures come in the request itself, in base64 with its padding or without; all else is refused with its reason.
@@ -128,16 +167,20 @@ proptest! {
         prop_assert_eq!(one.shared(&one, tokens), tokens);
     }
 
-    /// Each token that stands for a picture becomes one for each of its rows, with those that end its lines where the
-    /// model has such, which the picture is then at, and all others stay, in their order.
+    /// Each token that stands for a picture becomes one for each of its rows, with those between and around its lines
+    /// where the model or the encoder has such, which the picture is then at, and all others stay, in their order.
     #[test]
     fn a_picture_takes_a_token_for_each_of_its_rows(
         // A token of text, or a picture's rows and columns.
         prompt in vec(prop_oneof![(0..9_u32).prop_map(Ok), (1..4_usize, 1..4_usize).prop_map(Err)], 0..12),
         more in 1..3_usize,
-        ended: bool,
+        breaks in select(vec![Breaks::None, Breaks::Embedded, Breaks::Given]),
     ) {
-        let (sight, _) = sight_with(ended.then_some(ENDS));
+        let (sight, _) = match breaks {
+            Breaks::None => sight(),
+            Breaks::Embedded => sight_with(Some(ENDS)),
+            Breaks::Given => sight_of_deepseek(),
+        };
         let (mut tokens, mut shown) = (Vec::new(), Vec::new());
         let (mut want, mut at) = (Vec::new(), Vec::new());
         for part in prompt {
@@ -150,14 +193,20 @@ proptest! {
             let start = want.len();
             for row in 1..=rows {
                 want.extend(iter::repeat_n(PICTURE, columns));
-                if ended {
-                    want.push(if row == rows { ENDS.picture } else { ENDS.line });
+                match breaks {
+                    Breaks::None => {}
+                    Breaks::Embedded => want.push(if row == rows { ENDS.picture } else { ENDS.line }),
+                    Breaks::Given => want.push(PICTURE),
                 }
+            }
+            if breaks == Breaks::Given {
+                // Before the first row and after the last.
+                want.extend([PICTURE; 2]);
             }
             at.push(start..want.len());
             shown.push(Shown {
                 id: PictureId([u8::try_from(shown.len()).unwrap(); 32]),
-                grid: Grid { rows, columns, ends: ended },
+                grid: Grid { rows, columns, breaks },
                 file: Vec::new(),
                 patches: None,
             });

@@ -31,15 +31,28 @@ struct Run {
 pub struct Grid {
     pub rows: usize,
     pub columns: usize,
-    /// Whether each row ends with a token of its own, which enters as its embedding.
-    pub ends: bool,
+    pub breaks: Breaks,
+}
+
+/// The tokens that a picture has beside those of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Breaks {
+    None,
+    /// One after each row, which enters as its embedding.
+    Embedded,
+    /// One before the first row, one after each and one after the last, which enter as rows given with the picture's.
+    Given,
 }
 
 impl Grid {
     /// How many tokens the picture takes.
     #[must_use]
     pub const fn tokens(self) -> usize {
-        self.rows * (self.columns + self.ends as usize)
+        match self.breaks {
+            Breaks::None => self.rows * self.columns,
+            Breaks::Embedded => self.rows * (self.columns + 1),
+            Breaks::Given => self.rows * (self.columns + 1) + 2,
+        }
     }
 }
 
@@ -70,9 +83,9 @@ impl Given {
         });
     }
 
-    /// As [`Self::give`], for the tokens of a picture that lie in `grid`. Where its rows end with no token of their
-    /// own, all stand at one time, each in its row and column, and what follows the picture as if it were as long as
-    /// its longer side; else they stand one after another.
+    /// As [`Self::give`], for the tokens of a picture that lie in `grid`. Where it has no others, all stand at one
+    /// time, each in its row and column, and what follows the picture as if it were as long as its longer side; else
+    /// they stand one after another.
     ///
     /// # Panics
     ///
@@ -81,28 +94,27 @@ impl Given {
         let at = at.start.0 as usize..at.end.0 as usize;
         assert!(!at.is_empty(), "rows of a token or more");
         assert_eq!(grid.tokens(), at.len(), "a place for each token");
-        let width = width(&rows, grid.rows * grid.columns);
-        if !grid.ends {
-            let (first, grid) = (0, Some(grid));
-            self.put(Run {
-                at,
-                rows,
-                first,
-                width,
-                grid,
-            });
+        if grid.breaks == Breaks::Embedded {
+            let width = width(&rows, grid.rows * grid.columns);
+            for row in 0..grid.rows {
+                let start = at.start + row * (grid.columns + 1);
+                self.put(Run {
+                    at: start..start + grid.columns,
+                    rows: Arc::clone(&rows),
+                    first: row * grid.columns,
+                    width,
+                    grid: None,
+                });
+            }
             return;
         }
-        for row in 0..grid.rows {
-            let start = at.start + row * (grid.columns + 1);
-            self.put(Run {
-                at: start..start + grid.columns,
-                rows: Arc::clone(&rows),
-                first: row * grid.columns,
-                width,
-                grid: None,
-            });
-        }
+        self.put(Run {
+            width: width(&rows, at.len()),
+            at,
+            rows,
+            first: 0,
+            grid: (grid.breaks == Breaks::None).then_some(grid),
+        });
     }
 
     fn put(&mut self, run: Run) {

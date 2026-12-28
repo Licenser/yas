@@ -4,7 +4,7 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::lookup::given::Grid;
+use crate::lookup::given::{Breaks, Grid};
 use crate::openai::ImageUrl;
 use crate::tokens::{PictureTokens, Position, TokenId};
 use crate::vision::config::Config;
@@ -85,6 +85,17 @@ impl Sight {
         }
     }
 
+    /// The tokens that a picture has beside those of its rows: those the encoder learned rows for, or the model's own.
+    const fn breaks(&self) -> Breaks {
+        if self.encoder.parts.marked {
+            Breaks::Given
+        } else if self.tokens.ends.is_some() {
+            Breaks::Embedded
+        } else {
+            Breaks::None
+        }
+    }
+
     /// The picture that `image` holds, cut into patches where it was not before: the model has most likely read
     /// the others.
     ///
@@ -101,9 +112,9 @@ impl Sight {
         } else {
             let patches = Patches::of(&Picture::decode(&file)?, &self.encoder)?;
             let grid = Grid {
-                rows: patches.rows / self.encoder.merge,
-                columns: patches.columns / self.encoder.merge,
-                ends: self.tokens.ends.is_some(),
+                rows: patches.rows.div_ceil(self.encoder.merge),
+                columns: patches.columns.div_ceil(self.encoder.merge),
+                breaks: self.breaks(),
             };
             let mut decoded = decoded();
             if decoded.len() == REMEMBERED {
@@ -146,9 +157,14 @@ impl Sight {
         placed.extend_from_slice(parts.next().unwrap_or_default());
         for (shown, after) in shown.iter().zip(parts) {
             let start = Position::after(placed.len());
-            for left in (0..shown.grid.rows).rev() {
-                placed.extend(iter::repeat_n(row, shown.grid.columns));
-                placed.extend(ends.map(|ends| if left > 0 { ends.line } else { ends.picture }));
+            match ends.filter(|_| shown.grid.breaks == Breaks::Embedded) {
+                Some(ends) => {
+                    for left in (0..shown.grid.rows).rev() {
+                        placed.extend(iter::repeat_n(row, shown.grid.columns));
+                        placed.push(if left > 0 { ends.line } else { ends.picture });
+                    }
+                }
+                None => placed.extend(iter::repeat_n(row, shown.grid.tokens())),
             }
             pictures.put(start..Position::after(placed.len()), shown.id);
             placed.extend_from_slice(after);

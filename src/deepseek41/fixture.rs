@@ -114,6 +114,15 @@ impl Reference {
     }
 }
 
+/// `gguf`, a made model, with a vocabulary that names the token of a picture.
+pub fn seeing(gguf: &ModelFiles) -> ModelFiles {
+    let (mut settings, tensors) = parts(gguf);
+    let names = ["<｜deepseek_image｜>"].map(|name| Value::String(name.into()));
+    let key = "tokenizer.ggml.tokens".to_owned();
+    settings.push((key, Value::Array(names.into())));
+    model(&settings, &tensors)
+}
+
 /// Moves `weights` that were read in onto `gpu`.
 pub fn onto<'a>(weights: &mut Weights<'a>, gpu: &'a Gpu) {
     let Weights::Host(host) = weights else {

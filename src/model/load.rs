@@ -312,17 +312,16 @@ impl Architecture {
                     f16_products: halves,
                     ada: Answer::Acts,
                     fp8_products: fp8,
-                    mmproj: BLIND,
+                    mmproj: shown(config.picture.is_some()),
                 }
             }
-            Self::Qwen4(config) => Answers {
-                mmproj: shown(config.ple.picture.is_some()),
-                ..drafting_itself(config.next.is_some(), [halves, fp8])
-            },
-            Self::NemoChonk(config) => Answers {
-                mmproj: shown(config.picture.is_some()),
-                ..drafting_itself(config.next, [halves, fp8])
-            },
+            Self::Qwen4(config) => {
+                let mmproj = shown(config.ple.picture.is_some());
+                drafting_itself(config.next.is_some(), mmproj, [halves, fp8])
+            }
+            Self::NemoChonk(config) => {
+                drafting_itself(config.next, shown(config.picture.is_some()), [halves, fp8])
+            }
         })
     }
 
@@ -333,13 +332,11 @@ impl Architecture {
         path: Option<&Path>,
         own: Option<ModelFiles>,
     ) -> Result<Option<Beside>, LoadError> {
+        let alone = |row| PictureTokens { row, ends: None };
         let (dim, tokens) = match self {
-            Self::Qwen4(config) => {
-                let tokens = |row| PictureTokens { row, ends: None };
-                (config.dim, config.ple.picture.map(tokens))
-            }
+            Self::DeepSeek(config) => (config.dim, config.picture.map(alone)),
+            Self::Qwen4(config) => (config.dim, config.ple.picture.map(alone)),
             Self::NemoChonk(config) => (config.dim, config.picture),
-            Self::DeepSeek(_) => return Ok(None),
         };
         let Some(tokens) = tokens else {
             return Ok(None);
@@ -529,8 +526,8 @@ fn multiplies_passes(name: &str, tensor: TensorRef) -> bool {
 }
 
 /// What a model can do that drafts with its own next-token layer, where it `has` one, and keeps its cache
-/// in any precision, its answers on [`Asked::f16_products`] and [`OnAda::fp8_products`] as given.
-fn drafting_itself(has: bool, [halves, fp8]: [Answer; 2]) -> Answers {
+/// in any precision, its answers on [`Asked::mmproj`], [`Asked::f16_products`] and [`OnAda::fp8_products`] as given.
+fn drafting_itself(has: bool, mmproj: Answer, [halves, fp8]: [Answer; 2]) -> Answers {
     let next = if has {
         Answer::Acts
     } else {
@@ -544,16 +541,11 @@ fn drafting_itself(has: bool, [halves, fp8]: [Answer; 2]) -> Answers {
         f16_products: halves,
         ada: Answer::Cannot("without --fp8-products only DeepSeek-V4.1 has kernels for Ada cards"),
         fp8_products: fp8,
-        mmproj: BLIND,
+        mmproj,
     }
 }
 
-// TODO: read the image encoder of DeepSeek-V4.1.
-/// The answer on [`Asked::mmproj`] of a model whose image encoder yas does not run.
-const BLIND: Answer = Answer::Cannot("yas does not run the image encoder of DeepSeek-V4.1");
-
-/// The answer on [`Asked::mmproj`] of a model whose image encoder yas runs, where its file `names` the tokens of a
-/// picture.
+/// The answer on [`Asked::mmproj`] of a model whose file `names` the tokens of a picture or does not.
 const fn shown(names: bool) -> Answer {
     if names {
         Answer::Acts

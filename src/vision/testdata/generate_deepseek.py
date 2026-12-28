@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes a small image encoder like DeepSeek V4.1's, under the names of llama.cpp's files, and beside its tensors a
-picture and the rows that DeepSeek's own `vision.py` makes of it, for a test to match.
+picture and the rows that its tokens enter the model as, made by DeepSeek's own code, for a test to match.
 
     python -I generate_deepseek.py <the folder `inference` of deepseek-ai/DeepSeek-V4.1-Flash-1214>
 """
@@ -15,6 +15,7 @@ from gguf import GGMLQuantizationType, GGUFWriter
 from gguf.quants import dequantize, quantize
 
 sys.path.insert(0, sys.argv[1])
+from image_processor import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, image_token_types, llm_grid
 from vision import Aligner, ViT
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +61,19 @@ places = [
 patches = torch.zeros(ROWS * COLUMNS, 3, PATCH, PATCH)
 for (row, column), patch in zip(places, picture):
     patches[row * COLUMNS + column] = ((patch / 255 - 0.5) / 0.5).to(torch.bfloat16).float()
-rows = aligner(encoder(patches, ROWS, COLUMNS), ROWS, COLUMNS)
+seen = aligner(encoder(patches, ROWS, COLUMNS), ROWS, COLUMNS)
+
+# As `merge_image_embeddings` of its `model.py` has the learned rows stand around those of the picture.
+marks = {
+    IMAGE_START: ("v.token_embd.img_start", torch.randn(OUT)),
+    IMAGE_NEW_LINE: ("v.image_newline", torch.randn(OUT)),
+    IMAGE_END: ("v.token_embd.img_end", torch.randn(OUT)),
+}
+types = image_token_types(*llm_grid(ROWS * PATCH, COLUMNS * PATCH, PATCH, MERGE))
+rows = torch.zeros(types.numel(), OUT)
+rows[types == IMAGE] = seen
+for kind, (_, mark) in marks.items():
+    rows[types == kind] = mark
 
 writer = GGUFWriter(HERE / "tiny-deepseek.gguf", "clip")
 writer.add_bool("clip.has_vision_encoder", True)
@@ -112,8 +125,8 @@ for block in range(BLOCKS):
 add("v.post_ln.weight", weights["norm.weight"])
 for name, value in aligner.named_parameters():
     add(name.replace("w1", "mm.1").replace("w2", "mm.2"), value)
-for name in ("v.token_embd.img_start", "v.image_newline", "v.token_embd.img_end"):
-    add(name, torch.randn(OUT))
+for name, mark in marks.values():
+    add(name, mark)
 writer.add_tensor("reference.picture", picture.flatten().numpy().astype(np.float32))
 writer.add_tensor("reference.rows", rows.contiguous().numpy())
 writer.write_header_to_file()

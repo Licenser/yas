@@ -35,7 +35,7 @@ pub struct TokenId(pub u32);
 /// The tokens that a prompt has for a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PictureTokens {
-    /// Stands for each row that an encoder makes of it.
+    /// Stands for each row that an encoder gives for it.
     pub row: TokenId,
     /// What follows each line of those, where something does.
     pub ends: Option<LineEnds>,

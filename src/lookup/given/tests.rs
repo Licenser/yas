@@ -1,7 +1,8 @@
-use super::{Given, Grid, Places};
+use super::{Breaks, Given, Grid, Places};
 use crate::tokens::{Position, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 
 /// The pictures of `grids`, each after as many tokens of text as stand beside it.
 fn given(grids: &[(usize, Grid)]) -> (Given, usize) {
@@ -45,7 +46,7 @@ fn a_pictures_tokens_stand_in_rows_and_columns() {
         Grid {
             rows: 2,
             columns: 3,
-            ends: false,
+            breaks: Breaks::None,
         },
     )]);
     let picture = [
@@ -70,11 +71,12 @@ fn rows_without_a_grid_stand_as_text() {
 }
 
 proptest! {
-    /// Where the rows of a picture end with tokens of their own, those enter as their embeddings, each other token as
-    /// the row given for it, wherever a pass starts and ends, and all stand as text does.
+    /// The tokens between the rows of a picture enter as their embeddings, or as rows given like those of all its
+    /// others, wherever a pass starts and ends, and all stand as text does.
     #[test]
-    fn tokens_between_a_pictures_rows_enter_as_their_embeddings(
+    fn tokens_between_a_pictures_rows_enter_as_theirs(
         pictures in vec((0_usize..4, (1_usize..5, 1_usize..5)), 1..4),
+        breaks in select(vec![Breaks::Embedded, Breaks::Given]),
         start in 0_usize..40,
         count in 0_usize..40,
     ) {
@@ -82,15 +84,24 @@ proptest! {
         for (text, (rows, columns)) in pictures {
             want.extend(vec![None; text]);
             let (from, mut values) = (want.len(), Vec::new());
-            for _ in 0..rows {
-                for _ in 0..columns {
-                    next += 1.0;
-                    values.extend([next, -next]);
-                    want.push(Some([next, -next]));
-                }
-                want.push(None);
+            let mut enters = |given: bool| {
+                next += 1.0;
+                let row = given.then_some([next, -next]);
+                values.extend(row.into_iter().flatten());
+                want.push(row);
+            };
+            let learned = breaks == Breaks::Given;
+            if learned {
+                enters(true);
             }
-            let grid = Grid { rows, columns, ends: true };
+            for _ in 0..rows {
+                (0..columns).for_each(|_| enters(true));
+                enters(learned);
+            }
+            if learned {
+                enters(true);
+            }
+            let grid = Grid { rows, columns, breaks };
             given.give_in(grid, Position::after(from)..Position::after(want.len()), values.into());
         }
         want.resize(want.len().max(start + count), None);
@@ -116,7 +127,7 @@ proptest! {
         apart in 1_usize..6,
     ) {
         let grids: Vec<_> = (grids.into_iter())
-            .map(|(text, (rows, columns))| (text, Grid { rows, columns, ends: false }))
+            .map(|(text, (rows, columns))| (text, Grid { rows, columns, breaks: Breaks::None }))
             .collect();
         let (given, end) = given(&grids);
         let all = counted(&grids, start + count * apart);

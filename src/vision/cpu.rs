@@ -31,7 +31,11 @@ impl Encoder<'_> {
         for block in &self.blocks {
             block.pass(&mut rows, &mut qkv, config, &turns);
         }
-        self.join(self.whole(rows, patches))
+        let rows = self.join(self.whole(rows, patches));
+        match &self.marks {
+            Some(marks) => marks.around(&rows, patches.columns.div_ceil(config.merge)),
+            None => rows,
+        }
     }
 
     /// `rows`, those of `patches`, with rows of zeros, which an RMS norm leaves so, for those that tokens lack.

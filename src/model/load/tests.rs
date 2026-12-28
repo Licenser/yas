@@ -17,7 +17,7 @@ use crate::progress::LoadProgress;
 use crate::quant::stq::Rate;
 use crate::tokens::{TokenCount, TokenId};
 use crate::vision::fixture::tiny_for;
-use crate::{nemochonk, qwen4};
+use crate::{deepseek41, nemochonk, qwen4};
 use serde_json::json;
 use std::fs;
 use std::num::NonZeroU32;
@@ -433,6 +433,10 @@ fn an_image_encoder_goes_with_its_model() {
         .dim;
     let dim = u32::try_from(dim).unwrap();
     assert!(opens(&path(&nemochonk::fixture::seeing(mistral)), dim).unwrap());
+    let deepseek = Reference::open("tiny.gguf");
+    let dim = u32::try_from(deepseek.config().dim).unwrap();
+    let seeing_deepseek = deepseek41::fixture::seeing(deepseek.gguf());
+    assert!(opens(&path(&seeing_deepseek), dim).unwrap());
     for blind in [path(&qwen4), path(mistral), file("tiny.gguf")] {
         assert!(!opens(&blind, 256).unwrap());
     }

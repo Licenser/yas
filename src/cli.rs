@@ -258,8 +258,8 @@ pub struct Parts {
     #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
 
-    /// The file of the model's image encoder, by which requests can show pictures to models of Qwen4 and Mistral 5;
-    /// without it that in the model's own file, where it holds one. It takes memory only while pictures come.
+    /// The file of the model's image encoder, by which requests can show it pictures; without it that in the
+    /// model's own file, where it holds one. It takes memory only while pictures come.
     #[arg(long, env = "YAS_MMPROJ")]
     mmproj: Option<PathBuf>,
 }

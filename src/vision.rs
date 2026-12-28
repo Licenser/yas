@@ -51,7 +51,7 @@ pub struct Encoder<'a> {
 }
 
 /// The rows that a picture's tokens stand between, each as wide as theirs.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Marks {
     /// Before the first token.
     pub start: Vec<f32>,
@@ -229,6 +229,18 @@ impl<'a> Linear<'a> {
 }
 
 impl Marks {
+    /// `rows`, those of a picture of `columns` tokens a row, with these around them.
+    fn around(&self, rows: &[f32], columns: usize) -> Vec<f32> {
+        let lines = rows.chunks_exact(columns * self.line.len());
+        let mut all = self.start.clone();
+        for line in lines {
+            all.extend_from_slice(line);
+            all.extend_from_slice(&self.line);
+        }
+        all.extend_from_slice(&self.end);
+        all
+    }
+
     /// The learned rows of `width` values.
     fn open(tensors: &Tensors, width: usize) -> Result<Self, TensorError> {
         let row = |name| tensors.floats(name, &[width]);

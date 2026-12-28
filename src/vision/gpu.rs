@@ -6,7 +6,7 @@ mod tests;
 use super::config::{self, Config, Feed};
 use super::patches::Patches;
 use super::places::{Turns, in_tokens, nearest};
-use super::{Block, Encoder, Linear, Norm};
+use super::{Block, Encoder, Linear, Marks, Norm};
 use crate::backend::Vision;
 use crate::experts::activation::Activation;
 use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
@@ -414,6 +414,8 @@ pub struct GpuEncoder<'g> {
     norm: GpuNorm,
     merge: Option<GpuLinear>,
     join: [GpuLinear; 2],
+    /// In host memory, where the rows go.
+    marks: Option<Marks>,
 }
 
 impl<'g> GpuEncoder<'g> {
@@ -459,6 +461,7 @@ impl<'g> GpuEncoder<'g> {
                 .map(|merge| GpuLinear::new(gpu, merge))
                 .transpose()?,
             join: [GpuLinear::new(gpu, first)?, GpuLinear::new(gpu, second)?],
+            marks: encoder.marks.clone(),
             kernels,
             config,
         })
@@ -499,7 +502,10 @@ impl<'g> GpuEncoder<'g> {
         for part in self.whole(parts, patches)? {
             rows.extend(gpu.download(&*self.joined(&part)?)?);
         }
-        Ok(rows)
+        Ok(match &self.marks {
+            Some(marks) => marks.around(&rows, patches.columns.div_ceil(self.config.merge)),
+            None => rows,
+        })
     }
 
     /// The rows in `parts`, those of `patches`, parted between tokens, with rows of zeros, which an RMS norm leaves so,
