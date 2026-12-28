@@ -36,6 +36,15 @@ pub enum Choice {
         rows: u32,
         columns: u32,
     },
+    /// Launches that spread the rows of matrices whose levels stand in tables, each of `rows` rows with tokens of its own,
+    /// for each power of two of their tokens; `grouped` where the products are the floats of the grouped kernels.
+    SpreadLoads {
+        #[serde(rename = "type")]
+        kind: WeightType,
+        rows: u32,
+        columns: u32,
+        grouped: bool,
+    },
     /// The read of a few tokens' streams, after the output that waits for it where one does, and up to their experts.
     StreamRead {
         #[serde(flatten)]
@@ -210,6 +219,10 @@ pub enum Way {
     WarpARow,
     /// Spread over the GPU.
     Spread,
+    /// A row's words loaded one at a time, or 8 bytes at a time.
+    ByWords,
+    #[serde(rename = "by_8_bytes")]
+    By8Bytes,
     /// By a cluster of blocks, which see each other's shared memory.
     InCluster,
     /// By blocks that copy rows into shared memory a tile at a time, ahead of their products.
@@ -420,6 +433,7 @@ impl Choice {
         match self {
             Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread, Way::InBulk],
             Self::SpreadBlocks { .. } | Self::BlocksBeside { .. } => &Way::MOST_WARPS,
+            Self::SpreadLoads { .. } => &[Way::ByWords, Way::By8Bytes],
             Self::StreamRead { .. } => &[
                 Way::ByRows,
                 Way::ByRowsInTwos,

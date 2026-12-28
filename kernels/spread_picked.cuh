@@ -305,6 +305,7 @@ __device__ __forceinline__ void spread_picked_single(const uint8_t* const* table
 // Rows of eight lanes each, and of four where eight do not divide the steps.
 #define SPREAD_PICKED(name, Decoder) SPREAD_PICKED_IN(8, name, Decoder) SPREAD_PICKED_IN(4, narrow_##name, Decoder)
 
+// TODO: the same by the pairs' decoders, for yas to time: a median 1 to 5% less by type on an RTX 2080 Ti, -9 to 2% on an A40.
 SPREAD_PICKED(iq2_xxs, Iq2XxsSpread)
 // TODO: time iq2_xs, iq1_m and iq1_s.
 SPREAD_PICKED(iq2_xs, Iq2XsSpread)

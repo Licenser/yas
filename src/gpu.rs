@@ -1861,17 +1861,17 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
         },
         few: match levels.few {
             Few::Rows {
-                two,
-                eight,
-                whole,
+                rows,
+                by_8_bytes,
                 picked,
                 picked_narrow,
                 picked_rounds,
                 tables,
             } => Few::Rows {
-                two: sharing(two, spread)?,
-                eight: sharing(eight, spread)?,
-                whole: sharing(whole, spread)?,
+                rows: rows.load(|entry| sharing(entry, spread))?,
+                by_8_bytes: by_8_bytes
+                    .map(|rows| rows.load(|entry| sharing(entry, spread)))
+                    .transpose()?,
                 picked: SpreadPicked {
                     few: sharing(picked.few, spread)?,
                     single: sharing(picked.single, spread)?,

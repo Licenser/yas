@@ -56,7 +56,6 @@ __device__ __forceinline__ uint32_t to_nibbles(uint32_t ranks) {
 // and the factor of those scales.
 
 // The N words of 2-byte aligned bytes at `at`, as the aligned words they lie in.
-// TODO: a form that loads 8 bytes at a time, for yas to time: 3 to 8% less on an RTX 2080 Ti, up to 14% more on an A40.
 template <int N>
 struct Words {
     uint32_t w[N];
@@ -73,6 +72,28 @@ struct Words {
     }
     __device__ __forceinline__ uint32_t word(int i, uint32_t at) const {
         return __funnelshift_r(w[i], i < N - 1 ? w[i + 1] : last, 8 * (at & 2));
+    }
+};
+
+// The same as the aligned pairs of words they lie in, for an even N and a `w` aligned to 8 bytes.
+// TODO: time them in `experts_few.cuh` and `spread_halves.cuh` too: the int8 tiles' floats take 3 to 7% less on an RTX 2080 Ti.
+template <int N>
+struct WordPairs {
+    uint2 pairs[N / 2 + 1];
+    __device__ __forceinline__ static WordPairs load(const uint8_t* w, uint32_t at) {
+        WordPairs words;
+        const uint8_t* from = w + (at & ~7u);
+#pragma unroll
+        for (int i = 0; i < N / 2; ++i) {
+            words.pairs[i] = global_at<uint2>(from, 8 * i);
+        }
+        words.pairs[N / 2] = at & 6 ? global_at<uint2>(from, 4 * N) : make_uint2(0, 0);
+        return words;
+    }
+    __device__ __forceinline__ uint32_t held(int i) const { return i % 2 ? pairs[i / 2].y : pairs[i / 2].x; }
+    __device__ __forceinline__ uint32_t word(int i, uint32_t at) const {
+        const uint32_t low = at & 4 ? held(i + 1) : held(i), high = at & 4 ? held(i + 2) : held(i + 1);
+        return __funnelshift_r(low, high, 8 * (at & 2));
     }
 };
 
@@ -94,16 +115,17 @@ struct Iq2Spread {
     }
 };
 
-struct Iq2XxsSpread : Iq2Spread<256> {
+template <template <int> typename Loaded>
+struct Iq2XxsSpreadBy : Iq2Spread<256> {
     static constexpr uint32_t BYTES = 66;
     static constexpr int SCALES = 2;
     struct Chunk {
-        Words<4> words;
+        Loaded<4> words;
         uint16_t d;
     };
     __device__ __forceinline__ static const void* grid() { return iq2xxs_ranks; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block)};
+        return {Loaded<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block)};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
                                                    uint32_t (&q)[16], int (&s)[SCALES]) {
@@ -120,17 +142,20 @@ struct Iq2XxsSpread : Iq2Spread<256> {
         return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
     }
 };
+using Iq2XxsSpread = Iq2XxsSpreadBy<Words>;
+using Iq2XxsPairs = Iq2XxsSpreadBy<WordPairs>;
 
-struct Iq2XsSpread : Iq2Spread<512> {
+template <template <int> typename Loaded>
+struct Iq2XsSpreadBy : Iq2Spread<512> {
     static constexpr uint32_t BYTES = 74;
     static constexpr int SCALES = 4;
     struct Chunk {
-        Words<4> words;
+        Loaded<4> words;
         uint16_t d, scales;
     };
     __device__ __forceinline__ static const void* grid() { return iq2xs_ranks; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block),
+        return {Loaded<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block),
                 global_at<uint16_t>(w, block + 66 + 2 * part)};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
@@ -146,6 +171,8 @@ struct Iq2XsSpread : Iq2Spread<512> {
         return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
     }
 };
+using Iq2XsSpread = Iq2XsSpreadBy<Words>;
+using Iq2XsPairs = Iq2XsSpreadBy<WordPairs>;
 
 struct Iq1MSpread {
     // The second half of the table picks the values of the negative delta.
@@ -212,16 +239,17 @@ struct Iq3Spread {
     }
 };
 
-struct Iq3XxsSpread : Iq3Spread<256, 128> {
+template <template <int> typename Loaded>
+struct Iq3XxsSpreadBy : Iq3Spread<256, 128> {
     static constexpr uint32_t BYTES = 98;
     struct Chunk {
-        Words<4> entries;
-        Words<2> signs;
+        Loaded<4> entries;
+        Loaded<2> signs;
         uint16_t d;
     };
     __device__ __forceinline__ static const void* grid() { return iq3xxs_grid; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words<4>::load(w, block + 2 + 16 * part), Words<2>::load(w, block + 66 + 8 * part),
+        return {Loaded<4>::load(w, block + 2 + 16 * part), Loaded<2>::load(w, block + 66 + 8 * part),
                 global_at<uint16_t>(w, block)};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t,
@@ -244,18 +272,21 @@ struct Iq3XxsSpread : Iq3Spread<256, 128> {
         return (levels ^ mask) + (mask & 0x01010101u);
     }
 };
+using Iq3XxsSpread = Iq3XxsSpreadBy<Words>;
+using Iq3XxsPairs = Iq3XxsSpreadBy<WordPairs>;
 
-struct Iq3SSpread : Iq3Spread<512, 256> {
+template <template <int> typename Loaded>
+struct Iq3SSpreadBy : Iq3Spread<512, 256> {
     static constexpr uint32_t BYTES = 110;
     struct Chunk {
-        Words<4> entries;
-        Words<2> signs;
+        Loaded<4> entries;
+        Loaded<2> signs;
         uint16_t d, high;
         uint8_t scales;
     };
     __device__ __forceinline__ static const void* grid() { return iq3s_grid; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words<4>::load(w, block + 2 + 16 * part), Words<2>::load(w, block + 74 + 8 * part),
+        return {Loaded<4>::load(w, block + 2 + 16 * part), Loaded<2>::load(w, block + 74 + 8 * part),
                 global_at<uint16_t>(w, block), global_at<uint16_t>(w, block + 66 + 2 * part),
                 global_at<uint8_t>(w, block + 106 + part)};
     }
@@ -283,14 +314,17 @@ struct Iq3SSpread : Iq3Spread<512, 256> {
         return (levels ^ mask) | 0x01010101u;
     }
 };
+using Iq3SSpread = Iq3SSpreadBy<Words>;
+using Iq3SPairs = Iq3SSpreadBy<WordPairs>;
 
 // Eight values' ranks to an entry and their signs, as Iq2Spread has them.
-struct Iq2SSpread {
+template <template <int> typename Loaded>
+struct Iq2SSpreadBy {
     static constexpr uint32_t WORDS = 2 * 1024, SIGNS = 4 * 1024, TABLES = SIGNS + 4 * 256, BYTES = 82;
     static constexpr uint32_t POSITIVE = IQ2_POSITIVE;
     static constexpr int SCALES = 4;
     struct Chunk {
-        Words<2> entries, signs;
+        Loaded<2> entries, signs;
         uint16_t d, high, scales;
     };
     __device__ __forceinline__ static const void* grid() { return iq2s_grid; }
@@ -310,7 +344,7 @@ struct Iq2SSpread {
         }
     }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words<2>::load(w, block + 2 + 8 * part), Words<2>::load(w, block + 34 + 8 * part),
+        return {Loaded<2>::load(w, block + 2 + 8 * part), Loaded<2>::load(w, block + 34 + 8 * part),
                 global_at<uint16_t>(w, block), global_at<uint16_t>(w, block + 66 + 2 * part),
                 global_at<uint16_t>(w, block + 74 + 2 * part)};
     }
@@ -335,12 +369,15 @@ struct Iq2SSpread {
         return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
     }
 };
+using Iq2SSpread = Iq2SSpreadBy<Words>;
+using Iq2SPairs = Iq2SSpreadBy<WordPairs>;
 
-struct Iq1SSpread {
+template <template <int> typename Loaded>
+struct Iq1SSpreadBy {
     static constexpr uint32_t WORDS = 2048 / 2, TABLES = 4 * 2048, BYTES = 50, POSITIVE = IQ1_POSITIVE;
     static constexpr int SCALES = 2;
     struct Chunk {
-        Words<2> entries;
+        Loaded<2> entries;
         uint16_t d, high[2];
     };
     __device__ __forceinline__ static const void* grid() { return iq1s_ranks; }
@@ -351,7 +388,7 @@ struct Iq1SSpread {
     __device__ __forceinline__ static void fill_signs() {}
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
         const uint32_t high = block + 34 + 4 * part;
-        return {Words<2>::load(w, block + 2 + 8 * part), global_at<uint16_t>(w, block),
+        return {Loaded<2>::load(w, block + 2 + 8 * part), global_at<uint16_t>(w, block),
                 {global_at<uint16_t>(w, high), global_at<uint16_t>(w, high + 2)}};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
@@ -372,6 +409,8 @@ struct Iq1SSpread {
         return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
     }
 };
+using Iq1SSpread = Iq1SSpreadBy<Words>;
+using Iq1SPairs = Iq1SSpreadBy<WordPairs>;
 
 // `Decoder` with a chunk's levels and the float scale of each 64 / SCALES of them.
 template <typename Decoder>
@@ -908,6 +947,14 @@ SPREAD_SINGLE(iq3_s, Iq3SSpread)
 SPREAD_SINGLE(iq2_s, Iq2SSpread)
 SPREAD_SINGLE(iq1_s, Iq1SSpread)
 
+// The same with 8 bytes a load, for the types whose blocks align to fewer.
+SPREAD_SINGLE(pairs_iq2_xxs, Iq2XxsPairs)
+SPREAD_SINGLE(pairs_iq2_xs, Iq2XsPairs)
+SPREAD_SINGLE(pairs_iq3_xxs, Iq3XxsPairs)
+SPREAD_SINGLE(pairs_iq3_s, Iq3SPairs)
+SPREAD_SINGLE(pairs_iq2_s, Iq2SPairs)
+SPREAD_SINGLE(pairs_iq1_s, Iq1SPairs)
+
 // A warp's row where all matrices read the same tokens: row `row`, `at` bytes into the matrix of `rows` rows at `w`.
 struct OneRowOf {
     const uint8_t* w;
@@ -1050,6 +1097,8 @@ SPREAD_ROW(s2_e8p, S2E8PLevels)
 SPREAD_WHOLE(iq2_xxs, Iq2XxsSpread)
 SPREAD_WHOLE(iq2_xs, Iq2XsSpread)
 SPREAD_WHOLE(iq1_m, Iq1MSpread)
+SPREAD_WHOLE(pairs_iq2_xxs, Iq2XxsPairs)
+SPREAD_WHOLE(pairs_iq2_xs, Iq2XsPairs)
 
 // The products of the int8 tiles.
 #define SPREAD_TILES(name, Decoder) \
@@ -1065,3 +1114,7 @@ SPREAD_TILES(iq3_xxs, Scaled<Iq3XxsSpread>)
 SPREAD_TILES(iq3_s, Scaled<Iq3SSpread>)
 SPREAD_TILES(iq2_s, Scaled<Iq2SSpread>)
 SPREAD_TILES(iq1_s, Scaled<Iq1SSpread>)
+SPREAD_TILES(pairs_iq3_xxs, Scaled<Iq3XxsPairs>)
+SPREAD_TILES(pairs_iq3_s, Scaled<Iq3SPairs>)
+SPREAD_TILES(pairs_iq2_s, Scaled<Iq2SPairs>)
+SPREAD_TILES(pairs_iq1_s, Scaled<Iq1SPairs>)

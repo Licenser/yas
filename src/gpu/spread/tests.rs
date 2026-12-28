@@ -1,4 +1,7 @@
-use super::{FEW, Launch, MOST, Piece, Sums, even_warps, int8_row_bytes, launches, same_tokens};
+use super::{
+    FEW, Launch, MOST, POSITIVE, Piece, Reads, Sums, even_warps, int8_row_bytes, launches,
+    same_tokens,
+};
 use crate::backend::Warps;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Backend, Blackwell, Turing};
@@ -8,6 +11,7 @@ use crate::gpu::{
     Buffer, FEW_TOKENS, Form, Gpu, GpuMatrix, MOST_MATRICES, Roundings, Slice, TokenPicks,
     TokenRows, Way, each_architecture, gpu_of, spreading, spreads_all,
 };
+use crate::kernels::Kernel;
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
@@ -586,6 +590,64 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
                                 "{kind:?}, {cols} columns, {count} tokens, {way:?}, output {launch} on {gpu:?}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Kernels that load rows by 8 bytes give the products of those that load them by words, wherever in 8 bytes a chunk
+/// begins.
+#[test]
+fn rows_by_8_bytes_give_the_products_of_those_by_words() {
+    let mut rng = StdRng::seed_from_u64(55);
+    let spreading = |gpu: &&Gpu| spreads_all(gpu, &FEW_BIT);
+    for gpu in each_architecture().iter().filter(spreading) {
+        for kind in FEW_BIT {
+            // Rows of 2,304 columns end in a few chunks.
+            for (sums, cols) in [
+                (Sums::Single, 2048),
+                (Sums::Single, 2304),
+                (Sums::Grouped, 2304),
+            ] {
+                let on = &matrices(gpu, &[kind], (24, cols), &mut rng)[0];
+                let spreading = gpu.spreading_of(sums, on).unwrap();
+                let Some(by_8_bytes) = spreading.by_8_bytes else {
+                    assert_eq!(kind, NumberFormat::IQ1_M, "blocks that align to 8 bytes");
+                    continue;
+                };
+                let x = gpu.upload(&tokens(FEW, cols, &mut rng)).unwrap();
+                let rounded = gpu.rounded(on.rounding().unwrap(), &x, cols).unwrap();
+                let shared = spreading.tables + FEW * sums.staged_bytes(cols) + POSITIVE;
+                for tokens in 1..=FEW {
+                    let mut read = Reads::new(&gpu.stream);
+                    let piece = Piece {
+                        at: read.address(on),
+                        out: 0,
+                        rows: (0..u32::try_from(tokens).unwrap()).collect(),
+                    };
+                    let launch = &launches(&[piece], spreading.most_rows)[0];
+                    let products = |kernel: &Kernel| {
+                        let mut out = gpu.zeros(tokens * on.rows()).unwrap();
+                        let to = &mut out.slice_mut(..);
+                        gpu.launch_spread(kernel, launch, (on, 1), (shared, false), &rounded, to)
+                            .unwrap();
+                        bits(&gpu.download(&out).unwrap())
+                    };
+                    for (words, pairs) in spreading.kernels.into_iter().zip(by_8_bytes) {
+                        // The kernel of matrices that each read one token takes no more.
+                        if tokens > 1
+                            && std::ptr::eq(words, spreading.kernels[1])
+                            && !std::ptr::eq(words, spreading.kernels[0])
+                        {
+                            continue;
+                        }
+                        assert_eq!(
+                            products(pairs),
+                            products(words),
+                            "{sums:?} of {kind:?}, {tokens} tokens on {gpu:?}"
+                        );
                     }
                 }
             }

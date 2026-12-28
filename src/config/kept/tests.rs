@@ -187,6 +187,12 @@ fn choices_go_beside_those_there() {
             rows,
             columns,
         },
+        Choice::SpreadLoads {
+            kind: WeightType::IQ3_S,
+            rows,
+            columns,
+            grouped: true,
+        },
         read(None),
         read(Some(Written::Summed)),
         read(Some(Written::Parts(8))),

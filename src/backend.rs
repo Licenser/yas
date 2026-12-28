@@ -1277,6 +1277,17 @@ impl Product {
         self
     }
 
+    /// The product with `kernels` that spread its rows by 8 bytes, where its type has them, beside those by words, which
+    /// launches begin with.
+    fn spread_by_8_bytes(mut self, kernels: Option<SpreadRows>) -> Self {
+        if let Product::Levels(levels) = &mut self
+            && let Few::Rows { by_8_bytes, .. } = &mut levels.few
+        {
+            *by_8_bytes = kernels;
+        }
+        self
+    }
+
     /// The product with `kernels` by `ldmatrix` beside its tiles of 128 tokens, of one matrix and of
     /// many, where its type has them; launches of each begin with the form of `first`.
     fn by_ldmatrix(mut self, kernels: Option<[Entry; 2]>, first: [TileForm; 2]) -> Self {
@@ -1339,6 +1350,31 @@ macro_rules! by_16_bytes {
 }
 #[cfg(feature = "cuda")]
 use by_16_bytes;
+
+/// The kernels in the module `$matrix` that spread rows of `$kind` by 8 bytes, where its blocks align to fewer.
+#[cfg(feature = "cuda")]
+macro_rules! spread_by_8_bytes {
+    ($matrix:ident, $kind:expr) => {
+        crate::backend::spread_by_8_bytes!(
+            $matrix, $kind,
+            IQ2_XXS WHOLE, IQ2_XS WHOLE, IQ3_XXS TILES, IQ3_S TILES, IQ2_S TILES, IQ1_S TILES
+        )
+    };
+    ($matrix:ident, $kind:expr, $($type:ident $sums:ident),+) => {
+        pastey::paste! {
+            match $kind {
+                $(WeightType::$type => Some(crate::backend::SpreadRows {
+                    two: $matrix::[<INT8_SPREAD_PAIRS_ $type _2>],
+                    eight: $matrix::[<INT8_SPREAD_PAIRS_ $type _8>],
+                    whole: $matrix::[<INT8_SPREAD_ $sums _PAIRS_ $type>],
+                }),)+
+                _ => None,
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use spread_by_8_bytes;
 
 /// The tiles by `ldmatrix` in the module `$matrix` of `$kind`, of one matrix and of many, where its
 /// fragments hold as many levels as share a scale.
@@ -2069,6 +2105,31 @@ pub(crate) struct SpreadPicked<K = Entry> {
     pub(crate) single: K,
 }
 
+/// The kernels of [`Few::Rows`] that load their matrices' words alike.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpreadRows<K = Entry> {
+    /// Two rows a warp, for the floats of the single-token kernels.
+    pub(crate) two: K,
+    /// Eight that each read one token, for the same floats where a row ends in a few chunks.
+    pub(crate) eight: K,
+    /// Eight, for the floats of [`Grouped::Whole`] or else of [`Int8`]'s tiles.
+    pub(crate) whole: K,
+}
+
+impl SpreadRows {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<SpreadRows<L>, E> {
+        Ok(SpreadRows {
+            two: load(self.two)?,
+            eight: load(self.eight)?,
+            whole: load(self.whole)?,
+        })
+    }
+}
+
 /// How a GPU multiplies a few tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
@@ -2099,12 +2160,10 @@ pub(crate) enum Few<K = Entry> {
     /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
     /// tokens.
     Rows {
-        /// Two, for the floats of the single-token kernels.
-        two: K,
-        /// Eight that each read one token, for the same floats where a row ends in a few chunks.
-        eight: K,
-        /// Eight, for the floats of [`Grouped::Whole`] or else of [`Int8`]'s tiles.
-        whole: K,
+        /// Those that load a word at a time, or as many as a type's blocks align to.
+        rows: SpreadRows<K>,
+        /// Those that load 8 bytes at a time, of the types whose blocks align to fewer.
+        by_8_bytes: Option<SpreadRows<K>>,
         /// Four, of the matrices that tokens pick from a table on the GPU, for the floats of the
         /// single-token kernels.
         picked: SpreadPicked<K>,
@@ -2133,9 +2192,12 @@ macro_rules! few_bit {
                 $grouped,
                 // TODO: a kernel that spreads matrices reading the same tokens for the types with tables.
                 crate::backend::Few::Rows {
-                    two: $matrix::[<INT8_SPREAD_ $kind _2>],
-                    eight: $matrix::[<INT8_SPREAD_ $kind _8>],
-                    whole: $matrix::[<INT8_SPREAD_ $sums _ $kind>],
+                    rows: crate::backend::SpreadRows {
+                        two: $matrix::[<INT8_SPREAD_ $kind _2>],
+                        eight: $matrix::[<INT8_SPREAD_ $kind _8>],
+                        whole: $matrix::[<INT8_SPREAD_ $sums _ $kind>],
+                    },
+                    by_8_bytes: None,
                     picked: crate::backend::SpreadPicked {
                         few: $matrix::[<INT8_SPREAD_PICKED_ $kind>],
                         single: $matrix::[<INT8_SPREAD_PICKED_ $kind _1>],

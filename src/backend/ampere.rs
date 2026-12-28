@@ -6,8 +6,8 @@ use super::{
     Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, NormsHalf, OtherColumns,
     PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq,
     TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
-    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, squared, wider,
-    write_reads,
+    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
+    squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -194,6 +194,7 @@ macro_rules! forms {
                     .squared(squared!(matrix, kind), SQUARED_FROM)
                     .wider(wider!(matrix, kind), None)
                     .picked_by_16_bytes(by_16_bytes!(matrix, kind), false)
+                    .spread_by_8_bytes(spread_by_8_bytes!(matrix, kind))
             }
 
             fn common(&self) -> Common {

@@ -1,9 +1,11 @@
 //! Products of matrices with a few int8 or f16 tokens each, in launches that spread the rows of all their
 //! matrices over the GPU's multiprocessors.
 
+mod forms;
 #[cfg(test)]
 mod tests;
 
+use self::forms::Spreaders;
 use super::choices::{Choice, Way};
 use super::{
     Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
@@ -81,9 +83,9 @@ pub(super) type Spans<'m> = (Vec<&'m GpuMatrix>, Vec<(usize, usize)>);
 
 /// What gives one order of sums of matrices of one type and shape.
 struct Spreading<'a> {
-    /// The kernel, and the one for matrices that each read one token.
-    kernel: &'a Kernel,
-    ones: &'a Kernel,
+    kernels: Spreaders<'a>,
+    /// Those that load 8 bytes at a time, for yas to time.
+    by_8_bytes: Option<Spreaders<'a>>,
     /// Bytes of shared memory a block's tables take.
     tables: usize,
     /// Most rows of tokens a block stages beside them.
@@ -114,36 +116,32 @@ impl Levels<Kernel> {
         shared: usize,
     ) -> Option<Spreading<'_>> {
         // Kernels of a warp to a row take any rows.
-        let (kernel, ones, tables, most_tokens, at_once, columns) = match (sums, &self.few) {
+        let (kernels, tables, most_tokens, at_once, columns) = match (sums, &self.few) {
             (Sums::Halves, _) => match &self.grouped {
-                Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16, COLUMNS),
+                Grouped::Halves { few, tables, .. } => ([few; 2], *tables, MOST, 16, COLUMNS),
                 Grouped::Whole { .. } | Grouped::Tiles => return None,
             },
             (Sums::Single, Few::Row { row, .. } | Few::RowAndTiles { row, .. }) => {
-                (row, row, 0, MOST, 1, CHUNK)
+                ([row; 2], 0, MOST, 1, CHUNK)
             }
-            (
-                Sums::Single,
-                Few::Rows {
-                    two, eight, tables, ..
-                },
-            ) if chunks_left(cols) <= 16 => {
-                // A few chunks left over fill the lanes of eight rows' last step.
-                let few_left = (1..=4).contains(&chunks_left(cols));
-                let ones = if few_left { eight } else { two };
-                (two, ones, *tables, FEW, 8, COLUMNS)
+            (Sums::Single, Few::Rows { rows, tables, .. }) if chunks_left(cols) <= 16 => {
+                (rows.spreaders(sums, cols), *tables, FEW, 8, COLUMNS)
             }
-            (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => (tiles, tiles, 0, FEW, 8, COLUMNS),
-            (Sums::Grouped, Few::Rows { whole, tables, .. }) => {
-                (whole, whole, *tables, FEW, 8, COLUMNS)
+            (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => ([tiles; 2], 0, FEW, 8, COLUMNS),
+            (Sums::Grouped, Few::Rows { rows, tables, .. }) => {
+                (rows.spreaders(sums, cols), *tables, FEW, 8, COLUMNS)
             }
             (_, Few::Row { .. } | Few::Rows { .. } | Few::Apart) => return None,
+        };
+        let by_8_bytes = match (sums, &self.few) {
+            (Sums::Single | Sums::Grouped, Few::Rows { by_8_bytes, .. }) => by_8_bytes.as_ref(),
+            _ => None,
         };
         let most_rows = (shared - tables - POSITIVE) / sums.staged_bytes(cols);
         (cols.is_multiple_of(columns) && rows.is_multiple_of(at_once) && most_rows >= FEW)
             .then_some(Spreading {
-                kernel,
-                ones,
+                kernels,
+                by_8_bytes: by_8_bytes.map(|rows| rows.spreaders(sums, cols)),
                 tables,
                 most_rows,
                 // TODO: stage only the levels of rows too wide for 8 tokens: one launch for them all.
@@ -453,19 +451,23 @@ impl Gpu {
                 self.launch_together(spread, (&pieces, like), x, out)?;
                 continue;
             }
-            for launch in launches(&pieces, spreading.most_rows) {
-                let ones = launch.matrices == launch.picks();
-                let kernel = if ones {
-                    spreading.ones
-                } else {
-                    spreading.kernel
-                };
-                let rows = launch.staged / launch.groups;
-                let shared = spreading.tables + rows * sums.staged_bytes(cols) + POSITIVE;
-                // Kernels of a warp to a row without tables stage the tokens with any warps.
-                let even = sums == Sums::Single && spreading.tables == 0;
-                self.launch_spread(kernel, &launch, (like, step), (shared, even), x, out)?;
-            }
+            let launches = launches(&pieces, spreading.most_rows);
+            let picks = launches.iter().map(Launch::picks).sum();
+            self.by_loads(&spreading, (sums, kind, like), picks, |[kernel, ones]| {
+                for launch in &launches {
+                    let kernel = if launch.matrices == launch.picks() {
+                        ones
+                    } else {
+                        kernel
+                    };
+                    let rows = launch.staged / launch.groups;
+                    let shared = spreading.tables + rows * sums.staged_bytes(cols) + POSITIVE;
+                    // Kernels of a warp to a row without tables stage the tokens with any warps.
+                    let even = sums == Sums::Single && spreading.tables == 0;
+                    self.launch_spread(kernel, launch, (like, step), (shared, even), x, out)?;
+                }
+                Ok(())
+            })?;
             drop(read);
         }
         Ok(())

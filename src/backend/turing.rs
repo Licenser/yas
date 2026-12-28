@@ -6,7 +6,7 @@ use super::{
     Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, NormsHalf, OtherColumns, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision, Warps,
     WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order,
-    kib, levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
+    kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -228,6 +228,7 @@ impl Backend for Turing {
             .wider(wider!(matrix, kind), Some(WIDER_ROUNDS))
             // Timed on a 2080 Ti with 1 to 8 tokens.
             .picked_by_16_bytes(by_16_bytes!(matrix, kind), true)
+            .spread_by_8_bytes(spread_by_8_bytes!(matrix, kind))
     }
 
     fn common(&self) -> Common {
