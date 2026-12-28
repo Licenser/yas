@@ -24,6 +24,7 @@ use std::{fs, io, mem};
 const COPIED: usize = 2 << 20;
 
 /// How long a thread of the crew looks for jobs before it gives way to the other threads on its CPU.
+// TODO: have yas find it: 2 us take 0.015 to 0.026 ms off a token, 10 us add 0.013 on Flash-Next (Threadripper 3960X).
 const TURN: Duration = Duration::from_micros(2);
 
 /// A logical CPU, numbered as the kernel numbers it.

@@ -2958,8 +2958,6 @@ constexpr int PACKED_TOKENS = 4;
 
 // The products of the block's rows of `w` with the int8 rows of the first `count` of `picks`, each into its pick's
 // `rows` floats of `out`.
-// TODO: skip the turns that a row leaves empty: at most 0.01 ms a token less for Mistral 5 Nano's picks on an A40.
-// TODO: time a walk made for the rows' lengths: Mistral 5 Nano's picks 0.014 ms a token less beside its mixer, 0.04 alone (A40).
 template <typename Levels, int TOKENS>
 __device__ __forceinline__ void packed_products(const typename Levels::Block* w, const int (&picks)[PACKED_TOKENS],
                                                 int count, const uint8_t* x, float* out, int rows, int cols,
